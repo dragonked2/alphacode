@@ -228,10 +228,16 @@ fn alphax_free_400_restores_input_without_model_mismatch_or_resend() {
     assert!(app.rate_limit_reset.is_none());
     assert!(!app.auto_poke_incomplete_todos);
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 35)).unwrap();
-    terminal.draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app)).unwrap();
+    terminal
+        .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app))
+        .unwrap();
     let buffer = terminal.backend().buffer();
     let rendered = (0..35)
-        .map(|y| (0..140).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+        .map(|y| {
+            (0..140)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(rendered.contains("Keep working on this task"), "{rendered}");
@@ -299,15 +305,34 @@ fn test_remote_fatal_model_endpoint_error_fails_fast_without_retry_budget() {
 #[test]
 fn replacement_server_status_renders_in_the_terminal_buffer() {
     let mut app = create_test_app();
-    let state = remote::RemoteRunState { reconnect_attempts: 2, ..Default::default() };
-    let message = remote::reconnect_status_message(&app, &state, "server unavailable; starting a replacement server");
+    let state = remote::RemoteRunState {
+        reconnect_attempts: 2,
+        ..Default::default()
+    };
+    let message = remote::reconnect_status_message(
+        &app,
+        &state,
+        "server unavailable; starting a replacement server",
+    );
     app.push_display_message(DisplayMessage::system(message));
     let backend = ratatui::backend::TestBackend::new(140, 35);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app)).unwrap();
+    terminal
+        .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app))
+        .unwrap();
     let buffer = terminal.backend().buffer();
-    let rendered = (0..35).map(|y| (0..140).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
-    assert!(rendered.contains("starting a replacement server"), "{rendered}");
+    let rendered = (0..35)
+        .map(|y| {
+            (0..140)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("starting a replacement server"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -317,8 +342,13 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
     let _guard = rt.enter();
     let mut remote = crate::alphacode_tui::tui::backend::RemoteConnection::dummy();
     app.rate_limit_pending_message = Some(PendingRemoteMessage {
-        content: "continue".to_string(), images: vec![], is_system: false,
-        system_reminder: None, auto_retry: true, retry_attempts: 0, retry_at: None,
+        content: "continue".to_string(),
+        images: vec![],
+        is_system: false,
+        system_reminder: None,
+        auto_retry: true,
+        retry_attempts: 0,
+        retry_at: None,
     });
     app.is_processing = true;
     app.status = ProcessingStatus::Streaming;
@@ -327,18 +357,38 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         message: "OpenAI-compatible chat request failed\n  timeout: 180s\n  status: 429 Too Many Requests\n  response: server_busy".into(),
         retry_after_secs: None,
     }, &mut remote);
-    assert!(!matches!(app.status, ProcessingStatus::WaitingForNetwork { .. }));
+    assert!(!matches!(
+        app.status,
+        ProcessingStatus::WaitingForNetwork { .. }
+    ));
     assert!(app.rate_limit_pending_message.is_none());
-    let text = app.display_messages().iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    let text = app
+        .display_messages()
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(text.contains("Provider is temporarily busy"), "{text}");
     assert!(!text.contains("Network appears offline"));
     assert!(!text.contains("timeout: 180s"));
     let backend = ratatui::backend::TestBackend::new(120, 35);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
-    terminal.draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app)).unwrap();
+    terminal
+        .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app))
+        .unwrap();
     let buffer = terminal.backend().buffer();
-    let rendered = (0..35).map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
-    assert!(rendered.contains("Provider is temporarily busy"), "{rendered}");
+    let rendered = (0..35)
+        .map(|y| {
+            (0..120)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Provider is temporarily busy"),
+        "{rendered}"
+    );
     assert!(!rendered.contains("Network appears offline"));
     assert!(!rendered.contains("Waiting 59s before retry"));
 }
@@ -1206,7 +1256,10 @@ fn session_widget_version_follows_the_running_build() {
         .split_whitespace()
         .next()
         .unwrap();
-    assert_eq!(app.info_widget_data().session_version.as_deref(), Some(local));
+    assert_eq!(
+        app.info_widget_data().session_version.as_deref(),
+        Some(local)
+    );
 
     app.set_remote_server_identity_for_tests(None, None, None, None);
     assert_eq!(
@@ -1214,9 +1267,15 @@ fn session_widget_version_follows_the_running_build() {
         format!("{local} client")
     );
     app.set_remote_server_identity_for_tests(None, None, Some("v2.4.1 (abc1234)"), None);
-    assert_eq!(app.info_widget_data().session_version.as_deref(), Some("v2.4.1"));
+    assert_eq!(
+        app.info_widget_data().session_version.as_deref(),
+        Some("v2.4.1")
+    );
     app.set_remote_server_identity_for_tests(None, None, Some("v2.4.2-dev (def5678)"), None);
-    assert_eq!(app.info_widget_data().session_version.as_deref(), Some("v2.4.2-dev"));
+    assert_eq!(
+        app.info_widget_data().session_version.as_deref(),
+        Some("v2.4.2-dev")
+    );
 }
 
 #[test]
@@ -2095,6 +2154,29 @@ fn test_remote_transcript_send_uses_remote_submission_path() {
 }
 
 #[test]
+fn remote_absolute_path_is_sent_as_a_message() {
+    let mut app = create_test_app();
+    app.is_remote = true;
+    app.input = "/usr/bin/env".to_string();
+    app.cursor_pos = app.input.len();
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _guard = rt.enter();
+    let mut remote = crate::alphacode_tui::tui::backend::RemoteConnection::dummy();
+    remote.mark_history_loaded();
+    rt.block_on(app.handle_remote_key(KeyCode::Enter, KeyModifiers::empty(), &mut remote))
+        .expect("path should submit");
+    assert!(app.is_processing);
+    assert!(!app.pending_turn);
+    assert!(app.input.is_empty());
+    assert!(
+        app.display_messages
+            .iter()
+            .any(|message| message.content == "/usr/bin/env")
+    );
+}
+
+#[test]
 fn test_remote_review_shows_processing_until_split_response() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2741,7 +2823,10 @@ fn tool_policy_errors_do_not_offer_provider_fallback() {
     app.is_remote = true;
     app.remote_provider_name = Some("OpenAI".into());
     app.remote_provider_model = Some("gpt-5.5".into());
-    app.remote_model_options = vec![openai_oauth_route("gpt-5.5"), claude_oauth_route("claude-sonnet-4")];
+    app.remote_model_options = vec![
+        openai_oauth_route("gpt-5.5"),
+        claude_oauth_route("claude-sonnet-4"),
+    ];
     assert!(!app.offer_fallback_after_error("Tool 'write' is not allowed"));
     assert!(app.pending_fallback_offer.is_none());
 }

@@ -66,6 +66,11 @@ pub fn byte_offset_to_char_index(s: &str, byte_offset: usize) -> usize {
 /// inside a cluster maps to the index before that cluster.
 pub fn byte_offset_to_grapheme_index(s: &str, byte_offset: usize) -> usize {
     let byte_offset = byte_offset.min(s.len());
+    // Typing normally leaves the cursor at the end. ASCII bytes each form a
+    // grapheme except for CRLF, which the Unicode fallback keeps together.
+    if byte_offset == s.len() && s.is_ascii() && !s.as_bytes().contains(&b'\r') {
+        return byte_offset;
+    }
     s.grapheme_indices(true)
         .take_while(|(start, grapheme)| *start + grapheme.len() <= byte_offset)
         .count()
@@ -202,6 +207,28 @@ mod tests {
         for (index, offset) in offsets.iter().copied().enumerate() {
             assert_eq!(byte_offset_to_grapheme_index(text, offset), index);
             assert_eq!(grapheme_index_to_byte_offset(text, index), offset);
+        }
+    }
+
+    #[test]
+    fn cursor_index_matches_unicode_segmentation_for_ascii_and_crlf() {
+        for text in [
+            "",
+            "ordinary draft\nline",
+            "a\r\nb",
+            "a\rb",
+            "e\u{301}",
+            "🙂a",
+        ] {
+            for offset in 0..=text.len() + 1 {
+                let expected = text
+                    .grapheme_indices(true)
+                    .take_while(|(start, grapheme)| {
+                        start + grapheme.len() <= offset.min(text.len())
+                    })
+                    .count();
+                assert_eq!(byte_offset_to_grapheme_index(text, offset), expected);
+            }
         }
     }
 

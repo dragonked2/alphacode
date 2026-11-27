@@ -738,14 +738,28 @@ pub fn build_compaction_prompt_with_context(
         ));
     }
 
-    let overhead = prompt_template.len() + 50;
-    if conversation_text.len() + overhead > max_prompt_chars && max_prompt_chars > overhead {
-        let budget = max_prompt_chars - overhead;
-        conversation_text = truncate_str_boundary(&conversation_text, budget).to_string();
-        conversation_text
-            .push_str("\n\n... [earlier conversation truncated to fit context window]\n");
+    // The budget includes instructions, separators and the omission marker.
+    // Keep both the original objective and the latest corrections/results.
+    const SEPARATOR: &str = "\n\n---\n\n";
+    const OMITTED: &str = "\n\n[Middle of conversation omitted to fit context]\n\n";
+    let overhead = prompt_template.len() + SEPARATOR.len();
+    if max_prompt_chars < overhead {
+        // Tiny budgets still have a strict byte ceiling; never return an
+        // unbounded template merely because no transcript space remains.
+        return truncate_str_boundary(prompt_template, max_prompt_chars).to_owned();
     }
-    format!("{}\n\n---\n\n{}", conversation_text, prompt_template)
+    let budget = max_prompt_chars - overhead;
+    if conversation_text.len() > budget {
+        conversation_text = if budget >= OMITTED.len() {
+            let available = budget - OMITTED.len();
+            let head = truncate_str_boundary(&conversation_text, available / 3);
+            let tail = tail_str_boundary(&conversation_text, available - head.len());
+            format!("{head}{OMITTED}{tail}")
+        } else {
+            tail_str_boundary(&conversation_text, budget).to_owned()
+        };
+    }
+    format!("{conversation_text}{SEPARATOR}{prompt_template}")
 }
 
 /// Render a tool-call input for the summarization prompt, bounded.
@@ -797,7 +811,19 @@ pub fn build_compaction_conversation_text(
                 ContentBlock::ToolUse { name, input, .. } => {
                     // For file operations, extract the path for better context
                     let summary = if name == "write" || name == "edit" || name == "read" {
-                        if let Some(path) = input.get("file_path").and_then(|v| v.as_str()) {
+                        let keys: &[&str] = if name == "edit" {
+                            &[
+                                "file_path",
+                                "path",
+                                "file",
+                                "filename",
+                                "file_name",
+                                "filePath",
+                            ]
+                        } else {
+                            &["file_path"]
+                        };
+                        if let Some(path) = keys.iter().find_map(|key| input.get(*key)?.as_str()) {
                             format!("[Tool: {} -> {}]", name, path)
                         } else {
                             format!("[Tool: {} - {}]", name, bounded_tool_input(input))
@@ -808,19 +834,18 @@ pub fn build_compaction_conversation_text(
                     conversation_text.push_str(&summary);
                     conversation_text.push('\n');
                 }
-                ContentBlock::ToolResult { content, .. } => {
-                    // Keep more context for tool results — they often contain
-                    // the actual state of the system after an action
-                    let truncated = if content.len() > 800 {
-                        format!(
-                            "{}... (truncated from {} chars)",
-                            truncate_str_boundary(content, 800),
-                            content.len()
-                        )
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    // A command's final lines often carry the only failure or
+                    // validation result. Preserve them in the summary as well.
+                    let truncated = emergency_truncated_tool_result(content, 800);
+                    let label = if *is_error == Some(true) {
+                        "Tool error"
                     } else {
-                        content.clone()
+                        "Result"
                     };
-                    conversation_text.push_str(&format!("[Result: {}]\n", truncated));
+                    conversation_text.push_str(&format!("[{label}: {truncated}]\n"));
                 }
                 ContentBlock::Reasoning { .. }
                 | ContentBlock::ReasoningTrace { .. }
@@ -1150,6 +1175,25 @@ pub fn build_emergency_summary_text(
         summary_parts.push(format!("Lessons learned: {}", lessons_learned.join("; ")));
     }
 
+    let mut errors: Vec<String> = dropped_messages
+        .iter()
+        .rev()
+        .flat_map(|message| message.content.iter().rev())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                content,
+                is_error: Some(true),
+                ..
+            } if !content.trim().is_empty() => Some(emergency_truncated_tool_result(content, 240)),
+            _ => None,
+        })
+        .take(3)
+        .collect();
+    if !errors.is_empty() {
+        errors.reverse();
+        summary_parts.push(format!("Recent tool errors: {}", errors.join("; ")));
+    }
+
     if !tool_names.is_empty() {
         let mut tools: Vec<_> = tool_names.into_iter().collect();
         tools.sort();
@@ -1177,15 +1221,22 @@ fn collect_emergency_summary_hints(
             ContentBlock::ToolUse { name, input, .. } => {
                 tool_names.insert(name.clone());
                 // Extract file paths from tool inputs for better context
-                if let Some(path) = input.get("file_path").and_then(|v| v.as_str())
-                    && file_mentions_set.insert(path.to_string())
-                {
-                    file_mentions_order.push(path.to_string());
-                }
-                if let Some(path) = input.get("path").and_then(|v| v.as_str())
-                    && file_mentions_set.insert(path.to_string())
-                {
-                    file_mentions_order.push(path.to_string());
+                let keys: &[&str] = if name == "edit" {
+                    &[
+                        "file_path",
+                        "path",
+                        "file",
+                        "filename",
+                        "file_name",
+                        "filePath",
+                    ]
+                } else {
+                    &["file_path", "path"]
+                };
+                for path in keys.iter().filter_map(|key| input.get(*key)?.as_str()) {
+                    if file_mentions_set.insert(path.to_string()) {
+                        file_mentions_order.push(path.to_string());
+                    }
                 }
             }
             ContentBlock::ToolResult { content, .. } => {
@@ -1539,16 +1590,14 @@ pub fn emergency_truncated_tool_result(content: &str, max_chars: usize) -> Strin
     if original_len <= max_chars {
         return content.to_string();
     }
-    // 60% head, 30% tail — head is more important for context
-    let keep_head = (max_chars * 6) / 10;
-    let keep_tail = (max_chars * 3) / 10;
-    let head = truncate_str_boundary(content, keep_head);
-    let tail = tail_str_boundary(content, keep_tail);
-    let truncated_len = original_len.saturating_sub(head.len() + tail.len());
-    format!(
-        "{}\n\n... [{} chars truncated for context recovery] ...\n\n{}",
-        head, truncated_len, tail,
-    )
+    let marker = format!("\n\n... [{original_len} bytes before context recovery] ...\n\n");
+    if max_chars < marker.len() {
+        return truncate_str_boundary(&marker, max_chars).to_owned();
+    }
+    let available = max_chars - marker.len();
+    let head = truncate_str_boundary(content, available / 3 * 2);
+    let tail = tail_str_boundary(content, available - head.len());
+    format!("{head}{marker}{tail}")
 }
 
 pub fn tail_str_boundary(value: &str, max_bytes: usize) -> &str {
@@ -1583,6 +1632,89 @@ mod tests {
         // Small inputs stay readable and unmarked.
         let small = serde_json::json!({"command": "cargo test"});
         assert_eq!(bounded_tool_input(&small), small.to_string());
+    }
+
+    #[test]
+    fn summary_preserves_edit_target_and_failure() {
+        let input = serde_json::json!({
+            "filePath": "src/main.rs",
+            "old_string": "repeat".repeat(2000),
+            "new_string": "updated".repeat(2000),
+        });
+        let old_line = format!("[Tool: edit - {}]", bounded_tool_input(&input));
+        let messages = [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "edit-1".into(),
+                    name: "edit".into(),
+                    input,
+                    thought_signature: None,
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "edit-1".into(),
+                    content: "No match".into(),
+                    is_error: Some(true),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            },
+        ];
+        let summary = build_compaction_conversation_text(&messages, None);
+        let line = summary
+            .lines()
+            .find(|line| line.starts_with("[Tool:"))
+            .unwrap();
+        assert_eq!(line, "[Tool: edit -> src/main.rs]");
+        assert!(summary.contains("[Tool error: No match]"));
+        assert!(old_line.len() > line.len() * 10);
+    }
+
+    #[test]
+    fn emergency_summary_keeps_recent_failed_results() {
+        let messages: Vec<_> = (0..5)
+            .map(|index| Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: index.to_string(),
+                    content: format!("failure {index}"),
+                    is_error: Some(true),
+                }],
+                timestamp: None,
+                tool_duration_ms: None,
+            })
+            .collect();
+        let mut messages = messages;
+        messages.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "edit".into(),
+                name: "edit".into(),
+                input: serde_json::json!({"filePath": "src/important.rs"}),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        });
+        messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "empty".into(),
+                content: "  ".into(),
+                is_error: Some(true),
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        });
+        let summary = build_emergency_summary_text(None, 6, 1000, 500, &messages);
+        assert!(summary.contains("failure 2; failure 3; failure 4"));
+        assert!(summary.contains("important.rs"));
+        assert!(!summary.contains("failure 1"));
     }
 
     /// A summarized transcript must never embed the raw file body, but it must
@@ -1675,6 +1807,45 @@ mod tests {
         assert!(prompt.contains("prior work"));
         assert!(prompt.contains("**User:**"));
         assert!(prompt.contains(SUMMARY_PROMPT));
+    }
+
+    #[test]
+    fn summary_keeps_tool_result_final_status() {
+        let content = "INITIAL_CONTEXT".to_owned() + &"x".repeat(5_000) + "FINAL_FAILURE";
+        let message = Message::tool_result("call-1", &content, true);
+        let rendered = build_compaction_conversation_text(&[message], None);
+        assert!(rendered.contains("INITIAL_CONTEXT"));
+        assert!(rendered.contains("FINAL_FAILURE"));
+        assert!(rendered.len() < 900);
+    }
+
+    #[test]
+    fn compaction_budget_preserves_objective_and_latest_correction() {
+        let messages = [
+            Message::user("ORIGINAL_OBJECTIVE"),
+            Message::user(&"x".repeat(20_000)),
+            Message::user("LATEST_CORRECTION"),
+        ];
+        let budget = SUMMARY_PROMPT.len() + 1_000;
+        let prompt = build_compaction_prompt(&messages, None, budget);
+        assert!(prompt.len() <= budget);
+        assert!(prompt.contains("ORIGINAL_OBJECTIVE"));
+        assert!(prompt.contains("LATEST_CORRECTION"));
+        assert!(prompt.contains(SUMMARY_PROMPT));
+    }
+
+    #[test]
+    fn compaction_and_recovery_obey_even_tiny_utf8_budgets() {
+        let messages = [Message::user(&"界é".repeat(5_000))];
+        let content = "start界é".repeat(500) + "FINAL_STATUS";
+        for budget in 0..=SUMMARY_PROMPT.len() + 100 {
+            assert!(build_compaction_prompt(&messages, None, budget).len() <= budget);
+            let recovered = emergency_truncated_tool_result(&content, budget);
+            assert!(recovered.len() <= budget);
+            if budget >= 100 {
+                assert!(recovered.ends_with("FINAL_STATUS"));
+            }
+        }
     }
 
     #[test]
@@ -1835,7 +2006,7 @@ mod tests {
         // point is that truncation lands on a real char boundary at either width.
         let original = format!("{}middle{}", "\u{e9}".repeat(20), "\u{5c3e}".repeat(20));
         let truncated = emergency_truncated_tool_result(&original, 25);
-        assert!(truncated.contains("chars truncated for context recovery"));
+        assert!(truncated.len() <= 25);
         assert!(truncated.is_char_boundary(truncated.len()));
     }
 

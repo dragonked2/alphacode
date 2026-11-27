@@ -397,7 +397,8 @@ fn transcript_send_text(text: &str) -> String {
     let trimmed_start = text.trim_start();
     if trimmed_start.is_empty()
         || trimmed_start.starts_with(TRANSCRIPTION_PREFIX)
-        || trimmed_start.starts_with('/')
+        || (trimmed_start.starts_with('/')
+            && !crate::alphacode_tui::tui::composer_token::is_typing_path(trimmed_start))
         || trimmed_start.starts_with('!')
     {
         return text.to_string();
@@ -427,7 +428,9 @@ async fn submit_remote_transcript_input(
         return Ok(());
     }
 
-    if trimmed.starts_with('/') {
+    if trimmed.starts_with('/')
+        && !crate::alphacode_tui::tui::composer_token::is_typing_path(&trimmed)
+    {
         let prepared = input::take_prepared_input(app);
         submit_remote_slash_input(app, remote, prepared).await?;
         return Ok(());
@@ -589,4 +592,23 @@ pub(in crate::alphacode_tui::tui::app) fn stage_turn_for_remote_tick_loop(
     app.queued_messages.push(input.to_string());
     app.pending_images.clear();
     true
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::transcript_send_text;
+
+    #[test]
+    fn transcribed_paths_are_messages_and_commands_remain_commands() {
+        assert_eq!(
+            transcript_send_text("/usr/bin/env"),
+            "[transcription] /usr/bin/env"
+        );
+        assert_eq!(transcript_send_text("/help"), "/help");
+        assert_eq!(transcript_send_text("!pwd"), "!pwd");
+        assert_eq!(
+            transcript_send_text("[transcription] hello"),
+            "[transcription] hello"
+        );
+    }
 }

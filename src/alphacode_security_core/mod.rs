@@ -7,10 +7,14 @@ pub mod bypass;
 pub mod chain;
 pub mod concurrency_audit;
 pub mod context;
+pub mod control_ledger;
 pub mod coverage;
 pub mod dedup;
+pub mod doctrine;
+pub mod effort_planner;
 pub mod evidence;
 pub mod finding;
+pub mod gap_audit;
 pub mod hypothesis;
 pub mod hypothesis_set;
 pub mod investigation;
@@ -21,6 +25,7 @@ pub mod observation;
 pub mod operator;
 pub mod orchestrator;
 pub mod prioritization;
+pub mod priority_score;
 pub mod proof;
 pub mod reasoning;
 pub mod repro_harness;
@@ -75,6 +80,7 @@ pub use dedup::{
     DedupCandidate, DedupDisposition, Deduplicator, RootCauseGroup, RootCauseKey,
     SecurityInvariant, VulnerableOperation,
 };
+pub use doctrine::{Axiom, Doctrine};
 pub use evidence::{
     Evidence, EvidenceData, EvidenceItem, EvidenceKind, EvidenceMetadata, ReproductionStep,
 };
@@ -82,6 +88,7 @@ pub use finding::{
     BoundaryViolation, Confidence, DuplicateStatus, Finding, FindingStage, ImpactDescription,
     ReproductionSteps, ScopeStatus, Severity, StageTransition, VulnerabilityClass,
 };
+pub use gap_audit::{AuditCell, CellState, Gap, GapAudit};
 pub use hypothesis::{
     EvidenceType, Hypothesis, HypothesisEvidence, HypothesisOutcome, HypothesisResult,
     HypothesisStatus,
@@ -99,6 +106,9 @@ pub use orchestrator::{AdaptiveCycle, AdaptiveSnapshot};
 pub use prioritization::{
     PrioritizationTarget, PrioritizedComponent, PrioritizedPlan, PrioritizerConfig,
     ReviewDepthHint, RiskFactor, RiskFactorEvidence, prioritize,
+};
+pub use priority_score::{
+    PriorityInputs, ScoredHypothesis, rank as rank_hypotheses, score as score_priority,
 };
 pub use proof::{
     BaselineComparison, HttpExchange, ObservedDifference, ProofDefect, ProofObject, ProofStep,

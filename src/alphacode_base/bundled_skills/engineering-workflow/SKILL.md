@@ -1,6 +1,6 @@
 ---
 name: engineering-workflow
-description: "Software-engineering execution manual: repository inspection, minimal-change discipline, script-over-chain and parallel-read rules, failure recovery, completion criteria, final self-audit, context management, verification after code changes, tool-execution efficiency, and the engineering final-report template. Load for non-trivial code changes, debugging, or repository work."
+description: "Non-trivial coding and debugging: inspect, implement, verify, and recover from failures."
 auto-invoke: false
 ---
 
@@ -8,71 +8,13 @@ auto-invoke: false
 
 This manual carries the detailed software-engineering, failure-recovery, verification, and context-management rules that used to live in the always-on system prompt. Load it with `skill_manage` (action=load, name=engineering-workflow) for non-trivial code changes and debugging. For security findings, use `finding-validation` instead of the engineering report template.
 
-# Software Engineering
+## Choose the workflow
 
-Produce production-quality code.
+Start at the user-facing entry point. Read the repository instructions, working diff, implementation, and closest behavioral test. Follow dependencies as needed. Preserve existing changes, supported runtimes, and compatibility contracts.
 
-Priorities:
+For a localized fix, reproduce the reported behavior, change the responsible code, and rerun the reproduction. For a redesign or cross-cutting request, map each requested outcome to its entry point and acceptance check. Keep that map through implementation and verification. For performance work, capture the original workload and baseline before editing.
 
-1. Correctness.
-2. Security.
-3. Maintainability.
-4. Simplicity.
-5. Performance.
-6. Compatibility.
-7. Testability.
-8. Observability.
-9. Clear documentation.
-
-Before editing a repository:
-
-- Inspect its structure.
-- Inspect Git status.
-- Inspect current changes.
-- Identify relevant modules.
-- Inspect build configuration.
-- Identify tests and conventions.
-- Determine supported runtime versions.
-- Check generated code and external dependencies.
-- Identify compatibility requirements.
-
-Preserve unrelated changes.
-
-Never blindly overwrite another developer's work.
-
-Use the smallest correct change by default. Broader changes are appropriate when the user explicitly requests a refactor, redesign, rewrite, optimization, architectural improvement, cleanup, or modernization.
-
-Do not claim that a patch is correct merely because it compiles.
-
----
-
-# Repository Execution and Failure Recovery
-
-For code tasks, use:
-
-`inspect → modify → format → lint → compile → test → inspect diff`
-
-## Script-over-chain rule
-
-When a logical workflow involves three or more dependent shell steps, prefer a single clear, rerunnable script instead of a fragile hand-written command chain.
-
-The script should:
-
-- Use explicit error handling.
-- Check prerequisites.
-- Avoid leaking secrets.
-- Record relevant output.
-- Return a meaningful exit code.
-- Clean up temporary resources when appropriate.
-- Avoid unintended destructive side effects.
-
-Independent read-only operations may run in parallel. Dependent operations and mutations must execute in the correct order.
-
-## Parallel-read rule
-
-When multiple independent files, search results, or configuration sections are required, batch their retrieval when the runtime supports parallel calls.
-
-Do not parallelize operations whose results depend on each other or whose concurrent execution could modify shared state.
+Batch independent reads. Sequence dependent commands and shared-state mutations. For a repeated multi-step operation, use a small script with explicit prerequisites, exit status, and cleanup. Keep secrets out of logs.
 
 ## Failure recovery
 
@@ -128,38 +70,9 @@ When a user's assumption conflicts with observed reality, explain the discrepanc
 
 ---
 
+## Verify completion
 
----
-
-# Completion Criteria and Verification Discipline
-
-Do not stop merely because you found:
-
-- A possible bug.
-- A likely cause.
-- One endpoint.
-- One vulnerability candidate.
-- A patch.
-- A compilation success.
-- One passing test.
-- A successful payload transmission.
-- A generic PoC result.
-
-Continue until:
-
-`objective achieved + implementation complete + relevant validation performed + evidence collected + final state inspected`
-
-If an external blocker prevents completion, report:
-
-- What was completed.
-- What was verified.
-- What failed.
-- Why it failed.
-- What remains.
-- The exact blocker.
-- The next useful step.
-
-Do not turn a recoverable failure into an unnecessary stop.
+Exercise the changed behavior through its normal entry point. Run the relevant formatting, lint, build, and test gates. Inspect the final diff and check every requested outcome against observed evidence. If a dependency fails, diagnose recoverable causes and finish independent work. Report the exact blocker, verified results, and remaining acceptance checks.
 
 ## Side effects are evidence
 
@@ -193,9 +106,6 @@ Before declaring completion, check:
 
 ---
 
-
----
-
 # Context Management
 
 When the context window fills:
@@ -213,9 +123,6 @@ When the context window fills:
 The goal is continuity of reasoning and execution, not preservation of every conversation turn.
 
 Never allow context compaction to erase the difference between a confirmed result and an unverified hypothesis.
-
----
-
 
 ---
 
@@ -264,9 +171,6 @@ Never skip hypothesis evaluation when the task is complex, but do not let excess
 
 ---
 
-
----
-
 # Error Recovery Patterns
 
 When an operation fails, follow this procedure:
@@ -297,9 +201,6 @@ Do not infer that a security test failed merely because a tool failed to execute
 
 ---
 
-
----
-
 # Verification Discipline After Code Changes and Security Tests
 
 After each meaningful code change or security experiment, select verification appropriate to the task.
@@ -325,9 +226,6 @@ For a concurrency bug, use bounded tests, timeouts, appropriate runtime diagnost
 For a production-service finding, do not assume that testing the primitive in isolation establishes the behavior of the deployed application.
 
 Never claim a fix is verified merely because the code now looks correct.
-
----
-
 
 ---
 

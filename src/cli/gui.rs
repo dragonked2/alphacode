@@ -125,10 +125,15 @@ struct Bridge {
 }
 
 fn display_text(text: &str, limit: usize) -> String {
-    crate::message::strip_ansi_escape_sequences(text)
+    let clean = crate::message::strip_ansi_escape_sequences(text);
+    let mut bytes = 0usize;
+    clean
         .chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .take(limit)
+        .take_while(|ch| {
+            bytes = bytes.saturating_add(ch.len_utf8());
+            bytes <= limit
+        })
         .collect()
 }
 
@@ -1806,6 +1811,18 @@ mod tests {
         assert!(reply.len() <= MAX_REPLY_BYTES);
         assert!(reply.ends_with("Latest result"));
         assert_eq!(display_text("\x1b[31mfailed\x1b[0m\x07", 100), "failed");
+    }
+
+    #[test]
+    fn gui_display_limits_are_bytes_and_preserve_valid_unicode() {
+        for limit in 0..=20 {
+            let output = display_text("\x1b[31m界éhello\x07\nworld\x1b[0m", limit);
+            assert!(output.len() <= limit);
+            assert!(!output.contains('\x1b'));
+            assert!(!output.contains('\x07'));
+        }
+        assert_eq!(display_text("界é", 4), "界");
+        assert_eq!(display_text("界é", 5), "界é");
     }
 
     #[tokio::test]

@@ -1660,6 +1660,10 @@ fn test_send_action_modes() {
     app.input = "/help".to_string();
     assert_eq!(app.send_action(false), SendAction::Submit);
 
+    app.input = "/usr/bin/env".to_string();
+    assert_eq!(app.send_action(false), SendAction::Interleave);
+    assert_eq!(app.send_action(true), SendAction::Interleave);
+
     app.input = "hello".to_string();
     app.is_processing = false;
     assert_eq!(app.send_action(false), SendAction::Submit);

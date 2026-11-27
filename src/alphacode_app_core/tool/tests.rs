@@ -1652,9 +1652,12 @@ async fn test_context_guard_truncates_huge_single_output() {
 
     // 30% of 1000 = 300 tokens = 1200 chars max for a single output
     // Create output that's way larger
-    let big_output = "x".repeat(8000); // 2000 tokens, well over 30% of 1000
+    let big_output = "INITIAL_CONTEXT".to_owned() + &"界".repeat(8000) + "FINAL_ERROR"; // 2000 tokens, well over 30% of 1000
     let output = ToolOutput::new(big_output.clone());
     let result = registry.guard_context_overflow("test", output).await;
+    assert!(result.output.len() <= 1200);
+    assert!(result.output.starts_with("INITIAL_CONTEXT"));
+    assert!(result.output.ends_with("FINAL_ERROR"));
     assert!(
         result.output.len() < big_output.len(),
         "Output should be truncated"

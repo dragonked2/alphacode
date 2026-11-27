@@ -12,6 +12,7 @@ use crate::alphacode_tui::message::ConnectionPhase;
 use crate::alphacode_tui::tui::app;
 use crate::alphacode_tui::tui::brand_ux::BrandTheme;
 use crate::alphacode_tui::tui::color_support::rgb;
+use crate::alphacode_tui::tui::composer_token;
 use crate::alphacode_tui::tui::detect_kv_cache_problem;
 use crate::alphacode_tui::tui::info_widget::occasional_status_tip;
 use crate::alphacode_tui::tui::layout_utils;
@@ -47,7 +48,9 @@ fn composer_mode(input: &str, is_remote_mode: bool) -> ComposerMode {
         } else {
             ComposerMode::ShellLocal
         }
-    } else if input.trim_start().starts_with('/') {
+    } else if composer_token::slash_token(input)
+        .is_some_and(|token| !composer_token::is_path_like_token(token))
+    {
         ComposerMode::SlashCommand
     } else {
         ComposerMode::Chat
@@ -3196,6 +3199,8 @@ mod tests {
         );
         assert_eq!(composer_mode(" /help", false), ComposerMode::SlashCommand);
         assert_eq!(composer_mode("hello", false), ComposerMode::Chat);
+        assert_eq!(composer_mode(" /usr/bin/env", false), ComposerMode::Chat);
+        assert_eq!(composer_mode("/c/Users/me", true), ComposerMode::Chat);
     }
 
     #[test]

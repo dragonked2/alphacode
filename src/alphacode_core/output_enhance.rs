@@ -356,9 +356,13 @@ pub fn truncate_ellipsis(text: &str, max_width: usize) -> String {
     if display_width(text) <= max_width {
         return text.to_string();
     }
-    // Reserve one cell for the ellipsis itself.
-    let mut out = truncate_to_width(text, max_width - 1);
-    out.push('…');
+    let marker = if console::unicode_supported() {
+        "…"
+    } else {
+        &"..."[..max_width.min(3)]
+    };
+    let mut out = truncate_to_width(text, max_width - display_width(marker));
+    out.push_str(marker);
     out
 }
 
@@ -713,17 +717,15 @@ fn break_to_width(text: &str, width: usize) -> Vec<String> {
 /// boundaries. The result has display width <= `max_width`.
 pub fn truncate_to_width(s: &str, max_width: usize) -> String {
     use unicode_segmentation::UnicodeSegmentation;
-    let mut out = String::new();
     let mut used = 0usize;
-    for g in s.graphemes(true) {
-        let w = unicode_width::UnicodeWidthStr::width(g);
-        if used + w > max_width {
-            break;
+    for (offset, grapheme) in s.grapheme_indices(true) {
+        let width = display_width(grapheme);
+        if width > max_width - used {
+            return s[..offset].to_owned();
         }
-        out.push_str(g);
-        used += w;
+        used += width;
     }
-    out
+    s.to_owned()
 }
 
 /// Format a byte count with the appropriate unit (KB/MB/GB).
@@ -926,6 +928,21 @@ mod tests {
     }
 
     #[test]
+    fn truncation_preserves_whole_graphemes() {
+        let text = "a👩🏽‍💻e\u{301}界";
+        for width in 0..=12 {
+            let result = truncate_to_width(text, width);
+            assert!(display_width(&result) <= width);
+            assert!(text.starts_with(&result));
+            assert!(
+                unicode_segmentation::UnicodeSegmentation::grapheme_indices(text, true)
+                    .any(|(offset, _)| offset == result.len())
+                    || result.len() == text.len()
+            );
+        }
+    }
+
+    #[test]
     fn truncate_ellipsis_never_exceeds_the_budget() {
         // The ellipsis is reserved from the budget rather than appended after
         // it, so an overflowing cell can never widen its column.
@@ -948,6 +965,19 @@ mod tests {
         }
         assert_eq!(truncate_ellipsis("short", 10), "short");
         assert_eq!(truncate_ellipsis("anything", 0), "");
+    }
+
+    #[test]
+    fn ellipsis_respects_ascii_terminals_at_every_width() {
+        let _guard = console::test_override_lock();
+        console::set_unicode_override(Some(false));
+        for width in 0..=12 {
+            let output = truncate_ellipsis("a long model identifier", width);
+            assert!(output.is_ascii());
+            assert!(display_width(&output) <= width);
+        }
+        assert_eq!(truncate_ellipsis("abcdef", 5), "ab...");
+        console::set_unicode_override(None);
     }
 
     #[test]

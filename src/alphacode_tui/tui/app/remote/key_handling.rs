@@ -2583,7 +2583,9 @@ async fn handle_remote_key_internal(
                     return Ok(());
                 }
 
-                if trimmed.starts_with('/') {
+                if trimmed.starts_with('/')
+                    && !crate::alphacode_tui::tui::composer_token::is_typing_path(trimmed)
+                {
                     submit_remote_slash_input(app, remote, prepared).await?;
                     return Ok(());
                 }

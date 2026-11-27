@@ -146,7 +146,21 @@ impl CounterfactualEvaluation {
 
     /// Prefer actions that teach us something even on failure and do not mislead.
     pub fn is_worthwhile(&self, min_value: f32) -> bool {
-        self.value >= min_value && self.misleading_risk < 0.7 && self.expected_risk < 0.6
+        // Invalid telemetry must not make a candidate appear cheap or certain.
+        [
+            self.value,
+            self.expected_cost,
+            self.expected_risk,
+            self.misleading_risk,
+            self.residual_uncertainty,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+            && self.expected_cost >= 0.0
+            && (0.0..=1.0).contains(&self.residual_uncertainty)
+            && (0.0..0.7).contains(&self.misleading_risk)
+            && (0.0..0.6).contains(&self.expected_risk)
+            && self.value >= min_value
     }
 }
 
@@ -168,11 +182,14 @@ pub fn suggest_depth(
     reproduced: bool,
     open_contradictions: u32,
 ) -> InvestigationLevel {
-    if reproduced {
-        return InvestigationLevel::AdversarialVerification;
-    }
+    // Contradictory evidence needs investigation even if one run reproduced.
     if open_contradictions > 0 {
         return InvestigationLevel::FocusedInvestigation;
+    }
+    if reproduced {
+        return current
+            .clone()
+            .max(InvestigationLevel::AdversarialVerification);
     }
     match (current, corroborated_count) {
         (InvestigationLevel::Reconnaissance, 1..) => InvestigationLevel::InitialAnalysis,
@@ -237,6 +254,44 @@ mod tests {
             None,
         );
         assert!(!risky.is_worthwhile(0.0));
+    }
+
+    #[test]
+    fn invalid_cost_or_uncertainty_cannot_win_selection() {
+        let valid = CounterfactualEvaluation::evaluate(
+            "valid".into(),
+            0.5,
+            0.5,
+            vec![],
+            0.1,
+            0.1,
+            0.1,
+            0.2,
+            None,
+        );
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            let mut candidate = valid.clone();
+            candidate.action_id = "invalid".into();
+            candidate.expected_cost = invalid;
+            assert!(!candidate.is_worthwhile(-1.0));
+            let candidates = [candidate, valid.clone()];
+            assert_eq!(
+                select_best_evaluation(&candidates).unwrap().action_id,
+                "valid"
+            );
+        }
+    }
+
+    #[test]
+    fn contradictions_override_reproduction_and_final_depth_does_not_regress() {
+        assert_eq!(
+            suggest_depth(&InvestigationLevel::DeepInvestigation, 5, true, 1),
+            InvestigationLevel::FocusedInvestigation,
+        );
+        assert_eq!(
+            suggest_depth(&InvestigationLevel::FinalConfirmation, 5, true, 0),
+            InvestigationLevel::FinalConfirmation,
+        );
     }
 
     #[test]

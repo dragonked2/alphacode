@@ -1737,7 +1737,10 @@ pub(super) fn send_action(app: &App, alternate_shortcut: bool) -> SendAction {
     if !app.is_processing {
         return SendAction::Submit;
     }
-    if app.input.trim().starts_with('/') || app.input.trim().starts_with('!') {
+    let input = app.input.trim();
+    if (input.starts_with('/') && !crate::alphacode_tui::tui::composer_token::is_typing_path(input))
+        || input.starts_with('!')
+    {
         return SendAction::Submit;
     }
     // Queue mode is gone: a prompt sent mid-turn always interleaves into the

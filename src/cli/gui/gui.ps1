@@ -349,9 +349,9 @@ try {
     </StackPanel>
     <Button x:Name="CommandMenu" Grid.Column="1" MaxWidth="420" Height="34" MinHeight="34" Margin="16,0" Padding="12,0" HorizontalContentAlignment="Stretch" Background="{DynamicResource SidebarBg}" BorderBrush="{DynamicResource Border}" Foreground="{DynamicResource Muted}" ToolTip="Search all actions (Ctrl+Shift+P)" AutomationProperties.Name="Open command palette"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><Path Style="{StaticResource Icon}" Width="14" Height="14" Data="M 14 14 L 20 20 M 16 9 A 7 7 0 1 1 2 9 A 7 7 0 1 1 16 9" Margin="0,0,10,0"/><TextBlock Grid.Column="1" Text="Search commands…" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/><Border Grid.Column="2" Background="{DynamicResource Surface}" CornerRadius="4" Padding="6,3" Margin="10,0,0,0"><TextBlock Text="Ctrl ⇧ P" Foreground="{DynamicResource Dim}" FontSize="10"/></Border></Grid></Button>
     <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="0,0,8,0" WindowChrome.IsHitTestVisibleInChrome="True">
-     <Button x:Name="Minimize" Content="&#x2014;" Padding="11,3" Foreground="{DynamicResource Muted}" ToolTip="Minimize"/>
-     <Button x:Name="Maximize" Content="&#x25A1;" Padding="11,3" Foreground="{DynamicResource Muted}" ToolTip="Maximize"/>
-     <Button x:Name="Close" Content="&#x00D7;" Padding="11,3" Foreground="{DynamicResource Text}" ToolTip="Close"/>
+     <Button x:Name="Minimize" Content="&#x2014;" Padding="11,3" Foreground="{DynamicResource Muted}" ToolTip="Minimize" AutomationProperties.Name="Minimize window"/>
+     <Button x:Name="Maximize" Content="&#x25A1;" Padding="11,3" Foreground="{DynamicResource Muted}" ToolTip="Maximize" AutomationProperties.Name="Maximize window"/>
+     <Button x:Name="Close" Content="&#x00D7;" Padding="11,3" Foreground="{DynamicResource Text}" ToolTip="Close" AutomationProperties.Name="Close window"/>
     </StackPanel>
    </Grid>
   </Border>
@@ -2544,6 +2544,13 @@ $window.Add_PreviewKeyDown({
         Show-GuiNotice 'Refreshing workspace…'
         $event.Handled = $true
     }
+})
+$window.Add_StateChanged({
+    $maximized = $window.WindowState -eq [Windows.WindowState]::Maximized
+    $action = if ($maximized) { 'Restore' } else { 'Maximize' }
+    $controls.Maximize.ToolTip = $action
+    $controls.Maximize.Content = if ($maximized) { [string][char]0x2750 } else { [string][char]0x25A1 }
+    [Windows.Automation.AutomationProperties]::SetName($controls.Maximize, "$action window")
 })
 $controls.Minimize.Add_Click({ $window.WindowState = [Windows.WindowState]::Minimized })
 $controls.Maximize.Add_Click({

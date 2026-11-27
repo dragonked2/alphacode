@@ -11,6 +11,11 @@ use tokio::sync::RwLock;
 
 use crate::alphacode_security_core::coverage::{self, CoverageDashboard, CoverageTracker};
 use crate::alphacode_security_core::proof::{HttpExchange, ProofObject, ProofVerdict};
+use crate::alphacode_security_core::{
+    control_ledger::{CanaryGate, CanaryVerdict, ControlLedger, ControlOutcome, ControlRecord},
+    effort_planner::{self, EffortPlan, EvidencedHypothesis},
+    gap_audit::{AuditCell, CellState, Gap, GapAudit},
+};
 
 /// The current phase of the bug bounty workflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +379,18 @@ pub struct BugBountyOrchestrator {
     pub execution_coverage: Arc<RwLock<Vec<TaskCoverage>>>,
     /// Cache for tool resolution results to avoid repeated `which` calls.
     pub tool_resolution_cache: Arc<RwLock<HashMap<String, String>>>,
+    /// Verdicts on security controls that were exercised.
+    ///
+    /// A control proven to work is recorded here and stops consuming budget.
+    /// This is what prevents re-characterising a rate limiter that already
+    /// throttled correctly: once `ControlWorks`, the planner is told to move on.
+    pub control_ledger: Arc<RwLock<ControlLedger>>,
+    /// The (surface × vulnerability-class) matrix.
+    ///
+    /// Its empty cells *are* the coverage-gap list. Building it during the
+    /// engagement is what makes the wrap-up audit derive from data instead of
+    /// recollection.
+    pub gap_audit: Arc<RwLock<GapAudit>>,
 }
 
 impl BugBountyOrchestrator {
@@ -393,7 +410,127 @@ impl BugBountyOrchestrator {
             services: Arc::new(RwLock::new(HashMap::new())),
             execution_coverage: Arc::new(RwLock::new(Vec::new())),
             tool_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
+            control_ledger: Arc::new(RwLock::new(ControlLedger::new())),
+            gap_audit: Arc::new(RwLock::new(GapAudit::new())),
         }
+    }
+
+    /// Record the verdict on one exercised security control.
+    ///
+    /// Returns the stored record. Recording `ControlWorks` permanently closes
+    /// that (surface, class) question for planning purposes; recording
+    /// `ControlBypassed`/`Finding` makes it a candidate that still needs an
+    /// impact gate. `Invalid` keeps the question open and is never read as a
+    /// negative result.
+    pub async fn classify_control(
+        &self,
+        surface: impl Into<String>,
+        control_class: impl Into<String>,
+        outcome: ControlOutcome,
+        reason: impl Into<String>,
+    ) -> ControlRecord {
+        let surface = surface.into();
+        let control_class = control_class.into();
+        let mut ledger = self.control_ledger.write().await;
+        let record = ledger
+            .classify(surface.as_str(), control_class.as_str(), outcome, reason)
+            .clone();
+        drop(ledger);
+
+        // Keep the coverage matrix consistent with the verdict, so the two
+        // views cannot disagree at report time.
+        let mut audit = self.gap_audit.write().await;
+        let state = match outcome {
+            ControlOutcome::ControlWorks => CellState::TestedHolds,
+            ControlOutcome::ControlBypassed | ControlOutcome::Finding => CellState::TestedFails,
+            ControlOutcome::Invalid => CellState::Invalid,
+            ControlOutcome::Observation => CellState::TestedHolds,
+        };
+        if let Some(cell) = audit.get_mut(&surface, &control_class) {
+            cell.state = state;
+        }
+        record
+    }
+
+    /// Register a surface/class cell that must be covered, without yet testing it.
+    ///
+    /// Called when attack surface is mapped, so unexercised cells exist (and can
+    /// be reported as gaps) from the start rather than being noticed at wrap-up.
+    pub async fn plan_coverage_cell(&self, cell: AuditCell) {
+        self.gap_audit.write().await.insert(cell);
+    }
+
+    /// Should further budget be spent on this (surface, class) question?
+    ///
+    /// `false` once the control is proven to work or the fact has been recorded.
+    pub async fn should_probe(&self, surface: &str, control_class: &str) -> bool {
+        self.control_ledger
+            .read()
+            .await
+            .should_continue(surface, control_class)
+    }
+
+    /// Rank hypotheses by expected value, so deep high-impact work is scheduled
+    /// before cheap stateless work that teaches nothing.
+    pub fn plan_effort(&self, hypotheses: Vec<EvidencedHypothesis>) -> EffortPlan {
+        effort_planner::plan(hypotheses)
+    }
+
+    /// Run a probe block under a canary.
+    ///
+    /// `canary` is called twice (before and after) and must return `true` when a
+    /// known-good request succeeded. If either call fails, every row is recorded
+    /// `Invalid` — a dead session can never be mistaken for a clean negative.
+    pub async fn probe_block<F, Fut>(
+        &self,
+        surface: &str,
+        control_class: &str,
+        canary: F,
+        rows: Vec<(String, ControlOutcome, String)>,
+    ) -> CanaryVerdict
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let before = canary().await;
+        let after = canary().await;
+        let gate = {
+            let mut gate = CanaryGate::new(surface);
+            gate.record_before(before).record_after(after);
+            gate
+        };
+        let verdict = gate.verdict();
+        let mut ledger = self.control_ledger.write().await;
+        for _ in 0..rows.len() {
+            ledger.charge_attempt(surface, control_class);
+        }
+        gate.apply(&mut ledger, control_class, rows);
+        verdict
+    }
+
+    /// Coverage gaps, highest expected value first. Used for the report's
+    /// limitations section and for the next pass's work queue.
+    pub async fn coverage_gaps(&self) -> Vec<Gap> {
+        self.gap_audit.read().await.gaps()
+    }
+
+    /// The limitations paragraph for the report, derived from the matrix.
+    ///
+    /// A report that claims full coverage while this paragraph lists gaps is
+    /// inaccurate; callers should print it rather than writing coverage prose
+    /// by hand.
+    pub async fn coverage_limitations(&self) -> String {
+        self.gap_audit.read().await.limitations_paragraph()
+    }
+
+    /// Cross-check the coverage matrix against the control ledger.
+    ///
+    /// Non-empty means the two records disagree — a broken measurement was
+    /// absorbed as a clean result, or a candidate finding was recorded as a
+    /// negative. Either is a defect in the evidence trail.
+    pub async fn evidence_contradictions(&self) -> Vec<String> {
+        let ledger = self.control_ledger.read().await;
+        self.gap_audit.read().await.contradictions(&ledger)
     }
 
     /// Record an HTTP exchange that was actually observed.

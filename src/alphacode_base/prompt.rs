@@ -255,6 +255,7 @@ impl SplitSystemPrompt {
 }
 
 /// Skill info for system prompt
+#[derive(Clone, Debug)]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
@@ -286,6 +287,8 @@ pub struct ContextInfo {
     pub prompt_overlay_chars: usize,
     /// Preferred tools section size (chars)
     pub preferred_tools_chars: usize,
+    /// Elite-hunting doctrine section size (chars)
+    pub doctrine_chars: usize,
     // === Dynamic (Conversation) ===
     /// Tool definitions sent to API (chars)
     pub tool_defs_chars: usize,
@@ -328,6 +331,7 @@ impl ContextInfo {
             + self.memory_chars
             + self.prompt_overlay_chars
             + self.preferred_tools_chars
+            + self.doctrine_chars
             + self.tool_defs_chars
     }
 
@@ -365,6 +369,9 @@ impl ContextInfo {
         }
         if self.preferred_tools_chars > 0 {
             parts.push(("tools", self.preferred_tools_chars, "🧰"));
+        }
+        if self.doctrine_chars > 0 {
+            parts.push(("doctrine", self.doctrine_chars, "🎯"));
         }
         parts
     }
@@ -588,6 +595,9 @@ pub fn build_system_prompt_split_with_tier(
             let mut skills_section =
                 "# Skills (load on demand)\nUse `skill_manage` (load/info) when relevant.\n"
                     .to_string();
+            // Discovery order can vary across filesystems and plugin refreshes.
+            // Canonical catalog rows keep the cacheable prefix stable.
+            let mut rows = std::collections::BTreeMap::<String, String>::new();
             for skill in available_skills {
                 let hint: String = skill
                     .description
@@ -603,8 +613,17 @@ pub fn build_system_prompt_split_with_tier(
                     .take(128)
                     .collect();
                 if !name.trim().is_empty() {
-                    skills_section.push_str(&format!("- `{}`: {}\n", name.trim(), hint.trim_end()));
+                    rows.entry(name.trim().to_owned())
+                        .and_modify(|existing| {
+                            if hint.trim_end() < existing.as_str() {
+                                *existing = hint.trim_end().to_owned();
+                            }
+                        })
+                        .or_insert_with(|| hint.trim_end().to_owned());
                 }
+            }
+            for (name, hint) in rows {
+                skills_section.push_str(&format!("- `{name}`: {hint}\n"));
             }
             let skills_section = skills_section.trim_end().to_string();
             info.skills_chars = skills_section.len();
@@ -1224,6 +1243,39 @@ mod tests {
         }
         assert!(prompt.contains("underlying model") || prompt.contains("model identities"));
         assert!(prompt.contains("proportionally") || prompt.contains("proportional"));
+    }
+
+    #[test]
+    fn skill_catalog_is_stable_across_discovery_order_and_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = [
+            SkillInfo {
+                name: "zeta".into(),
+                description: "Last skill".into(),
+            },
+            SkillInfo {
+                name: "alpha".into(),
+                description: "First skill".into(),
+            },
+        ];
+        let build = |catalog: &[SkillInfo]| {
+            build_system_prompt_split_with_tier(
+                PromptTier::Standard,
+                None,
+                catalog,
+                false,
+                None,
+                Some(dir.path()),
+                PromptCapabilities { mermaid: false },
+            )
+            .0
+            .static_part
+        };
+        let original = build(&skills);
+        let reordered = build(&[skills[1].clone(), skills[0].clone(), skills[1].clone()]);
+        assert_eq!(original, reordered);
+        assert_eq!(original.matches("- `alpha`:").count(), 1);
+        assert!(original.find("- `alpha`:") < original.find("- `zeta`:"));
     }
 
     #[test]

@@ -2166,33 +2166,27 @@ impl Registry {
             (current_tokens as f32 / budget as f32) * 100.0,
         ));
 
-        // Truncate the output, keeping the beginning (usually most relevant)
-        let truncated = if max_chars > 200 {
-            // Keep beginning of output + truncation notice
-            let kept = &output.output[..output.output.floor_char_boundary(max_chars - 150)];
-            format!(
-                "{}\n\n⚠️ OUTPUT TRUNCATED: This tool output was {:.0}k tokens which would \
-                 exceed the context window ({:.0}k/{}k tokens used, {}k budget). \
-                 Only the first ~{:.0}k tokens are shown. Use more targeted queries \
-                 (e.g., smaller line ranges, specific grep patterns) to get the content \
-                 you need without exceeding context limits.",
-                kept,
-                output_tokens as f32 / 1000.0,
-                current_tokens as f32 / 1000.0,
-                budget / 1000,
-                budget / 1000,
-                max_tokens as f32 / 1000.0,
-            )
+        // Keep the initial context and final status/error. Reserve notice bytes
+        // inside the same ceiling rather than adding a verbose warning on top.
+        let notice =
+            "\n\n[OUTPUT TRUNCATED: middle omitted. Use narrower queries or /compact.]\n\n";
+        let truncated = if max_chars >= notice.len() {
+            let available = max_chars - notice.len();
+            let head = crate::alphacode_compaction_core::truncate_str_boundary(
+                &output.output,
+                available / 3 * 2,
+            );
+            let tail = crate::alphacode_compaction_core::tail_str_boundary(
+                &output.output,
+                available - head.len(),
+            );
+            format!("{head}{notice}{tail}")
         } else {
-            // Context is almost completely full — just return error
-            format!(
-                "⚠️ CONTEXT LIMIT REACHED: Cannot return this tool output (~{:.0}k tokens) \
-                 because the context window is nearly full ({:.0}k/{}k tokens). \
-                 Consider using /compact to free up space, or use more targeted queries.",
-                output_tokens as f32 / 1000.0,
-                current_tokens as f32 / 1000.0,
-                budget / 1000,
+            crate::alphacode_compaction_core::truncate_str_boundary(
+                "[CONTEXT LIMIT: use /compact]",
+                max_chars,
             )
+            .to_owned()
         };
 
         ToolOutput {
