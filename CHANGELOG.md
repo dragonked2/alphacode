@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.1.23] - 2026-11-27
 
+### Fixed
+
+- Canary checks now surround execution of the probe callback. Informational
+  observations remain coverage gaps and findings survive invalid measurements.
+- Added guarded probe execution with bounded refresh, hypothesis budgets,
+  resource locks, host pacing, and durable one-shot setup intent/secret storage.
+- Added engagement artifact gates and two-owned-identity provisioning validation;
+  gap auditing precedes reporting. DNS edge failures remain unverified leads.
+
+
 ### Added
 
 - **Elite-hunting decision logic in the security core.** The post-mortem of a

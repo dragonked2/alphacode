@@ -160,6 +160,16 @@ pub fn rank(items: Vec<(String, PriorityInputs)>) -> Vec<ScoredHypothesis> {
     scored
 }
 
+/// Serialize the admissible top twelve; the full queue remains available via rank.
+pub fn top_queue_json(items: Vec<(String, PriorityInputs)>) -> Result<String, serde_json::Error> {
+    let queue: Vec<_> = rank(items)
+        .into_iter()
+        .filter(|item| !item.inadmissible)
+        .take(12)
+        .collect();
+    serde_json::to_string_pretty(&queue)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

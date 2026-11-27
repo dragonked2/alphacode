@@ -246,11 +246,7 @@ impl EvidencedHypothesis {
     /// Freshness: hypotheses that have never been probed get a small nudge so a
     /// stuck one cannot monopolise the queue forever.
     fn freshness(&self) -> f64 {
-        if self.attempts_spent == 0 {
-            1.1
-        } else {
-            1.0
-        }
+        if self.attempts_spent == 0 { 1.1 } else { 1.0 }
     }
 
     /// Expected value per unit of cost.
@@ -524,8 +520,12 @@ mod tests {
 
     #[test]
     fn blocked_hypotheses_are_retained_not_dropped() {
-        let blocked = h("needs-second-tenant", ImpactTier::Severe, StateDepth::MultiActor)
-            .blocked_by("second owned tenant required");
+        let blocked = h(
+            "needs-second-tenant",
+            ImpactTier::Severe,
+            StateDepth::MultiActor,
+        )
+        .blocked_by("second owned tenant required");
         let plan = plan([blocked]);
         assert!(plan.ordered.is_empty());
         assert_eq!(plan.inactive.len(), 1);
@@ -556,7 +556,10 @@ mod tests {
 
         hyst.observe(101, true, Some(0));
         assert_eq!(hyst.behaviour(), ControlBehaviour::Blocking);
-        assert!(!hyst.worth_more_budget(), "a proven block ends the question");
+        assert!(
+            !hyst.worth_more_budget(),
+            "a proven block ends the question"
+        );
 
         // Window refills; the limiter still worked.
         hyst.observe(102, false, Some(0));

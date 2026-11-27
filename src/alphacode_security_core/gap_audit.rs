@@ -164,7 +164,75 @@ pub struct GapAudit {
     classes: BTreeSet<String>,
 }
 
+/// A durable block result. Missing canaries fail closed on deserialization.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoverageRow {
+    pub hypothesis_id: String,
+    pub cell: AuditCell,
+    #[serde(default)]
+    pub canary_before: bool,
+    #[serde(default)]
+    pub canary_after: bool,
+}
+
 impl GapAudit {
+    /// Apply a JSONL ledger atomically: malformed lines never partially update coverage.
+    pub fn ingest_jsonl(&mut self, input: &str) -> Result<(), String> {
+        let mut next = self.clone();
+        for (index, line) in input.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut row: CoverageRow = serde_json::from_str(line)
+                .map_err(|e| format!("coverage line {}: {e}", index + 1))?;
+            if row.hypothesis_id.trim().is_empty() {
+                return Err(format!(
+                    "coverage line {}: hypothesis id required",
+                    index + 1
+                ));
+            }
+            if !row.canary_before || !row.canary_after {
+                row.cell.state = CellState::Invalid;
+                row.cell.blocker = Some("session canary failed or missing".into());
+            }
+            next.insert(row.cell);
+        }
+        *self = next;
+        Ok(())
+    }
+
+    pub fn write_gaps(&self, path: &std::path::Path) -> std::io::Result<()> {
+        super::research_session::write_private_atomic(path, self.to_markdown().as_bytes())
+    }
+
+    /// Seed known retrospective gaps at map time, before any probe runs.
+    pub fn plan_surface(&mut self, surface: &str) {
+        for (class, depth) in [
+            ("dangling_dns_takeover", StateDepth::Stateless),
+            ("oauth_social_login", StateDepth::MultiActor),
+            ("two_account_idor_a_to_b", StateDepth::MultiActor),
+            ("two_account_idor_b_to_a", StateDepth::MultiActor),
+            ("account_linking_email_collision", StateDepth::MultiActor),
+            ("monetary_toctou", StateDepth::Lifecycle),
+            ("internal_sso_hosts", StateDepth::Authenticated),
+            ("secondary_host_routes", StateDepth::Stateless),
+            ("encryption_fail_open", StateDepth::Lifecycle),
+            ("mfa_session_revocation", StateDepth::Lifecycle),
+            ("one_time_replay_ordering_window", StateDepth::Lifecycle),
+        ] {
+            if self.get(surface, class).is_none() {
+                self.insert(AuditCell::new(
+                    surface,
+                    class,
+                    CellState::Unreached,
+                    ImpactTier::Serious,
+                    depth,
+                    OracleStrength::None,
+                ));
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -191,27 +259,29 @@ impl GapAudit {
     /// This is the bridge that stops the two ledgers disagreeing: if the control
     /// ledger says the measurement was invalid, the audit cell cannot be
     /// `TestedHolds`.
-    pub fn ingest_control(
-        &mut self,
-        ledger: &ControlLedger,
-        surface: &str,
-        class: &str,
-        impact: ImpactTier,
-        depth: StateDepth,
-        oracle: OracleStrength,
-    ) -> CellState {
-        let (state, evidence) = match ledger.get(surface, class) {
-            Some(record) => (match record.outcome {
-                ControlOutcome::ControlWorks => CellState::TestedHolds,
-                ControlOutcome::ControlBypassed | ControlOutcome::Finding => CellState::TestedFails,
-                ControlOutcome::Invalid => CellState::Invalid,
-                ControlOutcome::Observation => CellState::Inspected,
-            }, record.reason.clone()),
+    pub fn ingest_control(&mut self, ledger: &ControlLedger, mut cell: AuditCell) -> CellState {
+        let (state, evidence) = match ledger.get(&cell.surface, &cell.class) {
+            Some(record) => (
+                match record.outcome {
+                    ControlOutcome::ControlWorks => CellState::TestedHolds,
+                    ControlOutcome::ControlBypassed | ControlOutcome::Finding => {
+                        CellState::TestedFails
+                    }
+                    ControlOutcome::Invalid => CellState::Invalid,
+                    ControlOutcome::Observation => CellState::Inspected,
+                },
+                record.reason.clone(),
+            ),
             None => (CellState::Unreached, String::new()),
         };
-        self.insert(AuditCell::new(surface, class, state, impact, depth, oracle)
-            .with_evidence(evidence));
-        self.get(surface, class).expect("inserted audit cell").state
+        cell.state = state;
+        cell.evidence = evidence;
+        let surface = cell.surface.clone();
+        let class = cell.class.clone();
+        self.insert(cell);
+        self.get(&surface, &class)
+            .expect("inserted audit cell")
+            .state
     }
 
     /// Emit every outstanding planned cell, without truncating the audit.
@@ -415,6 +485,46 @@ mod tests {
             StateDepth::Authenticated,
             OracleStrength::Direct,
         )
+    }
+
+    #[test]
+    fn jsonl_missing_canary_is_invalid_and_bad_lines_are_atomic() {
+        let mut audit = GapAudit::new();
+        let row = CoverageRow {
+            hypothesis_id: "h".into(),
+            cell: cell("s", "c", CellState::TestedHolds),
+            canary_before: true,
+            canary_after: false,
+        };
+        let json = serde_json::to_string(&row).unwrap();
+        audit.ingest_jsonl(&json).unwrap();
+        assert_eq!(audit.get("s", "c").unwrap().state, CellState::Invalid);
+        let mut empty = GapAudit::new();
+        assert!(empty.ingest_jsonl(&format!("{json}\ninvalid")).is_err());
+        assert_eq!(empty.cell_count(), 0);
+    }
+
+    #[test]
+    fn ledger_ingestion_updates_coverage_without_promoting_observations() {
+        let mut audit = GapAudit::new();
+        let mut ledger = ControlLedger::new();
+        ledger.classify("s", "c", ControlOutcome::Observation, "header present");
+        assert_eq!(
+            audit.ingest_control(&ledger, cell("s", "c", CellState::Unreached)),
+            CellState::Inspected
+        );
+        ledger.classify("s", "c", ControlOutcome::Finding, "effect demonstrated");
+        assert_eq!(
+            audit.ingest_control(&ledger, cell("s", "c", CellState::Unreached)),
+            CellState::TestedFails
+        );
+        ledger.classify("s", "c", ControlOutcome::Invalid, "session expired");
+        assert_eq!(ledger.candidates().len(), 1);
+        assert!(
+            !GapAudit::new()
+                .limitations_paragraph()
+                .contains("All planned")
+        );
     }
 
     #[test]

@@ -435,19 +435,21 @@ impl BugBountyOrchestrator {
         let record = ledger
             .classify(surface.as_str(), control_class.as_str(), outcome, reason)
             .clone();
-        drop(ledger);
 
         // Keep the coverage matrix consistent with the verdict, so the two
         // views cannot disagree at report time.
         let mut audit = self.gap_audit.write().await;
-        let state = match outcome {
+        let state = match record.outcome {
             ControlOutcome::ControlWorks => CellState::TestedHolds,
             ControlOutcome::ControlBypassed | ControlOutcome::Finding => CellState::TestedFails,
             ControlOutcome::Invalid => CellState::Invalid,
-            ControlOutcome::Observation => CellState::TestedHolds,
+            ControlOutcome::Observation => CellState::Inspected,
         };
         if let Some(cell) = audit.get_mut(&surface, &control_class) {
-            cell.state = state;
+            if cell.state != CellState::TestedFails {
+                cell.state = state;
+            }
+            cell.evidence = record.reason.clone();
         }
         record
     }
@@ -481,18 +483,34 @@ impl BugBountyOrchestrator {
     /// `canary` is called twice (before and after) and must return `true` when a
     /// known-good request succeeded. If either call fails, every row is recorded
     /// `Invalid` — a dead session can never be mistaken for a clean negative.
-    pub async fn probe_block<F, Fut>(
+    pub async fn probe_block<F, Fut, P, PFut>(
         &self,
         surface: &str,
         control_class: &str,
         canary: F,
-        rows: Vec<(String, ControlOutcome, String)>,
+        probe: P,
     ) -> CanaryVerdict
     where
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = bool>,
+        P: FnOnce() -> PFut,
+        PFut: std::future::Future<Output = Vec<(String, ControlOutcome, String)>>,
     {
+        if !self.should_probe(surface, control_class).await {
+            return CanaryVerdict::NotIssued;
+        }
         let before = canary().await;
+        if !before {
+            self.classify_control(
+                surface,
+                control_class,
+                ControlOutcome::Invalid,
+                "pre-probe canary failed; no probe dispatched",
+            )
+            .await;
+            return CanaryVerdict::Invalid;
+        }
+        let rows = probe().await;
         let after = canary().await;
         let gate = {
             let mut gate = CanaryGate::new(surface);
@@ -501,10 +519,17 @@ impl BugBountyOrchestrator {
         };
         let verdict = gate.verdict();
         let mut ledger = self.control_ledger.write().await;
-        for _ in 0..rows.len() {
-            ledger.charge_attempt(surface, control_class);
+        let surfaces: Vec<String> = rows.iter().map(|row| row.0.clone()).collect();
+        for row_surface in &surfaces {
+            ledger.charge_attempt(row_surface, control_class);
         }
         gate.apply(&mut ledger, control_class, rows);
+        let mut audit = self.gap_audit.write().await;
+        for row_surface in surfaces {
+            if let Some(cell) = audit.get(&row_surface, control_class).cloned() {
+                audit.ingest_control(&ledger, cell);
+            }
+        }
         verdict
     }
 
@@ -730,6 +755,7 @@ impl BugBountyOrchestrator {
 
     /// Initialize the orchestrator with default tasks for the target.
     pub async fn initialize(&self) -> Result<()> {
+        self.gap_audit.write().await.plan_surface(&self.target);
         let target = self.target.clone();
         let mut tasks = self.tasks.write().await;
 
@@ -1913,6 +1939,48 @@ impl std::fmt::Display for OrchestratorSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn canaries_surround_the_actual_probe_execution() {
+        let orchestrator = BugBountyOrchestrator::new("owned.example");
+        let order = std::sync::Mutex::new(Vec::new());
+        let verdict = orchestrator
+            .probe_block(
+                "s",
+                "c",
+                || async {
+                    order.lock().unwrap().push("canary");
+                    true
+                },
+                || async {
+                    order.lock().unwrap().push("probe");
+                    vec![(
+                        "s".into(),
+                        ControlOutcome::ControlWorks,
+                        "control held".into(),
+                    )]
+                },
+            )
+            .await;
+        assert_eq!(verdict, CanaryVerdict::Valid);
+        assert_eq!(*order.lock().unwrap(), vec!["canary", "probe", "canary"]);
+    }
+
+    #[tokio::test]
+    async fn failed_pre_canary_prevents_probe_dispatch() {
+        let orchestrator = BugBountyOrchestrator::new("owned.example");
+        let verdict = orchestrator
+            .probe_block(
+                "s",
+                "c",
+                || async { false },
+                || async {
+                    panic!("probe must not run with invalid fixtures");
+                },
+            )
+            .await;
+        assert_eq!(verdict, CanaryVerdict::Invalid);
+    }
 
     #[tokio::test]
     async fn test_orchestrator_creation() {

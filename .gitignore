@@ -68,3 +68,8 @@ target-strict
 
 # Local scratch (analysis artifacts, downloaded samples, build logs)
 tmp/
+
+# Engagement session material and owned account fixtures
+engagement/creds.json
+engagement/creds.json.*
+engagement/**/secret.json
