@@ -32,9 +32,16 @@ async fn run_console_chat(
 ) -> Result<()> {
     // Ping is a one-shot request. The conversation connection must begin with
     // Subscribe so the daemon binds it to a session and the working directory.
-    let subscription_id = client.subscribe().await.context("Failed to open a session")?;
+    let subscription_id = client
+        .subscribe()
+        .await
+        .context("Failed to open a session")?;
     loop {
-        match client.read_event().await.context("Failed to open a session")? {
+        match client
+            .read_event()
+            .await
+            .context("Failed to open a session")?
+        {
             ServerEvent::Done { id } if id == subscription_id => break,
             ServerEvent::Error { id, message, .. } if id == subscription_id || id == 0 => {
                 anyhow::bail!("Could not open a session: {message}");
@@ -144,7 +151,6 @@ mod tests {
     use super::*;
     use crate::alphacode_base::transport::Listener;
     use crate::protocol::Request;
-    use std::io::BufRead;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
@@ -167,20 +173,34 @@ mod tests {
             let (connection, _) = listener.accept().await?;
             let (reader, mut writer) = connection.into_split();
             let mut requests = BufReader::new(reader).lines();
-            let request = requests.next_line().await?.context("Missing subscription")?;
-            let Request::Subscribe { id, working_dir, .. } = serde_json::from_str(&request)? else {
+            let request = requests
+                .next_line()
+                .await?
+                .context("Missing subscription")?;
+            let Request::Subscribe {
+                id, working_dir, ..
+            } = serde_json::from_str(&request)?
+            else {
                 anyhow::bail!("First request must subscribe to the conversation");
             };
             assert!(working_dir.is_some_and(|dir| std::path::Path::new(&dir).is_absolute()));
             send_event(&mut writer, ServerEvent::Done { id }).await?;
 
-            for (expected, partial) in [("  first", "partial reply"), ("second", "complete reply\n")] {
+            for (expected, partial) in
+                [("  first", "partial reply"), ("second", "complete reply\n")]
+            {
                 let request = requests.next_line().await?.context("Missing prompt")?;
                 let Request::Message { id, content, .. } = serde_json::from_str(&request)? else {
                     anyhow::bail!("Expected a message request");
                 };
                 assert_eq!(content, expected);
-                send_event(&mut writer, ServerEvent::TextDelta { text: partial.to_owned() }).await?;
+                send_event(
+                    &mut writer,
+                    ServerEvent::TextDelta {
+                        text: partial.to_owned(),
+                    },
+                )
+                .await?;
                 if expected == "  first" {
                     send_event(&mut writer, ServerEvent::Interrupted).await?;
                 } else {
@@ -199,7 +219,11 @@ mod tests {
             let mut stderr = Vec::new();
             run_console_chat(
                 client,
-                |input| stdin.read_line(input),
+                // `io::Cursor` implements both `std::io::BufRead` and
+                // tokio's `AsyncBufReadExt`, so `read_line` is ambiguous here.
+                // `run_console_chat` takes a *sync* reader, so name the trait
+                // explicitly rather than letting method resolution guess.
+                |input| std::io::BufRead::read_line(&mut stdin, input),
                 &mut stdout,
                 &mut stderr,
                 false,
@@ -210,8 +234,10 @@ mod tests {
             Ok::<(), anyhow::Error>(())
         };
 
-        tokio::time::timeout(Duration::from_secs(5), async { tokio::try_join!(daemon, console) })
-            .await??;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(daemon, console)
+        })
+        .await??;
         Ok(())
     }
 }

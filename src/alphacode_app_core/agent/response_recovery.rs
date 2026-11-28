@@ -1248,6 +1248,7 @@ The cache is now poisoned and serving the payload.",
         }
     }
 
+    #[test]
     fn alphax_free_midstream_error_is_transient_for_auto_continue() {
         assert!(Agent::is_transient_provider_error(
             "Alphax Free could not complete the streamed response. Try again shortly or switch model with /model."
