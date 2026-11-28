@@ -3,7 +3,9 @@
 import argparse
 import json
 from pathlib import Path
+import platform
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -124,12 +126,21 @@ def main():
     binary = str(Path(binary).resolve())
     version = subprocess.check_output([binary, "--version"], text=True, timeout=10).strip()
     trials = [run_trial(binary, args) for _ in range(args.trials)]
-    passed = sum(trial["status"] == "passed" for trial in trials)
-    print(json.dumps({"task": "lazy-batches-v1", "version": version,
-                      "provider": args.provider, "model": args.model,
-                      "timeout_seconds": args.timeout, "passed": passed,
-                      "trials": trials}, indent=2))
-    return 0 if passed == len(trials) else 1
+    passed_seconds = [trial["seconds"] for trial in trials if trial["status"] == "passed"]
+    report = {
+        "task": "lazy-batches-v1",
+        "version": version,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "provider": args.provider,
+        "model": args.model,
+        "timeout_seconds": args.timeout,
+        "passed": len(passed_seconds),
+        "median_passing_seconds": statistics.median(passed_seconds) if passed_seconds else None,
+        "trials": trials,
+    }
+    print(json.dumps(report, indent=2))
+    return 0 if len(passed_seconds) == len(trials) else 1
 
 
 if __name__ == "__main__":
