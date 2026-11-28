@@ -129,3 +129,120 @@ Indicators:  Age, X-Cache, CF-Cache-Status, X-Varnish, Via
 Deception:   /path/style.css, /path/config.js, /path/robots.txt
 Params:      url, redirect, next, return, dest, continue
 ```
+
+## UNKEYED INPUTS — FULL SWEEP
+
+The cache key is a subset of the request. Anything the origin READS but the cache does NOT key is a poisoning channel. Sweep all four families, not just headers:
+
+### Unkeyed headers (beyond the usual suspects)
+```
+X-Forwarded-Scheme, X-Forwarded-Proto, X-Forwarded-Port, X-Forwarded-Path
+Forwarded: host=..., Origin (when Vary: Origin missing), Accept-Language
+Cookie: <single cookie> — caches often key NO cookies; if the origin reflects
+  one cookie (currency, locale, A/B bucket) into the body, poison via Cookie
+Referer — reflected into canonical/og tags on some stacks
+```
+
+### Unkeyed query parameters
+Caches commonly key the full query string — but many strip or ignore "marketing" params, and those params are frequently REFLECTED:
+```
+?utm_source, utm_campaign, fbclid, gclid — stripped from key by config,
+  yet echoed into analytics snippets / canonical URLs by the origin
+Any param the origin echoes but the CDN lists as ignored = poison channel
+Test: send ?utm_source=MARKER on YOUR cache-busted URL, fetch without it,
+  marker present in the clean response = unkeyed + reflected
+```
+
+### Fat GET / body-carrying requests
+```
+GET with a body: some origins route/echo body params, most caches key NONE of it
+POST-to-GET downgrade: POST that returns a redirect to a cacheable GET
+Parameter cloaking: ;param= (Tomcat), %00, duplicate keys where origin reads
+  LAST and cache keys FIRST (or vice versa)
+```
+
+## CACHE KEY NORMALISATION DIFFERENTIALS
+
+Origin and cache parse the SAME request differently. Every parser mismatch is a key that collides for victims but routes differently at origin:
+
+```
+Case:        /Page vs /page — cache case-sensitive, origin not (or reverse)
+Encoding:    %2e%2e, %252f double-encoding, unicode overlongs, %u2215
+Delimiters:  ;jsessionid=, trailing /. ../, /./, backslash \path
+Trailing:    /path vs /path/ vs /path? vs /path#frag (frag never sent — key test only)
+Port/host:   Host: target:443 vs target — different vhosts, same key
+Query order: ?a=1&b=2 vs ?b=2&a=1 — if origin sorts and cache doesn't,
+  you get two entries; if cache sorts and origin doesn't, collision
+```
+Detection signal: same URL, two semantically different responses across encodings, with the SECOND fetch served `X-Cache: HIT`. Trap: some "differentials" are just origin A/B or geo variance — repeat each variant 3× interleaved before claiming a key collision.
+
+## WEB CACHE DECEPTION — THE SIBLING CLASS
+
+Not poisoning: the cache stores a VICTIM's private response under a static-looking URL, then serves it to anyone. Different bug, same recon.
+
+```
+1. As YOUR test account: GET /account/settings/nonexistent.css
+2. Response = your private settings page + cache headers (Age/X-Cache HIT on retry)
+3. Log out, fetch same URL unauthenticated → your data served = confirmed
+Path confusion variants: /settings;.css  /settings%0a.css  /settings/..;/x.css
+Delimiter set differs per stack: ; . %0a %09 ? # — sweep all
+```
+Deception needs the victim to VISIT the crafted link (or a crawler to); poisoning hits everyone who visits the real URL. Report them separately — different severity, different fix.
+
+## CACHE-BUSTER DISCIPLINE — NEVER POISON REAL USERS
+
+Non-negotiable working rules:
+```
+- EVERY probe carries a unique cache-buster: ?cb=<random> or a path you own
+  (/your-test-slug-<random>.js). The buster makes the entry reachable ONLY
+  via your exact URL — real users on the clean URL never see it.
+- Prove poisoning ON THE BUSTED URL ONLY: poison fetch → clean fetch of the
+  SAME busted URL shows payload. That is full proof; the shared URL is untouched.
+- NEVER send a payload against a bare shared production URL (/, /login,
+  a live JS bundle) hoping to "verify at scale" — that is poisoning real
+  users, gets reports rejected and hunters banned.
+- If you inherit an already-poisoned shared entry: stop, screenshot headers,
+  report immediately, do NOT re-poison to "confirm".
+- Expire/purge after testing where the program offers a purge path.
+```
+
+## DETECTING THE CACHE — SIGNALS
+```
+Headers: Age > 0, X-Cache: HIT, CF-Cache-Status: HIT/DYNAMIC, X-Varnish (two ids = hit),
+  Via: varnish/cloudfront, X-Served-By, Cache-Status: "…; hit"
+Behaviour: second fetch measurably faster; response identical byte-for-byte
+  including timestamps/nonces that the origin would regenerate
+No headers? Assume a cache exists on any CDN-fronted host until timing +
+  nonce-stability tests say otherwise. Absence of Age ≠ absence of cache.
+```
+
+## FALSE-POSITIVE TRAPS
+```
+- Reflection WITHOUT storage: payload in response 1, gone in response 2 = XSS, not poisoning. File it as XSS.
+- Your own cookie/session made it "stick": retest unauthenticated, fresh profile.
+- Cache-buster itself keyed differently per fetch (randomised by a WAF) = false HIT readings.
+- Origin personalisation (your username in page) cached ONLY for your session cookie — not cross-user until proven unauthenticated.
+- HEAD/GET asymmetry and 304 revalidation can fake both HITs and MISSes — confirm with full GET bodies.
+```
+
+## DOS-ADJACENT CAUTION + PROGRAM RULES
+```
+- Cache poisoning degrades into DoS trivially (poison a 500, a redirect loop,
+  or the main JS bundle). Most programs BAN availability impact: prove with a
+  benign marker payload on a busted URL, never break the asset for others.
+- No mass-poisoning, no persistence tests, no "how long does it live" loops
+  beyond one TTL observation.
+- Check program scope: some exclude cache findings on third-party CDN config
+  they don't control — confirm the cache layer is in-scope before deep work.
+```
+
+## REPORTING CHECKLIST
+```
+[ ] Cache identified (product + headers captured)
+[ ] Unkeyed input named exactly (header / param / body / cookie)
+[ ] Poison + clean-fetch pair on the SAME cache-busted URL, payload in both
+[ ] Unauthenticated fetch proves cross-user impact
+[ ] Deception vs poisoning classified correctly
+[ ] Benign payload only; no real user exposed; purge/TTL noted
+[ ] Fix stated: key the input, Vary correctly, or don't reflect it
+```

@@ -622,6 +622,20 @@ impl BugBountyOrchestrator {
             let exchanges = self.observed_exchanges.read().await;
             proof.verify_report_evidence(Some(&exchanges))
         };
+        // Feed the verdict into the learning stats. Round 1 gave
+        // `ActionOutcomeStats` a `record_verification` counter that no
+        // code path ever called, so verification success rates were
+        // structurally always zero; the gate is the one place a
+        // verification outcome truly exists. Keyed separately from tool
+        // names so priority adaptation (which looks stats up by tool)
+        // is unaffected.
+        {
+            let mut outcomes = self.tool_outcomes.write().await;
+            outcomes
+                .entry("proof_verification".to_string())
+                .or_default()
+                .record_verification(verdict.verified);
+        }
         if verdict.verified {
             self.verified_findings.write().await.insert(
                 id.clone(),
@@ -3210,6 +3224,21 @@ mod tests {
         let tasks = orchestrator.tasks.read().await;
         assert_eq!(tasks[&good_id].priority, base - 2);
         assert_eq!(tasks[&bad_id].priority, base + 2);
+    }
+
+    #[tokio::test]
+    async fn verification_verdicts_feed_learning_stats() {
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        // A proof with no observed exchanges cannot verify: the gate is
+        // fail-closed, and the failed verdict still counts as an outcome.
+        let proof = crate::alphacode_security_core::ProofObject::new("f1");
+        let verdict = orchestrator.record_verified_finding("f1", proof).await;
+        assert!(!verdict.verified);
+        assert_eq!(orchestrator.verified_finding_count().await, 0);
+        let snapshot = orchestrator.tool_outcomes_snapshot().await;
+        let stats = snapshot.get("proof_verification").expect("stats recorded");
+        assert_eq!(stats.executions, 1);
+        assert_eq!(stats.verification_successes, 0);
     }
 
     #[tokio::test]

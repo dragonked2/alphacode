@@ -178,3 +178,72 @@ done
 5. **Confirm**: Execute harmless command (id, whoami)
 6. **Escalate**: Reverse shell, file read, privesc
 7. **Report**: Chain SSTI to business impact for bounty
+
+## ENGINE FINGERPRINTING — ARITHMETIC PROBES
+
+`{{7*7}}` → `49` only proves *something* evaluated. Fingerprint with probes whose results differ per engine:
+
+```
+{{7*'7'}}      Jinja2 → 7777777 (string repeat) | Twig → 49 (numeric coercion)
+${7*7}         Freemarker / Velocity / EL
+#{7*7}         Pug / Mako / Ruby interpolation contexts
+<%= 7*7 %>     ERB / EJS
+{{7+7}} vs {{7*7}} — if * fails but + works, suspect expression-language sandbox (Spring EL, OGNL)
+${{7*7}}       Thymeleaf preprocessing syntax
+*{7*7}         Thymeleaf / Spring selection expressions
+```
+
+POLYGLOT — one shot across engines when you don't know the stack:
+
+```
+${{<%[%'"}}%\
+{{7*7}}${7*7}<%= 7*7 %>#{7*7}
+```
+
+A polyglot that errors tells you as much as one that evaluates: the exception class names the engine (`UndefinedError`, `TemplateSyntaxError`, `freemarker.template.TemplateException`, `Twig\Error\SyntaxError`, OGNL `ExpressionSyntaxException`). Harvest error pages deliberately — stack traces leak engine + version + template path.
+
+## ENGINE DIFFERENCES THAT CHANGE THE PAYLOAD
+
+- **Jinja2 (Python):** attribute access walks the object graph — `__class__`, `__mro__`, `__subclasses__`, `__globals__`. Autoescape does NOT stop SSTI; it escapes output, not evaluation.
+- **Twig (PHP):** sandboxed by design in many apps; escapes go through `_self.env`, registered filters/callbacks, or `{{ source() }}` / `{% include %}` file reads. Check which filters the app registered — custom filters are the usual hole.
+- **Freemarker (Java):** `?new()` builtins (`Execute`, `ObjectConstructor`, `JythonRuntime`) are the RCE path; hardened configs set `API_BUILTIN_ENABLED=false` and a restrictive class resolver — then fall back to error-based info leak and file read via `?api` on exposed beans.
+- **Velocity (Java):** `#set($x = $class.inspect("java.lang.Runtime"))` reflection chains; `$class.forName` is the pivot.
+- **ERB (Ruby):** `<%= %>` is raw Ruby — `<%= `id` %>`, `<%= File.read('/etc/passwd') %>`. If ERB evaluates, there is no sandbox to escape.
+- **Handlebars/Pug (Node):** no direct eval by default — RCE needs prototype pollution or helper gadgets; treat as blind/info-leak until a gadget is proven.
+
+## SANDBOX ESCAPE — CONCEPTS, NOT JUST PAYLOADS
+
+1. **Reach a god object:** config, request, self, lipsum — anything whose `__globals__` or class tree touches `os`/`subprocess`.
+2. **Climb, don't guess:** enumerate `__subclasses__()` and match by name (`subprocess.Popen`, `os._wrap_close`) instead of hardcoding an index — indexes shift between Python builds.
+3. **Filter bypass:** when `.`, `_`, `[` are blocked — `attr()` filter, `|attr("__cl""ass__")` string concat, request.args indirection (`{{ config.__class__ }}` → `{{ config|attr(request.args.a) }}`).
+4. **Encoding tricks:** unicode homoglyphs rarely work; hex/attr indirection and template-native string building (`~` in Twig/Jinja2) do.
+
+## WHERE SSTI HIDES
+
+- **Rendered later, not now:** display name, bio, invoice title, support-ticket subject — stored safely, evaluated when an admin panel, email, or PDF renders them. Probe profile fields with `{{7*7}}`, then view every surface that prints them.
+- **Email templates:** password-reset names, order confirmations, "personalized" marketing mail. Shopify/GitLab-class bugs lived here.
+- **PDF/report generators:** wkhtmltopdf and template-driven exports evaluate expressions the web UI escaped.
+- **Error pages and 404s** reflecting the path, **search "no results for X"** strings, **CMS page/preview builders**, **webhook payload templates**, **i18n/custom message formats**.
+
+## BLIND AND ERROR-BASED DETECTION
+
+No output reflected? Use time: Jinja2 `{{ ''.__class__.__mro__[1].__subclasses__() }}` errors vs a sleep via a proven gadget; Freemarker `${"x"?new()}` error differential. Boolean oracle: `{{ 7*7 == 49 }}` rendering true/false branches (different page length/status). Out-of-band: only after RCE is plausible — a DNS lookup from `id`-equivalent is proof enough; don't fetch payloads from the target.
+
+## FALSE-POSITIVE TRAPS
+
+- Client-side frameworks (Angular/Vue) evaluate `{{7*7}}` in the browser — that's CSTI, usually self-XSS severity, not server RCE. Check view-source: if the raw payload is in the HTML untouched, the server never evaluated it.
+- Math rendered by a calculator/markdown plugin is not template evaluation.
+- `49` appearing because the app echoes `7*7` into a JS expression — confirm with `{{7*'7'}}` semantics, not one marker.
+
+## PROOF DISCIPLINE
+
+Proof = one harmless arithmetic marker evaluated server-side, then `id`/`hostname` output only. No reverse shells, no file writes, no `/etc/passwd` beyond the first line needed to show read — and prefer `id`. Stop at command output; describe escalation in the report.
+
+## REPORTING CHECKLIST
+
+- [ ] Engine + version evidence (error class or fingerprint probe results)
+- [ ] Exact parameter/field and the surface where output renders (incl. delayed surfaces)
+- [ ] Minimal payload: arithmetic marker → `id` output, full request/response pair
+- [ ] Sandbox state: escaped or unsandboxed, and the escape path if used
+- [ ] Impact statement bounded to what was proven (RCE as which user)
+- [ ] No persistence, no shell, no data beyond proof
