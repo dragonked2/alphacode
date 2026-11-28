@@ -1643,8 +1643,12 @@ impl BugBountyOrchestrator {
     /// source because it is populated by `initialize()` (or restored on resume)
     /// and contains work that was planned and never executed.
     pub async fn coverage_dashboard(&self) -> CoverageDashboard {
-        let (subdomains, urls, tasks) =
-            tokio::join!(self.subdomains.read(), self.urls.read(), self.tasks.read(),);
+        let (subdomains, urls, tasks, services) = tokio::join!(
+            self.subdomains.read(),
+            self.urls.read(),
+            self.tasks.read(),
+            self.services.read(),
+        );
         let attempts = self.execution_coverage.read().await;
 
         let mut tracker = CoverageTracker::new();
@@ -1682,6 +1686,22 @@ impl BugBountyOrchestrator {
                     None
                 },
             });
+        }
+
+        // Technology coverage: for each discovered service, the classes
+        // actually attempted against hosts running it (matched by the
+        // attempt's target containing the service's host). TechCoverage
+        // had no writer before this; it is derived only from attempts
+        // that really ran, never from the plan alone.
+        {
+            let planned: Vec<String> = tasks.keys().cloned().collect();
+            for (host, service) in services.iter() {
+                for attempt in attempts.iter() {
+                    if attempt.target.contains(host.as_str()) {
+                        tracker.record_tech_attempt(service, &attempt.task_id, &planned);
+                    }
+                }
+            }
         }
 
         // The planned universe. `BTreeSet` keeps the dashboard deterministic so

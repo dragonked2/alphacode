@@ -139,6 +139,35 @@ impl CoverageTracker {
         }
     }
 
+    /// Record that an attack class was attempted against a technology.
+    ///
+    /// `TechCoverage` existed as a struct but had no writer anywhere in
+    /// the codebase — the map was structurally always empty, so any
+    /// tech-specific coverage claim in a report was fiction. The caller
+    /// supplies the class universe so `attack_classes_remaining` is
+    /// computed against the same planned graph as the rest of the
+    /// dashboard.
+    pub fn record_tech_attempt(&mut self, technology: &str, class: &str, universe: &[String]) {
+        let entry = self
+            .tech_coverage
+            .entry(technology.to_string())
+            .or_insert_with(|| TechCoverage {
+                technology: technology.to_string(),
+                attack_classes_attempted: Vec::new(),
+                attack_classes_remaining: universe.to_vec(),
+                relevant_cves_checked: Vec::new(),
+            });
+        if !entry.attack_classes_attempted.iter().any(|c| c == class) {
+            entry.attack_classes_attempted.push(class.to_string());
+            entry.attack_classes_attempted.sort();
+        }
+        entry.attack_classes_remaining = universe
+            .iter()
+            .filter(|c| !entry.attack_classes_attempted.contains(c))
+            .cloned()
+            .collect();
+    }
+
     /// Rebuild `endpoint_keys` from `test_results` (post-deserialize heal).
     fn rebuild_endpoint_keys(&mut self) {
         self.endpoint_keys.clear();
