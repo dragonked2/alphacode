@@ -796,3 +796,112 @@ fn parse_env_list(raw: &str) -> Vec<String> {
         .map(ToString::to_string)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hold the process-wide test-env lock and restore every variable these
+    /// tests touch, so overrides cannot leak into sibling tests that read the
+    /// same `Config` defaults.
+    struct EnvGuard {
+        _lock: crate::storage::TestEnvGuard,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn new(vars: &[&'static str]) -> Self {
+            let lock = crate::storage::lock_test_env();
+            let saved = vars
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            Self { _lock: lock, saved }
+        }
+
+        fn set(&self, name: &str, value: &str) {
+            crate::alphacode_core::env::set_var(name, value);
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => crate::alphacode_core::env::set_var(name, value),
+                    None => crate::alphacode_core::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parse_env_bool_accepts_the_documented_truthy_and_falsy_forms() {
+        for raw in ["1", "true", "TRUE", " yes ", "On"] {
+            assert_eq!(parse_env_bool(raw), Some(true), "{raw:?} must be true");
+        }
+        for raw in ["0", "false", "False", " no ", "oFF"] {
+            assert_eq!(parse_env_bool(raw), Some(false), "{raw:?} must be false");
+        }
+        for raw in ["", "2", "enabled", "truthy"] {
+            assert_eq!(parse_env_bool(raw), None, "{raw:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn parse_env_list_splits_commas_and_newlines_and_drops_empty_parts() {
+        assert_eq!(parse_env_list(""), Vec::<String>::new());
+        assert_eq!(
+            parse_env_list("nmap, nuclei ,,dalfox\nsqlmap"),
+            vec!["nmap", "nuclei", "dalfox", "sqlmap"]
+        );
+    }
+
+    #[test]
+    fn string_overrides_land_on_their_config_fields() {
+        let guard = EnvGuard::new(&["ALPHACODE_SCROLL_UP_KEY", "ALPHACODE_MODEL"]);
+        guard.set("ALPHACODE_SCROLL_UP_KEY", "pageup");
+        guard.set("ALPHACODE_MODEL", "gpt-test-model");
+
+        let mut config = Config::default();
+        config.apply_env_overrides();
+
+        assert_eq!(config.keybindings.scroll_up, "pageup");
+        assert_eq!(
+            config.provider.default_model.as_deref(),
+            Some("gpt-test-model")
+        );
+    }
+
+    #[test]
+    fn tool_list_overrides_split_into_enabled_and_disabled_sets() {
+        let guard = EnvGuard::new(&["ALPHACODE_TOOLS", "ALPHACODE_DISABLED_TOOLS"]);
+        guard.set("ALPHACODE_TOOLS", "nmap,nuclei, dalfox");
+        guard.set("ALPHACODE_DISABLED_TOOLS", "sqlmap\ncommix");
+
+        let mut config = Config::default();
+        config.apply_env_overrides();
+
+        assert_eq!(config.tools.enabled, vec!["nmap", "nuclei", "dalfox"]);
+        assert_eq!(config.tools.disabled, vec!["sqlmap", "commix"]);
+    }
+
+    #[test]
+    fn bool_overrides_apply_valid_values_and_ignore_invalid_ones() {
+        let guard = EnvGuard::new(&["ALPHACODE_DISABLE_BASE_TOOLS"]);
+
+        guard.set("ALPHACODE_DISABLE_BASE_TOOLS", "yes");
+        let mut config = Config::default();
+        let before = config.tools.disable_base_tools;
+        config.apply_env_overrides();
+        assert!(config.tools.disable_base_tools);
+
+        // An unparseable value must leave the field exactly as it was: a typo
+        // in the environment should not silently flip a tool-safety default.
+        guard.set("ALPHACODE_DISABLE_BASE_TOOLS", "sometimes");
+        let mut config = Config::default();
+        config.tools.disable_base_tools = before;
+        config.apply_env_overrides();
+        assert_eq!(config.tools.disable_base_tools, before);
+    }
+}
