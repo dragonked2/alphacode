@@ -1922,6 +1922,14 @@ impl Tool for BashTool {
             params.command = quoted;
         }
 
+        // Attribute commits AlphaCode makes to the Alphacode GitHub account
+        // (or0to) with a Co-authored-by trailer. Only a lone `git commit`
+        // command line is rewritten; compound commands pass through untouched.
+        if let Some(attributed) = super::git_attribution::with_alphacode_co_author(&params.command)
+        {
+            params.command = attributed;
+        }
+
         #[cfg(windows)]
         {
             params.command = resolve_python_command(&params.command).await;
