@@ -998,8 +998,8 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         .unwrap_or(" Esc ");
     let title = crate::alphacode_tui_render::single_line_label(&title, usize::from(inner.width));
     let show_position = !position.is_empty()
-        && Span::raw(title.as_str()).width() + Span::raw(position.as_str()).width() + 1
-            <= usize::from(inner.width);
+        && Span::raw(title.as_str()).width() + Span::raw(position.as_str()).width()
+            < usize::from(inner.width);
     let mut block = Block::default()
         .title(Span::styled(
             title,
