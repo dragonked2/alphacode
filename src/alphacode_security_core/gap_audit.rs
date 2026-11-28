@@ -207,27 +207,86 @@ impl GapAudit {
 
     /// Seed known retrospective gaps at map time, before any probe runs.
     pub fn plan_surface(&mut self, surface: &str) {
-        for (class, depth) in [
-            ("dangling_dns_takeover", StateDepth::Stateless),
-            ("oauth_social_login", StateDepth::MultiActor),
-            ("two_account_idor_a_to_b", StateDepth::MultiActor),
-            ("two_account_idor_b_to_a", StateDepth::MultiActor),
-            ("account_linking_email_collision", StateDepth::MultiActor),
-            ("monetary_toctou", StateDepth::Lifecycle),
-            ("internal_sso_hosts", StateDepth::Authenticated),
-            ("secondary_host_routes", StateDepth::Stateless),
-            ("encryption_fail_open", StateDepth::Lifecycle),
-            ("mfa_session_revocation", StateDepth::Lifecycle),
-            ("one_time_replay_ordering_window", StateDepth::Lifecycle),
+        // Per-class impact and oracle strength. Seeding every cell with
+        // `OracleStrength::None` made `gaps()` compute priority 0.0 for the
+        // entire retrospective list, so the highest-value known gaps sorted
+        // arbitrarily and were indistinguishable from noise.
+        for (class, depth, impact, oracle) in [
+            (
+                "dangling_dns_takeover",
+                StateDepth::Stateless,
+                ImpactTier::Serious,
+                OracleStrength::Direct,
+            ),
+            (
+                "oauth_social_login",
+                StateDepth::MultiActor,
+                ImpactTier::Severe,
+                OracleStrength::StateReadback,
+            ),
+            (
+                "two_account_idor_a_to_b",
+                StateDepth::MultiActor,
+                ImpactTier::Severe,
+                OracleStrength::Direct,
+            ),
+            (
+                "two_account_idor_b_to_a",
+                StateDepth::MultiActor,
+                ImpactTier::Severe,
+                OracleStrength::Direct,
+            ),
+            (
+                "account_linking_email_collision",
+                StateDepth::MultiActor,
+                ImpactTier::Severe,
+                OracleStrength::StateReadback,
+            ),
+            (
+                "monetary_toctou",
+                StateDepth::Lifecycle,
+                ImpactTier::Critical,
+                OracleStrength::StateReadback,
+            ),
+            (
+                "internal_sso_hosts",
+                StateDepth::Authenticated,
+                ImpactTier::Serious,
+                OracleStrength::Direct,
+            ),
+            (
+                "secondary_host_routes",
+                StateDepth::Stateless,
+                ImpactTier::Limited,
+                OracleStrength::Direct,
+            ),
+            (
+                "encryption_fail_open",
+                StateDepth::Lifecycle,
+                ImpactTier::Severe,
+                OracleStrength::StateReadback,
+            ),
+            (
+                "mfa_session_revocation",
+                StateDepth::Lifecycle,
+                ImpactTier::Severe,
+                OracleStrength::StateReadback,
+            ),
+            (
+                "one_time_replay_ordering_window",
+                StateDepth::Lifecycle,
+                ImpactTier::Serious,
+                OracleStrength::SideChannel,
+            ),
         ] {
             if self.get(surface, class).is_none() {
                 self.insert(AuditCell::new(
                     surface,
                     class,
                     CellState::Unreached,
-                    ImpactTier::Serious,
+                    impact,
                     depth,
-                    OracleStrength::None,
+                    oracle,
                 ));
             }
         }
@@ -245,13 +304,19 @@ impl GapAudit {
         self.surfaces.insert(cell.surface.clone());
         self.classes.insert(cell.class.clone());
         let key = cell.key();
-        // A later clean read cannot erase an observed security failure.
-        if self
-            .cells
-            .get(&key)
-            .is_some_and(|existing| existing.state == CellState::TestedFails)
-            && cell.state != CellState::TestedFails
-        {
+        // A later clean read cannot erase an observed security failure, and
+        // a non-test (unreached / inspected / invalid) can never downgrade a
+        // cell that was actually exercised, in either direction: an invalid
+        // retry says nothing about the target, so it must not erase a
+        // `TestedHolds` any more than a clean read erases a `TestedFails`.
+        if self.cells.get(&key).is_some_and(|existing| {
+            existing.state == CellState::TestedFails && cell.state != CellState::TestedFails
+        }) {
+            return self;
+        }
+        if self.cells.get(&key).is_some_and(|existing| {
+            existing.state.counts_as_coverage() && !cell.state.counts_as_coverage()
+        }) {
             return self;
         }
         self.cells.insert(key, cell);
@@ -290,13 +355,14 @@ impl GapAudit {
 
     /// Emit every outstanding planned cell, without truncating the audit.
     pub fn to_markdown(&self) -> String {
+        let gaps = self.gaps();
         let mut out = String::from("# Coverage gaps\n\n");
-        for gap in self.gaps() {
+        for gap in &gaps {
             out.push_str(&format!("- {}\n", gap.disclosure));
         }
         if self.cells.is_empty() {
             out.push_str("No coverage matrix has been planned; coverage is unknown.\n");
-        } else if self.gaps().is_empty() {
+        } else if gaps.is_empty() {
             out.push_str("All planned cells were exercised.\n");
         }
         out
@@ -349,8 +415,22 @@ impl GapAudit {
             .filter(|c| c.state.is_gap())
             .map(|c| {
                 let needs_setup = matches!(c.depth, StateDepth::MultiActor | StateDepth::Lifecycle);
-                let priority =
-                    c.impact.base() * c.depth.front_load_bonus() * c.oracle.factor().max(0.0);
+                // Expected value per unit cost, mirroring `effort_planner`:
+                // without the denominator a deep lifecycle gap always beat a
+                // cheap direct one regardless of price, and a known blocker
+                // did not depress priority at all.
+                let setup_cost = match c.depth {
+                    StateDepth::Stateless => 1.0,
+                    StateDepth::Authenticated => 2.0,
+                    StateDepth::MultiActor => 3.0,
+                    StateDepth::Lifecycle => 4.0,
+                };
+                let mut priority =
+                    c.impact.base() * c.depth.front_load_bonus() * c.oracle.factor().max(0.0)
+                        / setup_cost;
+                if c.blocker.is_some() {
+                    priority *= 0.5;
+                }
                 Gap {
                     surface: c.surface.clone(),
                     class: c.class.clone(),

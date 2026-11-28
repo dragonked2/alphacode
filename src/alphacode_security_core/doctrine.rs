@@ -109,6 +109,20 @@ impl Doctrine {
                 ),
             },
             Axiom {
+                id: Cow::Borrowed("A11"),
+                statement: Cow::Borrowed("Duplicates earn nothing."),
+                rationale: Cow::Borrowed(
+                    "Check the program's known issues, exclusions and disclosed                      reports before investing proof effort; a known duplicate is                      parked, not polished.",
+                ),
+            },
+            Axiom {
+                id: Cow::Borrowed("A12"),
+                statement: Cow::Borrowed("Coverage is per-actor."),
+                rationale: Cow::Borrowed(
+                    "A class exercised only as its owner is not authorization                      coverage; BOLA, BFLA and tenant cells are closed only from                      the second identity's point of view.",
+                ),
+            },
+            Axiom {
                 id: Cow::Borrowed("A10"),
                 statement: Cow::Borrowed("A gap found at the end is a failure at the start."),
                 rationale: Cow::Borrowed(
@@ -146,11 +160,13 @@ mod tests {
     #[test]
     fn doctrine_has_ten_unique_ordered_axioms() {
         let d = Doctrine::elite();
-        assert_eq!(d.axioms.len(), 10);
+        assert_eq!(d.axioms.len(), 12);
         let ids: std::collections::HashSet<_> = d.axioms.iter().map(|a| a.id.as_ref()).collect();
-        assert_eq!(ids.len(), 10);
+        assert_eq!(ids.len(), 12);
         assert_eq!(d.axioms[0].id, "A1");
         assert_eq!(d.axioms[9].id, "A10");
+        assert_eq!(d.axioms[10].id, "A11");
+        assert_eq!(d.axioms[11].id, "A12");
     }
 
     #[test]
@@ -164,7 +180,7 @@ mod tests {
     #[test]
     fn prompt_block_lists_all_axioms() {
         let prompt = Doctrine::elite().to_prompt();
-        for n in 1..=10 {
+        for n in 1..=12 {
             assert!(prompt.contains(&format!("A{n} —")), "missing A{n}");
         }
     }

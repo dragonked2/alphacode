@@ -532,6 +532,31 @@ fn cap_unique(items: &[&String], cap: usize) -> Vec<String> {
     out
 }
 
+/// Rank key for probe seeds: URLs carrying query parameters are where
+/// reflected/stored injection probes pay off, so they go first; then
+/// URLs with an id-shaped final segment; then everything else. Stable,
+/// so equal-ranked seeds keep discovery order.
+fn seed_rank(url: &str) -> u8 {
+    if url.contains('?') && url.contains('=') {
+        0
+    } else if url
+        .rsplit('/')
+        .next()
+        .is_some_and(|seg| !seg.is_empty() && seg.bytes().any(|b| b.is_ascii_digit()))
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// `cap_strings` with signal-ranked ordering (see `seed_rank`).
+fn cap_strings_ranked(items: Vec<String>, cap: usize) -> Vec<String> {
+    let mut items = items;
+    items.sort_by_key(|url| seed_rank(url));
+    cap_strings(items, cap)
+}
+
 /// Odd but common shape: most of these seeds passed as `Vec<String>`.
 fn cap_strings(items: Vec<String>, cap: usize) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -796,7 +821,7 @@ async fn build_tool_inputs(
             } else {
                 vec![root.clone()]
             };
-            let inputs = cap_strings(base, XSS_SEED_CAP)
+            let inputs = cap_strings_ranked(base, XSS_SEED_CAP)
                 .into_iter()
                 .map(|url| {
                     let mut call = serde_json::json!({ "url": url });

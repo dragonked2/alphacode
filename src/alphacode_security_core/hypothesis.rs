@@ -84,6 +84,10 @@ pub enum HypothesisStatus {
     Supported,
     Refuted,
     InsufficientData,
+    /// Parked under Doctrine A5 ("park, don't roam"): bounded attempts
+    /// produced no discriminating signal. The hypothesis is retained with a
+    /// reopen condition, not deleted and not refuted.
+    Parked,
 }
 
 impl HypothesisStatus {
@@ -95,6 +99,7 @@ impl HypothesisStatus {
             Self::Supported => Cow::Borrowed("supported"),
             Self::Refuted => Cow::Borrowed("refuted"),
             Self::InsufficientData => Cow::Borrowed("insufficient_data"),
+            Self::Parked => Cow::Borrowed("parked"),
         }
     }
 }
@@ -363,11 +368,42 @@ impl Hypothesis {
         self.kill_condition.as_deref()
     }
 
+    /// Refute this hypothesis with a discriminating control observation.
+    ///
+    /// This is the *only* supported way to populate `kill_condition`:
+    /// negative probes and tool failures must never call it (absence is not
+    /// refutation). `observation` must state what the control did that the
+    /// prediction said it could not.
+    pub fn refute_via_control(&mut self, observation: impl Into<String>) {
+        self.kill_condition = Some(observation.into());
+        self.status = HypothesisStatus::Refuted;
+    }
+
+    /// Park this hypothesis under Doctrine A5 with the condition that would
+    /// reopen it (a new fixture, a changed surface, a fresh signal). Parked
+    /// hypotheses are excluded from urgency ranking but never deleted.
+    pub fn park(&mut self, reopen_condition: impl Into<String>) {
+        self.reopen_condition = Some(reopen_condition.into());
+        self.status = HypothesisStatus::Parked;
+    }
+
+    /// Reopen a parked hypothesis for testing.
+    pub fn unpark(&mut self) {
+        if self.status == HypothesisStatus::Parked {
+            self.status = HypothesisStatus::Proposed;
+            self.reopen_condition = None;
+        }
+    }
+
     /// Whether the caller should change a dimension rather than repeat the
     /// same probe. True once equivalent negatives have stacked up without a
     /// discriminating control killing the claim.
     pub fn needs_dimension_change(&self) -> bool {
-        self.equivalent_negative_count > 0 && self.kill_condition.is_none()
+        // "Stacked up" means more than one: a single negative is noise (a
+        // dead session or a broken oracle produces one trivially), so the
+        // dimension-change instruction starts at two equivalent negatives
+        // and reassessment follows at three.
+        self.equivalent_negative_count >= 2 && self.kill_condition.is_none()
     }
 
     /// Repeated absence is a reason to reassess prerequisites, not to refute.

@@ -1572,6 +1572,7 @@ impl BugBountyOrchestrator {
                 result,
                 confidence: if attempt.is_partial() { 0.0 } else { 0.8 },
                 agent: None,
+                actor: None,
                 skill_used: Some(attempt.tool.clone()),
                 timestamp: String::new(),
                 notes: if attempt.is_partial() {
@@ -1611,7 +1612,17 @@ impl BugBountyOrchestrator {
             })
             .cloned()
             .collect();
-        ready.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        // Priority (the hand-set phase order) stays primary. Within a
+        // band, shortest estimated duration first: more tasks complete
+        // per wave, so state-producing results land sooner for the tasks
+        // that depend on them, and a long task cannot head-of-line block
+        // a band of quick wins. Id is the final deterministic tiebreak.
+        ready.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.estimated_duration.cmp(&b.estimated_duration))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         ready
     }
 

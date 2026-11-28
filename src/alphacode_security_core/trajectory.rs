@@ -116,13 +116,10 @@ impl DecisionCache {
     pub fn state_key(features: &[&str]) -> String {
         let mut sorted: Vec<&str> = features.to_vec();
         sorted.sort_unstable();
-        format!("{:016x}", {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            sorted.hash(&mut h);
-            h.finish()
-        })
+        // Deterministic across restarts (see `learning::stable_hash64`):
+        // a randomly-keyed hasher made every persisted cache entry
+        // unfindable after a resume.
+        format!("{:016x}", super::learning::stable_hash64(&sorted))
     }
 
     pub fn get(&self, state_key: &str, evidence_version: u64) -> Option<&CachedDecision> {

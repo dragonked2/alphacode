@@ -12,6 +12,7 @@ pub mod coverage;
 pub mod dedup;
 pub mod dns_watch;
 pub mod doctrine;
+pub mod duplicate_risk;
 pub mod effort_planner;
 pub mod engagement;
 pub mod evidence;
@@ -86,6 +87,7 @@ pub use dedup::{
     SecurityInvariant, VulnerableOperation,
 };
 pub use doctrine::{Axiom, Doctrine};
+pub use duplicate_risk::{CandidateFinding, DuplicateRisk, KnownReport, duplicate_risk};
 pub use evidence::{
     Evidence, EvidenceData, EvidenceItem, EvidenceKind, EvidenceMetadata, ReproductionStep,
 };

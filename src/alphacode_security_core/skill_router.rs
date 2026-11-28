@@ -79,10 +79,133 @@ pub struct SkillRoute {
     pub confidence: f64,
 }
 
+/// Canonical bundled-skill key for a router-internal skill id.
+///
+/// The router's generators historically emitted descriptive ids (`ssrf`,
+/// `xss`, `api-security`, `bypass-clte_smuggle`, ...) that do not exist in
+/// the bundled corpus, so `skills_to_load` named skills the registry could
+/// never resolve and the methodology was silently never loaded. This maps
+/// every id that has a bundled equivalent to the canonical key used by
+/// `bundled_skills.json` (a top-level skill name or a `bugbounty` reference
+/// key). Ids with no bundled equivalent (language/framework deep-dives a
+/// user may install themselves) pass through unchanged.
+pub fn canonical_skill_id(id: &str) -> &str {
+    match id {
+        // Core hunt classes -> hunt-* reference keys
+        "xss" | "dom-xss" | "dom-clobbering" | "post-message" => "hunt-xss",
+        "sqli" | "sql-injection" | "ldap-injection" | "ldap-security" => "hunt-sqli",
+        "nosqli" | "nosql-injection" | "nosql-security" => "hunt-nosql",
+        "ssrf" => "hunt-ssrf",
+        "idor" | "cross-tenant-access" | "missing-authorization" | "broken-access-control" => {
+            "hunt-idor"
+        }
+        "ssti" => "hunt-ssti",
+        "xxe" => "hunt-xxe",
+        "lfi" | "symlink-attack" => "hunt-path-traversal",
+        "csrf" => "hunt-csrf",
+        "cors" => "hunt-cors",
+        "open-redirect" => "hunt-open-redirect",
+        "authentication-analysis" | "session-analysis" => "hunt-auth-bypass",
+        "mfa-analysis" | "mfa-bypass" => "hunt-mfa",
+        "bfla"
+        | "privilege-escalation"
+        | "mass-assignment"
+        | "input-validation"
+        | "api-abuse"
+        | "api-security"
+        | "api-discovery"
+        | "rate-limit-bypass"
+        | "pagination-abuse"
+        | "soap-security"
+        | "json-rpc-security" => "hunt-api",
+        "race-condition" => "hunt-race",
+        "business-logic" | "payment-manipulation" => "hunt-business-logic",
+        "workflow-bypass" => "cross-feature-workflows",
+        "file-upload" => "hunt-upload",
+        "deserialization" | "python-deserialization" | "java-deserialization" => {
+            "hunt-deserialization"
+        }
+        "clickjacking" | "host-header-injection" | "header-spoofing" => "hunt-headers",
+        "source-leak-analysis" | "secret-analysis" | "hardcoded-credentials" => "hunt-apikey-leak",
+        "technology-fingerprinting" | "passive-recon" => "recon",
+        "prototype-pollution" => "hunt-prototype-pollution",
+        "graphql" | "graphql-introspection" | "graphql-batch-attack" => "hunt-graphql",
+        "jwt-analysis" | "jwt-attack" => "hunt-jwt",
+        "websocket" | "websocket-hijacking" => "hunt-websocket",
+        "subdomain-takeover" => "hunt-subdomain-takeover",
+        "cache-poisoning" | "cdn-cache-abuse" | "web-cache-deception" | "cache-security" => {
+            "hunt-cache-poisoning"
+        }
+        "http-smuggling" => "hunt-desync",
+        "oauth-analysis" | "oauth-misconfiguration" => "hunt-oauth",
+        "saml-analysis" | "saml-injection" => "hunt-saml-sso",
+        "http-response-splitting" | "email-header-injection" => "hunt-crlf",
+        "password-reset-poisoning" => "hunt-account-recovery",
+        "buffer-overflow" | "integer-overflow" | "format-string" | "use-after-free"
+        | "double-free" => "hunt-memory",
+        "vulnerable-components" => "supply-chain",
+        "insufficient-logging" | "insufficient-monitoring" => "findings-lifecycle",
+        "grpc" | "grpc-reflection" => "hunt-realtime",
+        "spa-analysis"
+        | "bundler-analysis"
+        | "source-map-leak"
+        | "pwa-security"
+        | "javascript-analysis" => "recon-js",
+        "command-injection"
+        | "crypto-analysis"
+        | "esi-injection"
+        | "unicode-normalization"
+        | "filter-bypass"
+        | "encoding-bypass"
+        | "waf-bypass"
+        | "windows-auth-security" => "advanced-techniques",
+        "kubernetes"
+        | "kubernetes-rbac"
+        | "kubernetes-escape"
+        | "containers"
+        | "container-escape"
+        | "serverless"
+        | "serverless-security"
+        | "web-server-security"
+        | "search-engine-security"
+        | "message-queue-security"
+        | "database-security" => "network-cloud-triage",
+        "cloud" | "cloud-misconfiguration" | "cloud-metadata-ssrf" | "iac-security" => {
+            "cloud-config"
+        }
+        "webauthn" | "passkey" | "passkeys" | "fido" | "fido2" => "hunt-passkeys",
+        "nextjs" => "hunt-nextjs",
+        "mobile-security" | "mobile-api" => "hunt-mobile-api",
+        // Per-technique bypass ids -> the skill that teaches the family
+        "bypass-clte_smuggle" | "bypass-tete_obfuscation" | "bypass-h2_downgrade_desync" => {
+            "hunt-desync"
+        }
+        "bypass-cache_deception" | "bypass-cache_poisoning_unkeyed" => "hunt-cache-poisoning",
+        "bypass-jwt_alg_confusion" => "hunt-jwt",
+        "bypass-graphql_alias_batch" => "hunt-graphql",
+        "bypass-ssrf_redirect_relay" => "hunt-ssrf-advanced",
+        other if other.starts_with("bypass-") => "advanced-techniques",
+        other => other,
+    }
+}
+
 /// Routes skills based on live target analysis.
 pub struct SkillRouter;
 
 impl SkillRouter {
+    /// Map router-internal ids to canonical bundled keys, preserving order
+    /// and dropping duplicates created by the mapping.
+    pub fn canonicalize(ids: Vec<String>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let canonical = canonical_skill_id(&id).to_string();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+        out
+    }
+
     /// Recognize stack names without matching words such as "nextcloud".
     pub(crate) fn is_nodejs_stack(text: &str) -> bool {
         let lower = text.to_ascii_lowercase();
@@ -164,7 +287,7 @@ impl SkillRouter {
 
         // Endpoint-based routing
         let has_auth_endpoints = scope.discovered_endpoints.iter().any(|e| e.requires_auth);
-        if has_auth_endpoints && !selected.contains(&"authentication-analysis".to_string()) {
+        if has_auth_endpoints && !selected.contains(&"hunt-auth-bypass".to_string()) {
             selected.push("authentication-analysis".to_string());
             rationale_parts.push("Authenticated endpoints discovered".to_string());
         }
@@ -218,7 +341,7 @@ impl SkillRouter {
         };
 
         SkillRoute {
-            skills: selected,
+            skills: Self::canonicalize(selected),
             rationale: rationale_parts.join("; "),
             confidence,
         }
@@ -368,6 +491,20 @@ impl SkillRouter {
         }
         if lower.contains("mfa") || lower.contains("2fa") || lower.contains("totp") {
             skills.push("mfa-bypass".to_string());
+        }
+
+        // Modern identity & framework surfaces (2025-26 bounty programs)
+        if lower.contains("webauthn") || lower.contains("passkey") || lower.contains("fido") {
+            skills.push("webauthn".to_string());
+        }
+        if is_nextjs {
+            skills.push("nextjs".to_string());
+        }
+        if lower.contains("scim") {
+            skills.push("saml-analysis".to_string());
+        }
+        if lower.contains("android") || lower.contains("ios") || has_token("mobile") {
+            skills.push("mobile-security".to_string());
         }
 
         // Infrastructure skills
@@ -696,7 +833,7 @@ mod tests {
             "test-target".into(),
         );
         let route = SkillRouter::route(&scope, None);
-        assert!(route.skills.contains(&"passive-recon".to_string()));
+        assert!(route.skills.contains(&"recon".to_string()));
     }
 
     #[test]
@@ -751,7 +888,7 @@ mod tests {
             "input reflected".into(),
         );
         let route = SkillRouter::route(&scope, Some(&h));
-        assert!(route.skills.contains(&"xss".to_string()));
+        assert!(route.skills.contains(&"hunt-xss".to_string()));
     }
 
     #[test]
@@ -773,12 +910,8 @@ mod tests {
             ..Default::default()
         });
         let route = SkillRouter::route(&scope, None);
-        assert!(route.skills.contains(&"api-discovery".to_string()));
-        assert!(
-            route
-                .skills
-                .contains(&"authentication-analysis".to_string())
-        );
+        assert!(route.skills.contains(&"hunt-api".to_string()));
+        assert!(route.skills.contains(&"hunt-auth-bypass".to_string()));
     }
 
     #[test]
@@ -836,7 +969,7 @@ mod tests {
             assert_eq!(
                 SkillRouter::route(&scope, None)
                     .skills
-                    .contains(&"api-discovery".to_string()),
+                    .contains(&"hunt-api".to_string()),
                 expected,
                 "{path}"
             );
@@ -881,5 +1014,163 @@ mod tests {
         }
         let skills = SkillRouter::skills_for_technology("react");
         assert!(!skills.contains(&"web3-security-research".to_string()));
+    }
+
+    #[test]
+    fn canonical_skill_ids_resolve_to_bundled_keys() {
+        // Every id the generators emit for a class with a bundled skill must
+        // canonicalize to a key that exists in bundled_skills.json (top-level
+        // names + bugbounty reference keys). This list mirrors the manifest;
+        // skill.rs asserts the same keys are embedded.
+        const BUNDLED_KEYS: &[&str] = &[
+            "bugbounty",
+            "recon",
+            "recon-js",
+            "recon-deep",
+            "hunt-xss",
+            "hunt-sqli",
+            "hunt-nosql",
+            "hunt-ssrf",
+            "hunt-ssrf-advanced",
+            "hunt-idor",
+            "hunt-ssti",
+            "hunt-xxe",
+            "hunt-path-traversal",
+            "hunt-csrf",
+            "hunt-cors",
+            "hunt-open-redirect",
+            "hunt-auth-bypass",
+            "hunt-mfa",
+            "hunt-api",
+            "hunt-race",
+            "hunt-business-logic",
+            "cross-feature-workflows",
+            "hunt-upload",
+            "hunt-deserialization",
+            "hunt-headers",
+            "hunt-apikey-leak",
+            "hunt-prototype-pollution",
+            "hunt-graphql",
+            "hunt-jwt",
+            "hunt-websocket",
+            "hunt-subdomain-takeover",
+            "hunt-cache-poisoning",
+            "hunt-desync",
+            "hunt-oauth",
+            "hunt-saml-sso",
+            "hunt-crlf",
+            "hunt-account-recovery",
+            "hunt-memory",
+            "supply-chain",
+            "findings-lifecycle",
+            "hunt-realtime",
+            "advanced-techniques",
+            "network-cloud-triage",
+            "cloud-config",
+            "hunt-passkeys",
+            "hunt-nextjs",
+            "hunt-mobile-api",
+            "nodejs-security",
+            "web3-security-research",
+            "web3-audit",
+            "ctf",
+            "hunt-otp",
+            "hunt-storage",
+            "hunt-cspt",
+            "llm-redteam",
+            "llm-injection",
+            "severity-engine",
+            "report",
+            "scope",
+            "runbook",
+            "orchestrate",
+            "tool-doctor",
+            "evidence-locker",
+            "knowledge-broker",
+            "hunting-intelligence",
+            "investigation-control",
+            "experiment-design",
+            "researcher-reasoning",
+            "reasoning-cases",
+            "current-research",
+            "real-world-validation",
+            "manual-blackbox",
+            "control-verification",
+            "chain-reasoning",
+            "credential-attack",
+            "client-reverse",
+            "security-arsenal",
+            "pentest-ops",
+            "redteam-ops",
+            "modern-2026-surfaces",
+            "writeup-corpus",
+            "hunt-deserialization",
+        ];
+        for class in [
+            VulnerabilityClass::Xss,
+            VulnerabilityClass::SqlInjection,
+            VulnerabilityClass::NoSqlInjection,
+            VulnerabilityClass::Ssrf,
+            VulnerabilityClass::IdorBola,
+            VulnerabilityClass::Ssti,
+            VulnerabilityClass::Xxe,
+            VulnerabilityClass::PathTraversal,
+            VulnerabilityClass::Csrf,
+            VulnerabilityClass::CorsMisconfiguration,
+            VulnerabilityClass::OpenRedirect,
+            VulnerabilityClass::MfaBypass,
+            VulnerabilityClass::RaceCondition,
+            VulnerabilityClass::BusinessLogicFlaw,
+            VulnerabilityClass::FileUpload,
+            VulnerabilityClass::InsecureDeserialization,
+            VulnerabilityClass::GraphQlInjection,
+            VulnerabilityClass::JwtAttack,
+            VulnerabilityClass::WebsocketHijacking,
+            VulnerabilityClass::SubdomainTakeover,
+            VulnerabilityClass::CachePoisoning,
+            VulnerabilityClass::HttpRequestSmuggling,
+            VulnerabilityClass::OAuthMisconfiguration,
+            VulnerabilityClass::SamlInjection,
+            VulnerabilityClass::PasswordResetPoisoning,
+            VulnerabilityClass::BufferOverflow,
+            VulnerabilityClass::PrototypePollution,
+        ] {
+            for id in SkillRouter::skills_for_vuln_class(&class) {
+                let canonical = canonical_skill_id(&id);
+                assert!(
+                    BUNDLED_KEYS.contains(&canonical),
+                    "class {class:?} emits '{id}' -> '{canonical}', not a bundled key"
+                );
+            }
+        }
+        for bypass in [
+            "bypass-clte_smuggle",
+            "bypass-cache_deception",
+            "bypass-jwt_alg_confusion",
+            "bypass-spoof_url_rewrite",
+        ] {
+            assert!(
+                BUNDLED_KEYS.contains(&canonical_skill_id(bypass)),
+                "{bypass}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_emits_only_canonical_ids_for_known_classes() {
+        let scope = LiveScope::new(
+            super::super::scope::EngagementMode::BugBounty,
+            "test-target".into(),
+        );
+        let h = Hypothesis::new(
+            "h2".into(),
+            "SSRF via webhook".into(),
+            VulnerabilityClass::Ssrf,
+            "/webhook".into(),
+            "server fetches attacker URL".into(),
+        );
+        let route = SkillRouter::route(&scope, Some(&h));
+        assert!(route.skills.contains(&"hunt-ssrf".to_string()));
+        assert!(!route.skills.contains(&"ssrf".to_string()));
     }
 }

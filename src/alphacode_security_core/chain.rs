@@ -672,6 +672,12 @@ pub struct ChainLink {
     pub role: String,
     pub order: u32,
     pub required_state: Option<String>,
+    /// The state this step leaves behind (e.g. "session of tenant B",
+    /// "stored payload in admin view"). A later link's `required_state`
+    /// must match an earlier link's `produces_state` for the chain to
+    /// count as fully validated: declared dependencies are not hand-offs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub produces_state: Option<String>,
     pub dependency_satisfied: bool,
     #[serde(default)]
     pub severity: Severity,
@@ -1074,14 +1080,25 @@ impl AttackChain {
             return;
         }
 
+        // Hand-off check: every later link's required state must be
+        // produced, verbatim (case-insensitive), by an EARLIER link.
+        // A required state nobody produces is a story, not a chain.
+        let handoffs_ok = self.links.iter().enumerate().skip(1).all(|(idx, link)| {
+            link.required_state
+                .as_ref()
+                .filter(|state| !state.trim().is_empty())
+                .is_some_and(|required| {
+                    self.links[..idx].iter().any(|earlier| {
+                        earlier.produces_state.as_ref().is_some_and(|produced| {
+                            produced.trim().eq_ignore_ascii_case(required.trim())
+                        })
+                    })
+                })
+        });
         if self.all_dependencies_satisfied()
             && self.evidence.iter().any(|e| !e.trim().is_empty())
             && !self.combined_impact.trim().is_empty()
-            && self.links.iter().skip(1).all(|link| {
-                link.required_state
-                    .as_ref()
-                    .is_some_and(|state| !state.trim().is_empty())
-            })
+            && handoffs_ok
         {
             self.status = ChainStatus::FullyValidated;
         } else {
@@ -1106,6 +1123,19 @@ impl AttackChain {
         // Combining findings is not evidence of increased impact. Use a
         // conservative baseline; a higher rating needs an assessed end effect.
         self.severity = max_severity;
+        // The one sanctioned escalation: a FULLY validated chain whose
+        // assessed combined impact is written down earns one band above
+        // its strongest link — the end effect, not the combination, is
+        // what is being rated. Partial chains never escalate.
+        if self.status == ChainStatus::FullyValidated && !self.combined_impact.trim().is_empty() {
+            self.severity = match self.severity {
+                Severity::Info => Severity::Low,
+                Severity::Low => Severity::Medium,
+                Severity::Medium => Severity::High,
+                Severity::High => Severity::Critical,
+                Severity::Critical => Severity::Critical,
+            };
+        }
     }
 }
 
@@ -1141,6 +1171,7 @@ mod tests {
             role: format!("step{order}"),
             order,
             required_state: None,
+            produces_state: None,
             dependency_satisfied: satisfied,
             severity,
         }
@@ -1171,7 +1202,9 @@ mod tests {
     #[test]
     fn chain_validated_with_two_satisfied_links() {
         let mut chain = AttackChain::new("c1".to_string(), "Chain".to_string(), "desc".to_string());
-        chain.add_link(link("f1", 1, Severity::Medium, true));
+        let mut first = link("f1", 1, Severity::Medium, true);
+        first.produces_state = Some("f1 completed".to_string());
+        chain.add_link(first);
         let mut second = link("f2", 2, Severity::High, true);
         second.required_state = Some("f1 completed".to_string());
         chain.add_link(second);
@@ -1192,6 +1225,39 @@ mod tests {
         chain.add_link(second);
         chain.validate_chain();
         assert_eq!(chain.status, ChainStatus::PartiallyValidated);
+    }
+
+    #[test]
+    fn chain_with_unproduced_required_state_is_not_fully_validated() {
+        let mut chain = AttackChain::new("c1".to_string(), "Chain".to_string(), "desc".to_string());
+        chain.add_link(link("f1", 1, Severity::Medium, true));
+        let mut second = link("f2", 2, Severity::High, true);
+        // Required, satisfied, evidenced — but no earlier link PRODUCES it.
+        second.required_state = Some("admin session".to_string());
+        chain.add_link(second);
+        chain
+            .evidence
+            .push("artifacts/chain-reproduction.txt".to_string());
+        chain.combined_impact = "Cross-tenant read".to_string();
+        chain.validate_chain();
+        assert_eq!(chain.status, ChainStatus::PartiallyValidated);
+    }
+
+    #[test]
+    fn fully_validated_chain_escalates_one_band() {
+        let mut chain = AttackChain::new("c1".to_string(), "Chain".to_string(), "desc".to_string());
+        let mut first = link("f1", 1, Severity::Medium, true);
+        first.produces_state = Some("stored payload".to_string());
+        chain.add_link(first);
+        let mut second = link("f2", 2, Severity::Medium, true);
+        second.required_state = Some("stored payload".to_string());
+        chain.add_link(second);
+        chain.evidence.push("artifacts/proof.txt".to_string());
+        chain.combined_impact = "Admin account takeover".to_string();
+        chain.validate_chain();
+        assert_eq!(chain.status, ChainStatus::FullyValidated);
+        chain.calculate_combined_severity();
+        assert_eq!(chain.severity, Severity::High);
     }
 
     #[test]

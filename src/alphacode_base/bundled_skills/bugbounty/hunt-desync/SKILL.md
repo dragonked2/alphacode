@@ -214,3 +214,23 @@ scope permission. A pre-auth desync is one of the few bug classes where
 ---
 
 **References:** PortSwigger Research, James Kettle's HTTP Desync presentations, HackerOne reports, OWASP HTTP Request Smuggling
+
+## HTTP/2-SPECIFIC ATTACKS (beyond H2.CL / H2.TE translation)
+
+Modern edges terminate HTTP/2 and translate to HTTP/1.1 backends; the translation is the desync surface, and HTTP/2 also brings its own request shapes that have no HTTP/1.1 equivalent.
+
+### Pseudo-header & translation confusion
+- `:path` containing spaces, CRLF-encoded sequences, or absolute URLs the edge normalizes differently from the origin — the origin routes/authorizes a different path than the edge logged.
+- Duplicate or conflicting pseudo-headers (`:method` in HEADERS + CONTINUATION), and header names with uppercase/whitespace that H2 forbids but a translating edge passes through mangled.
+- `Content-Length` in H2 is advisory; a translating edge that *generates* CL from DATA frames vs one that forwards a client-supplied CL creates the classic H2.CL gap — test both directions with a body the backend reads as a second request.
+
+### CONTINUATION & frame-level floods (availability — lab/program-permitting only)
+- CONTINUATION flood: HEADERS followed by an unbounded stream of CONTINUATION frames without END_HEADERS forces the server to buffer/parse indefinitely (CVE-2024-27316 family). One bounded demonstration request against your own test path, measured server-side latency — never a sustained flood against a program target unless the program explicitly allows DoS testing.
+- Rapid Reset (CVE-2023-44487) and MadeYouReset (CVE-2025-8671): many streams opened and immediately RST_STREAM-ed force backend request allocation without client cost. Most bounty programs exclude pure DoS — check policy first; the *reportable* variant is when reset streams still trigger backend work that mutates state (request was processed before the reset landed = a smuggled side effect, not just load).
+
+### H2 -> WebSocket & upgrade seams
+- Extended CONNECT (RFC 8441) bootstrapping WebSockets over H2: edges that authorize the H2 connection but not the per-stream upgrade let a single authorized connection open unauthorized WS sessions (pair with hunt-realtime).
+- h2c upgrade on internal hops: cleartext upgrade headers forwarded by a proxy to a backend that honors them bypass the edge's TLS/auth assumptions.
+
+### Cache interaction
+- H2-only headers (`:authority` mismatches between edge cache key and origin routing) are a cache-poisoning key confusion — pair with hunt-cache-poisoning and test `:authority` vs `Host` disagreement explicitly.

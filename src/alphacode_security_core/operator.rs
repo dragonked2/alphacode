@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::context::SecurityContext;
+use super::doctrine::Doctrine;
 use super::finding::{Finding, Severity};
 use super::skill_router::SkillRouter;
 
@@ -66,6 +67,18 @@ pub struct SecurityOperator;
 impl SecurityOperator {
     /// Process an operator action and return a decision.
     pub fn decide(context: &SecurityContext, action: OperatorAction) -> OperatorDecision {
+        let mut decision = Self::decide_inner(context, action);
+        // Every skill id that leaves the operator must be a canonical
+        // bundled key (see `skill_router::canonical_skill_id`); handlers
+        // historically emitted descriptive ids the registry cannot resolve.
+        decision.skills_to_load = SkillRouter::canonicalize(decision.skills_to_load);
+        for assignment in &mut decision.agents_to_spawn {
+            assignment.skills = SkillRouter::canonicalize(assignment.skills.clone());
+        }
+        decision
+    }
+
+    fn decide_inner(context: &SecurityContext, action: OperatorAction) -> OperatorDecision {
         match action {
             OperatorAction::StartEngagement { target, mode } => {
                 Self::handle_start_engagement(context, &target, &mode)
@@ -83,6 +96,12 @@ impl SecurityOperator {
             OperatorAction::GenerateReport => Self::handle_report(context),
             OperatorAction::GetSummary => Self::handle_summary(context),
         }
+    }
+
+    /// The operating mindset travels with the engagement decision: the
+    /// doctrine used to be defined and tested but never reached the agent.
+    fn with_doctrine(details: String) -> String {
+        format!("{details}\n\n{}", Doctrine::elite().to_prompt())
     }
 
     fn handle_start_engagement(
@@ -107,7 +126,7 @@ impl SecurityOperator {
         if scope.mode.requires_scope_enforcement() {
             return OperatorDecision {
                 action: "start_engagement".to_string(),
-                details: format!("Preparing engagement for target: {target}; target name alone does not establish scope"),
+                details: Self::with_doctrine(format!("Preparing engagement for target: {target}; target name alone does not establish scope")),
                 next_actions: vec![
                     "Read the current authorization, program policy, permitted assets and methods, exclusions, and rate limits".to_string(),
                     "Record controlled accounts and evidence locations; resolve material scope gaps before dependent testing".to_string(),
@@ -119,7 +138,7 @@ impl SecurityOperator {
 
         OperatorDecision {
             action: "start_engagement".to_string(),
-            details: format!("Engagement started for target: {target}"),
+            details: Self::with_doctrine(format!("Engagement started for target: {target}")),
             next_actions: vec![
                 "Run passive recon".to_string(),
                 "Enumerate subdomains".to_string(),
@@ -130,13 +149,13 @@ impl SecurityOperator {
                 AgentAssignment {
                     agent_type: "recon".to_string(),
                     task: format!("Passive reconnaissance on {target}"),
-                    skills: vec!["passive-recon".to_string()],
+                    skills: vec!["recon".to_string()],
                     priority: 1,
                 },
                 AgentAssignment {
                     agent_type: "recon".to_string(),
                     task: format!("Technology fingerprinting on {target}"),
-                    skills: vec!["technology-fingerprinting".to_string()],
+                    skills: vec!["recon".to_string()],
                     priority: 2,
                 },
             ],

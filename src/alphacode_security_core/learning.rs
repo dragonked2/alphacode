@@ -114,16 +114,26 @@ pub struct Lesson {
     pub timestamp: String,
 }
 
+/// Deterministic 64-bit content hash (SHA-256 based).
+///
+/// `DefaultHasher` is randomly keyed per process, so ids and state keys
+/// derived from it changed on every restart and persisted lessons/caches
+/// could never match after a resume. SHA-256 is already a dependency of
+/// this crate and is stable across processes and platforms.
+pub(crate) fn stable_hash64(parts: &[&str]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 prefix"))
+}
+
 impl Lesson {
     pub fn new(what: String, why: String, kind: Option<FailureKind>, reusable: bool) -> Self {
-        let id = format!("les_{:016x}", {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            what.hash(&mut h);
-            why.hash(&mut h);
-            h.finish()
-        });
+        let id = format!("les_{:016x}", stable_hash64(&[&what, &why]));
         Self {
             id,
             what_failed_or_worked: what,
@@ -160,6 +170,15 @@ impl ActionOutcomeStats {
         }
         self.total_cost_units += cost;
         self.total_information_gain += info_gain;
+    }
+
+    /// Record the outcome of a verification attempt. Previously
+    /// `verification_successes` existed but no code path ever incremented
+    /// it, so verification quality was unmeasurable.
+    pub fn record_verification(&mut self, success: bool) {
+        if success {
+            self.verification_successes += 1;
+        }
     }
 
     pub fn record_failure_mode(&mut self, mode: String) {
@@ -234,6 +253,43 @@ impl AfterActionReview {
             let mut l = Lesson::new(
                 w.clone(),
                 "successful strategy worth reusing".to_string(),
+                None,
+                true,
+            );
+            l.useful_when.push("similar state".to_string());
+            lessons.push(l);
+        }
+        // The fields below used to be silently dropped by this conversion,
+        // losing exactly the highest-value lessons: where time was wasted,
+        // which hypotheses were wrong, and where the loop spun.
+        for w in &self.what_wasted {
+            lessons.push(Lesson::new(
+                w.clone(),
+                "time spent with no evidence yield (after-action review)".to_string(),
+                Some(FailureKind::Strategic),
+                true,
+            ));
+        }
+        for w in &self.wrong_hypotheses {
+            lessons.push(Lesson::new(
+                w.clone(),
+                "hypothesis was wrong (after-action review)".to_string(),
+                Some(FailureKind::ReasoningRelated),
+                true,
+            ));
+        }
+        for w in &self.loop_points {
+            lessons.push(Lesson::new(
+                w.clone(),
+                "investigation looped here (after-action review)".to_string(),
+                Some(FailureKind::Strategic),
+                true,
+            ));
+        }
+        for w in &self.do_differently {
+            let mut l = Lesson::new(
+                w.clone(),
+                "do differently next time (after-action review)".to_string(),
                 None,
                 true,
             );

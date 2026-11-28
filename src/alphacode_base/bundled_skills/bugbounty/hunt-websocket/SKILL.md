@@ -3,6 +3,11 @@ name: hunt-websocket
 description: WebSocket — auth bypass, IDOR, message injection, cross-site hijacking, DoS, subscription hijacking.
 ---
 
+> **Scope note:** WebSocket is one transport inside `hunt-realtime`
+> (which also covers SSE, gRPC and GraphQL subscriptions and wins on any
+> overlap). This file is the WebSocket-only deep dive.
+
+
 # WEBSOCKET HUNTING
 
 Real-time attack surface with auth gaps, broken access, and injection vectors.

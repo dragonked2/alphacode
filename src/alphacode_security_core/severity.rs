@@ -126,6 +126,8 @@ impl CvssInputs {
             return None;
         }
         let av = self.attack_vector.as_deref().unwrap_or("");
+        let ac = self.attack_complexity.as_deref().unwrap_or("");
+        let scope_changed = self.scope.as_deref() == Some("changed");
         let pr = self.privileges_required.as_deref().unwrap_or("");
         let ui = self.user_interaction.as_deref().unwrap_or("");
         let c = self.confidentiality.as_deref().unwrap_or("");
@@ -137,7 +139,21 @@ impl CvssInputs {
         let any_high = impact.contains(&"high");
 
         // Network + no privs + no UI + any high impact => critical band.
-        if av == "network" && pr == "none" && ui == "none" && all_high {
+        // High attack complexity caps the band: a race-window or
+        // environment-dependent exploit is not critical-band reliable.
+        if av == "network" && pr == "none" && ui == "none" && all_high && ac != "high" {
+            return Some(Severity::Critical);
+        }
+        // Scope change (impact lands on a different security authority)
+        // raises a high-impact network bug into the critical conversation
+        // only with low complexity; otherwise it stays High below.
+        if scope_changed
+            && any_high
+            && av == "network"
+            && pr == "none"
+            && ui == "none"
+            && ac != "high"
+        {
             return Some(Severity::Critical);
         }
         if av == "network" && pr == "none" && ui == "none" && any_high {

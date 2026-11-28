@@ -4,6 +4,61 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] - Bug bounty wiring & coverage pass
+
+### Fixed
+
+- **Skill routing now reaches the bundled corpus.** `SkillRouter` emitted
+  descriptive ids (`ssrf`, `xss`, `api-security`, `bypass-*`, ...) that the
+  skill registry could never resolve — only 4 of 137 routed ids existed.
+  `route()` and every `SecurityOperator` decision now canonicalize ids to
+  the bundled keys (`hunt-ssrf`, `hunt-xss`, `hunt-api`,
+  `advanced-techniques`, ...), with a regression test asserting every routed
+  class lands on an embedded key. The bundled-skills guard test now asserts
+  all 77 bugbounty reference keys instead of 26.
+- **The elite-hunting doctrine is actually delivered.** `Doctrine::elite()`
+  was defined and tested but never called; engagement-start decisions now
+  carry the doctrine prompt. Two axioms added: A11 (duplicates earn
+  nothing) and A12 (coverage is per-actor).
+- **`gap_audit` seeded gaps ranked at priority 0.0.** `plan_surface` seeded
+  every retrospective class with `OracleStrength::None`; cells now carry
+  per-class impact/oracle, `gaps()` divides by setup cost like the effort
+  planner and depresses blocked cells, and `insert` can no longer downgrade
+  a tested cell (either direction) with a non-test.
+- **Learning ids and decision-cache keys changed every restart.**
+  `DefaultHasher` is randomly keyed per process; lesson ids and
+  `DecisionCache::state_key` now use a deterministic SHA-256-based hash so
+  persisted lessons and cached decisions survive a resume.
+- `AfterActionReview::to_lessons` no longer drops `what_wasted`,
+  `wrong_hypotheses`, `loop_points` and `do_differently`, and
+  `ActionOutcomeStats::verification_successes` can finally be incremented
+  (`record_verification`).
+
+### Added
+
+- **Eight new bundled hunt skills:** `hunt-passkeys` (WebAuthn/FIDO2),
+  `hunt-account-recovery`, `hunt-mfa`, `hunt-saml-sso` (SAML/OIDC/SCIM/
+  device-code), `hunt-nextjs` (middleware/RSC/Server Actions/tRPC),
+  `hunt-nosql`, `hunt-upload`, `hunt-mobile-api` — registered in the
+  bundled manifest and in the parent skill's routing table.
+  `hunt-sqli` gained per-DBMS payloads, ORM seams, second-order and
+  LDAP/XPath sections; `hunt-desync` gained an HTTP/2 section.
+- **Per-actor coverage (Doctrine A12).** `TestRecord` carries an optional
+  actor; `CoverageTracker` tracks actors per endpoint, computes
+  cross-actor classes (completed by >= 2 distinct named actors), and the
+  dashboard lists `single_actor_authz_endpoints` — authorization classes
+  tested through one identity's eyes are reported as gaps, not coverage.
+- **`duplicate_risk` module (Doctrine A11).** Scores a candidate finding
+  against known/disclosed/submitted reports (title tokens, endpoint shape,
+  class) and returns a priority multiplier before proof effort is spent.
+- **Hypothesis parking (Doctrine A5).** `HypothesisStatus::Parked` with
+  `park()`/`unpark()` and a reopen condition, excluded from urgency
+  ranking; `refute_via_control()` is now the only supported way to set a
+  kill condition; `needs_dimension_change` requires two stacked negatives
+  instead of firing on the first.
+- `priority_score` floors its multiplicative factors (5%) so a single zero
+  estimate no longer collapses a hypothesis into an unordered zero-tie.
+
 ## [1.1.23] - 2026-11-27
 
 - Auth availability snapshots are generation-bound, preventing a slow pre-login
