@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -72,14 +73,17 @@ def run_trial(binary, args):
         source.write_text(BUGGY_SOURCE, encoding="utf-8")
         command = [
             binary, "run", "--ndjson", "--quiet", "--no-update", "--no-selfdev",
-            "--provider", args.provider, "--model", args.model,
-            "--tools", "read,write,apply_patch", PROMPT,
+            "--provider", args.provider, "--tools", "read,write,apply_patch",
         ]
+        if args.model is not None:
+            command.extend(["--model", args.model])
+        command.append(PROMPT)
         started = time.monotonic()
         try:
             result = subprocess.run(
                 command, cwd=directory, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=args.timeout,
+                env=dict(os.environ, ALPHACODE_RUN_AUTO_POKE="0"),
             )
         except subprocess.TimeoutExpired:
             return {"status": "agent_timeout", "seconds": time.monotonic() - started}
@@ -118,7 +122,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="alphacode")
     parser.add_argument("--provider", required=True)
-    parser.add_argument("--model", required=True)
+    parser.add_argument("--model", help="pin a model or use the provider default when omitted")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args()

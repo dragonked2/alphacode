@@ -789,9 +789,11 @@ python scripts/coding_task_benchmark.py --provider ollama --model YOUR_LOCAL_MOD
 ```
 
 Use `--binary` to compare builds. The JSON report records completion, behavior
-checks, wall-clock time, and usage when the provider reports it. Use the same
-provider, model, machine, and trial count for comparisons. This single fixture
-measures a specific repair workflow.
+checks, wall-clock time, and usage when the provider reports it. Trials disable
+automatic follow-up turns. Omit `--model` to measure a provider's default route,
+for example `--provider alphax-free`. Use the same pinned provider and model,
+machine, and trial count for comparisons. This single fixture measures a
+specific repair workflow.
 
 ## Installation options
 
