@@ -6,6 +6,30 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased] - Bug bounty wiring & coverage pass
 
+### Added (adaptive pass — PR #50)
+
+- **Adaptive orchestration.** Every execution wave records per-tool
+  outcome stats and re-plans pending priorities from them (evidence
+  tools promoted, failing tools demoted, drift-free). Findings generate
+  follow-up tasks: a recorded IDOR spawns a cross-actor authz retest as
+  the peer actor; XSS/SQLi/SSRF spawn deep-pass siblings. Proof-gate
+  verdicts feed the learning stats (`record_verification` is finally
+  called, and counts attempts).
+- **Live coverage completed.** `record_test` is no longer O(N^2)
+  (per-endpoint key index); `TaskCoverage.actor` flows from task params
+  into dashboard records so per-actor coverage can occur live;
+  `TechCoverage` has a writer (`record_tech_attempt`) fed from
+  discovered services and real attempts.
+- **Duplicate risk and program policy in severity.** `assess()` scores
+  duplicate risk against known reports (A11) and consults a structured
+  `ProgramPolicy` (known-issue / out-of-scope class gates).
+- **Skill depth.** Twenty core hunt skills expanded from stubs to full
+  playbooks (940-2,050 words): xss, ssrf, ssrf-advanced, xxe, headers,
+  api, prototype-pollution, deserialization, idor, cors,
+  path-traversal, jwt, open-redirect, apikey-leak, ssti, csrf,
+  cache-poisoning, auth-bypass, cspt, subdomain-takeover, crlf, oauth,
+  otp, upload, realtime, websocket.
+
 ### Fixed
 
 - **Skill routing now reaches the bundled corpus.** `SkillRouter` emitted

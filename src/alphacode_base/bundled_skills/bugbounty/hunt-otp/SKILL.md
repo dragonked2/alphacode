@@ -103,3 +103,73 @@ session.addEventListener('progress', async () => {
 - Reset ALL artifacts between tests (new email address, fresh session) so the fix can be differentiated from caching.
 - State precisely which layer was bypassed: code generation, code validation, flow control, or rate limiting.
 - Show evidence notes: exact code/response pairs — **these must be reproduced in report writing**; no inferred "should work".
+
+## 6. RATE-LIMIT DIMENSIONS (test each key separately)
+
+A limit is only real if it is keyed on the right thing. Enumerate the keys and defeat one at a time:
+
+- **Per-account:** limit counts attempts against the *target account's* pending code. This is the only key that stops brute force of a victim's code. If it is missing, everything else is decoration.
+- **Per-IP:** limit counts attempts from one source IP. Defeated by rotation, and by `X-Forwarded-For` spoofing where the app trusts proxy headers (see §4). An IP-only limit is a speed bump, not a control — say so in the report, do not oversell it as a full bypass if per-account also exists.
+- **Per-code (per-issuance):** limit resets when a *new* code is requested. Fatal pattern: resend is unlimited → request fresh code → attempt counter resets → unlimited guesses across issuances. Test: burn N attempts, hit resend, burn N more. If the counter restarted, the limit is per-code and the effective limit is zero.
+- **Per-session / per-device:** cookie- or fingerprint-keyed. New session = new budget. Test from a clean profile before claiming the account-level limit is absent.
+- **Global velocity only:** "1000 verifies/minute across the platform" stops nothing against one account.
+
+DETECTION SIGNALS
+- Limit headers/behavior differ between the request-code and verify endpoints (verify is the one that matters; a locked resend with an open verify is the classic miss).
+- Lockout message appears but verify still accepts the correct code → the "lockout" is UI copy.
+- Counter increments on *failed* attempts only, or on *successful* request-code calls — map exactly what increments it before automating.
+
+## 7. ENTROPY, LIFETIME, AND CROSS-FLOW REUSE
+
+### Entropy and lifetime
+- Length is not entropy: a 6-digit code from a seeded PRNG, a timestamp, or a counter is searchable. Collect codes on your own accounts over time; look for monotonic drift, repeated codes, codes valid in overlapping windows.
+- Lifetime: codes that never expire until used, or stay valid 24h+, multiply the brute-force window. Test an old code after requesting a newer one — **both valid simultaneously** means every resend widens the valid set instead of rotating it.
+- Attempt budget math for the report: `space × (attempts allowed per code) × (codes issuable)` vs code lifetime. A 4-digit code with a 30-minute life and a per-code reset is a practical break, not a theoretical one — show the arithmetic.
+
+### Code reuse across flows
+Codes are often minted by one shared service and verified by another that never checks *which flow* asked:
+```
+1. Request a code in the LOW-assurance flow (email-change, newsletter confirm, "verify your phone to continue")
+2. Present that same code to the HIGH-assurance flow (login MFA, password reset, payout confirmation)
+3. Accepted → flow binding is missing; the weak flow's issuance rules (weaker rate limit, attacker-chosen destination) now govern the strong flow
+```
+- Also test the reverse direction and sibling flows: verify-email code at reset, reset code at login, MFA code at step-up auth for sensitive actions.
+- Destination binding: code sent to email A presented in a session for account B (see §3 caching) — same root cause, missing binding of code → (account, flow, destination).
+
+### Response differentials leaking validity
+- Verify endpoint answers differently for *wrong code* vs *expired code* vs *no pending code* vs *correct-format-but-wrong*: each distinct response (status, body, timing, error string) is an oracle that tells an attacker a code is live for that account before any guess succeeds.
+- Request-code endpoints that confirm "code sent" only for real accounts = account enumeration chained into the OTP attack; report the chain, not just the leak.
+- Timing: constant-time compare failures are rare in frameworks, common in hand-rolled `==` on strings — only claim with measured, repeatable deltas over many samples, never a single slow response.
+
+## 8. RACES, LEAKAGE CHANNELS, AND BACKUP CODES
+
+### Race conditions on verify
+Beyond the single-use race in §5, test the *counter* race: if the attempt counter is read-check-increment in application code, parallel bursts can each pass the "attempts remaining" check before any of them increments — N parallel requests behave like 1 attempt. Signal: send a burst of 20 wrong codes in one gate; if the account reports only 1–2 attempts consumed, the limiter itself is racy and the nominal limit is meaningless. Pair with `hunt-race`.
+
+### OTP outside the intended channel
+- **In the response body:** resend/verify/status endpoints echoing the code (see §2), "pending verification" API objects that include the code field, GraphQL nodes exposing `otp`/`verificationCode` to the session owner — or to any authenticated user who swaps the object id.
+- **In logs and URLs:** code in a GET parameter lands in server logs, analytics, and Referer headers; debug/delivery-status webhooks (SMS provider callbacks the app exposes) that return message bodies; support/admin tooling that shows "last code sent" to roles that should never see it.
+- **In push previews / email subjects:** code in the email *subject line* or push title is visible on lock screens and in mailbox search indexes — low severity alone, chain it or note it, don't inflate it.
+
+### Backup / recovery code hygiene
+- Backup codes are OTPs with a year-long lifetime: test them for the same four surfaces (value, comparison, flow, limit). Recurring failures: 8-digit codes with a *separate, weaker* verify path and no attempt limit; codes not single-use (replay the same backup code twice); new code generation not invalidating the old set; backup codes accepted at flows they were never meant for (same cross-flow bug as §7).
+- "Remember this device" cookies: lifetime, binding to IP/UA, revocation on password change — a 10-year unbound trust cookie is an MFA bypass with extra steps.
+
+## 9. PROOF DISCIPLINE (non-negotiable)
+
+- **Own accounts only.** Every brute-force, race, and reuse proof runs against accounts you control. Never run an attempt loop against a real user's account — not "just a few tries", not to "confirm it's not just my test account". If the limit is missing on your account, that IS the proof.
+- **Bounded and counted:** run a fixed, stated number of attempts (e.g. 50–200 wrong codes, far past any sane limit) and report the exact count, the absence of lockout/captcha/throttle at attempt N, and that the correct code was still accepted afterwards. "No rate limit" without a count and a still-working code is an opinion.
+- **Respect program automation rules:** many programs cap automated attempt rates or forbid brute force outright even on own accounts. Read the policy first; if automation is restricted, prove with the maximum manual/bounded demonstration the policy allows and state the restriction in the report.
+- **Stop at proof:** once the missing limit is demonstrated, stop. Do not complete a full code-space sweep, do not actually take over anything, and never trigger lockouts or SMS floods against shared infrastructure — resend-bombing a victim's phone is harm, not evidence.
+
+## FALSE-POSITIVE TRAPS
+- Limit enforced server-side but silent (no error change) — always finish by submitting the *correct* code; if it's rejected, a limit existed.
+- WAF/CDN throttling mistaken for app limiting (or app limiting credited when only the CDN slowed you) — test from a second network and name the layer.
+- Test/SMS-provider sandbox numbers and staging backdoors (`123456` accepted only for the provider's test range) — confirm on a real number/account you own.
+- Client-side attempt counters that reset on reload but mirror a real server limit — reload and continue before concluding.
+
+## REPORTING CHECKLIST — ADDITIONS
+- Name the exact limit key that is missing (per-account / per-IP / per-code) and the reset behavior you observed.
+- Include the attempt-budget arithmetic: code space, attempts per code, codes issuable, lifetime → realistic time-to-break.
+- For cross-flow reuse, name both flows and which issuance rules (destination control, rate limit) the weak flow lends the strong one.
+- Attach the bounded-proof log: attempt count, timestamps, final correct-code acceptance.
