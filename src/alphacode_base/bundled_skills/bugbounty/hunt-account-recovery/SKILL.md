@@ -1,0 +1,64 @@
+---
+name: hunt-account-recovery
+description: Account recovery lifecycle hunting — password reset tokens, email/phone change re-auth, backup codes, recovery-vs-MFA ordering, support/helpdesk identity proofing, account linking collisions. The recovery path is the real authentication system. Pairs with hunt-auth-bypass, hunt-otp, hunt-passkeys, hunt-mfa.
+---
+
+# ACCOUNT RECOVERY — Advanced Guide
+
+**Core:** Attackers don't break login; they walk around it through recovery. Model recovery as a state machine — *request → proof of identity → credential rotation → session issuance* — and attack every transition: a recovery flow that ends with weaker proof than login, rotates only some credentials, or leaves old sessions/tokens alive is an account-takeover machine.
+
+## 1. RESET TOKEN ATTACKS
+
+- **Entropy & lifetime:** collect reset links for your own accounts. Token <128 bits, sequential, timestamp-derived, or valid >1h widens guessing/exposure. Tokens must die on: first use, password change, email change, a newer reset request, and login with the old password (know which of these the target actually does — test each).
+- **Host-header / origin poisoning:** request a reset with `Host: attacker.com`, `X-Forwarded-Host`, absolute-URL forms. If the emailed link is built from the request host, anyone can harvest a live token by asking for a reset *of the victim's email* with a poisoned host. (Classic, still paid in 2025-26.) Also test the `Origin`/`Referer`-derived variants and tenant/subdomain reflections.
+- **Token leakage:** reset token in URLs leaks via Referer to third-party resources on the reset page, analytics beacons, and browser history sync. Check the reset landing page for external subresources.
+- **Parameter pollution / type confusion:** duplicate `token` params (first vs last wins, limiter vs verifier disagree), `token[]`, null/empty token matching an unset DB field (accounts that never requested a reset have `reset_token = NULL` — `token=` empty must never match).
+- **No binding:** token issued for account A submitted against account B's reset endpoint/body `userId` — the token must be bound to the account server-side, not paired with a client-supplied identity.
+- **Response oracle:** reset-request responses that differ for existing vs non-existing emails (and timing differences) = account enumeration; only reportable chained with the guessing/poisoning above or a program that pays for enumeration with PII.
+
+## 2. EMAIL / PHONE CHANGE — THE QUIET TAKEOVER
+
+- Changing the account email is a credential change: it must require the *current* password or MFA. If it needs only a live session, any session theft (or CSRF, or a borrowed device) becomes permanent ATO.
+- **Verification asymmetry:** new email verified but old email never notified = silent takeover. Old email notified but change takes effect before the old owner can react (no revert link / revert window) is nearly as bad.
+- **Collision & normalization:** change your email to `Victim@target.com` vs `victim@target.com`, plus-addressing, dot variants, Unicode/confusable forms, trailing spaces — if the system treats two spellings as the same mailbox for *recovery* but different accounts for *uniqueness*, register/recover across the seam.
+- **Pending-change hijack:** start an email change on your account, then request password reset — does the reset go to the *pending* (unverified) address? If yes, whoever controls a pending change receives recovery.
+- Phone change mirrors all of the above, plus SIM-swap assumptions: SMS proof to the *new* number proves nothing about the account owner.
+
+## 3. BACKUP / RECOVERY CODES
+
+- Codes must be single-use, hashed at rest, throttled like passwords, and regenerated codes must invalidate the old set. Test: reuse a spent code, use a code from account A on account B, brute-force a short code space against the verify endpoint's rate limit.
+- Viewing/regenerating codes is a credential change — requires re-auth (see §2 rule). Codes displayed after a *recovery* login without MFA defeat the MFA they back up.
+- "Downloaded once" code files and screenshot flows often re-display on refresh — a stored-XSS or session-theft chain multiplier, note it in the chain section of the report.
+
+## 4. RECOVERY-vs-MFA ORDERING
+
+- The fatal pattern: recovery proof (email link) is *weaker* than MFA, but completing recovery clears the MFA requirement. Map the matrix explicitly:
+  - password reset → session with MFA still required? (must be yes)
+  - password reset → can immediately disable MFA / register passkey / change email? (must be no without step-up)
+  - MFA reset flow → requires password + email proof, or email alone? (email alone = MFA is decorative)
+  - support-initiated MFA reset → what proof? (see §5)
+- Session issuance on recovery: recovery should mint a *restricted* session (change password, confirm contact points) not a full session. Test API calls with the recovery session before completing the password change.
+
+## 5. SUPPORT / HELPDESK IDENTITY PROOFING
+
+- Social-engineering the desk is in scope only where the program allows it; the *technical* seam is testable without impersonation: what does the desk ask for (email, last-4, a transaction id, a code sent to the account email)? If the "proof" is information visible inside the account or in public breaches, the desk is a recovery oracle.
+- In-product "contact support" forms authenticated weakly (name+email only) that can request MFA reset/email change are a finding: demonstrate with your own two accounts, requesting a change on B while proving only public facts about B.
+- Ticket-system account linking: support portals that auto-link tickets to accounts by sender email inherit every email-spoofing/normalization bug in §2.
+
+## 6. ACCOUNT LINKING & SSO RECOVERY SEAMS
+
+- Linking a social/SSO identity to an existing password account by *matching email alone* (pre-hijacking): register the victim's email at the IdP first, wait for the victim to sign up with a password, then SSO-login into their account. Test both orders.
+- Linking must require an authenticated session + re-auth, never just an email confirmation link — a link forwarded/clicked in the wrong browser must not bind attacker's IdP to victim's account.
+- Unlinking the *last* login method, or unlinking the original email identity after SSO link, must not strand or transfer the account.
+- Merged/duplicate accounts (same email at two tenants/brands): recovery on brand A rotating credentials on brand B is cross-tenant ATO — test when the program spans properties.
+
+## 7. POST-RECOVERY HYGIENE (what must die)
+
+After any successful recovery, verify each of these is revoked; survivors are findings:
+existing web sessions · mobile refresh tokens · API keys / personal access tokens · passkeys (per program model — at minimum, their survival must be a *decision*, not an accident) · remembered-device cookies · active SSO sessions at the IdP-linked app · pending email-change requests · webhook secrets (no — these surviving is normal; sessions and login credentials are the test).
+
+## REPORTING CHECKLIST
+- Draw the state machine in the report: which transition you attacked, what proof you supplied, what a legitimate owner would have supplied.
+- Two owned accounts for every cross-account claim; redact tokens after demonstrating validity (show prefix + server acceptance, rotate immediately).
+- Distinguish "recovery is weaker than login" (design flaw, needs impact) from "recovery step skipped entirely" (ATO, Critical).
+- State what did *not* get revoked — post-recovery survivors are often the highest-impact part of the report.

@@ -295,6 +295,14 @@ the requested consequence; record compatible prerequisites and stop at sufficien
 | `.git`, `.env`, CI/CD, IaC state, dependency confusion | `supply-chain` |
 | CT logs, wayback, JS archaeology, ASN, dangling DNS | `recon-deep` |
 | Concurrency, TOCTOU, double-spend | `hunt-race` |
+| Passkeys, WebAuthn, FIDO2 ceremonies | `hunt-passkeys` |
+| Password reset, email/phone change, backup codes, recovery-vs-MFA ordering | `hunt-account-recovery` |
+| Push fatigue, remember-device tokens, step-up gaps, factor lifecycle | `hunt-mfa` |
+| SAML, OIDC federation, SCIM provisioning, device-code flow | `hunt-saml-sso` |
+| Next.js middleware, Server Actions, RSC payloads, tRPC | `hunt-nextjs` |
+| NoSQL operator injection, aggregation pipelines, search-query injection | `hunt-nosql` |
+| File upload validation, parser differentials, archive extraction, scan races | `hunt-upload` |
+| Mobile apps: their APIs, deep links, WebView bridges, token storage | `hunt-mobile-api` |
 | Assigning severity or writing impact | `severity-engine` |
 | A small finding implies more exposure | `chain-reasoning` |
 

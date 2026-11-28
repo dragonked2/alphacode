@@ -26,6 +26,12 @@ pub struct TestRecord {
     pub result: TestResult,
     pub confidence: f64,
     pub agent: Option<String>,
+    /// The controlled identity the test ran as (Doctrine A12: coverage is
+    /// per-actor). `None` is the legacy/anonymous actor: it counts as
+    /// coverage, but it can never satisfy a cross-actor (BOLA/BFLA/tenant)
+    /// cell, because we do not know whose eyes it tested through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
     pub skill_used: Option<String>,
     pub timestamp: String,
     pub notes: Option<String>,
@@ -77,6 +83,13 @@ pub struct EndpointCoverage {
     pub methods_tested: HashSet<String>,
     pub vuln_classes_tested: HashSet<String>,
     pub vuln_classes_with_signal: HashSet<String>,
+    /// Distinct named actors that completed at least one test here.
+    #[serde(default)]
+    pub actors_tested: HashSet<String>,
+    /// Vuln classes completed by at least two distinct named actors —
+    /// the only classes that count as cross-actor coverage.
+    #[serde(default)]
+    pub cross_actor_classes: HashSet<String>,
     pub highest_severity: Option<String>,
     pub last_tested: Option<String>,
 }
@@ -106,11 +119,25 @@ impl CoverageTracker {
         Self::default()
     }
 
+    /// Storage key for a test. Records without an actor keep the legacy
+    /// `endpoint:method:class` shape so state written by older builds
+    /// still resolves; actor-scoped records append the actor.
+    fn key_for(endpoint: &str, method: &str, vuln_class: &str, actor: Option<&str>) -> String {
+        match actor {
+            Some(actor) if !actor.is_empty() => {
+                format!("{endpoint}:{method}:{vuln_class}:actor:{actor}")
+            }
+            _ => format!("{endpoint}:{method}:{vuln_class}"),
+        }
+    }
+
     /// Record a test result.
     pub fn record_test(&mut self, record: TestRecord) {
-        let key = format!(
-            "{}:{}:{}",
-            record.endpoint, record.method, record.vuln_class
+        let key = Self::key_for(
+            &record.endpoint,
+            &record.method,
+            &record.vuln_class,
+            record.actor.as_deref(),
         );
         let previous = self.test_results.insert(key.clone(), record.clone());
         if record.result.is_completed() {
@@ -137,6 +164,8 @@ impl CoverageTracker {
                 methods_tested: HashSet::new(),
                 vuln_classes_tested: HashSet::new(),
                 vuln_classes_with_signal: HashSet::new(),
+                actors_tested: HashSet::new(),
+                cross_actor_classes: HashSet::new(),
                 highest_severity: None,
                 last_tested: None,
             });
@@ -146,7 +175,13 @@ impl CoverageTracker {
         ep_cov.methods_tested.clear();
         ep_cov.vuln_classes_tested.clear();
         ep_cov.vuln_classes_with_signal.clear();
+        ep_cov.actors_tested.clear();
+        ep_cov.cross_actor_classes.clear();
         ep_cov.last_tested = None;
+        // Per-class actor sets for THIS endpoint, rebuilt alongside the
+        // other sets: a class is cross-actor covered only when two or
+        // more distinct named actors completed it here.
+        let mut class_actors: HashMap<String, HashSet<String>> = HashMap::new();
         for retained in self
             .test_results
             .values()
@@ -170,7 +205,21 @@ impl CoverageTracker {
                     .vuln_classes_with_signal
                     .insert(retained.vuln_class.clone());
             }
+            if retained.result.is_completed()
+                && let Some(actor) = retained.actor.as_ref().filter(|a| !a.is_empty())
+            {
+                ep_cov.actors_tested.insert(actor.clone());
+                class_actors
+                    .entry(retained.vuln_class.to_lowercase())
+                    .or_default()
+                    .insert(actor.clone());
+            }
         }
+        ep_cov.cross_actor_classes = class_actors
+            .into_iter()
+            .filter(|(_, actors)| actors.len() >= 2)
+            .map(|(class, _)| class)
+            .collect();
 
         for retained in self
             .retained_signals
@@ -216,10 +265,56 @@ impl CoverageTracker {
     /// Whether a specific test produced an interpretable result. Failed,
     /// skipped and merely planned work must remain eligible for investigation.
     pub fn has_tested(&self, endpoint: &str, method: &str, vuln_class: &str) -> bool {
-        let key = format!("{endpoint}:{method}:{vuln_class}");
+        let key = Self::key_for(endpoint, method, vuln_class, None);
         self.test_results
             .get(&key)
             .is_some_and(|r| r.result.is_completed())
+    }
+
+    /// Whether a specific named actor completed this test. Authorization
+    /// classes (BOLA/BFLA/tenant) are only covered when this is true for
+    /// at least two distinct actors on the same endpoint+class.
+    pub fn has_tested_as(
+        &self,
+        endpoint: &str,
+        method: &str,
+        vuln_class: &str,
+        actor: &str,
+    ) -> bool {
+        let key = Self::key_for(endpoint, method, vuln_class, Some(actor));
+        self.test_results
+            .get(&key)
+            .is_some_and(|r| r.result.is_completed())
+    }
+
+    /// Endpoints where an authorization-sensitive class was completed but
+    /// never cross-actor: tested only through one identity's eyes, which
+    /// for BOLA/BFLA/tenant classes means not tested at all (Doctrine A12).
+    pub fn single_actor_authz_gaps(&self) -> Vec<String> {
+        const AUTHZ_MARKERS: &[&str] = &[
+            "idor",
+            "bola",
+            "bfla",
+            "tenant",
+            "privilege",
+            "access_control",
+            "authorization",
+        ];
+        let mut gaps: Vec<String> = self
+            .endpoint_coverage
+            .values()
+            .filter(|cov| {
+                cov.vuln_classes_tested.iter().any(|class| {
+                    let lower = class.to_lowercase();
+                    AUTHZ_MARKERS.iter().any(|m| lower.contains(m))
+                        && !cov.cross_actor_classes.contains(&lower)
+                })
+            })
+            .map(|cov| cov.endpoint.clone())
+            .collect();
+        gaps.sort();
+        gaps.dedup();
+        gaps
     }
 
     /// Get all endpoints with confirmed vulnerabilities.
@@ -302,6 +397,10 @@ pub struct CoverageDashboard {
     pub refuted_classes: Vec<String>,
     /// Tests that errored or were skipped and remain eligible for retry.
     pub incomplete_tests: Vec<TestRecord>,
+    /// Endpoints with authorization-class coverage from only one actor —
+    /// a coverage gap, not coverage (Doctrine A12).
+    #[serde(default)]
+    pub single_actor_authz_endpoints: Vec<String>,
 }
 
 impl CoverageDashboard {
@@ -369,6 +468,7 @@ impl CoverageDashboard {
             untested_classes: tracker.untested_vuln_classes(all_classes),
             refuted_classes: refuted,
             incomplete_tests: incomplete,
+            single_actor_authz_endpoints: tracker.single_actor_authz_gaps(),
         }
     }
 
@@ -396,6 +496,7 @@ mod tests {
 
     fn record(endpoint: &str, method: &str, class: &str, result: TestResult) -> TestRecord {
         TestRecord {
+            actor: None,
             endpoint: endpoint.into(),
             method: method.into(),
             vuln_class: class.into(),
@@ -525,6 +626,7 @@ mod tests {
             result: TestResult::PotentialVulnerability,
             confidence: 0.6,
             agent: None,
+            actor: None,
             skill_used: None,
             timestamp: chrono::Utc::now().to_rfc3339(),
             notes: None,
@@ -543,6 +645,7 @@ mod tests {
             result: TestResult::PotentialVulnerability,
             confidence: 0.6,
             agent: None,
+            actor: None,
             skill_used: None,
             timestamp: chrono::Utc::now().to_rfc3339(),
             notes: None,
@@ -561,6 +664,7 @@ mod tests {
             result: TestResult::NoVulnerability,
             confidence: 0.8,
             agent: None,
+            actor: None,
             skill_used: None,
             timestamp: chrono::Utc::now().to_rfc3339(),
             notes: None,
@@ -652,5 +756,43 @@ mod tests {
         assert!(dashboard.is_exhaustive());
         assert!(dashboard.untested_classes.is_empty());
         assert!(dashboard.refuted_classes.contains(&"xss".to_string()));
+    }
+
+    #[test]
+    fn cross_actor_coverage_requires_two_named_actors() {
+        let mut tracker = CoverageTracker::new();
+        fn as_actor(tracker: &mut CoverageTracker, actor: &str) {
+            let mut r = record("/api/orders/1", "GET", "idor", TestResult::NoVulnerability);
+            r.actor = Some(actor.to_string());
+            tracker.record_test(r);
+        }
+        as_actor(&mut tracker, "owner");
+        // One actor: tested, but NOT cross-actor covered.
+        assert!(tracker.has_tested_as("/api/orders/1", "GET", "idor", "owner"));
+        assert!(!tracker.has_tested_as("/api/orders/1", "GET", "idor", "peer"));
+        assert_eq!(
+            tracker.single_actor_authz_gaps(),
+            vec!["/api/orders/1".to_string()]
+        );
+        as_actor(&mut tracker, "peer");
+        // Two distinct actors close the authorization gap.
+        assert!(tracker.single_actor_authz_gaps().is_empty());
+        let ep = tracker
+            .endpoint_coverage
+            .get("/api/orders/1")
+            .expect("endpoint tracked");
+        assert!(ep.cross_actor_classes.contains("idor"));
+        assert_eq!(ep.actors_tested.len(), 2);
+        // Dashboard surfaces the same distinction.
+        let dash = CoverageDashboard::from_tracker(&tracker, &[]);
+        assert!(dash.single_actor_authz_endpoints.is_empty());
+    }
+
+    #[test]
+    fn anonymous_actor_never_satisfies_cross_actor() {
+        let mut tracker = CoverageTracker::new();
+        tracker.record_test(record("/a", "GET", "idor", TestResult::NoVulnerability));
+        tracker.record_test(record("/a", "GET", "idor", TestResult::NoVulnerability));
+        assert_eq!(tracker.single_actor_authz_gaps(), vec!["/a".to_string()]);
     }
 }

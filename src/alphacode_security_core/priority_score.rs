@@ -97,7 +97,12 @@ pub fn score(inputs: &PriorityInputs) -> (f64, bool) {
     let cost = clamp01(inputs.cost);
     let setup_debt = clamp01(inputs.setup_debt);
 
-    let numerator = impact * reachability * state_sufficiency * evidence_yield;
+    // Floor each multiplicative factor: a pure product collapses to an
+    // indistinguishable 0.0 whenever any single estimate is 0, leaving a
+    // large zero-tie band that ranks only by id. A 5% floor keeps weak
+    // hypotheses low but *ordered*, so the queue still discriminates.
+    let floor = |x: f64| 0.05 + 0.95 * x;
+    let numerator = impact * floor(reachability) * floor(state_sufficiency) * floor(evidence_yield);
     // Denominator is floored so a zero-cost, zero-debt hypothesis cannot divide
     // by zero; the floor keeps the score finite and bounded.
     let denominator = (cost + setup_debt).max(0.1);

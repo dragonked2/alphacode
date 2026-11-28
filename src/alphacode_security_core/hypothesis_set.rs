@@ -87,6 +87,13 @@ impl HypothesisSet {
         }
     }
 
+    /// Park a hypothesis (Doctrine A5) with its reopen condition.
+    pub fn mark_parked(&mut self, id: &str, reopen_condition: impl Into<String>) {
+        if let Some(h) = self.hypotheses.get_mut(id) {
+            h.park(reopen_condition);
+        }
+    }
+
     pub fn mark_insufficient(&mut self, id: &str, missing: Vec<String>) {
         if let Some(h) = self.hypotheses.get_mut(id) {
             h.status = HypothesisStatus::InsufficientData;
@@ -105,6 +112,7 @@ impl HypothesisSet {
                 HypothesisStatus::Refuted
                     | HypothesisStatus::Supported
                     | HypothesisStatus::InsufficientData
+                    | HypothesisStatus::Parked
             ) {
                 continue;
             }
@@ -165,7 +173,15 @@ fn urgency_score(h: &Hypothesis) -> i32 {
         Confidence::Medium => 2,
         Confidence::Low => 1,
     };
-    status_w + conf_w + (h.evidence.len().min(10) as i32)
+    // Only SUPPORTING evidence raises urgency: counting every item meant
+    // refuting observations made a dying hypothesis look more urgent the
+    // more it was disproven.
+    let supporting = h
+        .evidence
+        .iter()
+        .filter(|e| e.supports_hypothesis != Some(false))
+        .count();
+    status_w + conf_w + (supporting.min(10) as i32)
 }
 
 #[cfg(test)]

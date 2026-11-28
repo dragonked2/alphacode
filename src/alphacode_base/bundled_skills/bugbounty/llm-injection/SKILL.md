@@ -3,6 +3,11 @@ name: llm-injection
 description: LLM/AI prompt injection — Direct injection, indirect injection, jailbreak techniques, data exfiltration, tool abuse, multi-turn attacks, system prompt extraction, token smuggling. Generates ready-to-run payloads, automated red-team scripts, and defense analysis for AI-integrated applications.
 ---
 
+> **Canonical-source note:** `llm-redteam` is the canonical deep guide
+> for LLM/agent testing (tool abuse, memory, multi-agent). This file is
+> the payload-first quick reference; on any conflict, `llm-redteam` wins.
+
+
 # LLM/AI PROMPT INJECTION — AGGRESSIVE ATTACK MODE
 
 **Prompt injection chains to data exfiltration, tool abuse, and full system compromise via AI.**

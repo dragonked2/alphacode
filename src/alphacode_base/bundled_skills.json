@@ -356,6 +356,38 @@
    {
     "key": "scripts/install_bugbounty_tools.ps1",
     "path": "bundled_skills/bugbounty/scripts/install_bugbounty_tools.ps1"
+   },
+   {
+    "key": "hunt-passkeys",
+    "path": "bundled_skills/bugbounty/hunt-passkeys/SKILL.md"
+   },
+   {
+    "key": "hunt-account-recovery",
+    "path": "bundled_skills/bugbounty/hunt-account-recovery/SKILL.md"
+   },
+   {
+    "key": "hunt-mfa",
+    "path": "bundled_skills/bugbounty/hunt-mfa/SKILL.md"
+   },
+   {
+    "key": "hunt-saml-sso",
+    "path": "bundled_skills/bugbounty/hunt-saml-sso/SKILL.md"
+   },
+   {
+    "key": "hunt-nextjs",
+    "path": "bundled_skills/bugbounty/hunt-nextjs/SKILL.md"
+   },
+   {
+    "key": "hunt-nosql",
+    "path": "bundled_skills/bugbounty/hunt-nosql/SKILL.md"
+   },
+   {
+    "key": "hunt-upload",
+    "path": "bundled_skills/bugbounty/hunt-upload/SKILL.md"
+   },
+   {
+    "key": "hunt-mobile-api",
+    "path": "bundled_skills/bugbounty/hunt-mobile-api/SKILL.md"
    }
   ]
  },

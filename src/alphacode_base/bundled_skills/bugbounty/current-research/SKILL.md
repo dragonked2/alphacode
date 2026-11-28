@@ -3,6 +3,12 @@ name: current-research
 description: Source-checked modern research leads, version-aware bypass reasoning, and efficient validation for authorized assessments.
 ---
 
+> **Canonical-source note:** `modern-2026-surfaces` is the canonical
+> modern-surface guide and wins on any overlap. This file is a dated
+> (2026-11-02) research snapshot — use it for leads, then verify against
+> the primary advisory at execution time.
+
+
 # Current research and boundary analysis
 
 Research checked 2026-11-02. This is a dated selection, not an exhaustive list

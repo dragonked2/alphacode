@@ -246,7 +246,15 @@ impl EvidencedHypothesis {
     /// Freshness: hypotheses that have never been probed get a small nudge so a
     /// stuck one cannot monopolise the queue forever.
     fn freshness(&self) -> f64 {
-        if self.attempts_spent == 0 { 1.1 } else { 1.0 }
+        if self.attempts_spent == 0 {
+            1.1
+        } else {
+            // Each spent attempt without a result is evidence the cell is
+            // harder than estimated: decay, never below a floor, so a
+            // repeatedly-tried hypothesis sinks instead of re-winning the
+            // queue on every replan.
+            (1.0 / (1.0 + 0.15 * f64::from(self.attempts_spent))).max(0.4)
+        }
     }
 
     /// Expected value per unit of cost.
@@ -416,6 +424,41 @@ pub struct InactiveEffort {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reopen_condition: Option<String>,
+}
+
+/// Rank hypotheses by expected value, then fit them to a time budget:
+/// ranked items are admitted while cumulative setup+probe cost stays
+/// within `budget_hours`; the remainder come back as `deferred` (still in
+/// ranked order) so what the budget excluded is visible, not silently cut.
+/// A non-positive or non-finite budget means "no budget": everything is
+/// admitted and nothing is deferred.
+pub fn plan_with_budget(
+    hypotheses: impl IntoIterator<Item = EvidencedHypothesis>,
+    budget_hours: f64,
+) -> (EffortPlan, Vec<PlannedEffort>) {
+    let items: Vec<EvidencedHypothesis> = hypotheses.into_iter().collect();
+    let costs: std::collections::HashMap<String, f64> = items
+        .iter()
+        .map(|h| (h.id.clone(), (h.setup_cost + h.probe_cost).max(0.0)))
+        .collect();
+    let mut full = plan(items);
+    if !budget_hours.is_finite() || budget_hours <= 0.0 {
+        return (full, Vec::new());
+    }
+    let mut spent = 0.0;
+    let mut admitted = Vec::new();
+    let mut deferred = Vec::new();
+    for item in full.ordered.drain(..) {
+        let cost = costs.get(&item.id).copied().unwrap_or(0.0);
+        if spent + cost <= budget_hours {
+            spent += cost;
+            admitted.push(item);
+        } else {
+            deferred.push(item);
+        }
+    }
+    full.ordered = admitted;
+    (full, deferred)
 }
 
 /// Rank hypotheses by expected value. Stable and deterministic.
