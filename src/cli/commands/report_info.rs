@@ -165,16 +165,20 @@ pub(super) fn run_auth_status_command(emit_json: bool) -> Result<()> {
             );
         }
         if !report.oauth_accounts.is_empty() {
-            println!("\nSigned-in OAuth accounts:");
-            for acc in &report.oauth_accounts {
-                let state = match (acc.active, acc.valid) {
-                    (true, true) => "active",
-                    (true, false) => "active, expired",
-                    (false, true) => "saved",
-                    (false, false) => "saved, expired",
-                };
-                println!("  - {} [{}]", acc.provider_name, state);
-            }
+            let active = report
+                .oauth_accounts
+                .iter()
+                .filter(|acc| acc.active)
+                .count();
+            let expired = report
+                .oauth_accounts
+                .iter()
+                .filter(|acc| !acc.valid)
+                .count();
+            println!(
+                "\nOAuth accounts: {} total, {active} active, {expired} expired",
+                report.oauth_accounts.len()
+            );
         }
     }
 
