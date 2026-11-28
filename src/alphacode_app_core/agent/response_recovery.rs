@@ -266,6 +266,64 @@ impl Agent {
     ///   model not found, etc. Retrying these just burns time and quota.
     /// - "Empty response" / "guardrail" / "refusal": those are handled by
     ///   the other `maybe_continue_*` helpers, not by retrying the call.
+    /// True when an error means "the provider is momentarily unable to serve
+    /// this request", as opposed to "this request is wrong".
+    ///
+    /// This is the *in-turn* retry predicate. [`Self::is_transient_provider_error`]
+    /// answers a different question ("is the transport broken?"), and
+    /// [`crate::network_retry::classify_message`] only recognises connectivity
+    /// faults. Neither covers the case that dominates live use of free and
+    /// shared routes: HTTP 429 / 502 / 503 / 504 and the "temporarily busy"
+    /// bodies gateways return when the upstream is saturated.
+    ///
+    /// Retrying those inside the running turn is the whole point: the user's
+    /// request is still queued in the turn, so backing out to the prompt and
+    /// waiting for a human to press Enter converts a transient upstream blip
+    /// into a manual chore. Observed live: a single busy window produced
+    /// `Provider is temporarily busy. Retry later or use /model to switch.`
+    /// and the session sat idle until the user typed "ok" four times.
+    ///
+    /// Deliberately excluded:
+    /// - hard quota errors (out of credit: waiting cannot help),
+    /// - non-retryable 4xx (the same request will fail identically),
+    /// - content-policy rejections,
+    /// - an exhausted provider retry budget (a nested retry loop),
+    /// - credential failures (handled by the circuit breaker).
+    pub(crate) fn is_provider_busy_error(error: &str) -> bool {
+        use crate::alphacode_provider_core::retry::{embedded_http_status, is_hard_quota_error};
+
+        let lower = error.to_ascii_lowercase();
+        if is_hard_quota_error(&lower)
+            || Self::is_guardrail_stop_reason(Some(&lower))
+            || is_content_policy_rejection(&lower)
+            || crate::provider::error_looks_like_credential_failure(error)
+        {
+            return false;
+        }
+
+        // Status is authoritative when the error carries one.
+        if let Some(code) = embedded_http_status(&lower) {
+            return matches!(code, 408 | 425 | 429 | 500 | 502 | 503 | 504 | 529);
+        }
+
+        // Some gateways only put the condition in the prose.
+        let markers = [
+            "temporarily busy",
+            "temporarily unavailable",
+            "overloaded",
+            "rate limit",
+            "rate limited",
+            "too many requests",
+            "provider is busy",
+            "try again shortly",
+            "try again later",
+            "service unavailable",
+            "bad gateway",
+            "gateway timeout",
+        ];
+        markers.iter().any(|marker| lower.contains(marker))
+    }
+
     pub(crate) fn is_transient_provider_error(error: &str) -> bool {
         if crate::alphacode_provider_core::retry::stream_retry_exhausted(error) {
             return false;
@@ -562,6 +620,154 @@ impl Agent {
     /// looks like an ordinary "the agent stopped early" failure and silently
     /// discards all of its uncommitted work. Treat it like any other
     /// incomplete response and ask for a continuation instead.
+    /// True when the visible reply *announces* a tool call as its next step but
+    /// the turn produced no tool call at all.
+    ///
+    /// `stop_reason: "tool_use"` is not the only way this happens. A model that
+    /// ends its text with "Let me confirm X by running Y." and then stops with
+    /// `end_turn` has told the user exactly what it is about to do and then
+    /// done nothing. The turn is over, so no tool can arrive; the transcript
+    /// ends on a promise and the agent looks stalled until a human types
+    /// "ok". Observed live: three consecutive turns ended this way and the
+    /// session only advanced when the user prodded it.
+    ///
+    /// The check is deliberately narrow, because a false positive appends a
+    /// wasted API call to a legitimate answer:
+    /// - only the final non-empty line is inspected, so a proposal in the
+    ///   middle of a longer explanation, followed by real conclusions, is not
+    ///   matched;
+    /// - the line must open with a first-person future/attempt marker
+    ///   ("let me", "i'll", "I will", "now I", ...);
+    /// - it must also reference doing something concrete (a tool-ish verb), or
+    ///   close with a colon/ellipsis announcing the action that never came;
+    /// - a trailing question is excluded — that is the model asking the user
+    ///   something, which is a legitimate way to end a turn.
+    pub(crate) fn visible_text_announces_missing_tool_call(text: &str) -> bool {
+        let last_line = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        if last_line.is_empty() || last_line.ends_with('?') {
+            return false;
+        }
+        let lower = last_line.to_ascii_lowercase();
+        let opens_with_intent = [
+            "let me ",
+            "i'll ",
+            "i will ",
+            "i'm going to ",
+            "i am going to ",
+            "now i'll ",
+            "now i will ",
+            "next, i'll ",
+            "next i'll ",
+            "next, let me ",
+            "next let me ",
+            "first, let me ",
+            "first let me ",
+            // Connectors that precede the same announcement. Without these,
+            // "Now let me run the baseline request:" — the exact shape from the
+            // live transcript — slipped through unmatched.
+            "now let me ",
+            "ok, let me ",
+            "ok let me ",
+            "so let me ",
+            "then let me ",
+            "and let me ",
+            "let me now ",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix));
+        if !opens_with_intent {
+            return false;
+        }
+        // A concrete next action: either a tool-ish verb, or a line that
+        // trails into the action it is about to describe.
+        const ACTION_VERBS: &[&str] = &[
+            "run",
+            "check",
+            "fetch",
+            "send",
+            "request",
+            "call",
+            "test",
+            "try",
+            "search",
+            "read",
+            "write",
+            "edit",
+            "create",
+            "open",
+            "inspect",
+            "verify",
+            "confirm",
+            "execute",
+            "start",
+            "apply",
+            "install",
+            "download",
+            "upload",
+            "query",
+            "scan",
+            "enumerate",
+            "probe",
+            "craft",
+            "build",
+            "compile",
+            "extract",
+            "look up",
+            "grep",
+            "curl",
+            "navigate",
+            "visit",
+            "submit",
+            "poison",
+            "solve",
+            "reproduce",
+        ];
+        let names_action = ACTION_VERBS.iter().any(|verb| lower.contains(verb));
+        let trails_into_action = last_line.ends_with(':') || last_line.ends_with('…');
+        names_action || trails_into_action
+    }
+
+    /// Ask for the tool call the previous response only described.
+    ///
+    /// Same shape as [`Self::maybe_continue_stranded_tool_use`] but triggered by
+    /// the visible text rather than the provider's stop reason.
+    pub(crate) fn maybe_continue_announced_tool_call(
+        &mut self,
+        visible_text: &str,
+        attempts: &mut u32,
+    ) -> Result<bool> {
+        if !Self::visible_text_announces_missing_tool_call(visible_text) {
+            return Ok(false);
+        }
+        if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
+            logging::warn(
+                "Response announced a tool call but emitted none after the continuation budget; ending turn",
+            );
+            return Ok(false);
+        }
+        *attempts += 1;
+        logging::warn(&format!(
+            "Response announced a next step in text but made no tool call; requesting the call (attempt {}/{})",
+            attempts,
+            Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
+        ));
+        self.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "[System reminder: your last message described the next action but did not emit a tool call, so nothing ran. Emit the tool call now instead of describing it, then continue the task. Do not repeat completed work.]"
+                    .to_string(),
+                cache_control: None,
+            }],
+        );
+        self.session.save()?;
+        Ok(true)
+    }
+
     pub(crate) fn is_stranded_tool_use_stop(stop_reason: Option<&str>) -> bool {
         stop_reason
             .map(str::trim)
@@ -878,6 +1084,15 @@ pub(crate) fn retry_delay_for_error(error: &str, attempt: u32) -> u64 {
     jittered.max(base_secs).min(180)
 }
 
+/// Module-level access to [`Agent::is_provider_busy_error`].
+///
+/// The TUI owns the in-turn streaming loop for local sessions, so it needs the
+/// same verdict the agent uses. Exposing one function keeps the two layers from
+/// drifting (the agent retrying while the TUI silently gives up).
+pub(crate) fn is_provider_busy_error(error: &str) -> bool {
+    Agent::is_provider_busy_error(error)
+}
+
 #[cfg(test)]
 mod provider_error_tests {
     use super::*;
@@ -951,6 +1166,88 @@ mod provider_error_tests {
     /// auto-continue path commits the partial output and resumes instead of
     /// stalling the turn until the user types "continue" by hand.
     #[test]
+    /// The live failure: a busy upstream ended the turn and the session sat
+    /// idle until a human typed "ok" four times.
+    #[test]
+    fn busy_provider_errors_are_retried_in_turn() {
+        for message in [
+            "Provider is temporarily busy. Retry later or use /model to switch.",
+            "Alphax Free request failed (status: 429 Too Many Requests). The free route is temporarily busy.",
+            "503 Service Unavailable",
+            "502 Bad Gateway",
+            "504 Gateway Timeout",
+            "upstream overloaded",
+            "model is currently overloaded",
+            "rate limited, try again shortly",
+        ] {
+            assert!(
+                Agent::is_provider_busy_error(message),
+                "must retry in-turn: {message}"
+            );
+        }
+    }
+
+    /// A busy predicate that retries deterministic failures burns a turn's
+    /// worth of API calls and hides the real error from the user.
+    #[test]
+    fn busy_provider_predicate_rejects_non_retryable_failures() {
+        for message in [
+            "401 Unauthorized: invalid api key",
+            "400 Bad Request: unknown parameter",
+            "Insufficient credit balance, please top up",
+            "Provider guardrail stopped the response (stop_reason: refusal)",
+            "content policy violation",
+            "Provider request retry limit reached",
+        ] {
+            assert!(
+                !Agent::is_provider_busy_error(message),
+                "must not retry in-turn: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn announced_next_step_without_a_tool_call_is_detected() {
+        for text in [
+            "This is the Web cache poisoning lab.
+
+Let me confirm the cookie name and cache behavior with a baseline request.",
+            "I'll start by identifying which lab this is, then solve it.",
+            "Now let me run the baseline request:",
+            "First, let me fetch the page…",
+            "OK, let me send the payload now.",
+            "Next, I'll verify the cache is poisoned.",
+        ] {
+            assert!(
+                Agent::visible_text_announces_missing_tool_call(text),
+                "must request the tool call: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_answers_do_not_trigger_a_tool_call_continuation() {
+        for text in [
+            "The lab is solved. The victim's browser ran alert(document.cookie).",
+            "Let me know if you want me to keep going?",
+            "I'll summarize: the cookie is unkeyed and the response is cacheable.
+
+The cache is now poisoned and serving the payload.",
+            "Here is the plan.
+
+1. Confirm the cookie
+2. Poison the cache",
+            "The cookie is reflected unkeyed and the page is cacheable for 30s.",
+            "You can review the payload I sent above.",
+            "",
+        ] {
+            assert!(
+                !Agent::visible_text_announces_missing_tool_call(text),
+                "must not append a wasted continuation: {text:?}"
+            );
+        }
+    }
+
     fn alphax_free_midstream_error_is_transient_for_auto_continue() {
         assert!(Agent::is_transient_provider_error(
             "Alphax Free could not complete the streamed response. Try again shortly or switch model with /model."

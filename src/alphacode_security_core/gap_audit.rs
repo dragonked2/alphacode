@@ -233,6 +233,10 @@ impl GapAudit {
         }
     }
 
+    pub fn planned_cells(&self) -> Vec<AuditCell> {
+        self.cells.values().cloned().collect()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

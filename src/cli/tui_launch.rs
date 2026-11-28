@@ -3,14 +3,7 @@
 use anyhow::{Context, Result};
 
 const MAX_INTERACTIVE_SWARM_REPLAY_PANES: usize = 16;
-use std::io::{self, Write};
 use std::process::Command as ProcessCommand;
-
-/// Short alias so the styled console output reads cleanly at call sites.
-use crate::output_style as os;
-
-/// Additional re-exports from the output-style module for richer errors.
-use crate::alphacode_base::output_style as osx;
 
 use crate::{
     id, logging, replay, server, session, setup_hints, startup_profile, tui, video_export,
@@ -23,85 +16,7 @@ use super::terminal::{
 };
 
 pub(crate) use crate::alphacode_app_core::session_launch::resumed_window_title;
-
-pub async fn run_client() -> Result<()> {
-    let mut client = server::Client::connect().await?;
-
-    if !client.ping().await? {
-        anyhow::bail!("Failed to ping server");
-    }
-
-    println!(
-        "{}",
-        os::colorized("● Connected to AlphaCode server", "\u{1b}[38;5;10m")
-    );
-    println!(
-        "{}",
-        os::colorized(
-            "Type your message, or 'quit' to exit. Run 'alphacode' for the full TUI and /help.",
-            "\u{1b}[38;5;247m"
-        )
-    );
-    println!();
-
-    loop {
-        let (r, g, b) = crate::alphacode_core::output_enhance::pick_for_terminal_bg(
-            crate::alphacode_core::output_enhance::PaletteToken::Accent,
-        );
-        print!(
-            "{}",
-            crate::alphacode_core::output_style::truecolor("› ", r, g, b)
-        );
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        let input = input.trim();
-        if input.is_empty() {
-            continue;
-        }
-
-        if input == "quit" || input == "exit" {
-            break;
-        }
-
-        match client.send_message(input).await {
-            Ok(msg_id) => loop {
-                match client.read_event().await {
-                    Ok(event) => {
-                        use crate::protocol::ServerEvent;
-                        match event {
-                            ServerEvent::TextDelta { text } => {
-                                print!("{}", crate::output_style::terminal_text(&text));
-                                std::io::stdout().flush()?;
-                            }
-                            ServerEvent::Done { id } if id == msg_id => {
-                                break;
-                            }
-                            ServerEvent::Error { message, .. } => {
-                                eprintln!("{}", osx::error_message(&message));
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("{}", osx::error_message(&format!("Event error: {e}")));
-                        break;
-                    }
-                }
-            },
-            Err(e) => {
-                eprintln!("{}", osx::error_message(&format!("Send failed: {e}")));
-            }
-        }
-
-        println!();
-    }
-
-    Ok(())
-}
+pub use super::console_client::run_client;
 
 pub async fn run_tui_client(
     resume_session: Option<String>,
@@ -177,23 +92,18 @@ pub async fn run_tui_client(
 
     let result = app.run_remote(terminal, remote_working_dir).await;
 
-    // On the error path, `?` returns here while `tui_runtime` is still alive, so
-    // its `Drop` guarantees the terminal is restored (issue #214). On the happy
-    // path we hand the run result to the guard so it can skip the restore when
-    // we are about to exec a follow-up process.
+    // Restore before maintenance can print, fail, or replace this process.
+    // On a run error, the guard restores the terminal as it drops.
     let run_result = result?;
-
     tui_runtime.finish_for_run_result(&run_result, false);
 
     if let Some(code) = run_result.exit_code {
         std::process::exit(code);
     }
 
-    execute_requested_action(&run_result)?;
-
-    if !has_requested_action(&run_result)
-        && let Some(ref session_id) = run_result.session_id
-    {
+    if has_requested_action(&run_result) {
+        execute_requested_action(&run_result)?;
+    } else if let Some(ref session_id) = run_result.session_id {
         print_session_resume_hint(session_id);
     }
 

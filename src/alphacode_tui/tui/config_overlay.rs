@@ -146,7 +146,7 @@ pub(super) struct OverlayLayout {
 ///
 /// Split out from painting so the row arithmetic — which is where an off-by-one
 /// puts the list off the bottom of a short terminal — is testable directly.
-pub(super) fn layout(area: Rect, len: usize, has_notice: bool) -> OverlayLayout {
+pub(super) fn layout(area: Rect, len: usize, show_details: bool) -> OverlayLayout {
     // Every dimension is capped by the area *after* clamping to the preferred
     // size. `.clamp(24, 76)` alone made a 10-column terminal get a 24-wide box:
     // the border then ran off the right edge, the right-hand column of every row
@@ -155,13 +155,10 @@ pub(super) fn layout(area: Rect, len: usize, has_notice: bool) -> OverlayLayout 
     // bottom of the screen.
     let inner_width = area.width.saturating_sub(4).clamp(24, 76).min(area.width);
     // Never smaller than the content needs, never larger than the terminal.
-    let wanted = u16::try_from(len).unwrap_or(u16::MAX).saturating_add(4);
-    let inner_height = area
-        .height
-        .saturating_sub(4)
-        .min(24)
-        .max(wanted.min(area.height.saturating_sub(2)))
-        .min(area.height);
+    let wanted = u16::try_from(len.max(1))
+        .unwrap_or(u16::MAX)
+        .saturating_add(2 + u16::from(show_details));
+    let inner_height = wanted.min(24).min(area.height);
     let frame = Rect::new(
         area.x + area.width.saturating_sub(inner_width) / 2,
         area.y + area.height.saturating_sub(inner_height) / 2,
@@ -169,35 +166,16 @@ pub(super) fn layout(area: Rect, len: usize, has_notice: bool) -> OverlayLayout 
         inner_height,
     );
 
-    // Two rows of border, one for the title, one optional for the status line.
-    // The status line is only reserved when there is a row for it *and* a row
-    // for the list: on a terminal too short for both, spending the last row on
-    // the footer left the list with nothing to draw.
-    let body_height = inner_height.saturating_sub(3);
-    // A frame with fewer than four rows has no body at all — the title row
-    // fills it. Even though `body_height` is then zero and nothing is painted,
-    // the *rectangle* still has to sit inside the terminal, because the mouse
-    // handler hit-tests against it: a list positioned at `frame.y + 2` in a
-    // one-row terminal pointed one row below the bottom edge, which reads as a
-    // click outside the overlay when it is inside it. Park it on the frame's
-    // own top row when there is no body to be below the title.
-    let list_y = if body_height == 0 {
-        frame.y
-    } else {
-        frame.y + 2
+    let inner = frame.inner(Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
+    let detail_height = u16::from(show_details && inner.height > 1);
+    let list = Rect {
+        height: inner.height - detail_height,
+        ..inner
     };
-    let list = Rect::new(
-        frame.x + 1,
-        list_y,
-        frame.width.saturating_sub(2),
-        body_height,
-    );
-    let footer = Rect::new(
-        list.x,
-        list.y.saturating_add(list.height),
-        list.width,
-        u16::from(has_notice && body_height > 0),
-    );
+    let footer = Rect::new(inner.x, list.bottom(), inner.width, detail_height);
     OverlayLayout {
         frame,
         list,
@@ -205,16 +183,15 @@ pub(super) fn layout(area: Rect, len: usize, has_notice: bool) -> OverlayLayout 
     }
 }
 
-/// Title line for the overlay's border.
-pub(super) fn title(width: u16) -> &'static str {
-    if width >= 68 {
-        " Settings  ·  ↑/↓ move  ·  Space or Enter toggle  ·  Esc/q close "
-    } else if width >= 42 {
-        " Settings · ↑↓ move · Enter toggle · Esc "
-    } else if width >= 30 {
-        " Settings · Enter toggle · Esc "
+pub(super) fn controls(width: u16) -> &'static str {
+    if width >= 46 {
+        " ↑↓ move · Space/Enter toggle · Esc close "
+    } else if width >= 24 {
+        " Enter toggle · Esc "
+    } else if width >= 5 {
+        " Esc "
     } else {
-        " Settings "
+        ""
     }
 }
 
@@ -226,18 +203,33 @@ pub(super) fn title(width: u16) -> &'static str {
 /// count, both of which can change between the last paint and the click, and a
 /// click judged against a stale-shaped box either dismisses the overlay while it
 /// is still under the cursor or fails to dismiss it when it is not.
+#[cfg(not(test))]
 static PAINTED_FRAME: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    static PAINTED_FRAME: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+}
 
 /// Record the rectangle the overlay was painted into.
 pub(super) fn record_painted_frame(rect: Rect) {
+    #[cfg(not(test))]
     if let Ok(mut slot) = PAINTED_FRAME.lock() {
         *slot = Some(rect);
     }
+    #[cfg(test)]
+    PAINTED_FRAME.set(Some(rect));
 }
 
 /// The rectangle the overlay was last painted into, if it has been painted.
 pub(super) fn painted_frame() -> Option<Rect> {
-    PAINTED_FRAME.lock().ok().and_then(|slot| *slot)
+    #[cfg(not(test))]
+    {
+        PAINTED_FRAME.lock().ok().and_then(|slot| *slot)
+    }
+    #[cfg(test)]
+    {
+        PAINTED_FRAME.get()
+    }
 }
 
 /// The settings that fit on screen, paired with their absolute index.
@@ -288,7 +280,6 @@ mod tests {
     /// not dismiss the overlay, and one that lands outside must.
     #[test]
     fn painted_frame_round_trips() {
-        assert!(painted_frame().is_none(), "nothing painted yet");
         let rect = Rect::new(10, 4, 60, 20);
         record_painted_frame(rect);
         assert_eq!(painted_frame(), Some(rect));
@@ -301,18 +292,21 @@ mod tests {
     fn layout_survives_a_short_terminal() {
         for height in [0u16, 1, 2, 3, 4, 5, 8] {
             for width in [0u16, 1, 10, 40, 200] {
-                let area = Rect::new(0, 0, width, height);
+                let area = Rect::new(10, 6, width, height);
                 let layout = layout(area, 5, true);
                 assert!(
-                    layout.list.y.saturating_add(layout.list.height) <= area.y + area.height,
+                    layout.list.bottom() <= area.bottom(),
                     "list escapes the terminal at {width}x{height}: {layout:?}"
                 );
-                assert!(
-                    layout.frame.width <= width.max(1) || width == 0,
-                    "frame wider than the terminal at {width}x{height}: {layout:?}"
-                );
+                assert!(layout.frame.right() <= area.right());
+                if layout.footer.height > 0 {
+                    assert!(layout.list.height > 0);
+                    assert_eq!(layout.list.bottom(), layout.footer.top());
+                    assert!(layout.footer.bottom() < layout.frame.bottom());
+                }
             }
         }
+        assert_eq!(layout(Rect::new(0, 0, 40, 3), 5, true).list.height, 1);
     }
 
     /// Scrolling the list must never orphan the highlight: whatever row is

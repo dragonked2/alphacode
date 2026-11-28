@@ -391,6 +391,10 @@ pub trait TuiState {
     fn prompt_history_search(&self) -> Option<PromptHistorySearchView> {
         None
     }
+    /// Byte offset of the caret within the prompt-history query.
+    fn prompt_history_search_cursor(&self) -> Option<usize> {
+        self.prompt_history_search().map(|view| view.query.len())
+    }
     /// Snapshot of the Ctrl+F find-in-page overlay, or None when it is closed.
     ///
     /// The renderer uses this to learn the query it has to search for; the

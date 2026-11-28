@@ -542,42 +542,9 @@ impl App {
         super::path_suggest::mention_at(&self.input, self.cursor_pos)
     }
 
-    /// Path suggestions for the `@`-mention at `cursor`, if the draft has one.
-    ///
-    /// Returns `None` when the caret is not inside an `@`-mention (the caller
-    /// then falls back to the command catalogue). An empty vector means the
-    /// caret *is* inside a mention but nothing matched it.
-    fn mention_suggestions(
-        &self,
-        input: &str,
-        cursor: usize,
-    ) -> Option<(
-        super::path_suggest::MentionToken,
-        Vec<(String, &'static str)>,
-    )> {
-        let mention = super::path_suggest::mention_at(input, cursor)?;
-        let candidates = super::path_suggest::candidates(mention.fragment());
-        let suggestions = candidates
-            .into_iter()
-            .map(|candidate| {
-                (
-                    super::path_suggest::label(&candidate),
-                    super::path_suggest::description(&candidate),
-                )
-            })
-            .collect();
-        Some((mention, suggestions))
-    }
-
-    /// Get command suggestions based on current input (or base input for cycling)
+    /// Get slash-command suggestions for the current input or tab cycle base.
     pub(super) fn get_suggestions_for(&self, input: &str) -> Vec<(String, &'static str)> {
         let input = input.trim_start();
-
-        // An `@`-mention inside the draft wins over the command catalogue:
-        // the user is naming a file, not invoking a command.
-        if let Some((_mention, suggestions)) = self.mention_suggestions(input, input.len()) {
-            return suggestions;
-        }
 
         // Only show suggestions when input starts with /
         if !input.starts_with('/') {
@@ -1337,19 +1304,25 @@ impl App {
         &self,
         signature: &CommandSuggestionsSignature,
     ) -> Vec<(String, &'static str)> {
-        // A palette the user explicitly dismissed stays dismissed for the
-        // slash token that was open. Typing a *different* command reopens it.
-        if let Some(prefix) = self.dismissed_slash_prefix.as_deref()
-            && let Some(token) = crate::alphacode_tui::tui::composer_token::slash_token(&self.input)
-            && token.starts_with(prefix)
-        {
-            return Vec::new();
-        }
-
         // An `@`-mention is a file reference, not a command: the path palette
         // takes over the whole popup.
-        if let Some((mention, suggestions)) = self.mention_suggestions(&self.input, self.cursor_pos)
-        {
+        if let Some(mention) = self.active_mention() {
+            if matches!(
+                &self.dismissed_suggestion,
+                Some(DismissedComposerSuggestion::Mention(dismissed)) if *dismissed == mention
+            ) {
+                self.command_suggestions_mention.borrow_mut().take();
+                return Vec::new();
+            }
+            let suggestions = super::path_suggest::candidates(mention.fragment())
+                .into_iter()
+                .map(|candidate| {
+                    (
+                        super::path_suggest::label(&candidate),
+                        super::path_suggest::description(&candidate),
+                    )
+                })
+                .collect();
             // Remember which token the list was built from. Accepting a path
             // replaces that token; re-deriving it from the caret at
             // acceptance time would destroy the whole draft if the caret had
@@ -1358,6 +1331,13 @@ impl App {
             return suggestions;
         }
         *self.command_suggestions_mention.borrow_mut() = None;
+
+        if let Some(DismissedComposerSuggestion::Command(prefix)) = &self.dismissed_suggestion
+            && let Some(token) = crate::alphacode_tui::tui::composer_token::slash_token(&self.input)
+            && token.starts_with(prefix.as_str())
+        {
+            return Vec::new();
+        }
 
         // While an interactive prompt is waiting for typed input (API key,
         // OAuth callback, account label, SSH target), the composer is an
@@ -1459,23 +1439,35 @@ impl App {
         }
     }
 
-    /// Dismiss the command palette for the slash token currently being typed.
+    /// Dismiss suggestions for the token currently being typed.
     ///
     /// The draft is deliberately left intact: the popup is an overlay, and an
     /// overlay must never eat the text the user typed. The dismissal is
-    /// scoped to the token that was open, so typing a different command
+    /// scoped to the token that was open, so typing a different token
     /// reopens the palette right away.
     pub(super) fn dismiss_command_suggestions(&mut self) -> bool {
-        let Some(token) = crate::alphacode_tui::tui::composer_token::slash_token(&self.input)
-        else {
-            return false;
+        let mention = self.command_suggestions_mention.borrow_mut().take();
+        let dismissed = if let Some(mention) = mention {
+            DismissedComposerSuggestion::Mention(mention)
+        } else {
+            let Some(token) = crate::alphacode_tui::tui::composer_token::slash_token(&self.input)
+            else {
+                return false;
+            };
+            DismissedComposerSuggestion::Command(token.to_string())
         };
-        self.dismissed_slash_prefix = Some(token.to_string());
+        self.dismissed_suggestion = Some(dismissed);
         self.reset_tab_completion();
         // Drop the per-frame suggestion memo so the rest of this frame draws
         // the dismissed state instead of the stale popup.
         *self.command_suggestions_cache.borrow_mut() = None;
         true
+    }
+
+    pub(super) fn clear_suggestion_dismissal(&mut self) {
+        if self.dismissed_suggestion.take().is_some() {
+            *self.command_suggestions_cache.get_mut() = None;
+        }
     }
 
     pub(super) fn accept_selected_command_suggestion(&mut self) -> bool {
@@ -1684,7 +1676,7 @@ impl App {
     pub fn autocomplete(&mut self) -> bool {
         // `Tab` is an explicit "I want completions" gesture, so it reopens a
         // palette the user dismissed with `Esc`.
-        self.dismissed_slash_prefix = None;
+        self.clear_suggestion_dismissal();
 
         // A path mention is completed in place: the `@token` is replaced and
         // the rest of the draft is left alone.

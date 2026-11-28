@@ -10,7 +10,9 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use super::App;
-use crate::alphacode_tui::tui::core::{next_grapheme_boundary, prev_grapheme_boundary};
+use crate::alphacode_tui::tui::core::{
+    next_grapheme_boundary, prev_grapheme_boundary, snap_grapheme_caret,
+};
 use crate::alphacode_tui::tui::transcript_search::{
     TranscriptSearchMatch, TranscriptSearchState, TranscriptSearchView,
 };
@@ -246,7 +248,7 @@ impl App {
         };
         let cursor = state.query_cursor.min(state.query.len());
         state.query.insert_str(cursor, text);
-        state.query_cursor = snap_query_cursor(&state.query, cursor + text.len());
+        state.query_cursor = snap_grapheme_caret(&state.query, cursor + text.len());
         state.selected = 0;
         self.invalidate_transcript_search_index();
     }
@@ -262,7 +264,7 @@ impl App {
         }
         let previous = prev_grapheme_boundary(&state.query, cursor);
         state.query.replace_range(previous..cursor, "");
-        state.query_cursor = snap_query_cursor(&state.query, previous);
+        state.query_cursor = snap_grapheme_caret(&state.query, previous);
         state.selected = 0;
         self.invalidate_transcript_search_index();
     }
@@ -278,7 +280,7 @@ impl App {
         }
         let next = next_grapheme_boundary(&state.query, cursor);
         state.query.replace_range(cursor..next, "");
-        state.query_cursor = snap_query_cursor(&state.query, cursor);
+        state.query_cursor = snap_grapheme_caret(&state.query, cursor);
         state.selected = 0;
         self.invalidate_transcript_search_index();
     }
@@ -316,7 +318,7 @@ impl App {
             return;
         }
         state.query.replace_range(start..cursor, "");
-        state.query_cursor = snap_query_cursor(&state.query, start);
+        state.query_cursor = snap_grapheme_caret(&state.query, start);
         state.selected = 0;
         self.invalidate_transcript_search_index();
     }
@@ -360,12 +362,4 @@ impl App {
             current_line,
         })
     }
-}
-
-/// An edit can join the graphemes on either side of the caret.
-fn snap_query_cursor(text: &str, cursor: usize) -> usize {
-    if cursor == 0 {
-        return 0;
-    }
-    next_grapheme_boundary(text, prev_grapheme_boundary(text, cursor))
 }

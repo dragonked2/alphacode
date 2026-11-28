@@ -98,3 +98,48 @@ fn model_picker_hotkey_hint_renders_above_the_box() {
         lines[hint_row]
     );
 }
+
+#[test]
+fn model_picker_keeps_search_tail_and_escape_visible_in_short_filtered_layout() {
+    let mut state = model_picker_state();
+    let picker = state.inline_interactive_state.as_mut().unwrap();
+    picker.filter = "長い名前を検索するための照合文字列e\u{301}".to_owned();
+    picker.filtered.clear();
+
+    let lines = render_inline_picker(&state, 32, 4);
+    assert!(lines.iter().any(|line| line.contains("…")));
+    assert!(
+        lines.iter().any(|line| line.contains("列 e\u{301}")),
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|line| line.contains("No matches")));
+    assert!(lines.last().unwrap().contains("Esc clear"));
+}
+
+#[test]
+fn model_picker_marks_an_unavailable_selection_and_keeps_footer_visible() {
+    let mut state = model_picker_state();
+    let picker = state.inline_interactive_state.as_mut().unwrap();
+    picker.entries[0].options[0].available = false;
+    let lines = render_inline_picker(&state, 64, 5);
+
+    assert!(lines.iter().any(|line| line.contains("▸×")));
+    assert!(lines.last().unwrap().contains("Enter · Esc"));
+}
+
+#[test]
+fn model_picker_keeps_a_suffix_match_visible_in_the_model_column() {
+    let mut state = model_picker_state();
+    let picker = state.inline_interactive_state.as_mut().unwrap();
+    picker.entries[0].name = "vendor/collection/unusually-long-selected-model".to_owned();
+    picker.filter = "model".to_owned();
+
+    let lines = render_inline_picker(&state, 34, 6);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("▸") && line.contains("model")),
+        "{}",
+        lines.join("\n")
+    );
+}

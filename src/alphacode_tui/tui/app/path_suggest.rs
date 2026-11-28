@@ -104,7 +104,7 @@ impl PathCandidate {
 }
 
 /// The `@`-mention token the caret currently sits in.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionToken {
     /// Byte offset of the `@` inside the composer buffer.
     pub start: usize,

@@ -93,6 +93,17 @@ pub struct BountyTask {
     pub max_retries: u32,
 }
 
+impl BountyTask {
+    /// Only passive inventory tasks are safe to replay without reconciliation.
+    /// Scanner/exploitation tools are conservative by default, regardless of phase.
+    pub fn replay_safe(&self) -> bool {
+        matches!(
+            self.tool.as_str(),
+            "subfinder" | "amass" | "assetfinder" | "gau" | "waybackurls" | "dnsx"
+        )
+    }
+}
+
 /// Audit of one executor attempt. Input indices refer to the persisted manifest.
 /// Completing a task makes its observations available to dependents; this audit
 /// separately records whether every hydrated call and observation was retained.
@@ -391,6 +402,7 @@ pub struct BugBountyOrchestrator {
     /// engagement is what makes the wrap-up audit derive from data instead of
     /// recollection.
     pub gap_audit: Arc<RwLock<GapAudit>>,
+    task_pool: Arc<crate::alphacode_security_core::probe_runtime::ProbePool>,
 }
 
 impl BugBountyOrchestrator {
@@ -412,6 +424,10 @@ impl BugBountyOrchestrator {
             tool_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
             control_ledger: Arc::new(RwLock::new(ControlLedger::new())),
             gap_audit: Arc::new(RwLock::new(GapAudit::new())),
+            task_pool: Arc::new(
+                crate::alphacode_security_core::probe_runtime::ProbePool::new(6)
+                    .expect("positive concurrency"),
+            ),
         }
     }
 
@@ -835,6 +851,13 @@ impl BugBountyOrchestrator {
                 max_retries: 3,
             },
         );
+
+        let mut dns_watch = tasks["recon_dnsx"].clone();
+        dns_watch.id = "surface_dns_watch".into();
+        dns_watch.name = "DNS watch over discovered in-scope hosts".into();
+        dns_watch.phase = BountyPhase::AttackSurfaceMapping;
+        dns_watch.dependencies = vec!["recon_subfinder".into(), "recon_amass".into()];
+        tasks.insert(dns_watch.id.clone(), dns_watch);
 
         // Phase 2: Attack Surface Mapping
         tasks.insert(
@@ -1745,7 +1768,11 @@ impl BugBountyOrchestrator {
                 .map(|task| {
                     let executor = &executor;
                     async move {
-                        let result = executor(&task).await;
+                        let resource = (!task.replay_safe()).then_some(self.target.as_str());
+                        let result = match self.task_pool.acquire(resource).await {
+                            Ok(_permit) => executor(&task).await,
+                            Err(error) => Err(anyhow::anyhow!(error)),
+                        };
                         (task.id.clone(), result)
                     }
                 })
@@ -1799,7 +1826,7 @@ impl BugBountyOrchestrator {
             let Some(task) = tasks.get_mut(id) else {
                 continue;
             };
-            if task.retry_count >= task.max_retries {
+            if !task.replay_safe() || task.retry_count >= task.max_retries {
                 continue;
             }
             task.retry_count += 1;
@@ -1939,6 +1966,39 @@ impl std::fmt::Display for OrchestratorSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn state_changing_tasks_serialize_and_do_not_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let orch = BugBountyOrchestrator::new("owned.example");
+        orch.initialize().await.unwrap();
+        let mut selected = orch.get_tasks_for_phase(BountyPhase::Reconnaissance).await;
+        selected.truncate(2);
+        {
+            let mut tasks = orch.tasks.write().await;
+            tasks.clear();
+            for mut task in selected {
+                task.tool = "custom_mutation".into();
+                tasks.insert(task.id.clone(), task);
+            }
+        }
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let results = orch
+            .execute_phase_tasks(BountyPhase::Reconnaissance, |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Err(anyhow::anyhow!("connection reset by peer"))
+            })
+            .await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn canaries_surround_the_actual_probe_execution() {

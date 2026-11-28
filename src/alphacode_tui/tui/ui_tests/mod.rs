@@ -235,6 +235,7 @@ struct TestState {
     provider_model: Option<String>,
     working_dir: Option<String>,
     current_context_tokens: Option<u64>,
+    context_window: Option<usize>,
     info_widget_data: info_widget::InfoWidgetData,
     suppress_info_widgets: bool,
     display_messages: Vec<DisplayMessage>,
@@ -502,7 +503,7 @@ impl crate::alphacode_tui::tui::TuiState for TestState {
         Default::default()
     }
     fn context_limit(&self) -> Option<usize> {
-        None
+        self.context_window
     }
     fn info_widget_overlays_enabled(&self) -> bool {
         !self.suppress_info_widgets

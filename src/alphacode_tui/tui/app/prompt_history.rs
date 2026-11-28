@@ -14,6 +14,9 @@
 
 use super::App;
 use super::input::PASTE_PLACEHOLDER;
+use crate::alphacode_tui::tui::core::{
+    next_grapheme_boundary, prev_grapheme_boundary, snap_grapheme_caret,
+};
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::path::{Path, PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
@@ -39,6 +42,8 @@ pub(super) struct PromptCompletionIndex {
 pub(crate) struct PromptHistorySearchState {
     /// Current filter text typed into the overlay.
     pub(crate) query: String,
+    /// Byte position of the editing caret within `query`.
+    pub(super) query_cursor: usize,
     /// Selected index into `matches` (0 = newest match).
     pub(crate) selected: usize,
     /// Matching prompts, newest first, refreshed on every query change.
@@ -169,18 +174,71 @@ fn dedupe_keep_last(entries: Vec<String>) -> Vec<String> {
 }
 
 /// Collapse a prompt to a single display line for the search overlay.
-fn single_line_preview(text: &str) -> String {
-    let mut line: String = text
+fn single_line_preview(text: &str, query: &str) -> String {
+    use crate::alphacode_tui_tool_display::truncate_tail_display;
+
+    let line = text
         .split('\n')
         .map(str::trim)
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ⏎ ");
-    if line.chars().count() > 160 {
-        line = line.chars().take(159).collect();
-        line.push('…');
+    if line.chars().count() <= 160 {
+        return line;
     }
-    line
+    let anchor = query
+        .split_whitespace()
+        .next()
+        .and_then(|term| crate::alphacode_fuzzy::fuzzy_match(term, &line))
+        .and_then(|matched| matched.positions.first().copied())
+        .and_then(|position| line.char_indices().nth(position).map(|(index, _)| index))
+        .unwrap_or(0);
+    let anchor = snap_grapheme_caret(&line, anchor);
+    let start = line[..anchor]
+        .grapheme_indices(true)
+        .rev()
+        .nth(7)
+        .map_or(0, |(index, _)| index);
+    if start == 0 {
+        truncate_tail_display(&line, 160)
+    } else {
+        format!("…{}", truncate_tail_display(&line[start..], 159))
+    }
+}
+
+impl PromptHistorySearchState {
+    /// Move the caret without re-ranking results, and report actual edits.
+    fn edit_query(&mut self, code: KeyCode, modifiers: KeyModifiers) -> bool {
+        let cursor = self.query_cursor;
+        match code {
+            KeyCode::Left => self.query_cursor = prev_grapheme_boundary(&self.query, cursor),
+            KeyCode::Right => self.query_cursor = next_grapheme_boundary(&self.query, cursor),
+            KeyCode::Home => self.query_cursor = 0,
+            KeyCode::End => self.query_cursor = self.query.len(),
+            KeyCode::Backspace | KeyCode::Delete => {
+                let range = if code == KeyCode::Backspace {
+                    prev_grapheme_boundary(&self.query, cursor)..cursor
+                } else {
+                    cursor..next_grapheme_boundary(&self.query, cursor)
+                };
+                if range.is_empty() {
+                    return false;
+                }
+                let start = range.start;
+                self.query.replace_range(range, "");
+                self.query_cursor = snap_grapheme_caret(&self.query, start);
+                return true;
+            }
+            _ => {
+                if let Some(text) = super::input::text_input_for_key(code, modifiers) {
+                    self.query.insert_str(cursor, &text);
+                    self.query_cursor = snap_grapheme_caret(&self.query, cursor + text.len());
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 impl App {
@@ -400,20 +458,24 @@ impl App {
         let mut matches: Vec<String> = if query.is_empty() {
             Vec::new()
         } else {
-            let mut scored: Vec<(i32, usize, String)> = history
+            let terms = query
+                .split_whitespace()
+                .nth(1)
+                .map(|_| crate::alphacode_fuzzy::PreparedTokenQuery::new(&query));
+            let mut scored: Vec<_> = history
                 .into_iter()
                 .enumerate()
                 .filter_map(|(recency, prompt)| {
-                    // Free-form matcher: the query may match anywhere in the
-                    // prompt (the slash-command scorer requires an anchored
-                    // start and misses mid-prompt words).
-                    crate::alphacode_fuzzy::fuzzy_score(&query, &prompt)
-                        .map(|score| (score, recency, prompt))
+                    // Phrase matches lead. Independent terms also let a file
+                    // name and a remembered word find the same prompt in
+                    // either order.
+                    let ordered = crate::alphacode_fuzzy::fuzzy_score(&query, &prompt);
+                    let score = ordered.or_else(|| terms.as_ref()?.score(&prompt))?;
+                    Some((ordered.is_some(), score, recency, prompt))
                 })
                 .collect();
-            // Best fuzzy score first; ties broken by recency (newest first).
-            scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-            scored.into_iter().map(|(_, _, prompt)| prompt).collect()
+            scored.sort_by_key(|entry| std::cmp::Reverse((entry.0, entry.1, entry.2)));
+            scored.into_iter().map(|(_, _, _, prompt)| prompt).collect()
         };
         matches.truncate(MAX_SEARCH_MATCHES);
         state.selected = state.selected.min(matches.len().saturating_sub(1));
@@ -467,12 +529,15 @@ impl App {
                 self.cancel_prompt_history_search();
             }
             KeyCode::Enter => {
-                let selected = self
-                    .prompt_history_search
-                    .as_ref()
-                    .and_then(|state| state.matches.get(state.selected).cloned());
-                self.prompt_history_search = None;
+                let Some(state) = self.prompt_history_search.take() else {
+                    return;
+                };
+                let selected = state.matches.into_iter().nth(state.selected);
                 if let Some(prompt) = selected {
+                    self.input = state.original_input;
+                    self.pasted_contents = state.original_pastes;
+                    self.cursor_pos = state.original_cursor;
+                    self.remember_input_undo_state();
                     self.input = prompt;
                     self.pasted_contents.clear();
                     self.clear_input_selection();
@@ -485,29 +550,11 @@ impl App {
             KeyCode::Up => self.step_prompt_history_search(1),
             KeyCode::Char('r') if ctrl => self.step_prompt_history_search(1),
             KeyCode::Down => self.step_prompt_history_search(-1),
-            KeyCode::Backspace => {
-                if let Some(state) = self.prompt_history_search.as_mut() {
-                    // Delete one user-perceived character, not merely the last
-                    // Unicode scalar. A scalar-only pop splits emoji ZWJ
-                    // sequences and combining-mark clusters, leaving a query
-                    // that can no longer be rendered or matched consistently.
-                    let previous_boundary = state
-                        .query
-                        .grapheme_indices(true)
-                        .next_back()
-                        .map(|(start, _)| start);
-                    if let Some(start) = previous_boundary {
-                        state.query.truncate(start);
-                    }
-                }
-                self.refresh_prompt_history_search_matches();
-            }
             _ => {
-                if let Some(text) = super::input::text_input_for_key(code, modifiers) {
-                    if let Some(state) = self.prompt_history_search.as_mut() {
-                        state.query.push_str(&text);
-                        state.selected = 0;
-                    }
+                if let Some(state) = self.prompt_history_search.as_mut()
+                    && state.edit_query(code, modifiers)
+                {
+                    state.selected = 0;
                     self.refresh_prompt_history_search_matches();
                 }
             }
@@ -536,7 +583,7 @@ impl App {
             matches: state
                 .matches
                 .iter()
-                .map(|prompt| single_line_preview(prompt))
+                .map(|prompt| single_line_preview(prompt, state.query.trim()))
                 .collect(),
             selected: state.selected,
         })

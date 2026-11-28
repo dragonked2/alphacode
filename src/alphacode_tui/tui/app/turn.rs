@@ -144,6 +144,12 @@ impl App {
         let mut status_spinner_renderer = super::run_shell::StatusSpinnerRenderer::default();
         let mut network_retry_available = !self.provider.handles_tools_internally();
         let mut memory_context_queued = false;
+        // In-turn retries for a busy provider (429/503/"temporarily busy").
+        // Kept separate from `network_retry_available`, which governs
+        // connectivity probes: a busy upstream is reachable, it just cannot
+        // serve this request yet, so the wait is a sleep rather than a
+        // reconnect watch.
+        let mut provider_busy_retries: u8 = 0;
 
         'turn_loop: loop {
             // Mark the turn as in-flight work: from here until the turn ends,
@@ -904,6 +910,39 @@ impl App {
                                             && current_tool.is_none()
                                             && self.streaming.streaming_text.is_empty()
                                             && !saw_message_end;
+                                        // A busy/overloaded provider is a wait, not a
+                                        // failure. Retry inside the turn while the request
+                                        // is still validly formed; only a non-retryable
+                                        // error class should reach the prompt.
+                                        if no_partial_output
+                                            && provider_busy_retries
+                                                < App::PROVIDER_BUSY_MAX_RETRIES
+                                            && crate::alphacode_app_core::agent::is_provider_busy_error(&message)
+                                        {
+                                            provider_busy_retries += 1;
+                                            let wait = App::provider_busy_backoff(
+                                                provider_busy_retries,
+                                                crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(&message),
+                                            );
+                                            crate::logging::warn(&format!(
+                                                "Provider busy; retrying in-turn (attempt {}/{}) after {}s: {}",
+                                                provider_busy_retries,
+                                                App::PROVIDER_BUSY_MAX_RETRIES,
+                                                wait.as_secs(),
+                                                message
+                                            ));
+                                            self.status = ProcessingStatus::WaitingForNetwork {
+                                                listener: format!(
+                                                    "provider busy - retry {}/{} in {}s",
+                                                    provider_busy_retries,
+                                                    App::PROVIDER_BUSY_MAX_RETRIES,
+                                                    wait.as_secs()
+                                                ),
+                                            };
+                                            status_spinner_renderer.draw_full(self, terminal)?;
+                                            tokio::time::sleep(wait).await;
+                                            continue 'turn_loop;
+                                        }
                                         if network_retry_available && !provider_manages_tools && no_partial_output
                                             && let Some(reason) = crate::network_retry::classify_message(&message)
                                         {

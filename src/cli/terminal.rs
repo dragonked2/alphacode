@@ -1,9 +1,12 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use std::io::{self, IsTerminal, Write};
 use std::panic;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{id, session, telemetry, tui};
+
+pub use crate::alphacode_core::panic_util::panic_payload_to_string;
 
 pub struct TuiRuntimeState {
     mouse_capture: bool,
@@ -20,6 +23,7 @@ const WINDOWS_VT_MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?
 const WINDOWS_VT_MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
+static TUI_KEYBOARD_ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 fn sync_windows_vt_mouse_capture(enabled: bool) -> io::Result<()> {
@@ -47,15 +51,6 @@ struct InheritedTerminalModes {
 }
 
 impl InheritedTerminalModes {
-    fn encode(self) -> String {
-        format!(
-            "mouse={},keyboard={},focus={}",
-            u8::from(self.mouse_capture),
-            u8::from(self.keyboard_enhanced),
-            u8::from(self.focus_change)
-        )
-    }
-
     fn decode(value: &str) -> Option<Self> {
         let mut modes = Self {
             mouse_capture: false,
@@ -117,16 +112,15 @@ impl TuiRuntimeGuard {
     }
 
     pub fn finish_for_run_result(
-        mut self,
+        self,
         run_result: &crate::alphacode_tui::tui::RunResult,
         extra_exec: bool,
     ) {
-        if run_result_will_exec(run_result, extra_exec) {
-            export_tui_exec_handoff(&self.state);
+        self.finish(true);
+        if extra_exec || super::hot_exec::has_requested_action(run_result) {
+            let theme = crate::alphacode_tui::tui::theme_detect::current_theme_label();
+            crate::alphacode_core::env::set_var(INHERITED_THEME_ENV, theme);
         }
-
-        cleanup_tui_runtime_for_run_result(&self.state, run_result, extra_exec);
-        self.armed = false;
     }
 }
 
@@ -154,16 +148,38 @@ fn should_record_panic_as_crash(status: &session::SessionStatus) -> bool {
 }
 
 fn restore_terminal_after_failed_init() {
-    let _ = crossterm::terminal::disable_raw_mode();
+    restore_keyboard_reporting();
     let _ = crossterm::execute!(
-        io::stderr(),
+        io::stdout(),
         crossterm::event::DisableBracketedPaste,
         crossterm::event::DisableFocusChange,
-        crossterm::event::DisableMouseCapture,
-        crossterm::cursor::Show
+        crossterm::event::DisableMouseCapture
     );
     let _ = sync_windows_vt_mouse_capture(false);
-    crate::alphacode_tui_style::restore_terminal_quietly();
+    restore_base_terminal();
+}
+
+fn restore_keyboard_reporting() {
+    // Signal and panic cleanup may run before the guard drops. Pop the
+    // keyboard stack once while the TUI still owns the alternate screen.
+    if TUI_KEYBOARD_ENABLED.swap(false, Ordering::Relaxed) {
+        tui::disable_keyboard_enhancement();
+    }
+}
+
+fn restore_base_terminal() {
+    if let Err(error) = crossterm::terminal::disable_raw_mode() {
+        crate::logging::warn(&format!("failed to restore cooked terminal input: {error}"));
+    }
+    if let Err(error) = crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)
+    {
+        crate::logging::warn(&format!(
+            "failed to restore primary terminal screen: {error}"
+        ));
+    }
+    if let Err(error) = crossterm::execute!(io::stdout(), crossterm::cursor::Show) {
+        crate::logging::warn(&format!("failed to restore the terminal cursor: {error}"));
+    }
 }
 
 pub fn install_panic_hook() {
@@ -177,7 +193,9 @@ pub fn install_panic_hook() {
         if crate::alphacode_core::panic_util::panic_output_suppressed() {
             return;
         }
-        restore_terminal_after_failed_init();
+        if io::stdout().is_terminal() {
+            restore_terminal_after_failed_init();
+        }
         // Flush the buffered log before the default hook prints the panic, so
         // the crash context is on disk even if the process aborts right after.
         crate::alphacode_logging::flush();
@@ -212,16 +230,6 @@ pub fn mark_current_session_crashed(message: String) {
             session.mark_crashed(Some(message));
             let _ = session.save();
         }
-    }
-}
-
-pub fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_string()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic payload".to_string()
     }
 }
 
@@ -307,22 +315,17 @@ pub fn ensure_interactive_terminal() -> Result<()> {
 }
 
 fn init_tui_terminal(inherited_terminal: bool) -> Result<ratatui::DefaultTerminal> {
-    ensure_interactive_terminal()?;
-
     if inherited_terminal {
-        init_tui_terminal_resume()
-    } else {
-        match panic::catch_unwind(panic::AssertUnwindSafe(ratatui::init)) {
-            Ok(terminal) => Ok(terminal),
-            Err(payload) => {
-                restore_terminal_after_failed_init();
-                Err(anyhow!(
-                    "failed to initialize terminal: {}",
-                    panic_payload_to_string(payload.as_ref())
-                ))
-            }
-        }
+        return init_tui_terminal_resume();
     }
+
+    // Alphacode already owns panic cleanup. Construct the terminal directly so
+    // Ratatui cannot install another hook that prints during a console failure.
+    crossterm::terminal::enable_raw_mode().context("Failed to enable raw terminal input")?;
+    crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)
+        .context("Failed to open the alternate terminal screen")?;
+    ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(io::stdout()))
+        .context("Failed to initialize the terminal")
 }
 
 /// Complete every fallible base-mode operation before pushing keyboard state.
@@ -374,10 +377,7 @@ fn enable_terminal_modes(
     )
 }
 
-fn restore_failed_runtime_setup(inherited_modes: Option<InheritedTerminalModes>) {
-    if inherited_modes.is_some_and(|modes| modes.keyboard_enhanced) {
-        tui::disable_keyboard_enhancement();
-    }
+fn restore_failed_runtime_setup() {
     restore_terminal_after_failed_init();
     // A failed resume has restored ordinary terminal modes. A retry in this
     // process must initialize normally rather than trusting the old handoff.
@@ -396,8 +396,13 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
         .as_deref()
         .and_then(InheritedTerminalModes::decode);
     let inherited_terminal = has_terminal_exec_handoff(is_resuming, inherited_modes);
+    let owned_inherited_modes = inherited_terminal.then_some(inherited_modes).flatten();
+    TUI_KEYBOARD_ENABLED.store(
+        owned_inherited_modes.is_some_and(|modes| modes.keyboard_enhanced),
+        Ordering::Relaxed,
+    );
 
-    if inherited_terminal {
+    if is_resuming && (inherited_terminal || inherited_theme.is_some()) {
         crate::alphacode_tui::tui::theme_detect::init_theme_mode_for_resume(
             inherited_theme.as_deref(),
         );
@@ -405,11 +410,10 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
         crate::alphacode_tui::tui::theme_detect::init_theme_mode();
     }
 
-    let owned_inherited_modes = inherited_terminal.then_some(inherited_modes).flatten();
     let terminal = match init_tui_terminal(inherited_terminal) {
         Ok(terminal) => terminal,
         Err(error) => {
-            restore_failed_runtime_setup(owned_inherited_modes);
+            restore_failed_runtime_setup();
             return Err(error);
         }
     };
@@ -426,13 +430,15 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
             focus_change: perf_policy.enable_focus_change,
         };
 
-        let modes = inherited_modes.unwrap_or(fallback_modes);
+        let modes = owned_inherited_modes.unwrap_or(fallback_modes);
         let modes = enable_terminal_modes(
             modes.keyboard_enhanced,
             modes.mouse_capture,
             modes.focus_change,
             inherited_terminal,
-        )?;
+        )
+        .context("Failed to configure terminal input")?;
+        TUI_KEYBOARD_ENABLED.store(modes.keyboard_enhanced, Ordering::Relaxed);
 
         crate::alphacode_core::env::remove_var(INHERITED_MODES_ENV);
         crate::alphacode_core::env::remove_var(INHERITED_THEME_ENV);
@@ -463,7 +469,7 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
             }),
         )),
         Err(error) => {
-            restore_failed_runtime_setup(owned_inherited_modes);
+            restore_failed_runtime_setup();
             Err(error)
         }
     }
@@ -493,15 +499,8 @@ fn cleanup_tui_runtime(state: &TuiRuntimeState, restore_terminal: bool) {
         return;
     }
 
-    {
-        let mut stdout = io::stdout().lock();
-        if let Err(error) = crossterm::execute!(
-            stdout,
-            crossterm::event::DisableBracketedPaste,
-            crossterm::cursor::Show
-        ) {
-            crate::logging::warn(&format!("failed to restore terminal input state: {error}"));
-        }
+    if let Err(error) = crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste) {
+        crate::logging::warn(&format!("failed to disable bracketed paste: {error}"));
     }
 
     if state.focus_change
@@ -525,58 +524,12 @@ fn cleanup_tui_runtime(state: &TuiRuntimeState, restore_terminal: bool) {
         }
     }
 
-    if state.keyboard_enhanced {
-        tui::disable_keyboard_enhancement();
-    }
-
-    let _ = crossterm::terminal::disable_raw_mode();
-    let _ = crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen);
-    crate::alphacode_tui_style::restore_terminal_quietly();
-}
-
-fn cleanup_tui_runtime_for_run_result(
-    state: &TuiRuntimeState,
-    run_result: &crate::alphacode_tui::tui::RunResult,
-    extra_exec: bool,
-) {
-    cleanup_tui_runtime(state, !run_result_will_exec(run_result, extra_exec));
-}
-
-fn run_result_will_exec(
-    run_result: &crate::alphacode_tui::tui::RunResult,
-    extra_exec: bool,
-) -> bool {
-    extra_exec
-        || run_result.reload_session.is_some()
-        || run_result.rebuild_session.is_some()
-        || run_result.update_session.is_some()
-        || run_result.restart_session.is_some()
-}
-
-fn export_tui_exec_handoff(state: &TuiRuntimeState) {
-    let modes = InheritedTerminalModes {
-        mouse_capture: state.mouse_capture,
-        keyboard_enhanced: state.keyboard_enhanced,
-        focus_change: state.focus_change,
-    };
-
-    crate::alphacode_core::env::set_var(INHERITED_MODES_ENV, modes.encode());
-
-    let theme = crate::alphacode_tui::tui::theme_detect::current_theme_label();
-    crate::alphacode_core::env::set_var(INHERITED_THEME_ENV, theme);
-
-    crate::logging::info(&format!(
-        "EVENT event=TUI_TERMINAL_MODES phase=exec_handoff pid={} raw_mode={} modes={} theme={}",
-        std::process::id(),
-        crossterm::terminal::is_raw_mode_enabled().unwrap_or(false),
-        modes.encode(),
-        theme,
-    ));
+    restore_keyboard_reporting();
+    restore_base_terminal();
 }
 
 pub fn print_session_resume_hint(session_id: &str) {
     let _ = write_session_resume_hint(io::stderr().lock(), session_id);
-    let _ = write_session_resume_hint(io::stdout().lock(), session_id);
 }
 
 fn write_session_resume_hint(mut writer: impl Write, session_id: &str) -> io::Result<()> {
@@ -589,10 +542,7 @@ fn write_session_resume_hint(mut writer: impl Write, session_id: &str) -> io::Re
     };
 
     writeln!(writer)?;
-    writeln!(
-        writer,
-        "{yellow}Session {bold}{session_name}{reset}{yellow} - to resume:{reset}"
-    )?;
+    writeln!(writer, "{yellow}Resume {bold}{session_name}{reset}")?;
     writeln!(writer, "  alphacode --resume {session_id}")?;
     writeln!(writer)?;
     Ok(())
@@ -601,24 +551,16 @@ fn write_session_resume_hint(mut writer: impl Write, session_id: &str) -> io::Re
 fn init_tui_terminal_resume() -> Result<ratatui::DefaultTerminal> {
     use ratatui::{Terminal, backend::CrosstermBackend};
 
-    crossterm::terminal::enable_raw_mode()
-        .map_err(|error| anyhow!("failed to enable raw mode on resume: {error}"))?;
+    crossterm::terminal::enable_raw_mode().context("Failed to enable raw input on resume")?;
 
     let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = match Terminal::new(backend) {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            let _ = crossterm::terminal::disable_raw_mode();
-            return Err(anyhow!("failed to create terminal on resume: {error}"));
-        }
-    };
+    let mut terminal =
+        Terminal::new(backend).context("Failed to initialize the terminal on resume")?;
 
     // A fullscreen terminal starts with empty buffers; clearing the backend is
     // sufficient and avoids a cursor-position query competing with input reads.
-    if let Err(error) = ratatui::backend::Backend::clear(terminal.backend_mut()) {
-        let _ = crossterm::terminal::disable_raw_mode();
-        return Err(anyhow!("failed to clear terminal on resume: {error}"));
-    }
+    ratatui::backend::Backend::clear(terminal.backend_mut())
+        .context("Failed to clear terminal on resume")?;
 
     Ok(terminal)
 }
@@ -783,14 +725,17 @@ mod tests {
     }
 
     #[test]
-    fn inherited_terminal_modes_roundtrip() {
+    fn decodes_terminal_modes_from_legacy_handoff() {
         let modes = InheritedTerminalModes {
             mouse_capture: true,
             keyboard_enhanced: false,
             focus_change: true,
         };
 
-        assert_eq!(InheritedTerminalModes::decode(&modes.encode()), Some(modes));
+        assert_eq!(
+            InheritedTerminalModes::decode("mouse=1,keyboard=0,focus=1"),
+            Some(modes)
+        );
     }
 
     #[test]
@@ -825,37 +770,6 @@ mod tests {
         assert!(has_terminal_exec_handoff(true, Some(modes)));
         assert!(!has_terminal_exec_handoff(true, None));
         assert!(!has_terminal_exec_handoff(false, Some(modes)));
-    }
-
-    #[test]
-    fn every_exec_action_preserves_terminal_modes() {
-        let with = |field: &str| {
-            let mut result = crate::alphacode_tui::tui::RunResult::default();
-            match field {
-                "reload" => result.reload_session = Some("session_test".into()),
-                "rebuild" => result.rebuild_session = Some("session_test".into()),
-                "update" => result.update_session = Some("session_test".into()),
-                "restart" => result.restart_session = Some("session_test".into()),
-                _ => unreachable!(),
-            }
-            result
-        };
-
-        for field in ["reload", "rebuild", "update", "restart"] {
-            assert!(
-                run_result_will_exec(&with(field), false),
-                "{field} must preserve terminal modes across exec"
-            );
-        }
-
-        assert!(run_result_will_exec(
-            &crate::alphacode_tui::tui::RunResult::default(),
-            true
-        ));
-        assert!(!run_result_will_exec(
-            &crate::alphacode_tui::tui::RunResult::default(),
-            false
-        ));
     }
 
     #[test]
@@ -902,7 +816,7 @@ mod tests {
             let output = String::from_utf8(output).unwrap();
             let expected_cmd = format!("alphacode --resume {}", session_id);
             assert!(output.contains(&expected_cmd));
-            assert!(output.contains("to resume"));
+            assert!(output.contains("Resume "));
             assert!(!session_id.is_empty());
         } else {
             panic!("Session ID should be set");

@@ -245,7 +245,7 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
             );
             if height >= 24 {
                 assert!(rendered.contains("-workspace"), "{rendered}");
-                assert!(banner.len() > 2, "the full wordmark must stay visible");
+                assert_eq!(banner.len(), 3, "the workspace header stays compact");
             } else {
                 assert!(rendered.contains("AlphaCode"), "{rendered}");
             }

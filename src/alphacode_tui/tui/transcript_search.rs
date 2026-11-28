@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::alphacode_tui_messages::{PreparedChatFrame, PreparedSectionKind};
+use crate::alphacode_tui_messages::{PreparedChatFrame, PreparedSection, PreparedSectionKind};
 
 /// One hit of the transcript search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub struct TranscriptSearchSignature {
 impl TranscriptSearchSignature {
     /// Build the signature for a query against a prepared transcript.
     pub fn for_frame(query: &str, case_sensitive: bool, prepared: &PreparedChatFrame) -> Self {
-        let (source_lines, source_messages) = match prepared
+        let (body_lines, source_messages) = match prepared
             .sections
             .iter()
             .find(|section| section.kind == PreparedSectionKind::Body)
@@ -73,10 +73,15 @@ impl TranscriptSearchSignature {
             ),
             None => (0, 0),
         };
+        let stream_lines = prepared
+            .sections
+            .iter()
+            .find(|section| section.kind == PreparedSectionKind::Streaming)
+            .map_or(0, |section| section.prepared.wrapped_plain_lines.len());
         Self {
             query: query.to_string(),
             case_sensitive,
-            source_lines,
+            source_lines: body_lines + stream_lines,
             source_messages,
         }
     }
@@ -91,8 +96,9 @@ pub struct TranscriptSearchIndex {
     pub matches: Vec<TranscriptSearchMatch>,
     // Retain the immutable source so pointer identity cannot be recycled while
     // this index is cached. Arc::make_mut also invalidates this identity.
-    source: Option<Arc<Vec<String>>>,
-    source_start: usize,
+    body: Option<(Arc<Vec<String>>, usize)>,
+    streaming: Option<(Arc<Vec<String>>, usize)>,
+    body_matches: usize,
 }
 
 impl TranscriptSearchIndex {
@@ -244,6 +250,7 @@ fn find_line_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<(usiz
 /// Scan the prepared transcript and collect every hit of `query`.
 ///
 /// Returned hits carry the absolute line and terminal cell range.
+#[cfg(test)]
 pub fn scan_lines<'a>(
     lines: impl IntoIterator<Item = (usize, &'a str)>,
     query: &str,
@@ -254,6 +261,15 @@ pub fn scan_lines<'a>(
     }
     let matcher = LineMatcher::new(query, case_sensitive);
     let mut matches = Vec::new();
+    extend_hits(&mut matches, lines, &matcher);
+    matches
+}
+
+fn extend_hits<'a>(
+    matches: &mut Vec<TranscriptSearchMatch>,
+    lines: impl IntoIterator<Item = (usize, &'a str)>,
+    matcher: &LineMatcher,
+) {
     for (abs_line, text) in lines {
         for (start_col, end_col) in matcher.find(text) {
             matches.push(TranscriptSearchMatch {
@@ -263,14 +279,41 @@ pub fn scan_lines<'a>(
             });
         }
     }
-    matches
 }
 
-/// Recompute the render-side index for the active query, if it is stale.
-///
-/// The renderer calls this once per frame while a search is open; the scan is
-/// skipped entirely when neither the query nor the transcript changed, so an
-/// idle TUI does not rescan on every frame.
+fn same_source(
+    cached: &Option<(Arc<Vec<String>>, usize)>,
+    live: Option<&PreparedSection>,
+) -> bool {
+    match (cached, live) {
+        (Some((lines, start)), Some(section)) => {
+            *start == section.line_start && Arc::ptr_eq(lines, &section.prepared.wrapped_plain_lines)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn extend_section_hits(
+    matches: &mut Vec<TranscriptSearchMatch>,
+    section: Option<&PreparedSection>,
+    matcher: &LineMatcher,
+) -> Option<(Arc<Vec<String>>, usize)> {
+    let section = section?;
+    let lines = &section.prepared.wrapped_plain_lines;
+    let start = section.line_start;
+    if !matcher.needle.is_empty() {
+        extend_hits(
+            matches,
+            lines.iter().enumerate().map(|(offset, text)| (start + offset, text.as_str())),
+            matcher,
+        );
+    }
+    Some((Arc::clone(lines), start))
+}
+
+/// Index the visible transcript and the live reply. New tokens only invalidate
+/// the reply section, so the history search does no work on completed messages.
 pub fn refresh_index(
     index: &RefCell<TranscriptSearchIndex>,
     query: &str,
@@ -281,47 +324,29 @@ pub fn refresh_index(
         .sections
         .iter()
         .find(|s| s.kind == PreparedSectionKind::Body);
-    let source = body.map(|s| &s.prepared.wrapped_plain_lines);
-    let source_start = body.map_or(0, |s| s.line_start);
-    let signature = TranscriptSearchSignature::for_frame(query, case_sensitive, prepared);
-    {
-        let current = index.borrow();
-        let same_source = match (&current.source, source) {
-            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-            (None, None) => true,
-            _ => false,
-        };
-        if current.is_current_for(&signature) && same_source && current.source_start == source_start
-        {
-            return;
-        }
-    }
-
-    let matches = match prepared
+    let streaming = prepared
         .sections
         .iter()
-        .find(|section| section.kind == PreparedSectionKind::Body)
-    {
-        Some(body) => {
-            let base = body.line_start;
-            scan_lines(
-                body.prepared
-                    .wrapped_plain_lines
-                    .iter()
-                    .enumerate()
-                    .map(|(offset, text)| (base + offset, text.as_str())),
-                query,
-                case_sensitive,
-            )
-        }
-        None => Vec::new(),
-    };
-
+        .find(|s| s.kind == PreparedSectionKind::Streaming);
+    let signature = TranscriptSearchSignature::for_frame(query, case_sensitive, prepared);
     let mut current = index.borrow_mut();
-    current.source = source.cloned();
-    current.source_start = source_start;
+    let body_changed = current.signature.query != query
+        || current.signature.case_sensitive != case_sensitive
+        || !same_source(&current.body, body);
+    if !body_changed && current.is_current_for(&signature) && same_source(&current.streaming, streaming) {
+        return;
+    }
+    let matcher = LineMatcher::new(query, case_sensitive);
+    if body_changed {
+        current.matches.clear();
+        current.body = extend_section_hits(&mut current.matches, body, &matcher);
+        current.body_matches = current.matches.len();
+    } else {
+        let body_matches = current.body_matches;
+        current.matches.truncate(body_matches);
+    }
+    current.streaming = extend_section_hits(&mut current.matches, streaming, &matcher);
     current.signature = signature;
-    current.matches = matches;
 }
 
 #[cfg(test)]

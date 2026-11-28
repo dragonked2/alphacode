@@ -1,4 +1,6 @@
 use super::*;
+use crate::alphacode_tui_style::palette::{Role, role_color};
+use crate::alphacode_tui_tool_display::truncate_head_display;
 use ratatui::widgets::{Block, BorderType, Borders};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -296,9 +298,7 @@ fn model_picker_top_hint(
             .iter()
             .any(|entry| matches!(entry.action, crate::alphacode_tui::tui::PickerAction::Model));
     if is_runtime_model_picker {
-        Some(
-            " keys: Ctrl+O set default · Ctrl+N favorite · Shift+Tab switch active model to next favorite",
-        )
+        Some("Type to filter · Ctrl+O set default · Ctrl+N favorite · Shift+Tab next favorite")
     } else {
         None
     }
@@ -330,19 +330,12 @@ fn account_picker_shows_provider_badge(
 fn account_picker_entry_title(
     entry: &crate::alphacode_tui::tui::PickerEntry,
     show_provider_badge: bool,
-) -> (String, usize) {
+) -> String {
     let display_name = picker_entry_display_name(entry);
-    let provider_prefix = if show_provider_badge {
-        entry
-            .options
-            .get(entry.selected_option)
-            .map(|route| format!("{} · ", route.provider))
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let prefix_chars = provider_prefix.chars().count();
-    (format!("{}{}", provider_prefix, display_name), prefix_chars)
+    if show_provider_badge && let Some(route) = entry.active_option() {
+        return format!("{} · {display_name}", route.provider);
+    }
+    display_name
 }
 
 fn account_inline_interactive_state_label(
@@ -351,13 +344,27 @@ fn account_inline_interactive_state_label(
     entry.account_state_label().unwrap_or("-")
 }
 
-fn picker_render_width(
+const PICKER_MARKER_WIDTH: usize = 3;
+
+fn picker_provider_label(entry: &crate::alphacode_tui::tui::PickerEntry, column: usize) -> String {
+    let provider = entry
+        .active_option()
+        .map(|route| route_provider_display(&route.provider, &route.api_method))
+        .unwrap_or_else(|| "-".to_string());
+    if column == 0 && entry.option_count() > 1 {
+        format!("{provider} ({})", entry.option_count())
+    } else {
+        provider
+    }
+}
+
+fn picker_column_widths(
     picker: &crate::alphacode_tui::tui::InlineInteractiveState,
     max_width: usize,
-) -> usize {
-    let marker_width = 3usize;
+) -> [usize; 3] {
     let is_preview = picker.preview;
     const WIDTH_SCAN_LIMIT: usize = 200;
+    let budget = max_width.saturating_sub(PICKER_MARKER_WIDTH);
 
     if picker.uses_compact_navigation() {
         let show_provider_badge = account_picker_shows_provider_badge(picker);
@@ -366,21 +373,16 @@ fn picker_render_width(
 
         for &fi in &picker.filtered {
             let entry = &picker.entries[fi];
-            let (title, _) = account_picker_entry_title(entry, show_provider_badge);
+            let title = account_picker_entry_title(entry, show_provider_badge);
             max_title_len = max_title_len.max(display_width(title.as_str()));
             max_state_len =
                 max_state_len.max(display_width(account_inline_interactive_state_label(entry)));
         }
 
-        let state_width = (max_state_len + 1).clamp(7, 10);
-        let min_title_width = max_title_len.clamp(8, 10);
+        let state_width = (max_state_len + 1).clamp(7, 10).min(budget);
         let title_cap = if show_provider_badge { 42 } else { 34 };
-        let budget = max_width.saturating_sub(marker_width + state_width);
-        let title_width = max_title_len
-            .min(title_cap)
-            .min(budget.max(min_title_width.min(budget)));
-
-        return marker_width + title_width + state_width;
+        let title_width = max_title_len.min(title_cap).min(budget - state_width);
+        return [title_width, state_width, 0];
     }
 
     let mut max_model_len = display_width(picker.primary_label());
@@ -391,17 +393,13 @@ fn picker_render_width(
         let entry = &picker.entries[fi];
         max_model_len = max_model_len.max(display_width(picker_entry_display_name(entry).as_str()));
         if let Some(route) = entry.active_option() {
-            let provider_label = route_provider_display(&route.provider, &route.api_method);
-            let provider_label = if entry.option_count() > 1 {
-                format!("{} ({})", provider_label, entry.option_count())
-            } else {
-                provider_label
-            };
+            let provider_label = picker_provider_label(entry, 0);
             max_provider_len = max_provider_len.max(display_width(provider_label.as_str()));
             max_via_len = max_via_len.max(display_width(&api_method_display(&route.api_method)));
         }
     }
 
+    max_model_len += usize::from(is_preview);
     let mut provider_width = max_provider_len + 1;
     let mut via_width = max_via_len + 1;
     let model_cap = if picker.kind == crate::alphacode_tui::tui::PickerKind::Model {
@@ -413,7 +411,6 @@ fn picker_render_width(
     };
     let min_model_width = max_model_len.clamp(6, 8);
 
-    let budget = max_width.saturating_sub(marker_width);
     if provider_width + via_width + min_model_width > budget {
         let provider_floor = 8usize.min(provider_width);
         let via_floor = 4usize.min(via_width);
@@ -430,11 +427,20 @@ fn picker_render_width(
     }
 
     let model_budget = budget.saturating_sub(provider_width + via_width);
-    let model_width = max_model_len
-        .min(model_cap)
-        .min(model_budget.max(min_model_width.min(model_budget)));
+    let model_width = max_model_len.min(model_cap).min(model_budget);
 
-    marker_width + provider_width + via_width + model_width
+    [model_width, provider_width, via_width]
+}
+
+#[cfg(test)]
+fn picker_render_width(
+    picker: &crate::alphacode_tui::tui::InlineInteractiveState,
+    max_width: usize,
+) -> usize {
+    PICKER_MARKER_WIDTH
+        + picker_column_widths(picker, max_width)
+            .iter()
+            .sum::<usize>()
 }
 
 pub(super) fn format_elapsed(secs: f32) -> String {
@@ -461,8 +467,34 @@ pub(super) fn format_elapsed(secs: f32) -> String {
     }
 }
 
-fn fuzzy_match_positions(pattern: &str, text: &str) -> Vec<usize> {
-    crate::alphacode_fuzzy::fuzzy_match_positions(pattern, text)
+fn picker_cell(text: &str, query: &str, width: usize, style: Style) -> Vec<Span<'static>> {
+    if query.is_empty() {
+        return vec![Span::styled(pad_left_display(text, width), style)];
+    }
+    let mut spans = super::super::query_highlight::highlight_within(
+        text,
+        query,
+        width,
+        style,
+        style.underlined(),
+    );
+    let used: usize = spans.iter().map(Span::width).sum();
+    if used < width {
+        spans.push(Span::styled(" ".repeat(width - used), style));
+    }
+    spans
+}
+
+fn picker_empty_message(
+    picker: &crate::alphacode_tui::tui::InlineInteractiveState,
+) -> &'static str {
+    if picker.filter.is_empty() {
+        "No entries"
+    } else if picker.preview {
+        "No matches · edit your search"
+    } else {
+        "No matches · Esc clears search"
+    }
 }
 
 pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
@@ -480,14 +512,15 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         let mut lines = Vec::with_capacity(height);
         if height > 1 {
             let hint = if picker.filter.is_empty() {
-                format!("{} · ↑↓ move", picker.primary_label())
+                truncate_display(&format!("{} · ↑↓ move", picker.primary_label()), width)
             } else {
-                format!("Filter  {}", picker.filter)
+                let label = "Filter ";
+                format!(
+                    "{label}{}",
+                    truncate_head_display(&picker.filter, width.saturating_sub(label.width()))
+                )
             };
-            lines.push(Line::styled(
-                truncate_display(&hint, width),
-                Style::default().fg(dim_color()),
-            ));
+            lines.push(Line::styled(hint, Style::default().fg(muted_text_color())));
         }
         let list_height = height - lines.len();
         let start = picker
@@ -503,13 +536,21 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         {
             let entry = &picker.entries[*index];
             let selected = row == picker.selected;
+            let name = picker_entry_pretty_name(entry);
             let label = if selected && picker.column != 0 {
                 entry.active_option().map_or_else(
-                    || entry.name.clone(),
-                    |route| format!("{} · {}", route.provider, entry.name),
+                    || name.clone(),
+                    |route| {
+                        let field = if picker.column == 1 {
+                            picker_provider_label(entry, picker.column)
+                        } else {
+                            api_method_display(&route.api_method)
+                        };
+                        format!("{field} · {name}")
+                    },
                 )
             } else {
-                entry.name.clone()
+                name
             };
             let (marker, style) = if selected {
                 ("› ", Style::default().fg(accent_color()).bold())
@@ -522,7 +563,10 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
             ));
         }
         if picker.filtered.is_empty() {
-            lines.push(Line::styled("No matches", Style::default().fg(dim_color())));
+            lines.push(Line::styled(
+                truncate_display(picker_empty_message(picker), width),
+                Style::default().fg(muted_text_color()),
+            ));
         }
         frame.render_widget(Paragraph::new(lines), area);
         return;
@@ -536,38 +580,17 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
     let is_account_picker = picker.uses_compact_navigation();
     let is_usage_picker = picker.kind == crate::alphacode_tui::tui::PickerKind::Usage;
 
-    // Gradient-colored header labels for the model picker
     let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
-    let col_focus_style = Style::default().fg(gradient[4]).bold(); // teal for focused column
-    let col_dim_style = Style::default().fg(dim_color());
-    let marker_width = 3usize;
-    const WIDTH_SCAN_LIMIT: usize = 200;
+    let col_focus_style = Style::default().fg(accent_color()).bold().underlined();
+    let col_dim_style = Style::default().fg(muted_text_color());
 
     let show_account_provider_badge =
         is_account_picker && account_picker_shows_provider_badge(picker);
-    let mut max_provider_len = display_width(picker.secondary_label(is_preview));
-    let mut max_via_len = display_width(picker.tertiary_label());
-    let mut max_account_title_len = display_width("ACCOUNT");
-    let mut max_account_state_len = display_width("STATE");
-    for &fi in picker.filtered.iter().take(WIDTH_SCAN_LIMIT) {
-        let entry = &picker.entries[fi];
-        let route = entry.active_option();
-        if let Some(r) = route {
-            max_provider_len = max_provider_len.max(display_width(r.provider.as_str()));
-            max_via_len = max_via_len.max(display_width(&api_method_display(&r.api_method)));
-        }
-        if is_account_picker {
-            let (title, _) = account_picker_entry_title(entry, show_account_provider_badge);
-            max_account_title_len = max_account_title_len.max(display_width(title.as_str()));
-            max_account_state_len = max_account_state_len
-                .max(display_width(account_inline_interactive_state_label(entry)));
-        }
-    }
-    max_provider_len = max_provider_len.max(8);
-    max_via_len = max_via_len.max(3);
 
-    let content_width = picker_render_width(picker, width.saturating_sub(2)).max(1);
-    let outer_width = content_width.saturating_add(2).min(width);
+    let [model_width, provider_width, via_width] =
+        picker_column_widths(picker, width.saturating_sub(2));
+    let content_width = PICKER_MARKER_WIDTH + model_width + provider_width + via_width;
+    let outer_width = content_width + 2;
     let horizontal_offset = if app.centered_mode() {
         area.width.saturating_sub(outer_width as u16) / 2
     } else {
@@ -592,16 +615,12 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
             width: area.width,
             height: 1,
         };
-        // Gradient-colored hint text for the model picker
-        let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(" ", Style::default()),
                 Span::styled(
                     truncate_display(hint, area.width.saturating_sub(1) as usize),
-                    Style::default()
-                        .fg(gradient[3])
-                        .add_modifier(Modifier::ITALIC), // sky blue hint
+                    Style::default().fg(muted_text_color()),
                 ),
             ])),
             hint_area,
@@ -614,13 +633,61 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         width: outer_width as u16,
         height: area.height.saturating_sub(hint_rows),
     };
-    // Gradient-colored border for the model picker for a premium look
-    let gradient = crate::alphacode_tui::tui::brand_ux::BrandTheme::gradient();
+    let count = if filtered_count == total {
+        total.to_string()
+    } else {
+        format!("{filtered_count}/{total}")
+    };
+    let title = if picker.filter.is_empty() {
+        Line::styled(
+            format!(" {count} "),
+            Style::default().fg(muted_text_color()),
+        )
+    } else {
+        let prefix = format!(" {count} · ");
+        let query_width = content_width.saturating_sub(prefix.width() + 1);
+        Line::from(vec![
+            Span::styled(prefix, Style::default().fg(muted_text_color())),
+            Span::styled(
+                truncate_head_display(&picker.filter, query_width),
+                Style::default().fg(ai_text()).bold(),
+            ),
+            Span::raw(" "),
+        ])
+    };
+    let help = if picker.filtered.is_empty() {
+        if is_preview || picker.filter.is_empty() {
+            "Esc close"
+        } else {
+            "Esc clear"
+        }
+    } else if is_preview {
+        picker.preview_submit_hint().trim()
+    } else if !picker.filter.is_empty() {
+        "Enter · Esc clear"
+    } else if picker.kind != crate::alphacode_tui::tui::PickerKind::Model {
+        picker.active_submit_hint().trim()
+    } else if content_width >= 38 {
+        "↑↓ move · ←→ routes · Enter · Esc"
+    } else if content_width >= 25 {
+        "↑↓ move · Enter · Esc"
+    } else {
+        "Enter · Esc"
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(gradient[4])) // teal accent border
-        .style(Style::default().bg(rgb(16, 16, 24))); // slightly darker bg for contrast
+        .border_style(Style::default().fg(role_color(if is_preview {
+            Role::PanelBorderMuted
+        } else {
+            Role::PanelBorder
+        })))
+        .title(title)
+        .title_bottom(Line::styled(
+            format!(" {help} "),
+            Style::default().fg(muted_text_color()),
+        ))
+        .style(Style::default().bg(role_color(Role::CodeBg)));
     frame.render_widget(block.clone(), render_area);
 
     let inner = block.inner(render_area);
@@ -631,32 +698,9 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
     let height = inner.height as usize;
     let width = inner.width as usize;
 
-    let mut provider_width = (max_provider_len + 1).max(8);
-    let mut via_width = (max_via_len + 1).max(6);
-    if !is_account_picker {
-        let min_model_width = 8usize;
-        let needed = marker_width + provider_width + via_width + min_model_width;
-        if needed > width {
-            let provider_floor = 8usize.min(provider_width);
-            let via_floor = 6usize.min(via_width);
-            let provider_reduction = needed
-                .saturating_sub(width)
-                .min(provider_width.saturating_sub(provider_floor));
-            provider_width = provider_width.saturating_sub(provider_reduction);
-            let still_needed = marker_width + provider_width + via_width + min_model_width;
-            let via_reduction = still_needed
-                .saturating_sub(width)
-                .min(via_width.saturating_sub(via_floor));
-            via_width = via_width.saturating_sub(via_reduction);
-        }
-    }
-    let account_state_width = (max_account_state_len + 1).clamp(7, 10);
-    let account_title_width = width.saturating_sub(marker_width + account_state_width);
-    let model_width = width.saturating_sub(marker_width + provider_width + via_width);
-
     let (col_labels, col_logical) = picker.header_layout(is_preview);
     let col_widths: [usize; 3] = if is_account_picker {
-        [account_title_width, account_state_width, 0]
+        [model_width, provider_width, 0]
     } else if is_preview {
         [provider_width, model_width, via_width]
     } else {
@@ -666,14 +710,17 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
     let mut header_spans: Vec<Span> = Vec::new();
 
     let first_label = col_labels[0];
-    let first_w = marker_width + col_widths[0];
+    let first_w = PICKER_MARKER_WIDTH + col_widths[0];
     let first_style = if col_logical[0] == col {
         col_focus_style
     } else {
         col_dim_style
     };
     header_spans.push(Span::styled(
-        format!(" {:<w$}", first_label, w = first_w.saturating_sub(1)),
+        format!(
+            " {}",
+            pad_left_display(first_label, first_w.saturating_sub(1))
+        ),
         first_style,
     ));
 
@@ -685,11 +732,10 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         col_dim_style
     };
     header_spans.push(Span::styled(
-        if is_preview {
-            format!(" {:<w$}", second_label, w = second_w.saturating_sub(1))
-        } else {
-            format!("{:<w$}", second_label, w = second_w)
-        },
+        format!(
+            " {}",
+            pad_left_display(second_label, second_w.saturating_sub(1))
+        ),
         second_style,
     ));
 
@@ -700,50 +746,14 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         } else {
             col_dim_style
         };
-        header_spans.push(Span::styled(format!(" {}", third_label), third_style));
-    }
-
-    let mut meta_parts = String::new();
-    if !picker.filter.is_empty() {
-        meta_parts.push_str(&format!("  \"{}\"", picker.filter));
-    }
-    let count_str = if filtered_count == total {
-        format!(" ({})", total)
-    } else {
-        format!(" ({}/{})", filtered_count, total)
-    };
-    meta_parts.push_str(&count_str);
-    header_spans.push(Span::styled(meta_parts, Style::default().fg(dim_color())));
-
-    // Enhanced header hints with all keyboard shortcuts
-    if is_preview {
         header_spans.push(Span::styled(
-            picker.preview_submit_hint(),
-            Style::default().fg(rgb(60, 60, 80)).italic(),
-        ));
-    } else {
-        header_spans.push(Span::styled(
-            picker.active_submit_hint(),
-            Style::default().fg(rgb(60, 60, 80)),
-        ));
-        if picker.shows_default_shortcut_hint() {
-            header_spans.push(Span::styled(
-                "  Ctrl-O=default",
-                Style::default().fg(rgb(60, 60, 80)).italic(),
-            ));
-        }
-        header_spans.push(Span::styled(
-            "  Ctrl-N=fav",
-            Style::default().fg(rgb(60, 60, 80)).italic(),
+            format!(
+                " {}",
+                truncate_display(third_label, via_width.saturating_sub(1))
+            ),
+            third_style,
         ));
     }
-
-    let row_base_width = if is_account_picker {
-        marker_width + account_title_width + account_state_width
-    } else {
-        marker_width + provider_width + via_width + model_width
-    };
-    let detail_width = width.saturating_sub(row_base_width).saturating_sub(2);
 
     let selected_route_notice = picker
         .filtered
@@ -768,8 +778,8 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
 
     if picker.filtered.is_empty() {
         lines.push(Line::from(Span::styled(
-            "   No matches · edit search or press Esc to clear",
-            Style::default().fg(dim_color()).italic(),
+            truncate_display(picker_empty_message(picker), width),
+            Style::default().fg(muted_text_color()),
         )));
         frame.render_widget(Paragraph::new(lines), inner);
         return;
@@ -799,16 +809,25 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         let route = entry.active_option();
         let unavailable = route.map(|r| !r.available).unwrap_or(true);
         let marker = picker_row_marker(entry, route, is_row_selected);
+        let marker = if is_row_selected && marker != "▸" {
+            format!("▸{marker}")
+        } else {
+            format!(" {marker}")
+        };
 
         let mut spans: Vec<Span> = Vec::new();
         let tier = picker_entry_tier(entry, route);
         let tier_color = tier.color(&gradient);
+        let selected_style = Style::default()
+            .fg(ai_text())
+            .bg(role_color(Role::SelectionBg))
+            .bold();
         spans.push(Span::styled(
-            format!(" {} ", marker),
-            if unavailable {
-                Style::default().fg(rgb(180, 120, 120)).bold()
-            } else if is_row_selected {
-                Style::default().fg(Color::White).bold()
+            pad_left_display(&marker, PICKER_MARKER_WIDTH),
+            if is_row_selected {
+                selected_style
+            } else if unavailable {
+                Style::default().fg(error_color()).bold()
             } else {
                 Style::default().fg(tier_color)
             },
@@ -826,13 +845,10 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
             ) => Some(rgb(150, 190, 255)),
             _ => None,
         };
-        // Gradient-colored model name styling based on state
-        let tier = picker_entry_tier(entry, route);
-        let tier_color = tier.color(&gradient);
-        let primary_style = if unavailable {
-            Style::default().fg(rgb(80, 80, 80))
-        } else if is_row_selected && col == 0 {
-            Style::default().fg(Color::White).bg(rgb(50, 55, 75)).bold()
+        let primary_style = if is_row_selected && col == 0 {
+            selected_style
+        } else if unavailable {
+            Style::default().fg(muted_text_color())
         } else if let Some(color) = account_action_color {
             Style::default().fg(color).bold()
         } else if entry.is_current {
@@ -852,53 +868,10 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         };
 
         if is_account_picker {
-            let (title_text, title_prefix_chars) =
-                account_picker_entry_title(entry, show_account_provider_badge);
-            let padded_title = pad_left_display(title_text.as_str(), account_title_width);
-            let state_label = account_inline_interactive_state_label(entry);
-            let state_display = format!(
-                " {}",
-                pad_left_display(state_label, account_state_width.saturating_sub(1))
-            );
-            let match_positions = if !picker.filter.is_empty() {
-                fuzzy_match_positions(&picker.filter, &entry.name)
-                    .into_iter()
-                    .map(|p| p + title_prefix_chars)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            let title_spans: Vec<Span> = if match_positions.is_empty() || unavailable {
-                vec![Span::styled(padded_title, primary_style)]
-            } else {
-                let title_chars: Vec<char> = padded_title.chars().collect();
-                let highlight_style = primary_style.underlined();
-                let mut result = Vec::new();
-                let mut run_start = 0;
-                let mut is_match_run = !title_chars.is_empty() && match_positions.contains(&0);
-                for ci in 1..=title_chars.len() {
-                    let cur_is_match = ci < title_chars.len() && match_positions.contains(&ci);
-                    if cur_is_match != is_match_run || ci == title_chars.len() {
-                        let chunk: String = title_chars[run_start..ci].iter().collect();
-                        result.push(Span::styled(
-                            chunk,
-                            if is_match_run {
-                                highlight_style
-                            } else {
-                                primary_style
-                            },
-                        ));
-                        run_start = ci;
-                        is_match_run = cur_is_match;
-                    }
-                }
-                result
-            };
-
-            let state_style = if unavailable {
-                Style::default().fg(rgb(80, 80, 80))
-            } else if is_row_selected {
-                Style::default().fg(Color::White).bg(rgb(60, 60, 80)).bold()
+            let state_style = if is_row_selected {
+                selected_style
+            } else if unavailable {
+                Style::default().fg(muted_text_color())
             } else if entry.is_current {
                 Style::default().fg(accent_color()).bold()
             } else if let Some(color) = account_action_color {
@@ -907,84 +880,32 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
                 Style::default().fg(dim_color())
             };
 
-            spans.extend(title_spans);
-            spans.push(Span::styled(state_display, state_style));
-            if let Some(route) = route
-                && let Some(detail_text) = route.detail_display.clone()
-                && detail_width > 0
-            {
-                spans.push(Span::styled(
-                    format!("  {}", truncate_display(detail_text.as_str(), detail_width)),
-                    if unavailable {
-                        Style::default().fg(rgb(180, 120, 120)).italic()
-                    } else {
-                        Style::default().fg(dim_color())
-                    },
-                ));
-            }
-
+            let title = account_picker_entry_title(entry, show_account_provider_badge);
+            let state = account_inline_interactive_state_label(entry);
+            spans.extend(picker_cell(
+                &title,
+                &picker.filter,
+                model_width,
+                primary_style,
+            ));
+            spans.push(Span::styled(
+                format!(
+                    " {}",
+                    pad_left_display(state, provider_width.saturating_sub(1))
+                ),
+                state_style,
+            ));
             lines.push(Line::from(spans));
             continue;
         }
 
-        let padded_model = if is_preview {
-            format!(
-                " {}",
-                pad_left_display(display_name.as_str(), model_width.saturating_sub(1))
-            )
-        } else {
-            pad_left_display(display_name.as_str(), model_width)
-        };
-
-        let match_positions = if !picker.filter.is_empty() {
-            let raw = fuzzy_match_positions(&picker.filter, display_name.as_str());
-            if is_preview && !raw.is_empty() {
-                // Account for the single leading space in the preview model column.
-                raw.into_iter().map(|p| p + 1).collect()
-            } else {
-                raw
-            }
-        } else {
-            Vec::new()
-        };
-        let model_spans: Vec<Span> = if match_positions.is_empty() || unavailable {
-            vec![Span::styled(padded_model, primary_style)]
-        } else {
-            let model_chars: Vec<char> = padded_model.chars().collect();
-            let highlight_style = primary_style.underlined();
-            let mut result = Vec::new();
-            let mut run_start = 0;
-            let mut is_match_run = !model_chars.is_empty() && match_positions.contains(&0);
-            for ci in 1..=model_chars.len() {
-                let cur_is_match = ci < model_chars.len() && match_positions.contains(&ci);
-                if cur_is_match != is_match_run || ci == model_chars.len() {
-                    let chunk: String = model_chars[run_start..ci].iter().collect();
-                    result.push(Span::styled(
-                        chunk,
-                        if is_match_run {
-                            highlight_style
-                        } else {
-                            primary_style
-                        },
-                    ));
-                    run_start = ci;
-                    is_match_run = cur_is_match;
-                }
-            }
-            result
-        };
-
-        let route_count = entry.option_count();
-        let provider_raw = route
-            .map(|r| route_provider_display(&r.provider, &r.api_method))
-            .unwrap_or_else(|| "-".to_string());
-        let provider_label = if col == 0 && route_count > 1 {
-            format!("{} ({})", provider_raw, route_count)
-        } else {
-            provider_raw
-        };
-        let pw = provider_width.saturating_sub(1);
-        let provider_display = format!(" {}", pad_left_display(provider_label.as_str(), pw));
+        let model_spans = picker_cell(
+            &display_name,
+            &picker.filter,
+            model_width.saturating_sub(usize::from(is_preview)),
+            primary_style,
+        );
+        let provider_label = picker_provider_label(entry, col);
         // Provider-aware gradient coloring: different providers get different hues
         let provider_lower = provider_label.to_lowercase();
         let provider_color =
@@ -1003,10 +924,10 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
             } else {
                 rgb(140, 180, 255) // default blue
             };
-        let provider_style = if unavailable {
-            Style::default().fg(rgb(80, 80, 80))
-        } else if is_row_selected && col == 1 {
-            Style::default().fg(Color::White).bg(rgb(60, 60, 80)).bold()
+        let provider_style = if is_row_selected && col == 1 {
+            selected_style
+        } else if unavailable {
+            Style::default().fg(muted_text_color())
         } else {
             Style::default().fg(provider_color)
         };
@@ -1014,70 +935,39 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         let via_raw = route
             .map(|r| api_method_display(&r.api_method))
             .unwrap_or_else(|| "-".to_string());
-        let vw = via_width.saturating_sub(1);
-        let via_display = format!(" {}", pad_left_display(via_raw.as_str(), vw));
-        let via_style = if unavailable {
-            Style::default().fg(rgb(80, 80, 80))
-        } else if is_row_selected && col == 2 {
-            Style::default().fg(Color::White).bg(rgb(60, 60, 80)).bold()
+        let via_style = if is_row_selected && col == 2 {
+            selected_style
+        } else if unavailable {
+            Style::default().fg(muted_text_color())
         } else if is_usage_picker {
             Style::default().fg(rgb(196, 170, 255))
         } else {
             Style::default().fg(rgb(220, 190, 120))
         };
 
-        if is_preview && !is_account_picker {
-            spans.push(Span::styled(provider_display, provider_style));
+        let provider_spans = std::iter::once(Span::styled(" ", provider_style)).chain(picker_cell(
+            &provider_label,
+            &picker.filter,
+            provider_width.saturating_sub(1),
+            provider_style,
+        ));
+        if is_preview {
+            spans.extend(provider_spans);
+            spans.push(Span::styled(" ", primary_style));
             spans.extend(model_spans);
-            spans.push(Span::styled(via_display, via_style));
         } else {
             spans.extend(model_spans);
-            spans.push(Span::styled(provider_display, provider_style));
-            spans.push(Span::styled(via_display, via_style));
+            spans.extend(provider_spans);
         }
-
-        if let Some(route) = route
-            && let Some(detail_text) = route.detail_display.clone()
-            && detail_width > 0
-        {
-            spans.push(Span::styled(
-                format!("  {}", truncate_display(detail_text.as_str(), detail_width)),
-                if unavailable {
-                    Style::default().fg(rgb(180, 120, 120)).italic()
-                } else {
-                    Style::default().fg(dim_color())
-                },
-            ));
-        }
+        spans.push(Span::styled(" ", via_style));
+        spans.extend(picker_cell(
+            &via_raw,
+            &picker.filter,
+            via_width.saturating_sub(1),
+            via_style,
+        ));
 
         lines.push(Line::from(spans));
-    }
-
-    // Add footer with keyboard shortcuts (only for non-preview, non-account pickers)
-    if !is_preview
-        && !is_account_picker
-        && picker.kind == crate::alphacode_tui::tui::PickerKind::Model
-    {
-        let footer_spans = vec![
-            Span::styled(" ", Style::default()),
-            Span::styled("↑↓/jk", Style::default().fg(gradient[4]).bold()),
-            Span::styled(" navigate  ", Style::default().fg(dim_color())),
-            Span::styled("←→/hl", Style::default().fg(gradient[4]).bold()),
-            Span::styled(" columns  ", Style::default().fg(dim_color())),
-            Span::styled("Enter", Style::default().fg(gradient[5]).bold()),
-            Span::styled(" select  ", Style::default().fg(dim_color())),
-            Span::styled("Ctrl-O", Style::default().fg(gradient[12]).bold()),
-            Span::styled(" default  ", Style::default().fg(dim_color())),
-            Span::styled("Ctrl-N", Style::default().fg(gradient[9]).bold()),
-            Span::styled(" favorite  ", Style::default().fg(dim_color())),
-            Span::styled("Tab", Style::default().fg(gradient[3]).bold()),
-            Span::styled(" next fav  ", Style::default().fg(dim_color())),
-            Span::styled("/", Style::default().fg(gradient[7]).bold()),
-            Span::styled(" filter  ", Style::default().fg(dim_color())),
-            Span::styled("Esc", Style::default().fg(rgb(180, 120, 120)).bold()),
-            Span::styled(" close", Style::default().fg(dim_color())),
-        ];
-        lines.push(Line::from(footer_spans));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
@@ -1632,8 +1522,8 @@ mod tests {
         assert!(account_picker_shows_provider_badge(&mixed));
         assert!(!account_picker_shows_provider_badge(&single));
 
-        let (mixed_title, _) = account_picker_entry_title(&mixed.entries[0], true);
-        let (single_title, _) = account_picker_entry_title(&single.entries[0], false);
+        let mixed_title = account_picker_entry_title(&mixed.entries[0], true);
+        let single_title = account_picker_entry_title(&single.entries[0], false);
         assert!(mixed_title.starts_with("Claude · "));
         assert_eq!(single_title, "work");
     }

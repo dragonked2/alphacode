@@ -881,6 +881,12 @@ impl crate::alphacode_tui::tui::TuiState for App {
         self.prompt_history_search_view()
     }
 
+    fn prompt_history_search_cursor(&self) -> Option<usize> {
+        self.prompt_history_search
+            .as_ref()
+            .map(|state| state.query_cursor)
+    }
+
     fn transcript_search(&self) -> Option<crate::alphacode_tui::tui::TranscriptSearchView> {
         self.transcript_search_view()
     }

@@ -236,6 +236,10 @@ pub struct OrchestratorSnapshot {
     pub vulnerabilities: BTreeMap<String, String>,
     #[serde(default)]
     pub execution_coverage: Vec<TaskCoverage>,
+    #[serde(default)]
+    pub control_ledger: crate::alphacode_security_core::control_ledger::ControlLedger,
+    #[serde(default)]
+    pub gap_audit: crate::alphacode_security_core::gap_audit::GapAudit,
 }
 
 const STATE_FILE: &str = "state.json";
@@ -312,6 +316,8 @@ pub async fn save_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Res
             .into_iter()
             .collect(),
         execution_coverage: orchestrator.execution_coverage.read().await.clone(),
+        control_ledger: orchestrator.control_ledger.read().await.clone(),
+        gap_audit: orchestrator.gap_audit.read().await.clone(),
         vulnerabilities: orchestrator
             .vulnerabilities
             .read()
@@ -366,6 +372,10 @@ pub async fn load_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Res
     *orchestrator.services.write().await = snapshot.services.into_iter().collect();
     *orchestrator.vulnerabilities.write().await = snapshot.vulnerabilities.into_iter().collect();
     *orchestrator.execution_coverage.write().await = snapshot.execution_coverage;
+    *orchestrator.control_ledger.write().await = snapshot.control_ledger;
+    let mut audit = snapshot.gap_audit;
+    audit.plan_surface(&orchestrator.target);
+    *orchestrator.gap_audit.write().await = audit;
     Ok(true)
 }
 
@@ -582,14 +592,27 @@ async fn build_tool_inputs(
 
     match (task.tool.as_str(), task.id.as_str()) {
         ("dnsx", _) => {
-            // dnsx has no `-d`/domain flag in this schema: targets arrive as
-            // `-d comma,list`.
+            let mut targets = if task.id == "surface_dns_watch" {
+                substrate_subdomains(orchestrator).await
+            } else {
+                vec![target.clone()]
+            };
+            if targets.is_empty() {
+                targets.push(target.clone());
+            }
+            let policy = workflow_scope(&target);
+            targets.retain(|host| {
+                matches!(
+                    crate::alphacode_security_core::decide(&policy, host),
+                    crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+                )
+            });
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("domain");
-                obj.insert(
-                    "targets".to_string(),
-                    Value::Array(vec![Value::String(target.clone())]),
-                );
+                obj.insert("json_output".into(), Value::Bool(true));
+                obj.insert("cname".into(), Value::Bool(true));
+                obj.insert("a".into(), Value::Bool(true));
+                obj.insert("targets".into(), serde_json::to_value(targets)?);
             }
             Ok(vec![params])
         }
@@ -1364,6 +1387,16 @@ async fn write_report(
     dir: &Path,
     outcomes: &[TaskOutcome],
 ) -> Result<()> {
+    // Audit is written before report finalization, including unresolved mapped cells.
+    let gaps = orchestrator.gap_audit.read().await.clone();
+    gaps.write_gaps(&dir.join("gaps.md"))?;
+    let contradictions = orchestrator.evidence_contradictions().await;
+    if !contradictions.is_empty() {
+        return Err(anyhow!(
+            "coverage contradicts control evidence: {}",
+            contradictions.join("; ")
+        ));
+    }
     let summary = orchestrator.get_summary().await;
     let mut md = String::from("# Bug bounty run report\n\n");
     md.push_str(&format!("Target: {}\n", orchestrator.target));
@@ -1398,6 +1431,9 @@ async fn write_report(
         );
     }
 
+    md.push_str("\n## Planned security coverage\n\n");
+    md.push_str(&gaps.limitations_paragraph());
+    md.push_str("\nSee `gaps.md` for the complete gap audit.\n");
     md.push_str("\n## Coverage and unresolved execution\n\n");
     md.push_str("Task completion means usable tool output was returned. It does not establish complete asset, authorization, or vulnerability coverage. Hydration caps, tool-internal limits and untested business flows still apply. Full discovered inventories remain in `state.json`.\n\n");
     {
@@ -1528,6 +1564,32 @@ mod tests {
                 "https://one.example/page?id=1".to_string(),
             ],
         }
+    }
+
+    #[tokio::test]
+    async fn control_verdict_and_gap_survive_resume_and_reach_report() {
+        use crate::alphacode_security_core::control_ledger::ControlOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let orch = BugBountyOrchestrator::new("owned.example");
+        orch.initialize().await.unwrap();
+        orch.classify_control(
+            "owned.example",
+            "two_account_idor_a_to_b",
+            ControlOutcome::Invalid,
+            "revoked fixture",
+        )
+        .await;
+        save_state(&orch, dir.path()).await.unwrap();
+        let revived = BugBountyOrchestrator::new("owned.example");
+        load_state(&revived, dir.path()).await.unwrap();
+        assert_eq!(revived.control_ledger.read().await.invalid().len(), 1);
+        write_report(&revived, dir.path(), &[]).await.unwrap();
+        let gaps = std::fs::read_to_string(dir.path().join("gaps.md")).unwrap();
+        assert!(gaps.contains("two_account_idor_a_to_b"));
+        assert!(gaps.contains("invalid"));
+        let report = std::fs::read_to_string(dir.path().join("report.md")).unwrap();
+        assert!(report.contains("Planned security coverage"));
+        assert!(report.contains("gaps.md"));
     }
 
     #[tokio::test]

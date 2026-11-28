@@ -26,6 +26,7 @@ fn empty_chat_renders_the_setup_guide_without_generic_starters() {
         for command in [
             "/login",
             "/model",
+            "/resume",
             "/refresh-model-list",
             "/thinking-display",
             "/effort",
@@ -36,6 +37,7 @@ fn empty_chat_renders_the_setup_guide_without_generic_starters() {
             );
         }
         assert!(text.contains("Quick start"), "{text}");
+        assert!(text.contains("F1"), "{text}");
         assert!(!text.contains("A few ways to get started"), "{text}");
         assert!(!text.contains("Press 1-"), "{text}");
     }
@@ -65,15 +67,16 @@ fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
         let rows: Vec<String> = (0..40)
             .map(|y| (0..100).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
-        let identity_row = crate::alphacode_brand::WORDMARK_BLOCK.len();
-        assert!(rows[0].contains(crate::alphacode_brand::WORDMARK_BLOCK[0].trim()));
+        let identity_row = 0;
+        assert!(rows[0].contains("AlphaCode"));
+        assert_eq!(last_layout_snapshot().unwrap().messages_area.y, 3);
         assert!(
             rows[identity_row].contains("GPT-5.2"),
             "model: {}",
             rows[identity_row]
         );
         assert!(
-            rows[identity_row + 1].contains("audit-workspace"),
+            rows[identity_row + 1].contains("Workspace C:/projects/audit-workspace"),
             "workspace: {}",
             rows[identity_row + 1]
         );
@@ -88,6 +91,63 @@ fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
             "composer missing"
         );
     }
+}
+
+#[test]
+fn paused_workspace_header_has_a_precise_latest_reply_control() {
+    let _lock = viewport_snapshot_test_lock();
+    let state = TestState {
+        display_messages: vec![DisplayMessage::assistant("Earlier reply"); 40],
+        auto_scroll_paused: true,
+        current_context_tokens: Some(8122),
+        context_window: Some(10_000),
+        suppress_info_widgets: true,
+        ..Default::default()
+    };
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(82, 22)).unwrap();
+    terminal.draw(|frame| draw_inner(frame, &state)).unwrap();
+    let row: String = (0..82)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(row.contains("↓ Latest · Ctrl+End"), "{row}");
+    let button_col = (0..82)
+        .find(|&x| terminal.backend().buffer()[(x, 0)].symbol() == "↓")
+        .unwrap();
+    assert!(latest_reply_control_at(button_col, 0));
+    assert!(!latest_reply_control_at(button_col, 1));
+    assert!(!latest_reply_control_at(0, 0));
+    terminal
+        .draw(|frame| {
+            draw_inner(
+                frame,
+                &TestState {
+                    auto_scroll_paused: false,
+                    ..state
+                },
+            );
+        })
+        .unwrap();
+    assert!(!latest_reply_control_at(button_col, 0));
+    let row: String = (0..82)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(row.contains("Context 81%"), "{row}");
+}
+
+#[test]
+fn compact_header_shows_the_provider_when_the_short_model_leaves_room() {
+    let _lock = viewport_snapshot_test_lock();
+    let state = TestState {
+        provider_name: Some("Gateway".into()),
+        provider_model: Some("gpt-4o".into()),
+        suppress_info_widgets: true,
+        ..Default::default()
+    };
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(29, 10)).unwrap();
+    terminal.draw(|frame| draw_inner(frame, &state)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row: String = (0..29).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert!(row.contains("AlphaCode · GPT-4o · Gateway"), "{row}");
 }
 
 #[test]

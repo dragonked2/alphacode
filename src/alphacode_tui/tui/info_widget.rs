@@ -623,8 +623,6 @@ pub struct AmbientWidgetData {
     pub budget_percent: Option<f32>,
 }
 
-const PAGE_SWITCH_SECONDS: u64 = 30;
-
 /// Data to display in the info widget
 #[derive(Debug, Default, Clone)]
 pub struct InfoWidgetData {
@@ -708,6 +706,12 @@ pub struct CompactionInfo {
     pub mode: String,
 }
 
+enum ContextReading {
+    Reported(usize),
+    Estimated(usize),
+    Updating,
+}
+
 impl InfoWidgetData {
     fn widget_disabled(kind: WidgetKind) -> bool {
         matches!(kind, WidgetKind::AmbientMode | WidgetKind::Tips)
@@ -715,13 +719,31 @@ impl InfoWidgetData {
 
     pub fn is_empty(&self) -> bool {
         self.todos.is_empty()
-            && self.context_info.is_none()
+            && self.context_reading().is_none()
             && self.model.is_none()
             && self.memory_info.is_none()
             && self.swarm_info.is_none()
             && self.background_info.is_none()
             && self.diagrams.is_empty()
             && self.workspace_rows.is_empty()
+            && self.compaction_info.is_none()
+            && self.cache_hit_info.is_none()
+            && !self.usage_info.as_ref().is_some_and(|info| info.available)
+            && !self.git_info.as_ref().is_some_and(GitInfo::is_interesting)
+    }
+
+    fn context_reading(&self) -> Option<ContextReading> {
+        if let Some(tokens) = self.observed_context_tokens {
+            let used = usize::try_from(tokens).unwrap_or(usize::MAX);
+            Some(ContextReading::Reported(used))
+        } else if self.context_info_stale {
+            Some(ContextReading::Updating)
+        } else {
+            self.context_info
+                .as_ref()
+                .filter(|info| info.total_chars > 0)
+                .map(|info| ContextReading::Estimated(info.estimated_tokens()))
+        }
     }
 
     /// Check if a specific widget kind has data to display
@@ -738,13 +760,7 @@ impl InfoWidgetData {
                 if self.model.is_some() {
                     sections += 1;
                 }
-                if self
-                    .context_info
-                    .as_ref()
-                    .map(|c| c.total_chars > 0)
-                    .unwrap_or(false)
-                    || self.observed_context_tokens.is_some()
-                {
+                if self.context_reading().is_some() {
                     sections += 1;
                 }
                 if !self.todos.is_empty() {
@@ -795,15 +811,7 @@ impl InfoWidgetData {
                 // "Todos 0/11") that the user sees.
                 !self.todos.is_empty() && !super::ui_todo_suppress::is_todo_card_visible()
             }
-            WidgetKind::ContextUsage => {
-                self.context_info_stale
-                    || self.observed_context_tokens.is_some()
-                    || self
-                        .context_info
-                        .as_ref()
-                        .map(|c| c.total_chars > 0)
-                        .unwrap_or(false)
-            }
+            WidgetKind::ContextUsage => self.context_reading().is_some(),
             WidgetKind::MemoryActivity => self
                 .memory_info
                 .as_ref()
@@ -910,22 +918,14 @@ impl InfoWidgetData {
     }
 }
 
-/// State for a single widget instance
-#[derive(Debug, Clone, Default)]
-struct SingleWidgetState {
-    /// Current page index (for widgets with multiple pages)
-    page_index: usize,
-    /// Last time the page advanced
-    last_page_switch: Option<Instant>,
-}
-
 /// Global state for all widgets
 #[derive(Debug, Clone)]
 struct WidgetsState {
     /// Whether the user has disabled widgets
     enabled: bool,
-    /// Per-widget state (keyed by WidgetKind)
-    widget_states: HashMap<WidgetKind, SingleWidgetState>,
+    /// User selection survives a resize that temporarily hides the tabs.
+    overview_page: InfoPageKind,
+    overview_tabs: Vec<(InfoPageKind, Rect)>,
     /// Current placements (updated each frame)
     placements: Vec<WidgetPlacement>,
     /// Persistent widget anchors (HUD slot memory, including hidden-in-place ones)
@@ -948,7 +948,8 @@ impl Default for WidgetsState {
     fn default() -> Self {
         Self {
             enabled: true,
-            widget_states: HashMap::new(),
+            overview_page: InfoPageKind::Summary,
+            overview_tabs: Vec::new(),
             placements: Vec::new(),
             anchors: Vec::new(),
             settlement: super::info_widget_settle::SettlementTracker::default(),
@@ -977,6 +978,7 @@ pub fn toggle_enabled() {
     let mut guard = get_or_init_state();
     if let Some(state) = guard.as_mut() {
         state.enabled = !state.enabled;
+        state.overview_tabs.clear();
     }
 }
 
@@ -985,6 +987,9 @@ pub fn set_enabled(enabled: bool) {
     let mut guard = get_or_init_state();
     if let Some(state) = guard.as_mut() {
         state.enabled = enabled;
+        if !enabled {
+            state.overview_tabs.clear();
+        }
     }
 }
 
@@ -1120,6 +1125,7 @@ pub(crate) fn note_widget_pass_skipped() {
         state.placements.clear();
         state.anchors.clear();
         state.swarm_dock_last_engaged = None;
+        state.overview_tabs.clear();
     }
     drop(guard);
     store_close_targets(&[]);
@@ -1245,6 +1251,43 @@ fn point_hits(targets: &[Rect], column: u16, row: u16) -> bool {
         .any(|r| column >= r.x && column < r.right() && row >= r.y && row < r.bottom())
 }
 
+/// Select a visible Session tab using its last rendered screen cells.
+pub(crate) fn select_overview_tab_at(column: u16, row: u16) -> bool {
+    let mut guard = get_or_init_state();
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let Some(&(page, _)) = state
+        .overview_tabs
+        .iter()
+        .find(|(_, rect)| point_hits(std::slice::from_ref(rect), column, row))
+    else {
+        return false;
+    };
+    state.overview_page = page;
+    true
+}
+
+/// Move between visible Session tabs with the keyboard.
+pub(crate) fn cycle_overview_tab(forward: bool) -> bool {
+    let mut guard = get_or_init_state();
+    let Some(state) = guard.as_mut() else {
+        return false;
+    };
+    let count = state.overview_tabs.len();
+    if count < 2 {
+        return false;
+    }
+    let current = state
+        .overview_tabs
+        .iter()
+        .position(|(page, _)| *page == state.overview_page)
+        .unwrap_or(0);
+    let next = (current + if forward { 1 } else { count - 1 }) % count;
+    state.overview_page = state.overview_tabs[next].0;
+    true
+}
+
 /// Clear the remembered per-frame widget placements (and anchors). Tests that
 /// assert on placement-dependent behavior (e.g. the swarm strip standing down
 /// while the dock is visible) call this so state from earlier tests in the
@@ -1256,6 +1299,7 @@ pub(crate) fn clear_widget_placements_for_tests() {
         state.placements.clear();
         state.anchors.clear();
         state.swarm_dock_last_engaged = None;
+        state.overview_tabs.clear();
     }
 }
 
@@ -1279,9 +1323,8 @@ pub(crate) fn calculate_widget_height(
             preferred_h.min(max_height.saturating_sub(border_height))
         }
         WidgetKind::Overview => {
-            let overview = data.clone();
             let inner_h = max_height.saturating_sub(border_height);
-            let layout = compute_page_layout(&overview, inner_width.saturating_sub(2), inner_h);
+            let layout = compute_page_layout(data, inner_width.saturating_sub(2), inner_h);
             if layout.max_page_height == 0 {
                 return 0;
             }
@@ -1306,13 +1349,7 @@ pub(crate) fn calculate_widget_height(
             1 + items + extra_lines + progress_bar_lines
         }
         WidgetKind::ContextUsage => {
-            if !data.context_info_stale
-                && data.observed_context_tokens.is_none()
-                && data
-                    .context_info
-                    .as_ref()
-                    .is_none_or(|context| context.total_chars == 0)
-            {
+            if data.context_reading().is_none() {
                 return 0;
             }
             1 // Just the bar
@@ -1500,6 +1537,13 @@ pub fn calculate_layout(
 
 /// Render all placed widgets
 pub fn render_all(frame: &mut Frame, placements: &[WidgetPlacement], data: &InfoWidgetData) {
+    if placements
+        .iter()
+        .all(|placement| placement.kind != WidgetKind::Overview)
+        && let Some(state) = get_or_init_state().as_mut()
+    {
+        state.overview_tabs.clear();
+    }
     for placement in placements {
         render_single_widget(frame, placement, data);
     }
@@ -1630,15 +1674,7 @@ fn render_single_widget(frame: &mut Frame, placement: &WidgetPlacement, data: &I
         return;
     }
     if placement.kind == WidgetKind::Overview {
-        // Check if overview would actually render content before drawing the border
-        let mut overview = data.clone();
-        overview.diagrams.clear();
-        let layout = compute_page_layout(&overview, inner.width as usize, inner.height);
-        if layout.pages.is_empty() || layout.max_page_height == 0 {
-            return;
-        }
-        frame.render_widget(block, rect);
-        render_overview_widget(frame, inner, data);
+        render_overview_widget(frame, rect, inner, block, data);
         return;
     }
     if placement.kind == WidgetKind::WorkspaceMap {
@@ -1678,72 +1714,86 @@ fn render_diagrams_widget(frame: &mut Frame, inner: Rect, data: &InfoWidgetData)
     super::mermaid::render_image_widget_scale(diagram.hash, inner, frame.buffer_mut(), false);
 }
 
-fn render_overview_widget(frame: &mut Frame, inner: Rect, data: &InfoWidgetData) {
-    if inner.width == 0 || inner.height == 0 {
-        return;
+fn overview_tab_bar(
+    rect: Rect,
+    pages: &[InfoPageKind],
+    selected: InfoPageKind,
+    todos_are_swarm_plan: bool,
+) -> (Line<'static>, Vec<(InfoPageKind, Rect)>) {
+    use crate::alphacode_tui_style::{Role, role_color};
+
+    let mut spans = Vec::new();
+    let mut targets = Vec::new();
+    let mut x = rect.x + 1;
+    let y = rect.bottom().saturating_sub(1);
+    for &page in pages {
+        let name = match page {
+            InfoPageKind::Summary => "Summary",
+            InfoPageKind::TodosExpanded if todos_are_swarm_plan => "Plan",
+            InfoPageKind::TodosExpanded => "Todos",
+            InfoPageKind::MemoryExpanded => "Memory",
+        };
+        let active = page == selected;
+        let (label, style) = if active {
+            (
+                format!("[{name}]"),
+                Style::default().fg(role_color(Role::Accent)).bold(),
+            )
+        } else {
+            (
+                format!(" {name} "),
+                Style::default().fg(role_color(Role::MutedText)),
+            )
+        };
+        let width = label.width() as u16;
+        targets.push((page, Rect::new(x, y, width, 1)));
+        x += width;
+        spans.push(Span::styled(label, style));
     }
+    let hint = " Alt+PgUp/Dn ";
+    if usize::from(rect.right().saturating_sub(x + 1)) >= hint.width() {
+        spans.push(Span::styled(
+            hint,
+            Style::default().fg(role_color(Role::MutedText)),
+        ));
+    }
+    (Line::from(spans), targets)
+}
 
-    let mut overview = data.clone();
-    // Diagram visuals stay in their dedicated image widget.
-    overview.diagrams.clear();
-
-    let layout = compute_page_layout(&overview, inner.width as usize, inner.height);
+fn render_overview_widget(
+    frame: &mut Frame,
+    rect: Rect,
+    inner: Rect,
+    mut block: Block<'_>,
+    data: &InfoWidgetData,
+) {
+    let layout = compute_page_layout(data, usize::from(inner.width), inner.height);
+    let selected = {
+        let mut guard = get_or_init_state();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let selected = if layout.pages.contains(&state.overview_page) {
+            state.overview_page
+        } else {
+            InfoPageKind::Summary
+        };
+        if layout.pages.len() > 1 {
+            let (title, tabs) =
+                overview_tab_bar(rect, &layout.pages, selected, data.todos_are_swarm_plan);
+            block = block.title_bottom(title);
+            state.overview_tabs = tabs;
+        } else {
+            state.overview_tabs.clear();
+        }
+        selected
+    };
     if layout.pages.is_empty() {
         return;
     }
-
-    let mut guard = get_or_init_state();
-    let state = match guard.as_mut() {
-        Some(state) => state,
-        None => return,
-    };
-    let widget_state = state.widget_states.entry(WidgetKind::Overview).or_default();
-
-    if layout.pages.len() > 1 {
-        let now = Instant::now();
-        let should_advance = widget_state
-            .last_page_switch
-            .map(|last| now.duration_since(last).as_secs() >= PAGE_SWITCH_SECONDS)
-            .unwrap_or(true);
-        if should_advance {
-            widget_state.page_index = (widget_state.page_index + 1) % layout.pages.len();
-            widget_state.last_page_switch = Some(now);
-        }
-    } else {
-        widget_state.page_index = 0;
-        widget_state.last_page_switch = None;
-    }
-
-    let page_index = widget_state.page_index.min(layout.pages.len() - 1);
-    let page = layout.pages[page_index];
-    let mut lines = render_page(page.kind, &overview, inner);
-
-    // If the page rendered no content, bail out to avoid an empty box
-    if lines.is_empty() {
-        return;
-    }
-
-    if layout.show_dots && inner.height > 0 {
-        let mut dots: Vec<Span<'static>> = Vec::new();
-        for i in 0..layout.pages.len() {
-            if i == page_index {
-                dots.push(Span::styled(
-                    "● ",
-                    Style::default().fg(crate::alphacode_tui_style::theme::accent_color()),
-                ));
-            } else {
-                dots.push(Span::styled(
-                    "○ ",
-                    Style::default().fg(crate::alphacode_tui_style::theme::dim_color()),
-                ));
-            }
-        }
-        if !dots.is_empty() {
-            lines.push(Line::from(dots));
-        }
-    }
-
-    lines.truncate(inner.height as usize);
+    let mut lines = render_page(selected, data, inner);
+    lines.truncate(usize::from(inner.height));
+    frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -1959,36 +2009,20 @@ fn compact_token_count(tokens: u64) -> String {
 
 /// Render context usage widget
 fn render_context_widget(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
-    if data.context_info_stale {
-        return vec![Line::from(vec![
-            Span::styled("Context ", Style::default().fg(rgb(140, 140, 150))),
-            Span::styled("updating...", Style::default().fg(rgb(220, 180, 80))),
-        ])];
-    }
-    if data.context_info.is_none() && data.observed_context_tokens.is_none() {
-        return Vec::new();
-    }
-    if data
-        .context_info
-        .as_ref()
-        .is_some_and(|info| info.total_chars == 0)
-        && data.observed_context_tokens.is_none()
-    {
-        return Vec::new();
-    }
-
-    let used_tokens = data
-        .observed_context_tokens
-        .map(|t| t as usize)
-        .or_else(|| {
-            data.context_info
-                .as_ref()
-                .map(ContextInfo::estimated_tokens)
-        })
-        .unwrap_or_default();
+    let (label, used_tokens) = match data.context_reading() {
+        Some(ContextReading::Reported(used)) => ("Context", used),
+        Some(ContextReading::Estimated(used)) => ("Context ≈", used),
+        Some(ContextReading::Updating) => {
+            return vec![Line::styled(
+                "Context updating",
+                Style::default().fg(crate::alphacode_tui_style::theme::warning_color()),
+            )];
+        }
+        None => return Vec::new(),
+    };
     let limit_tokens = data.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT).max(1);
     vec![render_context_usage_line(
-        "Context",
+        label,
         used_tokens,
         limit_tokens,
         inner.width,
@@ -2168,13 +2202,12 @@ pub fn render(frame: &mut Frame, rect: Rect, data: &InfoWidgetData) {
 
 fn render_page(kind: InfoPageKind, data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
     match kind {
-        InfoPageKind::CompactOnly => render_sections(data, inner, None),
-        InfoPageKind::TodosExpanded => {
-            render_sections(data, inner, Some(InfoPageKind::TodosExpanded))
-        }
-        InfoPageKind::MemoryExpanded => {
-            render_sections(data, inner, Some(InfoPageKind::MemoryExpanded))
-        }
+        InfoPageKind::Summary => render_sections(data, inner),
+        InfoPageKind::TodosExpanded => render_todos_expanded(data, inner),
+        InfoPageKind::MemoryExpanded => data
+            .memory_info
+            .as_ref()
+            .map_or_else(Vec::new, |memory| render_memory_expanded(memory, inner)),
     }
 }
 
@@ -2256,11 +2289,7 @@ fn push_wrapped_identity(
     }
 }
 
-fn render_sections(
-    data: &InfoWidgetData,
-    inner: Rect,
-    focus: Option<InfoPageKind>,
-) -> Vec<Line<'static>> {
+fn render_sections(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     // Keep the compact dashboard predictable: model, current session identity,
@@ -2284,8 +2313,14 @@ fn render_sections(
         )));
     }
 
-    // Prefer the current session title so the user can recognize the active
-    // work at a glance. Fall back to the active goal and then the directory.
+    let mut telemetry = render_overview_telemetry(data, inner.width);
+    let identity_height = session_identity_height(data, usize::from(inner.width));
+    if lines.len() + usize::from(identity_height) >= usize::from(inner.height)
+        && let Some(line) = telemetry.take()
+    {
+        lines.push(line);
+    }
+
     let session_title = data
         .session_title
         .as_deref()
@@ -2312,26 +2347,12 @@ fn render_sections(
         )));
     }
 
-    if let Some(telemetry) = render_overview_telemetry(
-        data,
-        !matches!(focus, Some(InfoPageKind::MemoryExpanded)),
-        inner.width,
-    ) {
-        lines.push(telemetry);
+    if let Some(line) = telemetry {
+        lines.push(line);
     }
 
     if !data.todos.is_empty() {
-        if matches!(focus, Some(InfoPageKind::TodosExpanded)) {
-            lines.extend(render_todos_expanded(data, inner));
-        } else {
-            lines.extend(render_todos_compact(data, inner));
-        }
-    }
-
-    if matches!(focus, Some(InfoPageKind::MemoryExpanded))
-        && let Some(info) = &data.memory_info
-    {
-        lines.extend(render_memory_expanded(info, inner));
+        lines.extend(render_todos_compact(data, inner));
     }
 
     // Background tasks info
@@ -2374,7 +2395,7 @@ mod session_todo_visibility_tests {
             }],
             ..Default::default()
         };
-        let lines = render_sections(&data, Rect::new(0, 0, 40, 5), None);
+        let lines = render_sections(&data, Rect::new(0, 0, 40, 5));
         let text: Vec<String> = lines
             .iter()
             .map(|line| {
@@ -2409,7 +2430,7 @@ mod session_todo_visibility_tests {
             working_dir: Some("/home/dev/alphacode".into()),
             ..Default::default()
         };
-        let lines = render_sections(&data, Rect::new(0, 0, 40, 5), None);
+        let lines = render_sections(&data, Rect::new(0, 0, 40, 5));
         let text: Vec<String> = lines
             .iter()
             .map(|line| {
@@ -2443,7 +2464,7 @@ mod session_todo_visibility_tests {
             ..Default::default()
         };
         let width = 22;
-        let lines = render_sections(&data, Rect::new(0, 0, width, 12), None);
+        let lines = render_sections(&data, Rect::new(0, 0, width, 12));
         let rendered = lines
             .iter()
             .map(|line| {
@@ -2474,7 +2495,7 @@ mod session_todo_visibility_tests {
             working_dir: Some("/home/dev/alphacode".into()),
             ..Default::default()
         };
-        let lines = render_sections(&data, Rect::new(0, 0, 40, 3), None);
+        let lines = render_sections(&data, Rect::new(0, 0, 40, 3));
         let text: Vec<String> = lines
             .iter()
             .map(|line| {
@@ -2488,38 +2509,27 @@ mod session_todo_visibility_tests {
     }
 }
 
-fn render_overview_telemetry(
-    data: &InfoWidgetData,
-    include_memory: bool,
-    width: u16,
-) -> Option<Line<'static>> {
+fn render_overview_telemetry(data: &InfoWidgetData, width: u16) -> Option<Line<'static>> {
     let mut parts = Vec::with_capacity(3);
     let mut compact_parts = Vec::with_capacity(3);
 
-    if data.context_info_stale {
-        parts.push("Context updating".to_string());
-        compact_parts.push("C:updating".to_string());
-    } else if data
-        .context_info
-        .as_ref()
-        .is_some_and(|info| info.total_chars > 0)
-        || data.observed_context_tokens.is_some()
-    {
-        let used = data
-            .observed_context_tokens
-            .map(|tokens| tokens as usize)
-            .or_else(|| {
-                data.context_info
-                    .as_ref()
-                    .map(ContextInfo::estimated_tokens)
-            })
-            .unwrap_or_default();
-        let limit = data.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT).max(1);
-        let used = overview_token_count(used as u64);
-        let limit = overview_token_count(limit as u64);
-        parts.push(format!("Context {used}/{limit}"));
-        compact_parts.push(format!("C:{used}/{limit}"));
-    }
+    let mut context_alert = false;
+    let limit = data.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT).max(1);
+    match data.context_reading() {
+        Some(reading @ (ContextReading::Reported(used) | ContextReading::Estimated(used))) => {
+            context_alert = used as f64 / limit as f64 >= 0.85;
+            let marker = if matches!(reading, ContextReading::Estimated(_)) { "≈" } else { "" };
+            let used = overview_token_count(used as u64);
+            let limit = overview_token_count(limit as u64);
+            parts.push(format!("Context {marker}{used}/{limit}"));
+            compact_parts.push(format!("C:{marker}{used}/{limit}"));
+        }
+        Some(ContextReading::Updating) => {
+            parts.push("Context updating".to_string());
+            compact_parts.push("C:updating".to_string());
+        }
+        None => {}
+    };
 
     if let Some(usage) = data.usage_info.as_ref().filter(|usage| usage.available) {
         let (summary, compact_summary) = match usage.provider {
@@ -2565,11 +2575,10 @@ fn render_overview_telemetry(
         // session row under the composer, which has the width for it.
     }
 
-    if include_memory
-        && let Some(memory) = data
-            .memory_info
-            .as_ref()
-            .filter(|memory| memory.should_render())
+    if let Some(memory) = data
+        .memory_info
+        .as_ref()
+        .filter(|memory| memory.should_render())
     {
         let summary = if memory
             .activity
@@ -2607,34 +2616,25 @@ fn render_overview_telemetry(
     }
 
     let full_label = parts.join(" · ");
-    let compact_label = if width <= 24 {
-        compact_parts.join("·")
-    } else {
-        compact_parts.join(" · ")
-    };
     let label = if UnicodeWidthStr::width(full_label.as_str()) <= usize::from(width) {
         full_label
     } else {
-        compact_label
+        let separator = if width <= 24 { "·" } else { " · " };
+        let mut label = String::new();
+        for part in compact_parts {
+            let gap = if label.is_empty() { "" } else { separator };
+            if label.width() + gap.width() + part.width() <= usize::from(width) {
+                label.push_str(gap);
+                label.push_str(&part);
+            }
+        }
+        label
     };
-    let label = truncate_smart(&label, width as usize);
-    let alert = data
+    let alert = context_alert || data
         .usage_info
         .as_ref()
         .filter(|usage| usage.available)
-        .is_some_and(|usage| usage.max_usage_pct() >= 85)
-        || data
-            .context_info
-            .as_ref()
-            .filter(|context| context.total_chars > 0)
-            .is_some_and(|context| {
-                let used = data
-                    .observed_context_tokens
-                    .map(|tokens| tokens as f64)
-                    .unwrap_or_else(|| context.estimated_tokens() as f64);
-                let limit = data.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT).max(1) as f64;
-                used / limit >= 0.85
-            });
+        .is_some_and(|usage| usage.max_usage_pct() >= 85);
     Some(Line::from(Span::styled(
         label,
         Style::default().fg(if alert {
@@ -2873,5 +2873,58 @@ mod pinned_tests {
         let title: String = (0..20).map(|x| buffer[(x, 0)].symbol()).collect();
         assert!(title.contains("v1.2.3-dev"), "{title}");
         assert!(title.contains(CLOSE_BUTTON), "{title}");
+    }
+
+    #[test]
+    fn session_widget_draws_named_tabs_on_the_footer_at_pinned_width() {
+        let mut data = session_data();
+        data.todos_are_swarm_plan = true;
+        data.todos.push(TodoItem {
+            content: "Prepare release".into(),
+            status: "pending".into(),
+            ..Default::default()
+        });
+        data.memory_info = Some(MemoryInfo {
+            total_count: 3,
+            ..Default::default()
+        });
+        let placement = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 6), &data)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(PINNED_COLUMN_WIDTH, 6)).unwrap();
+        terminal
+            .draw(|frame| render_single_widget(frame, &placement, &data))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let bottom = placement.rect.bottom() - 1;
+        let row: String = (placement.rect.x..placement.rect.right())
+            .map(|x| buffer[(x, bottom)].symbol())
+            .collect();
+        for label in ["Summary", "Plan", "Memory", "Alt+PgUp/Dn"] {
+            assert!(row.contains(label), "{row}");
+        }
+    }
+
+    #[test]
+    fn short_session_summary_keeps_reported_context_visible_during_snapshot_refresh() {
+        let mut data = session_data();
+        data.context_info_stale = true;
+        data.session_title = Some("A long title that cannot fit above the live context".into());
+        let lines = render_sections(&data, Rect::new(0, 0, 23, 2));
+        let context = &lines[1];
+        assert_eq!(context.spans[0].content, "Context 90k/256k");
+
+        data.observed_context_tokens = None;
+        let lines = render_sections(&data, Rect::new(0, 0, 23, 2));
+        assert_eq!(lines[1].spans[0].content, "Context updating");
+
+        data.context_info_stale = false;
+        data.context_info = Some(ContextInfo {
+            total_chars: 1200,
+            ..Default::default()
+        });
+        let lines = render_sections(&data, Rect::new(0, 0, 23, 2));
+        assert!(lines[1].spans[0].content.starts_with("Context ≈"));
     }
 }

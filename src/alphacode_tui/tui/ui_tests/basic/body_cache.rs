@@ -653,7 +653,13 @@ fn test_full_prep_cache_state_accepts_large_single_entry_within_total_budget() {
     };
     let prepared = make_prepared_chat_frame_with_content_bytes(3 * 1024 * 1024, "full-large-");
 
-    assert!(estimate_prepared_chat_frame_bytes(&prepared) < FULL_PREP_CACHE_MAX_BYTES);
+    let full_estimate = estimate_prepared_chat_frame_bytes(&prepared, None);
+    let body_estimate = estimate_prepared_messages_bytes(&prepared.sections[0].prepared);
+    assert_eq!(
+        estimate_prepared_chat_frame_bytes(&prepared, Some(body_estimate)),
+        full_estimate
+    );
+    assert!(full_estimate < FULL_PREP_CACHE_MAX_BYTES);
 
     let mut cache = FullPrepCacheState::default();
     cache.insert(key.clone(), prepared.clone());
@@ -687,7 +693,7 @@ fn test_full_prep_cache_state_retains_oversized_hot_entry() {
     };
     let prepared = make_oversized_prepared_chat_frame("full-oversized-");
 
-    assert!(estimate_prepared_chat_frame_bytes(&prepared) > FULL_PREP_CACHE_MAX_BYTES);
+    assert!(estimate_prepared_chat_frame_bytes(&prepared, None) > FULL_PREP_CACHE_MAX_BYTES);
 
     let mut cache = FullPrepCacheState::default();
     cache.insert(key.clone(), prepared.clone());

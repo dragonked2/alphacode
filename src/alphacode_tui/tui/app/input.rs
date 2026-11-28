@@ -1658,6 +1658,7 @@ pub(super) fn clear_input_for_escape(app: &mut App) {
         app.remember_input_undo_state();
     }
     app.input.clear();
+    app.clear_suggestion_dismissal();
     app.pasted_contents.clear();
     app.cursor_pos = 0;
     app.clear_input_selection();
@@ -2461,6 +2462,47 @@ pub(super) fn handle_navigation_shortcuts(
     false
 }
 
+pub(super) fn handle_workspace_widget_shortcut(
+    app: &mut App,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    let latest = code == KeyCode::End && modifiers == KeyModifiers::CONTROL;
+    let overview =
+        matches!(code, KeyCode::PageUp | KeyCode::PageDown) && modifiers == KeyModifiers::ALT;
+    if !(latest || overview)
+        || app.diff_pane_focus
+        || app.diagram_focus
+        || app.swarm_panel_focused
+        || app.copy_selection_mode
+        || app.config_overlay.is_some()
+        || app.model_status_scroll.is_some()
+        || app.help_scroll.is_some()
+        || app.changelog_scroll.is_some()
+        || app.transcript_search_is_open()
+        || app.prompt_history_search.is_some()
+        || app.session_picker_overlay.is_some()
+        || app.login_picker_overlay.is_some()
+        || app.account_picker_overlay.is_some()
+        || app
+            .inline_interactive_state
+            .as_ref()
+            .is_some_and(|picker| !picker.preview)
+    {
+        return false;
+    }
+
+    if latest {
+        app.jump_to_latest_reply();
+        return true;
+    }
+    if crate::alphacode_tui::tui::info_widget::cycle_overview_tab(code == KeyCode::PageDown) {
+        app.request_full_repaint();
+        return true;
+    }
+    false
+}
+
 pub(super) fn is_scroll_only_key(app: &App, code: KeyCode, modifiers: KeyModifiers) -> bool {
     let mut code = code;
     let mut modifiers = modifiers;
@@ -2468,6 +2510,7 @@ pub(super) fn is_scroll_only_key(app: &App, code: KeyCode, modifiers: KeyModifie
 
     if app.scroll_keys.scroll_amount(code, modifiers).is_some()
         || app.scroll_keys.prompt_jump(code, modifiers).is_some()
+        || (code == KeyCode::End && modifiers == KeyModifiers::CONTROL)
         || App::ctrl_side_panel_ratio_preset(&code, modifiers).is_some()
         || App::ctrl_prompt_rank(&code, modifiers).is_some()
         || app.scroll_keys.is_bookmark(code, modifiers)
@@ -2688,6 +2731,7 @@ pub(super) fn handle_pre_control_shortcuts(
     }
 
     handle_navigation_shortcuts(app, code, modifiers)
+        || handle_workspace_widget_shortcut(app, code, modifiers)
 }
 
 pub(super) fn handle_visible_copy_shortcut(
@@ -3221,6 +3265,7 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
 
 pub(super) fn take_prepared_input(app: &mut App) -> PreparedInput {
     let raw_input = std::mem::take(&mut app.input);
+    app.clear_suggestion_dismissal();
     let expanded = expand_paste_placeholders(app, &raw_input);
     app.record_prompt_history(&raw_input);
     let pastes = std::mem::take(&mut app.pasted_contents);

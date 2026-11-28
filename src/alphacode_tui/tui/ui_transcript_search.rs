@@ -145,8 +145,8 @@ pub(super) fn draw_transcript_search_overlay(
     ));
 }
 
-fn fit_query_at_cursor(query: &str, cursor: usize, width: usize) -> (String, String) {
-    let cursor = super::super::core::ceil_char_boundary(query, cursor);
+pub(super) fn fit_query_at_cursor(query: &str, cursor: usize, width: usize) -> (String, String) {
+    let cursor = super::super::core::snap_grapheme_caret(query, cursor);
     let (before, after) = query.split_at(cursor);
     let mut graphemes = after.graphemes(true);
     let next_width = graphemes.next().map_or(0, UnicodeWidthStr::width);

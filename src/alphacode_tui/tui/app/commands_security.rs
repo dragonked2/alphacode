@@ -211,6 +211,18 @@ mod tests {
             dedup: Deduplicator::new(),
             root_candidates: Vec::new(),
             retests: Default::default(),
+            session_guard: None,
+            invalid_measurements: Default::default(),
+            controls: Default::default(),
+            coverage: Default::default(),
+            phase_started_at: None,
+            dispatch_attempts: Default::default(),
+            bundles: Default::default(),
+            dns: Default::default(),
+            active_queue: Default::default(),
+            setup_intents: Default::default(),
+            parked: Default::default(),
+            session_headers: Default::default(),
         }
     }
 

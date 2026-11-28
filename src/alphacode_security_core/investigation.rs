@@ -87,6 +87,38 @@ pub struct InvestigationLead {
     pub research: LeadResearch,
 }
 
+impl InvestigationLead {
+    pub fn priority_score(&self) -> f64 {
+        let Some(plan) = &self.research.plan else {
+            return 0.0;
+        };
+        super::priority_score::score(&super::priority_score::PriorityInputs {
+            impact: (f64::from(self.impact_potential) / 20.0).clamp(1.0, 5.0),
+            reachability: 1.0,
+            state_sufficiency: 1.0,
+            evidence_yield: (f64::from(self.information_gain) / 100.0).clamp(0.0, 1.0),
+            cost: f64::from(self.cost) / (f64::from(self.cost) + 100.0),
+            setup_debt: f64::from(self.risk) / (f64::from(self.risk) + 100.0),
+            touches_state: plan.request.actor_label.is_some()
+                || [
+                    "auth",
+                    "session",
+                    "money",
+                    "payment",
+                    "monetary",
+                    "mfa",
+                    "revocation",
+                    "kyc",
+                ]
+                .iter()
+                .any(|class| self.category.to_ascii_lowercase().contains(class)),
+            control_ok: false,
+            has_oracle: !plan.success_oracle.trim().is_empty(),
+        })
+        .0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InvestigationTransition {
     pub from: InvestigationStatus,
@@ -843,6 +875,12 @@ impl InvestigationIntelligence {
                     && matches!(decide(policy, &lead.asset), ScopeDecision::Allowed { .. })
             })
             .max_by(|a, b| {
+                if a.research.plan.is_some() || b.research.plan.is_some() {
+                    return a
+                        .priority_score()
+                        .total_cmp(&b.priority_score())
+                        .then_with(|| b.id.cmp(&a.id));
+                }
                 let utility = |lead: &InvestigationLead| {
                     u128::from(lead.information_gain) + u128::from(lead.impact_potential)
                 };

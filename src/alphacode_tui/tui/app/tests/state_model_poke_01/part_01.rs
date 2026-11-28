@@ -1104,11 +1104,11 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
     );
     let diagram_bottom = diagram.y + diagram.height;
     assert!(messages.y >= diagram_bottom, "transcript overlaps diagram");
-    let expected_banner_rows = crate::alphacode_brand::WORDMARK_BLOCK.len() as u16 + 3;
+    let expected_banner_rows = 3;
     assert_eq!(
         messages.y - diagram_bottom,
         expected_banner_rows,
-        "only the pinned wordmark and identity should separate the diagram and transcript"
+        "only the workspace header should separate the diagram and transcript"
     );
     let rendered = buffer_to_text(&terminal);
     let banner = rendered
@@ -1117,7 +1117,7 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
         .take(usize::from(expected_banner_rows))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(banner.contains(crate::alphacode_brand::WORDMARK_BLOCK[1].trim()));
+    assert!(banner.contains(crate::alphacode_brand::DISPLAY_NAME));
     assert!(
         frame
             .render_order

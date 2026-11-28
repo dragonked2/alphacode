@@ -5,6 +5,7 @@ use super::{
 };
 use crate::alphacode_tui::tui::TuiState;
 use crate::alphacode_tui::tui::info_widget::WidgetPlacement;
+use crate::alphacode_tui_style::palette::{Role, role_color};
 use crate::alphacode_tui_style::theme::{
     border_color, error_color, info_color, muted_text_color, success_color, warning_color,
 };
@@ -72,20 +73,22 @@ pub(super) fn draw_config_overlay(
     area: Rect,
     settings: &[ConfigSetting],
     selected: usize,
-    notice: Option<&str>,
+    notice: Option<(&str, bool)>,
 ) {
     clear_area(frame, area);
 
-    // The footer row is reserved unconditionally here rather than only when a
-    // notice exists, because the row also shows details for the selected setting.
     let layout = config_overlay::layout(area, settings.len(), true);
     let block = Block::default()
         .title(Span::styled(
-            config_overlay::title(layout.frame.width.saturating_sub(2)),
+            " Settings ",
             Style::default()
                 .fg(accent_color())
                 .add_modifier(Modifier::BOLD),
         ))
+        .title_bottom(Line::from(Span::styled(
+            config_overlay::controls(layout.frame.width.saturating_sub(2)),
+            Style::default().fg(muted_text_color()),
+        )))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(border_color()));
@@ -100,68 +103,83 @@ pub(super) fn draw_config_overlay(
     let selected = config_overlay::clamp_selection(selected, settings.len());
 
     if layout.list.height > 0 {
-        let items: Vec<ListItem> = config_overlay::visible_rows(settings, selected, layout)
+        let mut items: Vec<ListItem> = config_overlay::visible_rows(settings, selected, layout)
             .into_iter()
             .map(|(index, setting)| {
-                let base = if index == selected {
-                    Style::default().add_modifier(Modifier::BOLD)
+                let focused = index == selected;
+                let base = if focused {
+                    Style::default()
+                        .bg(role_color(Role::SelectionBg))
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::default()
                 };
                 let marker = if setting.current { "on" } else { "off" };
-                let marker_style = if setting.current {
-                    Style::default().fg(accent_color())
+                let value_color = if setting.current {
+                    success_color()
                 } else {
-                    Style::default().fg(dim_color())
+                    muted_text_color()
                 };
-                ListItem::new(Line::from(vec![
+                let width = usize::from(layout.list.width);
+                let value_width = if width >= 14 { 6 } else { 0 };
+                let line = Line::from(vec![
                     Span::styled(
-                        if index == selected { "▸" } else { " " },
+                        if focused { "▸ " } else { "  " },
                         Style::default().fg(accent_color()),
                     ),
-                    Span::styled(format!(" {marker:>3}  "), marker_style),
-                    Span::styled(
-                        if layout.list.width >= 52 {
-                            format!("{:<22}", setting.label)
-                        } else {
-                            setting.label.to_string()
-                        },
-                        base.fg(user_text()),
-                    ),
-                    Span::styled(
-                        if layout.list.width >= 52 {
-                            setting.description
-                        } else {
-                            ""
-                        },
-                        base.fg(dim_color()),
-                    ),
-                ]))
+                    Span::styled(setting.label, Style::default().fg(user_text())),
+                ]);
+                let mut line =
+                    super::truncate_line_with_ellipsis_to_width(&line, width - value_width);
+                if value_width > 0 {
+                    let padding = width.saturating_sub(line.width() + 4);
+                    line.spans.push(Span::styled(
+                        format!("{:padding$}{marker:>3} ", ""),
+                        Style::default().fg(value_color),
+                    ));
+                }
+                ListItem::new(line).style(base)
             })
             .collect();
+        if settings.is_empty() {
+            items.push(ListItem::new(Span::styled(
+                " No settings available",
+                Style::default().fg(muted_text_color()),
+            )));
+        }
         frame.render_widget(List::new(items), layout.list);
     }
 
     if layout.footer.height > 0 {
-        // On narrow screens the description cannot fit beside the label, so
-        // show it here; wider screens can show the configuration path instead.
-        let footer = match notice {
-            Some(notice) => notice.to_string(),
-            None => settings
-                .get(selected)
-                .map(|setting| {
-                    if layout.list.width < 52 {
-                        setting.description.to_string()
-                    } else {
-                        format!("config.toml: {}", setting.key)
-                    }
-                })
-                .unwrap_or_default(),
+        let line = if let Some((text, failed)) = notice {
+            Line::from(Span::styled(
+                format!(" {text}"),
+                Style::default().fg(if failed {
+                    error_color()
+                } else {
+                    success_color()
+                }),
+            ))
+        } else if let Some(setting) = settings.get(selected) {
+            let detail = format!(" {}", setting.description);
+            let key = format!(" · {}", setting.key);
+            let mut spans = vec![Span::styled(
+                detail,
+                Style::default().fg(muted_text_color()),
+            )];
+            if spans[0].width() + Span::raw(key.as_str()).width()
+                <= usize::from(layout.footer.width)
+            {
+                spans.push(Span::styled(key, Style::default().fg(dim_color())));
+            }
+            Line::from(spans)
+        } else {
+            Line::default()
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                format!(" {footer}"),
-                Style::default().fg(dim_color()),
+            Paragraph::new(super::truncate_line_with_ellipsis_to_width(
+                &line,
+                usize::from(layout.footer.width),
             )),
             layout.footer,
         );
@@ -314,6 +332,7 @@ pub(super) fn draw_changelog_overlay(
 
 /// Keep an editable query's caret visible without splitting terminal cells.
 pub(super) fn help_search_display(query: &str, cursor: usize, width: usize) -> (String, usize) {
+    use crate::alphacode_tui::tui::core::{next_grapheme_boundary, snap_grapheme_caret};
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
     if width == 0 {
@@ -321,7 +340,7 @@ pub(super) fn help_search_display(query: &str, cursor: usize, width: usize) -> (
     }
     let prefix = if width >= 12 { "Search: " } else { "/" };
     let budget = width.saturating_sub(prefix.width() + 1);
-    let cursor = crate::alphacode_tui::tui::core::ceil_char_boundary(query, cursor);
+    let cursor = snap_grapheme_caret(query, cursor);
     let mut start = cursor;
     let mut used = 0;
     for (index, grapheme) in query[..cursor].grapheme_indices(true).rev() {
@@ -334,8 +353,7 @@ pub(super) fn help_search_display(query: &str, cursor: usize, width: usize) -> (
     let elided = start > 0 && budget > 0;
     if elided {
         while used + 1 > budget && start < cursor {
-            let next =
-                crate::alphacode_tui::tui::core::next_grapheme_boundary(query, start).min(cursor);
+            let next = next_grapheme_boundary(query, start).min(cursor);
             used = used.saturating_sub(query[start..next].width());
             start = next;
         }
@@ -357,6 +375,17 @@ pub(super) fn help_search_display(query: &str, cursor: usize, width: usize) -> (
 pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, app: &dyn TuiState) {
     clear_area(frame, area);
 
+    let inner = area.inner(Margin {
+        horizontal: 1,
+        vertical: 1,
+    });
+    let editing = app.help_search_editing();
+    let search_height = u16::from(inner.height >= 2 || (inner.height == 1 && editing));
+    let content_area = Rect {
+        y: inner.y.saturating_add(search_height),
+        height: inner.height.saturating_sub(search_height),
+        ..inner
+    };
     let section_style = Style::default()
         .fg(accent_color())
         .add_modifier(Modifier::BOLD);
@@ -387,17 +416,35 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     let key_entry = |key: &str, desc: &str| -> Line<'static> {
         Line::from(vec![
             Span::styled("    ", Style::default()),
-            Span::styled(format!("{:<22}", key), key_style),
+            Span::styled(
+                if inner.width >= 70 {
+                    format!("{key:<26}  ")
+                } else {
+                    format!("{key}  ")
+                },
+                key_style,
+            ),
             Span::styled(desc.to_string(), desc_style),
         ])
     };
 
-    lines.push(Line::from(""));
+    if content_area.height >= 5 {
+        lines.push(Line::from(""));
+    }
 
     lines.push(Line::from(Span::styled("  Start here", section_style)));
-    lines.push(Line::from(
-        "  Choose a model: /model    Resume a chat: /resume",
-    ));
+    lines.push(Line::from(vec![
+        Span::styled("  Choose a model: ", desc_style),
+        Span::styled("/model", cmd_style),
+        Span::styled("    Resume a chat: ", desc_style),
+        Span::styled("/resume", cmd_style),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  Sign in: ", desc_style),
+        Span::styled("/login", cmd_style),
+        Span::styled("    Appearance: ", desc_style),
+        Span::styled("/theme", cmd_style),
+    ]));
     lines.push(Line::from(
         "  Type a task and press Enter. Shift+Enter adds a line.",
     ));
@@ -647,15 +694,14 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     // sides: a curated row may spell the syntax as "/find [text]" while the
     // registry calls it "/find", and comparing the whole string would list the
     // command twice.
-    let shown: std::collections::HashSet<String> = lines
+    let shown: std::collections::HashSet<&str> = lines
         .iter()
-        .filter_map(|line| line.spans.get(1).map(|span| span.content.to_string()))
-        .map(|cmd| {
-            cmd.split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_string()
+        .filter(|line| {
+            line.spans
+                .first()
+                .is_some_and(|span| span.content == "    ")
         })
+        .filter_map(|line| line.spans.get(1)?.content.split_whitespace().next())
         .collect();
     let uncovered: Vec<(&str, &str)> = crate::alphacode_tui::tui::app::registered_command_entries()
         .filter(|(name, _)| {
@@ -663,30 +709,6 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
             !shown.contains(head)
         })
         .collect();
-    if !uncovered.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(separator());
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled("  More commands", section_style)));
-        lines.push(Line::from(""));
-        for (name, desc) in uncovered {
-            lines.push(help_entry(name, desc));
-        }
-    }
-
-    let skills = app.available_skills();
-    if !skills.is_empty() {
-        lines.push(Line::from(""));
-        lines.push(separator());
-        lines.push(Line::from(""));
-
-        lines.push(Line::from(Span::styled("  Skills", section_style)));
-        lines.push(Line::from(""));
-        for skill in &skills {
-            lines.push(help_entry(&format!("/{}", skill), "Activate skill"));
-        }
-    }
-
     lines.push(Line::from(""));
     lines.push(separator());
     lines.push(Line::from(""));
@@ -694,6 +716,7 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     lines.push(Line::from(Span::styled("  Navigation", section_style)));
     lines.push(Line::from(""));
     lines.push(key_entry("PageUp / PageDown", "Scroll history"));
+    lines.push(key_entry("Ctrl+End", "Jump to the latest reply and resume following"));
     lines.push(key_entry("Up / Down", "Scroll history (when input empty)"));
     lines.push(key_entry(
         "Ctrl+J / Ctrl+K",
@@ -875,6 +898,29 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         ));
     }
 
+    if !uncovered.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(separator());
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("  More commands", section_style)));
+        lines.push(Line::from(""));
+        for (name, desc) in uncovered {
+            lines.push(help_entry(name, desc));
+        }
+    }
+
+    let skills = app.available_skills();
+    if !skills.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(separator());
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled("  Skills", section_style)));
+        lines.push(Line::from(""));
+        for skill in &skills {
+            lines.push(help_entry(&format!("/{skill}"), "Activate skill"));
+        }
+    }
+
     lines.push(Line::from(""));
 
     // Pre-wrap so the scroll range counts the same visible rows that the
@@ -886,9 +932,11 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     } else {
         let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         lines.retain(|line| {
-            let text = line.to_string();
-            let searchable = text.to_lowercase();
-            text.starts_with("    ") && terms.iter().all(|term| searchable.contains(term))
+            if line.spans.first().is_none_or(|span| span.content != "    ") {
+                return false;
+            }
+            let searchable = line.to_string().to_lowercase();
+            terms.iter().all(|term| searchable.contains(term))
         });
         let count = lines.len();
         if count == 0 {
@@ -899,62 +947,57 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         }
         Some(count)
     };
-    let inner = area.inner(Margin {
-        horizontal: 1,
-        vertical: 1,
-    });
-    let search_height = u16::from(inner.height >= 2);
-    let content_area = Rect {
-        y: inner.y.saturating_add(search_height),
-        height: inner.height.saturating_sub(search_height),
-        ..inner
-    };
-    let width = inner.width.max(1) as usize;
+    let width = usize::from(inner.width.max(1));
     let lines = super::markdown::wrap_lines(lines, width);
     let total_lines = lines.len();
     let visible_height = content_area.height as usize;
-    let max_scroll = total_lines.saturating_sub(visible_height);
+    let max_scroll = total_lines.saturating_sub(visible_height.max(1));
     set_help_viewport(max_scroll, visible_height.max(1));
     let scroll = scroll.min(max_scroll);
 
-    let scroll_info = if total_lines > visible_height {
-        let pct = if max_scroll > 0 {
-            (scroll * 100) / max_scroll
-        } else {
-            100
-        };
-        format!(" {}% ", pct)
+    let title = match matching {
+        Some(count) => format!(
+            " Help · {count} {} ",
+            if count == 1 { "match" } else { "matches" }
+        ),
+        None => " Help ".to_string(),
+    };
+    let position = if max_scroll > 0 && visible_height > 0 {
+        format!(" {}–{}/{total_lines} ", scroll + 1, scroll + visible_height)
     } else {
         String::new()
     };
-
-    let title = match matching {
-        Some(count) => format!(
-            " Help · {count} {} {scroll_info}",
-            if count == 1 { "match" } else { "matches" }
-        ),
-        None => format!(" Help {scroll_info}"),
-    };
-    let footer = if area.width < 12 {
-        " Esc "
-    } else if area.width < 24 {
-        if app.help_search_editing() || !query.is_empty() {
-            " Esc clear "
-        } else {
-            " Esc close "
-        }
-    } else if app.help_search_editing() && area.width < 44 {
-        " Enter browse · Esc clear "
-    } else if app.help_search_editing() {
-        " Type to filter · Enter browse · Esc clear "
+    let choices: &[&str] = if editing {
+        &[
+            " Enter browse · Esc clear · F1 close ",
+            " Enter browse · Esc clear ",
+            " Esc clear ",
+        ]
     } else if !query.is_empty() {
-        " / edit search · Esc clear · F1 close "
-    } else if area.width < 60 {
-        " / search · Esc close · ↑↓ scroll "
+        &[
+            " / edit search · Esc clear · F1 close ",
+            " / edit · Esc clear ",
+            " Esc clear ",
+        ]
     } else {
-        " / or Ctrl+F search · F1/Esc/q close · ↑↓ scroll · PgUp/PgDn page "
+        &[
+            " / or Ctrl+F search · ↑↓ scroll · PgUp/PgDn page · Esc close ",
+            " / search · ↑↓ scroll · Esc close ",
+            " / search · Esc close ",
+            " / search · Esc ",
+            " Esc close ",
+        ]
     };
-    let block = Block::default()
+    let footer = choices
+        .iter()
+        .copied()
+        .find(|hint| Span::raw(*hint).width() <= usize::from(inner.width))
+        .unwrap_or(" Esc ");
+    let title = crate::alphacode_tui_render::single_line_label(&title, usize::from(inner.width));
+    let show_position = !position.is_empty()
+        && Span::raw(title.as_str()).width() + Span::raw(position.as_str()).width() + 1
+            <= usize::from(inner.width);
+    let mut block = Block::default()
         .title(Span::styled(
             title,
             Style::default().fg(ai_text()).add_modifier(Modifier::BOLD),
@@ -966,13 +1009,20 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(border_color()));
+    if show_position {
+        block = block.title(Line::from(Span::styled(position, desc_style)).right_aligned());
+    }
 
     frame.render_widget(block, area);
     if search_height > 0 {
-        let (search_text, caret) = if app.help_search_editing() || !query.is_empty() {
+        let (search_text, caret) = if editing || !query.is_empty() {
             help_search_display(
                 app.help_query(),
-                app.help_query_cursor(),
+                if editing {
+                    app.help_query_cursor()
+                } else {
+                    app.help_query().len()
+                },
                 inner.width as usize,
             )
         } else {
@@ -989,13 +1039,16 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
             Paragraph::new(Line::from(Span::styled(search_text, key_style))),
             Rect { height: 1, ..inner },
         );
-        if app.help_search_editing() && inner.width > 0 {
+        if editing && inner.width > 0 {
             frame.set_cursor_position((inner.x + caret as u16, inner.y));
         }
     }
-    let paragraph = Paragraph::new(lines).scroll((scroll.min(u16::MAX as usize) as u16, 0));
-
-    frame.render_widget(paragraph, content_area);
+    let visible = lines
+        .into_iter()
+        .skip(scroll)
+        .take(visible_height)
+        .collect::<Vec<_>>();
+    frame.render_widget(Paragraph::new(visible), content_area);
 }
 
 pub(super) fn draw_model_status_overlay(
@@ -1171,5 +1224,15 @@ mod config_overlay_render_tests {
         assert!(text.contains("Enter toggle"));
         assert!(text.contains("Example setting"));
         assert!(text.contains("A helpful explanation"));
+        let layout = config_overlay::layout(buffer.area, settings.len(), true);
+        assert_eq!(
+            buffer[(layout.frame.x, layout.frame.bottom() - 1)].symbol(),
+            "╰"
+        );
+        assert_eq!(
+            buffer[(layout.frame.right() - 1, layout.frame.bottom() - 1)].symbol(),
+            "╯"
+        );
+        assert_eq!(buffer[(layout.list.x, layout.list.y)].symbol(), "▸");
     }
 }

@@ -47,6 +47,15 @@ pub fn next_grapheme_boundary(s: &str, pos: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// Preserve a valid caret or move it past a grapheme joined by an edit.
+pub(super) fn snap_grapheme_caret(text: &str, cursor: usize) -> usize {
+    let cursor = ceil_char_boundary(text, cursor);
+    if cursor == 0 {
+        return 0;
+    }
+    next_grapheme_boundary(text, prev_grapheme_boundary(text, cursor))
+}
+
 /// Convert a byte offset in a string to a character index.
 /// Needed when the renderer works in character space but `cursor_pos` is byte-based.
 ///

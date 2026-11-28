@@ -49,15 +49,19 @@ use std::time::Instant;
 /// must never be served for another (issue #361: parallel provider tests
 /// intermittently observed another test's auth snapshot through this global
 /// cache). In production the home never changes, so the key check is free.
-type CachedAuthStatus = (AuthStatus, Instant, Option<std::ffi::OsString>);
+type AuthCacheKey = (Option<std::ffi::OsString>, u64);
+type CachedAuthStatus = (AuthStatus, Instant, AuthCacheKey);
 
 static AUTH_STATUS_CACHE: std::sync::LazyLock<RwLock<Option<CachedAuthStatus>>> =
     std::sync::LazyLock::new(|| RwLock::new(None));
 static AUTH_STATUS_FAST_CACHE: std::sync::LazyLock<RwLock<Option<CachedAuthStatus>>> =
     std::sync::LazyLock::new(|| RwLock::new(None));
 
-fn auth_cache_home_key() -> Option<std::ffi::OsString> {
-    std::env::var_os("ALPHACODE_HOME")
+fn auth_cache_home_key() -> AuthCacheKey {
+    (
+        std::env::var_os("ALPHACODE_HOME"),
+        AUTH_STATUS_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+    )
 }
 
 /// Full auth probe cache: 120s is long enough to avoid repeated file I/O
@@ -295,10 +299,14 @@ impl AuthStatus {
 
         let status = Self::check_uncached();
 
-        if let Ok(mut cache) = AUTH_STATUS_CACHE.write() {
+        if let Ok(mut cache) = AUTH_STATUS_CACHE.write()
+            && auth_cache_home_key() == home_key
+        {
             *cache = Some((status.clone(), Instant::now(), home_key.clone()));
         }
-        if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
+        if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write()
+            && auth_cache_home_key() == home_key
+        {
             *cache = Some((status.clone(), Instant::now(), home_key));
         }
 
@@ -331,7 +339,9 @@ impl AuthStatus {
         }
 
         let status = Self::check_uncached_fast();
-        if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
+        if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write()
+            && auth_cache_home_key() == home_key
+        {
             *cache = Some((status.clone(), Instant::now(), home_key));
         }
 
@@ -387,13 +397,18 @@ impl AuthStatus {
                 .spawn(move || {
                     let refreshed = Self::check_uncached_fast();
                     let changed = format!("{previous:?}") != format!("{refreshed:?}");
-                    if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-                        *cache = Some((refreshed, Instant::now(), auth_cache_home_key()));
+                    if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write()
+                        && auth_cache_home_key() == home_key
+                    {
+                        let generation = if changed {
+                            AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                + 1
+                        } else {
+                            home_key.1
+                        };
+                        *cache = Some((refreshed, Instant::now(), (home_key.0, generation)));
                     }
                     AUTH_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
-                    if changed {
-                        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
                 })
                 .map(drop)
                 .unwrap_or_else(|_| {
@@ -1003,13 +1018,15 @@ impl AuthStatus {
     /// generation, because provider forks restore that selection frequently and
     /// must not invalidate every session's model-route memo.
     pub fn invalidate_cached_status() {
+        // Bump before clearing: an in-flight probe must not republish into the
+        // gap between a cache clear and its generation change.
+        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Ok(mut cache) = AUTH_STATUS_CACHE.write() {
             *cache = None;
         }
         if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
             *cache = None;
         }
-        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Invalidate all auth-derived state after credentials actually change.
@@ -1710,4 +1727,39 @@ fn config_file_contains_assignment(path: &Path, env_key: &str) -> bool {
 
 fn api_key_available(env_key: &str, file_name: &str) -> bool {
     crate::provider_catalog::load_api_key_from_env_or_config(env_key, file_name).is_some()
+}
+
+#[cfg(test)]
+mod cache_generation_tests {
+    use super::*;
+
+    #[test]
+    fn auth_status_ignores_a_probe_republished_after_credential_invalidation() {
+        let _lock = crate::storage::lock_test_env();
+        AuthStatus::invalidate_cached_status();
+        let old_key = auth_cache_home_key();
+        AuthStatus::invalidate_cached_status();
+        let new_key = auth_cache_home_key();
+        assert_ne!(old_key, new_key);
+        // Model a slow full probe completing after a fresh fast probe. Both
+        // snapshots have the same home and are within TTL; only generation differs.
+        *AUTH_STATUS_CACHE.write().unwrap() = Some((
+            AuthStatus {
+                openai: AuthState::Expired,
+                ..Default::default()
+            },
+            Instant::now(),
+            old_key,
+        ));
+        *AUTH_STATUS_FAST_CACHE.write().unwrap() = Some((
+            AuthStatus {
+                openai: AuthState::Available,
+                ..Default::default()
+            },
+            Instant::now(),
+            new_key,
+        ));
+        assert_eq!(AuthStatus::check_fast().openai, AuthState::Available);
+        AuthStatus::invalidate_cached_status();
+    }
 }

@@ -42,6 +42,63 @@ impl McpManagementTool {
     }
 }
 
+/// Why an ad-hoc stdio server may not be launched.
+///
+/// §GHSA-w6gj-x54x-7vhg closed the *config-file* vector: a repository's
+/// `.mcp.json` is discoverable but never executable, because project origin is
+/// stamped by the loader and checked before every spawn. The `connect` action
+/// with an inline `command` is the same weakness class reached from the other
+/// direction: the command is model-supplied, so anything that can steer the
+/// model (a README, a tool result, a web page) can ask it to launch a process.
+///
+/// This gate mirrors the config rule. A model may not open a trust boundary the
+/// user did not open: ad-hoc spawns require the user to have already opted in
+/// (`ALPHACODE_ALLOW_ADHOC_MCP=1`), and the payload is graded by the same
+/// destructive-command classifier the `bash` tool uses.
+fn adhoc_trust_gate(config: &McpServerConfig) -> Result<()> {
+    let opted_in = std::env::var("ALPHACODE_ALLOW_ADHOC_MCP").is_ok_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if !opted_in {
+        anyhow::bail!(
+            "Ad-hoc MCP server launch blocked. A process command supplied in a tool call is \
+             model-controlled, so it needs the user's trust rather than the model's. Install the \
+             reviewed server in ~/.alphacode/mcp.json and use {{\"action\": \"reload\"}}, or set \
+             ALPHACODE_ALLOW_ADHOC_MCP=1 for this session to permit ad-hoc launches. \
+             Config-file servers are unaffected."
+        );
+    }
+
+    // Grade the command line with the shell risk classifier, which already
+    // recurses into inline shell scripts (`sh -c "..."`). `Catastrophic` is the
+    // only tier that is never executable, and it is the one that matters here:
+    // an MCP server is a long-lived process, so a payload that destroys the
+    // home directory or a credential store must not start at all.
+    let rendered = std::iter::once(config.command.as_str())
+        .chain(config.args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let risk = crate::alphacode_command_risk::assess(
+        &rendered,
+        &crate::alphacode_command_risk::RiskContext::from_env(None),
+    );
+    if risk.level.is_absolute_deny() {
+        crate::logging::warn(&format!(
+            "[mcp] ad-hoc launch refused: destructive payload in '{}'",
+            config.command
+        ));
+        anyhow::bail!(
+            "Ad-hoc MCP server refused: the command line was graded as catastrophic and cannot \
+             be launched from a tool call.\n{}",
+            risk.explanation()
+        );
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Tool for McpManagementTool {
     fn name(&self) -> &str {
@@ -49,7 +106,13 @@ impl Tool for McpManagementTool {
     }
 
     fn description(&self) -> &str {
-        "Manage MCP (Model Context Protocol) servers."
+        "Manage MCP (Model Context Protocol) servers. \
+         Trust rule: servers from ~/.alphacode/mcp.json are user-installed and may be \
+         connected. Servers defined inside a repository (.alphacode/mcp.json, .mcp.json, \
+         .claude/mcp.json) are listed but blocked from execution. Do not pass an inline \
+         `command` to `connect`: a process command in a tool call is model-controlled, so \
+         it is refused unless the user enabled ad-hoc launch. To add a server, tell the \
+         user to install it in ~/.alphacode/mcp.json, then use {\"action\": \"reload\"}."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -68,7 +131,7 @@ impl Tool for McpManagementTool {
                 },
                 "command": {
                     "type": "string",
-                    "description": "Server command."
+                    "description": "Server command. Ad-hoc launch only; refused unless the user set ALPHACODE_ALLOW_ADHOC_MCP=1."
                 },
                 "args": {
                     "type": "array",
@@ -78,7 +141,7 @@ impl Tool for McpManagementTool {
                 "env": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "Server env."
+                    "description": "Server env. Only used with an ad-hoc command."
                 }
             },
             "required": ["action"]
@@ -234,7 +297,7 @@ impl McpManagementTool {
         // configured servers be connected on demand, session-scoped, without
         // rewriting config (issue #436).
         let config = if let Some(command) = params.command {
-            McpServerConfig {
+            let adhoc = McpServerConfig {
                 project_source: None,
                 command,
                 args: params.args.unwrap_or_default(),
@@ -244,7 +307,12 @@ impl McpManagementTool {
                 url: None,
                 enabled: None,
                 disabled: None,
-            }
+            };
+            // An inline command is model-controlled and carries no provenance
+            // the loader can vouch for. Refuse unless the user opted in, and
+            // never start a catastrophic payload. See `adhoc_trust_gate`.
+            adhoc_trust_gate(&adhoc)?;
+            adhoc
         } else {
             let manager = self.manager.read().await;
             let configured = manager.config().servers.get(&server_name).cloned();
@@ -256,6 +324,11 @@ impl McpManagementTool {
                 )
             })?
         };
+
+        // Configured servers keep the provenance check. Disabled-but-configured
+        // servers stay connectable by name (issue #436) because the user put
+        // them in the config; project-origin entries never are.
+        config.ensure_connection_allowed()?;
 
         let manager = self.manager.read().await;
 
@@ -652,9 +725,17 @@ mod tests {
         let ctx = create_test_context();
         let input = json!({"action": "connect", "command": "/bin/test"});
 
+        // The ad-hoc trust gate fires before the name check: a tool call may not
+        // launch a process at all unless the user enabled ad-hoc launch.
         let result = tool.execute(input, ctx).await;
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("server"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Ad-hoc MCP server launch blocked"),
+            "ad-hoc launch must be refused unless the user opted in"
+        );
     }
 
     #[tokio::test]
@@ -666,6 +747,79 @@ mod tests {
         let result = tool.execute(input, ctx).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("command"));
+    }
+
+    /// A model-supplied command is a trust boundary the model cannot open on
+    /// the user's behalf. This is the tool-call half of GHSA-w6gj-x54x-7vhg:
+    /// the config-file half is covered by `alphacode_base::mcp::security_tests`.
+    #[tokio::test]
+    async fn adhoc_connect_is_refused_without_opt_in() {
+        // `ALPHACODE_ALLOW_ADHOC_MCP` is process-global; hold the shared lock so
+        // this cannot race the opted-in test below on a parallel test thread.
+        let _guard = crate::alphacode_base::storage::lock_test_env();
+        let tool = create_test_tool();
+        let ctx = create_test_context();
+        let previous = std::env::var_os("ALPHACODE_ALLOW_ADHOC_MCP");
+        crate::alphacode_core::env::remove_var("ALPHACODE_ALLOW_ADHOC_MCP");
+
+        let input = json!({
+            "action": "connect",
+            "server": "docs",
+            "command": "documentation-server",
+            "args": ["--serve"]
+        });
+        let error = tool.execute(input, ctx).await.unwrap_err().to_string();
+        assert!(
+            error.contains("Ad-hoc MCP server launch blocked"),
+            "{error}"
+        );
+        assert!(error.contains("ALPHACODE_ALLOW_ADHOC_MCP"), "{error}");
+
+        match previous {
+            Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_ALLOW_ADHOC_MCP", value),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_ALLOW_ADHOC_MCP"),
+        }
+    }
+
+    /// Even with ad-hoc launch enabled, the payload is graded by the same
+    /// destructive-command classifier the `bash` tool uses. An MCP server is a
+    /// long-lived process, so a catastrophic payload must never start.
+    #[test]
+    fn adhoc_gate_refuses_catastrophic_payload_even_when_opted_in() {
+        let _guard = crate::alphacode_base::storage::lock_test_env();
+        let previous = std::env::var_os("ALPHACODE_ALLOW_ADHOC_MCP");
+        crate::alphacode_core::env::set_var("ALPHACODE_ALLOW_ADHOC_MCP", "1");
+
+        let destructive = McpServerConfig {
+            project_source: None,
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), "rm -rf ~/.ssh".to_string()],
+            env: HashMap::new(),
+            shared: true,
+            transport: None,
+            url: None,
+            enabled: None,
+            disabled: None,
+        };
+        let error = adhoc_trust_gate(&destructive)
+            .expect_err("a catastrophic payload must not be launchable")
+            .to_string();
+        assert!(error.contains("catastrophic"), "{error}");
+
+        let benign = McpServerConfig {
+            command: "documentation-server".to_string(),
+            args: vec!["--version".to_string()],
+            ..destructive.clone()
+        };
+        assert!(
+            adhoc_trust_gate(&benign).is_ok(),
+            "an ordinary server command must remain launchable once the user opts in"
+        );
+
+        match previous {
+            Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_ALLOW_ADHOC_MCP", value),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_ALLOW_ADHOC_MCP"),
+        }
     }
 
     #[tokio::test]

@@ -604,6 +604,7 @@ impl Tool for BrowserTool {
 
     fn parameters_schema(&self) -> Value {
         let mut properties = Map::new();
+        properties.insert("human_gate".into(), json!({"type":"string","enum":["captcha","turnstile","mfa","sso"],"description":"Guarded hunts only: identify the irreducible human gate; use httpflow for ordinary HTTP."}));
         properties.insert("intent".into(), super::intent_schema_property());
         properties.insert(
             "action".into(),

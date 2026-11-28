@@ -14,32 +14,23 @@ pub fn has_requested_action(run_result: &RunResult) -> bool {
         || run_result.restart_session.is_some()
 }
 
-/// The Windows replacement paths hand the console to another process without
-/// unwinding the stack (`replace_process` is `spawn` + `exit`, and the detached
-/// branch is a bare `exit(0)`), so the TUI guard's `finish()` never runs. That
-/// leaves raw mode on, the alternate screen active and the cursor hidden, and
-/// the next process to inherit the console starts from a corrupted terminal
-/// with no working input. Put the terminal back before every handoff.
-///
-/// The restore is **unconditional**. It used to be gated on
-/// `is_raw_mode_enabled()`, which only reports *this* process's state — so a
-/// process that never initialised the TUI itself skipped the restore even
-/// while another alphacode instance still held the console in raw mode. The
-/// four sequences are idempotent: emitting them over an already-clean screen
-/// costs a few bytes and leaves no trace, whereas skipping them leaves the user
-/// with a dead terminal and no way to recover without closing the tab.
-fn restore_terminal_for_handoff() {
+/// Restore terminal modes if an older Alphacode process left them active.
+fn restore_terminal_after_cli_update() {
+    use std::io::IsTerminal;
+
+    if !std::io::stdout().is_terminal() {
+        return;
+    }
     let _ = crossterm::terminal::disable_raw_mode();
     let _ = crossterm::execute!(
         std::io::stdout(),
         crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableFocusChange,
         crossterm::event::DisableMouseCapture,
-        crossterm::event::PopKeyboardEnhancementFlags,
-        crossterm::cursor::Show,
         crossterm::terminal::LeaveAlternateScreen,
+        crossterm::cursor::Show,
         crossterm::style::ResetColor
     );
-    crate::alphacode_tui_style::restore_terminal_quietly();
 }
 
 /// Terminate every other live alphacode session process before handing the
@@ -158,7 +149,6 @@ pub fn hot_restart(session_id: &str) -> Result<()> {
     }
     cmd.arg("--resume").arg(session_id).current_dir(&cwd);
     terminate_other_alphacode_sessions();
-    restore_terminal_for_handoff();
     let err = crate::platform::replace_process_wait(&mut cmd);
 
     Err(anyhow::anyhow!("Failed to exec {:?}: {}", exe, err))
@@ -179,7 +169,6 @@ pub fn hot_reload(session_id: &str) -> Result<()> {
                 .arg("--no-update")
                 .env_remove("ALPHACODE_MIGRATE_BINARY")
                 .current_dir(cwd);
-            restore_terminal_for_handoff();
             let err = crate::platform::replace_process_wait(&mut cmd);
             return Err(anyhow::anyhow!("Failed to exec {:?}: {}", binary_path, err));
         } else {
@@ -231,7 +220,6 @@ pub fn hot_reload(session_id: &str) -> Result<()> {
     // Transfer the console to the replacement while keeping the shell blocked
     // on the original launcher. The installer publishes whole binaries by rename.
     terminate_other_alphacode_sessions();
-    restore_terminal_for_handoff();
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -307,7 +295,6 @@ pub fn hot_update(session_id: &str) -> Result<()> {
                         .arg(session_id)
                         .arg("--no-update")
                         .current_dir(&cwd);
-                    restore_terminal_for_handoff();
                     let err = crate::platform::replace_process_wait(&mut cmd);
                     return Err(anyhow::anyhow!("Failed to exec {:?}: {}", exe, err));
                 }
@@ -347,7 +334,6 @@ pub fn hot_update(session_id: &str) -> Result<()> {
         .arg(session_id)
         .arg("--no-update")
         .current_dir(&cwd);
-    restore_terminal_for_handoff();
     let err = crate::platform::replace_process_wait(&mut cmd);
     Err(anyhow::anyhow!("Failed to exec {:?}: {}", exe, err))
 }
@@ -533,7 +519,7 @@ pub fn run_update() -> Result<()> {
                 // session PID and can leave a console-handoff helper behind.
                 // Clear both so the next launch starts against a clean console.
                 let cleared = terminate_other_alphacode_sessions();
-                restore_terminal_for_handoff();
+                restore_terminal_after_cli_update();
                 if cleared > 0 {
                     update::print_centered(&format!(
                         "Closed {cleared} leftover alphacode process(es) and reset the terminal."

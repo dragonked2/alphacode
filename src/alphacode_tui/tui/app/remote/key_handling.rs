@@ -630,6 +630,10 @@ async fn handle_remote_key_internal(
         return Ok(());
     }
 
+    if input::handle_workspace_widget_shortcut(app, code, modifiers) {
+        return Ok(());
+    }
+
     if modifiers == KeyModifiers::CONTROL && code == KeyCode::Down {
         input::handle_prompt_history_navigation(app, code, modifiers);
         return Ok(());

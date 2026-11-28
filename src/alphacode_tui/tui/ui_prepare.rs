@@ -737,7 +737,7 @@ pub(super) fn prepare_messages_with(
     super::inline_image_ui::restage_requested_payloads(app);
     super::note_prep_restage(restage_start.elapsed());
     if bypass_preparation_caches() {
-        return Arc::new(prepare_messages_inner(app, width, height, include_header));
+        return Arc::new(prepare_messages_inner(app, width, height, include_header).0);
     }
 
     let key = FullPrepCacheKey {
@@ -804,12 +804,14 @@ pub(super) fn prepare_messages_with(
     super::note_full_prep_cache_miss();
 
     let build_start = Instant::now();
-    let prepared = Arc::new(prepare_messages_inner(app, width, height, include_header));
-    super::note_full_prep_built(prepared.as_ref(), build_start.elapsed());
+    let (prepared, body_bytes) = prepare_messages_inner(app, width, height, include_header);
+    let prepared_bytes = super::estimate_prepared_chat_frame_bytes(&prepared, body_bytes);
+    let prepared = Arc::new(prepared);
+    super::note_full_prep_built(&prepared, prepared_bytes, build_start.elapsed());
 
     {
         if let Ok(mut cache) = full_prep_cache().lock() {
-            cache.insert(key, prepared.clone());
+            cache.insert_with_size(key, prepared.clone(), prepared_bytes);
         }
     }
 
@@ -856,7 +858,7 @@ fn prepare_messages_inner(
     width: u16,
     height: u16,
     include_header: bool,
-) -> PreparedChatFrame {
+) -> (PreparedChatFrame, Option<usize>) {
     let header_start = Instant::now();
     let header_prepared = if include_header {
         prepare_header_cached(app, width, include_header)
@@ -866,7 +868,7 @@ fn prepare_messages_inner(
     let header_ms = header_start.elapsed().as_secs_f64() * 1000.0;
 
     let body_start = Instant::now();
-    let body_prepared = prepare_body_cached(app, width);
+    let (body_prepared, body_bytes) = prepare_body_cached(app, width);
     let body_ms = body_start.elapsed().as_secs_f64() * 1000.0;
 
     // Anchored images render inside the body at their producing message; only
@@ -1061,7 +1063,7 @@ fn prepare_messages_inner(
             streaming_ms,
             compose_ms: compose_start.elapsed().as_secs_f64() * 1000.0,
         });
-        return frame;
+        return (frame, None);
     }
 
     let compose_start = Instant::now();
@@ -1114,7 +1116,7 @@ fn prepare_messages_inner(
         streaming_ms,
         compose_ms: compose_start.elapsed().as_secs_f64() * 1000.0,
     });
-    frame
+    (frame, body_bytes)
 }
 
 /// TTL + cheap-signature cache for the prepared (built + wrapped) header.
@@ -1250,9 +1252,9 @@ fn prepare_header_cached(
     prepared
 }
 
-fn prepare_body_cached(app: &dyn TuiState, width: u16) -> Arc<PreparedMessages> {
+fn prepare_body_cached(app: &dyn TuiState, width: u16) -> (Arc<PreparedMessages>, Option<usize>) {
     if bypass_preparation_caches() {
-        return Arc::new(prepare_body(app, width, false));
+        return (Arc::new(prepare_body(app, width, false)), None);
     }
 
     super::note_body_request();
@@ -1296,7 +1298,7 @@ fn prepare_body_cached(app: &dyn TuiState, width: u16) -> Arc<PreparedMessages> 
         if !stale {
             super::note_body_cache_lookup(cache_lookup_start.elapsed());
             super::note_body_cache_hit(kind, prepared.as_ref(), prepared_bytes);
-            return prepared;
+            return (prepared, Some(prepared_bytes));
         }
     }
 
@@ -1315,19 +1317,20 @@ fn prepare_body_cached(app: &dyn TuiState, width: u16) -> Arc<PreparedMessages> 
         None => (Arc::new(prepare_body(app, width, false)), "full"),
     };
 
-    super::note_body_built(prepared.as_ref(), build_start.elapsed(), build_path);
-
+    let build_elapsed = build_start.elapsed();
     let mut cache = match body_cache().lock() {
         Ok(c) => c,
         Err(poisoned) => poisoned.into_inner(),
     };
-    cache.insert(
+    let prepared_bytes = cache.insert(
         key,
         prepared.clone(),
         msg_count,
         app.compacted_hidden_user_prompts(),
     );
-    prepared
+    drop(cache);
+    super::note_body_built(&prepared, prepared_bytes, build_elapsed, build_path);
+    (prepared, Some(prepared_bytes))
 }
 
 /// Rebuild the body reusing as much of a cached base as possible. Tries, in

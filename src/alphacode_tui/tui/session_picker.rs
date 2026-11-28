@@ -1242,6 +1242,7 @@ impl SessionPicker {
                 }
             }
             KeyCode::Char('/') => {
+                self.focus = PaneFocus::Sessions;
                 self.search_active = true;
             }
             KeyCode::Char('d') => {
@@ -2122,35 +2123,9 @@ impl SessionPicker {
             chunk_idx += 1;
         }
 
-        // Render search bar if active
         if has_search {
-            let search_area = v_chunks[chunk_idx];
+            self.render_session_search(frame, v_chunks[chunk_idx]);
             chunk_idx += 1;
-
-            let cursor_char = if self.search_active { "▎" } else { "" };
-            let search_line = Line::from(vec![
-                Span::styled(" Search ", Style::default().fg(role_color(Role::Accent))),
-                Span::styled(
-                    &self.search_query,
-                    Style::default()
-                        .fg(role_color(Role::AiText))
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(cursor_char, Style::default().fg(role_color(Role::Accent))),
-                if self.search_active {
-                    Span::styled(
-                        "  Esc to clear",
-                        Style::default().fg(role_color(Role::MutedText)),
-                    )
-                } else {
-                    Span::styled(
-                        "  / to edit",
-                        Style::default().fg(role_color(Role::MutedText)),
-                    )
-                },
-            ]);
-            let search_widget = Paragraph::new(search_line);
-            frame.render_widget(search_widget, search_area);
         }
 
         let main_area = v_chunks[chunk_idx];
@@ -2444,6 +2419,28 @@ mod responsive_render_tests {
         assert!(rows.iter().any(|row| row.contains("Edit or clear")));
         assert!(rows.last().unwrap().contains("Esc clear"));
         assert!(!rows.iter().any(|row| row.contains("Esc close")));
+    }
+
+    #[test]
+    fn search_from_narrow_preview_focuses_results_and_keeps_the_query_end_visible() {
+        let mut picker = SessionPicker::loading();
+        picker.loading_message = None;
+        picker.focus = PaneFocus::Preview;
+        picker
+            .handle_overlay_key(KeyCode::Char('/'), KeyModifiers::NONE)
+            .unwrap();
+        for character in "長い名前を検索するための照合文字列e\u{301}".chars() {
+            picker
+                .handle_overlay_key(KeyCode::Char(character), KeyModifiers::NONE)
+                .unwrap();
+        }
+        let rows = draw(&mut picker, 32, 10);
+        assert!(rows[0].contains("…"));
+        assert!(rows[0].contains("列 e\u{301}▎"), "{rows:?}");
+        assert!(rows[0].contains("Esc clear"));
+        assert!(rows.iter().any(|row| row.contains("No matching sessions")));
+        assert!(picker.last_list_area.is_some());
+        assert!(picker.last_preview_area.is_none());
     }
 
     #[test]

@@ -134,7 +134,7 @@ use file_diff_ui::draw_file_diff_view;
 use file_diff_ui::{
     FileDiffCacheKey, FileDiffViewCacheEntry, file_content_signature, file_diff_cache,
 };
-pub(crate) use header::capitalize;
+pub(crate) use header::{capitalize, latest_reply_control_at};
 use inline_ui::{draw_inline_ui, inline_ui_height};
 pub(crate) use memory_estimates::{debug_memory_profile, debug_side_panel_memory_profile};
 use memory_estimates::{estimate_prepared_chat_frame_bytes, estimate_prepared_messages_bytes};
@@ -1335,7 +1335,7 @@ impl BodyCacheState {
         prepared: Arc<PreparedMessages>,
         msg_count: usize,
         prompt_offset: usize,
-    ) {
+    ) -> usize {
         let prepared_bytes = estimate_prepared_messages_bytes(&prepared);
         if prepared_bytes > BODY_CACHE_MAX_BYTES {
             if let Some(pos) = self
@@ -1355,7 +1355,7 @@ impl BodyCacheState {
             while self.oversized_entries.len() > BODY_OVERSIZED_CACHE_MAX_ENTRIES {
                 self.oversized_entries.pop_back();
             }
-            return;
+            return prepared_bytes;
         }
         if let Some(pos) = self
             .oversized_entries
@@ -1379,6 +1379,7 @@ impl BodyCacheState {
         {
             self.entries.pop_back();
         }
+        prepared_bytes
     }
 }
 
@@ -1487,8 +1488,18 @@ impl FullPrepCacheState {
             .map(|(prepared, _, _)| prepared)
     }
 
+    #[cfg(test)]
     fn insert(&mut self, key: FullPrepCacheKey, prepared: Arc<PreparedChatFrame>) {
-        let prepared_bytes = estimate_prepared_chat_frame_bytes(&prepared);
+        let prepared_bytes = estimate_prepared_chat_frame_bytes(&prepared, None);
+        self.insert_with_size(key, prepared, prepared_bytes);
+    }
+
+    fn insert_with_size(
+        &mut self,
+        key: FullPrepCacheKey,
+        prepared: Arc<PreparedChatFrame>,
+        prepared_bytes: usize,
+    ) {
         if prepared_bytes > FULL_PREP_CACHE_MAX_BYTES {
             if let Some(pos) = self
                 .oversized_entries
@@ -2858,7 +2869,7 @@ pub(crate) fn debug_chat_image_regions_json() -> String {
 /// The pinned banner band above the transcript. It is its own chunk (rather
 /// than part of the scrollable messages area) so the brand banner stays on
 /// screen no matter how far the transcript is scrolled.
-const CHUNK_BANNER: usize = 0;
+const CHUNK_WORKSPACE_HEADER: usize = 0;
 const CHUNK_MESSAGES: usize = 1;
 // Pending-turn feedback (soft interrupts the user queued while a turn is
 // running, plus the interleave): queued prompts themselves are no longer
@@ -2905,6 +2916,7 @@ fn transcript_overflows(content_rows: usize, fixed_rows: u16, available_rows: u1
 }
 
 fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
+    header::clear_workspace_controls();
     let area = frame.area().intersection(*frame.buffer_mut().area());
     if area.width == 0 || area.height == 0 {
         clear_copy_viewport_snapshot();
@@ -2994,7 +3006,10 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             area,
             &settings,
             selected,
-            state.notice.as_ref().map(|(text, _)| text.as_str()),
+            state
+                .notice
+                .as_ref()
+                .map(|(text, failed)| (text.as_str(), *failed)),
         );
         finalize_frame_metrics(
             app,
@@ -3340,12 +3355,12 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         .height
         .saturating_sub(status_height + transcript_reserve + frame_rows + 1);
     let picker_reserve = requested_inline_height.min(4).min(spare_rows);
-    let banner_height = header::banner_band_height(
+    let workspace_height = header::workspace_header_height(
         chat_area.width,
         chat_area.height,
         spare_rows - picker_reserve,
     );
-    let essential_rows = status_height + transcript_reserve + banner_height;
+    let essential_rows = status_height + transcript_reserve + workspace_height;
     let input_height = requested_input_height.min(
         chat_area
             .height
@@ -3371,8 +3386,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         capture.render_order.push("prepare_messages".to_string());
     }
     let prep_start = Instant::now();
-    // Rows reserved for the pinned banner band above the transcript. Computed
-    // here so the transcript preparation and the later layout agree on it.
+    // Keep preparation and painting on the same transcript width.
     let chat_left_inset = left_aligned_content_inset(chat_area.width, app.centered_mode());
     let wide_prepare_width = chat_area
         .width
@@ -3437,7 +3451,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         && !app.is_processing()
         && app.streaming_text().is_empty()
     {
-        quick_start::GUIDE_HEIGHT.saturating_sub(transcript_reserve)
+        quick_start::guide_height(narrow_prepare_width).saturating_sub(transcript_reserve)
     } else {
         0
     };
@@ -3456,11 +3470,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         + overscroll_height
         + donut_height; // status + pending + swarm strip + notification + inline UI + gap + input + overscroll + donut
     let available_height = chat_area.height;
-    // The pinned banner band consumes rows above the transcript, so the
-    // transcript itself only has `available_height - banner_height` rows to work
-    // with. Account for it here so the packed/scrolling decision and the
-    // max-scroll math match the real remaining height.
-    let transcript_budget_height = available_height.saturating_sub(banner_height);
+    let transcript_budget_height = available_height.saturating_sub(workspace_height);
     // Overflow decisions (native scrollbar, and thus the wrap width) must not
     // depend on the transient overscroll row. Otherwise revealing the line at
     // the fits/overflows boundary flips the scrollbar on, re-wraps the whole
@@ -3556,7 +3566,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // Every non-transcript row is already budgeted. Assign the rest directly
     // to the transcript so the composer anchors are exact even during resize.
     let heights = [
-        banner_height,
+        workspace_height,
         transcript_budget_height.saturating_sub(fixed_height),
         pending_height,
         swarm_strip_height,
@@ -3572,7 +3582,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // testing, overlays and partial redraws all use the same rectangles.
     let order = if app.composer_at_top() {
         [
-            CHUNK_BANNER,
+            CHUNK_WORKSPACE_HEADER,
             CHUNK_INPUT,
             CHUNK_INLINE_GAP,
             CHUNK_INLINE_UI,
@@ -3595,12 +3605,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     }
     record_status_area(chunks[CHUNK_STATUS]);
 
-    // Pinned banner band: the brand wordmark stays at the top of the chat
-    // column no matter how far the transcript has scrolled.
-    if banner_height > 0 {
-        let lines = header::build_banner_band_lines(app, chat_area.width, banner_height);
-        frame.render_widget(Paragraph::new(lines), chunks[CHUNK_BANNER]);
-    }
+    header::draw_workspace_header(frame, app, chunks[CHUNK_WORKSPACE_HEADER]);
 
     // Draw the inline swarm strip directly above the status line if present.
     if swarm_strip_height > 0 {

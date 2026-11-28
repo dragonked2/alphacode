@@ -69,7 +69,8 @@ fn previously_undocumented_commands_now_have_help() {
             .command_help(command)
             .unwrap_or_else(|| panic!("/help {command} returned nothing"));
         assert!(
-            help.to_lowercase().contains(&command.trim_start_matches('/').to_lowercase()),
+            help.to_lowercase()
+                .contains(&command.trim_start_matches('/').to_lowercase()),
             "/help {command} does not name the command: {help:?}"
         );
     }
@@ -172,15 +173,19 @@ fn help_search_edits_unicode_without_touching_the_composer_and_esc_has_two_level
     app.input = "preserve this draft".into();
     app.cursor_pos = 8;
     app.handle_key(KeyCode::F(1), KeyModifiers::NONE).unwrap();
-    app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE).unwrap();
+    app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE)
+        .unwrap();
     for ch in "model 👩‍💻".chars() {
-        app.handle_key(KeyCode::Char(ch), KeyModifiers::NONE).unwrap();
+        app.handle_key(KeyCode::Char(ch), KeyModifiers::NONE)
+            .unwrap();
     }
-    app.handle_key(KeyCode::Backspace, KeyModifiers::NONE).unwrap();
+    app.handle_key(KeyCode::Backspace, KeyModifiers::NONE)
+        .unwrap();
     assert_eq!(app.help_query, "model ");
     app.handle_key(KeyCode::Home, KeyModifiers::NONE).unwrap();
     app.handle_key(KeyCode::Delete, KeyModifiers::NONE).unwrap();
-    app.handle_key(KeyCode::Char('M'), KeyModifiers::SHIFT).unwrap();
+    app.handle_key(KeyCode::Char('M'), KeyModifiers::SHIFT)
+        .unwrap();
     assert_eq!(app.help_query, "Model ");
     app.handle_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
     assert!(!app.help_search_editing);
@@ -216,16 +221,40 @@ fn help_native_paste_is_bounded_sanitized_and_never_becomes_a_draft_attachment()
 }
 
 #[test]
+fn help_search_keeps_joined_emoji_atomic_and_accepts_layout_modified_text() {
+    let mut app = create_test_app();
+    app.open_help();
+    app.paste_help_query("👩💻");
+    app.handle_key(KeyCode::Left, KeyModifiers::NONE).unwrap();
+    app.paste_help_query("\u{200d}");
+    assert_eq!(app.help_query, "👩‍💻");
+    assert_eq!(app.help_query_cursor, app.help_query.len());
+    app.handle_key(KeyCode::Backspace, KeyModifiers::NONE)
+        .unwrap();
+    assert!(app.help_query.is_empty());
+    app.handle_key(
+        KeyCode::Char('€'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT,
+    )
+    .unwrap();
+    assert_eq!(app.help_query, "€");
+}
+
+#[test]
 fn help_paging_uses_the_rendered_viewport_after_a_resize() {
     let _lock = crate::alphacode_tui::tui::ui::render_state_test_lock();
     let mut app = create_test_app();
     app.open_help();
     for height in [12, 24] {
         app.help_scroll = Some(0);
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
-        terminal.draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app)).unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        terminal
+            .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app))
+            .unwrap();
         let page = (height as usize).saturating_sub(4);
-        app.handle_key(KeyCode::PageDown, KeyModifiers::NONE).unwrap();
+        app.handle_key(KeyCode::PageDown, KeyModifiers::NONE)
+            .unwrap();
         assert_eq!(app.help_scroll, Some(page));
         app.handle_key(KeyCode::PageUp, KeyModifiers::NONE).unwrap();
         assert_eq!(app.help_scroll, Some(0));
@@ -241,13 +270,24 @@ fn remote_help_search_owns_its_keys_and_keeps_the_draft() {
     let _guard = rt.enter();
     let mut remote = crate::alphacode_tui::tui::backend::RemoteConnection::dummy();
     rt.block_on(async {
-        app.handle_remote_key(KeyCode::F(1), KeyModifiers::NONE, &mut remote).await.unwrap();
-        app.handle_remote_key(KeyCode::Char('f'), KeyModifiers::CONTROL, &mut remote).await.unwrap();
+        app.handle_remote_key(KeyCode::F(1), KeyModifiers::NONE, &mut remote)
+            .await
+            .unwrap();
+        app.handle_remote_key(KeyCode::Char('f'), KeyModifiers::CONTROL, &mut remote)
+            .await
+            .unwrap();
         for ch in "query".chars() {
-            app.handle_remote_key(KeyCode::Char(ch), KeyModifiers::NONE, &mut remote).await.unwrap();
+            app.handle_remote_key(KeyCode::Char(ch), KeyModifiers::NONE, &mut remote)
+                .await
+                .unwrap();
         }
-        assert_eq!(app.help_query, "query", "q must edit the query, not close help");
-        app.handle_remote_key(KeyCode::F(1), KeyModifiers::NONE, &mut remote).await.unwrap();
+        assert_eq!(
+            app.help_query, "query",
+            "q must edit the query, not close help"
+        );
+        app.handle_remote_key(KeyCode::F(1), KeyModifiers::NONE, &mut remote)
+            .await
+            .unwrap();
     });
     assert!(app.help_scroll.is_none());
     assert_eq!(app.input, "remote draft");
@@ -260,7 +300,8 @@ fn remote_f1_does_not_cover_an_existing_search_with_an_unfocused_help_overlay() 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _guard = rt.enter();
     let mut remote = crate::alphacode_tui::tui::backend::RemoteConnection::dummy();
-    rt.block_on(app.handle_remote_key(KeyCode::F(1), KeyModifiers::NONE, &mut remote)).unwrap();
+    rt.block_on(app.handle_remote_key(KeyCode::F(1), KeyModifiers::NONE, &mut remote))
+        .unwrap();
     assert!(app.help_scroll.is_none());
     assert!(app.transcript_search_is_open());
 }

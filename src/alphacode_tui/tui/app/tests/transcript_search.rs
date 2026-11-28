@@ -52,6 +52,34 @@ fn app_with_transcript(messages: &[&str]) -> App {
     app
 }
 
+#[test]
+fn transcript_search_indexes_live_reply_and_removes_replaced_hits() {
+    let _lock = scroll_render_test_lock();
+    let mut app = app_with_transcript(&["Stored needle"]);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 18)).unwrap();
+    app.open_transcript_search_with_query("needle");
+    render_frame(&app, &mut terminal);
+    assert_eq!(app.transcript_search_view().unwrap().match_count, 1);
+
+    app.is_processing = true;
+    app.status = ProcessingStatus::Streaming;
+    app.streaming.set_text("Partial need".into());
+    render_frame(&app, &mut terminal);
+    assert_eq!(app.transcript_search_view().unwrap().match_count, 1);
+
+    app.streaming.push_text("le");
+    render_frame(&app, &mut terminal);
+    assert_eq!(app.transcript_search_view().unwrap().match_count, 2);
+    app.handle_key(KeyCode::Enter, KeyModifiers::NONE).unwrap();
+    assert_eq!(app.transcript_search_view().unwrap().selected, 1);
+
+    app.streaming.clear_text();
+    render_frame(&app, &mut terminal);
+    let view = app.transcript_search_view().unwrap();
+    assert_eq!(view.match_count, 1);
+    assert_eq!(view.selected, 0);
+}
+
 /// Press Ctrl+F and confirm the overlay opened.
 #[test]
 fn ctrl_f_opens_the_find_overlay() {

@@ -452,10 +452,12 @@ impl SessionPicker {
         session: &SessionInfo,
         is_selected: bool,
         spinner_frame: usize,
+        max_rows: usize,
     ) -> ListItem<'static> {
         let batch_row_bg: Color = role_color(Role::SelectionBg);
         let in_batch_restore = self.crashed_session_ids.contains(&session.id);
-        let rows = self.render_session_item_lines_at_frame(session, is_selected, spinner_frame);
+        let mut rows = self.render_session_item_lines_at_frame(session, is_selected, spinner_frame);
+        rows.truncate(max_rows);
         let mut item = ListItem::new(rows);
         if in_batch_restore && !is_selected {
             item = item.style(Style::default().bg(batch_row_bg));
@@ -463,7 +465,38 @@ impl SessionPicker {
         item
     }
 
+    pub(super) fn render_session_search(&self, frame: &mut Frame, area: Rect) {
+        let width = usize::from(area.width);
+        let label = if width >= 12 { " Search " } else { " / " };
+        let cursor = if self.search_active { "▎" } else { "" };
+        let hint = if width >= 26 {
+            if self.search_active {
+                "  Esc clear"
+            } else {
+                "  / edit"
+            }
+        } else {
+            ""
+        };
+        let query_width = width.saturating_sub(label.width() + cursor.width() + hint.width());
+        let query = truncate_picker_text(&self.search_query, query_width, true);
+        let accent = Style::default().fg(role_color(Role::Accent));
+        let line = Line::from(vec![
+            Span::styled(label, accent),
+            Span::styled(query, Style::default().fg(role_color(Role::AiText)).bold()),
+            Span::styled(cursor, accent),
+            Span::styled(hint, Style::default().fg(role_color(Role::MutedText))),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+    }
+
     pub(super) fn render_session_list(&mut self, frame: &mut Frame, area: Rect) {
+        let inner_height = usize::from(area.height.saturating_sub(2));
+        let max_item_rows = match inner_height {
+            0..=5 => 1,
+            6..=11 => 2,
+            _ => usize::MAX,
+        };
         let server_color = role_color(Role::Accent);
         let dim = role_color(Role::MutedText);
         let spinner_frame = Self::running_spinner_frame();
@@ -503,13 +536,15 @@ impl SessionPicker {
                 )])),
             ]
         } else if self.items.is_empty() {
-            let (title, hint) = if self.search_query.is_empty() {
-                ("No sessions found", "Start a session to see it here.")
-            } else {
+            let (title, hint) = if !self.search_query.is_empty() {
                 (
                     "No matching sessions",
                     "Edit or clear the search to see more.",
                 )
+            } else if self.filter_mode != SessionFilterMode::All {
+                ("No sessions in this view", "Press s to change filters.")
+            } else {
+                ("No sessions found", "Start a session to see it here.")
             };
             vec![
                 ListItem::new(Line::from(Span::styled(
@@ -595,7 +630,12 @@ impl SessionPicker {
                                     .and_then(|session_ref| self.session_by_ref(session_ref))
                             })
                             .map(|session| {
-                                self.render_session_item(session, is_selected, spinner_frame)
+                                self.render_session_item(
+                                    session,
+                                    is_selected,
+                                    spinner_frame,
+                                    max_item_rows,
+                                )
                             })
                             .unwrap_or_else(|| ListItem::new(Line::from(""))),
                     }
@@ -673,13 +713,6 @@ impl SessionPicker {
             ));
         }
 
-        if !self.search_query.is_empty() {
-            title_parts.push(Span::styled(
-                format!("  🔍 \"{}\"", self.search_query),
-                Style::default().fg(role_color(Role::Info)),
-            ));
-        }
-
         if self.selection_count() > 0 {
             title_parts.push(Span::styled(
                 format!("  ✓ {} selected", self.selection_count()),
@@ -720,7 +753,7 @@ impl SessionPicker {
         };
         // Border titles are clipped by the widget. Fit complete action labels
         // inside the corners and keep the next usable key visible.
-        let width = usize::from(area.width.saturating_sub(2));
+        let width = usize::from(area.width.saturating_sub(4));
         let mut help = String::new();
         for action in actions {
             let gap = if help.is_empty() { " " } else { " · " };
@@ -748,12 +781,9 @@ impl SessionPicker {
         // visible item index) to a rendered-row offset for the scrollbar thumb.
         let item_heights: Vec<usize> = items.iter().map(|item| item.height().max(1)).collect();
         let total_item_rows: usize = item_heights.iter().sum();
-        let inner_height = area.height.saturating_sub(2) as usize;
         let show_scrollbar =
             super::super::ui::native_scrollbar_visible(true, total_item_rows, inner_height);
 
-        // Keep the main selection action visible inside the rounded corners.
-        let help = truncate_picker_text(&help, usize::from(area.width.saturating_sub(4)), false);
         let list = List::new(items)
             .block(
                 Block::default()

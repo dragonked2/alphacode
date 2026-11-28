@@ -1,4 +1,7 @@
 use super::*;
+use crate::alphacode_tui::tui::core::{
+    next_grapheme_boundary, prev_grapheme_boundary, snap_grapheme_caret,
+};
 
 /// Usage already billed for one in-flight API call. Snapshots within a call are
 /// cumulative, so billing is by delta; a field moving backwards means a new
@@ -653,18 +656,12 @@ impl App {
                 }
                 KeyCode::Left => {
                     self.help_query_cursor =
-                        crate::alphacode_tui::tui::core::prev_grapheme_boundary(
-                            &self.help_query,
-                            self.help_query_cursor,
-                        );
+                        prev_grapheme_boundary(&self.help_query, self.help_query_cursor);
                     return Ok(());
                 }
                 KeyCode::Right => {
                     self.help_query_cursor =
-                        crate::alphacode_tui::tui::core::next_grapheme_boundary(
-                            &self.help_query,
-                            self.help_query_cursor,
-                        );
+                        next_grapheme_boundary(&self.help_query, self.help_query_cursor);
                     return Ok(());
                 }
                 KeyCode::Home => {
@@ -680,38 +677,34 @@ impl App {
                     return Ok(());
                 }
                 KeyCode::Backspace => {
-                    let previous = crate::alphacode_tui::tui::core::prev_grapheme_boundary(
-                        &self.help_query,
-                        self.help_query_cursor,
-                    );
+                    let previous = prev_grapheme_boundary(&self.help_query, self.help_query_cursor);
                     self.help_query
                         .replace_range(previous..self.help_query_cursor, "");
-                    self.help_query_cursor = previous;
+                    self.help_query_cursor = snap_grapheme_caret(&self.help_query, previous);
                     self.help_scroll = Some(0);
                     return Ok(());
                 }
                 KeyCode::Delete => {
-                    let next = crate::alphacode_tui::tui::core::next_grapheme_boundary(
-                        &self.help_query,
-                        self.help_query_cursor,
-                    );
+                    let next = next_grapheme_boundary(&self.help_query, self.help_query_cursor);
                     self.help_query
                         .replace_range(self.help_query_cursor..next, "");
-                    self.help_scroll = Some(0);
-                    return Ok(());
-                }
-                KeyCode::Char(ch)
-                    if !ch.is_control()
-                        && !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    if self.help_query.chars().count() < 256 {
-                        self.help_query.insert(self.help_query_cursor, ch);
-                        self.help_query_cursor += ch.len_utf8();
-                    }
+                    self.help_query_cursor =
+                        snap_grapheme_caret(&self.help_query, self.help_query_cursor);
                     self.help_scroll = Some(0);
                     return Ok(());
                 }
                 _ => {}
+            }
+            if let Some(text) = input::text_input_for_key(code, modifiers)
+                .filter(|text| !text.chars().any(char::is_control))
+            {
+                if self.help_query.chars().count() < 256 {
+                    self.help_query.insert_str(self.help_query_cursor, &text);
+                    self.help_query_cursor =
+                        snap_grapheme_caret(&self.help_query, self.help_query_cursor + text.len());
+                }
+                self.help_scroll = Some(0);
+                return Ok(());
             }
         }
         let max_scroll = crate::alphacode_tui::tui::ui::help_max_scroll();
@@ -762,7 +755,8 @@ impl App {
             .take(remaining)
             .collect();
         self.help_query.insert_str(self.help_query_cursor, &text);
-        self.help_query_cursor += text.len();
+        self.help_query_cursor =
+            snap_grapheme_caret(&self.help_query, self.help_query_cursor + text.len());
         self.help_scroll = Some(0);
         self.request_full_repaint();
     }

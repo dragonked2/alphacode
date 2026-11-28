@@ -2049,3 +2049,380 @@ fn empty_node_list_is_answered_with_graph_status_not_an_error() {
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].priority, 0, "label must rank as high");
 }
+
+struct GuardedCapture(std::sync::atomic::AtomicU8, std::sync::atomic::AtomicBool);
+#[async_trait]
+impl Tool for GuardedCapture {
+    fn name(&self) -> &str {
+        "httpflow"
+    }
+    fn description(&self) -> &str {
+        "Owned guarded-hunt fixture"
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({"type":"object","required":["url"]})
+    }
+    async fn execute(&self, input: Value, _: ToolContext) -> Result<ToolOutput> {
+        let url = input["url"].as_str().unwrap();
+        let mode = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        if mode == 3 && url.ends_with("/refresh") {
+            return Ok(ToolOutput::new(format!(
+                "HTTP 200 fixture\nURL: {url}\n\n{}",
+                json!({"access_token":"fresh-fixture-token"})
+            )));
+        }
+        let status = if mode == 3 {
+            if input["headers"]["authorization"].as_str() == Some("Bearer fresh-fixture-token") {
+                200
+            } else {
+                401
+            }
+        } else if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            401
+        } else if url.ends_with("/object") && mode != 0 {
+            if mode == 1 {
+                self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            401
+        } else {
+            200
+        };
+        let identity = if input["session"].as_str() == Some("owned-a") {
+            "a"
+        } else {
+            "b"
+        };
+        Ok(ToolOutput::new(format!(
+            "HTTP {status} fixture\nURL: {url}\n\n{}",
+            json!({"id":identity,"marker":"owned-fixture-canary"})
+        )))
+    }
+}
+
+async fn configured_hunt_fixture() -> (Registry, ToolContext, String, Arc<GuardedCapture>) {
+    configured_hunt_fixture_with_budget(1).await
+}
+
+async fn configured_hunt_fixture_with_budget(
+    attempt_budget: u8,
+) -> (Registry, ToolContext, String, Arc<GuardedCapture>) {
+    let registry = Registry::empty();
+    registry
+        .register(
+            "investigation".into(),
+            Arc::new(super::investigation::InvestigationTool::for_registry(
+                &registry,
+            )),
+        )
+        .await;
+    let capture = Arc::new(GuardedCapture(
+        std::sync::atomic::AtomicU8::new(0),
+        std::sync::atomic::AtomicBool::new(false),
+    ));
+    registry.register("httpflow".into(), capture.clone()).await;
+    let session = format!("guarded-hunt-{}", uuid::Uuid::new_v4());
+    scope::set_session_scope(
+        &session,
+        Some(crate::alphacode_security_core::ScopePolicy::from_lists(
+            &["https://fixture.test/".into()],
+            &[],
+            true,
+            &[],
+            0,
+            2,
+        )),
+    );
+    let ctx = ToolContext {
+        session_id: session,
+        message_id: "test".into(),
+        tool_call_id: "guarded".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"start","objective":"Owned fixture lifecycle"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let proposal = registry.execute("investigation", json!({"action":"propose","asset":"https://fixture.test/object","category":"authorization","claim":"ownership boundary"}), ctx.clone()).await.unwrap();
+    let lead = serde_json::from_str::<Value>(&proposal.output).unwrap()["lead_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    registry.execute("investigation", json!({"action":"plan","lead_id":lead,"expected":"only owner reads object","steps":["compare owned accounts"],"tool":"httpflow","input":{"url":"https://fixture.test/object","session":"owned-b"},"experiment":{
+        "expected_secure_behavior":"only owner reads object","positive_control":"owner can read","negative_control":"missing object rejected","success_oracle":"nonowner sees owned marker","reopen_condition":"new ownership fixture","attempt_budget":attempt_budget,
+        "request":{"method":"GET","actor_label":"b","object_owner_label":"a","workflow_state":"owned fixtures","dimension":"ownership"}
+    }}), ctx.clone()).await.unwrap();
+    registry.execute("investigation", json!({"action":"configure_session","session_guard":{
+        "provision":{"identities":[{"identity_id":"a","owned":true,"session_reference":"owned-a"},{"identity_id":"b","owned":true,"session_reference":"owned-b"}],"self_test_passed":true,"canary_passed":true},
+        "canary":{"tool":"httpflow","input":{"url":"https://fixture.test/health","method":"GET","session":"owned-b"}},"expected_status":200,"body_contains":"owned-fixture-canary","identity_pointer":"/id","refresh":null
+    }}), ctx.clone()).await.unwrap();
+    for _ in 0..4 {
+        registry
+            .execute(
+                "investigation",
+                json!({"action":"hunt_advance"}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+    }
+    (registry, ctx, lead, capture)
+}
+
+#[tokio::test]
+async fn guarded_hunt_runs_phase_gates_canaries_classification_and_gap_first_report() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, lead, _) = configured_hunt_fixture().await;
+    assert!(
+        registry
+            .execute(
+                "httpflow",
+                json!({"url":"https://fixture.test/object"}),
+                ctx.for_subcall("bypass".into())
+            )
+            .await
+            .is_err()
+    );
+    let output = registry
+        .execute(
+            "investigation",
+            json!({"action":"execute","lead_id":lead}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let output: Value = serde_json::from_str(&output.output).unwrap();
+    registry.execute("investigation", json!({"action":"classify_control","lead_id":lead,"evidence_id":output["evidence_id"],"outcome":"control_works","reason":"expected denial observed"}), ctx.clone()).await.unwrap();
+    assert!(
+        registry
+            .execute(
+                "investigation",
+                json!({"action":"execute","lead_id":lead}),
+                ctx.for_subcall("again".into())
+            )
+            .await
+            .is_err()
+    );
+    for _ in 0..5 {
+        registry
+            .execute(
+                "investigation",
+                json!({"action":"hunt_advance"}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+    }
+    let root = crate::engagement_runtime::hunt_directory(&ctx.session_id).unwrap();
+    assert!(root.join("coverage.jsonl").exists());
+    assert!(root.join("gaps.md").exists());
+    assert!(
+        std::fs::read_to_string(root.join("report.md"))
+            .unwrap()
+            .contains("Coverage gaps")
+    );
+    assert_eq!(
+        crate::engagement_runtime::hunt_phase(&ctx.session_id)
+            .unwrap()
+            .phase(),
+        crate::alphacode_security_core::engagement::HuntPhase::Complete
+    );
+}
+
+#[tokio::test]
+async fn guarded_hunt_never_attaches_stale_401_as_evidence() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, lead, capture) = configured_hunt_fixture().await;
+    crate::engagement_runtime::update(&ctx.session_id, |state| {
+        state.session_guard.as_mut().unwrap().refresh = Some(crate::engagement_runtime::PlannedCall { tool: "httpflow".into(), input: json!({"url":"https://fixture.test/refresh","method":"POST","session":"owned-b"}) });
+        Ok(())
+    }).unwrap();
+    capture.0.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        registry
+            .execute(
+                "investigation",
+                json!({"action":"execute","lead_id":lead}),
+                ctx.clone()
+            )
+            .await
+            .is_err()
+    );
+    let state = crate::engagement_runtime::read(&ctx.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.invalid_measurements.len(), 1);
+    assert!(
+        !state.calls.keys().any(|id| id.ends_with(":after:refresh")),
+        "post-probe refresh must not rehabilitate an invalid block"
+    );
+    assert!(
+        !state
+            .exchanges
+            .iter()
+            .any(|exchange| exchange.status == 401)
+    );
+    let receipt = state.invalid_measurements.iter().next().unwrap();
+    assert!(
+        registry
+            .execute(
+                "investigation",
+                json!({"action":"attach","lead_id":lead,"evidence_id":receipt,"supports":true}),
+                ctx.for_subcall("attach".into())
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(state.dispatch_attempts[&lead], 1);
+}
+
+#[tokio::test]
+async fn guarded_hunt_quarantines_browser_scripts_and_repeated_setup() {
+    let _guard = isolate_process_env();
+    let (_, ctx, _, _) = configured_hunt_fixture().await;
+    assert!(
+        crate::engagement_runtime::authorize_guarded_call(
+            &ctx.session_id,
+            "script",
+            "browser",
+            &json!({"action":"eval","script":"fetch('/api')","human_gate":"captcha"})
+        )
+        .is_err()
+    );
+    assert!(
+        crate::engagement_runtime::authorize_guarded_call(
+            &ctx.session_id,
+            "human",
+            "browser",
+            &json!({"action":"screenshot","human_gate":"captcha"})
+        )
+        .is_ok()
+    );
+    let setup = json!({"url":"https://fixture.test/mfa/setup","method":"POST","session":"owned-b"});
+    crate::engagement_runtime::reserve_setup(&ctx.session_id, "first-setup", &setup).unwrap();
+    assert!(
+        crate::engagement_runtime::reserve_setup(&ctx.session_id, "repeat-setup", &setup).is_err()
+    );
+    let restored = crate::engagement_runtime::read(&ctx.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.setup_intents.len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_hunt_preserves_endpoint_401_when_the_same_account_canaries_pass() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, lead, capture) = configured_hunt_fixture().await;
+    capture.0.store(2, std::sync::atomic::Ordering::SeqCst);
+    let output = registry
+        .execute(
+            "investigation",
+            json!({"action":"execute","lead_id":lead}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(output.output.contains("401"));
+    let state = crate::engagement_runtime::read(&ctx.session_id)
+        .unwrap()
+        .unwrap();
+    assert!(state.invalid_measurements.is_empty());
+    assert!(
+        state
+            .exchanges
+            .iter()
+            .any(|exchange| exchange.status == 401)
+    );
+}
+
+#[tokio::test]
+async fn guarded_hunt_refreshes_and_persists_the_active_actor_bearer_token_before_probe() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, lead, capture) = configured_hunt_fixture().await;
+    capture.0.store(3, std::sync::atomic::Ordering::SeqCst);
+    crate::engagement_runtime::update(&ctx.session_id, |state| {
+        let guard = state.session_guard.as_mut().unwrap();
+        guard.identity_headers.insert("b".into(), [("Authorization".into(), "Bearer expired-fixture-token".into())].into());
+        guard.refresh = Some(crate::engagement_runtime::PlannedCall { tool: "httpflow".into(), input: json!({"url":"https://fixture.test/refresh","method":"POST","session":"owned-b"}) });
+        guard.refresh_token_pointer = Some("/access_token".into());
+        guard.refresh_token_prefix = "Bearer ".into();
+        Ok(())
+    }).unwrap();
+    let output = registry
+        .execute(
+            "investigation",
+            json!({"action":"execute","lead_id":lead}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(output.output.contains("200"));
+    let state = crate::engagement_runtime::read(&ctx.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        state.session_headers["owned-b"]["authorization"],
+        "Bearer fresh-fixture-token"
+    );
+    assert!(state.invalid_measurements.is_empty());
+    assert!(
+        state
+            .exchanges
+            .iter()
+            .any(|exchange| exchange.url.ends_with("/object") && exchange.status == 200)
+    );
+}
+
+#[tokio::test]
+async fn guarded_hunt_parks_a_dead_fixture_after_one_failed_repair_not_thirty_two_probes() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, lead, capture) = configured_hunt_fixture_with_budget(32).await;
+    capture.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        registry
+            .execute(
+                "investigation",
+                json!({"action":"execute","lead_id":lead}),
+                ctx.clone()
+            )
+            .await
+            .is_err()
+    );
+    let state = crate::engagement_runtime::read(&ctx.session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.dispatch_attempts[&lead], 1);
+    assert!(state.parked.contains_key(&lead));
+    assert!(
+        !state
+            .calls
+            .keys()
+            .any(|id| id.ends_with(&format!(":{lead}:experiment"))),
+        "no security probe may run with dead fixtures"
+    );
+    let count = state.calls.len();
+    assert!(
+        registry
+            .execute(
+                "investigation",
+                json!({"action":"execute","lead_id":lead}),
+                ctx.for_subcall("repeat".into())
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        crate::engagement_runtime::read(&ctx.session_id)
+            .unwrap()
+            .unwrap()
+            .calls
+            .len(),
+        count
+    );
+}

@@ -311,9 +311,9 @@ fn draw_input_menu(
     input_area: Rect,
     title: &str,
     mut lines: Vec<Line<'static>>,
-    has_query_header: bool,
+    query: Option<(&str, usize)>,
 ) {
-    let body_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let body_rows = u16::try_from(lines.len() + usize::from(query.is_some())).unwrap_or(u16::MAX);
     let Some((rect, framed)) = input_menu_rect(input_area, frame.area(), body_rows) else {
         return;
     };
@@ -331,17 +331,38 @@ fn draw_input_menu(
             .title(title.style(Style::default().fg(BrandTheme::accent()).bold()));
     }
     let content = block.inner(rect);
+    let width = usize::from(content.width);
     let height = usize::from(content.height);
-    if has_query_header && lines.len() > height && height > 1 {
-        let header = lines.remove(0);
-        lines = fit_command_suggestion_lines_to_height(lines, height - 1);
+    lines = fit_command_suggestion_lines_to_height(
+        lines,
+        height.saturating_sub(usize::from(query.is_some())),
+    );
+    let query_cursor = query.filter(|_| width > 0 && height > 0).map(|(query, cursor)| {
+        let label = if width >= 26 {
+            "History search  "
+        } else if width >= 12 {
+            "Find  "
+        } else {
+            ""
+        };
+        let cursor = super::super::core::snap_grapheme_caret(query, cursor);
+        let cursor = normalize_repaint_sensitive_notice_text(&query[..cursor]).len();
+        let query = normalize_repaint_sensitive_notice_text(query);
+        let (before, after) = super::transcript_search_ui::fit_query_at_cursor(
+            &query,
+            cursor,
+            width - label.len(),
+        );
+        let cursor_col = label.len() + unicode_width::UnicodeWidthStr::width(before.as_str());
+        let header = Line::from(vec![
+            Span::styled(label, Style::default().fg(BrandTheme::dim_bright())),
+            Span::styled(before, Style::default().fg(BrandTheme::accent())),
+            Span::styled(after, Style::default().fg(BrandTheme::accent())),
+        ]);
+        let cursor = Position::new(content.x + cursor_col as u16, content.y);
         lines.insert(0, header);
-    } else {
-        if has_query_header && lines.len() > height && !lines.is_empty() {
-            lines.remove(0);
-        }
-        lines = fit_command_suggestion_lines_to_height(lines, height);
-    }
+        cursor
+    });
     let selection_bg = super::selection_highlight::selection_bg_for(None);
     lines = lines
         .into_iter()
@@ -369,6 +390,9 @@ fn draw_input_menu(
     frame.render_widget(ratatui::widgets::Clear, rect);
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines), content);
+    if let Some(cursor) = query_cursor {
+        frame.set_cursor_position(cursor);
+    }
 }
 
 /// Mark a menu row as the selected one: bold text on the selection surface.
@@ -407,13 +431,10 @@ pub(super) fn draw_prompt_history_search_overlay(
     let accent = Style::default().fg(BrandTheme::accent());
     let dim = Style::default().fg(BrandTheme::dim());
     let normal = Style::default().fg(BrandTheme::info());
+    let selected = view.selected.min(view.matches.len().saturating_sub(1));
+    let width = usize::from(area.intersection(frame.area()).width.saturating_sub(4));
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled("History search  ", dim),
-        Span::styled(normalize_repaint_sensitive_notice_text(&view.query), accent),
-        Span::styled("▏", accent),
-    ]));
 
     if view.matches.is_empty() {
         if view.query.trim().is_empty() {
@@ -423,7 +444,6 @@ pub(super) fn draw_prompt_history_search_overlay(
         }
     } else {
         // Keep the selected row inside the visible window.
-        let selected = view.selected.min(view.matches.len().saturating_sub(1));
         let window_start = selected
             .saturating_sub(VISIBLE_LIMIT.saturating_sub(1))
             .min(
@@ -441,21 +461,8 @@ pub(super) fn draw_prompt_history_search_overlay(
             let is_selected = index == selected;
             let marker = if is_selected { "▸ " } else { "  " };
             let style = if is_selected { accent } else { normal };
-            let mut spans = vec![
-                Span::styled(marker.to_string(), style),
-                Span::styled(normalize_repaint_sensitive_notice_text(preview), style),
-            ];
-            if index == window_start + VISIBLE_LIMIT - 1
-                && view.matches.len() > window_start + VISIBLE_LIMIT
-            {
-                spans.push(Span::styled(
-                    format!(
-                        "  +{} more",
-                        view.matches.len() - (window_start + VISIBLE_LIMIT)
-                    ),
-                    dim,
-                ));
-            }
+            let mut spans = vec![Span::styled(marker, style)];
+            spans.extend(history_match_spans(preview, &view.query, width, style));
             let line = Line::from(spans);
             lines.push(if is_selected {
                 selected_menu_row(line)
@@ -465,11 +472,69 @@ pub(super) fn draw_prompt_history_search_overlay(
         }
     }
 
-    lines.push(Line::from(Span::styled(
-        "  Enter insert · ↑↓ select · Esc close",
-        dim,
-    )));
-    draw_input_menu(frame, area, "Prompt history", lines, true);
+    let hint = if view.matches.is_empty() {
+        "  Esc close".to_owned()
+    } else {
+        format!(
+            "  {}/{} · ↑↓ select · Enter insert · Esc close",
+            selected + 1,
+            view.matches.len()
+        )
+    };
+    lines.push(Line::from(Span::styled(hint, dim)));
+    let cursor = app.prompt_history_search_cursor().unwrap_or(view.query.len());
+    draw_input_menu(frame, area, "Prompt history", lines, Some((&view.query, cursor)));
+}
+
+fn history_match_spans(preview: &str, query: &str, width: usize, base: Style) -> Vec<Span<'static>> {
+    use crate::alphacode_fuzzy::fuzzy_match_positions;
+    use unicode_width::UnicodeWidthStr;
+
+    let preview = normalize_repaint_sensitive_notice_text(preview);
+    let query = query.trim();
+    let mut positions = fuzzy_match_positions(query, &preview);
+    if positions.is_empty() {
+        positions.extend(
+            query
+                .split_whitespace()
+                .flat_map(|word| fuzzy_match_positions(word, &preview)),
+        );
+        positions.sort_unstable();
+        positions.dedup();
+    }
+    let Some(first_hit) = positions.first().copied() else {
+        return vec![Span::styled(preview, base)];
+    };
+    let byte = preview.char_indices().nth(first_hit).map_or(0, |(byte, _)| byte);
+    let anchor = super::super::core::snap_grapheme_caret(&preview, byte);
+    let mut start = 0;
+    let mut spans = Vec::new();
+    if preview.width() > width && preview[..anchor].width() > width / 2 {
+        start = anchor;
+        let mut context = width / 4;
+        for (byte, grapheme) in preview[..anchor].grapheme_indices(true).rev() {
+            let Some(remaining) = context.checked_sub(grapheme.width()) else {
+                break;
+            };
+            start = byte;
+            context = remaining;
+        }
+        if start > 0 {
+            spans.push(Span::styled("…", base));
+        }
+    }
+    let offset = preview[..start].chars().count();
+    let positions: Vec<_> = positions
+        .into_iter()
+        .filter_map(|position| position.checked_sub(offset))
+        .collect();
+    spans.extend(matched_position_spans(
+        &preview[start..],
+        &positions,
+        base,
+        Style::default().fg(BrandTheme::accent()).underlined().bold(),
+    ));
+    spans
 }
 
 /// Draw the command-suggestion popover as a late overlay pass.
@@ -477,6 +542,9 @@ pub(super) fn draw_prompt_history_search_overlay(
 /// Called after the chunked layout (and info widgets) have rendered so the
 /// palette floats over existing rows instead of reserving layout height.
 pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
+    if app.prompt_history_search_cursor().is_some() {
+        return;
+    }
     let suggestions = app.command_suggestions();
     if !command_suggestions_active(app, &suggestions) {
         return;
@@ -488,7 +556,26 @@ pub(super) fn draw_command_suggestions_overlay(frame: &mut Frame, app: &dyn TuiS
     } else {
         "Commands"
     };
-    draw_input_menu(frame, area, title, lines, false);
+    draw_input_menu(frame, area, title, lines, None);
+}
+
+fn suggestion_enter_action(
+    app: &dyn TuiState,
+    suggestions: &[(String, &'static str)],
+) -> &'static str {
+    if app.has_active_mention() {
+        "insert"
+    } else if suggestions
+        .get(
+            app.command_suggestion_selected()
+                .min(suggestions.len().saturating_sub(1)),
+        )
+        .is_some_and(|(cmd, _)| cmd == app.input().trim())
+    {
+        "run"
+    } else {
+        "complete"
+    }
 }
 
 fn command_suggestion_lines(
@@ -604,14 +691,7 @@ fn command_suggestion_lines(
         let selected = app
             .command_suggestion_selected()
             .min(suggestions.len().saturating_sub(1));
-        let is_complete_command = suggestions
-            .get(selected)
-            .is_some_and(|(cmd, _)| cmd == app.input().trim());
-        let enter_action = if is_complete_command {
-            "Enter run"
-        } else {
-            "Enter complete"
-        };
+        let enter_action = suggestion_enter_action(app, suggestions);
         let navigation_hint = if suggestions.len() > 1 {
             "↑↓ select · Tab complete"
         } else {
@@ -626,7 +706,7 @@ fn command_suggestion_lines(
             String::new()
         };
         lines.push(Line::from(Span::styled(
-            format!("  {enter_action} · {navigation_hint} · Esc close{position_hint}"),
+            format!("  Enter {enter_action} · {navigation_hint} · Esc close{position_hint}"),
             Style::default().fg(BrandTheme::dim()),
         )));
     }
@@ -673,25 +753,40 @@ fn highlight_command_spans(cmd: &str, needle: Option<&str>, base: Style) -> Vec<
         .fg(brighten_command_color(base.fg))
         .add_modifier(Modifier::BOLD);
     let rest_style = base.fg(dim_command_color(base.fg));
-    let chars: Vec<char> = cmd.chars().collect();
+    matched_position_spans(cmd, &positions, rest_style, highlight_style)
+}
+
+/// Keep a styled run on grapheme boundaries even when the scorer matches
+/// individual Unicode scalars within one glyph.
+fn matched_position_spans(
+    text: &str,
+    positions: &[usize],
+    rest_style: Style,
+    highlight_style: Style,
+) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut run_start = 0usize;
-    let mut run_is_match = !chars.is_empty() && positions.contains(&0);
-    for i in 1..=chars.len() {
-        let cur_is_match = i < chars.len() && positions.contains(&i);
-        if cur_is_match != run_is_match || i == chars.len() {
-            let chunk: String = chars[run_start..i].iter().collect();
-            spans.push(Span::styled(
-                chunk,
-                if run_is_match {
-                    highlight_style
-                } else {
-                    rest_style
-                },
-            ));
-            run_start = i;
-            run_is_match = cur_is_match;
+    let mut char_start = 0;
+    let mut run_start = 0;
+    let mut run_style = rest_style;
+    for (byte, grapheme) in text.grapheme_indices(true) {
+        let char_end = char_start + grapheme.chars().count();
+        let index = positions.partition_point(|position| *position < char_start);
+        let style = if positions.get(index).is_some_and(|position| *position < char_end) {
+            highlight_style
+        } else {
+            rest_style
+        };
+        if style != run_style {
+            if byte > run_start {
+                spans.push(Span::styled(text[run_start..byte].to_owned(), run_style));
+            }
+            run_start = byte;
+            run_style = style;
         }
+        char_start = char_end;
+    }
+    if run_start < text.len() {
+        spans.push(Span::styled(text[run_start..].to_owned(), run_style));
     }
     spans
 }
@@ -728,17 +823,7 @@ pub(super) fn input_hint_line_height(app: &dyn TuiState) -> u16 {
     u16::from(shell_mode_hint(mode).is_some() || app.next_prompt_new_session_armed())
 }
 
-pub(super) fn send_mode_reserved_width(app: &dyn TuiState) -> usize {
-    let (icon, _) = send_mode_indicator(app);
-    if icon.is_empty() {
-        0
-    } else {
-        unicode_width::UnicodeWidthStr::width(icon) + 1
-    }
-}
-
-pub(super) fn input_prompt(app: &dyn TuiState) -> (&'static str, Color) {
-    let mode = composer_mode(app.input(), app.is_remote_mode());
+fn input_prompt(mode: ComposerMode) -> (&'static str, Color) {
     if mode.is_shell() {
         ("$ ", BrandTheme::success())
     } else {
@@ -751,9 +836,54 @@ pub(super) fn input_prompt(app: &dyn TuiState) -> (&'static str, Color) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn input_prompt_len(app: &dyn TuiState, _next_prompt: usize) -> usize {
-    let (prompt_char, _) = input_prompt(app);
-    unicode_width::UnicodeWidthStr::width(prompt_char)
+    input_prompt(composer_mode(app.input(), app.is_remote_mode()))
+        .0
+        .len()
+}
+
+struct ComposerColumns {
+    prompt: &'static str,
+    caret_color: Color,
+    indicator: Option<(&'static str, Color)>,
+    editor_width: u16,
+    text_width: u16,
+    line_width: usize,
+}
+
+impl ComposerColumns {
+    fn new(app: &dyn TuiState, mode: ComposerMode, width: u16) -> Self {
+        let (prompt, caret_color) = input_prompt(mode);
+        let prompt = match width {
+            0..=3 => "",
+            4 => prompt.trim_end(),
+            _ => prompt,
+        };
+        let (icon, color) = send_mode_indicator(app, mode);
+        let indicator_width = unicode_width::UnicodeWidthStr::width(icon) + 1;
+        let indicator = (!icon.is_empty()
+            && usize::from(width) >= prompt.len() + indicator_width + 3)
+            .then_some((icon, color));
+        let editor_width = width
+            - if indicator.is_some() {
+                indicator_width as u16
+            } else {
+                0
+            };
+        // Keep the insertion cell outside the Paragraph's alignment area.
+        // Centering can put all of a row's single spare cell on the left.
+        let text_width = editor_width - u16::from(editor_width >= 3);
+        let line_width = usize::from(text_width).saturating_sub(prompt.len());
+        Self {
+            prompt,
+            caret_color,
+            indicator,
+            editor_width,
+            text_width,
+            line_width,
+        }
+    }
 }
 
 pub(crate) fn next_input_prompt_number(app: &dyn TuiState) -> usize {
@@ -763,11 +893,10 @@ pub(crate) fn next_input_prompt_number(app: &dyn TuiState) -> usize {
 pub(super) fn wrapped_input_line_count(
     app: &dyn TuiState,
     area_width: u16,
-    next_prompt: usize,
+    _next_prompt: usize,
 ) -> usize {
-    let reserved_width = send_mode_reserved_width(app);
-    let prompt_len = input_prompt_len(app, next_prompt);
-    let line_width = (area_width as usize).saturating_sub(prompt_len + reserved_width);
+    let mode = composer_mode(app.input(), app.is_remote_mode());
+    let line_width = ComposerColumns::new(app, mode, area_width).line_width;
     if line_width == 0 {
         return 1;
     }
@@ -3219,41 +3348,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_composer_placeholder_teaches_shortcuts_and_fits_narrow_widths() {
-        let wide = empty_composer_placeholder(80, "> ");
-        assert!(wide.contains("/ commands"));
-        assert!(wide.contains("F1 help"));
-
+    fn empty_composer_placeholder_fits_narrow_widths() {
+        assert_eq!(
+            empty_composer_placeholder(80),
+            "Ask a question or describe a task"
+        );
+        assert_eq!(empty_composer_placeholder(14), "Type a message");
         for width in 0..=80 {
-            let placeholder = empty_composer_placeholder(width, "> ");
+            let placeholder = empty_composer_placeholder(width);
             assert!(
-                unicode_width::UnicodeWidthStr::width(placeholder.as_str()) <= width,
+                unicode_width::UnicodeWidthStr::width(placeholder) <= width,
                 "placeholder {placeholder:?} exceeds {width} columns"
             );
         }
-        assert!(empty_composer_placeholder(0, "> ").is_empty());
-    }
-
-    /// The placeholder is the composer's invitation text and must not depend
-    /// on the prompt glyph. The ellipsis prompt was retired (the composer
-    /// stays an editor while keystrokes queue), so both prompt glyphs must
-    /// resolve to the same width-budgeted copy.
-    #[test]
-    fn placeholder_is_independent_of_prompt_glyph() {
-        let idle = empty_composer_placeholder(80, "> ");
-        let ellipsis = empty_composer_placeholder(80, "\u{2026} ");
-        assert_eq!(idle, ellipsis, "prompt glyph must not change the copy");
-        assert!(idle.contains("/ commands"), "got {idle:?}");
-        assert!(idle.contains("F1 help"), "got {idle:?}");
-
-        for width in 0..=80 {
-            let placeholder = empty_composer_placeholder(width, "> ");
-            assert!(
-                unicode_width::UnicodeWidthStr::width(placeholder.as_str()) <= width,
-                "placeholder {placeholder:?} exceeds {width} columns"
-            );
-        }
-        assert!(empty_composer_placeholder(0, "> ").is_empty());
+        assert!(empty_composer_placeholder(0).is_empty());
     }
 
     /// The shell color must read as a deliberate accent, distinct from the
@@ -4414,7 +4522,7 @@ pub(super) fn draw_input(
     frame: &mut Frame,
     app: &dyn TuiState,
     area: Rect,
-    next_prompt: usize,
+    _next_prompt: usize,
     debug_capture: &mut Option<FrameCaptureBuilder>,
 ) -> Option<Position> {
     let input_text = app.input();
@@ -4426,18 +4534,23 @@ pub(super) fn draw_input(
     let area = composer_inner_area(area);
 
     let mode = composer_mode(input_text, app.is_remote_mode());
+    let columns = ComposerColumns::new(app, mode, area.width);
+    let indicator_area = area;
+    let editor_right = area.x.saturating_add(columns.editor_width);
+    let area = Rect {
+        width: columns.text_width,
+        ..area
+    };
+    let prompt_char = columns.prompt;
+    let prompt_len = prompt_char.len();
+    let caret_color = columns.caret_color;
+    let line_width = columns.line_width;
     // Command suggestions render later as an overlay pass
     // (`draw_command_suggestions_overlay`), never inline: they must not shift
     // the input rows or anything below them.
-    let has_suggestions = command_suggestions_active(app, &app.command_suggestions());
-
-    let (prompt_char, caret_color) = input_prompt(app);
-    // Match `wrapped_input_line_count` and mouse hit-testing: all three use the
-    // same display-column width for the mode prefix, with no prompt counter in
-    // the edit line.
-    let prompt_len = input_prompt_len(app, next_prompt);
-    let reserved_width = send_mode_reserved_width(app);
-    let line_width = (area.width as usize).saturating_sub(prompt_len + reserved_width);
+    let history_search_open = app.prompt_history_search_cursor().is_some();
+    let suggestions = app.command_suggestions();
+    let has_suggestions = command_suggestions_active(app, &suggestions);
 
     if line_width == 0 || area.height == 0 {
         return None;
@@ -4501,7 +4614,7 @@ pub(super) fn draw_input(
 
     let empty_placeholder = input_text
         .is_empty()
-        .then(|| empty_composer_placeholder(line_width, prompt_char));
+        .then(|| empty_composer_placeholder(line_width));
     for (idx, segment) in wrapped_segments
         .iter()
         .enumerate()
@@ -4515,7 +4628,7 @@ pub(super) fn draw_input(
             prompt_char,
             caret_color,
             prompt_len,
-            empty_placeholder.as_deref(),
+            empty_placeholder,
         ));
     }
     let visible_input_rows = lines.len().saturating_sub(suggestions_offset);
@@ -4531,16 +4644,16 @@ pub(super) fn draw_input(
         let copy_data = input_copy_snapshot(input_text, &wrapped_segments);
         let left_margins: Vec<u16> = (0..visible_input_rows)
             .map(|rel| {
-                let abs = scroll_offset + rel;
-                let text_width = wrapped_segments
-                    .get(abs)
-                    .map(|segment| segment.display_width)
-                    .unwrap_or(0);
                 let mut margin = prompt_len;
                 if centered {
+                    let row_width = if let Some(placeholder) = empty_placeholder {
+                        prompt_len + unicode_width::UnicodeWidthStr::width(placeholder)
+                    } else {
+                        prompt_len + wrapped_segments[scroll_offset + rel].display_width
+                    };
                     margin += usize::from(centered_line_offset(
                         area.width,
-                        (prompt_len + text_width).min(usize::from(u16::MAX)) as u16,
+                        u16::try_from(row_width).unwrap_or(u16::MAX),
                     ));
                 }
                 margin.min(area.width as usize) as u16
@@ -4549,7 +4662,7 @@ pub(super) fn draw_input(
         let input_rows_area = Rect::new(
             area.x,
             area.y.saturating_add(suggestions_offset as u16),
-            area.width,
+            columns.editor_width,
             visible_input_rows as u16,
         );
         super::record_input_copy_snapshot(
@@ -4644,9 +4757,13 @@ pub(super) fn draw_input(
 
     // Preview is painted separately from the draft after selection painting,
     // so it is never copied, selected, or included in centering geometry.
-    let history_preview = if !has_suggestions
+    let side_pane_focused = app.diff_pane_focus() || app.diagram_focus();
+    let composer_focused = !side_pane_focused && !history_search_open;
+    let history_preview = if composer_focused
+        && !has_suggestions
         && !mode.is_shell()
         && !app.is_processing()
+        && cursor_col < line_width
         && cursor_pos == input_text.len()
         && app.copy_selection_range().is_none()
         && app.input_selection_range().is_none()
@@ -4663,7 +4780,6 @@ pub(super) fn draw_input(
     // interior so text and hints never ride on the border cells. Static (not
     // animated): the idle-animation partial repaint only patches animated rows
     // and would freeze a breathing border mid-breath between full frames.
-    let composer_focused = !app.diff_pane_focus() && !app.diagram_focus();
     frame.render_widget(
         composer_frame_block(app.is_processing(), composer_focused),
         frame_area,
@@ -4675,7 +4791,7 @@ pub(super) fn draw_input(
     let has_work_title = draw_active_work_border_title(frame, app, frame_area);
     if !has_work_title {
         let label = match mode {
-            ComposerMode::Chat if !composer_focused => " Message · Esc to focus ",
+            ComposerMode::Chat if side_pane_focused => " Message · Esc to focus ",
             ComposerMode::Chat if app.next_prompt_new_session_armed() => " New chat ",
             ComposerMode::Chat => " Message ",
             ComposerMode::SlashCommand => " Command ",
@@ -4696,13 +4812,24 @@ pub(super) fn draw_input(
             );
         }
     }
+    let guidance = if history_search_open {
+        composer_chrome::Guidance::History
+    } else if side_pane_focused {
+        composer_chrome::Guidance::SidePane
+    } else if has_suggestions {
+        composer_chrome::Guidance::Suggestions(suggestion_enter_action(app, &suggestions))
+    } else {
+        composer_chrome::Guidance::Draft {
+            mode,
+            history_preview: history_preview.is_some(),
+        }
+    };
     composer_chrome::draw_footer(
         frame,
         app,
-        mode,
+        guidance,
         frame_area,
-        scroll_offset,
-        visible_input_rows,
+        scroll_offset..scroll_offset + visible_input_rows,
         total_input_lines,
     );
 
@@ -4710,10 +4837,11 @@ pub(super) fn draw_input(
     let cursor_y = area.y + (cursor_screen_line as u16).min(area.height.saturating_sub(1));
 
     let cursor_offset = if centered {
-        let actual_line_width = lines
-            .get(cursor_screen_line)
-            .map(|l| l.width())
-            .unwrap_or(prompt_len);
+        let actual_line_width = prompt_len
+            + empty_placeholder.map_or_else(
+                || wrapped_segments[cursor_line].display_width,
+                unicode_width::UnicodeWidthStr::width,
+            );
         let center_offset = usize::from(centered_line_offset(
             area.width,
             actual_line_width.min(usize::from(u16::MAX)) as u16,
@@ -4733,18 +4861,15 @@ pub(super) fn draw_input(
     let cursor = Position::new(
         area.x
             .saturating_add(u16::try_from(cursor_offset).unwrap_or(u16::MAX))
-            .min(area.right().saturating_sub(1)),
+            .min(editor_right.saturating_sub(1)),
         cursor_y.min(area.bottom().saturating_sub(1)),
     );
     // Ghost text is a separate paint layer, not part of the editable Line.
     // It must never recenter the draft or change click/copy/caret geometry.
     if let Some(suffix) = history_preview {
-        let preview_width = area
-            .right()
-            .saturating_sub(cursor.x)
-            .saturating_sub(reserved_width as u16);
+        let preview_width = editor_right.saturating_sub(cursor.x);
         frame.render_widget(
-            Paragraph::new(suffix).style(
+            Paragraph::new(suffix.replace('\t', "⇥")).style(
                 Style::default()
                     .fg(dim_color())
                     .add_modifier(Modifier::ITALIC),
@@ -4752,9 +4877,11 @@ pub(super) fn draw_input(
             Rect::new(cursor.x, cursor.y, preview_width, 1),
         );
     }
-    frame.set_cursor_position(cursor);
-    draw_send_mode_indicator(frame, app, area);
-    Some(cursor)
+    draw_send_mode_indicator(frame, columns.indicator, indicator_area);
+    composer_focused.then(|| {
+        frame.set_cursor_position(cursor);
+        cursor
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -5079,7 +5206,7 @@ fn grapheme_offset_for_clicked_column(
 pub(crate) fn input_cursor_pos_from_screen(
     app: &dyn TuiState,
     area: Rect,
-    next_prompt: usize,
+    _next_prompt: usize,
     column: u16,
     row: u16,
 ) -> Option<usize> {
@@ -5100,9 +5227,10 @@ pub(crate) fn input_cursor_pos_from_screen(
     }
 
     let input_text = app.input();
-    let reserved_width = send_mode_reserved_width(app);
-    let prompt_len = input_prompt_len(app, next_prompt);
-    let line_width = (area.width as usize).saturating_sub(prompt_len + reserved_width);
+    let mode = composer_mode(input_text, app.is_remote_mode());
+    let columns = ComposerColumns::new(app, mode, area.width);
+    let prompt_len = columns.prompt.len();
+    let line_width = columns.line_width;
     if line_width == 0 {
         return Some(app.cursor_pos().min(input_text.len()));
     }
@@ -5136,7 +5264,7 @@ pub(crate) fn input_cursor_pos_from_screen(
     let actual_line_width = prompt_len + segment.display_width;
     let text_start_x = if app.centered_mode() {
         let center_offset = usize::from(centered_line_offset(
-            area.width,
+            columns.text_width,
             actual_line_width.min(usize::from(u16::MAX)) as u16,
         ));
         area.x as usize + center_offset + prompt_len
@@ -5196,15 +5324,9 @@ fn wrap_input_text_with_segments(
 ) -> (Vec<Line<'static>>, usize, usize) {
     let (cursor_line, cursor_col) = input_cursor_location(input, cursor_pos, wrapped_segments);
 
-    // Keep the composer actionable without adding vertical chrome. On wide
-    // terminals the placeholder teaches the slash palette and F1 help; on
-    // narrow terminals it falls back to a short prompt that still fits.
-    let empty_placeholder = if input.is_empty() {
-        let placeholder = empty_composer_placeholder(line_width, prompt_char);
-        (!placeholder.is_empty()).then_some(placeholder)
-    } else {
-        None
-    };
+    let empty_placeholder = input
+        .is_empty()
+        .then(|| empty_composer_placeholder(line_width));
 
     let lines = wrapped_segments
         .iter()
@@ -5217,7 +5339,7 @@ fn wrap_input_text_with_segments(
                 prompt_char,
                 caret_color,
                 prompt_len,
-                empty_placeholder.as_deref(),
+                empty_placeholder,
             )
         })
         .collect();
@@ -5234,6 +5356,10 @@ fn input_segment_line(
     prompt_len: usize,
     empty_placeholder: Option<&str>,
 ) -> Line<'static> {
+    // Ratatui drops control characters while painting. Show the tab in the
+    // single cell already counted by layout, while keeping the raw draft for
+    // editing, copying and submission.
+    let text = || segment.text.replace('\t', "⇥");
     if idx == 0 {
         let mut spans = vec![
             Span::styled(
@@ -5250,37 +5376,28 @@ fn input_segment_line(
                     .add_modifier(Modifier::ITALIC),
             ));
         } else {
-            spans.push(Span::raw(segment.text.clone()));
+            spans.push(Span::raw(text()));
         }
         Line::from(spans)
     } else {
-        Line::from(vec![
-            Span::raw(" ".repeat(prompt_len)),
-            Span::raw(segment.text.clone()),
-        ])
+        Line::from(vec![Span::raw(" ".repeat(prompt_len)), Span::raw(text())])
     }
 }
 
-/// Teach the available controls without changing the invitation while busy.
-fn empty_composer_placeholder(max_width: usize, _prompt_char: &str) -> String {
-    let candidates: &[&str] = &[
-        "Ask Alphacode anything · @ files · / commands · F1 help",
-        "Ask Alphacode anything · @ files · / commands",
-        "Ask Alphacode anything · / commands · F1 help",
-        "Ask Alphacode anything · / commands",
-        "Ask Alphacode anything",
+fn empty_composer_placeholder(max_width: usize) -> &'static str {
+    [
+        "Ask a question or describe a task",
+        "Ask or describe a task",
+        "Type a message",
         "Type here",
-    ];
-    candidates
-        .iter()
-        .copied()
-        .find(|candidate| unicode_width::UnicodeWidthStr::width(*candidate) <= max_width)
-        .unwrap_or("")
-        .to_string()
+        "Ask",
+    ]
+    .into_iter()
+    .find(|candidate| candidate.len() <= max_width)
+    .unwrap_or("")
 }
 
-fn send_mode_indicator(app: &dyn TuiState) -> (&'static str, Color) {
-    let mode = composer_mode(app.input(), app.is_remote_mode());
+fn send_mode_indicator(app: &dyn TuiState, mode: ComposerMode) -> (&'static str, Color) {
     if mode.is_shell() {
         ("$", shell_mode_color())
     } else if app.next_prompt_new_session_armed() {
@@ -5302,10 +5419,14 @@ fn send_mode_indicator(app: &dyn TuiState) -> (&'static str, Color) {
     }
 }
 
-fn draw_send_mode_indicator(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
-    if area.width == 0 || area.height == 0 {
+fn draw_send_mode_indicator(
+    frame: &mut Frame,
+    indicator: Option<(&'static str, Color)>,
+    area: Rect,
+) {
+    let Some((icon, color)) = indicator else {
         return;
-    }
+    };
     let indicator_area = Rect {
         x: area.x,
         y: area.y + area.height.saturating_sub(1),
@@ -5313,10 +5434,7 @@ fn draw_send_mode_indicator(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
         height: 1,
     };
 
-    let (icon, color) = send_mode_indicator(app);
-    if !icon.is_empty() {
-        let line = Line::from(Span::styled(icon, Style::default().fg(color)));
-        let paragraph = Paragraph::new(line).alignment(Alignment::Right);
-        frame.render_widget(paragraph, indicator_area);
-    }
+    let line = Line::from(Span::styled(icon, Style::default().fg(color)));
+    let paragraph = Paragraph::new(line).alignment(Alignment::Right);
+    frame.render_widget(paragraph, indicator_area);
 }

@@ -1431,31 +1431,15 @@ pub(super) fn build_updates_box_lines(width: u16, max_lines: usize) -> Vec<Line<
 // Combined entry point
 // ---------------------------------------------------------------------------
 
-/// Keep the wordmark and model identity in the same place for the life of
-/// the conversation. Only available space determines the banner's tier.
-pub(super) fn banner_band_height(width: u16, height: u16, available_rows: u16) -> u16 {
+/// Reserve a stable workspace strip across idle, streaming, and completed turns.
+pub(super) fn workspace_header_height(width: u16, height: u16, available_rows: u16) -> u16 {
     if width < 12 || height < 6 || available_rows == 0 {
         return 0;
     }
-    if height < 12 || available_rows == 1 {
-        return 1;
-    }
-    // Leave fourteen working rows at normal heights. The large wordmark
-    // sits above the same two identity rows and a separator.
-    let art_rows = available_rows
-        .min(height.saturating_sub(14))
-        .saturating_sub(3);
-    banner_wordmark(width, art_rows)
-        .filter(|art| art.len() > 1)
-        .map_or(2, |art| art.len() as u16 + 3)
+    available_rows.min(if height >= 18 { 3 } else if height >= 12 { 2 } else { 1 })
 }
 
-fn build_conversation_header(
-    app: &dyn TuiState,
-    width: usize,
-    height: u16,
-    show_brand: bool,
-) -> Vec<Line<'static>> {
+fn model_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     use unicode_width::UnicodeWidthStr;
 
     let provider = app.provider_name();
@@ -1473,49 +1457,49 @@ fn build_conversation_header(
         .add_modifier(Modifier::BOLD);
     let detail_style = Style::default().fg(BrandTheme::dim_bright());
     let separator = " · ";
-    let mut spans = Vec::new();
-    let mut used = 0;
-    if show_brand {
-        let brand = if width >= 24 {
-            crate::alphacode_brand::DISPLAY_NAME
-        } else {
-            crate::alphacode_brand::MARK
-        };
-        spans.push(Span::styled(
-            brand,
-            Style::default().fg(BrandTheme::accent()).bold(),
-        ));
-        spans.push(Span::styled(separator, Style::default().fg(dim_color())));
-        used = brand.width() + separator.width();
-    }
-    let model_index = spans.len();
+    let brand = if width >= 24 {
+        crate::alphacode_brand::DISPLAY_NAME
+    } else {
+        crate::alphacode_brand::MARK
+    };
+    let mut spans = vec![
+        Span::styled(brand, Style::default().fg(BrandTheme::accent()).bold()),
+        Span::styled(separator, Style::default().fg(dim_color())),
+    ];
+    let mut used = brand.width() + separator.width();
     let model_budget = width.saturating_sub(used);
-    let model_text = truncate_header_text(model, model_budget);
+    let provider_width = if provider.is_empty() || model.eq_ignore_ascii_case(&provider) {
+        0
+    } else {
+        let min_provider = provider.width().min(8);
+        let unclaimed = model_budget.saturating_sub(model.width() + separator.width());
+        let available = if unclaimed >= min_provider {
+            unclaimed
+        } else {
+            model_budget.saturating_sub(model.width().min(24) + separator.width())
+        };
+        let budget = provider.width().min(width / 3).min(available);
+        if budget >= min_provider { budget } else { 0 }
+    };
+    let model_width = if provider_width > 0 {
+        model_budget - provider_width - separator.width()
+    } else {
+        model_budget
+    };
+    let model_text = truncate_header_text(model, model_width);
     used += model_text.width();
     spans.push(Span::styled(model_text, model_style));
-    if !provider.is_empty() && !model.eq_ignore_ascii_case(&provider) {
-        // Leave enough room for a recognizable model name when both identity
-        // fields have long names. A short terminal still shows the model first.
-        let provider_width = provider.width().min(width / 3);
-        if provider_width > 0
-            && model_budget.saturating_sub(provider_width + separator.width()) >= 12
-        {
-            let model_width = model_budget - provider_width - separator.width();
-            used -= spans[model_index].width();
-            spans[model_index] =
-                Span::styled(truncate_header_text(model, model_width), model_style);
-            used += spans[model_index].width();
-            push_if_fits(
-                &mut spans,
-                &mut used,
-                width,
-                format!(
-                    "{separator}{}",
-                    truncate_header_text(&provider, provider_width)
-                ),
-                detail_style,
-            );
-        }
+    if provider_width > 0 {
+        push_if_fits(
+            &mut spans,
+            &mut used,
+            width,
+            format!(
+                "{separator}{}",
+                truncate_header_text(&provider, provider_width)
+            ),
+            detail_style,
+        );
     }
     for label in collect_status_items(app) {
         push_if_fits(
@@ -1530,81 +1514,138 @@ fn build_conversation_header(
             }),
         );
     }
-    let mut lines = vec![Line::from(spans)];
-    if height > 1 {
-        let dir = app.working_dir();
-        let session = app
-            .session_display_name()
-            .or_else(|| app.current_session_id());
-        let session = session.filter(|name| !name.trim().is_empty()).map(|name| {
-            let name = truncate_header_text(&name, width.saturating_sub(8).min(24));
-            format!("Session {name}")
-        });
-        let session = session.filter(|text| {
-            dir.is_none() || width.saturating_sub(text.width() + separator.width()) >= 24
-        });
-        let mut workspace = Vec::new();
-        if let Some(dir) = dir.as_deref() {
-            let budget = width.saturating_sub(
-                session
-                    .as_deref()
-                    .map_or(0, |text| text.width() + separator.width()),
-            );
-            workspace.push(Span::styled(
-                compact_workspace_path(&abbreviate_home(dir), budget),
-                detail_style,
-            ));
-        }
-        if let Some(session) = session {
-            if !workspace.is_empty() {
-                workspace.push(Span::styled(separator, Style::default().fg(dim_color())));
-            }
-            workspace.push(Span::styled(session, detail_style));
-        }
-        lines.push(Line::from(workspace));
-    }
-    lines
+    Line::from(spans)
 }
 
-fn banner_wordmark(width: u16, height: u16) -> Option<&'static [&'static str]> {
-    let fit_width = usize::from(width.saturating_sub(4));
-    crate::alphacode_brand::WORDMARK_LADDER
-        .iter()
-        .copied()
-        .find(|tier| {
-            tier.len() <= usize::from(height)
-                && tier
-                    .iter()
-                    .all(|row| unicode_width::UnicodeWidthStr::width(*row) <= fit_width)
-        })
+fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
+    use unicode_width::UnicodeWidthStr;
+
+    let dir = app.working_dir().filter(|value| !value.trim().is_empty());
+    let session = app
+        .session_display_name()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| app.current_session_id().filter(|value| !value.trim().is_empty()));
+    let detail = Style::default().fg(BrandTheme::dim_bright());
+    let muted = Style::default().fg(muted_text_color());
+    let separator = " · ";
+    let folder_label = if width >= 42 { "Workspace " } else { "" };
+    let session = session.map(|name| truncate_header_text(&format!("Session {name}"), width.min(32)));
+    let session = session.filter(|text| {
+        dir.is_none()
+            || width.saturating_sub(text.width() + separator.width() + folder_label.width()) >= 16
+    });
+    let mut spans = Vec::new();
+    if let Some(dir) = dir {
+        let reserved = folder_label.width()
+            + session.as_deref().map_or(0, |text| text.width() + separator.width());
+        spans.push(Span::styled(folder_label, muted));
+        spans.push(Span::styled(
+            compact_workspace_path(&abbreviate_home(&dir), width.saturating_sub(reserved)),
+            detail,
+        ));
+    }
+    if let Some(session) = session {
+        if !spans.is_empty() {
+            spans.push(Span::styled(separator, muted));
+        }
+        spans.push(Span::styled(session, detail));
+    }
+    Line::from(spans)
 }
 
-/// Render the pinned banner, including model and workspace identity.
-pub(super) fn build_banner_band_lines(
-    app: &dyn TuiState,
-    width: u16,
-    height: u16,
-) -> Vec<Line<'static>> {
-    if width == 0 || height == 0 {
-        return Vec::new();
+fn context_badge(app: &dyn TuiState) -> Option<Span<'static>> {
+    let (used, limit) = (app.current_context_tokens()?, app.context_limit()?);
+    if limit == 0 {
+        return None;
     }
-    if height <= 2 {
-        return build_conversation_header(app, usize::from(width), height, true);
+    let percent = (u128::from(used) * 100 + limit as u128 / 2) / limit as u128;
+    let label = if used as u128 > limit as u128 {
+        "Context >100%".to_string()
+    } else {
+        format!("Context {percent}%")
+    };
+    let color = if percent >= 95 {
+        crate::alphacode_tui_style::theme::error_color()
+    } else if percent >= 80 {
+        BrandTheme::warning()
+    } else {
+        muted_text_color()
+    };
+    Some(Span::styled(label, Style::default().fg(color)))
+}
+
+thread_local! {
+    static LATEST_REPLY_CONTROL: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn clear_workspace_controls() {
+    LATEST_REPLY_CONTROL.set(None);
+}
+
+pub(crate) fn latest_reply_control_at(column: u16, row: u16) -> bool {
+    LATEST_REPLY_CONTROL.get().is_some_and(|area| {
+        (area.x..area.right()).contains(&column) && row == area.y
+    })
+}
+
+pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
+    use ratatui::widgets::Paragraph;
+
+    if area.is_empty() {
+        return;
     }
-    let art_height = height.saturating_sub(3);
-    let art = banner_wordmark(width, art_height).unwrap_or(&[crate::alphacode_brand::DISPLAY_NAME]);
-    let mut lines = BrandTheme::wordmark_lines(art);
-    lines.extend(build_conversation_header(app, usize::from(width), 2, false));
-    lines.push(Line::from(Span::styled(
-        "─".repeat(usize::from(width)),
-        Style::default().fg(border_color()),
-    )));
-    lines
-        .into_iter()
-        .map(|line| {
-            super::box_utils::truncate_line_with_ellipsis_to_width(&line, usize::from(width))
-        })
-        .collect()
+    let pad = u16::from(area.width >= 36);
+    let width = usize::from(area.width - pad * 2);
+    let paused = app.auto_scroll_paused() && !app.swarm_panel_full_page();
+    let badge = if paused && width >= 25 {
+        Some(Span::styled(
+            if width >= 55 { " ↓ Latest · Ctrl+End " } else { " ↓ Latest " },
+            Style::default().fg(BrandTheme::accent()).bold().reversed(),
+        ))
+    } else if width >= 66 {
+        context_badge(app)
+    } else {
+        None
+    };
+    let badge_width = badge.as_ref().map_or(0, |span| span.width());
+    let left_width = if badge_width > 0 { width - badge_width - 2 } else { width };
+    let mut identity = model_identity(app, left_width);
+    if let Some(badge) = badge {
+        identity.spans.push(Span::raw(" ".repeat(width - identity.width() - badge_width)));
+        identity.spans.push(badge);
+        if paused {
+            LATEST_REPLY_CONTROL.set(Some(Rect::new(
+                area.right() - pad - badge_width as u16,
+                area.y,
+                badge_width as u16,
+                1,
+            )));
+        }
+    }
+    let mut lines = vec![identity];
+    if area.height >= 2 {
+        lines.push(workspace_identity(app, width));
+    }
+    if pad > 0 {
+        for line in &mut lines {
+            line.spans.insert(0, Span::raw(" "));
+        }
+    }
+    let identity_rows = lines.len() as u16;
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(super::user_bg())),
+        Rect { height: identity_rows, ..area },
+    );
+    if area.height > identity_rows {
+        let divider = Line::from(Span::styled(
+            "─".repeat(usize::from(area.width)),
+            Style::default().fg(border_color()),
+        ));
+        frame.render_widget(
+            Paragraph::new(divider),
+            Rect::new(area.x, area.y + identity_rows, area.width, 1),
+        );
+    }
 }
 
 /// Build both header sections from one authentication snapshot. Credential
@@ -1644,36 +1685,16 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Arc;
 
-    /// The pinned banner band shows full art when there is enough working space,
-    /// never vanishes on a usable terminal, and never exceeds the wordmark art
-    /// height (so it cannot leave a blank gap).
     #[test]
-    fn banner_band_shows_full_art_on_a_normal_terminal_and_preserves_work_space() {
-        // Tall and normal terminals keep complete art without an empty band.
-        assert_eq!(banner_band_height(100, 48, 40), 9);
-        assert_eq!(banner_band_height(100, 24, 16), 9);
-        assert_eq!(banner_band_height(100, 32, 24), 9);
-        assert!(banner_band_height(80, 24, 16) <= 24 - 14);
-
-        assert_eq!(banner_band_height(100, 8, 2), 1);
-        assert_eq!(banner_band_height(40, 12, 2), 2);
-        assert_eq!(banner_band_height(40, 12, 1), 1);
-        assert_eq!(banner_band_height(40, 12, 0), 0);
-        assert_eq!(banner_band_height(100, 5, 1), 0);
-        assert_eq!(banner_band_height(6, 40, 30), 0);
-    }
-
-    #[test]
-    fn banner_selects_complete_art_for_the_available_height() {
-        for height in 12..=60 {
-            let band = banner_band_height(100, height, height.saturating_sub(7));
-            assert!(band <= height.saturating_sub(14).max(2));
-            if band > 2 {
-                let art = banner_wordmark(100, band - 3).expect("wordmark fits");
-                assert_eq!(art.len() + 3, usize::from(band));
-                assert!(art.len() > 1);
-            }
-        }
+    fn workspace_header_keeps_three_rows_or_yields_to_short_terminals() {
+        assert_eq!(workspace_header_height(100, 48, 40), 3);
+        assert_eq!(workspace_header_height(100, 24, 16), 3);
+        assert_eq!(workspace_header_height(100, 8, 2), 1);
+        assert_eq!(workspace_header_height(40, 12, 2), 2);
+        assert_eq!(workspace_header_height(40, 24, 1), 1);
+        assert_eq!(workspace_header_height(40, 24, 0), 0);
+        assert_eq!(workspace_header_height(100, 5, 1), 0);
+        assert_eq!(workspace_header_height(6, 40, 30), 0);
     }
 
     #[test]

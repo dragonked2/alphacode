@@ -1,7 +1,12 @@
 //! Buffer-level regressions for the modern composer and floating input menus.
 
 use super::*;
-use ratatui::{Terminal, backend::TestBackend, layout::Position, style::Color};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    layout::Position,
+    style::{Color, Modifier},
+};
 
 fn draw_composer(
     state: &TestState,
@@ -93,6 +98,73 @@ fn centered_history_ghost_text_does_not_move_the_caret() {
         rows(&terminal).iter().any(|row| row.contains("git status")),
         "ghost completion should remain visible without joining editable geometry"
     );
+    assert!(rows(&terminal).iter().any(|row| row.contains("Tab accept")));
+}
+
+#[test]
+fn composer_reserves_an_insertion_cell_when_a_wide_grapheme_fills_the_row() {
+    let input = "aaaaaa界";
+    let state = TestState {
+        input: input.to_owned(),
+        cursor_pos: input.len(),
+        ..Default::default()
+    };
+    let (terminal, cursor) = draw_composer(&state, 12, 4);
+    let cursor = cursor.expect("composer caret");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(cursor.x - 2, cursor.y)].symbol(), "界");
+    assert_eq!(buffer[(cursor.x, cursor.y)].symbol(), " ");
+    assert_eq!(
+        input_ui::input_cursor_pos_from_screen(
+            &state,
+            Rect::new(0, 0, 12, 4),
+            1,
+            cursor.x,
+            cursor.y
+        ),
+        Some(input.len())
+    );
+}
+
+#[test]
+fn centered_shell_caret_stays_clear_of_the_mode_indicator() {
+    let input = "!echo x";
+    let state = TestState {
+        input: input.to_owned(),
+        cursor_pos: input.len(),
+        centered_mode: true,
+        ..Default::default()
+    };
+    let (terminal, cursor) = draw_composer(&state, 14, 3);
+    let cursor = cursor.expect("composer caret");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(cursor.x - 1, cursor.y)].symbol(), "x");
+    assert_eq!(buffer[(cursor.x, cursor.y)].symbol(), " ");
+    assert_eq!(buffer[(12, cursor.y)].symbol(), "$");
+}
+
+#[test]
+fn composer_tabs_share_one_cell_in_drawing_and_hit_testing() {
+    let state = TestState {
+        input: "a\t界".to_owned(),
+        cursor_pos: 2,
+        ..Default::default()
+    };
+    let (terminal, cursor) = draw_composer(&state, 20, 3);
+    let cursor = cursor.expect("composer caret");
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(cursor.x - 1, cursor.y)].symbol(), "⇥");
+    assert_eq!(buffer[(cursor.x, cursor.y)].symbol(), "界");
+    assert_eq!(
+        input_ui::input_cursor_pos_from_screen(
+            &state,
+            Rect::new(0, 0, 20, 3),
+            1,
+            cursor.x,
+            cursor.y
+        ),
+        Some(2)
+    );
 }
 
 #[test]
@@ -164,4 +236,56 @@ fn history_menu_clamps_selection_and_sanitizes_multiline_text() {
     assert!(rendered.contains("fix parser"));
     assert!(rendered.contains("second prompt"));
     assert!(rendered.contains("▸ selected prompt"));
+}
+
+#[test]
+fn narrow_history_menu_keeps_the_end_of_the_query_visible_at_the_caret() {
+    let state = TestState {
+        history_search: Some(crate::alphacode_tui::tui::PromptHistorySearchView {
+            query: "prefix-1234567890123456世界".to_owned(),
+            matches: vec!["recent prompt".to_owned()],
+            selected: 0,
+        }),
+        ..Default::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(18, 6)).unwrap();
+    terminal
+        .draw(|frame| {
+            input_ui::draw_prompt_history_search_overlay(frame, &state, Rect::new(0, 3, 18, 3));
+        })
+        .unwrap();
+    let cursor = terminal.get_cursor_position().unwrap();
+    let rendered = rows(&terminal);
+    assert!(
+        rendered[usize::from(cursor.y)].contains("世 界 "),
+        "{rendered:?}"
+    );
+    assert!(rendered.iter().any(|row| row.contains("▸ recent prompt")));
+    assert_eq!(
+        terminal.backend().buffer()[(cursor.x, cursor.y)].symbol(),
+        " "
+    );
+}
+
+#[test]
+fn history_menu_highlights_a_file_match_after_a_long_prefix() {
+    let state = TestState {
+        history_search: Some(crate::alphacode_tui::tui::PromptHistorySearchView {
+            query: "prompt_history".to_owned(),
+            matches: vec![format!("{} src/app/prompt_history.rs", "context ".repeat(10))],
+            selected: 0,
+        }),
+        ..Default::default()
+    };
+    let mut terminal = Terminal::new(TestBackend::new(44, 10)).unwrap();
+    terminal.draw(|frame| {
+        input_ui::draw_prompt_history_search_overlay(frame, &state, Rect::new(0, 7, 44, 3));
+    }).unwrap();
+    let rendered = rows(&terminal);
+    let y = rendered.iter()
+        .position(|row| row.contains('▸') && row.contains("prompt_history"))
+        .expect("visible file hit");
+    let buffer = terminal.backend().buffer();
+    assert!((0..44).any(|x| buffer[(x, y as u16)].modifier.contains(Modifier::UNDERLINED)));
+    assert!(rendered.iter().any(|row| row.contains("1/1")));
 }

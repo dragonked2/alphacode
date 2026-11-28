@@ -24,6 +24,36 @@ fn an_at_mention_offers_file_paths() {
     );
 }
 
+#[test]
+fn escape_dismisses_the_file_palette_and_preserves_the_draft() {
+    let mut app = create_test_app();
+    let draft = "please review @Cargo";
+    app.input = draft.to_owned();
+    app.cursor_pos = draft.len();
+    assert!(!app.command_suggestions().is_empty());
+
+    assert!(app.handle_command_suggestion_key(KeyCode::Esc, KeyModifiers::empty()));
+    assert_eq!(app.input, draft);
+    assert_eq!(app.cursor_pos, draft.len());
+    assert!(app.command_suggestions().is_empty());
+
+    app.input.push('.');
+    app.cursor_pos = app.input.len();
+    assert!(!app.command_suggestions().is_empty());
+}
+
+#[test]
+fn a_draft_ending_in_a_file_mention_only_suggests_paths_at_the_caret() {
+    let mut app = create_test_app();
+    app.input = "please review @Cargo".to_owned();
+    app.cursor_pos = app.input.len();
+    assert!(!app.command_suggestions().is_empty());
+
+    app.cursor_pos = 0;
+    app.advance_command_suggestions_epoch();
+    assert!(app.command_suggestions().is_empty());
+}
+
 /// Accepting a path replaces the mention token and nothing else.
 #[test]
 fn accepting_a_path_replaces_only_the_mention_token() {

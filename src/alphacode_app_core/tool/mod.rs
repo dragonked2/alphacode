@@ -2008,6 +2008,35 @@ impl Registry {
             Self::tool_lifecycle_fields("start", name, resolved_name, &input, &ctx),
         );
 
+        crate::engagement_runtime::authorize_guarded_call(
+            &ctx.session_id,
+            &ctx.tool_call_id,
+            resolved_name,
+            &input,
+        )?;
+
+        if resolved_name == "httpflow"
+            && crate::engagement_runtime::read(&ctx.session_id)?
+                .is_some_and(|state| state.session_guard.is_some())
+            && let Some(url) = input
+                .get("url")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|url| url::Url::parse(url).ok())
+            && let Some(host) = url.host_str()
+        {
+            static HOST_RATE: std::sync::LazyLock<
+                crate::alphacode_security_core::probe_runtime::HostRateLimiter,
+            > = std::sync::LazyLock::new(|| {
+                crate::alphacode_security_core::probe_runtime::HostRateLimiter::new(1)
+                    .expect("positive host rate")
+            });
+            HOST_RATE.wait(host).await.map_err(anyhow::Error::msg)?;
+        }
+
+        if resolved_name == "httpflow" {
+            crate::engagement_runtime::reserve_setup(&ctx.session_id, &ctx.tool_call_id, &input)?;
+        }
+
         let engagement_reserved =
             crate::engagement_runtime::reserve(&ctx.session_id, &ctx.tool_call_id, resolved_name)?;
         let started_at = std::time::Instant::now();

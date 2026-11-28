@@ -690,6 +690,11 @@ struct CommandSuggestionsCache {
     suggestions: Vec<(String, &'static str)>,
 }
 
+enum DismissedComposerSuggestion {
+    Command(String),
+    Mention(crate::alphacode_tui::tui::app::path_suggest::MentionToken),
+}
+
 /// Non-input state that [`App::command_suggestions`] branches on before it
 /// ever consults the input buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1767,13 +1772,13 @@ pub struct App {
     tab_completion_state: Option<(String, usize)>,
     // Selected row in the visible command suggestion list.
     command_suggestion_selected: usize,
-    /// Slash token the user dismissed the command palette for.
+    /// Composer token whose suggestions the user dismissed.
     ///
     /// `Esc` on an open palette closes the popup and leaves the draft alone;
     /// a second `Esc` clears the draft as usual. The dismissal is scoped to
-    /// the token that was open, so typing a *different* command reopens the
+    /// the token that was open, so editing to a different token reopens the
     /// palette immediately.
-    dismissed_slash_prefix: Option<String>,
+    dismissed_suggestion: Option<DismissedComposerSuggestion>,
     /// The `@`-mention the current suggestion list was built from.
     ///
     /// Accepting a path replaces *that* token. Re-deriving the token from the
@@ -1958,6 +1963,27 @@ impl Provider for InertRuntimeProvider {
 impl App {
     const AUTO_RETRY_BASE_DELAY_SECS: u64 = 2;
     const AUTO_RETRY_MAX_ATTEMPTS: u8 = 3;
+    /// In-turn retries when the provider reports itself busy/overloaded.
+    /// Four attempts spans roughly a minute of backoff, which covers the
+    /// saturation windows free and shared routes actually have; past that the
+    /// condition is not a blip and the user should choose a route.
+    const PROVIDER_BUSY_MAX_RETRIES: u8 = 4;
+    /// Exponential backoff for a busy provider, honoring a `retry-after`
+    /// hint when the provider supplied one. The cap keeps an upstream that
+    /// reports an hour-long cooldown from parking the turn silently.
+    pub(super) fn provider_busy_backoff(
+        attempt: u8,
+        retry_after_secs: Option<u64>,
+    ) -> std::time::Duration {
+        const MAX_WAIT_SECS: u64 = 60;
+        let secs = match retry_after_secs.filter(|secs| *secs > 0) {
+            Some(hint) => hint,
+            None => 2u64
+                .saturating_pow(u32::from(attempt.saturating_sub(1)))
+                .max(1),
+        };
+        std::time::Duration::from_secs(secs.min(MAX_WAIT_SECS))
+    }
     /// Budget for completion-confidence gate nudges per auto-poke cycle.
     /// Observed live: a session that stopped updating its todos was re-nudged
     /// with the same hidden continuation every ~5 seconds indefinitely, one

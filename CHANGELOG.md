@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.1.23] - 2026-11-27
 
+- Auth availability snapshots are generation-bound, preventing a slow pre-login
+  probe from republishing stale provider state after credential invalidation.
+
+- Completed the guarded live investigation path: typed two-session provisioning,
+  actual canary/self-test execution, bounded cookie-session refresh with optional SHA-1 TOTP, invalid
+  measurement exclusion, ranked top-twelve dispatch, phase exit artifacts and
+  time caps, host pacing, durable control classification, seven-gate finding
+  finalization, independent chain verification and gap-first report generation.
+  DNS JSONL observations and fetched JavaScript feed the durable discovery view.
+
+- Wired the shared probe pool into task dispatch: potentially mutating tasks
+  serialize per target and do not automatically retry. Checkpoints preserve
+  control verdicts and coverage plans; report generation writes the gap audit
+  first and rejects contradictory evidence.
+
 ### Fixed
 
 - Canary checks now surround execution of the probe callback. Informational

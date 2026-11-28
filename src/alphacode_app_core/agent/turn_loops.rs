@@ -96,6 +96,7 @@ impl Agent {
         let mut context_limit_retries = 0u32;
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
+        let mut announced_tool_continuations = 0u32;
         let mut security_report_corrections = 0u32;
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
@@ -1235,6 +1236,19 @@ impl Agent {
                     stop_reason.as_deref(),
                     &mut incomplete_continuations,
                 )? {
+                    continue;
+                }
+                // A reply that says "Let me run X" and then stops has told the
+                // user what it is about to do and done nothing. The turn is
+                // over, so no tool can arrive later; ask for the call it
+                // described instead of ending on a promise.
+                if !visible_text_is_empty
+                    && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && self.maybe_continue_announced_tool_call(
+                        &text_content,
+                        &mut announced_tool_continuations,
+                    )?
+                {
                     continue;
                 }
                 // A model-side refusal stop does not have to dead-end the turn.

@@ -2,15 +2,14 @@
 use super::{ComposerMode, TuiState};
 use crate::alphacode_tui::tui::brand_ux::BrandTheme;
 use ratatui::{prelude::*, widgets::Paragraph};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 fn primary_action(mode: ComposerMode, new_session: bool, processing: bool) -> &'static str {
     // Explicit command/shell modes consume Enter before normal chat routing.
-    if mode.is_shell() {
+    if mode.is_shell() || mode == ComposerMode::SlashCommand {
         "run"
-    } else if mode == ComposerMode::SlashCommand {
-        "choose"
     } else if new_session {
         "new chat"
     } else if processing {
@@ -22,9 +21,49 @@ fn primary_action(mode: ComposerMode, new_session: bool, processing: bool) -> &'
     }
 }
 
-fn actions(mode: ComposerMode, app: &dyn TuiState) -> Vec<(&'static str, &'static str)> {
-    if app.diff_pane_focus() || app.diagram_focus() {
-        return vec![("Up/Down", "scroll"), ("Esc", "back"), ("F1", "help")];
+pub(super) enum Guidance {
+    Draft {
+        mode: ComposerMode,
+        history_preview: bool,
+    },
+    Suggestions(&'static str),
+    History,
+    SidePane,
+}
+
+fn actions(guidance: Guidance, app: &dyn TuiState) -> Vec<(&'static str, &'static str)> {
+    let (mode, history_preview) = match guidance {
+        Guidance::History => {
+            return vec![("Enter", "insert"), ("Esc", "close"), ("↑↓", "select")];
+        }
+        Guidance::SidePane => {
+            return vec![("Up/Down", "scroll"), ("Esc", "back"), ("F1", "help")];
+        }
+        Guidance::Suggestions(enter) => {
+            return vec![
+                ("Enter", enter),
+                ("Esc", "close"),
+                ("↑↓", "select"),
+                ("Tab", "complete"),
+            ];
+        }
+        Guidance::Draft {
+            mode,
+            history_preview,
+        } => (mode, history_preview),
+    };
+    if app.input().is_empty() {
+        let mut actions = Vec::new();
+        if app.is_processing() {
+            actions.push(("Esc", "stop"));
+        }
+        actions.extend([
+            ("/", "commands"),
+            ("@", "files"),
+            ("F1", "help"),
+            ("Ctrl+R", "history"),
+        ]);
+        return actions;
     }
     let primary = primary_action(
         mode,
@@ -35,11 +74,10 @@ fn actions(mode: ComposerMode, app: &dyn TuiState) -> Vec<(&'static str, &'stati
     if app.is_processing() {
         actions.push(("Esc", "stop"));
     }
-    actions.push(("F1", "help"));
-    if app.input().is_empty() && !mode.is_shell() {
-        actions.push(("/", "commands"));
-        actions.push(("@", "files"));
+    if history_preview {
+        actions.push(("Tab", "accept"));
     }
+    actions.push(("F1", "help"));
     actions.push(("Alt+Enter", "newline"));
     actions.push(("Ctrl+R", "history"));
     // One newline affordance, not three. Shift+Enter (kitty keyboard
@@ -52,13 +90,13 @@ fn actions(mode: ComposerMode, app: &dyn TuiState) -> Vec<(&'static str, &'stati
 }
 
 fn action_line(actions: &[(&str, &str)], width: usize) -> Line<'static> {
-    if let [("Enter", label), ("Esc", "stop"), ..] = actions
-        && width < "Enter  · Esc stop".width() + label.width()
+    if let [("Enter", label), ("Esc", escape), ..] = actions
+        && width < "Enter  · Esc ".width() + label.width() + escape.width()
     {
-        if width >= "↵  · Esc stop".width() + label.width() {
-            return action_line(&[("↵", label), ("Esc", "stop")], width);
+        if width >= "↵  · Esc ".width() + label.width() + escape.width() {
+            return action_line(&[("↵", label), ("Esc", escape)], width);
         }
-        return action_line(&[("Esc", "stop")], width);
+        return action_line(&[("Esc", escape)], width);
     }
     let mut spans = Vec::new();
     let mut used = 0;
@@ -111,10 +149,9 @@ fn action_line(actions: &[(&str, &str)], width: usize) -> Line<'static> {
 pub(super) fn draw_footer(
     frame: &mut Frame,
     app: &dyn TuiState,
-    mode: ComposerMode,
+    guidance: Guidance,
     area: Rect,
-    first_row: usize,
-    visible_rows: usize,
+    visible_rows: Range<usize>,
     total_rows: usize,
 ) {
     if area.height < 3 || area.width < 11 {
@@ -124,11 +161,13 @@ pub(super) fn draw_footer(
     // reclaimed cells leave room for the full stop action.
     let gutter = if area.width < 24 { 1 } else { 3 };
     let width = usize::from(area.width - 2 * gutter);
-    let position = if total_rows > visible_rows && visible_rows > 0 {
+    let position = if !matches!(guidance, Guidance::Draft { .. }) {
+        String::new()
+    } else if total_rows > visible_rows.len() && !visible_rows.is_empty() {
         format!(
             " {}-{}/{} ",
-            first_row + 1,
-            (first_row + visible_rows).min(total_rows),
+            visible_rows.start + 1,
+            visible_rows.end.min(total_rows),
             total_rows
         )
     } else if total_rows > 1 {
@@ -148,7 +187,7 @@ pub(super) fn draw_footer(
     let position_width = position.width();
     // Reserve the actual primary shortcut plus the gutter. A fixed reserve
     // could hide "Enter send now" behind line/column metadata on narrow frames.
-    let actions = actions(mode, app);
+    let actions = actions(guidance, app);
     let primary_width = actions
         .first()
         .map(|(key, label)| key.width() + label.width() + 1)
@@ -191,7 +230,7 @@ mod tests {
         assert_eq!(primary_action(ComposerMode::Chat, true, true), "new chat");
         assert_eq!(
             primary_action(ComposerMode::SlashCommand, true, true),
-            "choose"
+            "run"
         );
         assert_eq!(primary_action(ComposerMode::ShellRemote, true, true), "run");
     }

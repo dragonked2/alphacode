@@ -254,11 +254,26 @@ fn help_start_view_teaches_real_actions_and_omits_retired_send_modes() {
     assert!(text.contains("Choose a model: /model"));
     assert!(text.contains("Shift+Enter adds a line"));
     assert!(text.contains("Ctrl+F search"));
+    assert!(text.contains("1–25/"));
     save_help_review_buffer("help-start", &buffer);
     let rows = rendered_help_rows().join("\n");
+    assert!(rows.find("Navigation").unwrap() < rows.find("More commands").unwrap());
     assert!(!rows.contains("Toggle queue mode"));
     assert!(!rows.contains("opposite send mode"));
     assert!(rows.contains("Move to start of input"));
+}
+
+#[test]
+fn help_keeps_the_active_query_visible_in_a_three_row_terminal() {
+    let state = TestState {
+        help_query: "model".into(),
+        help_search_editing: true,
+        ..Default::default()
+    };
+    let buffer = help_review_buffer(22, 3, &state, 0);
+    let text = help_review_text(&buffer);
+    assert!(text.contains("Search: model"), "{text}");
+    assert!(text.contains("Esc clear"), "{text}");
 }
 
 #[test]

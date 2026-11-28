@@ -1,4 +1,35 @@
 #[test]
+fn ctrl_end_resumes_tail_follow_and_keeps_the_draft_in_every_mode() {
+    let _render_lock = scroll_render_test_lock();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::alphacode_tui::tui::backend::RemoteConnection::dummy();
+    let mut app = create_test_app();
+    app.input = "first line\nsecond line".into();
+    app.cursor_pos = 2;
+    for mode in 0..3 {
+        app.is_remote = mode != 0;
+        app.scroll_offset = 14;
+        app.auto_scroll_paused = true;
+        app.mouse_scroll_target = Some(MouseScrollTarget::Chat);
+        app.mouse_scroll_queue = -3;
+
+        match mode {
+            0 => app.handle_key(KeyCode::End, KeyModifiers::CONTROL),
+            1 => rt.block_on(app.handle_remote_key(KeyCode::End, KeyModifiers::CONTROL, &mut remote)),
+            _ => remote::handle_disconnected_key(&mut app, KeyCode::End, KeyModifiers::CONTROL),
+        }
+        .unwrap();
+
+        assert!(!app.auto_scroll_paused, "mode {mode}");
+        assert_eq!(app.scroll_offset, 0, "mode {mode}");
+        assert_eq!(app.mouse_scroll_queue, 0, "mode {mode}");
+        assert_eq!(app.input, "first line\nsecond line", "mode {mode}");
+        assert_eq!(app.cursor_pos, 2, "mode {mode}");
+    }
+}
+
+#[test]
 fn test_scroll_ctrl_k_j_offset() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(100, 30, 1, 20);

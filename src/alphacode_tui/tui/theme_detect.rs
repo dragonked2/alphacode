@@ -66,21 +66,17 @@ pub fn init_theme_mode() -> ThemeMode {
     mode
 }
 
-/// Resolve the theme while resuming an already-active TUI after an `exec` handoff.
+/// Resolve the theme while resuming a TUI after an `exec` handoff.
 ///
-/// The inherited terminal is already in raw mode and may already have a crossterm
-/// event reader attached. Sending a fresh OSC 11 query in that state can leave the
-/// terminal's color response in stdin, where it is decoded as ordinary composer
-/// input. Prefer the theme captured by the previous process and otherwise resolve
-/// configuration without querying the terminal.
+/// Prefer the previous process's theme and avoid a fresh OSC 11 query. On an
+/// inherited raw-mode terminal its response can be decoded as composer input.
 pub fn init_theme_mode_for_resume(inherited_theme: Option<&str>) -> ThemeMode {
     let inherited_theme = inherited_theme.and_then(|value| match value {
         "dark" => Some(ThemeMode::Dark),
         "light" => Some(ThemeMode::Light),
         _ => None,
     });
-    // A prewarm may already have queried the terminal; prefer its answer over a
-    // second query, but never start one on an inherited raw-mode terminal.
+    // A prewarm may already have queried the terminal.
     let prewarmed = take_prewarmed_theme_mode();
     let mode = *DETECTED.get_or_init(|| {
         inherited_theme

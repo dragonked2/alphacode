@@ -9,21 +9,14 @@ const TODOS_COMPACT_MIN_BAR: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InfoPageKind {
-    CompactOnly,
+    Summary,
     TodosExpanded,
     MemoryExpanded,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct InfoPage {
-    pub kind: InfoPageKind,
-    pub height: u16,
-}
-
 pub(crate) struct PageLayout {
-    pub pages: Vec<InfoPage>,
+    pub pages: Vec<InfoPageKind>,
     pub max_page_height: u16,
-    pub show_dots: bool,
 }
 
 pub(crate) fn compute_page_layout(
@@ -33,110 +26,31 @@ pub(crate) fn compute_page_layout(
 ) -> PageLayout {
     let compact_height =
         compact_overview_height(data, inner_width, compact_todos_width(inner_width));
-    if compact_height == 0 {
+    if compact_height == 0 || inner_height == 0 {
         return PageLayout {
             pages: Vec::new(),
             max_page_height: 0,
-            show_dots: false,
         };
     }
 
-    // Always keep the compact Session card useful in a small margin pocket.
-    // The renderer prioritizes the model and combined context/usage/memory row,
-    // then clips lower-priority details when the pocket is short.
-    if compact_height > inner_height {
-        return PageLayout {
-            pages: vec![InfoPage {
-                kind: InfoPageKind::CompactOnly,
-                height: inner_height,
-            }],
-            max_page_height: inner_height,
-            show_dots: false,
-        };
-    }
-
-    let mut candidates: Vec<InfoPage> = Vec::new();
-    let todos_compact = compact_todos_height(data, compact_todos_width(inner_width));
-
-    let todos_expanded = expanded_todos_height(data);
-    if todos_expanded > 0 {
-        candidates.push(InfoPage {
-            kind: InfoPageKind::TodosExpanded,
-            height: compact_height - todos_compact + todos_expanded,
-        });
-    }
-
-    let memory_expanded = expanded_memory_height(data);
-    if memory_expanded > 0 {
-        let telemetry_compact = compact_telemetry_height(data, true);
-        let telemetry_without_memory = compact_telemetry_height(data, false);
-        candidates.push(InfoPage {
-            kind: InfoPageKind::MemoryExpanded,
-            height: compact_height - telemetry_compact + telemetry_without_memory + memory_expanded,
-        });
-    }
-
-    let mut pages: Vec<InfoPage> = candidates
-        .into_iter()
-        .filter(|page| page.height <= inner_height)
-        .collect();
-
-    if pages.is_empty() {
-        if compact_height <= inner_height {
-            pages.push(InfoPage {
-                kind: InfoPageKind::CompactOnly,
-                height: compact_height,
-            });
-        } else {
-            return PageLayout {
-                pages,
-                max_page_height: 0,
-                show_dots: false,
-            };
-        }
-    }
-
-    // Multiple pages become an auto-rotating set with a dot indicator, and the
-    // dots cost a row. A page that exactly fills the pocket therefore cannot
-    // carry dots: the dots would push it one row past the bottom, so that page
-    // is shown alone (no rotation) rather than dropped. The previous strict
-    // `height < inner_height` filter discarded exactly-fitting pages and let the
-    // surviving single page keep its (now pointless) rotation, which both
-    // silently removed access to the expanded Todos/Memory page and could leave
-    // a stray `○` marker next to a lone page.
-    let mut show_dots = false;
-    if pages.len() > 1 {
-        let room_for_dots: Vec<InfoPage> = pages
-            .iter()
-            .copied()
-            .filter(|page| page.height < inner_height)
-            .collect();
-        match room_for_dots.len() {
-            // At least two pages fit with room for the indicator: rotate.
-            n if n > 1 => {
-                pages = room_for_dots;
-                show_dots = true;
+    // Detail tabs have their own contents and can fit in a shorter panel than
+    // a copy of the summary plus details. Size the card once for all its tabs.
+    let mut pages = vec![InfoPageKind::Summary];
+    let mut max_page_height = compact_height;
+    if inner_height >= 2 && inner_width >= 26 {
+        for (kind, height) in [
+            (InfoPageKind::TodosExpanded, expanded_todos_height(data)),
+            (InfoPageKind::MemoryExpanded, expanded_memory_height(data)),
+        ] {
+            if height > 0 {
+                pages.push(kind);
+                max_page_height = max_page_height.max(height);
             }
-            // Exactly one page has dot room. Showing it alone would hide the
-            // others, so keep the full set and let the tallest page define the
-            // height (the pocket simply clips during rotation).
-            1 => {}
-            // Nothing has dot room: all pages need the extra row, so keep the
-            // full set and drop the indicator.
-            _ => {}
         }
     }
-
-    let max_page_height = pages
-        .iter()
-        .map(|page| page.height + u16::from(show_dots))
-        .max()
-        .unwrap_or(0);
-
     PageLayout {
         pages,
-        max_page_height,
-        show_dots,
+        max_page_height: max_page_height.min(inner_height),
     }
 }
 
@@ -171,19 +85,13 @@ fn compact_model_height(data: &InfoWidgetData, inner_width: usize) -> u16 {
     u16::from(data.model.is_some()) + session_identity_height(data, inner_width)
 }
 
-fn compact_telemetry_height(data: &InfoWidgetData, include_memory: bool) -> u16 {
-    let has_context = data.context_info_stale
-        || data
-            .context_info
-            .as_ref()
-            .is_some_and(|info| info.total_chars > 0)
-        || data.observed_context_tokens.is_some();
+fn compact_telemetry_height(data: &InfoWidgetData) -> u16 {
+    let has_context = data.has_data_for(super::info_widget::WidgetKind::ContextUsage);
     let has_usage = data.usage_info.as_ref().is_some_and(|info| info.available);
-    let has_memory = include_memory
-        && data
-            .memory_info
-            .as_ref()
-            .is_some_and(|info| info.should_render());
+    let has_memory = data
+        .memory_info
+        .as_ref()
+        .is_some_and(|info| info.should_render());
     u16::from(has_context || has_usage || has_memory)
 }
 
@@ -213,7 +121,7 @@ fn compact_git_height(data: &InfoWidgetData) -> u16 {
 
 fn compact_overview_height(data: &InfoWidgetData, inner_width: usize, todos_width: u16) -> u16 {
     compact_model_height(data, inner_width)
-        + compact_telemetry_height(data, true)
+        + compact_telemetry_height(data)
         + compact_todos_height(data, todos_width)
         + compact_background_height(data)
         + compact_compaction_height(data)
@@ -233,13 +141,15 @@ fn expanded_todos_height(data: &InfoWidgetData) -> u16 {
         return 0;
     }
 
-    let available_lines = MAX_TODO_LINES.saturating_sub(1);
-    let todo_lines = data.todos.len().min(available_lines);
-    let mut height = 1 + u16::try_from(todo_lines).unwrap_or(u16::MAX);
-    if data.todos.len() > available_lines {
-        height += 1;
-    }
-    height
+    let item_height = data.todos.len().min(MAX_TODO_LINES);
+    let groups: std::collections::HashSet<_> =
+        data.todos.iter().filter_map(|todo| todo.group.as_deref()).collect();
+    let group_height = if groups.is_empty() {
+        0
+    } else {
+        groups.len() + usize::from(data.todos.iter().any(|todo| todo.group.is_none()))
+    };
+    (1 + item_height + group_height).min(MAX_TODO_LINES) as u16
 }
 
 fn expanded_memory_height(data: &InfoWidgetData) -> u16 {
@@ -283,8 +193,7 @@ mod tests {
         let layout = compute_page_layout(&data, 40, 8);
 
         assert_eq!(layout.pages.len(), 1);
-        assert_eq!(layout.pages[0].kind, InfoPageKind::CompactOnly);
-        assert!(!layout.show_dots);
+        assert_eq!(layout.pages[0], InfoPageKind::Summary);
     }
 
     #[test]
@@ -313,22 +222,16 @@ mod tests {
             ..Default::default()
         };
 
-        let layout = compute_page_layout(&data, 40, 8);
-
-        assert!(layout.pages.len() >= 2);
-        assert!(layout.show_dots);
+        let layout = compute_page_layout(&data, 40, 3);
         assert!(
-            layout
-                .pages
-                .iter()
-                .any(|page| page.kind == InfoPageKind::TodosExpanded)
+            layout.pages
+                == [
+                    InfoPageKind::Summary,
+                    InfoPageKind::TodosExpanded,
+                    InfoPageKind::MemoryExpanded,
+                ]
         );
-        assert!(
-            layout
-                .pages
-                .iter()
-                .any(|page| page.kind == InfoPageKind::MemoryExpanded)
-        );
+        assert_eq!(layout.max_page_height, 3);
     }
 
     #[test]
@@ -373,10 +276,10 @@ mod tests {
             ..Default::default()
         };
 
-        let layout = compute_page_layout(&data, 40, 2);
+        let layout = compute_page_layout(&data, 22, 2);
 
         assert_eq!(layout.pages.len(), 1);
-        assert_eq!(layout.pages[0].kind, InfoPageKind::CompactOnly);
+        assert_eq!(layout.pages[0], InfoPageKind::Summary);
         assert_eq!(layout.max_page_height, 2);
     }
 }

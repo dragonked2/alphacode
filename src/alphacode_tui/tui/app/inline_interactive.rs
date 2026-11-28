@@ -3869,8 +3869,13 @@ impl App {
             }
             KeyCode::Backspace => {
                 if let Some(ref mut picker) = self.inline_interactive_state
-                    && picker.filter.pop().is_some()
+                    && !picker.filter.is_empty()
                 {
+                    let end = crate::alphacode_tui::tui::core::prev_grapheme_boundary(
+                        &picker.filter,
+                        picker.filter.len(),
+                    );
+                    picker.filter.truncate(end);
                     Self::apply_inline_interactive_filter(picker);
                 }
             }

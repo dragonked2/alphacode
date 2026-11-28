@@ -47,7 +47,7 @@ pub struct ProbeResponse {
 }
 
 /// Implementations own login/MFA and credential persistence. Refresh is bounded
-/// to one attempt; a second 401 is invalid measurement, never negative evidence.
+/// to one attempt; a failed session canary invalidates the measurement.
 pub trait ProbeTransport {
     fn canary(&mut self) -> bool;
     fn refresh(&mut self) -> Result<(), String>;
@@ -74,7 +74,7 @@ pub fn execute_probe(
         budget.begin_attempt().map_err(str::to_owned)?;
         response = transport.request(&budget.hypothesis_id)?;
     }
-    response.session_valid = transport.canary() && response.session_valid && response.status != 401;
+    response.session_valid = transport.canary() && response.session_valid;
     if !response.session_valid {
         return Err("invalid: post-probe session validation failed".into());
     }
@@ -83,6 +83,7 @@ pub fn execute_probe(
 
 /// Global concurrency limit plus resource-key exclusion for mutations.
 /// Acquire the resource first so queued mutations do not occupy all slots.
+#[derive(Debug)]
 pub struct ProbePool {
     slots: Arc<Semaphore>,
     resources: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
@@ -241,7 +242,7 @@ mod tests {
     }
     impl ProbeTransport for Transport {
         fn canary(&mut self) -> bool {
-            self.canary
+            self.canary && self.calls == 0
         }
         fn refresh(&mut self) -> Result<(), String> {
             Ok(())

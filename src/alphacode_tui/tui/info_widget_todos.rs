@@ -1050,6 +1050,7 @@ pub(super) fn render_todos_expanded(data: &InfoWidgetData, inner: Rect) -> Vec<L
     if data.todos.is_empty() {
         return Vec::new();
     }
+    let height = usize::from(inner.height).min(MAX_TODO_LINES);
     render_todos_body(
         data,
         inner,
@@ -1057,7 +1058,7 @@ pub(super) fn render_todos_expanded(data: &InfoWidgetData, inner: Rect) -> Vec<L
         false,
         true,
         usize::MAX,
-        |used| MAX_TODO_LINES.saturating_sub(used),
+        |used| height.saturating_sub(used),
     )
 }
 

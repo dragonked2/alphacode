@@ -284,10 +284,11 @@ fn test_history_search_backspace_removes_one_grapheme_cluster() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(Vec::new());
     app.open_prompt_history_search();
-    app.prompt_history_search
+    let state = app.prompt_history_search
         .as_mut()
-        .expect("history search should be open")
-        .query = "👩‍💻🇺🇸a\u{301}".to_string();
+        .expect("history search should be open");
+    state.query = "👩‍💻🇺🇸a\u{301}".to_string();
+    state.query_cursor = state.query.len();
 
     app.handle_key(KeyCode::Backspace, KeyModifiers::empty())
         .unwrap();
@@ -300,6 +301,55 @@ fn test_history_search_backspace_removes_one_grapheme_cluster() {
     app.handle_key(KeyCode::Backspace, KeyModifiers::empty())
         .unwrap();
     assert_eq!(app.prompt_history_search.as_ref().unwrap().query, "");
+}
+
+#[test]
+fn history_search_edits_the_middle_without_splitting_graphemes() {
+    let mut app = create_test_app();
+    app.open_prompt_history_search();
+    let state = app.prompt_history_search.as_mut().unwrap();
+    state.query = "a👩‍💻z".to_owned();
+    state.query_cursor = state.query.len();
+
+    for code in [KeyCode::Left, KeyCode::Backspace, KeyCode::Char('b')] {
+        app.handle_key(code, KeyModifiers::empty()).unwrap();
+    }
+    let state = app.prompt_history_search.as_ref().unwrap();
+    assert_eq!((&*state.query, state.query_cursor), ("abz", 2));
+
+    for code in [KeyCode::Home, KeyCode::Delete, KeyCode::End] {
+        app.handle_key(code, KeyModifiers::empty()).unwrap();
+    }
+    let state = app.prompt_history_search.as_ref().unwrap();
+    assert_eq!((&*state.query, state.query_cursor), ("bz", 2));
+}
+
+#[test]
+fn history_search_ranks_phrases_first_and_accepts_unordered_file_terms() {
+    let mut app = create_test_app();
+    app.input = "unfinished draft".to_owned();
+    app.cursor_pos = 10;
+    app.persisted_prompt_history = Some(vec![
+        "parser.rs refactor notes".to_owned(),
+        "Refactor the boundary near src/parser.rs".to_owned(),
+        "Refactor the tests".to_owned(),
+    ]);
+    app.open_prompt_history_search();
+    for character in "parser.rs refactor".chars() {
+        app.handle_key(KeyCode::Char(character), KeyModifiers::empty()).unwrap();
+    }
+    let state = app.prompt_history_search.as_ref().unwrap();
+    assert_eq!(
+        state.matches,
+        ["parser.rs refactor notes", "Refactor the boundary near src/parser.rs"]
+    );
+
+    app.handle_key(KeyCode::Down, KeyModifiers::empty()).unwrap();
+    app.handle_key(KeyCode::Enter, KeyModifiers::empty()).unwrap();
+    assert_eq!(app.input, "Refactor the boundary near src/parser.rs");
+    app.undo_input_change();
+    assert_eq!(app.input, "unfinished draft");
+    assert_eq!(app.cursor_pos, 10);
 }
 
 #[test]
