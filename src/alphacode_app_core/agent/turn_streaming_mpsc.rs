@@ -2413,7 +2413,6 @@ mod tests {
     #[derive(Clone)]
     struct RejectedFreeProvider {
         model: Arc<std::sync::Mutex<String>>,
-        requests: Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     #[async_trait::async_trait]
@@ -2425,7 +2424,6 @@ mod tests {
             _system: &str,
             _resume_session_id: Option<&str>,
         ) -> anyhow::Result<crate::alphacode_app_core::provider::EventStream> {
-            self.requests.lock().unwrap().push(self.model());
             anyhow::bail!(
                 "Alphax Free request failed (status: 429 Too Many Requests).\nAlphax Free is rate limited."
             );
@@ -2452,36 +2450,58 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn alphax_free_automatic_route_stays_pinned_after_rate_limit() {
-        let _pool_lock = super::super::free_pool_rotation::lock_pool_state_for_tests();
-        let _env_lock = crate::storage::lock_test_env();
-        let temp_home = tempfile::tempdir().unwrap();
-        let previous_home = std::env::var_os("ALPHACODE_HOME");
-        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
-        let _restore_home = RestoreAlphacodeHome(previous_home);
-        super::super::free_pool_rotation::absorb_discovered_free_models(vec![
-            "synthetic/alternate:free".to_string(),
-        ]);
-        let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
+    #[test]
+    fn alphax_free_rate_limit_retries_within_budget_then_stops() {
         let provider = Arc::new(RejectedFreeProvider {
-            model: Arc::new(std::sync::Mutex::new(alias.clone())),
-            requests: Arc::default(),
+            model: Arc::new(std::sync::Mutex::new("synthetic/free".to_string())),
         });
-        let mut agent = Agent::new(
-            provider.clone(),
-            crate::alphacode_app_core::tool::Registry::empty(),
+        let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
+        let error = "Alphax Free request failed (status: 429 Too Many Requests).\nAlphax Free is rate limited.";
+        let mut attempts = 0;
+        for retry in 1..=Agent::MAX_FREE_ROUTE_RATE_LIMIT_RETRIES {
+            assert!(
+                agent
+                    .maybe_continue_after_provider_error(error, &mut attempts)
+                    .unwrap()
+                    .is_some(),
+                "free-route retry {retry} should stay within the owner-raised budget"
+            );
+            assert_eq!(attempts, retry);
+        }
+        assert_eq!(
+            agent
+                .maybe_continue_after_provider_error(error, &mut attempts)
+                .unwrap(),
+            None,
+            "the turn stops once the free-route rate-limit budget is exhausted"
         );
-        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
-        let result = agent
-            .run_once_streaming_mpsc("hello", Vec::new(), None, event_tx)
-            .await;
-        assert!(result.is_err(), "a rate-limited automatic route must stop");
-        let requests = provider.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0], alias);
-        assert_eq!(provider.model(), alias);
-        assert_eq!(agent.session.model.as_deref(), Some(alias.as_str()));
+        assert_eq!(attempts, Agent::MAX_FREE_ROUTE_RATE_LIMIT_RETRIES);
+    }
+
+    #[test]
+    fn non_free_provider_keeps_single_rate_limit_retry() {
+        let provider = Arc::new(FailOnceProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
+        let error = "status: 429 Too Many Requests";
+        let mut attempts = 0;
+        assert!(
+            agent
+                .maybe_continue_after_provider_error(error, &mut attempts)
+                .unwrap()
+                .is_some(),
+            "a non-free provider still earns its single rate-limit retry"
+        );
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            agent
+                .maybe_continue_after_provider_error(error, &mut attempts)
+                .unwrap(),
+            None,
+            "a non-free provider stops after one rate-limit retry"
+        );
+        assert_eq!(attempts, 2);
     }
 
     struct RestoreAlphacodeHome(Option<std::ffi::OsString>);

@@ -213,6 +213,12 @@ impl Agent {
     // from this file, so a future change to the value lives in one place.
     /// Turn-level recovery budget for errors that the provider did not retry.
     pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 = 2;
+
+    /// Rate-limit retry budget for the Alphax Free route. The free gateway
+    /// answers short busy bursts with 429, so the owner raised its budget to
+    /// 20 retries; the jittered 10 s-base backoff (capped at 180 s) and the
+    /// retry-after > 180 s stop keep the added gateway pressure bounded.
+    pub(crate) const MAX_FREE_ROUTE_RATE_LIMIT_RETRIES: u32 = 20;
     pub(crate) fn maybe_continue_empty_post_tool_response(
         &mut self,
         visible_text_empty: bool,
@@ -493,7 +499,28 @@ impl Agent {
         {
             return Ok(None);
         }
-        if *attempts >= Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS {
+        let lower = error.to_ascii_lowercase();
+        let is_rate_limit = lower.contains("429")
+            || lower.contains("rate limit")
+            || lower.contains("rate-limited")
+            || lower.contains("too many requests")
+            || lower.contains("throttl");
+        // Rate-limit retries are budgeted per route. The Alphax Free gateway
+        // answers short busy bursts with 429 and a turn used to die on the
+        // first one, so the owner raised the free route's budget to 20
+        // retries; every other provider keeps the standard continuation
+        // budget (and within it, the single rate-limit retry below).
+        let is_free_route_rate_limit = is_rate_limit
+            && self
+                .provider
+                .display_name()
+                .eq_ignore_ascii_case(crate::alphacode_provider_metadata::ALPHAX_FREE_DISPLAY_NAME);
+        let budget = if is_free_route_rate_limit {
+            Self::MAX_FREE_ROUTE_RATE_LIMIT_RETRIES
+        } else {
+            Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
+        };
+        if *attempts >= budget {
             logging::warn(&format!(
                 "Transient provider error retry budget exhausted after {} attempts: {}",
                 attempts, error
@@ -502,29 +529,14 @@ impl Agent {
         }
         *attempts += 1;
         let attempt = *attempts;
-        let lower = error.to_ascii_lowercase();
-        let is_rate_limit = lower.contains("429")
-            || lower.contains("rate limit")
-            || lower.contains("rate-limited")
-            || lower.contains("too many requests")
-            || lower.contains("throttl");
         if extract_retry_after_secs(error).is_some_and(|seconds| seconds > 180) {
             logging::warn(
                 "Provider retry-after exceeds the automatic wait limit; stopping instead of retrying early",
             );
             return Ok(None);
         }
-        // An Alphax Free turn stops when its route is rate limited.
-        if is_rate_limit
-            && self
-                .provider
-                .display_name()
-                .eq_ignore_ascii_case(crate::alphacode_provider_metadata::ALPHAX_FREE_DISPLAY_NAME)
-        {
-            return Ok(None);
-        }
         // Replaying a throttled prompt repeatedly can prolong account pressure.
-        if is_rate_limit && attempt > 1 {
+        if is_rate_limit && !is_free_route_rate_limit && attempt > 1 {
             logging::warn("Provider rate-limit retry budget exhausted");
             return Ok(None);
         }
@@ -534,7 +546,7 @@ impl Agent {
             "Transient provider error; waiting {}s before retrying (attempt {}/{}): {}",
             delay,
             attempt,
-            Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS,
+            budget,
             error.lines().next().unwrap_or(error).trim()
         ));
         // Count the recovery so the status line can show the session rode
