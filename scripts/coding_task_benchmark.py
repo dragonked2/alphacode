@@ -50,6 +50,7 @@ for invalid_size in (0, -1):
         pass
     else:
         raise AssertionError(f"accepted invalid size {invalid_size}")
+print("coding-task-checks-completed")
 '''
 
 
@@ -59,7 +60,10 @@ def validate(source):
         capture_output=True,
         timeout=10,
     )
-    return result.returncode == 0
+    return (
+        result.returncode == 0
+        and result.stdout.splitlines()[-1:] == [b"coding-task-checks-completed"]
+    )
 
 
 def run_trial(binary, args):
