@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// A report the program (or the operator's history) already knows about.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KnownReport {
     /// Report or known-issue title, in the program's words.
     pub title: String,
@@ -39,7 +39,7 @@ pub struct CandidateFinding {
 }
 
 /// The duplicate-risk verdict for one candidate.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateRisk {
     /// 0.0 (certain duplicate) .. 1.0 (no resemblance to anything known).
     pub novelty: f64,

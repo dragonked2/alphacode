@@ -298,6 +298,17 @@ impl SeverityAssessment {
                 );
             }
         }
+        if let (Some(policy), Some(class)) = (&input.program_policy, &input.candidate_class) {
+            if let Some(entry) = policy.out_of_scope_match(class) {
+                rationale.push_str(&format!(
+                    " Program policy: class matches out-of-scope entry \"{entry}\" —                      do not report under this program."
+                ));
+            } else if let Some(entry) = policy.known_issue_match(class) {
+                rationale.push_str(&format!(
+                    " Program policy: class matches known-issue entry \"{entry}\" —                      establish that this instance is not the known issue before reporting."
+                ));
+            }
+        }
         if let Some(risk) = &duplicate_risk
             && let Some(closest) = &risk.closest_match
         {
@@ -321,6 +332,45 @@ impl SeverityAssessment {
             program_policy_context: input.program_policy_context.clone(),
             duplicate_risk,
         }
+    }
+}
+
+/// Structured program policy that [`SeverityAssessment::assess`] actually
+/// consults. The free-text `program_policy_context` is still carried for
+/// humans, but text cannot gate anything; this struct can: classes the
+/// program lists as known issues or out of scope are matched against the
+/// candidate class and flagged in the assessment instead of being
+/// discovered at triage.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProgramPolicy {
+    /// Vulnerability classes the program already knows about (any
+    /// spelling; matched case-insensitively as substrings both ways).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_issue_classes: Vec<String>,
+    /// Vulnerability classes the program excludes from scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_of_scope_classes: Vec<String>,
+}
+
+impl ProgramPolicy {
+    fn class_matches(list: &[String], class: &str) -> Option<String> {
+        let needle = class.to_lowercase();
+        list.iter()
+            .find(|entry| {
+                let e = entry.to_lowercase();
+                needle.contains(&e) || e.contains(&needle)
+            })
+            .cloned()
+    }
+
+    /// The known-issue entry matching this class, if any.
+    pub fn known_issue_match(&self, class: &str) -> Option<String> {
+        Self::class_matches(&self.known_issue_classes, class)
+    }
+
+    /// The out-of-scope entry matching this class, if any.
+    pub fn out_of_scope_match(&self, class: &str) -> Option<String> {
+        Self::class_matches(&self.out_of_scope_classes, class)
     }
 }
 
@@ -354,6 +404,10 @@ pub struct SeverityAssessmentInput {
     /// previously submitted by the operator.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub known_reports: Vec<super::duplicate_risk::KnownReport>,
+    /// Structured program policy consulted by `assess` (known-issue and
+    /// out-of-scope class gates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_policy: Option<ProgramPolicy>,
 }
 
 /// What is still missing to justify a higher severity — computed from the
@@ -675,7 +729,37 @@ mod tests {
             candidate_endpoint: None,
             candidate_class: None,
             known_reports: Vec::new(),
+            program_policy: None,
         }
+    }
+
+    #[test]
+    fn assess_consults_structured_program_policy() {
+        let mut inp = input(EvidenceTier::Reproduced);
+        inp.candidate_class = Some("idor_bola".into());
+        inp.program_policy = Some(ProgramPolicy {
+            known_issue_classes: vec!["IDOR".into()],
+            out_of_scope_classes: vec!["self-xss".into()],
+        });
+        let assessment = SeverityAssessment::assess(&inp);
+        assert!(
+            assessment.rationale.contains("known-issue"),
+            "{}",
+            assessment.rationale
+        );
+        inp.program_policy = Some(ProgramPolicy {
+            known_issue_classes: Vec::new(),
+            out_of_scope_classes: vec!["bola".into()],
+        });
+        let assessment = SeverityAssessment::assess(&inp);
+        assert!(
+            assessment.rationale.contains("out-of-scope"),
+            "{}",
+            assessment.rationale
+        );
+        // No policy supplied: no policy language appears.
+        let clean = SeverityAssessment::assess(&input(EvidenceTier::Reproduced));
+        assert!(!clean.rationale.contains("Program policy"));
     }
 
     #[test]
