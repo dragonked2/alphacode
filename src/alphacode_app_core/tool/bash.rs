@@ -1757,11 +1757,17 @@ mod input_contract_tests {
         // `git commit` line; compound commands are deliberately left alone so
         // the rewrite can never corrupt a quoted message. The tool
         // descriptions must steer the model to the form the rewrite covers.
-        for description in [
+        // Each shell description only exists on its target platform, so the
+        // loop is assembled per-cfg rather than listing all three constants.
+        let descriptions: &[&str] = &[
+            #[cfg(not(windows))]
             BASH_TOOL_DESCRIPTION,
+            #[cfg(windows)]
             WINDOWS_SHELL_TOOL_DESCRIPTION,
+            #[cfg(windows)]
             WINDOWS_CMD_SHELL_TOOL_DESCRIPTION,
-        ] {
+        ];
+        for description in descriptions {
             assert!(
                 description.contains("Run `git commit` as its own command"),
                 "shell tool description lost the standalone-commit hint"
