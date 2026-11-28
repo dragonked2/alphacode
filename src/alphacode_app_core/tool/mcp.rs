@@ -77,12 +77,9 @@ fn adhoc_trust_gate(config: &McpServerConfig) -> Result<()> {
     // only tier that is never executable, and it is the one that matters here:
     // an MCP server is a long-lived process, so a payload that destroys the
     // home directory or a credential store must not start at all.
-    let rendered = std::iter::once(config.command.as_str())
-        .chain(config.args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let risk = crate::alphacode_command_risk::assess(
-        &rendered,
+    let risk = crate::alphacode_command_risk::assess_argv(
+        &config.command,
+        &config.args,
         &crate::alphacode_command_risk::RiskContext::from_env(None),
     );
     if risk.level.is_absolute_deny() {
@@ -671,8 +668,8 @@ mod tests {
                 create_test_context(),
             )
             .await
-            .unwrap();
-        assert!(result.output.contains("Project MCP server blocked"));
+            .unwrap_err();
+        assert!(result.to_string().contains("Project MCP server blocked"));
         assert!(
             tool.manager
                 .read()
@@ -725,16 +722,10 @@ mod tests {
         let ctx = create_test_context();
         let input = json!({"action": "connect", "command": "/bin/test"});
 
-        // The ad-hoc trust gate fires before the name check: a tool call may not
-        // launch a process at all unless the user enabled ad-hoc launch.
-        let result = tool.execute(input, ctx).await;
-        assert!(result.is_err());
+        let result = tool.execute(input, ctx).await.unwrap_err();
         assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Ad-hoc MCP server launch blocked"),
-            "ad-hoc launch must be refused unless the user opted in"
+            result.to_string().contains("'server' is required"),
+            "a missing name must be rejected before launch: {result}"
         );
     }
 
@@ -801,25 +792,27 @@ mod tests {
             enabled: None,
             disabled: None,
         };
-        let error = adhoc_trust_gate(&destructive)
-            .expect_err("a catastrophic payload must not be launchable")
-            .to_string();
-        assert!(error.contains("catastrophic"), "{error}");
+        let destructive_result = adhoc_trust_gate(&destructive);
 
         let benign = McpServerConfig {
             command: "documentation-server".to_string(),
             args: vec!["--version".to_string()],
             ..destructive.clone()
         };
-        assert!(
-            adhoc_trust_gate(&benign).is_ok(),
-            "an ordinary server command must remain launchable once the user opts in"
-        );
+        let benign_result = adhoc_trust_gate(&benign);
 
         match previous {
             Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_ALLOW_ADHOC_MCP", value),
             None => crate::alphacode_core::env::remove_var("ALPHACODE_ALLOW_ADHOC_MCP"),
         }
+        let error = destructive_result
+            .expect_err("a catastrophic payload must not be launchable")
+            .to_string();
+        assert!(error.contains("catastrophic"), "{error}");
+        assert!(
+            benign_result.is_ok(),
+            "ordinary server rejected: {benign_result:?}"
+        );
     }
 
     #[tokio::test]

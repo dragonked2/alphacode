@@ -29,7 +29,7 @@ pub struct Token {
 }
 
 impl Token {
-    fn word(text: impl Into<String>) -> Self {
+    pub(super) fn word(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             receives_pipe: false,

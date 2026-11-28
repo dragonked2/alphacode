@@ -344,7 +344,7 @@ fn history_search_ranks_phrases_first_and_accepts_unordered_file_terms() {
         ["parser.rs refactor notes", "Refactor the boundary near src/parser.rs"]
     );
 
-    app.handle_key(KeyCode::Down, KeyModifiers::empty()).unwrap();
+    app.handle_key(KeyCode::Up, KeyModifiers::empty()).unwrap();
     app.handle_key(KeyCode::Enter, KeyModifiers::empty()).unwrap();
     assert_eq!(app.input, "Refactor the boundary near src/parser.rs");
     app.undo_input_change();

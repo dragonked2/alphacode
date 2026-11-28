@@ -572,6 +572,17 @@ pub fn assess(command: &str, ctx: &RiskContext) -> RiskAssessment {
     RiskAssessment::from_findings(findings)
 }
 
+/// Assess a process invocation whose arguments are already separated.
+pub fn assess_argv(program: &str, args: &[String], ctx: &RiskContext) -> RiskAssessment {
+    let tokens: Vec<_> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .map(Token::word)
+        .collect();
+    let mut findings = Vec::new();
+    assess_segment(&tokens, ctx, &mut findings);
+    RiskAssessment::from_findings(findings)
+}
+
 fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFinding>) {
     // A literal `for source in a b` header contains a variable name and data,
     // not an invocation of the `source` builtin. Bodies are separate segments

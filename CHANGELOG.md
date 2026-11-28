@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `auth status` omits OAuth account identifiers and raw refresh errors from
+  text and JSON output while retaining provider readiness and refresh status.
+- Reload candidate tests use fresh build timestamps to exercise channel
+  selection against the current executable.
 - Canary checks now surround execution of the probe callback. Informational
   observations remain coverage gaps and findings survive invalid measurements.
 - Added guarded probe execution with bounded refresh, hypothesis budgets,

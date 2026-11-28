@@ -1865,7 +1865,7 @@ fn test_login_smoke_model_picker_renders_unstacked_provider_rows() {
     );
     let glm_row = comtegra_text
         .lines()
-        .find(|line| line.contains("glm-51-nvfp4"))
+        .find(|line| line.starts_with('│') && line.contains("glm-51-nvfp4"))
         .unwrap_or("");
     assert!(
         glm_row.contains("Comtegra GPU Cloud")
@@ -1887,35 +1887,23 @@ fn test_login_smoke_model_picker_renders_unstacked_provider_rows() {
         "Copilot route should be visible, got:\n{}",
         copilot_text
     );
+    let deepseek_rows: Vec<_> = deepseek_text
+        .lines()
+        .filter(|line| line.starts_with('│') && line.contains("deepseek/deepseek-v4-pro"))
+        .collect();
     assert!(
-        deepseek_text.contains("deepseek/deepseek-v4-pro") && deepseek_text.contains("openrouter"),
+        deepseek_rows.iter().any(|row| row.contains("openrouter")),
         "OpenRouter route should be visible, got:\n{}",
         deepseek_text
     );
-    let deepseek_auto_row = deepseek_text
-        .lines()
-        .find(|line| line.contains("deepseek/deepseek-v4-pro") && line.contains("auto"))
-        .unwrap_or("");
-    let deepseek_provider_row = deepseek_text
-        .lines()
-        .find(|line| line.contains("deepseek/deepseek-v4-pro") && line.contains("DeepSeek"))
-        .unwrap_or("");
     assert!(
-        !deepseek_auto_row.contains('★'),
-        "OpenRouter auto route should not carry the recommended marker, got row `{}` in:\n{}",
-        deepseek_auto_row,
-        deepseek_text
-    );
-    assert!(
-        !deepseek_provider_row.contains('★'),
-        "OpenRouter provider-specific routes should not carry the recommended marker, got row `{}` in:\n{}",
-        deepseek_provider_row,
-        deepseek_text
+        deepseek_rows.iter().all(|row| !row.contains('★')),
+        "OpenRouter DeepSeek rows should not carry the recommended marker: {deepseek_rows:?}"
     );
     let kimi25_row = kimi_text
         .lines()
-        .find(|line| line.contains("moonshotai/kimi-k2.5"))
-        .unwrap_or("");
+        .find(|line| line.starts_with('│') && line.contains("moonshotai/kimi-k2.5"))
+        .expect("rendered Kimi K2.5 route");
     assert!(
         !kimi25_row.contains('★'),
         "Kimi K2.5 should not be recommended, got row `{}` in:\n{}",
@@ -1924,7 +1912,7 @@ fn test_login_smoke_model_picker_renders_unstacked_provider_rows() {
     );
     let openrouter_openai_row = openrouter_openai_text
         .lines()
-        .find(|line| line.contains("openai/gpt-5.5"))
+        .find(|line| line.starts_with('│') && line.contains("openai/gpt-5.5"))
         .unwrap_or("");
     assert!(
         openrouter_openai_row.contains("OpenRou")

@@ -239,15 +239,14 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
                 })
                 .collect::<Vec<_>>();
             let rendered = banner.join("\n");
-            assert!(
-                rendered.contains("GPT-5.2") && rendered.contains("Test Provider"),
-                "{rendered}"
-            );
+            assert!(rendered.contains("GPT-5.2"), "{rendered}");
             if height >= 24 {
+                assert!(rendered.contains("Test Provider"), "{rendered}");
                 assert!(rendered.contains("-workspace"), "{rendered}");
                 assert_eq!(banner.len(), 3, "the workspace header stays compact");
             } else {
                 assert!(rendered.contains("AlphaCode"), "{rendered}");
+                assert!(rendered.contains("Test Provid…"), "{rendered}");
             }
             if let Some(first) = &first_banner {
                 assert_eq!(&banner, first, "{width}x{height} after the first prompt");
