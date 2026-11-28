@@ -7,7 +7,7 @@ mod console_client;
 pub mod debug;
 pub mod dispatch;
 pub mod doctor;
-mod gui;
+pub mod gui;
 pub mod hot_exec;
 pub mod login;
 pub mod output;
