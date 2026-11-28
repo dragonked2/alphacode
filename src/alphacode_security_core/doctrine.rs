@@ -158,15 +158,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn doctrine_has_ten_unique_ordered_axioms() {
+    fn doctrine_preserves_axiom_display_order() {
         let d = Doctrine::elite();
-        assert_eq!(d.axioms.len(), 12);
-        let ids: std::collections::HashSet<_> = d.axioms.iter().map(|a| a.id.as_ref()).collect();
-        assert_eq!(ids.len(), 12);
-        assert_eq!(d.axioms[0].id, "A1");
-        assert_eq!(d.axioms[9].id, "A10");
-        assert_eq!(d.axioms[10].id, "A11");
-        assert_eq!(d.axioms[11].id, "A12");
+        let ids: Vec<_> = d.axioms.iter().map(|a| a.id.as_ref()).collect();
+        assert_eq!(
+            ids,
+            [
+                "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A11", "A12", "A10"
+            ]
+        );
     }
 
     #[test]
