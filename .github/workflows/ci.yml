@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
 
+# Only the latest revision of each pull request needs the full matrix.
+# Give each main-branch run its own group so every pushed revision is tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: short
