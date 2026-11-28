@@ -164,22 +164,6 @@ pub(super) fn run_auth_status_command(emit_json: bool) -> Result<()> {
                 provider.validation.as_deref().unwrap_or("not validated")
             );
         }
-        if !report.oauth_accounts.is_empty() {
-            let active = report
-                .oauth_accounts
-                .iter()
-                .filter(|acc| acc.active)
-                .count();
-            let expired = report
-                .oauth_accounts
-                .iter()
-                .filter(|acc| !acc.valid)
-                .count();
-            println!(
-                "\nOAuth accounts: {} total, {active} active, {expired} expired",
-                report.oauth_accounts.len()
-            );
-        }
     }
 
     Ok(())
