@@ -100,10 +100,16 @@ an object with a `runs` array. Each run supplies `run_id`, `fixture_revision`,
 incomplete runs. Supply `seconds_to_reviewed_evidence` when observed.
 Supply `family` for per-family precision, recall and completion outcomes.
 Supply `participant` for a breakdown by system or human reviewer. Runs without
-a participant label appear under `unspecified`. Use matched fixtures and budgets
-when comparing the participant summaries.
+a participant label appear under `unspecified`. The `participant_design` summary
+checks whether named participants have the same number of runs for each
+combination of family, fixture revision, budget, and expected root causes.
+`matched_case_counts` is null if any run is unlabeled or fewer than two
+participants are named. Check model settings, evidence access, and adjudication
+consistency separately before comparing results.
 Timing summaries report the median among observed times and the number of runs
-with and without timing. Compare both when evaluating speed.
+with and without timing. The untimed count separates runs with accepted evidence
+and an unrecorded time from runs without accepted evidence. Compare the median
+alongside these counts when evaluating speed.
 
 Each claim supplies `claim_id`, `review_rationale` and `disposition`
 (`accepted`, `unsupported` or `uncertain`). An accepted claim also supplies a
@@ -111,12 +117,15 @@ Each claim supplies `claim_id`, `review_rationale` and `disposition`
 pointing to retained reviewed artifacts. The scorer retains supplied records,
 counts repeated accepted root causes separately, and counts uncertain claims
 in the precision denominator. `unique_accepted_per_claim` divides unique accepted
-root causes by all submitted claims, including duplicates. Register each
+root causes by all submitted claims, including duplicates. `duplicate_claim_rate`
+uses that same denominator. Register each
 referenced artifact in the run's `reviewed_evidence` array with its `ref` and
 `fixture_revision`. Unknown references fail validation. Evidence from a
 different fixture revision counts as stale and gives no recall credit. Keep
-the adjudication corpus and raw artifacts access-controlled. Use consistent
-redacted identifiers in any published output.
+the adjudication corpus and raw artifacts access-controlled. Pass `--summary-only`
+to omit individual run records from CLI output. Aggregate output still includes
+participant and case family labels. Use consistent redacted labels in any
+published output.
 
 For the phased CLI, `workflow-status.json` records the last checkpointed
 phase and outstanding task IDs. A receipt that still says `running` when the

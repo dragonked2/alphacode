@@ -9,7 +9,11 @@ pub(super) const GUIDE_HEIGHT: u16 = 8;
 const TWO_COLUMN_WIDTH: u16 = 108;
 
 pub(super) fn guide_height(width: u16) -> u16 {
-    if width >= TWO_COLUMN_WIDTH { 7 } else { GUIDE_HEIGHT }
+    if width >= TWO_COLUMN_WIDTH {
+        7
+    } else {
+        GUIDE_HEIGHT
+    }
 }
 
 const COMMANDS: [(&str, &str, &str); 6] = [
@@ -67,25 +71,28 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
         format!("{pad}Quick start"),
         accent,
     )));
-    let command_spans = |(command, description, short): (&'static str, &'static str, &'static str),
-                         label_width: usize| {
-        let mut spans = vec![Span::styled(command, accent)];
-        // Never sacrifice the command to make room for explanatory prose.
-        // Short descriptions keep the commands readable on small panes.
-        if width >= 38 {
-            spans.push(Span::raw(
-                " ".repeat(label_width.saturating_sub(command.len()) + 2),
-            ));
-            spans.push(Span::styled(
-                if width >= 64 { description } else { short },
-                dim,
-            ));
-        }
-        spans
-    };
+    let command_spans =
+        |(command, description, short): (&'static str, &'static str, &'static str),
+         label_width: usize| {
+            let mut spans = vec![Span::styled(command, accent)];
+            // Never sacrifice the command to make room for explanatory prose.
+            // Short descriptions keep the commands readable on small panes.
+            if width >= 38 {
+                spans.push(Span::raw(
+                    " ".repeat(label_width.saturating_sub(command.len()) + 2),
+                ));
+                spans.push(Span::styled(
+                    if width >= 64 { description } else { short },
+                    dim,
+                ));
+            }
+            spans
+        };
     if wide {
         let column_width = 44usize;
-        let section = Style::default().fg(super::ai_text()).add_modifier(Modifier::BOLD);
+        let section = Style::default()
+            .fg(super::ai_text())
+            .add_modifier(Modifier::BOLD);
         lines.push(Line::from(vec![
             Span::raw(pad),
             Span::styled(format!("{:<column_width$}", "Start or resume"), section),
@@ -93,7 +100,9 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
         ]));
         for (primary, secondary) in COMMANDS[..3].iter().zip(&COMMANDS[3..]) {
             let mut left = Line::from(command_spans(*primary, 7));
-            left.spans.push(Span::raw(" ".repeat(column_width.saturating_sub(left.width()))));
+            left.spans.push(Span::raw(
+                " ".repeat(column_width.saturating_sub(left.width())),
+            ));
             left.spans.extend(command_spans(*secondary, command_width));
             left.spans.insert(0, Span::raw(pad));
             lines.push(left);
@@ -124,7 +133,8 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
         .map(|mut line| {
             let alignment = if wide && centered {
                 // Center the whole grid so both command columns share an origin.
-                line.spans.insert(0, Span::raw(" ".repeat((width - block_width) / 2)));
+                line.spans
+                    .insert(0, Span::raw(" ".repeat((width - block_width) / 2)));
                 Alignment::Left
             } else {
                 alignment
@@ -196,7 +206,13 @@ mod tests {
         assert!(text.contains("off / full / current"));
         assert!(text.contains("model-dependent"));
         assert!(text.contains("Choose a provider and sign in"));
-        assert!(text.lines().any(|line| line.contains("Start or resume") && line.contains("Model controls")));
-        assert_eq!(build_lines(110, false).len(), usize::from(guide_height(110)));
+        assert!(
+            text.lines()
+                .any(|line| line.contains("Start or resume") && line.contains("Model controls"))
+        );
+        assert_eq!(
+            build_lines(110, false).len(),
+            usize::from(guide_height(110))
+        );
     }
 }

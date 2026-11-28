@@ -272,20 +272,30 @@ fn history_menu_highlights_a_file_match_after_a_long_prefix() {
     let state = TestState {
         history_search: Some(crate::alphacode_tui::tui::PromptHistorySearchView {
             query: "prompt_history".to_owned(),
-            matches: vec![format!("{} src/app/prompt_history.rs", "context ".repeat(10))],
+            matches: vec![format!(
+                "{} src/app/prompt_history.rs",
+                "context ".repeat(10)
+            )],
             selected: 0,
         }),
         ..Default::default()
     };
     let mut terminal = Terminal::new(TestBackend::new(44, 10)).unwrap();
-    terminal.draw(|frame| {
-        input_ui::draw_prompt_history_search_overlay(frame, &state, Rect::new(0, 7, 44, 3));
-    }).unwrap();
+    terminal
+        .draw(|frame| {
+            input_ui::draw_prompt_history_search_overlay(frame, &state, Rect::new(0, 7, 44, 3));
+        })
+        .unwrap();
     let rendered = rows(&terminal);
-    let y = rendered.iter()
+    let y = rendered
+        .iter()
         .position(|row| row.contains('▸') && row.contains("prompt_history"))
         .expect("visible file hit");
     let buffer = terminal.backend().buffer();
-    assert!((0..44).any(|x| buffer[(x, y as u16)].modifier.contains(Modifier::UNDERLINED)));
+    assert!((0..44).any(|x| {
+        buffer[(x, y as u16)]
+            .modifier
+            .contains(Modifier::UNDERLINED)
+    }));
     assert!(rendered.iter().any(|row| row.contains("1/1")));
 }

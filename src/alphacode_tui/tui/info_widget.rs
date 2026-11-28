@@ -2518,7 +2518,11 @@ fn render_overview_telemetry(data: &InfoWidgetData, width: u16) -> Option<Line<'
     match data.context_reading() {
         Some(reading @ (ContextReading::Reported(used) | ContextReading::Estimated(used))) => {
             context_alert = used as f64 / limit as f64 >= 0.85;
-            let marker = if matches!(reading, ContextReading::Estimated(_)) { "≈" } else { "" };
+            let marker = if matches!(reading, ContextReading::Estimated(_)) {
+                "≈"
+            } else {
+                ""
+            };
             let used = overview_token_count(used as u64);
             let limit = overview_token_count(limit as u64);
             parts.push(format!("Context {marker}{used}/{limit}"));
@@ -2630,11 +2634,12 @@ fn render_overview_telemetry(data: &InfoWidgetData, width: u16) -> Option<Line<'
         }
         label
     };
-    let alert = context_alert || data
-        .usage_info
-        .as_ref()
-        .filter(|usage| usage.available)
-        .is_some_and(|usage| usage.max_usage_pct() >= 85);
+    let alert = context_alert
+        || data
+            .usage_info
+            .as_ref()
+            .filter(|usage| usage.available)
+            .is_some_and(|usage| usage.max_usage_pct() >= 85);
     Some(Line::from(Span::styled(
         label,
         Style::default().fg(if alert {

@@ -1436,7 +1436,13 @@ pub(super) fn workspace_header_height(width: u16, height: u16, available_rows: u
     if width < 12 || height < 6 || available_rows == 0 {
         return 0;
     }
-    available_rows.min(if height >= 18 { 3 } else if height >= 12 { 2 } else { 1 })
+    available_rows.min(if height >= 18 {
+        3
+    } else if height >= 12 {
+        2
+    } else {
+        1
+    })
 }
 
 fn model_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
@@ -1524,12 +1530,16 @@ fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     let session = app
         .session_display_name()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| app.current_session_id().filter(|value| !value.trim().is_empty()));
+        .or_else(|| {
+            app.current_session_id()
+                .filter(|value| !value.trim().is_empty())
+        });
     let detail = Style::default().fg(BrandTheme::dim_bright());
     let muted = Style::default().fg(muted_text_color());
     let separator = " · ";
     let folder_label = if width >= 42 { "Workspace " } else { "" };
-    let session = session.map(|name| truncate_header_text(&format!("Session {name}"), width.min(32)));
+    let session =
+        session.map(|name| truncate_header_text(&format!("Session {name}"), width.min(32)));
     let session = session.filter(|text| {
         dir.is_none()
             || width.saturating_sub(text.width() + separator.width() + folder_label.width()) >= 16
@@ -1537,7 +1547,9 @@ fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     let mut spans = Vec::new();
     if let Some(dir) = dir {
         let reserved = folder_label.width()
-            + session.as_deref().map_or(0, |text| text.width() + separator.width());
+            + session
+                .as_deref()
+                .map_or(0, |text| text.width() + separator.width());
         spans.push(Span::styled(folder_label, muted));
         spans.push(Span::styled(
             compact_workspace_path(&abbreviate_home(&dir), width.saturating_sub(reserved)),
@@ -1583,9 +1595,9 @@ pub(super) fn clear_workspace_controls() {
 }
 
 pub(crate) fn latest_reply_control_at(column: u16, row: u16) -> bool {
-    LATEST_REPLY_CONTROL.get().is_some_and(|area| {
-        (area.x..area.right()).contains(&column) && row == area.y
-    })
+    LATEST_REPLY_CONTROL
+        .get()
+        .is_some_and(|area| (area.x..area.right()).contains(&column) && row == area.y)
 }
 
 pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
@@ -1599,7 +1611,11 @@ pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area:
     let paused = app.auto_scroll_paused() && !app.swarm_panel_full_page();
     let badge = if paused && width >= 25 {
         Some(Span::styled(
-            if width >= 55 { " ↓ Latest · Ctrl+End " } else { " ↓ Latest " },
+            if width >= 55 {
+                " ↓ Latest · Ctrl+End "
+            } else {
+                " ↓ Latest "
+            },
             Style::default().fg(BrandTheme::accent()).bold().reversed(),
         ))
     } else if width >= 66 {
@@ -1608,10 +1624,16 @@ pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area:
         None
     };
     let badge_width = badge.as_ref().map_or(0, |span| span.width());
-    let left_width = if badge_width > 0 { width - badge_width - 2 } else { width };
+    let left_width = if badge_width > 0 {
+        width - badge_width - 2
+    } else {
+        width
+    };
     let mut identity = model_identity(app, left_width);
     if let Some(badge) = badge {
-        identity.spans.push(Span::raw(" ".repeat(width - identity.width() - badge_width)));
+        identity.spans.push(Span::raw(
+            " ".repeat(width - identity.width() - badge_width),
+        ));
         identity.spans.push(badge);
         if paused {
             LATEST_REPLY_CONTROL.set(Some(Rect::new(
@@ -1634,7 +1656,10 @@ pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area:
     let identity_rows = lines.len() as u16;
     frame.render_widget(
         Paragraph::new(lines).style(Style::default().bg(super::user_bg())),
-        Rect { height: identity_rows, ..area },
+        Rect {
+            height: identity_rows,
+            ..area
+        },
     );
     if area.height > identity_rows {
         let divider = Line::from(Span::styled(

@@ -16,12 +16,16 @@ pub async fn find_python() -> Option<PathBuf> {
         candidates.push(configured);
     }
 
-    #[cfg(windows)]
-    candidates.extend(windows_install_candidates());
-
+    #[cfg(not(windows))]
     candidates.extend([OsString::from("python3"), OsString::from("python")]);
     #[cfg(windows)]
-    candidates.push(OsString::from("py"));
+    {
+        // Respect the shell's interpreter (including active virtual environments)
+        // before falling back to an installation outside PATH.
+        candidates.extend([OsString::from("python"), OsString::from("python3")]);
+        candidates.extend(windows_install_candidates());
+        candidates.push(OsString::from("py"));
+    }
 
     let mut seen = std::collections::HashSet::new();
     for candidate in candidates {

@@ -142,8 +142,11 @@ fn expanded_todos_height(data: &InfoWidgetData) -> u16 {
     }
 
     let item_height = data.todos.len().min(MAX_TODO_LINES);
-    let groups: std::collections::HashSet<_> =
-        data.todos.iter().filter_map(|todo| todo.group.as_deref()).collect();
+    let groups: std::collections::HashSet<_> = data
+        .todos
+        .iter()
+        .filter_map(|todo| todo.group.as_deref())
+        .collect();
     let group_height = if groups.is_empty() {
         0
     } else {

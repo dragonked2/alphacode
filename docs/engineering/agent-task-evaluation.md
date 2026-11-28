@@ -1,8 +1,76 @@
-# Windows 1.1.13 coding evaluation baseline
+# Windows coding evaluation baselines
 
 The Python evaluation runner was removed for 1.1.13. The original runner,
 fixtures, and evaluation instructions are available in the
 [development revision](https://github.com/dragonked2/alphacode/blob/8775cbaa796057d216ad757c5b2e4becd392a067/docs/engineering/agent-task-evaluation.md).
+
+## Reproduce the smoke suite on Windows
+
+From the repository root, extract the pinned runner and fixtures into a new
+temporary directory. This keeps the fixture workspaces and logs outside the
+checkout. Supply the path to the exact AlphaCode binary being evaluated and
+record its `--version` output with the report.
+
+```powershell
+$evalDir = Join-Path $env:TEMP ('alphacode-coding-eval-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $evalDir | Out-Null
+$archive = Join-Path $evalDir 'evaluation.tar'
+git archive --format=tar --output=$archive 8775cbaa796057d216ad757c5b2e4becd392a067 scripts/agent_eval.py scripts/provider_traffic.py scripts/tests/test_agent_eval.py tests/agent_eval
+if ($LASTEXITCODE -ne 0) { throw 'Could not extract the pinned evaluation revision' }
+tar -xf $archive -C $evalDir
+if ($LASTEXITCODE -ne 0) { throw 'Could not unpack the evaluation archive' }
+Set-Location $evalDir
+python -m unittest discover -s scripts/tests -p test_agent_eval.py
+```
+
+The runner accepts an agent command as a JSON argument array. Build the array
+with PowerShell and pass it through Python's subprocess API so that Windows
+shell argument processing preserves its quotes. This example selects the
+Alphax Free route for a connectivity and coding smoke run.
+
+```powershell
+$alphaBinary = (Get-Command alphacode -ErrorAction Stop).Source
+& $alphaBinary --version
+$env:ALPHACODE_EVAL_ARGV = ConvertTo-Json -Compress -InputObject @(
+  $alphaBinary, 'run', '--provider', 'alphax-free', '--no-update', '--ndjson', '{prompt}'
+)
+python -c 'import os, subprocess, sys; raise SystemExit(subprocess.call([sys.executable, "scripts/agent_eval.py", "--manifest", "tests/agent_eval/tasks.json", "--agent-command", os.environ["ALPHACODE_EVAL_ARGV"], "--label", "AlphaCode Alphax Free smoke", "--output", "alphacode-smoke.json", "--timeout", "120", "--provider-audit"]))'
+```
+
+For comparison runs, use fresh workspaces, the same task fingerprints and
+timeouts, and explicit model and agent versions. Record verifier outcomes,
+agent exit codes, timeouts, elapsed time, and provider errors separately. If
+the products use different models, report the results as comparisons of the
+complete products. The three fixtures exercise validation, ordered
+deduplication, and a multi-file change. They serve as a smoke suite.
+
+## AlphaCode 1.1.22 smoke run, 2026-11-28
+
+The installed Windows release `1.1.22` (`71f4d0e`) completed all three tasks
+through Alphax Free, with one repetition and a 120-second agent timeout.
+Every task exited successfully and passed its independent verifier with a
+valid receipt. The historical runner's own suite passed all 16 tests.
+
+| Task | Agent wall time |
+| --- | ---: |
+| Quantity validation | 42.78 s |
+| Ordered deduplication | 23.69 s |
+| Inventory SKU normalization | 13.23 s |
+
+Manifest SHA-256 `17afb112c001ffbf439434308621ae42a98010f729167a3b576dfe9d26960558`.
+The model behind the free route was not fixed. The timings cover the entire
+agent invocation on this host, including provider round trips.
+
+### Codex Windows smoke run
+
+Codex CLI `0.171.0-alpha.13.2` used the same manifest and timeout with its
+default model and the `workspace-write` sandbox. Its Windows workspace runtime
+failed to start on this host. All three agent invocations exited with code zero,
+and all three independent verifiers failed because the fixtures were unmodified.
+This run exposes a local setup failure and provides no comparison of patch
+quality. Claude Code has no result in this baseline.
+
+## AlphaCode 1.1.13 historical results
 
 Both runs used the bundled three-task manifest, a 75-second budget per task,
 one repetition, and the Alphax Free route. Windows DNS resolution for that

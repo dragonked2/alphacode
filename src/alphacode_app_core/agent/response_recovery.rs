@@ -266,6 +266,7 @@ impl Agent {
     ///   model not found, etc. Retrying these just burns time and quota.
     /// - "Empty response" / "guardrail" / "refusal": those are handled by
     ///   the other `maybe_continue_*` helpers, not by retrying the call.
+    ///
     /// True when an error means "the provider is momentarily unable to serve
     /// this request", as opposed to "this request is wrong".
     ///
@@ -1160,12 +1161,6 @@ mod provider_error_tests {
         ));
     }
 
-    /// The Alphax Free gateway's sanitized mid-stream error (see
-    /// `alphax_free_stream_error`) is the exact message users hit when a free
-    /// route dies mid-response. It must classify as transient so the
-    /// auto-continue path commits the partial output and resumes instead of
-    /// stalling the turn until the user types "continue" by hand.
-    #[test]
     /// The live failure: a busy upstream ended the turn and the session sat
     /// idle until a human typed "ok" four times.
     #[test]
@@ -1248,6 +1243,11 @@ The cache is now poisoned and serving the payload.",
         }
     }
 
+    /// The Alphax Free gateway's sanitized mid-stream error (see
+    /// `alphax_free_stream_error`) is the exact message users hit when a free
+    /// route dies mid-response. It must classify as transient so the
+    /// auto-continue path commits the partial output and resumes instead of
+    /// stalling the turn until the user types "continue" by hand.
     #[test]
     fn alphax_free_midstream_error_is_transient_for_auto_continue() {
         assert!(Agent::is_transient_provider_error(

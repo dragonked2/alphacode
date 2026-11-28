@@ -281,13 +281,11 @@ fn extend_hits<'a>(
     }
 }
 
-fn same_source(
-    cached: &Option<(Arc<Vec<String>>, usize)>,
-    live: Option<&PreparedSection>,
-) -> bool {
+fn same_source(cached: &Option<(Arc<Vec<String>>, usize)>, live: Option<&PreparedSection>) -> bool {
     match (cached, live) {
         (Some((lines, start)), Some(section)) => {
-            *start == section.line_start && Arc::ptr_eq(lines, &section.prepared.wrapped_plain_lines)
+            *start == section.line_start
+                && Arc::ptr_eq(lines, &section.prepared.wrapped_plain_lines)
         }
         (None, None) => true,
         _ => false,
@@ -305,7 +303,10 @@ fn extend_section_hits(
     if !matcher.needle.is_empty() {
         extend_hits(
             matches,
-            lines.iter().enumerate().map(|(offset, text)| (start + offset, text.as_str())),
+            lines
+                .iter()
+                .enumerate()
+                .map(|(offset, text)| (start + offset, text.as_str())),
             matcher,
         );
     }
@@ -333,7 +334,10 @@ pub fn refresh_index(
     let body_changed = current.signature.query != query
         || current.signature.case_sensitive != case_sensitive
         || !same_source(&current.body, body);
-    if !body_changed && current.is_current_for(&signature) && same_source(&current.streaming, streaming) {
+    if !body_changed
+        && current.is_current_for(&signature)
+        && same_source(&current.streaming, streaming)
+    {
         return;
     }
     let matcher = LineMatcher::new(query, case_sensitive);

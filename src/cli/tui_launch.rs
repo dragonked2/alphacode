@@ -15,8 +15,8 @@ use super::terminal::{
     init_tui_runtime, print_session_resume_hint, set_current_session, spawn_session_signal_watchers,
 };
 
-pub(crate) use crate::alphacode_app_core::session_launch::resumed_window_title;
 pub use super::console_client::run_client;
+pub(crate) use crate::alphacode_app_core::session_launch::resumed_window_title;
 
 pub async fn run_tui_client(
     resume_session: Option<String>,

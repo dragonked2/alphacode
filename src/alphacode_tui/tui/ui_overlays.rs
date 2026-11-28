@@ -716,7 +716,10 @@ pub(super) fn draw_help_overlay(frame: &mut Frame, area: Rect, scroll: usize, ap
     lines.push(Line::from(Span::styled("  Navigation", section_style)));
     lines.push(Line::from(""));
     lines.push(key_entry("PageUp / PageDown", "Scroll history"));
-    lines.push(key_entry("Ctrl+End", "Jump to the latest reply and resume following"));
+    lines.push(key_entry(
+        "Ctrl+End",
+        "Jump to the latest reply and resume following",
+    ));
     lines.push(key_entry("Up / Down", "Scroll history (when input empty)"));
     lines.push(key_entry(
         "Ctrl+J / Ctrl+K",
