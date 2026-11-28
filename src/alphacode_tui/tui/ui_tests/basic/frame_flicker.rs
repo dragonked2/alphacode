@@ -1,5 +1,13 @@
 #[test]
 fn test_redraw_interval_uses_low_frequency_during_remote_startup_phase() {
+    // The flicker UI notice has no age cutoff under cfg(test), so an event left
+    // in the global flicker history by an earlier flicker test makes
+    // `has_notification()` true here, and `static_text_chrome_active` then
+    // short-circuits `redraw_interval` to REDRAW_IDLE before the remote-startup
+    // branch. Serialize against the flicker tests and start from a clean
+    // history so the scheduler state is deterministic.
+    let _lock = viewport_snapshot_test_lock();
+    clear_flicker_frame_history_for_tests();
     let idle = TestState {
         anim_elapsed: 10.0,
         display_messages: vec![DisplayMessage::system("seed".to_string())],
