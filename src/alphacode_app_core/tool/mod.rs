@@ -38,6 +38,7 @@ mod feroxbuster;
 mod ffuf;
 mod gau;
 mod gf;
+mod git_attribution;
 mod gmail;
 mod goal;
 mod gobuster;
