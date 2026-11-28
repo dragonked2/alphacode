@@ -33,8 +33,8 @@ pub async fn run(args: &crate::cli::args::BugBountyCommand) -> anyhow::Result<()
             silent,
             json,
             dry_run,
-            resume,
-        } => orchestrate(target, output, *silent, *json, *dry_run, *resume).await,
+            resume_run,
+        } => orchestrate(target, output, *silent, *json, *dry_run, *resume_run).await,
         crate::cli::args::BugBountyCommand::List { json } => list(*json),
         crate::cli::args::BugBountyCommand::Doctor { tools, json } => {
             doctor(tools, *json);

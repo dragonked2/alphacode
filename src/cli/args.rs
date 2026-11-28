@@ -1189,9 +1189,14 @@ pub(crate) enum BugBountyCommand {
         #[arg(long)]
         dry_run: bool,
 
-        /// Resume from previous run
-        #[arg(long)]
-        resume: bool,
+        /// Resume from previous run. Named `--resume-run`, not
+        /// `--resume`: the global `--resume` is `Option<String>`
+        /// (session id) and is propagated into every subcommand, so a
+        /// local `bool` field with the same clap id made
+        /// `bug-bounty orchestrate` panic in clap's downcast on every
+        /// invocation (found by dogfooding v1.1.23).
+        #[arg(long = "resume-run")]
+        resume_run: bool,
     },
     /// Report which recon tools are present and which are missing, with the
     /// exact install command for each.
