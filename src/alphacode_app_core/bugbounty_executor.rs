@@ -1124,6 +1124,11 @@ async fn execute_task(
         stop_reason: "execution interrupted before completion".to_string(),
         input_manifest: manifest_name,
         raw_artifacts: Vec::new(),
+        actor: task
+            .params
+            .get("actor")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
     };
     // The audit exists before the first external call, so an interrupted run
     // leaves an explicit unresolved attempt rather than silently losing it.

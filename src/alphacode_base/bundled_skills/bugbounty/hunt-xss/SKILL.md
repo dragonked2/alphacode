@@ -61,3 +61,149 @@ against your own test account is the whole proof.
 - In JS string (needs different escape) → not XSS
 - Self-XSS only → **not reportable** (Gate 6); do not try to weaponize delivery
 - CSP blocks execution → not XSS (report the CSP gap separately, if at all)
+
+## CONTEXT INVENTORY — FIND THE SINK BEFORE THE PAYLOAD
+
+XSS hunting fails when you spray payloads before you know where input lands.
+Inventory first: for every parameter, header, cookie, filename, and stored
+field, record (a) where it reflects or persists, and (b) the exact context.
+
+```
+Contexts and what breaks out of them:
+HTML body        → tag injection, event handlers
+Quoted attribute → quote close + event handler (href/src are special: scheme)
+Unquoted attr    → space or / + event handler
+JS string        → quote close, </script> close, template literal ${}
+JS code block    → operator/statement injection, comment close
+URL parameter    → javascript:/data: only if it lands in href/src/action
+JSON in <script> → </script> breakout; escaped \/ or \u003c is the tell
+CSS context      → expression() is dead; url()/import seams only
+```
+
+Sources for DOM XSS — grep the shipped JS, don't guess:
+
+```
+Sources: location.* (href/search/hash), document.URL/referrer,
+         window.name, postMessage events, localStorage/sessionStorage,
+         URLSearchParams, cookie values read by JS
+Sinks:   innerHTML/outerHTML, insertAdjacentHTML, document.write/writeln,
+         eval, Function, setTimeout/setInterval(string), jQuery .html()/
+         .append()/$(), location assignment, srcdoc, DOMParser into live DOM
+```
+
+Workflow: pick one source, trace it through minified code with a unique
+marker string (`xsstrace7f3`), confirm it reaches a sink unsanitised, then
+build the smallest payload for that context. A marker that lands encoded in
+HTML but raw in a JS string is two different findings with two different
+payloads — test each landing spot separately.
+
+## FRAMEWORK AUTO-ESCAPE SEAMS
+
+React, Vue, Angular escape by default. The bugs live in the explicit opt-outs:
+
+```
+React:   dangerouslySetInnerHTML, href={userInput} (javascript: passes),
+         ref-based DOM writes, markdown renderers without sanitisation
+Vue:     v-html, :href bindings, template compilation from user strings,
+         Vue.compile / runtime-only template from DOM
+Angular: bypassSecurityTrustHtml/Url/ResourceUrl, [innerHTML],
+         template injection when server renders user strings as templates
+Server:  markdown → HTML (link/image URLs, raw HTML passthrough),
+         template engines with autoescape off per-variable (|safe, {{{ }}}),
+         PDF/email generators rendering the same stored HTML
+```
+
+Framework version matters: older AngularJS in the page means client-side
+template injection — `{{constructor.constructor('alert(1)')()}}` in a reflected
+field is a sandbox escape, not a curiosity. Check for mixed stacks: a modern
+SPA embedding one legacy widget is the classic seam.
+
+## STORED-VIA-FILE AND PREVIEW SURFACES
+
+Stored XSS hides where content is *processed*, not typed:
+
+```
+- SVG uploads (script inside SVG executes when served as image/svg+xml
+  from the app origin — same-origin serving is the bug, the SVG is the vector)
+- Markdown/image alt text, filenames reflected in galleries and admin queues
+- CSV/Excel imports rendered in dashboards (formula injection is separate;
+  HTML in imported cells rendered raw is XSS)
+- Profile fields consumed by OTHER apps: mobile WebViews, admin panels,
+  support tooling, email clients — test where it's read, not where it's written
+- Rich-text editors, comment previews, oEmbed/link unfurlers, PDF previews
+- Error pages and logs viewed in internal dashboards (User-Agent, Referer,
+  404 paths) — blind XSS territory; use a canary callback on YOUR infra
+```
+
+## CSP EVALUATION AND BYPASS STRATEGY
+
+Read the policy before fighting it. Fetch headers, note every directive:
+
+```
+1. No CSP / unsafe-inline in script-src → policy is decoration; say so.
+2. script-src with a host allowlist → look for JSONP endpoints, Angular/
+   jQuery hosted there, open file upload on an allowed host, or any
+   user-controllable .js path on an allowed origin.
+3. nonce-based → does the nonce leak (cached pages, dangling markup
+   injection into an existing script block, nonce reused across responses)?
+   Is there a strict-dynamic gap via script gadgets in the page's own JS?
+4. object-src/base-uri missing → <base> hijack and plugin vectors remain
+   even when script-src is tight; report as hardening, not as XSS.
+5. Report-Only header → it blocks nothing. Note it and move on.
+```
+
+CSP bypass claims need the same proof standard: the payload must execute
+*with the real policy in force*, in a browser, not with the header stripped.
+
+## MUTATION XSS AND DOM CLOBBERING
+
+mXSS: payload is inert at parse time but mutates when the browser
+re-serialises it — typically inside `innerHTML` round-trips, sanitizer
+output re-parsed in a different namespace (SVG/MathML integration points),
+or rich-text editors that parse → serialise → re-insert. Test by placing
+the candidate in the actual editor/sanitizer flow and inspecting the DOM
+*after* the round-trip, not the raw response.
+
+DOM clobbering: attacker-controlled `id`/`name` attributes overwrite
+expected globals (`window.x`, `document.forms`, config objects). Look for
+JS that reads `window.<name>` or element globals without declaring them,
+then inject markup (through any HTML injection, even a "safe" one that
+strips script) defining that name. Impact is logic corruption — undefined
+checks pass, URLs/config get attacker values — prove the variable read,
+not just the injection.
+
+## PROOF DISCIPLINE AND IMPACT ESCALATION
+
+- Self-XSS is not a finding. If execution requires the victim to paste
+  into their own console or visit a payload only they can create, stop.
+- A stored payload that fires only in your own account view is self-XSS
+  until you show another role (or an unauthenticated view) rendering it.
+- Escalation that counts: payload fires in an admin/moderation queue →
+  demonstrate on a test admin account you control; CSRF token readable
+  from DOM → show the token node is reachable, don't perform the action;
+  HttpOnly set → pivot the claim: DOM access, actions-as-victim, and
+  token-in-DOM theft are still real impact; say which one you proved.
+- Session riding via XSS is an impact *statement*, not a licence: one
+  benign action-as-victim on your own second account is the ceiling.
+
+## FALSE-POSITIVE TRAPS
+
+- Reflection inside a JSON response with `application/json` and no HTML
+  sniffing path → not XSS until a browser renders it as HTML.
+- Payload executes only with a header/cookie the victim cannot be made
+  to send → delivery problem; downgrade or drop.
+- Sanitizer strips your test string but a *different* context (attribute
+  vs body) was never tested → inconclusive, not negative.
+- Framework escapes in the SPA but the same field is rendered raw in the
+  PDF/email/admin export → that's the finding; test every consumer.
+
+## REPORTING CHECKLIST
+
+- [ ] Type (reflected/stored/DOM/mXSS) and exact source → sink path
+- [ ] Context (HTML/attr/JS/URL) and the minimal working payload
+- [ ] Browser proof: screenshot/recording of execution in victim context
+- [ ] Who is affected: roles that render it, authentication required
+- [ ] CSP in force during proof, and how the payload coexists with it
+- [ ] Cookie flags checked; impact claimed = impact actually demonstrated
+- [ ] Self-XSS excluded explicitly (another account/role renders it)
+- [ ] Affected consumers listed (web, admin, mobile WebView, email, PDF)
