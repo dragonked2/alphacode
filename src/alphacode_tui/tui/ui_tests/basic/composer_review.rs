@@ -248,7 +248,10 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
                 assert!(rendered.contains("◆ AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provider"), "{rendered}");
                 assert!(rendered.contains("-workspace"), "{rendered}");
-                assert_eq!(banner.len(), 3, "the workspace header stays compact");
+                let wordmark = crate::alphacode_brand::WORDMARK_BLOCK;
+                assert_eq!(banner.len(), wordmark.len() + 3);
+                assert!(banner[0].starts_with(wordmark[0].trim_end()));
+                assert!(banner[wordmark.len()].contains("AlphaCode"));
             } else {
                 assert!(rendered.contains("AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provid…"), "{rendered}");

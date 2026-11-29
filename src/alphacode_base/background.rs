@@ -620,7 +620,7 @@ impl BackgroundTaskManager {
     ) -> BackgroundTaskInfo {
         // Alt+B hand-offs wake the agent on completion so it resumes work
         // automatically instead of having to poll with `bg wait`.
-        self.adopt_with_options(tool_name, None, session_id, true, true, handle, None)
+        self.adopt_with_options(tool_name, None, session_id, true, true, handle)
             .await
     }
 
@@ -635,6 +635,25 @@ impl BackgroundTaskManager {
         session_id: &str,
         notify: bool,
         wake: bool,
+        handle: JoinHandle<Result<crate::alphacode_tool_types::ToolOutput>>,
+    ) -> BackgroundTaskInfo {
+        self.adopt_with_live_output(
+            tool_name,
+            display_name,
+            session_id,
+            (notify, wake),
+            handle,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn adopt_with_live_output(
+        &self,
+        tool_name: &str,
+        display_name: Option<String>,
+        session_id: &str,
+        (notify, wake): (bool, bool),
         handle: JoinHandle<Result<crate::alphacode_tool_types::ToolOutput>>,
         live_output: Option<Arc<std::sync::Mutex<String>>>,
     ) -> BackgroundTaskInfo {

@@ -67,9 +67,14 @@ fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
         let rows: Vec<String> = (0..40)
             .map(|y| (0..100).map(|x| buffer[(x, y)].symbol()).collect())
             .collect();
-        let identity_row = 0;
-        assert!(rows[0].contains("AlphaCode"));
-        assert_eq!(last_layout_snapshot().unwrap().messages_area.y, 3);
+        let wordmark = crate::alphacode_brand::WORDMARK_BLOCK;
+        let identity_row = wordmark.len();
+        assert!(rows[0].starts_with(wordmark[0].trim_end()));
+        assert!(rows[identity_row].contains("AlphaCode"));
+        assert_eq!(
+            usize::from(last_layout_snapshot().unwrap().messages_area.y),
+            identity_row + 3
+        );
         assert!(
             rows[identity_row].contains("GPT-5.2"),
             "model: {}",

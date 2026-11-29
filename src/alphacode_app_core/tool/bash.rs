@@ -1533,20 +1533,16 @@ mod utf8_truncation_tests {
     /// measurement rather than only advancing it.
     #[test]
     fn activity_tracker_measures_silence_from_last_output() {
-        let tracker = ActivityTracker::new();
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(
-            tracker.idle() >= Duration::from_millis(20),
-            "a silent command accrues idle time"
-        );
-        tracker.record();
-        assert!(
-            tracker.idle() < Duration::from_millis(20),
-            "output must reset the idle clock"
-        );
+        let mut tracker = ActivityTracker::new();
+        tracker.origin -= Duration::from_secs(1);
         let clone = tracker.clone();
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(clone.idle() >= tracker.idle());
+        assert!(tracker.idle() >= Duration::from_secs(1));
+
+        let earliest_record = tracker.origin.elapsed().as_millis() as u64;
+        tracker.record();
+        let latest_record = tracker.origin.elapsed().as_millis() as u64;
+        let recorded = clone.last_activity_ms.load(Ordering::Relaxed);
+        assert!((earliest_record..=latest_record).contains(&recorded));
     }
 
     /// Both streams must feed the tracker: a command that only writes to stderr
@@ -1554,13 +1550,15 @@ mod utf8_truncation_tests {
     #[tokio::test]
     async fn tracked_reader_marks_activity_on_every_stream() {
         let tracker = ActivityTracker::new();
-        std::thread::sleep(Duration::from_millis(25));
-        let before = tracker.idle();
+        let tracker = ActivityTracker {
+            origin: tracker.origin - Duration::from_secs(1),
+            ..tracker
+        };
         let mut reader = std::io::Cursor::new(b"partial progress\n".to_vec());
         let captured = read_stream_capped_tracked(&mut reader, 1024, tracker.clone(), None).await;
         assert_eq!(captured, "partial progress\n");
         assert!(
-            tracker.idle() < before,
+            tracker.last_activity_ms.load(Ordering::Relaxed) >= 1_000,
             "reader output must refresh activity"
         );
     }
@@ -2326,12 +2324,14 @@ impl BashTool {
         // background manager, which wakes this session on completion.
         let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
         let info = crate::background::global()
-            .adopt_with_options(
+            .adopt_with_live_output(
                 "bash",
                 Some(display_name.clone()),
                 &ctx.session_id,
-                params.notify,
-                automatic_background_wake(params.wake, ctx.execution_mode),
+                (
+                    params.notify,
+                    automatic_background_wake(params.wake, ctx.execution_mode),
+                ),
                 work_handle,
                 Some(live_output),
             )
