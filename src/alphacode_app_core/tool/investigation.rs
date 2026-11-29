@@ -647,7 +647,8 @@ impl Tool for InvestigationTool {
             })?,
             "finalize_finding" => runtime::update(&ctx.session_id, |state| {
                 use crate::alphacode_security_core::{
-                    EngagementMode, LiveScope, SecurityContext, ValidationEngine,
+                    EngagementMode, LiveScope, QualityControl, SecurityContext, ValidationEngine,
+                    VerifierVerdict,
                 };
                 let mut finding = params
                     .finding
@@ -678,7 +679,27 @@ impl Tool for InvestigationTool {
                     state.research.objective.clone(),
                     LiveScope::new(EngagementMode::BugBounty, lead.asset.clone()),
                 );
-                let validation = ValidationEngine::validate(&finding, &context);
+                let mut validation = ValidationEngine::validate(&finding, &context);
+                // The adversarial half of validation runs here, where the
+                // finding is finalized: the review tries to disprove the
+                // finding, its confidence adjustment is applied, and an
+                // independent arbitration verdict over the review is
+                // returned with the gates so the agent can corroborate
+                // before the report phase re-runs the same decision path.
+                let review =
+                    QualityControl::adversarial_review(&finding, &validation, "finalize_finding");
+                validation.final_confidence = QualityControl::apply_confidence_adjustment(
+                    validation.final_confidence,
+                    review.confidence_adjustment,
+                );
+                let arbitration = VerifierVerdict::decide(
+                    finding.id.clone(),
+                    "adversarial_review".to_string(),
+                    true,
+                    review.alternative_explanations.clone(),
+                    review.attempted_disproof.clone(),
+                );
+                validation.adversarial_review = Some(review);
                 ensure!(
                     validation.overall_passed,
                     "finding failed mandatory validation gates: {}",
@@ -687,7 +708,7 @@ impl Tool for InvestigationTool {
                 state.research.findings.retain(|old| old.id != finding.id);
                 state.research.findings.push(finding);
                 Ok(
-                    json!({"validation":validation,"report":"requires one independently evidenced impact edge and gap audit"}),
+                    json!({"validation":validation,"arbitration":arbitration,"report":"requires one independently evidenced impact edge and gap audit"}),
                 )
             })?,
             "classify_control" => runtime::update(&ctx.session_id, |state| {

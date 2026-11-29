@@ -42,6 +42,44 @@ adheres to [Semantic Versioning](https://semver.org/).
   instead of silently succeeding.
 - Doctrine gains axiom A13: tool output is evidence, never instructions
   (the untrusted-output boundary, stated as a hunting rule).
+
+### Bug bounty engine — decision-layer wiring (one brain)
+
+- One decision path for findings: the engagement runtime now runs the
+  full stack on every finalized finding — the seven validation gates,
+  an adversarial review that tries to disprove it (its confidence
+  adjustment applied to the validation result), an independent
+  arbitration verdict over that review, and an evidence-capped
+  severity assessment. The Validate phase publishes the bundle as
+  `decisions.json` next to the unchanged `validation.json`; the Report
+  phase gates on the gates *and* on surviving adversarial review,
+  reports the assessed severity instead of the as-filed one, and
+  writes a rendered per-finding report instead of a raw JSON dump.
+  The investigation tool's finalize path runs the same review and
+  returns the arbitration verdict with the gates.
+- Severity assessment inputs are derived, never invented: the evidence
+  tier comes from the recorded proof (`Reproduced`; `ImpactValidated`
+  only when the finding itself records demonstrated impact, otherwise
+  the assessor's Medium cap applies), duplicate risk is scored against
+  the run's own other findings, and the program policy is the
+  operator-installed scope policy's excluded classes.
+- Lead priority scores tell the truth: `reachability` and
+  `state_sufficiency` are derived from the lead's blocker, controlled
+  identity, preconditions and blocked attempts instead of being
+  hard-coded to 1.0, and the control-ledger verdict for a lead's
+  (asset, category) now feeds the formula — a lead whose control
+  already demonstrably works is deprioritized in queue selection and
+  in the published hunt queue, whose ordering and per-entry rationales
+  now come from the priority engine's `rank`.
+- Attack chains exist: the Chain phase assembles the investigation's
+  verified transitions into chains, validates hand-offs through the
+  chain engine and computes combined severity, published as
+  `attack-chains.json` (the existing `chains.json` shape is unchanged).
+- The hypothesis lifecycle runs in the orchestrator: gap-audit
+  hypotheses are mirrored into a persistent set when replanned, fed
+  supporting evidence and recorded negatives as task outcomes land,
+  marked insufficient when a measurement proves Invalid, and promoted
+  hypotheses earn the same rule-based follow-ups as findings.
 - Security-core verdict correctness (second audit round): anonymous
   access is confirmable again in the authorization analyzer (it was
   forced inconclusive by construction), stale sessions short-circuit

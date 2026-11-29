@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 use crate::alphacode_security_core::coverage::{self, CoverageDashboard, CoverageTracker};
 use crate::alphacode_security_core::proof::{HttpExchange, ProofObject, ProofVerdict};
 use crate::alphacode_security_core::{
+    EvidenceType, Hypothesis, HypothesisEvidence, HypothesisSet, VulnerabilityClass,
     control_ledger::{CanaryGate, CanaryVerdict, ControlLedger, ControlOutcome, ControlRecord},
     effort_planner::{self, EffortPlan, EvidencedHypothesis},
     gap_audit::{AuditCell, CellState, Gap, GapAudit},
@@ -213,6 +214,46 @@ fn vuln_class_for_task(task_id: &str) -> Option<String> {
         .iter()
         .find(|(needle, _)| id.contains(needle))
         .map(|(_, class)| (*class).to_string())
+}
+
+/// Map a canonical class slug (the strings [`vuln_class_for_task`] and
+/// the gap audit use) to the lifecycle type's vulnerability class.
+/// Slugs with no honest counterpart return `None` and are simply not
+/// mirrored into the hypothesis lifecycle, rather than being filed
+/// under a class they are not.
+fn vulnerability_class_for_slug(slug: &str) -> Option<VulnerabilityClass> {
+    Some(match slug {
+        "idor" => VulnerabilityClass::IdorBola,
+        "authorization" => VulnerabilityClass::MissingAuthorization,
+        "xss" => VulnerabilityClass::Xss,
+        "sqli" => VulnerabilityClass::SqlInjection,
+        "ssrf" => VulnerabilityClass::Ssrf,
+        "csrf" => VulnerabilityClass::Csrf,
+        "ssti" => VulnerabilityClass::Ssti,
+        "xxe" => VulnerabilityClass::Xxe,
+        "jwt" => VulnerabilityClass::JwtAttack,
+        "cors" => VulnerabilityClass::CorsMisconfiguration,
+        "open-redirect" => VulnerabilityClass::OpenRedirect,
+        "path-traversal" => VulnerabilityClass::PathTraversal,
+        "nosql" => VulnerabilityClass::NoSqlInjection,
+        "graphql" => VulnerabilityClass::GraphQlInjection,
+        "file-upload" => VulnerabilityClass::FileUpload,
+        "request-smuggling" => VulnerabilityClass::HttpRequestSmuggling,
+        "cache-poisoning" => VulnerabilityClass::CachePoisoning,
+        "prototype-pollution" => VulnerabilityClass::PrototypePollution,
+        "race-condition" => VulnerabilityClass::RaceCondition,
+        "oauth" => VulnerabilityClass::OAuthMisconfiguration,
+        "otp" | "mfa" => VulnerabilityClass::MfaBypass,
+        "saml-sso" => VulnerabilityClass::SamlInjection,
+        "passkeys" => VulnerabilityClass::AuthenticationBypass,
+        "business-logic" => VulnerabilityClass::BusinessLogicFlaw,
+        "deserialization" => VulnerabilityClass::InsecureDeserialization,
+        "crlf" => VulnerabilityClass::HttpResponseSplitting,
+        "subdomain-takeover" => VulnerabilityClass::SubdomainTakeover,
+        "apikey-leak" => VulnerabilityClass::HardcodedCredentials,
+        "security-headers" => VulnerabilityClass::Misconfiguration,
+        _ => return None,
+    })
 }
 
 /// A plausible DNS hostname: labels of alphanumerics/hyphens/underscores,
@@ -457,6 +498,13 @@ pub struct BugBountyOrchestrator {
     /// candidate becomes a finding only by passing through
     /// [`BugBountyOrchestrator::record_verified_finding`].
     pub vulnerabilities: Arc<RwLock<HashMap<String, String>>>,
+    /// Persistent hypothesis lifecycle, mirrored from the effort
+    /// planner's per-wave hypotheses: inserted when a gap is planned,
+    /// fed evidence as task outcomes land, marked insufficient when a
+    /// measurement proves invalid, and consulted for promotion before
+    /// follow-up tasks are generated. The planner's own hypotheses stay
+    /// ephemeral; this set is the memory across waves.
+    pub hypothesis_set: Arc<RwLock<HypothesisSet>>,
     /// Findings whose structured proof verified against observed exchanges.
     pub verified_findings: Arc<RwLock<HashMap<String, VerifiedFinding>>>,
     /// HTTP exchanges actually observed, used to cross-check proofs.
@@ -506,6 +554,7 @@ impl BugBountyOrchestrator {
             subdomains: Arc::new(RwLock::new(HashSet::new())),
             urls: Arc::new(RwLock::new(HashSet::new())),
             vulnerabilities: Arc::new(RwLock::new(HashMap::new())),
+            hypothesis_set: Arc::new(RwLock::new(HypothesisSet::new())),
             verified_findings: Arc::new(RwLock::new(HashMap::new())),
             observed_exchanges: Arc::new(RwLock::new(Vec::new())),
             ports: Arc::new(RwLock::new(HashSet::new())),
@@ -609,7 +658,11 @@ impl BugBountyOrchestrator {
     /// two adjustments cannot compound across waves; this pass only ever
     /// pulls a task earlier, never pushes one later.
     pub async fn replan_from_gaps(&self) -> EffortPlan {
-        let hypotheses: Vec<EvidencedHypothesis> = {
+        let (hypotheses, mirror, invalid): (
+            Vec<EvidencedHypothesis>,
+            Vec<(String, String, Option<String>)>,
+            Vec<(String, Option<String>)>,
+        ) = {
             let audit = self.gap_audit.read().await;
             let mut best_by_class: HashMap<String, AuditCell> = HashMap::new();
             for cell in audit
@@ -625,7 +678,26 @@ impl BugBountyOrchestrator {
                     best_by_class.insert(cell.class.clone(), cell);
                 }
             }
-            best_by_class
+            // Lifecycle mirror data: (class, surface, blocker) for every
+            // planned gap, plus the classes whose measurement came back
+            // Invalid in this audit.
+            let mirror: Vec<(String, String, Option<String>)> = best_by_class
+                .values()
+                .map(|cell| {
+                    (
+                        cell.class.clone(),
+                        cell.surface.clone(),
+                        cell.blocker.clone(),
+                    )
+                })
+                .collect();
+            let invalid: Vec<(String, Option<String>)> = audit
+                .planned_cells()
+                .into_iter()
+                .filter(|cell| cell.state == CellState::Invalid)
+                .map(|cell| (cell.class.clone(), cell.blocker.clone()))
+                .collect();
+            let hypotheses = best_by_class
                 .into_values()
                 .map(|cell| {
                     let mut hypothesis = EvidencedHypothesis::new(
@@ -638,8 +710,41 @@ impl BugBountyOrchestrator {
                     hypothesis.blocker = cell.blocker.clone();
                     hypothesis
                 })
-                .collect()
+                .collect();
+            (hypotheses, mirror, invalid)
         };
+        // Drive the persistent hypothesis lifecycle from the same audit:
+        // new gaps enter the set (existing entries keep their accumulated
+        // evidence), and classes whose measurement proved Invalid are
+        // marked insufficient with the blocker as the missing piece.
+        {
+            let mut set = self.hypothesis_set.write().await;
+            for (class, surface, blocker) in &mirror {
+                if set.get(class).is_none()
+                    && let Some(vuln_class) = vulnerability_class_for_slug(class)
+                {
+                    let mut hypothesis = Hypothesis::new(
+                        class.clone(),
+                        format!("Test {class} on {surface}"),
+                        vuln_class,
+                        surface.clone(),
+                        "gap audit: class is an open coverage gap on this surface".to_string(),
+                    );
+                    hypothesis.blocker = blocker.clone();
+                    set.insert(hypothesis);
+                }
+            }
+            for (class, blocker) in &invalid {
+                set.mark_insufficient(
+                    class,
+                    vec![
+                        blocker
+                            .clone()
+                            .unwrap_or_else(|| "measurement invalid".to_string()),
+                    ],
+                );
+            }
+        }
         let plan = self.plan_effort(hypotheses);
         if plan.ordered.is_empty() {
             return plan;
@@ -1795,12 +1900,38 @@ impl BugBountyOrchestrator {
             ),
         ];
         let vulns = self.vulnerabilities.read().await;
-        if vulns.is_empty() {
+        // Follow-up sources: recorded findings, plus hypotheses the
+        // lifecycle has promoted (supported, confirmed, verification
+        // complete) whose class no finding covers yet — a promoted
+        // hypothesis earns the same deep-pass follow-ups a finding
+        // would, with its lineage pointing at the hypothesis.
+        let promoted: Vec<(String, String)> = {
+            let set = self.hypothesis_set.read().await;
+            set.promotion_candidates()
+                .iter()
+                .map(|h| (format!("hypothesis_{}", h.id), h.description.clone()))
+                .collect()
+        };
+        let mut sources: Vec<(String, String)> = vulns
+            .iter()
+            .map(|(id, detail)| (id.clone(), detail.clone()))
+            .collect();
+        for (id, detail) in promoted {
+            let class = id.trim_start_matches("hypothesis_").to_lowercase();
+            if !sources
+                .iter()
+                .any(|(existing, _)| existing.to_lowercase().contains(&class))
+            {
+                sources.push((id, detail));
+            }
+        }
+        if sources.is_empty() {
             return Vec::new();
         }
+        drop(vulns);
         let mut tasks = self.tasks.write().await;
         let mut created = Vec::new();
-        for (vuln_id, detail) in vulns.iter() {
+        for (vuln_id, detail) in sources.iter() {
             let haystack = format!("{vuln_id} {detail}").to_lowercase();
             for (keywords, rule_id, tool, rationale) in RULES {
                 if !keywords.iter().any(|k| haystack.contains(k)) {
@@ -1877,6 +2008,7 @@ impl BugBountyOrchestrator {
         let tasks = self.tasks.read().await;
         let coverage = self.execution_coverage.read().await;
         let mut outcomes = self.tool_outcomes.write().await;
+        let mut hypothesis_updates: Vec<(String, bool, String)> = Vec::new();
         for (id, result) in results {
             let Some(task) = tasks.get(id) else { continue };
             let audited = coverage.iter().rev().find(|a| &a.task_id == id);
@@ -1890,6 +2022,39 @@ impl BugBountyOrchestrator {
                 task.estimated_duration,
                 if useful_evidence { 1.0 } else { 0.1 },
             );
+            if let Some(class) = vuln_class_for_task(id) {
+                hypothesis_updates.push((class, useful_evidence, task.tool.clone()));
+            }
+        }
+        drop(outcomes);
+        drop(coverage);
+        drop(tasks);
+        // Feed the same outcomes into the hypothesis lifecycle: useful
+        // evidence supports the class hypothesis; an outcome without it
+        // is a recorded negative on the tool's dimension, so repeated
+        // empty passes accumulate toward the hypothesis's own kill and
+        // insufficiency rules instead of evaporating with the wave.
+        if !hypothesis_updates.is_empty() {
+            let mut set = self.hypothesis_set.write().await;
+            for (class, useful_evidence, tool) in hypothesis_updates {
+                let Some(hypothesis) = set.get_mut(&class) else {
+                    continue;
+                };
+                if useful_evidence {
+                    hypothesis.add_evidence(HypothesisEvidence {
+                        id: format!("{class}-evidence-{}", hypothesis.evidence.len()),
+                        description: format!("Task outcome produced useful evidence via {tool}"),
+                        evidence_type: EvidenceType::ToolOutput,
+                        data: String::new(),
+                        supports_hypothesis: Some(true),
+                        collected_by: Some(tool),
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                    });
+                } else {
+                    let _ =
+                        hypothesis.record_negative("task completed without useful evidence", &tool);
+                }
+            }
         }
     }
 

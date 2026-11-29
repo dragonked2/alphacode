@@ -88,14 +88,60 @@ pub struct InvestigationLead {
 }
 
 impl InvestigationLead {
-    pub fn priority_score(&self) -> f64 {
-        let Some(plan) = &self.research.plan else {
-            return 0.0;
+    /// Whether the control ledger has already established that the control
+    /// for this lead's (asset, category) works. A working control is the
+    /// ×0.3 deprioritizer in the priority formula: re-testing a control
+    /// that demonstrably holds is near-wasted budget. `should_continue`
+    /// cannot answer this — it also returns false for defeated controls,
+    /// which are the opposite of "control OK" — so the verdict is read
+    /// from the record's outcome directly.
+    pub fn control_ok(&self, controls: &super::control_ledger::ControlLedger) -> bool {
+        controls
+            .get(&self.asset, &self.category)
+            .is_some_and(|record| {
+                record.outcome == super::control_ledger::ControlOutcome::ControlWorks
+            })
+    }
+
+    /// Build the priority inputs from the lead's own state.
+    ///
+    /// `reachability` and `state_sufficiency` used to be hard-coded to
+    /// 1.0, which claimed every planned lead was fully reachable with
+    /// sufficient fixtures — the formula's two main discounts never
+    /// fired. They are now derived from what the lead actually records:
+    /// a set blocker means the precondition is not currently reachable;
+    /// a controlled identity (on the lead or in the plan's request
+    /// profile) means the actor side is in hand; blocked attempts are
+    /// direct evidence the state was insufficient; unmet preconditions
+    /// with no supporting evidence yet mean fixtures are still owed.
+    pub fn priority_inputs(
+        &self,
+        control_ok: bool,
+    ) -> Option<super::priority_score::PriorityInputs> {
+        let plan = self.research.plan.as_ref()?;
+        let reachability = if self.blocker.is_some() {
+            0.25
+        } else if self.identity.is_some() || plan.request.actor_label.is_some() {
+            1.0
+        } else {
+            0.6
         };
-        super::priority_score::score(&super::priority_score::PriorityInputs {
+        let state_sufficiency = if self
+            .research
+            .attempts
+            .iter()
+            .any(|attempt| attempt.outcome == AttemptOutcome::Blocked)
+        {
+            0.3
+        } else if !self.preconditions.is_empty() && self.supporting.is_empty() {
+            0.6
+        } else {
+            1.0
+        };
+        Some(super::priority_score::PriorityInputs {
             impact: (f64::from(self.impact_potential) / 20.0).clamp(1.0, 5.0),
-            reachability: 1.0,
-            state_sufficiency: 1.0,
+            reachability,
+            state_sufficiency,
             evidence_yield: (f64::from(self.information_gain) / 100.0).clamp(0.0, 1.0),
             cost: f64::from(self.cost) / (f64::from(self.cost) + 100.0),
             setup_debt: f64::from(self.risk) / (f64::from(self.risk) + 100.0),
@@ -112,10 +158,24 @@ impl InvestigationLead {
                 ]
                 .iter()
                 .any(|class| self.category.to_ascii_lowercase().contains(class)),
-            control_ok: false,
+            control_ok,
             has_oracle: !plan.success_oracle.trim().is_empty(),
         })
-        .0
+    }
+
+    pub fn priority_score(&self) -> f64 {
+        self.priority_score_with_control(false)
+    }
+
+    /// Priority score with the control-ledger verdict for this lead's
+    /// (asset, category) fed into the formula. Callers that hold the
+    /// ledger (the engagement runtime) use this; the plain
+    /// [`Self::priority_score`] remains for callers that cannot see it.
+    pub fn priority_score_with_control(&self, control_ok: bool) -> f64 {
+        let Some(inputs) = self.priority_inputs(control_ok) else {
+            return 0.0;
+        };
+        super::priority_score::score(&inputs).0
     }
 }
 
@@ -859,6 +919,34 @@ impl InvestigationIntelligence {
         max_risk: u32,
         eligible: impl Fn(&InvestigationLead) -> bool,
     ) -> Option<&InvestigationLead> {
+        self.next_matching_scored(policy, max_cost, max_risk, None, eligible)
+    }
+
+    /// [`Self::next_matching`] with the control ledger consulted per lead:
+    /// a lead whose (asset, category) control is already verified working
+    /// is deprioritized by the formula's control-OK multiplier instead of
+    /// competing on equal footing with untested controls. The engagement
+    /// runtime owns the ledger, so it passes it in; the ranking rule and
+    /// eligibility semantics are otherwise identical.
+    pub fn next_matching_with_controls(
+        &self,
+        policy: &ScopePolicy,
+        max_cost: u32,
+        max_risk: u32,
+        controls: &super::control_ledger::ControlLedger,
+        eligible: impl Fn(&InvestigationLead) -> bool,
+    ) -> Option<&InvestigationLead> {
+        self.next_matching_scored(policy, max_cost, max_risk, Some(controls), eligible)
+    }
+
+    fn next_matching_scored(
+        &self,
+        policy: &ScopePolicy,
+        max_cost: u32,
+        max_risk: u32,
+        controls: Option<&super::control_ledger::ControlLedger>,
+        eligible: impl Fn(&InvestigationLead) -> bool,
+    ) -> Option<&InvestigationLead> {
         self.leads
             .values()
             .filter(|lead| {
@@ -887,7 +975,8 @@ impl InvestigationIntelligence {
                 // cost and risk.
                 let key = |lead: &InvestigationLead| -> (u8, f64) {
                     if lead.research.plan.is_some() {
-                        (1, lead.priority_score())
+                        let control_ok = controls.is_some_and(|ledger| lead.control_ok(ledger));
+                        (1, lead.priority_score_with_control(control_ok))
                     } else {
                         let utility =
                             f64::from(lead.information_gain) + f64::from(lead.impact_potential);
