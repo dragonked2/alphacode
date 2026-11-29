@@ -870,6 +870,30 @@ async fn spawned_nonzero_exit_is_persisted_as_failed() -> Result<()> {
 }
 
 #[test]
+fn failed_completion_event_recovers_nonzero_exit_diagnostic() {
+    let event = BackgroundTaskCompleted {
+        task_id: "failed-task".into(),
+        tool_name: "bash".into(),
+        display_name: None,
+        session_id: String::new(),
+        status: BackgroundTaskStatus::Failed,
+        exit_code: Some(9),
+        output_preview: String::new(),
+        output_file: PathBuf::new(),
+        duration_secs: 0.0,
+        notify: false,
+        wake: false,
+    };
+    let snapshot = terminal_snapshot_from_event(&event);
+    assert_eq!(snapshot.status, BackgroundTaskStatus::Failed);
+    assert_eq!(snapshot.exit_code, Some(9));
+    assert_eq!(
+        snapshot.error.as_deref(),
+        Some("Command exited with code 9")
+    );
+}
+
+#[test]
 fn atomic_status_replacement_publishes_json_and_cleans_failed_scratch() -> Result<()> {
     let tmp = tempdir()?;
     let status_path = tmp.path().join("task.status.json");
