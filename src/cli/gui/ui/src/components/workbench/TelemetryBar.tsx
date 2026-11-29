@@ -222,7 +222,7 @@ export function TelemetryBar({
           </span>
 
           {showCostDetails && (
-            <div className="absolute bottom-full mb-2 left-0 w-60 p-2.5 rounded-xl bg-[#141926] border border-white/10 shadow-2xl text-[11px] space-y-1.5 z-50">
+            <div className="absolute bottom-full mb-2 left-0 w-60 p-2.5 rounded-xl bg-[var(--ac-bg-code)] border border-white/10 shadow-2xl text-[11px] space-y-1.5 z-50">
               <div className="font-sans font-bold text-zinc-200 border-b border-white/5 pb-1">
                 {isAr ? 'تفاصيل الاستهلاك الحقيقية' : 'Session Token & Cost Ledger'}
               </div>

@@ -359,13 +359,13 @@ export function ReconDashboard({
   return (
     <div
       className={cn(
-        'flex flex-col bg-[#0A0D14] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl',
+        'flex flex-col bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl',
         className,
       )}
       dir={dir}
     >
       {/* Top Banner / Target Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-[#121620] border-b border-[var(--ac-border)] shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)] shrink-0">
         <div className="flex items-center gap-3">
           <div className="p-2 rounded-xl bg-gradient-to-br from-[#F1C86A]/20 to-[#393124] border border-[#F1C86A]/30 text-[#F1C86A]">
             <Shield className="w-5 h-5" />
@@ -394,7 +394,7 @@ export function ReconDashboard({
           <select
             value={selectedTool}
             onChange={e => setSelectedTool(e.target.value as ReconToolName)}
-            className="bg-[#181D29] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#F1C86A] outline-none focus:border-[#F1C86A]"
+            className="bg-[var(--ac-bg-surface)] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#F1C86A] outline-none focus:border-[#F1C86A]"
           >
             {RECON_TOOLS.map(tool => {
               const info = binaries.find(b => b.binary === tool);
@@ -414,7 +414,7 @@ export function ReconDashboard({
               onChange={e => setTarget(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && handleStartScan()}
               placeholder={isAr ? 'أدخل النطاق المصرح به (مثال: example.com)' : 'Authorized target domain or URL...'}
-              className="w-full bg-[#181D29] border border-white/10 rounded-lg pl-9 pr-3 py-1.5 text-xs font-mono text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
+              className="w-full bg-[var(--ac-bg-surface)] border border-white/10 rounded-lg pl-9 pr-3 py-1.5 text-xs font-mono text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
             />
           </div>
 
@@ -423,7 +423,7 @@ export function ReconDashboard({
             value={extraArgs}
             onChange={e => setExtraArgs(e.target.value)}
             placeholder={isAr ? 'وسائط JSON أو نصية' : 'Optional JSON/args...'}
-            className="w-36 bg-[#181D29] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
+            className="w-36 bg-[var(--ac-bg-surface)] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-mono text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
           />
 
           <button
@@ -451,7 +451,7 @@ export function ReconDashboard({
             onClick={refreshDoctorBinaries}
             disabled={loadingDoctor}
             title={isAr ? 'تحديث حالة الأدوات (/doctor)' : 'Refresh installed recon binary availability'}
-            className="p-1.5 rounded-lg bg-[#181D29] hover:bg-[#202738] text-zinc-300 border border-white/5 transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-zinc-300 border border-white/5 transition-colors cursor-pointer"
           >
             <RefreshCw className={cn('w-4 h-4', loadingDoctor && 'animate-spin text-[#F1C86A]')} />
           </button>
@@ -460,7 +460,7 @@ export function ReconDashboard({
             <button
               onClick={handleExport}
               title={isAr ? 'تصدير JSON' : 'Export JSON report'}
-              className="p-1.5 rounded-lg bg-[#181D29] hover:bg-[#202738] text-zinc-300 border border-white/5 transition-colors cursor-pointer"
+              className="p-1.5 rounded-lg bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-zinc-300 border border-white/5 transition-colors cursor-pointer"
             >
               <Download className="w-4 h-4" />
             </button>
@@ -510,12 +510,12 @@ export function ReconDashboard({
       )}
 
       {/* Metric Cards Row */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-[#0E121A] border-b border-[var(--ac-border)] shrink-0">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-[var(--ac-bg-window)] border-b border-[var(--ac-border)] shrink-0">
         <div
           onClick={() => setActiveTab('subdomains')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'subdomains' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[#121620] border-white/5 hover:border-white/10',
+            activeTab === 'subdomains' ? 'bg-[var(--ac-bg-surface)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-code)] border-white/5 hover:border-white/10',
           )}
         >
           <div className="flex items-center justify-between text-zinc-400 text-xs mb-1">
@@ -531,7 +531,7 @@ export function ReconDashboard({
           onClick={() => setActiveTab('ports')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'ports' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[#121620] border-white/5 hover:border-white/10',
+            activeTab === 'ports' ? 'bg-[var(--ac-bg-surface)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-code)] border-white/5 hover:border-white/10',
           )}
         >
           <div className="flex items-center justify-between text-zinc-400 text-xs mb-1">
@@ -547,7 +547,7 @@ export function ReconDashboard({
           onClick={() => setActiveTab('http')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'http' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[#121620] border-white/5 hover:border-white/10',
+            activeTab === 'http' ? 'bg-[var(--ac-bg-surface)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-code)] border-white/5 hover:border-white/10',
           )}
         >
           <div className="flex items-center justify-between text-zinc-400 text-xs mb-1">
@@ -563,7 +563,7 @@ export function ReconDashboard({
           onClick={() => setActiveTab('vulns')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'vulns' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[#121620] border-white/5 hover:border-white/10',
+            activeTab === 'vulns' ? 'bg-[var(--ac-bg-surface)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-code)] border-white/5 hover:border-white/10',
           )}
         >
           <div className="flex items-center justify-between text-zinc-400 text-xs mb-1">
@@ -580,13 +580,13 @@ export function ReconDashboard({
       </div>
 
       {/* Tab Navigation & Filters */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#121620] border-b border-[var(--ac-border)] shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)] shrink-0">
         <div className="flex items-center gap-1 overflow-x-auto">
           <button
             onClick={() => setActiveTab('raw')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'raw' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
+              activeTab === 'raw' ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
             )}
           >
             <Terminal className="w-3.5 h-3.5 text-[#F1C86A]" />
@@ -597,7 +597,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('subdomains')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'subdomains' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
+              activeTab === 'subdomains' ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
             )}
           >
             <Globe className="w-3.5 h-3.5 text-sky-400" />
@@ -608,7 +608,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('http')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'http' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
+              activeTab === 'http' ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
             )}
           >
             <Server className="w-3.5 h-3.5 text-emerald-400" />
@@ -619,7 +619,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('ports')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'ports' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
+              activeTab === 'ports' ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
             )}
           >
             <Radio className="w-3.5 h-3.5 text-amber-400" />
@@ -630,7 +630,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('vulns')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'vulns' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
+              activeTab === 'vulns' ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm border border-white/10' : 'text-zinc-400 hover:text-zinc-200',
             )}
           >
             <AlertOctagon className="w-3.5 h-3.5 text-rose-400" />
@@ -647,13 +647,13 @@ export function ReconDashboard({
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
                 placeholder="Search findings..."
-                className="bg-[#181D29] border border-white/10 rounded-lg pl-8 pr-3 py-1 text-xs text-white placeholder-zinc-500 focus:outline-none"
+                className="bg-[var(--ac-bg-surface)] border border-white/10 rounded-lg pl-8 pr-3 py-1 text-xs text-white placeholder-zinc-500 focus:outline-none"
               />
             </div>
             <select
               value={severityFilter}
               onChange={e => setSeverityFilter(e.target.value)}
-              className="bg-[#181D29] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-zinc-300 focus:outline-none"
+              className="bg-[var(--ac-bg-surface)] border border-white/10 rounded-lg px-2.5 py-1 text-xs text-zinc-300 focus:outline-none"
             >
               <option value="all">All Severities</option>
               <option value="critical">Critical</option>
@@ -685,7 +685,7 @@ export function ReconDashboard({
           <div className="space-y-3" dir="ltr">
             {rawOutputs.map((run, idx) => (
               <div key={idx} className="rounded-xl border border-white/10 bg-[#0D111A] overflow-hidden">
-                <div className="flex items-center justify-between px-3.5 py-2 bg-[#141926] border-b border-white/5 text-xs font-mono">
+                <div className="flex items-center justify-between px-3.5 py-2 bg-[var(--ac-bg-code)] border-b border-white/5 text-xs font-mono">
                   <div className="flex items-center gap-2">
                     <span className="text-[#F1C86A] font-bold">{run.tool}</span>
                     <span className="text-zinc-400">→</span>
@@ -710,7 +710,7 @@ export function ReconDashboard({
               </div>
             ) : (
               filteredVulns.map(v => (
-                <div key={v.id} className="p-3.5 rounded-xl bg-[#121622] border border-white/5">
+                <div key={v.id} className="p-3.5 rounded-xl bg-[var(--ac-bg-code)] border border-white/5">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2">
                       {getSeverityBadge(v.severity, v.cvss)}
@@ -726,7 +726,7 @@ export function ReconDashboard({
                     </div>
                   </div>
                   <p className="text-xs text-zinc-400 mb-2">{v.description}</p>
-                  <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-zinc-400 bg-[#0A0D14] p-2 rounded-lg border border-white/5">
+                  <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-zinc-400 bg-[var(--ac-bg-window)] p-2 rounded-lg border border-white/5">
                     <span className="text-sky-300">{v.endpoint}</span>
                     {v.matchedAt && <span className="ml-auto text-amber-300/90">{v.matchedAt}</span>}
                   </div>
@@ -806,7 +806,7 @@ export function ReconDashboard({
               httpProbes.map((probe, idx) => (
                 <div
                   key={idx}
-                  className="p-3 rounded-lg bg-[#121622] border border-white/5 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs font-mono"
+                  className="p-3 rounded-lg bg-[var(--ac-bg-code)] border border-white/5 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs font-mono"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     {getStatusBadge(probe.statusCode)}

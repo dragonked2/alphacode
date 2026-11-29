@@ -89,7 +89,7 @@ export function PermissionRequestCard({
   const cardContent = (
     <div
       className={cn(
-        'flex flex-col bg-[#0F131D] border rounded-2xl overflow-hidden text-zinc-100 transition-all',
+        'flex flex-col bg-[var(--ac-bg-window)] border rounded-2xl overflow-hidden text-zinc-100 transition-all',
         risk.borderClass,
         className,
       )}
@@ -169,7 +169,7 @@ export function PermissionRequestCard({
         </div>
 
         {/* Working Directory */}
-        <div className="flex items-center gap-2 p-2 rounded-lg bg-[#141926] border border-white/5 text-xs text-zinc-400 font-mono">
+        <div className="flex items-center gap-2 p-2 rounded-lg bg-[var(--ac-bg-code)] border border-white/5 text-xs text-zinc-400 font-mono">
           <Folder className="w-3.5 h-3.5 text-amber-400 shrink-0" />
           <span className="text-zinc-500">cwd:</span>
           <span className="text-zinc-300 truncate">{workingDir}</span>
@@ -181,7 +181,7 @@ export function PermissionRequestCard({
             type="checkbox"
             checked={rememberSession}
             onChange={e => setRememberSession(e.target.checked)}
-            className="w-3.5 h-3.5 rounded bg-[#181D29] border-white/20 text-[#F1C86A] focus:ring-[#F1C86A] focus:ring-offset-0"
+            className="w-3.5 h-3.5 rounded bg-[var(--ac-bg-surface)] border-white/20 text-[#F1C86A] focus:ring-[#F1C86A] focus:ring-offset-0"
           />
           <span>Remember permission decision for this session</span>
         </label>

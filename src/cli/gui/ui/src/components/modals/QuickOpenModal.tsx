@@ -80,9 +80,9 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
       }}
       dir={dir}
     >
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="w-full max-w-2xl bg-[#0F131D] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleIn">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="w-full max-w-2xl bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleIn">
         {/* Search Input Bar */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[#141926]">
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[var(--ac-bg-code)]">
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
           <input
             ref={inputRef}
