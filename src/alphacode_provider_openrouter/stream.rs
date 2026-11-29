@@ -491,7 +491,9 @@ impl Stream for OpenRouterStream {
                     stream.utf8.decode_into(&bytes, &mut stream.buffer);
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(anyhow::anyhow!("Stream error: {}", e))));
+                    return Poll::Ready(Some(Err(
+                        anyhow::Error::new(e).context("Provider stream read failed")
+                    )));
                 }
                 Poll::Ready(None) => {
                     // Flush any bytes held back mid-character, then force-close a

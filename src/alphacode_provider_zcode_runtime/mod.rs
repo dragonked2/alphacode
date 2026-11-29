@@ -30,7 +30,6 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-const MAX_RETRIES: u32 = 3;
 const RETRY_BASE_DELAY_MS: u64 = 1000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -276,24 +275,27 @@ impl ZcodeProvider {
         let model = self.model();
         let mut last_error: Option<anyhow::Error> = None;
         let mut attempted_auth_refresh = false;
+        let mut next_retry_delay = None;
 
-        for attempt in 0..MAX_RETRIES {
+        let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+        for attempt in 0..max_attempts {
             if attempt > 0 {
-                let delay = crate::alphacode_provider_core::attempt_tracker::retry_backoff_delay(
+                let delay = crate::alphacode_provider_core::retry_after::retry_delay(
                     attempt,
                     RETRY_BASE_DELAY_MS,
+                    next_retry_delay.take(),
                 );
                 crate::alphacode_base::logging::info(&format!(
                     "Retrying ZCode API request (attempt {}/{}) after {}ms",
                     attempt + 1,
-                    MAX_RETRIES,
+                    max_attempts,
                     delay.as_millis()
                 ));
                 let _ = tx
                     .send(Ok(StreamEvent::ConnectionPhase {
                         phase: ConnectionPhase::Retrying {
                             attempt: attempt + 1,
-                            max: MAX_RETRIES,
+                            max: max_attempts,
                         },
                     }))
                     .await;
@@ -317,20 +319,20 @@ impl ZcodeProvider {
                 crate::alphacode_provider_core::fresh_transport_client()
             };
 
-            let response = attempt_client
+            let request = attempt_client
                 .post(MESSAGES_URL)
                 .header("x-api-key", &token)
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("Content-Type", "application/json")
-                .json(&body)
-                .audited_send()
-                .await;
+                .json(&body);
+            let response =
+                crate::alphacode_provider_core::transport::send_stream_request(request).await;
 
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
                     let error_str = format!("{error:#}").to_lowercase();
-                    if is_retryable_error(&error_str) && attempt + 1 < MAX_RETRIES {
+                    if is_retryable_error(&error_str) && attempt + 1 < max_attempts {
                         last_error = Some(anyhow::anyhow!("ZCode API request failed: {error}"));
                         continue;
                     }
@@ -357,21 +359,27 @@ impl ZcodeProvider {
             }
 
             if !status.is_success() {
-                let body_text =
-                    crate::alphacode_base::util::http_error_body(response, "HTTP error").await;
-                let error_str =
-                    format!("ZCode API error (HTTP {status}): {body_text}").to_lowercase();
-                if is_retryable_error(&error_str) && attempt + 1 < MAX_RETRIES {
-                    last_error = Some(anyhow::anyhow!(
-                        "ZCode API error (HTTP {status}): {body_text}"
-                    ));
+                use crate::alphacode_provider_core::retry_after::{
+                    error_with_retry_after, requires_manual_retry, retry_after, retry_after_from_error,
+                };
+                let hint = retry_after(response.headers());
+                let body = crate::alphacode_base::util::http_error_body(response, "HTTP error").await;
+                let error = error_with_retry_after(
+                    format!("ZCode API error (HTTP {status}): {body}"),
+                    hint,
+                );
+                let retryable = status.as_u16() != 429 && is_retryable_error(&format!("{error:#}"));
+                if retryable && attempt + 1 < max_attempts && !requires_manual_retry(&error) {
+                    next_retry_delay = retry_after_from_error(&error);
+                    last_error = Some(error);
                     continue;
                 }
-                let _ = tx
-                    .send(Err(anyhow::anyhow!(
-                        "ZCode API error (HTTP {status}): {body_text}"
-                    )))
-                    .await;
+                let error = if retryable && attempt + 1 == max_attempts {
+                    crate::alphacode_provider_core::retry::stream_retry_limit_reached(error, max_attempts)
+                } else {
+                    error
+                };
+                let _ = tx.send(Err(error)).await;
                 return;
             }
 
@@ -391,16 +399,13 @@ impl ZcodeProvider {
                 }
                 Err(error) => {
                     let saw_output = attempt_guard.finish().await;
+                    // An interrupted generation belongs to the turn recovery path.
+                    if saw_output {
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
                     let error_str = format!("{error:#}").to_lowercase();
-                    if is_retryable_error(&error_str) && attempt + 1 < MAX_RETRIES {
-                        if saw_output {
-                            let _ = tx
-                                .send(Ok(StreamEvent::RetryRollback {
-                                    attempt: attempt + 2,
-                                    max: MAX_RETRIES,
-                                }))
-                                .await;
-                        }
+                    if is_retryable_error(&error_str) && attempt + 1 < max_attempts {
                         last_error = Some(error);
                         continue;
                     }
@@ -413,7 +418,7 @@ impl ZcodeProvider {
         if let Some(error) = last_error {
             let _ = tx
                 .send(Err(anyhow::anyhow!(
-                    "ZCode: failed after {MAX_RETRIES} retries: {error}"
+                    "ZCode: failed after {max_attempts} retries: {error}"
                 )))
                 .await;
         }
@@ -421,10 +426,8 @@ impl ZcodeProvider {
 }
 
 fn is_retryable_error(error_str: &str) -> bool {
-    let lower = error_str.to_ascii_lowercase();
-    crate::alphacode_provider_core::retry::is_retryable_message(&lower)
-        || lower.contains("stream error")
-        || lower.contains("stream read timeout")
+    crate::alphacode_provider_core::retry::is_retryable_message(error_str)
+
 }
 
 // ---------------------------------------------------------------------------
@@ -464,7 +467,7 @@ struct SseState {
     output_tokens: u64,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
-    usage_sent: bool,
+    stop_reason: Option<String>,
 }
 
 async fn process_sse_stream(
@@ -620,24 +623,18 @@ async fn process_sse_stream(
                     if let Some(stop_reason) = event
                         .delta
                         .as_ref()
-                        .and_then(|d| d.get("stop_reason"))
+                        .and_then(|delta| delta.get("stop_reason"))
                         .and_then(Value::as_str)
                     {
-                        emit_usage(&tx, &state).await;
-                        state.usage_sent = true;
-                        let _ = tx
-                            .send(Ok(StreamEvent::MessageEnd {
-                                stop_reason: Some(stop_reason.to_string()),
-                            }))
-                            .await;
+                        state.stop_reason = Some(stop_reason.to_owned());
                     }
                 }
                 "message_stop" => {
-                    if !state.usage_sent {
-                        emit_usage(&tx, &state).await;
-                    }
+                    emit_usage(&tx, &state).await;
                     let _ = tx
-                        .send(Ok(StreamEvent::MessageEnd { stop_reason: None }))
+                        .send(Ok(StreamEvent::MessageEnd {
+                            stop_reason: state.stop_reason.take(),
+                        }))
                         .await;
                     return Ok(());
                 }
@@ -655,14 +652,7 @@ async fn process_sse_stream(
         }
     }
 
-    // Stream ended without message_stop.
-    if !state.usage_sent {
-        emit_usage(&tx, &state).await;
-    }
-    let _ = tx
-        .send(Ok(StreamEvent::MessageEnd { stop_reason: None }))
-        .await;
-    Ok(())
+    anyhow::bail!(crate::alphacode_provider_core::turn_stream::INCOMPLETE_STREAM)
 }
 
 async fn emit_usage(tx: &mpsc::Sender<Result<StreamEvent>>, state: &SseState) {
@@ -700,7 +690,8 @@ impl Provider for ZcodeProvider {
             fetched_models: self.fetched_models.clone(),
             catalog_source: self.catalog_source.clone(),
         };
-        crate::alphacode_provider_core::request_audit::spawn(async move {
+        let cancelled = tx.clone();
+        crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
             worker.stream_request(body, tx).await;
         });
 

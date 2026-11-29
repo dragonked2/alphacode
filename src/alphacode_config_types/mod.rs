@@ -1321,8 +1321,12 @@ pub struct ProviderConfig {
     /// Max seconds to wait for streaming data before timing out a request with
     /// no data received. Base budget only: high reasoning efforts scale it up
     /// automatically (see `crate::alphacode_base::provider::stream_idle_timeout_for_effort`).
-    /// Default: 180. Overridable via `ALPHACODE_STREAM_IDLE_TIMEOUT_SECS`.
+    /// Default: 300. Overridable via `ALPHACODE_STREAM_IDLE_TIMEOUT_SECS`.
     pub stream_idle_timeout_secs: u64,
+    /// Seconds to wait for HTTP streaming response headers.
+    pub stream_response_header_timeout_secs: u64,
+    /// Maximum attempts before a streaming request has produced output, including the initial attempt.
+    pub stream_max_attempts: u32,
 }
 
 impl Default for ProviderConfig {
@@ -1343,7 +1347,9 @@ impl Default for ProviderConfig {
             same_provider_account_failover: true,
             copilot_premium: None,
             model_picker_providers: None,
-            stream_idle_timeout_secs: 180,
+            stream_idle_timeout_secs: 300,
+            stream_response_header_timeout_secs: 600,
+            stream_max_attempts: 3,
         }
     }
 }

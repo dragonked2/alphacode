@@ -888,6 +888,11 @@ impl OpenAIResponsesStream {
                 .lines()
                 .filter_map(crate::alphacode_core::util::sse_data_line);
             let Some(first) = data_lines.next() else {
+                if frame.lines().any(|line| line.starts_with(':')) {
+                    return Some(StreamEvent::ConnectionPhase {
+                        phase: crate::alphacode_message_types::ConnectionPhase::Streaming,
+                    });
+                }
                 continue;
             };
 
@@ -967,7 +972,9 @@ impl Stream for OpenAIResponsesStream {
                     stream.utf8.decode_into(&bytes, &mut stream.buffer);
                 }
                 Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(anyhow::anyhow!("Stream error: {}", e))));
+                    return Poll::Ready(Some(Err(
+                        anyhow::Error::new(e).context("Provider stream read failed")
+                    )));
                 }
                 Poll::Ready(None) => {
                     return Poll::Ready(None);

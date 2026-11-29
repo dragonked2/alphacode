@@ -1,19 +1,7 @@
 //! Per-attempt stream output tracking for provider retry loops.
 //!
-//! Retry loops re-invoke a provider's `stream_response` with the same event
-//! sender after a transient transport fault (e.g. TLS `BadRecordMac`, idle
-//! timeout, connection reset). If the failed attempt already streamed output
-//! to the consumer, blindly replaying the request duplicates that output.
-//!
-//! [`track_attempt_output`] wraps the outer sender for the duration of one
-//! attempt and records whether any *replay-visible* event passed through. On a
-//! retryable failure the loop can then emit [`StreamEvent::RetryRollback`] so
-//! consumers discard the partial output before the replay streams in.
-//!
-//! This is safe for alphacode's HTTP providers because tools are only executed by
-//! the agent loop *after* the stream completes; a partially streamed attempt
-//! has no side effects. The Claude CLI path is the exception (the CLI executes
-//! tools live mid-stream) and keeps its no-retry-after-output guard instead.
+//! Retry loops can submit a fresh request before emitting output. After output
+//! reaches the consumer, the turn must recover from its conversation checkpoint.
 
 use crate::alphacode_message_types::StreamEvent;
 use anyhow::Result;
@@ -90,7 +78,15 @@ pub fn track_attempt_output(
     let saw_output = Arc::new(AtomicBool::new(false));
     let saw_output_writer = Arc::clone(&saw_output);
     let forwarder = tokio::spawn(async move {
-        while let Some(item) = attempt_rx.recv().await {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = outer.closed() => break,
+                item = attempt_rx.recv() => match item {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
             if let Ok(event) = &item
                 && stream_event_is_replay_visible(event)
             {
@@ -128,6 +124,17 @@ pub fn retry_backoff_delay(attempt: u32, base_ms: u64) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_consumer_closes_an_idle_attempt() {
+        let (outer_tx, outer_rx) = mpsc::channel(1);
+        let (attempt_tx, guard) = track_attempt_output(outer_tx);
+        drop(outer_rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), attempt_tx.closed())
+            .await
+            .expect("the idle attempt should observe cancellation");
+        assert!(!guard.finish().await);
+    }
 
     #[test]
     fn text_and_tool_events_are_replay_visible() {

@@ -315,7 +315,11 @@ impl Agent {
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
                                 Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
                             ));
-                            tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
+                            tokio::select! {
+                                biased;
+                                _ = self.graceful_shutdown.notified() => return Err(super::TurnInterrupted.into()),
+                                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                            }
                         }
                         continue;
                     }
@@ -378,6 +382,7 @@ impl Agent {
             let mut usage_cache_read: Option<u64> = None;
             let mut usage_cache_creation: Option<u64> = None;
             let mut saw_message_end = false;
+            let mut native_tool_started = false;
             let mut stop_reason: Option<String> = None;
             let mut _thinking_start: Option<Instant> = None;
             let provider_name = self.provider.name().to_string();
@@ -393,22 +398,9 @@ impl Agent {
 
             let mut retry_after_compaction = false;
             let mut retry_after_provider_error = false;
-            // Dead-stream timeout: if no event arrives within this duration,
-            // the stream is considered hung (e.g. TCP half-open after server
-            // crash). 120s is generous enough for slow providers but short
-            // enough to unblock the agent rather than hanging forever.
-            const DEAD_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+            let dead_stream_timeout =
+                crate::alphacode_provider_core::transport::stream_event_watchdog_timeout();
             let mut last_stream_event = Instant::now();
-            // The guard has to be evaluated on a timer, not after an event.
-            //
-            // The previous `while let Some(event) = stream.next().await` form
-            // could only ever reach the check *after* an event had arrived, at
-            // which point `last_stream_event` had just been refreshed — so the
-            // comparison was always microseconds old and the timeout could
-            // literally never fire. A TCP half-open stream (proxy, NAT idle
-            // timeout, LB eviction) parked this loop forever with no error. The
-            // MPSC path in `turn_streaming_mpsc` already does this correctly
-            // with a `select!` against a keepalive ticker; mirror that here.
             let mut keepalive = stream_keepalive_ticker();
             let mut pending_terminal_text = String::new();
             let mut last_terminal_flush = Instant::now();
@@ -427,26 +419,14 @@ impl Agent {
                                 &mut last_terminal_flush,
                             )?;
                         }
-                        if last_stream_event.elapsed() > DEAD_STREAM_TIMEOUT {
-                            log_agent_provider_stream_lifecycle(
-                                logging::LogLevel::Error,
-                                self,
-                                "stream_dead_timeout",
-                                api_start,
-                                vec![
-                                    ("mode", "blocking".to_string()),
-                                    (
-                                        "silence_secs",
-                                        last_stream_event.elapsed().as_secs().to_string(),
-                                    ),
-                                ],
-                            );
-                            return Err(anyhow::anyhow!(
-                                "Provider stream hung: no events received for {}s (dead stream timeout)",
+                        if last_stream_event.elapsed() > dead_stream_timeout {
+                            Some(Err(anyhow::anyhow!(
+                                "Provider stream event timeout after {} seconds",
                                 last_stream_event.elapsed().as_secs()
-                            ));
+                            )))
+                        } else {
+                            continue;
                         }
-                        continue;
                     }
                     event = next_event => event,
                 };
@@ -464,6 +444,7 @@ impl Agent {
                         let err_str =
                             super::response_recovery::provider_error_text_for_recovery(&e);
                         if !provider_manages_tools
+                            && !native_tool_started
                             && self.try_auto_compact_after_context_limit(&err_str)
                         {
                             log_agent_provider_stream_lifecycle(
@@ -511,6 +492,7 @@ impl Agent {
                             );
                         }
                         if !provider_manages_tools
+                            && !native_tool_started
                             && text_content.is_empty()
                             && reasoning_content.is_empty()
                             && tool_calls.is_empty()
@@ -524,7 +506,11 @@ impl Agent {
                                     "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
                                     Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
                                 ));
-                                tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = self.graceful_shutdown.notified() => return Err(super::TurnInterrupted.into()),
+                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                                }
                             }
                             retry_after_provider_error = true;
                             break;
@@ -887,6 +873,7 @@ impl Agent {
                         tool_name,
                         input,
                     } => {
+                        native_tool_started = true;
                         // Execute native tool and send result back to SDK bridge
                         if trace {
                             eprintln!(
@@ -915,6 +902,7 @@ impl Agent {
                             eprintln!("[trace] stream_error {}", message);
                         }
                         if !provider_manages_tools
+                            && !native_tool_started
                             && self.try_auto_compact_after_context_limit(&message)
                         {
                             log_agent_provider_stream_lifecycle(
@@ -967,6 +955,7 @@ impl Agent {
                             );
                         }
                         if !provider_manages_tools
+                            && !native_tool_started
                             && text_content.is_empty()
                             && reasoning_content.is_empty()
                             && tool_calls.is_empty()
@@ -980,7 +969,11 @@ impl Agent {
                                     "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
                                     Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
                                 ));
-                                tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = self.graceful_shutdown.notified() => return Err(super::TurnInterrupted.into()),
+                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                                }
                             }
                             retry_after_provider_error = true;
                             break;

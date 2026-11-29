@@ -1449,7 +1449,10 @@ fn model_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     use unicode_width::UnicodeWidthStr;
 
     let provider = app.provider_name();
-    let model = header_model_display_name(&app.provider_model(), &provider);
+    let model = crate::alphacode_tui_render::single_line_text(&header_model_display_name(
+        &app.provider_model(),
+        &provider,
+    ));
     let route_prefix = format!("{}: ", provider.trim());
     let model = model.strip_prefix(&route_prefix).unwrap_or(&model);
     let model = if model.is_empty() {
@@ -1468,11 +1471,19 @@ fn model_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     } else {
         crate::alphacode_brand::MARK
     };
-    let mut spans = vec![
-        Span::styled(brand, Style::default().fg(BrandTheme::accent()).bold()),
-        Span::styled(separator, Style::default().fg(dim_color())),
-    ];
-    let mut used = brand.width() + separator.width();
+    let mut spans = Vec::with_capacity(7);
+    if width >= 42 {
+        spans.push(Span::styled(
+            format!("{} ", crate::alphacode_brand::MARK),
+            Style::default().fg(BrandTheme::accent()),
+        ));
+    }
+    spans.push(Span::styled(
+        brand,
+        Style::default().fg(BrandTheme::accent()).bold(),
+    ));
+    spans.push(Span::styled(separator, Style::default().fg(dim_color())));
+    let mut used = spans.iter().map(Span::width).sum::<usize>();
     let model_budget = width.saturating_sub(used);
     let provider_width = if provider.is_empty() || model.eq_ignore_ascii_case(&provider) {
         0
@@ -1538,8 +1549,10 @@ fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     let muted = Style::default().fg(muted_text_color());
     let separator = " · ";
     let folder_label = if width >= 42 { "Workspace " } else { "" };
-    let session =
-        session.map(|name| truncate_header_text(&format!("Session {name}"), width.min(32)));
+    let session = session.map(|name| {
+        let name = crate::alphacode_tui_render::single_line_text(&name);
+        truncate_header_text(&format!("Session {name}"), width.min(32))
+    });
     let session = session.filter(|text| {
         dir.is_none()
             || width.saturating_sub(text.width() + separator.width() + folder_label.width()) >= 16

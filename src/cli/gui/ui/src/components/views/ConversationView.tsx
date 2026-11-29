@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
-  Bot,
   User,
   Copy,
   Check,
@@ -22,8 +21,6 @@ import {
   FolderGit2,
   Cpu,
   Code2,
-  ShieldCheck,
-  Users,
   Wrench,
   SlidersHorizontal,
   ArrowUpRight,
@@ -33,6 +30,7 @@ import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, formatTime, copyTextToClipboard } from '../../utils/helpers';
 import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge';
+import { BrandMark } from '../layout/BrandMark';
 import { ToolCallsCard } from '../tools';
 
 interface ConversationViewProps {
@@ -77,35 +75,27 @@ export function ConversationView({
   const { t, dir, lang } = useTranslation();
   const isAr = lang === 'ar';
   const { openSettingsSection, setToolsCatalogOpen } = useApp();
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const [showLatest, setShowLatest] = useState(false);
+
+  const scrollToLatest = useCallback(() => {
+    const transcript = transcriptRef.current;
+    if (transcript) transcript.scrollTop = transcript.scrollHeight;
+    followLatest.current = true;
+    setShowLatest(false);
+  }, []);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Live workspace, model & capabilities state for Welcome Screen
   const [workingDir, setWorkingDir] = useState<string>(() => bridge.getActiveWorkingDir() || '');
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
-  const [capCounts, setCapCounts] = useState(() => {
-    const caps = bridge.getCapabilities();
-    return {
-      tools: caps.tools.length,
-      skills: caps.skills.length,
-      mcp: caps.mcpServers.length,
-    };
-  });
-
   useEffect(() => {
     const offDir = bridge.onWorkingDir(nextDir => setWorkingDir(nextDir || ''));
     const offModel = bridge.onModelInfo(info => setModelInfo(info));
-    const offCaps = bridge.onCapabilities(caps => {
-      setCapCounts({
-        tools: caps.tools.length,
-        skills: caps.skills.length,
-        mcp: caps.mcpServers.length,
-      });
-    });
     return () => {
       offDir();
       offModel();
-      offCaps();
     };
   }, []);
 
@@ -142,6 +132,27 @@ export function ConversationView({
     selectedText: string;
   } | null>(null);
 
+  const showMessageMenu = useCallback((event: React.MouseEvent, text: string) => {
+    event.preventDefault();
+    setMsgContextMenu({
+      x: Math.min(event.clientX, window.innerWidth - 220),
+      y: Math.min(event.clientY, window.innerHeight - 170),
+      messageText: text,
+      selectedText: window.getSelection()?.toString().trim() || '',
+    });
+  }, []);
+  const openProviderSettings = useCallback(() => {
+    openSettingsSection('providers');
+  }, [openSettingsSection]);
+  const previousPrompts = useMemo(() => {
+    let previous: string | undefined;
+    return messages.map(message => {
+      const prompt = previous;
+      if (message.role === 'user' && message.content.trim()) previous = message.content;
+      return prompt;
+    });
+  }, [messages]);
+
   useEffect(() => {
     if (!msgContextMenu) return;
     const close = () => setMsgContextMenu(null);
@@ -176,12 +187,13 @@ export function ConversationView({
     }
   }, [messages]);
 
-  // Scroll to bottom on new messages if not actively searching
   useEffect(() => {
-    if (!searchOpen) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [messages, searchOpen]);
+    scrollToLatest();
+  }, [chatId, scrollToLatest]);
+
+  useEffect(() => {
+    if (!searchOpen && followLatest.current && messages.length > 0) scrollToLatest();
+  }, [messages, searchOpen, scrollToLatest]);
 
   // Compute matching messages
   const matchingMsgIds = useMemo(() => {
@@ -295,73 +307,22 @@ export function ConversationView({
   const displayModel = activeModelOption?.name || modelInfo.model || (isAr ? 'تلقائي' : 'Default Model');
   const displayProvider = activeModelOption?.provider || modelInfo.provider || '';
 
-  const workflowCards = useMemo(
-    () => [
-      {
-        id: 'code-debug',
-        icon: Code2,
-        badge: '/plan',
-        title: isAr ? 'البرمجة والتصحيح' : 'Code & Debug',
-        desc: isAr
-          ? 'تحليل المعمارية، تتبع الأخطاء، وكتابة حلول نظيفة خطوة بخطوة.'
-          : 'Inspect architecture, trace bugs, and ship clean fixes step by step.',
-        accent: 'var(--ac-gold)',
-        onClick: () =>
-          dispatchPrefillPrompt(
-            isAr
-              ? '/plan حلل بنية المشروع الحالي وحدد أهم التحسينات أو الأخطاء المحتملة'
-              : '/plan Analyze the current workspace architecture and identify key bugs or improvements'
-          ),
-      },
-      {
-        id: 'recon-security',
-        icon: ShieldCheck,
-        badge: isAr ? 'أمني' : 'Security',
-        title: isAr ? 'الاستطلاع والأمن' : 'Recon & Security',
-        desc: isAr
-          ? 'فحص الإعدادات، التدفقات الأمنية، وأدوات الاستطلاع المدمجة.'
-          : 'Audit configs, review auth/API surfaces, and run native recon tools.',
-        accent: 'var(--ac-success)',
-        onClick: () =>
-          dispatchPrefillPrompt(
-            isAr
-              ? 'قم بمراجعة أمنية شاملة لإعدادات المشروع واكتشاف أي ثغرات محتملة'
-              : 'Run a security and configuration review across the current workspace'
-          ),
-      },
-      {
-        id: 'multi-agent-swarm',
-        icon: Users,
-        badge: '/swarm',
-        title: isAr ? 'سرب الوكلاء المتعدد' : 'Multi-Agent Swarm',
-        desc: isAr
-          ? 'توزيع المهام المعقدة على وكلاء متوازيين مع تحقق مستقل.'
-          : 'Split complex work across parallel agents with independent verification.',
-        accent: '#7DD3FC',
-        onClick: () =>
-          dispatchPrefillPrompt(
-            isAr
-              ? '/swarm وزّع مراجعة الكود والاختبارات على وكلاء متوازيين'
-              : '/swarm Coordinate parallel agents to review, test, and verify this task'
-          ),
-      },
-      {
-        id: 'mcp-skills',
-        icon: Wrench,
-        badge:
-          capCounts.tools > 0
-            ? `${capCounts.tools} ${isAr ? 'أداة' : 'tools'}`
-            : 'MCP',
-        title: isAr ? 'MCP والمهارات' : 'MCP & Skills',
-        desc: isAr
-          ? `استعراض الأدوات (${capCounts.tools})، المهارات (${capCounts.skills})، وخوادم MCP (${capCounts.mcp}).`
-          : `Browse ${capCounts.tools} tools, ${capCounts.skills} skills, and ${capCounts.mcp} MCP servers.`,
-        accent: '#C084FC',
-        onClick: () => setToolsCatalogOpen(true),
-      },
-    ],
-    [isAr, capCounts, setToolsCatalogOpen]
-  );
+  const starterActions = [
+    {
+      icon: Code2,
+      title: isAr ? 'استكشف المشروع' : 'Explore the project',
+      onClick: () => dispatchPrefillPrompt(
+        isAr
+          ? 'اشرح بنية هذا المشروع وحدد نقاط الدخول والملفات المهمة.'
+          : 'Explain how this project is structured and point me to its entry points.',
+      ),
+    },
+    {
+      icon: Wrench,
+      title: isAr ? 'تصفح الأدوات' : 'Browse tools',
+      onClick: () => setToolsCatalogOpen(true),
+    },
+  ];
 
   return (
     <div className="flex flex-col flex-1 h-full overflow-hidden relative" dir={dir}>
@@ -446,106 +407,104 @@ export function ConversationView({
           )}
         </div>
 
-        {/* Right: Message Count Badge, Session CLI Actions (/copy, /rewind, /compact, /clear), Search */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <span
-            className="text-[11px] font-mono px-2 py-0.5 rounded-full border"
-            style={{
-              background: 'var(--ac-control)',
-              borderColor: 'var(--ac-border-subtle)',
-              color: 'var(--ac-text-dim)',
-            }}
-          >
-            {messages.length} {isAr ? 'رسالة' : 'messages'}
-          </span>
-
-          <button
-            onClick={handleCopyMarkdown}
-            disabled={messages.length === 0}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-            style={{ color: 'var(--ac-text-muted)' }}
-            title={isAr ? 'نسخ المحادثة بصيغة Markdown (/copy)' : 'Export & Copy Markdown (/copy)'}
-          >
-            {copiedSession ? <Check size={12} style={{ color: 'var(--ac-success)' }} /> : <FileDown size={12} />}
-            <span className="hidden lg:inline">{copiedSession ? (isAr ? 'تم النسخ' : 'Copied') : '/copy'}</span>
-          </button>
-
-          {onRunSessionCommand && (
-            <>
-              <button
-                onClick={() => onRunSessionCommand('/rewind')}
-                disabled={messages.length === 0}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-                style={{ color: 'var(--ac-text-muted)' }}
-                title={isAr ? 'تراجع خطوة (/rewind)' : 'Rewind last turn (/rewind)'}
-              >
-                <RotateCcw size={12} />
-                <span className="hidden xl:inline">/rewind</span>
-              </button>
-              <button
-                onClick={() => onRunSessionCommand('/compact')}
-                disabled={messages.length === 0}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-                style={{ color: 'var(--ac-text-muted)' }}
-                title={isAr ? 'ضغط السياق (/compact)' : 'Compact context (/compact)'}
-              >
-                <Minimize2 size={12} />
-                <span className="hidden xl:inline">/compact</span>
-              </button>
-              <button
-                onClick={() => onRunSessionCommand('/clear')}
-                disabled={messages.length === 0}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-danger)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-                style={{ color: 'var(--ac-text-muted)' }}
-                title={isAr ? 'مسح الجلسة (/clear)' : 'Clear session (/clear)'}
-              >
-                <Trash2 size={12} />
-                <span className="hidden xl:inline">/clear</span>
-              </button>
-            </>
-          )}
-
-          <button
-            onClick={() => {
-              setSearchOpen(prev => {
-                if (!prev) {
-                  setTimeout(() => searchInputRef.current?.focus(), 50);
-                }
-                return !prev;
-              });
-            }}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer border"
-            style={
-              searchOpen
-                ? {
-                    background: 'var(--ac-gold-soft)',
-                    color: 'var(--ac-gold)',
-                    borderColor: 'var(--ac-border-glow)',
-                  }
-                : {
-                    background: 'transparent',
-                    color: 'var(--ac-text-muted)',
-                    borderColor: 'transparent',
-                  }
-            }
-            title={isAr ? 'البحث داخل المحادثة (Ctrl+F)' : 'Find in conversation (Ctrl+F)'}
-          >
-            <Search size={13} />
-            <span className="text-[11px] hidden sm:inline">
-              {isAr ? 'بحث' : 'Search'}
-            </span>
-            <kbd
-              className="hidden md:inline px-1 py-0.2 text-[9px] font-mono rounded border"
+        {/* Transcript actions */}
+        {messages.length > 0 && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span
+              className="text-[11px] font-mono px-2 py-0.5 rounded-full border"
               style={{
-                background: 'var(--ac-bg-elevated)',
-                borderColor: 'var(--ac-border)',
+                background: 'var(--ac-control)',
+                borderColor: 'var(--ac-border-subtle)',
                 color: 'var(--ac-text-dim)',
               }}
             >
-              Ctrl+F
-            </kbd>
-          </button>
-        </div>
+              {messages.length} {isAr ? 'رسالة' : 'messages'}
+            </span>
+
+            <button
+              onClick={handleCopyMarkdown}
+              className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
+              style={{ color: 'var(--ac-text-muted)' }}
+              title={isAr ? 'نسخ المحادثة بصيغة Markdown (/copy)' : 'Export & Copy Markdown (/copy)'}
+            >
+              {copiedSession ? <Check size={12} style={{ color: 'var(--ac-success)' }} /> : <FileDown size={12} />}
+              <span className="hidden lg:inline">{copiedSession ? (isAr ? 'تم النسخ' : 'Copied') : '/copy'}</span>
+            </button>
+
+            {onRunSessionCommand && (
+              <>
+                <button
+                  onClick={() => onRunSessionCommand('/rewind')}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
+                  style={{ color: 'var(--ac-text-muted)' }}
+                  title={isAr ? 'تراجع خطوة (/rewind)' : 'Rewind last turn (/rewind)'}
+                >
+                  <RotateCcw size={12} />
+                  <span className="hidden xl:inline">/rewind</span>
+                </button>
+                <button
+                  onClick={() => onRunSessionCommand('/compact')}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
+                  style={{ color: 'var(--ac-text-muted)' }}
+                  title={isAr ? 'ضغط السياق (/compact)' : 'Compact context (/compact)'}
+                >
+                  <Minimize2 size={12} />
+                  <span className="hidden xl:inline">/compact</span>
+                </button>
+                <button
+                  onClick={() => onRunSessionCommand('/clear')}
+                  className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-danger)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
+                  style={{ color: 'var(--ac-text-muted)' }}
+                  title={isAr ? 'مسح الجلسة (/clear)' : 'Clear session (/clear)'}
+                >
+                  <Trash2 size={12} />
+                  <span className="hidden xl:inline">/clear</span>
+                </button>
+              </>
+            )}
+
+            <button
+              onClick={() => {
+                setSearchOpen(prev => {
+                  if (!prev) {
+                    setTimeout(() => searchInputRef.current?.focus(), 50);
+                  }
+                  return !prev;
+                });
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer border"
+              style={
+                searchOpen
+                  ? {
+                      background: 'var(--ac-gold-soft)',
+                      color: 'var(--ac-gold)',
+                      borderColor: 'var(--ac-border-glow)',
+                    }
+                  : {
+                      background: 'transparent',
+                      color: 'var(--ac-text-muted)',
+                      borderColor: 'transparent',
+                    }
+              }
+              title={isAr ? 'البحث داخل المحادثة (Ctrl+F)' : 'Find in conversation (Ctrl+F)'}
+            >
+              <Search size={13} />
+              <span className="text-[11px] hidden sm:inline">
+                {isAr ? 'بحث' : 'Search'}
+              </span>
+              <kbd
+                className="hidden md:inline px-1 py-0.2 text-[9px] font-mono rounded border"
+                style={{
+                  background: 'var(--ac-bg-elevated)',
+                  borderColor: 'var(--ac-border)',
+                  color: 'var(--ac-text-dim)',
+                }}
+              >
+                Ctrl+F
+              </kbd>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Ctrl+F In-Conversation Search Bar */}
@@ -628,6 +587,13 @@ export function ConversationView({
 
       {/* Messages Scroll Area */}
       <div
+        ref={transcriptRef}
+        onScroll={event => {
+          const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+          const atLatest = scrollHeight - scrollTop - clientHeight < 48;
+          followLatest.current = atLatest;
+          setShowLatest(!atLatest);
+        }}
         className="flex-1 overflow-y-auto px-4 py-6 space-y-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
@@ -714,45 +680,21 @@ export function ConversationView({
           </div>
         ) : messages.length === 0 && (
           <div className="min-h-full flex items-center justify-center py-4">
-            <div className="w-full max-w-3xl mx-auto flex flex-col items-center text-center gap-6 fade-in">
-              {/* Emblem & Greeting */}
-              <div className="flex flex-col items-center gap-3">
-                <div
-                  className="relative w-16 h-16 rounded-2xl flex items-center justify-center"
-                  style={{
-                    background:
-                      'radial-gradient(circle at 30% 25%, rgba(245, 196, 81, 0.28), rgba(245, 196, 81, 0.06) 72%)',
-                    border: '1px solid var(--ac-border-glow)',
-                    boxShadow: '0 10px 32px rgba(245, 196, 81, 0.16), var(--ac-surface-sheen)',
-                  }}
-                >
-                  <Bot size={32} style={{ color: 'var(--ac-gold)' }} />
-                  <span
-                    className="absolute -bottom-1 -end-1 w-5 h-5 rounded-full flex items-center justify-center border"
-                    style={{
-                      background: 'var(--ac-bg-elevated)',
-                      borderColor: 'var(--ac-border-glow)',
-                      color: 'var(--ac-gold)',
-                    }}
-                  >
-                    <Sparkles size={11} />
-                  </span>
-                </div>
-
-                <div className="space-y-1.5 max-w-xl">
-                  <h1 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--ac-text)' }}>
-                    {isAr ? `مرحباً بك في ${t('appTitle')}` : `Welcome to ${t('appTitle')}`}
-                  </h1>
-                  <p className="text-sm leading-relaxed" style={{ color: 'var(--ac-text-muted)' }}>
-                    {isAr
-                      ? 'مساعدك الهندسي المتكامل للبرمجة، التحليل الأمني، وإدارة أسراب الوكلاء في بيئة العمل الحالية.'
-                      : 'Your AI engineering workspace for coding, debugging, security recon, and multi-agent workflows.'}
+            <div className="w-full max-w-xl mx-auto flex flex-col gap-6">
+              <div className="flex items-center gap-4">
+                <BrandMark size={56} />
+                <div className="min-w-0">
+                  <h1 className="text-2xl font-semibold tracking-tight">{t('appTitle')}</h1>
+                  <p className="text-sm text-[var(--ac-text-muted)]">
+                    {effectiveHasWorkspace
+                      ? isAr ? 'ابدأ محادثة حول مشروعك.' : 'Start a conversation about your project.'
+                      : isAr ? 'اختر مجلداً للعمل فيه.' : 'Choose a folder to start working.'}
                   </p>
                 </div>
               </div>
 
               {/* Workspace & Active Model Pills */}
-              <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 {effectiveHasWorkspace && effectiveWorkingDir ? (
                   <button
                     type="button"
@@ -822,143 +764,55 @@ export function ConversationView({
                 </button>
               </div>
 
-              {/* Quick-Hint Interactive Workflow Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 w-full text-start">
-                {workflowCards.map(card => {
-                  const CardIcon = card.icon;
-                  return (
-                    <button
-                      key={card.id}
-                      type="button"
-                      onClick={card.onClick}
-                      className="group relative flex flex-col gap-2 p-4 rounded-2xl border text-start transition-all duration-200 cursor-pointer hover:-translate-y-0.5 hover:border-[var(--ac-border-glow)]"
-                      style={{
-                        background: 'var(--ac-bg-surface)',
-                        borderColor: 'var(--ac-border)',
-                        boxShadow: 'var(--ac-surface-sheen)',
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2 w-full">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div
-                            className="w-8 h-8 rounded-xl flex items-center justify-center shrink-0 border"
-                            style={{
-                              background: 'var(--ac-bg-elevated)',
-                              borderColor: 'var(--ac-border)',
-                              color: card.accent,
-                            }}
-                          >
-                            <CardIcon size={16} />
-                          </div>
-                          <span className="text-sm font-bold truncate" style={{ color: 'var(--ac-text)' }}>
-                            {card.title}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span
-                            className="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold border"
-                            style={{
-                              background: 'var(--ac-bg-elevated)',
-                              borderColor: 'var(--ac-border)',
-                              color: 'var(--ac-text-muted)',
-                            }}
-                          >
-                            {card.badge}
-                          </span>
-                          <ArrowUpRight
-                            size={13}
-                            className="opacity-40 group-hover:opacity-100 transition-opacity"
-                            style={{ color: 'var(--ac-gold)' }}
-                          />
-                        </div>
-                      </div>
-
-                      <p className="text-xs leading-relaxed" style={{ color: 'var(--ac-text-muted)' }}>
-                        {card.desc}
-                      </p>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Keyboard / Command Tip Footer */}
-              <div
-                className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-[11px]"
-                style={{ color: 'var(--ac-text-dim)' }}
-              >
-                <span>
-                  {isAr ? 'اكتب ' : 'Type '}
-                  <kbd
-                    className="px-1.5 py-0.5 rounded font-mono border"
-                    style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)', color: 'var(--ac-gold)' }}
+              <div className="flex flex-wrap gap-2 border-t border-[var(--ac-border)] pt-4">
+                {starterActions.map(({ icon: Icon, title, onClick }) => (
+                  <button
+                    key={title}
+                    type="button"
+                    onClick={onClick}
+                    className="flex items-center gap-2 rounded-md px-2.5 py-2 text-sm text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
                   >
-                    /
-                  </kbd>
-                  {isAr ? ' للأوامر' : ' for commands'}
-                </span>
-                <span>
-                  {isAr ? 'اكتب ' : 'Type '}
-                  <kbd
-                    className="px-1.5 py-0.5 rounded font-mono border"
-                    style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)', color: 'var(--ac-gold)' }}
-                  >
-                    @
-                  </kbd>
-                  {isAr ? ' لإرفاق ملف' : ' to mention files'}
-                </span>
-                <span>
-                  <kbd
-                    className="px-1.5 py-0.5 rounded font-mono border"
-                    style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}
-                  >
-                    Ctrl+Shift+P
-                  </kbd>
-                  {isAr ? ' لوحة الأوامر' : ' command palette'}
-                </span>
+                    <Icon size={15} className="text-[var(--ac-gold)]" />
+                    {title}
+                    <ArrowUpRight size={13} aria-hidden="true" />
+                  </button>
+                ))}
               </div>
             </div>
           </div>
         )}
 
         {messages.map((msg, idx) => {
-          const prevUserPrompt = (() => {
-            for (let i = idx - 1; i >= 0; i -= 1) {
-              if (messages[i].role === 'user' && messages[i].content.trim()) {
-                return messages[i].content;
-              }
-            }
-            return undefined;
-          })();
-
           return (
             <MessageBubble
               key={msg.id}
               message={msg}
-              retryPrompt={prevUserPrompt}
-              onOpenProviderSettings={() => openSettingsSection('providers')}
+              retryPrompt={previousPrompts[idx]}
+              onOpenProviderSettings={openProviderSettings}
               highlightQuery={searchOpen ? searchQuery : undefined}
               isActiveMatch={
                 searchOpen &&
                 matchingMsgIds.length > 0 &&
                 matchingMsgIds[currentMatchIndex] === msg.id
               }
-              onContextMenu={(e, text) => {
-                e.preventDefault();
-                const sel = window.getSelection()?.toString().trim() || '';
-                setMsgContextMenu({
-                  x: Math.min(e.clientX, window.innerWidth - 220),
-                  y: Math.min(e.clientY, window.innerHeight - 170),
-                  messageText: text,
-                  selectedText: sel,
-                });
-              }}
+              onContextMenu={showMessageMenu}
             />
           );
         })}
 
-        <div ref={bottomRef} />
       </div>
+      {showLatest && !searchOpen && messages.length > 0 && (
+        <div className="absolute inset-x-0 bottom-3 flex justify-center pointer-events-none">
+          <button
+            type="button"
+            onClick={scrollToLatest}
+            className="pointer-events-auto flex items-center gap-1.5 rounded-md border border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--ac-gold)] shadow-md hover:bg-[var(--ac-bg-surface)]"
+          >
+            <ChevronDown size={14} aria-hidden="true" />
+            {isAr ? 'أحدث رسالة' : 'Jump to latest'}
+          </button>
+        </div>
+      )}
 
       {msgContextMenu && (
         <div
@@ -1245,7 +1099,7 @@ function ErrorAlertCard({
   );
 }
 
-function MessageBubble({
+const MessageBubble = React.memo(function MessageBubble({
   message,
   retryPrompt,
   onOpenProviderSettings,
@@ -1307,7 +1161,7 @@ function MessageBubble({
         ) : isUser ? (
           <User size={14} style={{ color: 'var(--ac-gold)' }} />
         ) : (
-          <Bot size={14} style={{ color: 'var(--ac-gold)' }} />
+          <BrandMark size={22} />
         )}
       </div>
 
@@ -1433,7 +1287,7 @@ function MessageBubble({
       </div>
     </div>
   );
-}
+});
 
 function MarkdownContent({
   content,

@@ -289,10 +289,11 @@ export function Sidebar({
 
   return (
     <aside
-      className="flex flex-col w-64 md:w-72 shrink-0 h-full select-none"
+      id="workspace-sidebar"
+      className="ac-sidebar flex flex-col w-64 md:w-72 shrink-0 h-full select-none"
       style={{
         background: 'var(--ac-bg-sidebar)',
-        borderRight: '1px solid var(--ac-border)',
+        borderInlineEnd: '1px solid var(--ac-border)',
       }}
     >
       {/* Workspaces & Add Workspace Header */}
@@ -300,14 +301,14 @@ export function Sidebar({
         <div className="flex items-center justify-between mb-2">
           <div className="flex items-center gap-1.5">
             <FolderGit2 size={14} style={{ color: 'var(--ac-gold)' }} />
-            <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--ac-text-muted)]">
               {isAr ? 'بيئات العمل والمشاريع' : 'Workspaces'}
             </span>
           </div>
 
           <button
             onClick={handleStartEditWorkspace}
-            className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-zinc-400 hover:text-[var(--ac-gold)] hover:bg-white/5 transition-colors cursor-pointer"
+            className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control)] transition-colors cursor-pointer"
             title={isAr ? 'إضافة أو تغيير مساحة العمل' : 'Add or Switch Workspace Folder'}
           >
             <Plus size={13} />
@@ -318,10 +319,10 @@ export function Sidebar({
         {/* Prominent Native "Open Folder..." Button */}
         <button
           onClick={handlePickFolder}
-          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-xl bg-gradient-to-r from-amber-500/15 to-amber-600/15 border border-amber-500/30 hover:border-amber-400 text-amber-300 font-bold text-xs shadow-sm hover:shadow-amber-500/10 transition-all cursor-pointer mb-2.5 active:scale-98"
+          className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[var(--ac-bg-surface)] border border-[var(--ac-border)] hover:border-[var(--ac-border-glow)] text-[var(--ac-text)] font-semibold text-xs transition-colors cursor-pointer mb-2.5 active:scale-98"
           title={isAr ? 'فتح مجلد من جهازك عبر مستكشف الملفات' : 'Open project folder from your PC using Explorer'}
         >
-          <FolderPlus size={15} className="text-amber-400" />
+          <FolderPlus size={15} className="text-[var(--ac-gold)]" />
           <span>{isAr ? 'فتح مجلد مشروع…' : 'Open Folder…'}</span>
         </button>
 
@@ -338,7 +339,7 @@ export function Sidebar({
         {/* Workspace Path Input Box if editing */}
         {isEditingWorkspace ? (
           <div className="flex flex-col gap-1.5 p-2 rounded-xl border border-[var(--ac-gold)] bg-[var(--ac-bg-surface)] mb-2 shadow-lg animate-scaleIn">
-            <span className="text-[11px] font-medium text-zinc-300">
+            <span className="text-[11px] font-medium text-[var(--ac-text)]">
               {isAr ? 'أدخل مسار المشروع:' : 'Enter repository or folder path:'}
             </span>
             <input
@@ -353,7 +354,7 @@ export function Sidebar({
             <div className="flex items-center justify-end gap-1.5 pt-1">
               <button
                 onClick={() => setIsEditingWorkspace(false)}
-                className="px-2 py-1 rounded text-xs text-zinc-400 hover:bg-white/5"
+                className="px-2 py-1 rounded text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)]"
               >
                 {isAr ? 'إلغاء' : 'Cancel'}
               </button>
@@ -370,7 +371,7 @@ export function Sidebar({
           /* Active Workspace Card */
           <div
             onClick={handleStartEditWorkspace}
-            className="group flex items-center justify-between px-2.5 py-2 rounded-xl border border-white/5 bg-[var(--ac-bg-surface)] hover:border-[var(--ac-gold)] transition-all cursor-pointer mb-2.5 shadow-sm"
+            className="group flex items-center justify-between px-2.5 py-2 rounded-xl border border-[var(--ac-border-subtle)] bg-[var(--ac-bg-surface)] hover:border-[var(--ac-gold)] transition-all cursor-pointer mb-2.5 shadow-sm"
             title={workingDir || (isAr ? 'اضغط لتحديد مجلد العمل' : 'Click to change workspace folder')}
           >
             <div className="flex items-center gap-2 min-w-0">
@@ -378,10 +379,10 @@ export function Sidebar({
                 <FolderOpen size={13} />
               </div>
               <div className="min-w-0">
-                <div className="text-xs font-bold text-zinc-200 truncate group-hover:text-[var(--ac-gold)] transition-colors">
+                <div className="text-xs font-bold text-[var(--ac-text)] truncate group-hover:text-[var(--ac-gold)] transition-colors">
                   {getFolderName(workingDir)}
                 </div>
-                <div className="text-[10px] text-zinc-400 font-mono truncate max-w-[170px]">
+                <div className="text-[10px] text-[var(--ac-text-muted)] font-mono truncate max-w-[170px]">
                   {workingDir || (isAr ? 'افتح مجلد مشروع للبدء' : 'Open a folder to start chatting')}
                 </div>
               </div>
@@ -389,7 +390,7 @@ export function Sidebar({
 
             <FolderSync
               size={13}
-              className="text-zinc-500 group-hover:text-[var(--ac-gold)] shrink-0 transition-colors"
+              className="text-[var(--ac-text-dim)] group-hover:text-[var(--ac-gold)] shrink-0 transition-colors"
             />
           </div>
         )}
@@ -411,7 +412,7 @@ export function Sidebar({
 
       {/* Filter Tabs: All / Favorites / Live */}
       <div
-        className="flex mx-3 mt-2.5 rounded-xl p-0.5 gap-0.5 border border-white/5 shrink-0"
+        className="flex mx-3 mt-2.5 rounded-xl p-0.5 gap-0.5 border border-[var(--ac-border-subtle)] shrink-0"
         style={{ background: 'var(--ac-bg-elevated)' }}
       >
         {([
@@ -419,7 +420,7 @@ export function Sidebar({
           {
             id: 'favorites' as const,
             label: favoriteCount > 0 ? `${isAr ? 'المفضلة' : 'Favorites'} (${favoriteCount})` : isAr ? 'المفضلة' : 'Favorites',
-            icon: <Star size={11} className="text-amber-400" />,
+            icon: <Star size={11} className="text-[var(--ac-gold)]" />,
           },
           { id: 'live' as const, label: isAr ? 'النشطة' : 'Live', icon: <Zap size={11} className="text-emerald-400" /> },
         ]).map(tab => (
@@ -430,7 +431,7 @@ export function Sidebar({
               'flex-1 flex items-center justify-center gap-1 py-1.5 px-1 rounded-lg text-[11px] font-semibold transition-all cursor-pointer truncate',
               filter === tab.id
                 ? 'text-[var(--ac-text)] bg-[var(--ac-bg-surface)] shadow-sm'
-                : 'text-zinc-400 hover:text-zinc-200'
+                : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]'
             )}
           >
             {tab.icon}
@@ -442,7 +443,7 @@ export function Sidebar({
       {/* Search Input */}
       <div className="px-3 mt-2 shrink-0">
         <div
-          className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-white/5"
+          className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-[var(--ac-border-subtle)]"
           style={{ background: 'var(--ac-bg-surface)' }}
         >
           <Search size={13} style={{ color: 'var(--ac-text-dim)' }} />
@@ -452,10 +453,10 @@ export function Sidebar({
             onChange={e => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={isAr ? 'بحث في المحادثات...' : 'Search conversations...'}
-            className="flex-1 bg-transparent text-xs outline-none text-zinc-200 placeholder:text-zinc-500"
+            className="flex-1 bg-transparent text-xs outline-none text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)]"
           />
           {query && (
-            <button onClick={() => setQuery('')} className="text-xs text-zinc-500 hover:text-zinc-300">
+            <button onClick={() => setQuery('')} className="text-xs text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]">
               <X size={12} />
             </button>
           )}
@@ -473,7 +474,7 @@ export function Sidebar({
           const folderTitle = getFolderName(wsPath);
 
           return (
-            <div key={wsKey} className="rounded-xl border border-white/5 overflow-hidden bg-black/10">
+            <div key={wsKey} className="rounded-xl border border-[var(--ac-border-subtle)] overflow-hidden bg-[var(--ac-bg-surface)]">
               {/* Workspace Group Header */}
               <div
                 onContextMenu={e => {
@@ -487,8 +488,8 @@ export function Sidebar({
                   });
                 }}
                 className={cn(
-                  'flex items-center justify-between px-2.5 py-2 cursor-pointer transition-colors border-b border-white/5',
-                  isCurrentWs ? 'bg-[#181D2A] text-zinc-100' : 'bg-[#121520] text-zinc-300 hover:bg-white/5'
+                  'flex items-center justify-between px-2.5 py-2 cursor-pointer transition-colors border-b border-[var(--ac-border-subtle)]',
+                  isCurrentWs ? 'bg-[var(--ac-bg-elevated)] text-[var(--ac-text)]' : 'bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]'
                 )}
                 onClick={() => {
                   if (wsKey !== activeWsKey) {
@@ -516,14 +517,14 @@ export function Sidebar({
                       e.stopPropagation();
                       toggleWorkspaceCollapse(wsPath);
                     }}
-                    className="p-0.5 rounded hover:bg-white/10 text-zinc-400"
+                    className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)]"
                   >
                     {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                   </button>
 
                   <FolderOpen
                     size={14}
-                    className={cn(isCurrentWs ? 'text-[var(--ac-gold)]' : 'text-zinc-400')}
+                    className={cn(isCurrentWs ? 'text-[var(--ac-gold)]' : 'text-[var(--ac-text-muted)]')}
                   />
 
                   <span className="text-xs font-bold truncate max-w-[105px]">
@@ -538,7 +539,7 @@ export function Sidebar({
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" title="Active Workspace" />
                   )}
 
-                  <span className="text-[10px] font-mono text-zinc-500 px-1 rounded bg-black/30">
+                  <span className="text-[10px] font-mono text-[var(--ac-text-dim)] px-1 rounded bg-[var(--ac-control)]">
                     {items.length}
                   </span>
                 </div>
@@ -549,7 +550,7 @@ export function Sidebar({
                     e.stopPropagation();
                     onNewChat(wsPath);
                   }}
-                  className="p-1 rounded-md text-zinc-400 hover:text-[var(--ac-gold)] hover:bg-white/10 transition-colors"
+                  className="p-1 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors"
                   title={isAr ? `بدء محادثة في ${folderTitle}` : `New chat in ${folderTitle}`}
                 >
                   <Plus size={13} />
@@ -560,7 +561,7 @@ export function Sidebar({
               {!isCollapsed && (
                 <div className="p-1 space-y-0.5">
                   {items.length === 0 ? (
-                    <div className="px-3 py-2 text-center text-[11px] text-zinc-500 italic">
+                    <div className="px-3 py-2 text-center text-[11px] text-[var(--ac-text-dim)] italic">
                       {isAr ? 'لا توجد محادثات في هذا المجلد' : 'No chats in this workspace'}
                     </div>
                   ) : (
@@ -586,7 +587,7 @@ export function Sidebar({
                             'group relative flex items-start justify-between px-2.5 py-2 rounded-lg text-start transition-all cursor-pointer',
                             isActive
                               ? 'bg-[var(--ac-bg-elevated)] border border-[rgba(241,200,106,0.3)] text-[var(--ac-text)] font-semibold shadow-sm'
-                              : 'border border-transparent text-zinc-400 hover:bg-white/5 hover:text-zinc-200'
+                              : 'border border-transparent text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)]'
                           )}
                         >
                           <div className="flex items-start gap-2 min-w-0 flex-1">
@@ -597,7 +598,7 @@ export function Sidebar({
                             ) : chat.isLive ? (
                               <span className="w-2 h-2 rounded-full bg-emerald-400 mt-1 shrink-0" />
                             ) : (
-                              <Clock size={12} className="text-zinc-500 mt-0.5 shrink-0" />
+                              <Clock size={12} className="text-[var(--ac-text-dim)] mt-0.5 shrink-0" />
                             )}
                             <div className="min-w-0 flex-1">
                               {isRenaming ? (
@@ -626,7 +627,7 @@ export function Sidebar({
                                   )}
                                 </div>
                               )}
-                              <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                              <div className="text-[11px] text-[var(--ac-text-dim)] truncate mt-0.5">
                                 {truncate(chat.preview, 38)}
                               </div>
                             </div>
@@ -641,7 +642,7 @@ export function Sidebar({
                                   setRenameDraft(chat.title);
                                   setRenamingChatId(chat.id);
                                 }}
-                                className="p-1 rounded text-zinc-400 hover:text-[var(--ac-gold)] cursor-pointer"
+                                className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] cursor-pointer"
                                 title={isAr ? 'إعادة التسمية' : 'Rename'}
                               >
                                 <Edit2 size={11} />
@@ -653,7 +654,7 @@ export function Sidebar({
                                   e.stopPropagation();
                                   onPinChat(chat.id, !chat.pinned);
                                 }}
-                                className="p-1 rounded text-zinc-400 hover:text-[var(--ac-gold)] cursor-pointer"
+                                className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] cursor-pointer"
                                 title={chat.pinned ? (isAr ? 'إلغاء التثبيت' : 'Unpin') : (isAr ? 'تثبيت بالأعلى' : 'Pin chat')}
                               >
                                 <Pin size={11} className={cn(chat.pinned && 'text-[var(--ac-gold)]')} />
@@ -665,7 +666,7 @@ export function Sidebar({
                                   e.stopPropagation();
                                   onBookmarkChat(chat.id, !chat.saved);
                                 }}
-                                className="p-1 rounded text-zinc-400 hover:text-amber-300 cursor-pointer"
+                                className="p-1 rounded text-[var(--ac-text-muted)] hover:text-amber-300 cursor-pointer"
                                 title={chat.saved ? (isAr ? 'إزالة من المفضلة' : 'Remove favorite') : (isAr ? 'إضافة للمفضلة' : 'Add to favorites')}
                               >
                                 <Star size={11} className={cn(chat.saved && 'fill-current text-amber-400')} />
@@ -676,7 +677,7 @@ export function Sidebar({
                                 e.stopPropagation();
                                 onDeleteChat(chat.id);
                               }}
-                              className="p-1 rounded text-zinc-400 hover:text-rose-400 cursor-pointer"
+                              className="p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer"
                               title={isAr ? 'حذف المحادثة' : 'Delete Chat'}
                             >
                               <Trash2 size={11} />
@@ -693,19 +694,19 @@ export function Sidebar({
         })}
 
         {unassignedChats.length > 0 && (
-          <div className="rounded-xl border border-white/5 overflow-hidden bg-black/10">
+          <div className="rounded-xl border border-[var(--ac-border-subtle)] overflow-hidden bg-[var(--ac-bg-surface)]">
             <div
               onClick={() => setUnassignedCollapsed(v => !v)}
-              className="flex items-center justify-between px-2.5 py-2 cursor-pointer transition-colors border-b border-white/5 bg-[#121520] text-zinc-400 hover:bg-white/5"
+              className="flex items-center justify-between px-2.5 py-2 cursor-pointer transition-colors border-b border-[var(--ac-border-subtle)] bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
               title={isAr ? 'محادثات تاريخية بدون مجلد مشروع' : 'Legacy chats without a workspace folder'}
             >
               <div className="flex items-center gap-1.5 min-w-0">
                 {unassignedCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                <Clock size={13} className="text-zinc-500 shrink-0" />
+                <Clock size={13} className="text-[var(--ac-text-dim)] shrink-0" />
                 <span className="text-xs font-semibold truncate">
                   {isAr ? 'سجل غير مرتبط بمجلد' : 'Unassigned History'}
                 </span>
-                <span className="text-[10px] font-mono text-zinc-500 px-1 rounded bg-black/30">
+                <span className="text-[10px] font-mono text-[var(--ac-text-dim)] px-1 rounded bg-[var(--ac-control)]">
                   {unassignedChats.length}
                 </span>
               </div>
@@ -732,14 +733,14 @@ export function Sidebar({
                         'group relative flex items-start justify-between px-2.5 py-2 rounded-lg text-start transition-all cursor-pointer',
                         isActive
                           ? 'bg-[var(--ac-bg-elevated)] border border-[rgba(241,200,106,0.3)] text-[var(--ac-text)] font-semibold shadow-sm'
-                          : 'border border-transparent text-zinc-400 hover:bg-white/5 hover:text-zinc-200'
+                          : 'border border-transparent text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)]'
                       )}
                     >
                       <div className="flex items-start gap-2 min-w-0 flex-1">
-                        <Clock size={12} className="text-zinc-500 mt-0.5 shrink-0" />
+                        <Clock size={12} className="text-[var(--ac-text-dim)] mt-0.5 shrink-0" />
                         <div className="min-w-0 flex-1">
                           <div className="text-xs truncate">{truncate(chat.title, 32)}</div>
-                          <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                          <div className="text-[11px] text-[var(--ac-text-dim)] truncate mt-0.5">
                             {truncate(chat.preview, 38)}
                           </div>
                         </div>
@@ -749,7 +750,7 @@ export function Sidebar({
                           e.stopPropagation();
                           onDeleteChat(chat.id);
                         }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-zinc-400 hover:text-rose-400 cursor-pointer shrink-0"
+                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer shrink-0"
                         title={isAr ? 'حذف المحادثة' : 'Delete Chat'}
                       >
                         <Trash2 size={11} />
@@ -763,7 +764,7 @@ export function Sidebar({
         )}
 
         {filtered.length === 0 && workspaceGroups.length === 0 && (
-          <div className="px-4 py-8 text-center text-xs text-zinc-500">
+          <div className="px-4 py-8 text-center text-xs text-[var(--ac-text-dim)]">
             {isAr ? 'افتح مجلد مشروع من الأعلى لبدء العمل.' : 'Open a project folder above to start.'}
           </div>
         )}
@@ -788,7 +789,7 @@ export function Sidebar({
             const isPinned = pinnedKeySet.has(wsKey);
             return (
               <>
-                <div className="px-2.5 py-1 text-[10px] font-mono text-zinc-500 truncate border-b border-white/5 mb-1">
+                <div className="px-2.5 py-1 text-[10px] font-mono text-[var(--ac-text-dim)] truncate border-b border-[var(--ac-border-subtle)] mb-1">
                   {getFolderName(wsPath)}
                 </div>
                 <button
@@ -797,7 +798,7 @@ export function Sidebar({
                     onNewChat(wsPath);
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                 >
                   <MessageSquarePlus size={13} className="text-[var(--ac-gold)] shrink-0" />
                   <span>{isAr ? 'محادثة جديدة هنا' : 'New Chat Here'}</span>
@@ -813,9 +814,9 @@ export function Sidebar({
                       }
                       setContextMenu(null);
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    <FolderSync size={13} className="text-zinc-400 shrink-0" />
+                    <FolderSync size={13} className="text-[var(--ac-text-muted)] shrink-0" />
                     <span>{isAr ? 'تفعيل مساحة العمل' : 'Select Workspace'}</span>
                   </button>
                 )}
@@ -826,9 +827,9 @@ export function Sidebar({
                       onPinWorkspace(wsPath, !isPinned);
                       setContextMenu(null);
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    {isPinned ? <PinOff size={13} className="text-zinc-400 shrink-0" /> : <Pin size={13} className="text-[var(--ac-gold)] shrink-0" />}
+                    {isPinned ? <PinOff size={13} className="text-[var(--ac-text-muted)] shrink-0" /> : <Pin size={13} className="text-[var(--ac-gold)] shrink-0" />}
                     <span>{isPinned ? (isAr ? 'إلغاء التثبيت' : 'Unpin Workspace') : (isAr ? 'تثبيت بالأعلى' : 'Pin Workspace')}</span>
                   </button>
                 )}
@@ -838,9 +839,9 @@ export function Sidebar({
                     bridge.revealPath(wsPath).catch(() => {});
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                 >
-                  <ExternalLink size={13} className="text-zinc-400 shrink-0" />
+                  <ExternalLink size={13} className="text-[var(--ac-text-muted)] shrink-0" />
                   <span>{isAr ? 'فتح في مستكشف الملفات' : 'Open in Explorer'}</span>
                 </button>
                 <button
@@ -849,14 +850,14 @@ export function Sidebar({
                     copyTextToClipboard(wsPath);
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                 >
-                  <Copy size={13} className="text-zinc-400 shrink-0" />
+                  <Copy size={13} className="text-[var(--ac-text-muted)] shrink-0" />
                   <span>{isAr ? 'نسخ مسار المجلد' : 'Copy Folder Path'}</span>
                 </button>
                 {onRemoveWorkspace && (
                   <>
-                    <div className="my-1 border-t border-white/10" />
+                    <div className="my-1 border-t border-[var(--ac-border)]" />
                     <button
                       type="button"
                       onClick={() => {
@@ -878,7 +879,7 @@ export function Sidebar({
             const chat = contextMenu.chat;
             return (
               <>
-                <div className="px-2.5 py-1 text-[10px] font-medium text-zinc-400 truncate border-b border-white/5 mb-1">
+                <div className="px-2.5 py-1 text-[10px] font-medium text-[var(--ac-text-muted)] truncate border-b border-[var(--ac-border-subtle)] mb-1">
                   {truncate(chat.title, 28)}
                 </div>
                 <button
@@ -887,7 +888,7 @@ export function Sidebar({
                     onSelectChat(chat.id);
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                 >
                   <FolderOpen size={13} className="text-[var(--ac-gold)] shrink-0" />
                   <span>{isAr ? 'فتح المحادثة' : 'Open Chat'}</span>
@@ -900,9 +901,9 @@ export function Sidebar({
                       setRenamingChatId(chat.id);
                       setContextMenu(null);
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    <Edit2 size={13} className="text-zinc-400 shrink-0" />
+                    <Edit2 size={13} className="text-[var(--ac-text-muted)] shrink-0" />
                     <span>{isAr ? 'إعادة التسمية' : 'Rename Chat'}</span>
                   </button>
                 )}
@@ -913,9 +914,9 @@ export function Sidebar({
                       onPinChat(chat.id, !chat.pinned);
                       setContextMenu(null);
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    {chat.pinned ? <PinOff size={13} className="text-zinc-400 shrink-0" /> : <Pin size={13} className="text-[var(--ac-gold)] shrink-0" />}
+                    {chat.pinned ? <PinOff size={13} className="text-[var(--ac-text-muted)] shrink-0" /> : <Pin size={13} className="text-[var(--ac-gold)] shrink-0" />}
                     <span>{chat.pinned ? (isAr ? 'إلغاء تثبيت المحادثة' : 'Unpin Chat') : (isAr ? 'تثبيت بالأعلى' : 'Pin Chat')}</span>
                   </button>
                 )}
@@ -926,9 +927,9 @@ export function Sidebar({
                       onBookmarkChat(chat.id, !chat.saved);
                       setContextMenu(null);
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    <Star size={13} className={cn(chat.saved ? 'text-amber-400 fill-amber-400' : 'text-zinc-400', 'shrink-0')} />
+                    <Star size={13} className={cn(chat.saved ? 'text-amber-400 fill-amber-400' : 'text-[var(--ac-text-muted)]', 'shrink-0')} />
                     <span>{chat.saved ? (isAr ? 'إزالة من المفضلة' : 'Remove from Favorites') : (isAr ? 'إضافة للمفضلة' : 'Add to Favorites')}</span>
                   </button>
                 )}
@@ -938,9 +939,9 @@ export function Sidebar({
                     copyTextToClipboard(chat.title);
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                 >
-                  <Copy size={13} className="text-zinc-400 shrink-0" />
+                  <Copy size={13} className="text-[var(--ac-text-muted)] shrink-0" />
                   <span>{isAr ? 'نسخ العنوان' : 'Copy Title'}</span>
                 </button>
                 <button
@@ -949,9 +950,9 @@ export function Sidebar({
                     copyTextToClipboard(chat.id);
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                 >
-                  <FileDown size={13} className="text-zinc-400 shrink-0" />
+                  <FileDown size={13} className="text-[var(--ac-text-muted)] shrink-0" />
                   <span>{isAr ? 'نسخ معرف الجلسة' : 'Copy Session ID'}</span>
                 </button>
                 {chat.workingDir && (
@@ -961,13 +962,13 @@ export function Sidebar({
                       bridge.revealPath(chat.workingDir!).catch(() => {});
                       setContextMenu(null);
                     }}
-                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-zinc-200 hover:bg-white/10 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    <ExternalLink size={13} className="text-zinc-400 shrink-0" />
+                    <ExternalLink size={13} className="text-[var(--ac-text-muted)] shrink-0" />
                     <span>{isAr ? 'فتح مجلد المشروع' : 'Open Workspace Folder'}</span>
                   </button>
                 )}
-                <div className="my-1 border-t border-white/10" />
+                <div className="my-1 border-t border-[var(--ac-border)]" />
                 <button
                   type="button"
                   onClick={() => {

@@ -53,6 +53,20 @@ where
     })
 }
 
+/// Stop a streaming worker when its consumer drops the receiver.
+pub(crate) fn spawn_stream<T: Send + 'static>(
+    sender: tokio::sync::mpsc::Sender<T>,
+    worker: impl Future<Output = ()> + Send + 'static,
+) {
+    spawn(async move {
+        tokio::select! {
+            biased;
+            _ = sender.closed() => {}
+            _ = worker => {}
+        }
+    });
+}
+
 #[derive(Debug, serde::Serialize)]
 struct Dispatch {
     unix_ms: u128,

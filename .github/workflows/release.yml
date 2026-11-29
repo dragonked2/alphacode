@@ -475,7 +475,7 @@ jobs:
             python scripts/verify-no-av-triggers.py "$path"
           done
 
-      - name: Assert Authenticode signatures are present
+      - name: Verify Authenticode trust
         if: runner.os == 'Windows' && steps.signpath.outputs.enabled == 'true'
         shell: pwsh
         run: |
@@ -483,8 +483,8 @@ jobs:
           foreach ($name in @('alphacode.exe', 'AlphaCode.Desktop.exe')) {
             $sig = Get-AuthenticodeSignature -LiteralPath "signed-check/$name"
             Write-Host ("{0}: {1} signer={2}" -f $name, $sig.Status, $sig.SignerCertificate.Subject)
-            if (-not $sig.SignerCertificate) {
-              Write-Host "::error::signed-check/$name has no Authenticode signature"
+            if ($sig.Status -ne 'Valid') {
+              Write-Host "::error::signed-check/$name failed Authenticode verification: $($sig.StatusMessage)"
               exit 1
             }
           }

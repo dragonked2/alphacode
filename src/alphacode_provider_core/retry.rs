@@ -77,6 +77,25 @@ use crate::alphacode_provider_core::transport::{
 /// Maximum number of attempts (initial + retries) for a single request.
 pub const MAX_ATTEMPTS: u32 = 3;
 
+/// Bound retries for streaming providers independently of ordinary HTTP tools.
+pub(crate) fn stream_max_attempts() -> u32 {
+    crate::config::config()
+        .provider
+        .stream_max_attempts
+        .clamp(1, 10)
+}
+
+/// Only the Alphax Free route has an extended rate-limit recovery budget.
+pub(crate) fn stream_rate_limit_retry_budget(provider_name: &str) -> u32 {
+    if provider_name
+        .eq_ignore_ascii_case(crate::alphacode_provider_metadata::ALPHAX_FREE_DISPLAY_NAME)
+    {
+        20
+    } else {
+        1
+    }
+}
+
 /// Stream runtimes attach this context when their attempt budget runs out.
 pub(crate) const STREAM_RETRY_LIMIT_PREFIX: &str = "Provider request retry limit reached";
 

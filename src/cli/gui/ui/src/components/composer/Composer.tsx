@@ -58,7 +58,6 @@ export function Composer({
   // Autocomplete states
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
-  const [, setFileQuery] = useState('');
   const [matchingFiles, setMatchingFiles] = useState<string[]>([]);
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
 
@@ -66,6 +65,8 @@ export function Composer({
   const [promptHistory, setPromptHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
 
+  const draftBeforeHistory = useRef('');
+  const modelToggleRef = useRef<HTMLButtonElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const promptByteLimit = 64 * 1024;
   const promptBytes = new TextEncoder().encode(text.trim()).length;
@@ -144,7 +145,8 @@ export function Composer({
     const atMatch = beforeCursor.match(/@([^\s]*)$/);
     if (atMatch) {
       const q = atMatch[1];
-      setFileQuery(q);
+      let current = true;
+      setMatchingFiles([]);
       setFileMenuOpen(true);
       setSelectedFileIdx(0);
 
@@ -152,13 +154,14 @@ export function Composer({
       bridge
         .fetchFiles(q)
         .then((files: string[]) => {
-          if (Array.isArray(files)) {
+          if (current && Array.isArray(files)) {
             setMatchingFiles(files.slice(0, 15));
           }
         })
         .catch(() => {
-          setMatchingFiles([]);
+          if (current) setMatchingFiles([]);
         });
+      return () => { current = false; };
     } else {
       setFileMenuOpen(false);
       setMatchingFiles([]);
@@ -264,6 +267,7 @@ export function Composer({
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
       // 1. If File Autocomplete is open
       if (fileMenuOpen && matchingFiles.length > 0) {
         if (e.key === 'ArrowDown') {
@@ -274,7 +278,7 @@ export function Composer({
           e.preventDefault();
           setSelectedFileIdx(i => (i - 1 + matchingFiles.length) % matchingFiles.length);
           return;
-        } else if (e.key === 'Enter' || e.key === 'Tab') {
+        } else if (!e.shiftKey && (e.key === 'Enter' || e.key === 'Tab')) {
           e.preventDefault();
           const target = matchingFiles[selectedFileIdx];
           if (target) handleSelectFile(target);
@@ -301,6 +305,7 @@ export function Composer({
 
       if (e.key === 'ArrowUp' && isCursorAtStart && promptHistory.length > 0) {
         e.preventDefault();
+        if (historyIndex === null) draftBeforeHistory.current = text;
         const nextIdx = historyIndex === null ? promptHistory.length - 1 : Math.max(0, historyIndex - 1);
         setHistoryIndex(nextIdx);
         setText(promptHistory[nextIdx]);
@@ -310,7 +315,7 @@ export function Composer({
         const nextIdx = historyIndex + 1;
         if (nextIdx >= promptHistory.length) {
           setHistoryIndex(null);
-          setText('');
+          setText(draftBeforeHistory.current);
         } else {
           setHistoryIndex(nextIdx);
           setText(promptHistory[nextIdx]);
@@ -371,6 +376,7 @@ export function Composer({
       {slashMenuOpen && (
         <div className="absolute bottom-full mb-2 start-4 z-50">
           <SlashCommandsMenu
+            inputRef={textareaRef}
             query={text}
             onSelect={handleSelectSlashCommand}
             onClose={() => setSlashMenuOpen(false)}
@@ -381,7 +387,7 @@ export function Composer({
       {/* Floating '@' File Autocomplete Popover */}
       {fileMenuOpen && matchingFiles.length > 0 && (
         <div
-          className="absolute bottom-full mb-2 start-4 w-80 max-h-60 rounded-xl overflow-hidden shadow-2xl z-50 flex flex-col border animate-slideDown"
+          className="absolute bottom-full mb-2 start-4 w-80 max-w-[calc(100%-2rem)] max-h-60 rounded-xl overflow-hidden shadow-2xl z-50 flex flex-col border animate-slideDown"
           style={{
             background: 'var(--ac-bg-elevated)',
             borderColor: 'var(--ac-border)',
@@ -487,9 +493,19 @@ export function Composer({
         {/* Toolbar row */}
         <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 flex-wrap">
           {/* Model chooser */}
-          <div className="relative">
+          <div
+            className="relative"
+            onKeyDown={event => {
+              if (!modelOpen || event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+              event.preventDefault();
+              setModelOpen(false);
+              modelToggleRef.current?.focus();
+            }}
+          >
             <button
+              ref={modelToggleRef}
               onClick={() => setModelOpen(v => !v)}
+              aria-expanded={modelOpen}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer hover:brightness-110"
               style={{
                 background: 'var(--ac-bg-elevated)',
@@ -652,7 +668,11 @@ export function Composer({
             value={text}
             disabled={!hasWorkspace}
             aria-describedby={isTooLarge ? 'prompt-limit' : undefined}
-            onChange={e => setText(e.target.value)}
+            aria-label={isAr ? 'رسالة' : 'Message'}
+            onChange={e => {
+              setHistoryIndex(null);
+              setText(e.target.value);
+            }}
             onKeyDown={handleKeyDown}
             dir={textDir}
             placeholder={
@@ -661,8 +681,8 @@ export function Composer({
                   ? 'افتح مجلد مشروع أولاً لبدء المحادثة…'
                   : 'Open a project folder first to start chatting…'
                 : isAr
-                  ? 'اكتب رسالتك، أو / للأوامر (مثل /goal, /plan, /diff)، أو @ للإشارة لملف...'
-                  : 'Type a message, / for slash commands (/goal, /plan, /diff), or @ to mention a file...'
+                  ? 'اسأل عن مشروعك أو صف المهمة…'
+                  : 'Ask about your project or describe a task…'
             }
             rows={1}
             className={cn(

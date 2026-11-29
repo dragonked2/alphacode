@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, type RefObject } from 'react';
 import {
   Cpu,
   Users,
@@ -64,6 +64,7 @@ export const SLASH_COMMANDS: SlashCommand[] = [
 interface SlashCommandsMenuProps {
   className?: string;
   query: string;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
   onSelect: (cmd: SlashCommand) => void;
   onClose?: () => void;
 }
@@ -71,6 +72,7 @@ interface SlashCommandsMenuProps {
 export function SlashCommandsMenu({
   className,
   query,
+  inputRef,
   onSelect,
   onClose,
 }: SlashCommandsMenuProps) {
@@ -121,7 +123,7 @@ export function SlashCommandsMenu({
 
   useEffect(() => {
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (filteredCommands.length === 0) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || filteredCommands.length === 0) return;
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -139,9 +141,10 @@ export function SlashCommandsMenu({
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [filteredCommands, selectedIndex, onSelect, onClose]);
+    const input = inputRef.current;
+    input?.addEventListener('keydown', handleKeyDown);
+    return () => input?.removeEventListener('keydown', handleKeyDown);
+  }, [inputRef, filteredCommands, selectedIndex, onSelect, onClose]);
 
   if (filteredCommands.length === 0) {
     return null;
@@ -150,21 +153,21 @@ export function SlashCommandsMenu({
   return (
     <div
       className={cn(
-        'w-full max-w-lg bg-[#11151E] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col z-50 backdrop-blur-md',
+        'w-full max-w-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col z-50 backdrop-blur-md',
         className,
       )}
       dir={dir}
     >
-      <div className="flex items-center justify-between px-3.5 py-2 bg-[#161B26] border-b border-white/5 text-xs text-zinc-400 select-none">
-        <div className="flex items-center gap-1.5 font-semibold text-zinc-200">
-          <Sparkles className="w-3.5 h-3.5 text-[#F1C86A]" />
-          <span>AlphaCode Slash Commands ({filteredCommands.length})</span>
+      <div className="flex items-center justify-between px-3.5 py-2 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] text-xs text-[var(--ac-text-muted)] select-none">
+        <div className="flex items-center gap-1.5 font-semibold text-[var(--ac-text)]">
+          <Sparkles className="w-3.5 h-3.5 text-[var(--ac-gold)]" />
+          <span>{lang === 'ar' ? 'الأوامر' : 'Commands'}</span>
         </div>
-        <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 font-mono">
-          <span>Navigate</span>
-          <kbd className="px-1.5 py-0.2 rounded bg-white/5 border border-white/10 text-zinc-400">↑↓</kbd>
-          <span>Select</span>
-          <kbd className="px-1.5 py-0.2 rounded bg-white/5 border border-white/10 text-zinc-400">Tab / ↵</kbd>
+        <div className="flex items-center gap-1.5 text-[11px] text-[var(--ac-text-muted)] font-mono">
+          <span>{lang === 'ar' ? 'التنقل' : 'Navigate'}</span>
+          <kbd className="px-1.5 py-0.2 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-text-muted)]">↑↓</kbd>
+          <span>{lang === 'ar' ? 'اختيار' : 'Select'}</span>
+          <kbd className="px-1.5 py-0.2 rounded bg-[var(--ac-control)] border border-[var(--ac-border)] text-[var(--ac-text-muted)]">Tab / ↵</kbd>
         </div>
       </div>
 
@@ -190,8 +193,8 @@ export function SlashCommandsMenu({
                   className={cn(
                     'p-2 rounded-lg border transition-colors shrink-0',
                     isSelected
-                      ? 'bg-[#F1C86A]/20 border-[#F1C86A]/40 text-[#F1C86A]'
-                      : 'bg-white/5 border-white/5 text-zinc-400 group-hover:text-zinc-200',
+                      ? 'bg-[#F1C86A]/20 border-[#F1C86A]/40 text-[var(--ac-gold)]'
+                      : 'bg-[var(--ac-control)] border-[var(--ac-border)] text-[var(--ac-text-muted)] group-hover:text-[var(--ac-text)]',
                   )}
                 >
                   <Icon className="w-4 h-4" />
@@ -199,23 +202,23 @@ export function SlashCommandsMenu({
 
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <span className="font-mono font-bold text-xs text-white group-hover:text-[#F1C86A] transition-colors">
+                    <span className="font-mono font-bold text-xs text-white group-hover:text-[var(--ac-gold)] transition-colors">
                       {cmd.command}
                     </span>
-                    <span className="text-[11px] font-semibold text-zinc-300">{cmd.name}</span>
-                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-white/5 text-zinc-500 border border-white/5">
+                    <span className="text-[11px] font-semibold text-[var(--ac-text)]">{cmd.name}</span>
+                    <span className="text-[10px] font-mono uppercase px-1.5 py-0.2 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
                       {cmd.category}
                     </span>
                   </div>
 
-                  <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
+                  <div className="text-[11px] text-[var(--ac-text-muted)] mt-0.5 truncate">
                     {lang === 'ar' ? cmd.descAr : cmd.descEn}
                   </div>
                 </div>
               </div>
 
               {isSelected && (
-                <div className="shrink-0 flex items-center gap-1 text-[11px] font-mono text-[#F1C86A] bg-[#F1C86A]/10 px-2 py-0.5 rounded-md border border-[#F1C86A]/20">
+                <div className="shrink-0 flex items-center gap-1 text-[11px] font-mono text-[var(--ac-gold)] bg-[#F1C86A]/10 px-2 py-0.5 rounded-md border border-[#F1C86A]/20">
                   <span>Tab</span>
                   <CornerDownLeft className="w-3 h-3" />
                 </div>

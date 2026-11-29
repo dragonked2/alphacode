@@ -12,12 +12,33 @@ use std::time::Duration;
 use anyhow::Result;
 use memchr::memmem;
 
+/// Send a streaming provider request with an independent response-header budget.
+pub async fn send_stream_request(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
+    send_with_initial_response_timeout(request, stream_response_header_timeout()).await
+}
+
+pub(crate) fn stream_response_header_timeout() -> Duration {
+    Duration::from_secs(
+        crate::config::config()
+            .provider
+            .stream_response_header_timeout_secs
+            .max(1),
+    )
+}
+
+/// Fallback for streams that stop emitting events without reporting a transport error.
+pub(crate) fn stream_event_watchdog_timeout() -> Duration {
+    crate::alphacode_base::provider::max_stream_idle_timeout()
+        .max(stream_response_header_timeout())
+        .saturating_add(Duration::from_secs(30))
+}
+
 /// Send a request while bounding the wait for response headers.
 ///
 /// Reqwest's `send` future covers connection establishment and the wait for
 /// response headers, but streaming body reads happen after it resolves. Provider
-/// stream loops apply their own idle timeout to those body reads, so using the
-/// same budget here closes the zero-response-bytes gap without imposing an
+/// stream loops apply their own idle timeout to those body reads, so using a
+/// separate budget here closes the zero-response-bytes gap without imposing an
 /// overall deadline on a legitimately long stream.
 pub async fn send_with_initial_response_timeout(
     request: reqwest::RequestBuilder,
@@ -57,6 +78,31 @@ pub async fn send_with_initial_response_timeout(
     }
 
     Ok(response)
+}
+
+/// Honor cooldown hints carried in gateway errors even when the Retry-After
+/// header is missing or shorter. Callers may redact the body after this step.
+pub(crate) async fn observe_error_body_retry_after(
+    url: &url::Url,
+    status: reqwest::StatusCode,
+    header: Option<super::retry_after::RetryAfter>,
+    body: &str,
+) -> Option<super::retry_after::RetryAfter> {
+    if !matches!(status.as_u16(), 429 | 503) {
+        return header;
+    }
+    let Some(seconds) = super::retry_after::retry_after_seconds_from_text(body) else {
+        return header;
+    };
+    let delay = Duration::from_secs(seconds);
+    if header.is_some_and(|hint| hint.remaining() >= delay) {
+        return header;
+    }
+    let retry_after = super::retry_after::RetryAfter::new(delay);
+    if let Err(error) = super::request_budget::note_cooldown(&url.origin(), delay).await {
+        tracing::warn!(%error, "could not persist provider cooldown");
+    }
+    Some(retry_after)
 }
 
 /// Whether an error message describes a transient transport-level fault
@@ -160,6 +206,7 @@ static TRANSIENT_PATTERNS: &[&str] = &[
     "request or response body error",
     "incomplete message",
     "unexpected eof",
+    "connection interrupted",
     "close_notify",
     "error decoding",
     "error reading",
@@ -187,6 +234,67 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    #[ignore = "exercises a real 181-second wait on a loopback HTTP connection"]
+    async fn provider_can_wait_more_than_180_seconds_for_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+            tokio::time::sleep(Duration::from_secs(181)).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = Instant::now();
+        let response = super::send_stream_request(client.post(url)).await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        assert!(started.elapsed() > Duration::from_secs(180));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_only_cooldown_blocks_other_paths_on_the_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = url::Url::parse(&format!("http://{address}/chat/completions")).unwrap();
+        let hint = super::observe_error_body_retry_after(
+            &url,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            None,
+            r#"{"error":{"metadata":{"retry_after_seconds":3208}}}"#,
+        )
+        .await
+        .unwrap();
+        assert!(hint.remaining() > Duration::from_secs(3207));
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::send_stream_request(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap()
+                    .post(url.join("/responses").unwrap()),
+            ),
+        )
+        .await
+        .expect("a long cooldown should fail fast")
+        .unwrap_err();
+        assert!(super::super::retry_after::requires_manual_retry(&error));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[tokio::test]
     async fn hour_long_cooldown_does_not_send_a_second_request() {
