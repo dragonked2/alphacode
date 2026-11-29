@@ -695,3 +695,78 @@ pub fn progress_line(label: &str, progress: f32, width: usize) -> Line<'static> 
         Span::styled(format!(" {}%", pct), Style::default().dim()),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_text(line: &Line<'static>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn progress_bar_clamps_out_of_range_values() {
+        assert_eq!(progress_bar(0.5, 10), "█████░░░░░");
+        assert_eq!(progress_bar(0.0, 4), "░░░░");
+        assert_eq!(progress_bar(1.0, 4), "████");
+        // Out-of-range progress must clamp, never panic or over/under-fill.
+        assert_eq!(progress_bar(1.5, 4), "████");
+        assert_eq!(progress_bar(-0.2, 4), "░░░░");
+        assert_eq!(progress_bar(0.5, 0), "");
+    }
+
+    #[test]
+    fn progress_line_composes_label_bar_and_percentage() {
+        let line = progress_line("Scan", 0.5, 20);
+        assert_eq!(line.spans.len(), 4);
+        assert_eq!(line_text(&line), "Scan ██████░░░░░░░ 50%");
+        // The bar reserves label + separator + percentage, 20 - 4 - 3 = 13.
+        assert_eq!(line.spans[2].content.chars().count(), 13);
+    }
+
+    #[test]
+    fn wrap_line_keeps_short_ascii_line_intact() {
+        let out = wrap_line(Line::from("short"), 80, |_| None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(line_text(&out[0]), "short");
+    }
+
+    #[test]
+    fn wrap_line_wraps_long_text_to_width_preserving_content() {
+        let text = "alpha beta gamma delta epsilon";
+        let out = wrap_line(Line::from(text), 10, |_| None);
+        assert!(out.len() > 1, "long line must wrap at width 10");
+        for wrapped in &out {
+            assert!(
+                wrapped.width() <= 10,
+                "wrapped line {:?} exceeds width 10",
+                line_text(wrapped)
+            );
+        }
+        let stripped = |s: String| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let joined: String = out.iter().map(line_text).collect();
+        assert_eq!(stripped(joined), stripped(text.to_string()));
+    }
+
+    #[test]
+    fn wrap_line_zero_width_returns_the_line_unchanged() {
+        let out = wrap_line(Line::from("untouched"), 0, |_| None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(line_text(&out[0]), "untouched");
+    }
+
+    #[test]
+    fn formatted_table_row_is_never_rewrapped() {
+        // `render_table_aligned` pads cells to exact column widths; wrapping
+        // would break the `│` borders, so wrap_line must pass rows through.
+        let line = Line::from(vec![
+            Span::raw("column-one-padded"),
+            Span::raw(" │ "),
+            Span::raw("column-two"),
+        ])
+        .alignment(Alignment::Left);
+        let out = wrap_line(line, 4, |_| None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(line_text(&out[0]), "column-one-padded │ column-two");
+    }
+}

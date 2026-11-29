@@ -719,3 +719,38 @@ fn goal_memory_content(goal: &Goal) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn goal_display_mode_parse_accepts_documented_values_case_insensitively() {
+        assert_eq!(GoalDisplayMode::parse("auto"), Some(GoalDisplayMode::Auto));
+        assert_eq!(
+            GoalDisplayMode::parse(" Focus "),
+            Some(GoalDisplayMode::Focus)
+        );
+        assert_eq!(
+            GoalDisplayMode::parse("UPDATE_ONLY"),
+            Some(GoalDisplayMode::UpdateOnly)
+        );
+        assert_eq!(GoalDisplayMode::parse("none"), Some(GoalDisplayMode::None));
+        for raw in ["", "update-only", "on", "off", "update"] {
+            assert_eq!(
+                GoalDisplayMode::parse(raw),
+                None,
+                "{raw:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_page_id_slugifies_and_falls_back_for_empty_slugs() {
+        assert_eq!(goal_page_id("Fix Auth Bypass"), "goal.fix-auth-bypass");
+        // Leading/trailing separator runs collapse and trim away.
+        assert_eq!(goal_page_id("--Recon--"), "goal.recon");
+        // An id with no alphanumeric characters must not produce "goal.".
+        assert_eq!(goal_page_id("***"), "goal.goal");
+    }
+}
