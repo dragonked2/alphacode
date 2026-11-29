@@ -4,7 +4,19 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.26]
+
+### Desktop and provider reliability
+
+- Add keyboard focus management for desktop dialogs and support system
+  contrast settings and reduced motion.
+- Keep the desktop header and conversation usable in narrow windows. Refresh
+  model availability on reconnect and request workflow status when needed.
+- Improve provider stream timeout handling, retry tracking, and diagnostics.
+  Show the reason a TUI turn ended when the provider sends no reply.
+- Require a trusted Authenticode signature for both Windows binaries when
+  production signing is configured.
+- Update the grouped Cargo dependencies and GitHub Actions.
 
 ### TUI / tool-loop fix pass
 
