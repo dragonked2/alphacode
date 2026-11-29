@@ -391,6 +391,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
           </div>
           <button
             onClick={onClose}
+            aria-label={lang === 'ar' ? 'إغلاق' : 'Close'}
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/10 transition-colors cursor-pointer"
           >
             <X size={16} />

@@ -123,6 +123,7 @@ export function PermissionRequestCard({
         {onClose && (
           <button
             onClick={onClose}
+            aria-label={lang === 'ar' ? 'إغلاق' : 'Close'}
             className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
           >
             <X className="w-4 h-4" />
