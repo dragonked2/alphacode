@@ -169,6 +169,12 @@ pub const PARTIAL_COVERAGE_MARKER: &str = "[coverage] PARTIAL";
 /// appeared. Returns `None` for tasks that test no single class (recon,
 /// surface mapping, reporting): their attempts still record, under their
 /// task id, but they do not enter the planned class universe.
+///
+/// When an id names two classes, the one it mentions *first* wins: ids
+/// are generated origin-first (`followup_authz_…_idor_…` is the authz
+/// retest of an IDOR-shaped endpoint), so the earliest keyword is the
+/// class the task was created to test and later ones name the target's
+/// shape. List order breaks position ties.
 fn vuln_class_for_task(task_id: &str) -> Option<String> {
     let id = task_id.to_lowercase();
     const CLASS_KEYWORDS: &[(&str, &str)] = &[
@@ -212,8 +218,10 @@ fn vuln_class_for_task(task_id: &str) -> Option<String> {
     ];
     CLASS_KEYWORDS
         .iter()
-        .find(|(needle, _)| id.contains(needle))
-        .map(|(_, class)| (*class).to_string())
+        .enumerate()
+        .filter_map(|(order, (needle, class))| id.find(needle).map(|pos| (pos, order, *class)))
+        .min_by_key(|(pos, order, _)| (*pos, *order))
+        .map(|(_, _, class)| class.to_string())
 }
 
 /// Map a canonical class slug (the strings [`vuln_class_for_task`] and
