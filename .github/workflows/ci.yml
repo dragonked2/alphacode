@@ -41,7 +41,7 @@ jobs:
             profile: release
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Linux system deps
         if: runner.os == 'Linux'
@@ -61,7 +61,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache cargo registry & target
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -75,7 +75,7 @@ jobs:
             release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-
 
       - name: Setup Node.js for GUI frontend build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -193,7 +193,7 @@ jobs:
     # Cold Intel macOS builds can use most of an hour before integration tests link.
     timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 120 || 60 }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install Linux system deps
         if: runner.os == 'Linux'
         run: |
@@ -204,7 +204,7 @@ jobs:
         with:
           toolchain: 1.94.1
           components: clippy
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -228,7 +228,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install Linux system deps
         run: |
           sudo apt-get update
@@ -238,7 +238,7 @@ jobs:
         with:
           toolchain: 1.94.1
           components: clippy
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -264,7 +264,7 @@ jobs:
     name: clippy
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install Linux system deps
         run: |
           sudo apt-get update
@@ -274,7 +274,7 @@ jobs:
         with:
           toolchain: 1.94.1
           components: clippy
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -301,7 +301,7 @@ jobs:
     name: Cargo dependency audit
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           rust-version: 1.94.1
@@ -312,7 +312,7 @@ jobs:
     name: Workflow and packaging checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Validate workflows and release packaging
         shell: bash
         run: |
@@ -333,7 +333,7 @@ jobs:
       # Sanity-check the install scripts' syntax without actually
       # downloading a release (we don't have one in CI).
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: bash -n scripts/install.sh
         run: bash -n scripts/install.sh
       - name: bash -n scripts/uninstall.sh

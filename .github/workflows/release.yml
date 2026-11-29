@@ -33,7 +33,7 @@ jobs:
     # this job creates. Doing it here (instead of in each parallel build job)
     # avoids a race where all six jobs try to create the same release at once.
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Verify release tag and package versions
         shell: bash
         env:
@@ -73,7 +73,7 @@ jobs:
             printf 'path=%s\n' "$notes" >> "$GITHUB_OUTPUT"
           fi
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           body_path: ${{ steps.changelog.outputs.path }}
@@ -128,7 +128,7 @@ jobs:
             archive: alphacode-windows-arm64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -157,7 +157,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
               ~/.cargo/registry
@@ -169,7 +169,7 @@ jobs:
             release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-
 
       - name: Setup Node.js for GUI frontend build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -431,7 +431,7 @@ jobs:
       - name: Upload unsigned archive for signing
         id: signpath-upload
         if: runner.os == 'Windows' && steps.signpath.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-${{ matrix.archive }}
           path: ${{ matrix.archive }}.zip
@@ -522,7 +522,7 @@ jobs:
       # Surface the per-target files as workflow artifacts so the publish
       # job below can also merge the per-asset SHA256SUMS into one file.
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: |
@@ -662,7 +662,7 @@ jobs:
       # guard, so an artifact with a nested executable can never be attached.
       - name: Upload Windows release assets
         if: runner.os == 'Windows'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           files: |
@@ -686,10 +686,10 @@ jobs:
     # one combined SHA256SUMS so `sha256sum -c SHA256SUMS` works after
     # downloading the whole release.
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Merge per-asset SHA256SUMS
@@ -740,7 +740,7 @@ jobs:
           gh run watch "$ci_run" --exit-status --interval 30
 
       - name: Stage combined SHA256SUMS on the draft
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
