@@ -72,7 +72,7 @@ clap = { version = "4", features = ["derive"] }
 dirs = "5"
 anyhow = "1"
 libc = "0.2"
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde", "clock"], default-features = false }
 sha2 = "0.10"
 sha1 = "0.10"
 hmac = "0.12"

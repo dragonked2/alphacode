@@ -1,5 +1,8 @@
 [advisories]
 yanked = "warn"
+ignore = [
+  "RUSTSEC-2026-0543",  # chrono declared unmaintained; no drop-in replacement
+]
 
 [bans]
 multiple-versions = "warn"
