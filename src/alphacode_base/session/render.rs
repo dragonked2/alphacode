@@ -577,3 +577,110 @@ pub fn render_messages_and_images_with_compacted_history(
 
     (rendered, images, compacted_info)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_message(
+        role: Role,
+        display_role: Option<StoredDisplayRole>,
+        text: &str,
+    ) -> crate::alphacode_session_types::StoredMessage {
+        crate::alphacode_session_types::StoredMessage {
+            id: "m1".to_string(),
+            role,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+            display_role,
+            timestamp: None,
+            tool_duration_ms: None,
+            token_usage: None,
+        }
+    }
+
+    #[test]
+    fn system_reminder_messages_are_internal_and_never_render() {
+        let reminder = text_message(
+            Role::User,
+            None,
+            "  <system-reminder>stay scoped</system-reminder>",
+        );
+        assert!(is_internal_system_reminder(&reminder));
+        assert!(!stored_message_renders_visible_message(&reminder));
+
+        let normal = text_message(Role::User, None, "hello there");
+        assert!(!is_internal_system_reminder(&normal));
+        assert!(stored_message_renders_visible_message(&normal));
+
+        let empty = text_message(Role::Assistant, None, "");
+        assert!(!stored_message_renders_visible_message(&empty));
+    }
+
+    #[test]
+    fn tool_results_render_even_without_text() {
+        let msg = crate::alphacode_session_types::StoredMessage {
+            id: "m2".to_string(),
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "t1".to_string(),
+                content: "scan output".to_string(),
+                is_error: None,
+            }],
+            display_role: None,
+            timestamp: None,
+            tool_duration_ms: None,
+            token_usage: None,
+        };
+        assert!(stored_message_renders_visible_message(&msg));
+    }
+
+    #[test]
+    fn auto_poke_continuations_are_not_user_turns() {
+        let poke = text_message(Role::User, None, &crate::todo::build_auto_poke_message(3));
+        assert!(is_auto_poke_user_message(&poke));
+        assert!(!stored_message_is_user_turn(&poke));
+
+        let gate = text_message(
+            Role::User,
+            None,
+            crate::todo::TODO_COMPLETION_CONTINUATION_MESSAGE,
+        );
+        assert!(is_auto_poke_user_message(&gate));
+        assert!(!stored_message_is_user_turn(&gate));
+
+        let real = text_message(Role::User, None, "run the nmap scan");
+        assert!(!is_auto_poke_user_message(&real));
+        assert!(stored_message_is_user_turn(&real));
+
+        // A background/system display role is never a user turn.
+        let background = text_message(Role::User, Some(StoredDisplayRole::BackgroundTask), "bg");
+        assert!(!stored_message_is_user_turn(&background));
+        // Assistant messages are never user turns.
+        let assistant = text_message(Role::Assistant, None, "working on it");
+        assert!(!stored_message_is_user_turn(&assistant));
+    }
+
+    #[test]
+    fn attached_image_labels_parse_only_in_exact_shape() {
+        assert!(is_attached_image_label_text(
+            "[Attached image associated with the preceding tool result: screenshot.png]"
+        ));
+        // Surrounding whitespace and a padded label still parse.
+        assert!(is_attached_image_label_text(
+            "  [Attached image associated with the preceding tool result:  shot 2.png ] "
+        ));
+        // An empty label is not a label.
+        assert!(!is_attached_image_label_text(
+            "[Attached image associated with the preceding tool result:  ]"
+        ));
+        // Ordinary text that merely mentions the shape must not parse.
+        assert!(!is_attached_image_label_text(
+            "see [Attached image associated with the preceding tool result: x] above"
+        ));
+        assert!(!is_attached_image_label_text("[Attached image: x]"));
+        assert!(!is_attached_image_label_text("screenshot.png"));
+    }
+}
