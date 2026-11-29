@@ -4,7 +4,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    groups:
+      cargo-patch-and-minor:
+        update-types: [patch, minor]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
