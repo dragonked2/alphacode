@@ -99,6 +99,8 @@ pub struct TranscriptSearchIndex {
     body: Option<(Arc<Vec<String>>, usize)>,
     streaming: Option<(Arc<Vec<String>>, usize)>,
     body_matches: usize,
+    pub continuations: Vec<(usize, TranscriptSearchMatch)>,
+    body_continuations: usize,
 }
 
 impl TranscriptSearchIndex {
@@ -292,24 +294,141 @@ fn same_source(cached: &Option<(Arc<Vec<String>>, usize)>, live: Option<&Prepare
     }
 }
 
+// Reconcile displayed fragments with their original rendered line. Some wrap
+// paths reorder text. If its fragments cannot be mapped, keep per-row search.
+fn extend_wrapped_hits(
+    matches: &mut Vec<TranscriptSearchMatch>,
+    continuations: &mut Vec<(usize, TranscriptSearchMatch)>,
+    rows: &[String],
+    raw: &str,
+    first_row: usize,
+    matcher: &LineMatcher,
+    gutter: Option<&str>,
+) -> bool {
+    use unicode_width::UnicodeWidthStr;
+    let mut remainder = raw;
+    let mut column = 0;
+    let mut row_ranges = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let mut mapped = None;
+        if index > 0
+            && let Some(gutter) = gutter
+            && let Some(content) = row.strip_prefix(gutter)
+        {
+            mapped = match_row_fragment(remainder, content)
+                .map(|(gap, rest)| (gap, content, rest, gutter.width()));
+        }
+        let Some((gap, content, rest, display_start)) = mapped.or_else(|| {
+            match_row_fragment(remainder, row).map(|(gap, rest)| (gap, row.as_str(), rest, 0))
+        }) else {
+            return false;
+        };
+        column += gap.width();
+        let end = column + content.width();
+        row_ranges.push((column..end, display_start));
+        column = end;
+        remainder = rest;
+    }
+    if !remainder.trim().is_empty() {
+        return false;
+    }
+    for (start, end) in matcher.find(raw) {
+        let first = row_ranges.partition_point(|(range, _)| range.end <= start);
+        let index = matches.len();
+        for (row, (range, display_start)) in row_ranges.iter().enumerate().skip(first) {
+            if range.start >= end {
+                break;
+            }
+            let start_col = start.saturating_sub(range.start);
+            let end_col = end.min(range.end).saturating_sub(range.start);
+            if start_col >= end_col {
+                continue;
+            }
+            let hit = TranscriptSearchMatch {
+                abs_line: first_row + row,
+                start_col: display_start + start_col,
+                end_col: display_start + end_col,
+            };
+            if matches.len() == index {
+                matches.push(hit);
+            } else {
+                continuations.push((index, hit));
+            }
+        }
+    }
+    true
+}
+
+fn match_row_fragment<'a>(raw: &'a str, row: &str) -> Option<(&'a str, &'a str)> {
+    if let Some(rest) = raw.strip_prefix(row) {
+        return Some(("", rest));
+    }
+    let trimmed = raw.trim_start_matches(char::is_whitespace);
+    trimmed
+        .strip_prefix(row)
+        .map(|rest| (&raw[..raw.len() - trimmed.len()], rest))
+}
+
 fn extend_section_hits(
     matches: &mut Vec<TranscriptSearchMatch>,
+    continuations: &mut Vec<(usize, TranscriptSearchMatch)>,
     section: Option<&PreparedSection>,
     matcher: &LineMatcher,
 ) -> Option<(Arc<Vec<String>>, usize)> {
     let section = section?;
     let lines = &section.prepared.wrapped_plain_lines;
     let start = section.line_start;
+    let new_continuations = continuations.len();
     if !matcher.needle.is_empty() {
-        extend_hits(
-            matches,
-            lines
-                .iter()
-                .enumerate()
-                .map(|(offset, text)| (start + offset, text.as_str())),
-            matcher,
-        );
+        let maps = &section.prepared.wrapped_line_map;
+        let raw = &section.prepared.raw_plain_lines;
+        let mut offset = 0;
+        while offset < lines.len() {
+            let mut end = offset + 1;
+            if let Some(map) = maps.get(offset) {
+                while maps
+                    .get(end)
+                    .is_some_and(|next| next.raw_line == map.raw_line)
+                {
+                    end += 1;
+                }
+                if end > offset + 1
+                    && let Some(text) = raw.get(map.raw_line)
+                {
+                    let alignment = section
+                        .prepared
+                        .wrapped_lines
+                        .get(offset)
+                        .and_then(|line| line.alignment);
+                    let gutter =
+                        crate::alphacode_tui_markdown::wrapped_gutter_text(text, alignment);
+                    if extend_wrapped_hits(
+                        matches,
+                        continuations,
+                        &lines[offset..end],
+                        text,
+                        start + offset,
+                        matcher,
+                        gutter.as_deref(),
+                    ) {
+                        offset = end;
+                        continue;
+                    }
+                }
+            }
+            extend_hits(
+                matches,
+                lines[offset..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(row, text)| (start + offset + row, text.as_str())),
+                matcher,
+            );
+            offset = end;
+        }
     }
+    continuations[new_continuations..]
+        .sort_unstable_by_key(|(_, hit)| (hit.abs_line, hit.start_col));
     Some((Arc::clone(lines), start))
 }
 
@@ -341,21 +460,116 @@ pub fn refresh_index(
         return;
     }
     let matcher = LineMatcher::new(query, case_sensitive);
+    let current = &mut *current;
     if body_changed {
         current.matches.clear();
-        current.body = extend_section_hits(&mut current.matches, body, &matcher);
+        current.continuations.clear();
+        current.body = extend_section_hits(
+            &mut current.matches,
+            &mut current.continuations,
+            body,
+            &matcher,
+        );
         current.body_matches = current.matches.len();
+        current.body_continuations = current.continuations.len();
     } else {
         let body_matches = current.body_matches;
         current.matches.truncate(body_matches);
+        current.continuations.truncate(current.body_continuations);
     }
-    current.streaming = extend_section_hits(&mut current.matches, streaming, &matcher);
+    current.streaming = extend_section_hits(
+        &mut current.matches,
+        &mut current.continuations,
+        streaming,
+        &matcher,
+    );
     current.signature = signature;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_phrase_is_one_hit_with_a_highlight_on_each_row() {
+        let rows = vec!["prefix build".to_string(), "summary done".to_string()];
+        let mut hits = Vec::new();
+        let mut continuations = Vec::new();
+        assert!(extend_wrapped_hits(
+            &mut hits,
+            &mut continuations,
+            &rows,
+            "prefix build summary done",
+            10,
+            &LineMatcher::new("build summary", false),
+            None,
+        ));
+        assert_eq!(
+            hits,
+            [TranscriptSearchMatch {
+                abs_line: 10,
+                start_col: 7,
+                end_col: 12
+            }]
+        );
+        assert_eq!(
+            continuations,
+            [(
+                0,
+                TranscriptSearchMatch {
+                    abs_line: 11,
+                    start_col: 0,
+                    end_col: 7
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn wrapped_phrase_projects_around_repeated_code_gutters() {
+        use ratatui::text::Line;
+        let raw = "  │ build summary done";
+        let rows: Vec<String> = crate::alphacode_tui_markdown::wrap_line(Line::from(raw), 12)
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        let gutter = crate::alphacode_tui_markdown::wrapped_gutter_text(raw, None);
+        let mut hits = Vec::new();
+        let mut continuations = Vec::new();
+        assert!(extend_wrapped_hits(
+            &mut hits,
+            &mut continuations,
+            &rows,
+            raw,
+            10,
+            &LineMatcher::new("build summary", false),
+            gutter.as_deref(),
+        ));
+        assert_eq!(
+            hits,
+            [TranscriptSearchMatch {
+                abs_line: 10,
+                start_col: 4,
+                end_col: 10
+            }]
+        );
+        assert_eq!(
+            continuations,
+            [(
+                0,
+                TranscriptSearchMatch {
+                    abs_line: 11,
+                    start_col: 4,
+                    end_col: 11
+                }
+            )]
+        );
+    }
 
     #[test]
     fn repeated_prefix_queries_keep_overlapping_hits() {

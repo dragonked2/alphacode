@@ -3153,3 +3153,21 @@ fn theme_preview_falls_back_to_plaintext_on_unparseable_payload() {
         }
     }
 }
+
+#[test]
+fn completed_model_refresh_uses_one_row_on_a_narrow_terminal() {
+    let msg = DisplayMessage {
+        role: "background_task".into(),
+        content: crate::message::format_model_refresh_progress_markdown(
+            "Model list refresh complete",
+            Some(100),
+        ),
+        tool_calls: vec![],
+        duration_secs: None,
+        title: None,
+        tool_data: None,
+    };
+    let rows = render_background_task_message(&msg, 36, crate::config::DiffDisplayMode::Off);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(extract_line_text(&rows[0]), "Model list refreshed");
+}

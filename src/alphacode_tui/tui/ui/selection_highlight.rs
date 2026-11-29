@@ -8,6 +8,7 @@
 use super::{accent_color, blend_color};
 use crate::alphacode_tui::tui::TranscriptSearchMatch;
 use crate::alphacode_tui_render::coalesce_line_graphemes;
+use crate::alphacode_tui_style::color::no_color_enabled;
 use crate::alphacode_tui_style::palette::{Role, role_color};
 use ratatui::prelude::*;
 use unicode_segmentation::UnicodeSegmentation;
@@ -40,6 +41,14 @@ pub(crate) fn search_current_hit_bg_for(base_bg: Option<Color>) -> Color {
     blend_color(base_bg.unwrap_or(fallback), accent_color(), 0.62)
 }
 
+fn selection_style(style: &Style, monochrome: bool) -> Style {
+    if monochrome {
+        return style.add_modifier(Modifier::REVERSED);
+    }
+    let selected = style.bg(selection_bg_for(style.bg));
+    selection_fg_for(style.fg).map_or(selected, |fg| selected.fg(fg))
+}
+
 /// Apply a copy-selection highlight to a single display line between
 /// `[start_col, end_col)` (display columns). Zero-width characters inherit the
 /// selection of the cell they attach to; wide characters are selected when any
@@ -49,13 +58,36 @@ pub(crate) fn highlight_line_selection(
     start_col: usize,
     end_col: usize,
 ) -> Line<'static> {
+    let monochrome = no_color_enabled();
     highlight_line_range(line, start_col, end_col, |style| {
-        let mut selected_style = style.bg(selection_bg_for(style.bg));
-        if let Some(fg) = selection_fg_for(style.fg) {
-            selected_style = selected_style.fg(fg);
-        }
-        selected_style
+        selection_style(style, monochrome)
     })
+}
+
+/// Highlight sorted, disjoint cell ranges in a single pass over the line.
+pub(super) fn highlight_line_selection_ranges(
+    line: &Line<'static>,
+    ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+) -> Line<'static> {
+    let mut ranges = ranges.into_iter().peekable();
+    let monochrome = no_color_enabled();
+    highlight_line_cells(
+        line,
+        |start, end| {
+            while ranges
+                .peek()
+                .is_some_and(|range| range.end < end && range.end <= start)
+            {
+                ranges.next();
+            }
+            usize::from(
+                ranges
+                    .peek()
+                    .is_some_and(|range| overlaps(start, end, range.start, range.end)),
+            )
+        },
+        |style| [*style, selection_style(style, monochrome)],
+    )
 }
 
 /// Apply an arbitrary highlight to a display line between `[start_col,
@@ -85,6 +117,7 @@ pub(super) fn highlight_search_hits(
     hits: &[TranscriptSearchMatch],
     selected: Option<TranscriptSearchMatch>,
 ) -> Line<'static> {
+    let monochrome = no_color_enabled();
     let mut hits = hits
         .iter()
         .filter(|hit| hit.start_col < hit.end_col)
@@ -109,6 +142,13 @@ pub(super) fn highlight_search_hits(
             )
         },
         |style| {
+            if monochrome {
+                return [
+                    *style,
+                    style.add_modifier(Modifier::UNDERLINED),
+                    style.add_modifier(Modifier::UNDERLINED | Modifier::REVERSED),
+                ];
+            }
             [
                 *style,
                 style.bg(search_hit_bg_for(style.bg)),
@@ -181,6 +221,18 @@ fn highlight_line_cells<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monochrome_selection_uses_reverse_video() {
+        let base = Style::default().add_modifier(Modifier::BOLD);
+        let selected = selection_style(&base, true);
+        assert!(
+            selected
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::REVERSED)
+        );
+        assert_eq!(selected.bg, base.bg);
+    }
 
     fn line_of(text: &str) -> Line<'static> {
         Line::from(Span::raw(text.to_string()))

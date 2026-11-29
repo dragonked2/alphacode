@@ -293,59 +293,41 @@ fn rendered_user_prompt_prefix_width(text: &str) -> Option<usize> {
 
 fn repeated_gutter_prefix(line: &Line<'static>) -> Option<(Vec<Span<'static>>, usize)> {
     let plain = line_plain_text(line);
-    let mut leading_width = 0usize;
-    let mut prefix_bytes = 0usize;
-    for ch in plain.chars() {
-        if ch.is_whitespace() {
-            leading_width += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            prefix_bytes += ch.len_utf8();
-        } else {
-            break;
-        }
+    let (copied, padding) = repeated_gutter_parts(&plain, line.alignment == Some(Alignment::Left))?;
+    let copied_width = UnicodeWidthStr::width(copied);
+    let mut spans = leading_spans_for_display_width(line, copied_width);
+    if padding > 0 {
+        spans.push(Span::raw(" ".repeat(padding)));
     }
+    Some((spans, copied_width + padding))
+}
 
-    let mut rest = &plain[prefix_bytes..];
-    let mut gutter_count = 0usize;
+/// Reproduce the visible prefix added to continuation rows of a rendered line.
+pub(crate) fn wrapped_gutter_text(plain: &str, alignment: Option<Alignment>) -> Option<String> {
+    let (copied, padding) = repeated_gutter_parts(plain, alignment == Some(Alignment::Left))?;
+    Some(format!("{copied}{:padding$}", ""))
+}
+
+fn repeated_gutter_parts(plain: &str, keep_indent: bool) -> Option<(&str, usize)> {
+    let trimmed = plain.trim_start_matches(char::is_whitespace);
+    let mut rest = trimmed;
     while let Some(next) = rest.strip_prefix("│ ") {
-        gutter_count += 1;
         rest = next;
     }
-    let gutter_width = gutter_count * UnicodeWidthStr::width("│ ");
-    let base_prefix_width = leading_width + gutter_width;
+    let has_gutter = rest.len() < trimmed.len();
+    let prefix = &plain[..plain.len() - rest.len()];
 
-    if gutter_count == 0
-        && leading_width == 0
-        && let Some(prompt_prefix_width) = rendered_user_prompt_prefix_width(rest)
+    if prefix.is_empty()
+        && let Some(width) = rendered_user_prompt_prefix_width(rest)
     {
-        return Some((
-            vec![Span::raw(" ".repeat(prompt_prefix_width))],
-            prompt_prefix_width,
-        ));
+        return Some(("", width));
     }
-
-    if let Some(marker_width) = rendered_list_marker_width(rest) {
-        let total_width = base_prefix_width + marker_width;
-        if total_width > 0 {
-            let mut spans = leading_spans_for_display_width(line, base_prefix_width);
-            spans.push(Span::raw(" ".repeat(marker_width)));
-            return Some((spans, total_width));
-        }
+    if let Some(width) = rendered_list_marker_width(rest) {
+        return Some((prefix, width));
     }
-
-    if gutter_count > 0 {
-        return Some((
-            leading_spans_for_display_width(line, base_prefix_width),
-            base_prefix_width,
-        ));
+    if has_gutter || (keep_indent && !prefix.is_empty()) {
+        return Some((prefix, 0));
     }
-
-    if leading_width > 0 && line.alignment == Some(Alignment::Left) {
-        return Some((
-            leading_spans_for_display_width(line, leading_width),
-            leading_width,
-        ));
-    }
-
     None
 }
 

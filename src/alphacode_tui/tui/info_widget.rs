@@ -29,6 +29,7 @@ mod todos_render;
 #[path = "info_widget_usage.rs"]
 mod usage_render;
 use super::info_widget_overview::{InfoPageKind, MAX_TODO_LINES, compute_page_layout};
+use super::known_context_limit;
 use super::workspace_map::VisibleWorkspaceRow;
 use crate::alphacode_tui::ambient::AmbientStatus;
 pub use crate::alphacode_tui::memory_types::{
@@ -37,7 +38,6 @@ pub use crate::alphacode_tui::memory_types::{
 };
 use crate::alphacode_tui::prompt::ContextInfo;
 use crate::alphacode_tui::protocol::SwarmMemberStatus;
-use crate::alphacode_tui::provider::DEFAULT_CONTEXT_LIMIT;
 use crate::alphacode_tui::todo::TodoItem;
 use memory_render::{render_memory_expanded, render_memory_widget};
 use ratatui::{
@@ -2020,7 +2020,7 @@ fn render_context_widget(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static
         }
         None => return Vec::new(),
     };
-    let limit_tokens = data.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT).max(1);
+    let limit_tokens = known_context_limit(data.context_limit).unwrap_or(0);
     vec![render_context_usage_line(
         label,
         used_tokens,
@@ -2514,19 +2514,24 @@ fn render_overview_telemetry(data: &InfoWidgetData, width: u16) -> Option<Line<'
     let mut compact_parts = Vec::with_capacity(3);
 
     let mut context_alert = false;
-    let limit = data.context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT).max(1);
+    let limit = known_context_limit(data.context_limit);
     match data.context_reading() {
         Some(reading @ (ContextReading::Reported(used) | ContextReading::Estimated(used))) => {
-            context_alert = used as f64 / limit as f64 >= 0.85;
+            context_alert = limit.is_some_and(|limit| used as f64 / limit as f64 >= 0.85);
             let marker = if matches!(reading, ContextReading::Estimated(_)) {
                 "≈"
             } else {
                 ""
             };
             let used = overview_token_count(used as u64);
-            let limit = overview_token_count(limit as u64);
-            parts.push(format!("Context {marker}{used}/{limit}"));
-            compact_parts.push(format!("C:{marker}{used}/{limit}"));
+            if let Some(limit) = limit {
+                let limit = overview_token_count(limit as u64);
+                parts.push(format!("Context {marker}{used}/{limit}"));
+                compact_parts.push(format!("C:{marker}{used}/{limit}"));
+            } else {
+                parts.push(format!("Context {marker}{used} tokens"));
+                compact_parts.push(format!("C:{marker}{used}"));
+            }
         }
         Some(ContextReading::Updating) => {
             parts.push("Context updating".to_string());
@@ -2909,6 +2914,20 @@ mod pinned_tests {
         for label in ["Summary", "Plan", "Memory", "Alt+PgUp/Dn"] {
             assert!(row.contains(label), "{row}");
         }
+    }
+
+    #[test]
+    fn overview_shows_absolute_usage_for_an_unknown_context_window() {
+        let mut data = session_data();
+        data.context_limit = Some(crate::provider::DEFAULT_CONTEXT_LIMIT);
+        let line = render_overview_telemetry(&data, 80).expect("context telemetry");
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("Context 90k tokens"), "{text}");
+        assert!(!text.contains("2000"), "{text}");
     }
 
     #[test]

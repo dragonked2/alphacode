@@ -462,11 +462,23 @@ impl App {
         self.set_status_notice("Side image zoom: fit".to_string());
     }
 
+    fn restore_chat_focus_if_pane_is_hidden(&mut self) {
+        if let Some(layout) = super::super::ui::last_layout_snapshot() {
+            if self.diff_pane_focus && layout.diff_pane_area.is_none() {
+                self.set_diff_pane_focus(false);
+            }
+            if self.diagram_focus && layout.diagram_area.is_none() {
+                self.set_diagram_focus(false);
+            }
+        }
+    }
+
     pub(super) fn handle_diff_pane_focus_key(
         &mut self,
         code: KeyCode,
         modifiers: KeyModifiers,
     ) -> bool {
+        self.restore_chat_focus_if_pane_is_hidden();
         if !self.diff_pane_focus || modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
@@ -1158,7 +1170,9 @@ impl App {
         code: KeyCode,
         diagram_available: bool,
     ) -> bool {
-        if diagram_available {
+        self.restore_chat_focus_if_pane_is_hidden();
+        let layout = super::super::ui::last_layout_snapshot();
+        if diagram_available && layout.is_none_or(|layout| layout.diagram_area.is_some()) {
             match code {
                 KeyCode::Left => {
                     if !self.diagram_focus {
@@ -1188,7 +1202,7 @@ impl App {
                 _ => {}
             }
         }
-        if self.diff_pane_visible() {
+        if self.diff_pane_visible() && layout.is_none_or(|layout| layout.diff_pane_area.is_some()) {
             match code {
                 KeyCode::Char('l') => {
                     self.set_diff_pane_focus(true);
@@ -1242,6 +1256,7 @@ impl App {
         modifiers: KeyModifiers,
         diagram_available: bool,
     ) -> bool {
+        self.restore_chat_focus_if_pane_is_hidden();
         if !diagram_available || !self.diagram_focus || modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }

@@ -79,6 +79,30 @@ pub fn wrap_line(
         return vec![line];
     }
 
+    // Already-fitted printable ASCII needs no word splitting. Keep the
+    // original styled spans instead of allocating a token and rebuilt spans
+    // for every word in the transcript.
+    if width > 0
+        && line.style == Style::default()
+        && line
+            .spans
+            .iter()
+            .map(|span| span.content.len())
+            .sum::<usize>()
+            <= width
+        && line.spans.iter().all(|span| {
+            span.content
+                .bytes()
+                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
+        })
+        && line
+            .spans
+            .iter()
+            .any(|span| span.content.bytes().any(|byte| byte.is_ascii_graphic()))
+    {
+        return vec![line];
+    }
+
     let has_rtl = crate::alphacode_render_core::line_contains_rtl(&line);
     let base_level = if has_rtl {
         Some(crate::alphacode_render_core::detect_line_dominant_direction(&line))
@@ -122,31 +146,6 @@ pub fn wrap_line(
             Some((prefix_spans, prefix_width))
         }
     });
-
-    // Already-fitted printable ASCII needs no word splitting. Keep the
-    // original styled spans instead of allocating a token and rebuilt spans
-    // for every word in the transcript.
-    if !has_rtl
-        && repeated_prefix.is_none()
-        && line.style == Style::default()
-        && line
-            .spans
-            .iter()
-            .map(|span| span.content.len())
-            .sum::<usize>()
-            <= width
-        && line.spans.iter().all(|span| {
-            span.content
-                .bytes()
-                .all(|byte| byte == b' ' || byte.is_ascii_graphic())
-        })
-        && line
-            .spans
-            .iter()
-            .any(|span| span.content.bytes().any(|byte| byte.is_ascii_graphic()))
-    {
-        return vec![line];
-    }
 
     let seed_repeated_prefix =
         |current_spans: &mut Vec<Span<'static>>, current_width: &mut usize, pending: &mut bool| {

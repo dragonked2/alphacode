@@ -840,8 +840,19 @@ mod tests {
         }));
     }
 
+    // These tests clear and fill the process-wide negative cache.
+    // Hold the lock through assertions so concurrent test resets cannot
+    // erase another test's pending lookup.
+    fn lock_failed_render_cache_tests() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn failed_renders_are_remembered_so_the_toolchain_is_not_respawned() {
+        let _guard = lock_failed_render_cache_tests();
         // #563: a failing snippet must not re-run latex/pdflatex on every redraw.
         reset_failed_render_cache();
         let key = cache_key("unique_failed_render_test_2026", true, 240);
@@ -863,6 +874,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_failing_snippet_spawns_the_toolchain_only_once_across_many_redraws() {
+        let _guard = lock_failed_render_cache_tests();
         // #563: the real symptom was a chain of latex/pdflatex processes, one per
         // redraw. Count actual spawns via a stub that appends to a log file, and
         // assert repeated render attempts do not re-spawn it.
@@ -924,6 +936,7 @@ mod tests {
 
     #[test]
     fn failed_render_cache_is_bounded() {
+        let _guard = lock_failed_render_cache_tests();
         reset_failed_render_cache();
         for i in 0..(FAILED_RENDER_CACHE_LIMIT + 50) {
             remember_render_failure(i as u64, "boom");

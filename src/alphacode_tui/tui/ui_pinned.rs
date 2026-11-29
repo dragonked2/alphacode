@@ -23,7 +23,12 @@ const SIDE_PANEL_HEADER_HEIGHT: u16 = 1;
 
 fn side_panel_border_style(focused: bool) -> Style {
     let border_color = if focused { tool_color() } else { dim_color() };
-    Style::default().fg(border_color)
+    let style = Style::default().fg(border_color);
+    if focused {
+        style.add_modifier(ratatui::style::Modifier::BOLD)
+    } else {
+        style
+    }
 }
 
 fn side_panel_inner(area: Rect) -> Rect {

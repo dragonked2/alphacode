@@ -88,6 +88,11 @@ use ratatui::prelude::Frame;
 use ratatui::text::Line;
 use std::time::{Duration, Instant};
 
+/// An unset context window can arrive as the provider's sentinel value.
+fn known_context_limit(limit: Option<usize>) -> Option<usize> {
+    limit.filter(|&tokens| tokens > 0 && tokens < crate::provider::DEFAULT_CONTEXT_LIMIT)
+}
+
 pub(crate) fn scheduled_notification_text(
     info: Option<&info_widget::AmbientWidgetData>,
 ) -> Option<String> {

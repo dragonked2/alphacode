@@ -1003,18 +1003,31 @@ fn parse_dropped_paths_with(
 /// `App::pasted_contents` and is restored only when the user submits the draft.
 pub(super) const PASTE_PLACEHOLDER: &str = "[pasted content]";
 
+fn is_inline_word_paste(text: &str) -> bool {
+    text.len() <= 64
+        && text.chars().any(char::is_alphanumeric)
+        && text
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+}
+
 pub(super) fn handle_text_paste(app: &mut App, text: String) {
     if text.is_empty() {
         return;
     }
 
-    // Keep text pastes compact and visually consistent in the composer. The
+    if is_inline_word_paste(&text) && !app.input.trim_start().starts_with(['/', '!']) {
+        insert_input_text(app, &text);
+        return;
+    }
+
+    // Fold larger or structured text into a single composer item. The
     // original text is restored on explicit submit; file and image drops are
     // handled separately.
     insert_input_text(app, PASTE_PLACEHOLDER);
     app.pasted_contents
         .insert(app.cursor_pos - PASTE_PLACEHOLDER.len(), text);
-    app.set_status_notice("Pasted text as [pasted content] · expanded on submit");
+    app.set_status_notice("Paste folded · Alt+Shift+E to edit at cursor");
 }
 
 impl App {
@@ -1068,7 +1081,10 @@ impl App {
                         && (native == normalized
                             || (token_delivery && normalized.starts_with(&native)))
                     {
-                        if tokens == 1 && token_delivery && native == normalized {
+                        if native == normalized
+                            && ((tokens == 1 && token_delivery)
+                                || (!token_delivery && is_inline_word_paste(&text)))
+                        {
                             return true;
                         }
                         self.remember_input_undo_state();
@@ -2757,10 +2773,16 @@ pub(super) fn handle_visible_copy_shortcut(
         // Some terminals report Alt+Shift+E as Alt+lowercase `e` with no
         // explicit SHIFT modifier. Keep the relaxed fallback scoped to the
         // expand badge so plain Alt+letter copy shortcuts do not become active.
-        if c.eq_ignore_ascii_case(&'e') && handle_expand_edit_badge_shortcut(app, c) {
+        if c.eq_ignore_ascii_case(&'e')
+            && (expand_paste_at_caret(app) || handle_expand_edit_badge_shortcut(app, c))
+        {
             return true;
         }
         return false;
+    }
+
+    if c.eq_ignore_ascii_case(&'e') && expand_paste_at_caret(app) {
+        return true;
     }
 
     if handle_expand_edit_badge_shortcut(app, c) {
@@ -2815,6 +2837,26 @@ fn handle_inline_image_toggle_shortcut(app: &mut App, key: char) -> bool {
     }
     app.record_copy_badge_key_press('i');
     app.toggle_inline_images();
+    true
+}
+
+fn expand_paste_at_caret(app: &mut App) -> bool {
+    if app.diff_pane_focus || app.diagram_focus {
+        return false;
+    }
+    let Some((range, text)) = app
+        .pasted_contents
+        .token_at_caret(&app.input, app.cursor_pos)
+    else {
+        return false;
+    };
+    let text = strip_terminal_control_sequences(&text);
+    app.remember_input_undo_state();
+    app.clear_input_selection();
+    let cursor = range.start + text.len();
+    app.replace_input_range(range, &text);
+    app.cursor_pos = cursor;
+    app.set_status_notice("Paste expanded for editing");
     true
 }
 
@@ -3567,6 +3609,7 @@ impl App {
         if code == KeyCode::Enter {
             // Stray post-paste Enter from some terminals is not a submit (#544).
             if paste_guard::consume_paste_trailing_enter() {
+                self.set_status_notice("Paste protected · press Enter again to send");
                 return Ok(());
             }
             // During the onboarding model-selection phase, Enter on an empty

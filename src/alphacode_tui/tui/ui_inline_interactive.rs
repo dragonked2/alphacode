@@ -86,7 +86,23 @@ fn pad_left_display(text: &str, width: usize) -> String {
 }
 
 fn api_method_display(raw: &str) -> String {
-    crate::provider::ModelRouteApiMethod::parse(raw).display_label()
+    let method = crate::provider::ModelRouteApiMethod::parse(raw);
+    if let crate::provider::ModelRouteApiMethod::OpenAiCompatible {
+        profile_id: Some(id),
+    } = &method
+        && crate::alphacode_provider_metadata::openai_compatible_profiles()
+            .iter()
+            .any(|profile| {
+                profile.id == id
+                    && !profile.requires_api_key
+                    && crate::alphacode_provider_metadata::openai_compat_base_is_local(
+                        profile.api_base,
+                    )
+            })
+    {
+        return "direct".to_string();
+    }
+    method.display_label()
 }
 
 fn route_provider_display(provider: &str, api_method: &str) -> String {
@@ -272,6 +288,7 @@ fn selected_route_notice_text(
 
 fn model_picker_top_hint(
     picker: &crate::alphacode_tui::tui::InlineInteractiveState,
+    width: u16,
 ) -> Option<&'static str> {
     let is_swarm_agent_model_picker = picker.kind == crate::alphacode_tui::tui::PickerKind::Model
         && picker.entries.iter().any(|entry| {
@@ -298,7 +315,13 @@ fn model_picker_top_hint(
             .iter()
             .any(|entry| matches!(entry.action, crate::alphacode_tui::tui::PickerAction::Model));
     if is_runtime_model_picker {
-        Some("Type to filter · Ctrl+O set default · Ctrl+N favorite · Shift+Tab next favorite")
+        Some(match width {
+            78.. => {
+                "Type to filter · Ctrl+O set default · Ctrl+N favorite · Shift+Tab next favorite"
+            }
+            44.. => "Type to filter · Ctrl+O default · Ctrl+N ★",
+            _ => "Type to filter",
+        })
     } else {
         None
     }
@@ -599,7 +622,7 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
 
     // Hotkey hint sits ABOVE the picker box (outside its border) so the
     // shortcuts are always visible without competing with the column headers.
-    let keybind_hint = model_picker_top_hint(picker);
+    let keybind_hint = model_picker_top_hint(picker, area.width);
     let hint_rows: u16 = if keybind_hint.is_some() && area.height >= 5 {
         1
     } else {
@@ -1399,6 +1422,8 @@ mod tests {
         assert_eq!(api_method_display("openai-oauth"), "oauth");
         assert_eq!(api_method_display("openai-api-key"), "api key");
         assert_eq!(api_method_display("openai-compatible:comtegra"), "api key");
+        assert_eq!(api_method_display("openai-compatible:ollama"), "direct");
+        assert_eq!(api_method_display("openai-compatible:lmstudio"), "direct");
     }
 
     #[test]
@@ -1440,7 +1465,8 @@ mod tests {
     #[test]
     fn model_picker_keybind_hint_mentions_default_and_favorites() {
         let picker = sample_picker();
-        let hint = model_picker_top_hint(&picker).expect("active model picker should show hint");
+        let hint =
+            model_picker_top_hint(&picker, 100).expect("active model picker should show hint");
 
         assert!(hint.contains("Ctrl+O set default"));
         assert!(hint.contains("Ctrl+N favorite"));
@@ -1456,7 +1482,8 @@ mod tests {
             };
         }
 
-        let hint = model_picker_top_hint(&picker).expect("swarm picker should show prompt hint");
+        let hint =
+            model_picker_top_hint(&picker, 100).expect("swarm picker should show prompt hint");
         assert!(hint.contains("/swarm-prompt"));
         assert!(hint.contains("configured by a prompt"));
     }

@@ -1501,6 +1501,44 @@ pub fn visual_cursor_col_for_text(text: &str, byte_offset: usize) -> usize {
     0
 }
 
+/// Map the selected logical bytes to contiguous runs of rendered cells.
+pub fn visual_selection_ranges(
+    text: &str,
+    selection: std::ops::Range<usize>,
+) -> Vec<std::ops::Range<usize>> {
+    if selection.is_empty() {
+        return Vec::new();
+    }
+    if !contains_rtl(text) || is_native_shaping_active() {
+        let start = visual_cursor_col_for_text(text, selection.start);
+        let end = visual_cursor_col_for_text(text, selection.end);
+        return std::iter::once(start..end)
+            .filter(|range| !range.is_empty())
+            .collect();
+    }
+
+    let (clusters, _) = prepare_rtl_visual_clusters(text, None);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for cluster in clusters {
+        if cluster.vis_width == 0
+            || cluster.orig_start_byte >= selection.end
+            || cluster.orig_end_byte <= selection.start
+        {
+            continue;
+        }
+        let start = cluster.vis_start_col;
+        let end = start + cluster.vis_width;
+        if let Some(last) = ranges.last_mut()
+            && last.end == start
+        {
+            last.end = end;
+        } else {
+            ranges.push(start..end);
+        }
+    }
+    ranges
+}
+
 /// Map a visual terminal column in a prepared single line `text` back to a logical
 /// UTF-8 byte offset in `text` (for mouse click hit-testing in the composer).
 pub fn byte_offset_for_visual_col_in_text(text: &str, target_col: usize) -> usize {
@@ -1744,6 +1782,17 @@ mod tests {
             let meem_pos = rendered.find('\u{FEE3}').expect("Meem initial present");
             let fatha_pos = rendered.rfind('\u{064E}').expect("Fatha present");
             assert!(fatha_pos > meem_pos, "Fatha must immediately follow Meem");
+        });
+    }
+
+    #[test]
+    fn mixed_bidi_selection_highlights_disjoint_visual_runs() {
+        let text = "a אב z";
+        with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+            assert_eq!(visual_selection_ranges(text, 1..4), vec![1..2, 3..4]);
+        });
+        with_arabic_shaping_mode(ArabicShapingMode::StandardUnicode, || {
+            assert_eq!(visual_selection_ranges(text, 1..4), vec![1..3]);
         });
     }
 

@@ -881,6 +881,7 @@ async fn handle_remote_key_internal(
         }
         KeyCode::Enter => {
             if input::consume_paste_trailing_enter() {
+                app.set_status_notice("Paste protected · press Enter again to send");
                 return Ok(());
             }
             if app.activate_picker_from_preview() {

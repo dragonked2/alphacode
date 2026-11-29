@@ -61,6 +61,7 @@ fn actions(guidance: Guidance, app: &dyn TuiState) -> Vec<(&'static str, &'stati
             ("/", "commands"),
             ("@", "files"),
             ("F1", "help"),
+            ("Ctrl+F", "find"),
             ("Ctrl+R", "history"),
         ]);
         return actions;

@@ -164,3 +164,13 @@ fn header_cache_ttl_is_not_sized_to_the_frame_rate() {
          signature, so the TTL should only bound slow background drift"
     );
 }
+
+#[test]
+fn successful_tool_result_can_be_copied_from_its_transcript_row() {
+    let mut message = DisplayMessage::assistant("first line\nsecond line".to_string());
+    message.role = "tool".to_string();
+
+    let target = tool_message_copy_target(&message, 1).expect("successful result copy target");
+    assert_eq!(target.content, message.content);
+    assert_eq!(target.badge_raw_line, 0);
+}

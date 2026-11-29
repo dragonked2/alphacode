@@ -4,7 +4,20 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] - Bug bounty wiring & coverage pass
+## [1.1.24] - 2026-11-29
+
+### TUI and console
+
+- Keep short words editable after paste. Expand a folded paste at the caret with
+  Alt+Shift+E. The composer shows feedback when the paste guard intercepts Enter.
+- Use one row for completed model refreshes in narrow terminals. Shorten picker
+  hints and return keyboard input to chat when a focused pane becomes hidden.
+- Find phrases across wrapped transcript rows and highlight each matching row.
+  Show selections and search hits in monochrome, and highlight the correct cells
+  when a composer selection crosses text directions.
+- Offer row-level copying for successful tool results. Show token usage without
+  a percentage when the provider's context limit is unknown. Label loopback
+  model routes with optional credentials as direct.
 
 ### Added (adaptive pass — PR #50)
 

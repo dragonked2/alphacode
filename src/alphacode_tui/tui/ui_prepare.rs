@@ -367,10 +367,7 @@ fn tool_message_copy_target(
     if is_error_copy_content(&msg.content) {
         return error_copy_target(&msg.content, rendered_line_count);
     }
-    if tools_ui::tool_output_looks_failed(&msg.content) {
-        return tool_output_copy_target(&msg.content, rendered_line_count);
-    }
-    None
+    tool_output_copy_target(&msg.content, rendered_line_count)
 }
 
 /// Build the inline "what changed" delta lines for a `todo` tool message, if it

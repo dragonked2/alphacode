@@ -385,20 +385,20 @@ fn test_paste_expansion_on_submit() {
 fn test_multiple_pastes() {
     let mut app = create_test_app();
 
-    // Single-line and multi-line pastes use the same compact token.
+    // Keep a short word editable and fold the multiline paste.
     app.handle_paste("first".to_string());
     app.handle_key(KeyCode::Char(' '), KeyModifiers::empty())
         .unwrap();
     app.handle_paste("second\nline".to_string());
 
-    assert_eq!(app.input(), "[pasted content] [pasted content]");
-    assert_eq!(app.pasted_contents.len(), 2);
+    assert_eq!(app.input(), "first [pasted content]");
+    assert_eq!(app.pasted_contents.len(), 1);
 
     app.submit_input();
-    // Display keeps both compact tokens; the model receives both full pastes.
+    // Display keeps the multiline token while the model receives both pastes.
     assert_eq!(
         app.display_messages()[0].content,
-        "[pasted content] [pasted content]"
+        "first [pasted content]"
     );
     let provider_messages = app.materialized_provider_messages();
     let user_message = provider_messages

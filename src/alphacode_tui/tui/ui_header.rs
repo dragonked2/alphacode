@@ -1566,10 +1566,8 @@ fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
 }
 
 fn context_badge(app: &dyn TuiState) -> Option<Span<'static>> {
-    let (used, limit) = (app.current_context_tokens()?, app.context_limit()?);
-    if limit == 0 {
-        return None;
-    }
+    let used = app.current_context_tokens()?;
+    let limit = crate::alphacode_tui::tui::known_context_limit(app.context_limit())?;
     let percent = (u128::from(used) * 100 + limit as u128 / 2) / limit as u128;
     let label = if used as u128 > limit as u128 {
         "Context >100%".to_string()

@@ -2732,6 +2732,12 @@ fn render_background_task_progress_message(
     );
     let is_model_refresh =
         progress.task_id == "refresh-model-list" && progress.tool_name == "catalog";
+    if is_model_refresh && width <= 60 && progress.percent.is_some_and(|value| value >= 100.0) {
+        return vec![super::truncate_line_with_ellipsis_to_width(
+            &Line::styled("Model list refreshed", label_style),
+            usize::from(width),
+        )];
+    }
     let title = if is_model_refresh {
         format!("◌ model refresh · {}", task_label)
     } else if progress.tool_name == "swarm" {

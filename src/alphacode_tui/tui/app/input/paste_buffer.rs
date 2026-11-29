@@ -90,6 +90,21 @@ impl PasteBuffer {
         });
     }
 
+    pub(super) fn token_at_caret(
+        &self,
+        draft: &str,
+        caret: usize,
+    ) -> Option<(Range<usize>, Arc<String>)> {
+        let entry = self
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.start <= caret)?;
+        let range = entry.start..entry.start + PASTE_PLACEHOLDER.len();
+        (caret <= range.end && draft.get(range.clone()) == Some(PASTE_PLACEHOLDER))
+            .then(|| (range, Arc::clone(&entry.text)))
+    }
+
     /// Return native echo text only when the entire range is made of owned
     /// paste tokens. Literal lookalikes must never consume a clipboard result.
     pub(in crate::alphacode_tui::tui::app) fn text_in_token_range(

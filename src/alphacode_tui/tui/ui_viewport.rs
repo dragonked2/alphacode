@@ -676,16 +676,31 @@ pub(super) fn draw_messages(
         && let Some(view) = app.transcript_search()
     {
         let index = index.borrow();
-        let selected = index.matches.get(view.selected).copied();
         let first = index.matches.partition_point(|hit| hit.abs_line < scroll);
         let end = index
             .matches
             .partition_point(|hit| hit.abs_line < visible_end);
-        for hits in index.matches[first..end].chunk_by(|a, b| a.abs_line == b.abs_line) {
-            let abs_line = hits[0].abs_line;
-            let line = &mut visible_lines[abs_line - scroll];
-            *line =
-                highlight_search_hits(line, hits, selected.filter(|hit| hit.abs_line == abs_line));
+        let mut hits: Vec<_> = index.matches[first..end]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, hit)| (first + i, hit))
+            .collect();
+        let continuation_start = index
+            .continuations
+            .partition_point(|(_, hit)| hit.abs_line < scroll);
+        let continuation_end = index
+            .continuations
+            .partition_point(|(_, hit)| hit.abs_line < visible_end);
+        hits.extend_from_slice(&index.continuations[continuation_start..continuation_end]);
+        hits.sort_unstable_by_key(|(_, hit)| (hit.abs_line, hit.start_col));
+        for row in hits.chunk_by(|(_, a), (_, b)| a.abs_line == b.abs_line) {
+            let line = &mut visible_lines[row[0].1.abs_line - scroll];
+            let selected = row
+                .iter()
+                .find_map(|&(i, hit)| (i == view.selected).then_some(hit));
+            let ranges: Vec<_> = row.iter().map(|&(_, hit)| hit).collect();
+            *line = highlight_search_hits(line, &ranges, selected);
         }
     }
 

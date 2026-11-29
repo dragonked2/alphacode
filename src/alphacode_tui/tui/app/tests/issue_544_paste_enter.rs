@@ -77,7 +77,8 @@ fn pasting_matching_text_does_not_silently_discard_the_paste() {
     app.set_input_for_test("hello");
     app.cursor_pos = app.input.len();
     app.handle_paste("hello".to_string());
-    assert_eq!(app.input, "hello[pasted content]");
+    assert_eq!(app.input, "hellohello");
+    assert!(app.pasted_contents.is_empty());
     assert_eq!(
         app.expand_paste_placeholders(&app.input.clone()),
         "hellohello"
@@ -712,4 +713,20 @@ fn regression_failed_fallback_switch_restores_its_owned_paste() {
         app.expand_paste_placeholders(&app.input.clone()),
         "fallback payload"
     );
+}
+
+#[test]
+fn folded_paste_can_be_expanded_at_the_caret() {
+    let mut app = create_test_app();
+    let original = "first line\nsecond line";
+    app.handle_paste(original.to_string());
+    assert_eq!(app.input, "[pasted content]");
+    assert!(input::handle_visible_copy_shortcut(
+        &mut app,
+        KeyCode::Char('E'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.input, original);
+    assert_eq!(app.cursor_pos, original.len());
+    assert!(app.pasted_contents.is_empty());
 }

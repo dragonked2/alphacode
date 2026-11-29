@@ -1,5 +1,5 @@
 use super::inline_interactive_ui::format_elapsed;
-use super::selection_highlight::highlight_line_selection;
+use super::selection_highlight::{highlight_line_selection, highlight_line_selection_ranges};
 use super::tools_ui;
 use super::tools_ui::{get_tool_activity_detail, summarize_batch_running_tools_compact};
 use super::visual_debug::FrameCaptureBuilder;
@@ -1416,8 +1416,8 @@ fn fit_status_segments(segments: &[StatusSegment], max_width: usize) -> Line<'st
 /// Compact `ctx=` fragment shared by the idle stats line and the tip line.
 /// `42%` when the context window is known, the raw token count otherwise.
 fn idle_context_fragment(app: &dyn TuiState, input_tokens: u64) -> String {
-    match app.context_limit() {
-        Some(limit) if limit > 0 => {
+    match crate::alphacode_tui::tui::known_context_limit(app.context_limit()) {
+        Some(limit) => {
             let pct = ((input_tokens as f64 / limit as f64) * 100.0).round() as u64;
             format!("{}%", pct.min(999))
         }
@@ -4063,10 +4063,7 @@ fn overscroll_context_usage(
         }
         info.estimated_tokens()
     };
-    let limit = data
-        .context_limit
-        .unwrap_or(crate::provider::DEFAULT_CONTEXT_LIMIT)
-        .max(1);
+    let limit = crate::alphacode_tui::tui::known_context_limit(data.context_limit)?;
     Some((used_tokens, limit))
 }
 
@@ -4829,19 +4826,33 @@ pub(super) fn draw_input(
                 if sel_end <= segment.start_byte || sel_start >= segment.end_byte {
                     continue;
                 }
-                let Some((start_col, end_col)) =
-                    rendered_input_selection_cols(segment, sel_start, sel_end)
-                else {
-                    continue;
-                };
                 let Some(line) = lines.get_mut(suggestions_offset + rel) else {
                     continue;
                 };
-                // Highlight columns are relative to the logical Line. The
-                // paragraph applies centering afterwards; adding that screen
-                // offset here would highlight the wrong text (or nothing).
-                *line =
-                    highlight_line_selection(line, prompt_len + start_col, prompt_len + end_col);
+                let local_selection = sel_start.saturating_sub(segment.start_byte)
+                    ..sel_end
+                        .saturating_sub(segment.start_byte)
+                        .min(segment.text.len());
+                if crate::alphacode_render_core::contains_rtl(&segment.text) {
+                    let ranges = crate::alphacode_render_core::bidi::visual_selection_ranges(
+                        &segment.text,
+                        local_selection,
+                    );
+                    *line = highlight_line_selection_ranges(
+                        line,
+                        ranges
+                            .into_iter()
+                            .map(|range| prompt_len + range.start..prompt_len + range.end),
+                    );
+                } else if let Some((start_col, end_col)) =
+                    rendered_input_selection_cols(segment, sel_start, sel_end)
+                {
+                    *line = highlight_line_selection(
+                        line,
+                        prompt_len + start_col,
+                        prompt_len + end_col,
+                    );
+                }
             }
         }
     }
@@ -5346,31 +5357,20 @@ fn rendered_input_selection_cols(
     if local_start >= local_end {
         return None;
     }
-    if !crate::alphacode_render_core::contains_rtl(&segment.text) {
-        let row_start = segment.start_grapheme
-            + crate::alphacode_tui::tui::core::byte_offset_to_grapheme_index(
-                &segment.text,
-                local_start,
-            );
-        let row_end = segment.start_grapheme
-            + crate::alphacode_tui::tui::core::byte_offset_to_grapheme_index(
-                &segment.text,
-                local_end,
-            );
-        if row_start >= row_end {
-            return None;
-        }
-        return Some((
-            cursor_col_for_segment(segment, row_start),
-            cursor_col_for_segment(segment, row_end),
-        ));
+    let row_start = segment.start_grapheme
+        + crate::alphacode_tui::tui::core::byte_offset_to_grapheme_index(
+            &segment.text,
+            local_start,
+        );
+    let row_end = segment.start_grapheme
+        + crate::alphacode_tui::tui::core::byte_offset_to_grapheme_index(&segment.text, local_end);
+    if row_start >= row_end {
+        return None;
     }
-    let c1 =
-        crate::alphacode_render_core::bidi::visual_cursor_col_for_text(&segment.text, local_start);
-    let c2 =
-        crate::alphacode_render_core::bidi::visual_cursor_col_for_text(&segment.text, local_end);
-    let (start_col, end_col) = (c1.min(c2), c1.max(c2));
-    (start_col < end_col).then_some((start_col, end_col))
+    Some((
+        cursor_col_for_segment(segment, row_start),
+        cursor_col_for_segment(segment, row_end),
+    ))
 }
 
 fn byte_offset_for_rendered_col(segment: &WrappedInputSegment, target_col: usize) -> usize {
