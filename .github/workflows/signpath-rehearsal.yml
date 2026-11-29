@@ -231,7 +231,7 @@ jobs:
       # guidance means by "GitHub requires you to put it in a zip file".
       - name: Upload unsigned binaries for signing
         id: rehearsal-upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rehearsal-unsigned-alphacode-windows-x86_64
           path: |
@@ -326,7 +326,7 @@ jobs:
           Write-Host "Signed archive verified."
 
       - name: Upload the signed rehearsal archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rehearsal-signed-alphacode-windows-x86_64
           # Wildcard: the connector names the zip after the artifact name, not

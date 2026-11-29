@@ -431,7 +431,7 @@ jobs:
       - name: Upload unsigned archive for signing
         id: signpath-upload
         if: runner.os == 'Windows' && steps.signpath.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-${{ matrix.archive }}
           path: ${{ matrix.archive }}.zip
@@ -522,7 +522,7 @@ jobs:
       # Surface the per-target files as workflow artifacts so the publish
       # job below can also merge the per-asset SHA256SUMS into one file.
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: |
