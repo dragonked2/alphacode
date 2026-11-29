@@ -348,6 +348,157 @@ fn validate_hunt_finding(
     Ok(ValidationEngine::validate(finding, &context))
 }
 
+/// The full decision bundle for one finding: the seven validation gates,
+/// the adversarial review that tried to disprove it (with its confidence
+/// adjustment applied), an independent arbitration verdict over that
+/// review, and an evidence-capped severity assessment. This is the one
+/// decision path every reporting surface consumes — before it existed,
+/// the gates ran alone and the review, arbitration and severity layers
+/// were test-only code that no hunt ever executed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FindingDecision {
+    pub validation: crate::alphacode_security_core::validation::ValidationResult,
+    pub arbitration: crate::alphacode_security_core::arbitration::VerifierVerdict,
+    pub severity_assessment: crate::alphacode_security_core::SeverityAssessment,
+}
+
+/// Run the full decision path for a finding that already passed the
+/// proof and scope gates in [`validate_hunt_finding`].
+fn decide_hunt_finding(
+    state: &EngagementRuntime,
+    finding: &crate::alphacode_security_core::Finding,
+    policy: &crate::alphacode_security_core::ScopePolicy,
+) -> Result<FindingDecision> {
+    use crate::alphacode_security_core::{QualityControl, SeverityAssessment, VerifierVerdict};
+    let mut validation = validate_hunt_finding(state, finding, policy)?;
+    let review = QualityControl::adversarial_review(finding, &validation, "validation_engine");
+    validation.final_confidence = QualityControl::apply_confidence_adjustment(
+        validation.final_confidence,
+        review.confidence_adjustment,
+    );
+    // The arbitration verdict is the second, independent opinion: the
+    // proof gate already verified the finding against the recorded
+    // exchanges (that is what `validate_hunt_finding` ensured), so
+    // `reproduced` is true; the review supplies the disproof attempts
+    // and alternative explanations the verdict weighs.
+    let arbitration = VerifierVerdict::decide(
+        finding.id.clone(),
+        "adversarial_review".to_string(),
+        true,
+        review.alternative_explanations.clone(),
+        review.attempted_disproof.clone(),
+    );
+    validation.adversarial_review = Some(review);
+    let severity_assessment = SeverityAssessment::assess(&severity_input(state, finding, policy));
+    Ok(FindingDecision {
+        validation,
+        arbitration,
+        severity_assessment,
+    })
+}
+
+/// Build the severity-assessment input from the finding, its recorded
+/// proof and the installed program policy. The evidence tier is derived
+/// conservatively: a verified, baseline-distinguished proof supports
+/// `Reproduced`; `ImpactValidated` is granted only when the finding
+/// itself records demonstrated impact — nothing here invents impact
+/// the hunt did not establish, and without it the assessor's own
+/// Medium cap applies.
+fn severity_input(
+    state: &EngagementRuntime,
+    finding: &crate::alphacode_security_core::Finding,
+    policy: &crate::alphacode_security_core::ScopePolicy,
+) -> crate::alphacode_security_core::SeverityAssessmentInput {
+    use crate::alphacode_security_core::{
+        ProgramPolicy, SeverityAssessmentInput, SeverityEvidenceTier, category_natural_severity,
+        duplicate_risk::KnownReport,
+    };
+    let demonstrated_impact = finding
+        .impact
+        .as_ref()
+        .map(|impact| {
+            [
+                ("confidentiality", &impact.confidentiality),
+                ("integrity", &impact.integrity),
+                ("availability", &impact.availability),
+                ("business impact", &impact.business_impact),
+                ("affected users", &impact.affected_users),
+                ("data sensitivity", &impact.data_sensitivity),
+            ]
+            .iter()
+            .filter_map(|(label, value)| {
+                value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| format!("{label}: {value}"))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+        })
+        .unwrap_or_default();
+    let evidence_tier = if demonstrated_impact.is_empty() {
+        SeverityEvidenceTier::Reproduced
+    } else {
+        SeverityEvidenceTier::ImpactValidated
+    };
+    let mut preconditions = finding
+        .reproduction
+        .as_ref()
+        .map(|reproduction| reproduction.preconditions.clone())
+        .unwrap_or_default();
+    if !finding.auth_context.is_empty() && finding.auth_context != "unknown" {
+        preconditions.push(format!("auth context: {}", finding.auth_context));
+    }
+    SeverityAssessmentInput {
+        evidence_tier,
+        category_suggested_severity: Some(category_natural_severity(&finding.vuln_class)),
+        underlying_defect: finding.title.clone(),
+        preconditions,
+        demonstrated_behavior: state
+            .proofs
+            .get(&finding.id)
+            .map(|proof| proof.observed_behavior.clone())
+            .unwrap_or_default(),
+        demonstrated_impact,
+        hypothetical_impacts: Vec::new(),
+        mitigations: Vec::new(),
+        rationale_basis:
+            "Assessed on the engagement decision path from the recorded proof, the validation \
+             gates and the adversarial review."
+                .to_string(),
+        cvss: None,
+        program_policy_context: None,
+        candidate_title: Some(finding.title.clone()),
+        candidate_endpoint: finding.endpoint.clone(),
+        candidate_class: Some(finding.vuln_class.as_str().into_owned()),
+        // Duplicate risk is scored against the run's own other findings:
+        // the same root cause finalized twice is the duplicate a hunter
+        // most needs flagged before submission.
+        known_reports: state
+            .research
+            .findings
+            .iter()
+            .filter(|other| other.id != finding.id)
+            .map(|other| KnownReport {
+                title: other.title.clone(),
+                endpoint: other.endpoint.clone().unwrap_or_default(),
+                vuln_class: other.vuln_class.as_str().into_owned(),
+                source: "this_run".to_string(),
+            })
+            .collect(),
+        // The installed scope policy is the program policy the operator
+        // actually supplied: its excluded classes are the program's
+        // out-of-scope classes. No separate known-issue list exists in
+        // the installed policy, so that gate stays empty rather than
+        // being fabricated.
+        program_policy: Some(ProgramPolicy {
+            known_issue_classes: Vec::new(),
+            out_of_scope_classes: policy.excluded_vuln_classes.clone(),
+        }),
+    }
+}
+
 pub fn ranked_hunt_queue(
     state: &EngagementRuntime,
     policy: &crate::alphacode_security_core::ScopePolicy,
@@ -356,10 +507,12 @@ pub fn ranked_hunt_queue(
     let mut selected = std::collections::BTreeSet::new();
     let mut queue = Vec::new();
     while queue.len() < 12 {
-        let next = state
-            .research
-            .investigation
-            .next_matching(policy, u32::MAX, u32::MAX, |lead| {
+        let next = state.research.investigation.next_matching_with_controls(
+            policy,
+            u32::MAX,
+            u32::MAX,
+            &state.controls,
+            |lead| {
                 lead.research.plan.as_ref().is_some_and(|plan| {
                     state.dispatch_attempts.get(&lead.id).copied().unwrap_or(0)
                         < u32::from(plan.attempt_budget)
@@ -368,7 +521,8 @@ pub fn ranked_hunt_queue(
                     && !selected.contains(&lead.id)
                     && state.plans.contains_key(&lead.id)
                     && state.controls.should_continue(&lead.asset, &lead.category)
-            });
+            },
+        );
         let Some(lead) = next else {
             break;
         };
@@ -387,29 +541,185 @@ pub fn ranked_hunt_queue(
     queue
 }
 
+/// Serialize the ranked hunt queue for publication. Ordering, scores and
+/// per-entry rationales come from the priority engine's `rank` over each
+/// lead's derived inputs — with the control-ledger verdict for the lead's
+/// (asset, category) fed in, so a lead whose control already demonstrably
+/// works is published deprioritized (with the rationale saying so) instead
+/// of competing on its raw impact estimate alone.
+fn scored_queue_entries(
+    state: &EngagementRuntime,
+    policy: &crate::alphacode_security_core::ScopePolicy,
+) -> Vec<serde_json::Value> {
+    let queue = ranked_hunt_queue(state, policy);
+    let inputs: Vec<(
+        String,
+        crate::alphacode_security_core::priority_score::PriorityInputs,
+    )> = queue
+        .iter()
+        .filter_map(|entry| {
+            let lead = &state.research.investigation.leads()[&entry.hypothesis_id];
+            lead.priority_inputs(lead.control_ok(&state.controls))
+                .map(|inputs| (entry.hypothesis_id.clone(), inputs))
+        })
+        .collect();
+    let ranked = crate::alphacode_security_core::priority_score::rank(inputs);
+    ranked
+        .iter()
+        .filter_map(|scored| {
+            let entry = queue.iter().find(|e| e.hypothesis_id == scored.id)?;
+            let mut value = serde_json::to_value(entry).expect("serializable budget");
+            value["score"] = json!(scored.score);
+            value["rationale"] = json!(scored.rationale);
+            value["inadmissible"] = json!(scored.inadmissible);
+            Some(value)
+        })
+        .collect()
+}
+
 pub fn refresh_hunt_queue(
     session: &str,
     policy: &crate::alphacode_security_core::ScopePolicy,
 ) -> Result<()> {
     update(session, |state| {
-        let queue = ranked_hunt_queue(state, policy);
-        let scored: Vec<_> = queue
+        let scored = scored_queue_entries(state, policy);
+        state.active_queue = scored
             .iter()
-            .map(|entry| {
-                let mut value = serde_json::to_value(entry).expect("serializable budget");
-                value["score"] = json!(
-                    state.research.investigation.leads()[&entry.hypothesis_id].priority_score()
-                );
-                value
-            })
+            .filter_map(|value| value["hypothesis_id"].as_str().map(str::to_string))
             .collect();
         crate::alphacode_security_core::research_session::write_private_atomic(
             &hunt_directory(session)?.join("hypotheses.json"),
             &serde_json::to_vec_pretty(&scored)?,
         )?;
-        state.active_queue = queue.into_iter().map(|entry| entry.hypothesis_id).collect();
         Ok(())
     })
+}
+
+/// Assemble attack chains from the investigation's verified transitions.
+///
+/// Each transition `from -> to` was independently evidenced before it was
+/// recorded (a proof on the destination asset, checked by
+/// `verify_chain_transition`), and each finding in the runtime was
+/// finalized through the validation gates — so every link's dependency
+/// counts as satisfied and every hand-off is real: a step's
+/// `required_state` is the prerequisite its incoming transition names,
+/// and the previous step's `produces_state` is that same string, because
+/// the transition *is* the hand-off. Paths are walked from findings no
+/// transition points at; leftover findings (a pure cycle) start their
+/// own path. Single findings are not chains and are skipped.
+fn build_attack_chains(
+    state: &EngagementRuntime,
+) -> Vec<crate::alphacode_security_core::AttackChain> {
+    use crate::alphacode_security_core::{AttackChain, ChainLink};
+    let transitions = state.research.investigation.chain_transitions();
+    let findings: std::collections::BTreeMap<&str, &crate::alphacode_security_core::Finding> =
+        state
+            .research
+            .findings
+            .iter()
+            .map(|finding| (finding.id.as_str(), finding))
+            .collect();
+    let outgoing: std::collections::BTreeMap<
+        &str,
+        &crate::alphacode_security_core::investigation::VerifiedTransition,
+    > = transitions
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge))
+        .collect();
+    let incoming: std::collections::BTreeMap<
+        &str,
+        &crate::alphacode_security_core::investigation::VerifiedTransition,
+    > = transitions
+        .iter()
+        .map(|edge| (edge.to.as_str(), edge))
+        .collect();
+
+    // Walk one path starting at `start`, following outgoing transitions
+    // while they land on unvisited findings.
+    let walk = |start: &str, visited: &mut std::collections::BTreeSet<String>| -> Vec<String> {
+        let mut path = Vec::new();
+        let mut current = start.to_string();
+        loop {
+            if !findings.contains_key(current.as_str()) || visited.contains(&current) {
+                break;
+            }
+            visited.insert(current.clone());
+            path.push(current.clone());
+            let Some(edge) = outgoing.get(current.as_str()) else {
+                break;
+            };
+            current = edge.to.clone();
+        }
+        path
+    };
+
+    let mut visited = std::collections::BTreeSet::new();
+    let mut paths: Vec<Vec<String>> = Vec::new();
+    for finding in &state.research.findings {
+        if !incoming.contains_key(finding.id.as_str()) {
+            let path = walk(&finding.id, &mut visited);
+            if path.len() >= 2 {
+                paths.push(path);
+            }
+        }
+    }
+    for finding in &state.research.findings {
+        if !visited.contains(&finding.id) {
+            let path = walk(&finding.id, &mut visited);
+            if path.len() >= 2 {
+                paths.push(path);
+            }
+        }
+    }
+
+    paths
+        .into_iter()
+        .map(|path| {
+            let mut chain = AttackChain::new(
+                format!("chain-{}", path[0]),
+                format!(
+                    "{} -> {}",
+                    findings[path[0].as_str()].title,
+                    findings[path[path.len() - 1].as_str()].title
+                ),
+                "Assembled at the Chain phase from independently evidenced transitions."
+                    .to_string(),
+            );
+            let mut evidence = std::collections::BTreeSet::new();
+            for (index, finding_id) in path.iter().enumerate() {
+                if let Some(edge) = outgoing.get(finding_id.as_str()) {
+                    evidence.extend(edge.evidence.iter().cloned());
+                }
+                chain.add_link(ChainLink {
+                    finding_id: finding_id.clone(),
+                    role: if index == 0 {
+                        "entry"
+                    } else if index + 1 == path.len() {
+                        "impact"
+                    } else {
+                        "pivot"
+                    }
+                    .to_string(),
+                    order: index as u32,
+                    required_state: incoming
+                        .get(finding_id.as_str())
+                        .map(|edge| edge.prerequisite.clone()),
+                    produces_state: outgoing
+                        .get(finding_id.as_str())
+                        .map(|edge| edge.prerequisite.clone()),
+                    dependency_satisfied: true,
+                    severity: findings[finding_id.as_str()].severity.clone(),
+                });
+            }
+            chain.evidence = evidence.into_iter().collect();
+            if let Some(last_edge) = outgoing.get(path[path.len() - 2].as_str()) {
+                chain.combined_impact = last_edge.capability.clone();
+            }
+            chain.validate_chain();
+            chain.calculate_combined_severity();
+            chain
+        })
+        .collect()
 }
 
 /// Build phase exits from the authoritative runtime, never supplied pass flags.
@@ -437,17 +747,7 @@ pub fn publish_hunt_phase(
             }))?)?;
         }
         HuntPhase::Rank => {
-            let queue = ranked_hunt_queue(state, policy);
-            let scored: Vec<_> = queue
-                .iter()
-                .map(|entry| {
-                    let mut value = serde_json::to_value(entry).expect("serializable budget");
-                    value["score"] = json!(
-                        state.research.investigation.leads()[&entry.hypothesis_id].priority_score()
-                    );
-                    value
-                })
-                .collect();
+            let scored = scored_queue_entries(state, policy);
             phase.write_artifact("hypotheses.json", &serde_json::to_vec_pretty(&scored)?)?;
             crate::alphacode_security_core::research_session::write_private_atomic(
                 &phase.root().join("hypotheses-all.json"),
@@ -497,9 +797,11 @@ pub fn publish_hunt_phase(
         }
         HuntPhase::Validate => {
             let mut results = Vec::new();
+            let mut decisions = Vec::new();
             for finding in &state.research.findings {
-                let validation = validate_hunt_finding(state, finding, policy)?;
-                let gates: [bool; 7] = validation
+                let decision = decide_hunt_finding(state, finding, policy)?;
+                let gates: [bool; 7] = decision
+                    .validation
                     .gates
                     .iter()
                     .map(|gate| gate.passed)
@@ -510,8 +812,13 @@ pub fn publish_hunt_phase(
                     finding_id: finding.id.clone(),
                     gates,
                 });
+                decisions.push(decision);
             }
             phase.write_artifact("validation.json", &serde_json::to_vec_pretty(&results)?)?;
+            // The full decision bundle (adversarial review, arbitration
+            // verdict, severity assessment) rides alongside the gate
+            // booleans, whose file shape other phases parse back.
+            phase.write_artifact("decisions.json", &serde_json::to_vec_pretty(&decisions)?)?;
         }
         HuntPhase::Chain => {
             let mut records = Vec::new();
@@ -540,32 +847,82 @@ pub fn publish_hunt_phase(
                 });
             }
             phase.write_artifact("chains.json", &serde_json::to_vec_pretty(&records)?)?;
+            // The same verified transitions, assembled into attack chains
+            // and run through the chain engine: hand-offs must be produced
+            // by an earlier step, and the combined severity is computed
+            // from the links — until now the chain engine had no producer
+            // at all and every engagement summary reported zero chains.
+            let chains = build_attack_chains(state);
+            phase.write_artifact("attack-chains.json", &serde_json::to_vec_pretty(&chains)?)?;
         }
         HuntPhase::Report => {
             let gaps = std::fs::read_to_string(phase.root().join("gaps.md"))?;
             let mut report = format!("# Engagement report\n\n{}\n\n", state.research.objective);
             for finding in &state.research.findings {
+                let decision = decide_hunt_finding(state, finding, policy)?;
                 ensure!(
-                    validate_hunt_finding(state, finding, policy)?.overall_passed,
+                    decision.validation.overall_passed,
                     "finding validation failed"
                 );
+                // A finding the adversarial review successfully disproved
+                // does not ship, however the gates scored it: surviving
+                // scrutiny is the report's bar, not just passing gates.
+                if let Some(review) = &decision.validation.adversarial_review {
+                    ensure!(
+                        !review.disproof_successful,
+                        "finding {} failed adversarial review: {}",
+                        finding.id,
+                        review.verdict
+                    );
+                }
                 ensure!(
                     finding.is_reportable(&state.exchanges),
                     "finding {} is not reportable against captured exchanges",
                     finding.id
                 );
+                // The reported severity is the assessed one — capped by
+                // the evidence actually recorded — not the severity the
+                // finding was filed with.
+                let assessment = &decision.severity_assessment;
                 report.push_str(&format!(
                     "## {} ({})\n\nEndpoint: {}\n\n",
                     finding.title,
-                    finding.severity.as_str(),
+                    assessment.proposed.as_str(),
                     finding.endpoint.as_deref().unwrap_or("unknown")
                 ));
+                report.push_str(&format!(
+                    "Arbitration: {:?}\n\nSeverity rationale: {}\n\n",
+                    decision.arbitration.final_verdict, assessment.rationale
+                ));
+                if !assessment.evidence_needed_for_higher.is_empty() {
+                    report.push_str(&format!(
+                        "Evidence needed for a higher severity: {}\n\n",
+                        assessment.evidence_needed_for_higher.join("; ")
+                    ));
+                }
                 report.push_str(&serde_json::to_string_pretty(finding)?);
                 report.push_str("\n\n");
                 let id = format!("{:x}", Sha256::digest(finding.id.as_bytes()));
+                let evidence_and_logs = state
+                    .proofs
+                    .get(&finding.id)
+                    .map(|proof| {
+                        format!(
+                            "Expected: {}\nObserved: {}",
+                            proof.expected_behavior, proof.observed_behavior
+                        )
+                    })
+                    .unwrap_or_default();
+                let finding_report = crate::alphacode_security_core::FindingReport::from_finding(
+                    finding,
+                    "1",
+                    assessment.clone(),
+                    finding.title.clone(),
+                    evidence_and_logs,
+                );
                 crate::alphacode_security_core::research_session::write_private_atomic(
                     &phase.root().join("findings").join(id).join("report.md"),
-                    serde_json::to_string_pretty(finding)?.as_bytes(),
+                    finding_report.render().as_bytes(),
                 )?;
             }
             report.push_str(&gaps);

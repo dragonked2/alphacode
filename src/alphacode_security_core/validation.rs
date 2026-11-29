@@ -787,6 +787,38 @@ impl QualityControl {
             confidence_adjustment,
         }
     }
+
+    /// Apply an adversarial review's confidence adjustment to a validation
+    /// confidence level. The review emits adjustments on a small fixed
+    /// scale (-0.25 for a successful disproof, -0.1 for open alternative
+    /// explanations, +0.1 for a clean pass); only the strong signals move
+    /// the level, one step at a time — a single review can neither
+    /// manufacture certainty nor erase a finding's confidence outright.
+    pub fn apply_confidence_adjustment(
+        confidence: Confidence,
+        adjustment: Option<f64>,
+    ) -> Confidence {
+        let Some(adjustment) = adjustment else {
+            return confidence;
+        };
+        if adjustment <= -0.2 {
+            match confidence {
+                Confidence::Certain => Confidence::High,
+                Confidence::High => Confidence::Medium,
+                Confidence::Medium => Confidence::Low,
+                Confidence::Low => Confidence::Low,
+            }
+        } else if adjustment >= 0.1 {
+            match confidence {
+                Confidence::Low => Confidence::Medium,
+                Confidence::Medium => Confidence::High,
+                Confidence::High => Confidence::Certain,
+                Confidence::Certain => Confidence::Certain,
+            }
+        } else {
+            confidence
+        }
+    }
 }
 
 #[cfg(test)]
