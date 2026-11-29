@@ -4,6 +4,46 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### TUI / tool-loop fix pass
+
+- The ASCII wordmark banner is back in the TUI. A checkpoint commit
+  (1124109, first shipped in v1.1.23) capped the pinned header band at
+  three identity-only rows while the transcript kept draining the
+  wordmark rows on the assumption the band draws them — the art was
+  built every frame and discarded. The band again reserves and renders
+  the wordmark above the identity rows whenever the terminal has spare
+  rows (identity-only on short terminals), with sizing and drawing
+  sharing one tier selection so they cannot drift apart again.
+- Mouse drags no longer freeze typing: the input reader coalesces
+  drag events to the newest position instead of queueing every one
+  into the bounded input queue behind `blocking_send` (plain moves
+  were already dropped; drags slipped through the adjacent kind).
+  Text selection, which consumes drags, keeps working.
+- Failure diagnostics stop evaporating: a provider error's full text
+  now lives in a diagnostics toast that stays until dismissed (the
+  transcript still shows the one-line summary), and `/support`
+  diagnostics read the full stream error instead of the truncated
+  transcript summary.
+- Background tasks report live output: an adopted bash command's
+  captured output is mirrored as it is produced, so `bg output`/`tail`
+  show progress while the task runs instead of erroring "not yet on
+  disk" until it finishes. `bg wait` defaults to 300 s (was 60 s
+  against 10–12 minute builds), its timeout message now tells the
+  agent the session will be woken on completion instead of inviting
+  another poll, and the bash auto-detach window is 90 s (was 30 s,
+  which detached quiet-but-healthy `git clone`/cold builds on
+  non-TTY children). The `bash` and `bg` tool descriptions now state
+  the detach/output/wake semantics up front.
+- Tool-call preflight validates and repairs enum arguments: a value
+  that is an unambiguous corruption of a declared member (trailing
+  markup junk like `status">`, case difference, stray quotes) is
+  repaired before dispatch; anything else is rejected pre-dispatch
+  with the received value and the valid set, instead of failing
+  inside the tool as an opaque "unknown action". `bg` errors also
+  carry a corrective hint with a copyable example call.
+
 ## [1.1.25]
 
 - Show a visible failure when a desktop turn completes without a reply, and

@@ -69,6 +69,11 @@ pub(super) struct QueuedInput {
 /// can emit dozens of moves per second; enqueueing them fills the bounded
 /// input queue, blocks the reader on `blocking_send`, and makes ordinary
 /// typing wait behind work that paints nothing — the freeze/lag users report.
+///
+/// Drag records are the same flood through the adjacent event kind, but they
+/// cannot be dropped outright: text selection consumes them. The reader
+/// coalesces them instead (see `mouse_drag`), so a drag costs one queue slot
+/// at its newest position instead of hundreds at stale ones.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn should_enqueue_terminal_event(event: &io::Result<Event>) -> bool {
     !matches!(
@@ -76,6 +81,19 @@ fn should_enqueue_terminal_event(event: &io::Result<Event>) -> bool {
         Ok(Event::Mouse(mouse))
             if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved)
     )
+}
+
+/// The mouse event, if this record is a button-held drag.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn mouse_drag(event: &io::Result<Event>) -> Option<crossterm::event::MouseEvent> {
+    match event {
+        Ok(Event::Mouse(mouse))
+            if matches!(mouse.kind, crossterm::event::MouseEventKind::Drag(_)) =>
+        {
+            Some(*mouse)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -99,6 +117,9 @@ impl QueuedInput {
             Duration::from_millis(100)
         };
         let reader = std::thread::spawn(move || {
+            // The newest unsent drag, held back so a flood of drags
+            // coalesces into one queued event (see `mouse_drag`).
+            let mut pending_drag: Option<Event> = None;
             while !sender.is_closed() {
                 match event::poll(poll_timeout) {
                     Ok(false) => continue,
@@ -129,10 +150,23 @@ impl QueuedInput {
                         // reports EOF once instead of waking the UI with retries.
                         return;
                     }
-                    if should_enqueue_terminal_event(&event)
-                        && sender.blocking_send(ReadEvent::from(event)).is_err()
-                    {
-                        return;
+                    if let Some(mouse) = mouse_drag(&event) {
+                        // Supersede any unsent drag: only the newest
+                        // position can change the selection.
+                        pending_drag = Some(Event::Mouse(mouse));
+                    } else {
+                        // Preserve order: a held drag precedes whatever
+                        // follows it (release, key, resize, ...).
+                        if let Some(drag) = pending_drag.take()
+                            && sender.blocking_send(ReadEvent::from(Ok(drag))).is_err()
+                        {
+                            return;
+                        }
+                        if should_enqueue_terminal_event(&event)
+                            && sender.blocking_send(ReadEvent::from(event)).is_err()
+                        {
+                            return;
+                        }
                     }
                     if failed {
                         std::thread::sleep(Duration::from_millis(25));
@@ -140,7 +174,17 @@ impl QueuedInput {
                     }
                     match event::poll(Duration::ZERO) {
                         Ok(true) => continue,
-                        _ => break,
+                        _ => {
+                            // Batch drained: deliver the trailing drag so
+                            // the selection lands on its final position
+                            // without waiting for the next batch.
+                            if let Some(drag) = pending_drag.take()
+                                && sender.blocking_send(ReadEvent::from(Ok(drag))).is_err()
+                            {
+                                return;
+                            }
+                            break;
+                        }
                     }
                 }
             }

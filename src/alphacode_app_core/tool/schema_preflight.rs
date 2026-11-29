@@ -94,6 +94,108 @@ pub(super) fn normalize_structured_arguments(schema: &Value, input: &mut Value) 
     repaired
 }
 
+/// Repair an enum-typed string argument whose value is a corrupted form
+/// of exactly one declared member: surrounding whitespace or quotes, a
+/// case difference, or trailing markup junk. The observed failure was
+/// `status">` — a valid `bg` action with a fragment of markup glued to
+/// it. It is a perfectly valid JSON string, so every structural repair
+/// passed it through and the tool rejected it as an unknown action,
+/// three times in a row. Anything that is not an unambiguous corruption
+/// of one member is left untouched for `validate_call` to reject with
+/// the valid set. Returns the number of fields repaired.
+pub(super) fn normalize_enum_arguments(schema: &Value, input: &mut Value) -> usize {
+    let (Some(properties), Some(arguments)) =
+        (schema["properties"].as_object(), input.as_object_mut())
+    else {
+        return 0;
+    };
+    let mut repaired = 0;
+    for (name, property) in properties {
+        let Some(members) = enum_members(property) else {
+            continue;
+        };
+        let Some(value) = arguments.get_mut(name) else {
+            continue;
+        };
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        if members.iter().any(|member| member == text) {
+            continue;
+        }
+        if let Some(member) = repair_enum_value(text, &members) {
+            *value = Value::String(member.to_string());
+            repaired += 1;
+        }
+    }
+    repaired
+}
+
+fn enum_members(property: &Value) -> Option<Vec<String>> {
+    let members: Vec<String> = property["enum"]
+        .as_array()?
+        .iter()
+        .filter_map(|member| member.as_str().map(str::to_string))
+        .collect();
+    (!members.is_empty()).then_some(members)
+}
+
+fn repair_enum_value<'a>(text: &str, members: &'a [String]) -> Option<&'a str> {
+    let cleaned = text.trim().trim_matches(|c| c == '"' || c == '\'');
+    // A case-only difference from a member.
+    if let Some(member) = members
+        .iter()
+        .find(|member| member.eq_ignore_ascii_case(cleaned))
+    {
+        return Some(member);
+    }
+    // A member followed only by markup junk (`status">`, `wait)`, ...).
+    // `to_ascii_lowercase` preserves byte length, so a prefix match on
+    // the lowered text slices the original at a valid boundary.
+    let lowered = cleaned.to_ascii_lowercase();
+    let junk = |c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '>' | '<' | '/' | ')' | ']' | '}' | ' ' | '\t'
+        )
+    };
+    let candidates: Vec<&str> = members
+        .iter()
+        .map(String::as_str)
+        .filter(|member| {
+            lowered.len() > member.len()
+                && lowered.starts_with(&member.to_ascii_lowercase())
+                && cleaned[member.len()..].chars().all(junk)
+        })
+        .collect();
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+    None
+}
+
+/// Reject a string value that is not one of the schema's declared enum
+/// members, naming the received value and the valid set. Enum fields are
+/// categorical by design (action names, modes), so echoing the value is
+/// what makes the error actionable — the tool's own "unknown action"
+/// error does the same, one dispatch later and with no chance to repair.
+fn validate_enum_value(schema: &Value, input: &Value, path: &str) -> Result<(), String> {
+    let Some(members) = schema["enum"].as_array() else {
+        return Ok(());
+    };
+    let Some(text) = input.as_str() else {
+        return Ok(());
+    };
+    let members: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
+    if members.is_empty() || members.contains(&text) {
+        return Ok(());
+    }
+    Err(format!(
+        "{path}: unknown value \"{text}\". Valid values: {}. Send exactly one of them, with no extra characters.",
+        members.join(", ")
+    ))
+}
+
 pub(super) fn validate_call(tool: &str, schema: &Value, input: &Value) -> Result<(), String> {
     // These native parsers recover aliases and truncated provider payloads.
     // Their advertised required keys are stricter than their accepted input;
@@ -149,6 +251,7 @@ fn check(schema: &Value, input: &Value, path: &str, depth: usize) -> Result<(), 
         return Ok(());
     }
     validate_one_structured_type(schema, input, path)?;
+    validate_enum_value(schema, input, path)?;
     if let Some(object) = input.as_object() {
         let missing: Vec<_> = schema["required"]
             .as_array()
@@ -369,6 +472,52 @@ mod tests {
     fn optional_structured_fields_still_accept_null() {
         let schema = json!({"properties": {"fields": {"type": "array"}}});
         assert!(validate_call("browser", &schema, &json!({"fields": null})).is_ok());
+    }
+
+    #[test]
+    fn repairs_a_markup_corrupted_enum_value() {
+        // The observed failure: `bg` called with action `status">` three
+        // times in a row — a valid member with markup glued to it.
+        let schema = json!({"properties": {
+            "action": {"type": "string", "enum": ["list", "status", "output", "wait"]}
+        }});
+        let mut input = json!({"action": "status\">"});
+        assert_eq!(normalize_enum_arguments(&schema, &mut input), 1);
+        assert_eq!(input["action"], "status");
+        assert!(validate_required(&schema, &input).is_ok());
+    }
+
+    #[test]
+    fn repairs_case_and_quote_corruption_but_not_real_values() {
+        let schema = json!({"properties": {
+            "action": {"type": "string", "enum": ["list", "status", "wait"]}
+        }});
+        for (given, expected) in [
+            ("STATUS", "status"),
+            ("'wait'", "wait"),
+            (" status ", "status"),
+        ] {
+            let mut input = json!({"action": given});
+            assert_eq!(normalize_enum_arguments(&schema, &mut input), 1, "{given}");
+            assert_eq!(input["action"], expected);
+        }
+        // A value that is not a corruption of any member is left for
+        // validation, and an ambiguous prefix is never guessed.
+        let mut input = json!({"action": "stat"});
+        assert_eq!(normalize_enum_arguments(&schema, &mut input), 0);
+        assert_eq!(input["action"], "stat");
+    }
+
+    #[test]
+    fn rejects_an_unknown_enum_value_with_the_valid_set() {
+        let schema = json!({"properties": {
+            "action": {"type": "string", "enum": ["list", "status", "wait"]}
+        }});
+        let error = validate_required(&schema, &json!({"action": "explode"})).unwrap_err();
+        assert!(error.contains("$.action"), "{error}");
+        assert!(error.contains("explode"), "{error}");
+        assert!(error.contains("list, status, wait"), "{error}");
+        assert!(validate_required(&schema, &json!({"action": "wait"})).is_ok());
     }
 
     #[test]
