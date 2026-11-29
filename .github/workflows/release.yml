@@ -73,7 +73,7 @@ jobs:
             printf 'path=%s\n' "$notes" >> "$GITHUB_OUTPUT"
           fi
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           body_path: ${{ steps.changelog.outputs.path }}
@@ -662,7 +662,7 @@ jobs:
       # guard, so an artifact with a nested executable can never be attached.
       - name: Upload Windows release assets
         if: runner.os == 'Windows'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           files: |
@@ -740,7 +740,7 @@ jobs:
           gh run watch "$ci_run" --exit-status --interval 30
 
       - name: Stage combined SHA256SUMS on the draft
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
