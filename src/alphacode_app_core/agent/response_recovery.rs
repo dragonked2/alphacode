@@ -214,11 +214,6 @@ impl Agent {
     /// Turn-level recovery budget for errors that the provider did not retry.
     pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 = 2;
 
-    /// Rate-limit retry budget for the Alphax Free route. The free gateway
-    /// answers short busy bursts with 429, so the owner raised its budget to
-    /// 20 retries; the jittered 10 s-base backoff (capped at 180 s) and the
-    /// retry-after > 180 s stop keep the added gateway pressure bounded.
-    pub(crate) const MAX_FREE_ROUTE_RATE_LIMIT_RETRIES: u32 = 20;
     pub(crate) fn maybe_continue_empty_post_tool_response(
         &mut self,
         visible_text_empty: bool,
@@ -466,6 +461,7 @@ impl Agent {
         logging::warn(&format!(
             "[agent] Preserved partial stream output ({committed_chars} chars)"
         ));
+        self.persist_session_best_effort("partial provider stream");
         true
     }
 
@@ -505,18 +501,10 @@ impl Agent {
             || lower.contains("rate-limited")
             || lower.contains("too many requests")
             || lower.contains("throttl");
-        // Rate-limit retries are budgeted per route. The Alphax Free gateway
-        // answers short busy bursts with 429 and a turn used to die on the
-        // first one, so the owner raised the free route's budget to 20
-        // retries; every other provider keeps the standard continuation
-        // budget (and within it, the single rate-limit retry below).
-        let is_free_route_rate_limit = is_rate_limit
-            && self
-                .provider
-                .display_name()
-                .eq_ignore_ascii_case(crate::alphacode_provider_metadata::ALPHAX_FREE_DISPLAY_NAME);
-        let budget = if is_free_route_rate_limit {
-            Self::MAX_FREE_ROUTE_RATE_LIMIT_RETRIES
+        let budget = if is_rate_limit {
+            crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(
+                &self.provider.display_name(),
+            )
         } else {
             Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
         };
@@ -527,19 +515,15 @@ impl Agent {
             ));
             return Ok(None);
         }
-        *attempts += 1;
-        let attempt = *attempts;
-        if extract_retry_after_secs(error).is_some_and(|seconds| seconds > 180) {
+        let max_wait = crate::alphacode_provider_core::retry_after::MAX_AUTOMATIC_WAIT.as_secs();
+        if extract_retry_after_secs(error).is_some_and(|seconds| seconds > max_wait) {
             logging::warn(
                 "Provider retry-after exceeds the automatic wait limit; stopping instead of retrying early",
             );
             return Ok(None);
         }
-        // Replaying a throttled prompt repeatedly can prolong account pressure.
-        if is_rate_limit && !is_free_route_rate_limit && attempt > 1 {
-            logging::warn("Provider rate-limit retry budget exhausted");
-            return Ok(None);
-        }
+        *attempts += 1;
+        let attempt = *attempts;
 
         let delay = retry_delay_for_error(error, attempt);
         logging::warn(&format!(
@@ -982,6 +966,13 @@ pub(crate) fn annotate_final_turn_error(error: anyhow::Error, error_text: &str) 
         push_bad_request_toast_if_applicable(error_text, true);
         return anyhow::anyhow!(
             "The upstream model refused this request under its content policy.\nWhat helps: switch to a different model (Ctrl+O or `/model`), or rephrase the request.\n\nDiagnostic detail:\n{error_text}"
+        );
+    }
+    if Agent::is_transient_provider_error(error_text)
+        || crate::alphacode_provider_core::retry::stream_retry_exhausted(error_text)
+    {
+        return error.context(
+            "The provider connection could not be recovered automatically. Send a continuation message in this session to continue from the saved conversation.",
         );
     }
     error

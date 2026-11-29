@@ -398,21 +398,12 @@ fn welcome_title_line() -> Line<'static> {
     .alignment(Alignment::Center)
 }
 
-/// Warm subtitle shown below the donut on first run. Enhanced with
-/// a softer color palette and italic emphasis.
+/// Identify the workspace on the first-run welcome screen.
 fn welcome_subtitle_line() -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            "Your AI coding companion ",
-            Style::default()
-                .fg(rgb(160, 180, 210))
-                .add_modifier(Modifier::ITALIC),
-        ),
-        Span::styled(
-            "\u{2502} ready when you are",
-            Style::default().fg(rgb(100, 110, 130)),
-        ),
-    ])
+    Line::from(Span::styled(
+        "Terminal coding workspace",
+        Style::default().fg(rgb(160, 180, 210)),
+    ))
     .alignment(Alignment::Center)
 }
 

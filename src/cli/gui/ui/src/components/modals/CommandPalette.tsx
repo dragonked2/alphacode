@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Search,
   Command,
@@ -41,6 +41,7 @@ import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { bridge } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
+import { useDialogA11y } from '../../utils/useDialogA11y';
 
 export type CommandCategory = 'All' | 'Slash Commands' | 'Navigation' | 'System' | 'Tools';
 
@@ -67,6 +68,7 @@ interface CommandPaletteProps {
 
 export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen }: CommandPaletteProps) {
   const { lang, dir, toggleLang } = useTranslation();
+  const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
 
   const {
@@ -83,7 +85,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeCategory, setActiveCategory] = useState<CommandCategory>('All');
-  const inputRef = useRef<HTMLInputElement>(null);
 
   const sendToEngine = useCallback(
     (promptText: string) => {
@@ -693,10 +694,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     setSelectedIdx(0);
   }, [query, activeCategory]);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
   const handleExecuteSelected = useCallback(() => {
     const trimmed = query.trim();
     if (trimmed.startsWith('/')) {
@@ -733,11 +730,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       } else if (e.key === 'Enter') {
         e.preventDefault();
         handleExecuteSelected();
-      } else if (e.key === 'Escape') {
-        onClose();
       }
     },
-    [filtered, handleExecuteSelected, onClose],
+    [filtered, handleExecuteSelected],
   );
 
   return (
@@ -748,6 +743,11 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       onClick={e => e.target === e.currentTarget && onClose()}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={lang === 'ar' ? 'لوحة الأوامر' : 'Command palette'}
+        tabIndex={-1}
         className="w-full max-w-2xl rounded-2xl overflow-hidden flex flex-col shadow-2xl animate-scaleIn"
         style={{
           background: 'var(--ac-bg-elevated)',
@@ -763,7 +763,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             <Command size={15} style={{ color: 'var(--ac-gold)' }} />
           </div>
           <input
-            ref={inputRef}
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}

@@ -146,6 +146,10 @@ fn compact_empty_composer_shows_command_and_file_discovery() {
         input_ui::draw_input(frame, &state, frame.area(), 1, &mut None);
     }).unwrap();
     let footer: String = (0..50).map(|x| terminal.backend().buffer()[(x, 2)].symbol()).collect();
+    let prompt: String = (0..50)
+        .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
+        .collect();
+    assert!(prompt.contains("Ask about your project"), "{prompt}");
     assert!(footer.contains("/ commands") && footer.contains("@ files"), "{footer}");
 }
 
@@ -241,9 +245,13 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
             let rendered = banner.join("\n");
             assert!(rendered.contains("GPT-5.2"), "{rendered}");
             if height >= 24 {
+                assert!(rendered.contains("◆ AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provider"), "{rendered}");
                 assert!(rendered.contains("-workspace"), "{rendered}");
-                assert_eq!(banner.len(), 3, "the workspace header stays compact");
+                let wordmark = crate::alphacode_brand::WORDMARK_BLOCK;
+                assert_eq!(banner.len(), wordmark.len() + 3);
+                assert_eq!(banner[0].trim(), wordmark[0].trim());
+                assert!(banner[wordmark.len()].contains("AlphaCode"));
             } else {
                 assert!(rendered.contains("AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provid…"), "{rendered}");

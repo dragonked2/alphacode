@@ -3440,7 +3440,7 @@ mod tests {
     fn empty_composer_placeholder_fits_narrow_widths() {
         assert_eq!(
             empty_composer_placeholder(80),
-            "Ask a question or describe a task"
+            "Ask about your project or describe a task"
         );
         assert_eq!(empty_composer_placeholder(14), "Type a message");
         for width in 0..=80 {
@@ -5572,8 +5572,8 @@ fn input_segment_line(
 
 fn empty_composer_placeholder(max_width: usize) -> &'static str {
     [
-        "Ask a question or describe a task",
-        "Ask or describe a task",
+        "Ask about your project or describe a task",
+        "Ask about your project",
         "Type a message",
         "Type here",
         "Ask",

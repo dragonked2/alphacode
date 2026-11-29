@@ -10,14 +10,9 @@ import {
   Check,
   Zap,
   FolderOpen,
-  MessageSquare,
-  Terminal,
-  GitCompare,
-  FolderTree,
 } from 'lucide-react';
 import { cn } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
-import { useApp } from '../../context/AppContext';
 import { bridge, type TokenMetrics, type ModelInfo } from '../../services/bridge';
 
 interface TelemetryBarProps {
@@ -39,7 +34,6 @@ export function TelemetryBar({
 }: TelemetryBarProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
-  const { activeTab, setActiveTab } = useApp();
 
   const [isCompacting, setIsCompacting] = useState(false);
   const [compactedSuccess, setCompactedSuccess] = useState(false);
@@ -85,7 +79,7 @@ export function TelemetryBar({
   const getProgressColor = () => {
     if (tokenPercent > 85) return 'bg-rose-500';
     if (tokenPercent > 65) return 'bg-amber-400';
-    return 'bg-gradient-to-r from-[#F1C86A] to-[#FFD34D]';
+    return 'bg-[var(--ac-gold)]';
   };
 
   const handleCompact = async () => {
@@ -109,7 +103,7 @@ export function TelemetryBar({
   return (
     <footer
       className={cn(
-        'relative flex flex-wrap items-center justify-between gap-3 px-4 py-2 bg-[#0C0F17] border-t border-[var(--ac-border)] text-xs select-none shadow-lg z-20',
+        'relative flex flex-wrap items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-bg-window)] border-t border-[var(--ac-border)] text-xs select-none z-20',
         className,
       )}
       dir={dir}
@@ -117,11 +111,11 @@ export function TelemetryBar({
       {/* Left side: Context window meter & Compact trigger */}
       <div className="flex items-center gap-3">
         <div className="flex items-center gap-2">
-          <Layers className="w-3.5 h-3.5 text-[#F1C86A]" />
-          <span className="text-zinc-400 font-mono text-[11px]">
+          <Layers className="w-3.5 h-3.5 text-[var(--ac-gold)]" />
+          <span className="text-[var(--ac-text-muted)] font-mono text-[11px]">
             {isAr ? 'السياق:' : 'Context:'}
           </span>
-          <span className="font-mono text-zinc-200 font-semibold text-[11px]">
+          <span className="font-mono text-[var(--ac-text)] font-semibold text-[11px]">
             {effectiveMax > 0
               ? `${effectiveUsed.toLocaleString()} / ${effectiveMax.toLocaleString()}`
               : effectiveUsed > 0
@@ -130,8 +124,8 @@ export function TelemetryBar({
           </span>
           {effectiveMax > 0 && (
             <>
-              <span className="text-[10px] font-mono text-zinc-500">({tokenPercent}%)</span>
-              <div className="w-24 h-1.5 rounded-full bg-white/10 overflow-hidden ml-1">
+              <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">({tokenPercent}%)</span>
+              <div className="w-24 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ml-1">
                 <div
                   className={cn('h-full transition-all duration-500 rounded-full', getProgressColor())}
                   style={{ width: `${tokenPercent}%` }}
@@ -150,17 +144,17 @@ export function TelemetryBar({
             'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer',
             compactedSuccess
               ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-              : 'bg-white/5 hover:bg-white/10 text-zinc-300 border border-white/5 hover:border-[#F1C86A]/30',
+              : 'bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-border-glow)]',
           )}
         >
           {compactedSuccess ? (
             <>
-              <Check className="w-3 h-3 text-emerald-400" />
+              <Check className="w-3 h-3 text-[var(--ac-success)]" />
               <span>{isAr ? 'تم الضغط' : 'Compacted'}</span>
             </>
           ) : (
             <>
-              <Minimize2 className={cn('w-3 h-3 text-[#F1C86A]', isCompacting && 'animate-spin')} />
+              <Minimize2 className={cn('w-3 h-3 text-[var(--ac-gold)]', isCompacting && 'animate-spin')} />
               <span>{isCompacting ? (isAr ? 'جاري الضغط…' : 'Compacting…') : (isAr ? 'ضغط السياق' : 'Compact')}</span>
             </>
           )}
@@ -168,19 +162,19 @@ export function TelemetryBar({
       </div>
 
       {/* Middle & Right side metrics */}
-      <div className="flex items-center gap-3 text-zinc-400 font-mono text-[11px] flex-wrap">
+      <div className="flex items-center gap-3 text-[var(--ac-text-muted)] font-mono text-[11px] flex-wrap">
         {/* Live Streaming Generation Speed (tok/s) */}
         <div
-          className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/5 border border-white/5 text-zinc-300"
+          className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text)]"
           title={isAr ? 'سرعة التوليد المباشر للرموز (رموز/ثانية)' : 'Live token generation speed'}
         >
           <Zap
             className={cn(
-              'w-3 h-3 text-[#F1C86A]',
+              'w-3 h-3 text-[var(--ac-gold)]',
               effectiveSpeed > 0 && 'animate-pulse text-[#FFD34D]',
             )}
           />
-          <span className="font-semibold text-zinc-200">
+          <span className="font-semibold text-[var(--ac-text)]">
             {effectiveSpeed > 0 ? `${effectiveSpeed.toFixed(1)} tok/s` : '— tok/s'}
           </span>
         </div>
@@ -188,7 +182,7 @@ export function TelemetryBar({
         {/* Active Workspace Path */}
         {activeWsFolder && (
           <div
-            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/5 border border-white/5 text-zinc-300 max-w-[170px] truncate"
+            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text)] max-w-[170px] truncate"
             title={`${isAr ? 'مساحة العمل:' : 'Workspace:'} ${effectiveWs}`}
           >
             <FolderOpen className="w-3 h-3 text-[var(--ac-gold)] shrink-0" />
@@ -199,54 +193,54 @@ export function TelemetryBar({
         {/* Active Model & Provider */}
         {effectiveModel && (
           <div
-            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/5 border border-white/5 text-zinc-300"
+            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text)]"
             title={isAr ? 'النموذج النشط ومزود الخدمة' : 'Active Model & Provider'}
           >
-            <Cpu className="w-3 h-3 text-[#F1C86A]" />
+            <Cpu className="w-3 h-3 text-[var(--ac-gold)]" />
             <span className="font-semibold">{effectiveModel}</span>
             {effectiveProvider && (
-              <span className="text-[10px] text-zinc-500 uppercase">({effectiveProvider})</span>
+              <span className="text-[10px] text-[var(--ac-text-dim)] uppercase">({effectiveProvider})</span>
             )}
           </div>
         )}
 
         {/* Real Session Cost & Token Usage from backend ledger */}
         <div
-          className="relative flex items-center gap-1.5 hover:text-zinc-200 cursor-pointer transition-colors"
+          className="relative flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors"
           onClick={() => setShowCostDetails(!showCostDetails)}
         >
-          <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
+          <DollarSign className="w-3.5 h-3.5 text-[var(--ac-success)]" />
           <span>{isAr ? 'التكلفة:' : 'Cost:'}</span>
-          <span className="text-zinc-200 font-semibold">
+          <span className="text-[var(--ac-text)] font-semibold">
             {effectiveCost !== null ? `$${effectiveCost.toFixed(4)}` : '—'}
           </span>
 
           {showCostDetails && (
-            <div className="absolute bottom-full mb-2 left-0 w-60 p-2.5 rounded-xl bg-[#141926] border border-white/10 shadow-2xl text-[11px] space-y-1.5 z-50">
-              <div className="font-sans font-bold text-zinc-200 border-b border-white/5 pb-1">
+            <div className="absolute bottom-full mb-2 end-0 w-60 p-2.5 rounded-xl bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] shadow-2xl text-[11px] space-y-1.5 z-50">
+              <div className="font-sans font-bold text-[var(--ac-text)] border-b border-[var(--ac-border-subtle)] pb-1">
                 {isAr ? 'تفاصيل الاستهلاك الحقيقية' : 'Session Token & Cost Ledger'}
               </div>
-              <div className="flex justify-between text-zinc-400">
+              <div className="flex justify-between text-[var(--ac-text-muted)]">
                 <span>Input tokens:</span>
-                <span className="text-zinc-200">{liveMetrics.inputTokens.toLocaleString()}</span>
+                <span className="text-[var(--ac-text)]">{liveMetrics.inputTokens.toLocaleString()}</span>
               </div>
-              <div className="flex justify-between text-zinc-400">
+              <div className="flex justify-between text-[var(--ac-text-muted)]">
                 <span>Output tokens:</span>
-                <span className="text-zinc-200">{liveMetrics.outputTokens.toLocaleString()}</span>
+                <span className="text-[var(--ac-text)]">{liveMetrics.outputTokens.toLocaleString()}</span>
               </div>
               {liveMetrics.cacheReadTokens > 0 && (
-                <div className="flex justify-between text-zinc-400">
+                <div className="flex justify-between text-[var(--ac-text-muted)]">
                   <span>Cache read:</span>
-                  <span className="text-zinc-200">{liveMetrics.cacheReadTokens.toLocaleString()}</span>
+                  <span className="text-[var(--ac-text)]">{liveMetrics.cacheReadTokens.toLocaleString()}</span>
                 </div>
               )}
               {liveMetrics.lifetimeTokens > 0 && (
-                <div className="flex justify-between text-zinc-400">
+                <div className="flex justify-between text-[var(--ac-text-muted)]">
                   <span>Lifetime tokens:</span>
-                  <span className="text-zinc-200">{liveMetrics.lifetimeTokens.toLocaleString()}</span>
+                  <span className="text-[var(--ac-text)]">{liveMetrics.lifetimeTokens.toLocaleString()}</span>
                 </div>
               )}
-              <div className="flex justify-between font-semibold text-emerald-400 pt-1 border-t border-white/5">
+              <div className="flex justify-between font-semibold text-[var(--ac-success)] pt-1 border-t border-[var(--ac-border-subtle)]">
                 <span>Session cost:</span>
                 <span>{effectiveCost !== null ? `$${effectiveCost.toFixed(4)}` : '—'}</span>
               </div>
@@ -265,7 +259,7 @@ export function TelemetryBar({
         {/* Active Tools Count */}
         {activeToolCount > 0 && (
           <div className="flex items-center gap-1.5">
-            <Wrench className="w-3.5 h-3.5 text-[#F1C86A]" />
+            <Wrench className="w-3.5 h-3.5 text-[var(--ac-gold)]" />
             <span>{activeToolCount} {isAr ? 'أداة' : 'tools'}</span>
           </div>
         )}
@@ -273,57 +267,14 @@ export function TelemetryBar({
         {/* Git Branch */}
         {effectiveBranch && (
           <div
-            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-white/5 border border-white/5 text-zinc-300"
+            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text)]"
             title={`${isAr ? 'فرع Git الحالي:' : 'Current Git Branch:'} ${effectiveBranch}`}
           >
-            <GitBranch className="w-3.5 h-3.5 text-zinc-400" />
-            <span className="font-semibold text-zinc-200">{effectiveBranch}</span>
+            <GitBranch className="w-3.5 h-3.5 text-[var(--ac-text-muted)]" />
+            <span className="font-semibold text-[var(--ac-text)]">{effectiveBranch}</span>
           </div>
         )}
 
-        {/* Quick View Switches: Chat, Terminal, Diff, Explorer */}
-        <div className="flex items-center gap-0.5 bg-white/5 rounded-lg p-0.5 border border-white/5">
-          <button
-            onClick={() => setActiveTab('chat')}
-            className={cn(
-              'p-1 rounded transition-colors cursor-pointer',
-              activeTab === 'chat' ? 'bg-[var(--ac-gold)] text-[var(--ac-gold-text)] shadow-xs font-bold' : 'text-zinc-400 hover:text-zinc-200',
-            )}
-            title={isAr ? 'عرض المحادثة' : 'Chat view'}
-          >
-            <MessageSquare size={12} />
-          </button>
-          <button
-            onClick={() => setActiveTab('terminal')}
-            className={cn(
-              'p-1 rounded transition-colors cursor-pointer',
-              activeTab === 'terminal' ? 'bg-[var(--ac-gold)] text-[var(--ac-gold-text)] shadow-xs font-bold' : 'text-zinc-400 hover:text-zinc-200',
-            )}
-            title={isAr ? 'الطرفية (Ctrl+`)' : 'Terminal (Ctrl+`)'}
-          >
-            <Terminal size={12} />
-          </button>
-          <button
-            onClick={() => setActiveTab('diff')}
-            className={cn(
-              'p-1 rounded transition-colors cursor-pointer',
-              activeTab === 'diff' ? 'bg-[var(--ac-gold)] text-[var(--ac-gold-text)] shadow-xs font-bold' : 'text-zinc-400 hover:text-zinc-200',
-            )}
-            title={isAr ? 'مستعرض الفروقات' : 'Git Diff & Patch Viewer'}
-          >
-            <GitCompare size={12} />
-          </button>
-          <button
-            onClick={() => setActiveTab('explorer')}
-            className={cn(
-              'p-1 rounded transition-colors cursor-pointer',
-              activeTab === 'explorer' ? 'bg-[var(--ac-gold)] text-[var(--ac-gold-text)] shadow-xs font-bold' : 'text-zinc-400 hover:text-zinc-200',
-            )}
-            title={isAr ? 'مستكشف الملفات البرمجية (Ctrl+P)' : 'File Explorer (Ctrl+P)'}
-          >
-            <FolderTree size={12} />
-          </button>
-        </div>
       </div>
     </footer>
   );

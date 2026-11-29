@@ -164,11 +164,11 @@ const PROGRESS_MARKER_PREFIX: &str = "ALPHACODE_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "ALPHACODE_CHECKPOINT ";
 const BACKGROUND_PROGRESS_GUIDANCE: &str = "For long-running background commands, prefer scripts or commands that periodically print progress updates. Best format: print lines starting with `ALPHACODE_PROGRESS ` followed by JSON like {\"percent\":42,\"message\":\"Running\"} or {\"current\":120,\"total\":1000,\"unit\":\"batches\",\"message\":\"Epoch 2/5\",\"eta_seconds\":30}. Supported JSON fields are `percent`, `message`, `current`, `total`, `unit`, `eta_seconds`, and optional `kind`=`indeterminate` or `kind`=`checkpoint`. For milestone-style wakeups, print `ALPHACODE_CHECKPOINT {\"message\":\"Unit tests passed\"}`. Generic fallback output that can be parsed includes `42%`, `3/10 tests`, `3 of 10 steps`, `1.5/3.0 GiB`, or phase lines like `Compiling ...`, `Downloading ...`, `Running ...`, and `Building ...`. If you are writing the script yourself, add these progress/checkpoint lines explicitly. Put large temporary files, worktrees, and virtual environments under `$ALPHACODE_SCRATCH_DIR`, not `/tmp`, because `/tmp` may be RAM-backed.";
 #[cfg(not(windows))]
-const BASH_TOOL_DESCRIPTION: &str = "Run a shell command (bash). Use POSIX syntax and forward slashes for paths. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended.";
+const BASH_TOOL_DESCRIPTION: &str = "Run a shell command (bash). Use POSIX syntax and forward slashes for paths. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended. A command that goes silent for a sustained stretch is moved to the background automatically (not killed): you receive a task id, the output it produces stays readable with the `bg` tool while it runs, and the session wakes on completion. Pass \"auto_background\": false to keep a command in the foreground.";
 #[cfg(windows)]
-const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command in Git Bash (POSIX). Use POSIX syntax (ls, mv, rm, cp, grep, cat, find, xargs) and forward slashes for paths. Never use cmd.exe syntax (dir, copy, del, type) or PowerShell environment syntax ($env, Get-ChildItem); for PowerShell-only APIs use a wrapper script. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended.";
+const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command in Git Bash (POSIX). Use POSIX syntax (ls, mv, rm, cp, grep, cat, find, xargs) and forward slashes for paths. Never use cmd.exe syntax (dir, copy, del, type) or PowerShell environment syntax ($env, Get-ChildItem); for PowerShell-only APIs use a wrapper script. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended. A command that goes silent for a sustained stretch is moved to the background automatically (not killed): you receive a task id, the output it produces stays readable with the `bg` tool while it runs, and the session wakes on completion. Pass \"auto_background\": false to keep a command in the foreground.";
 #[cfg(windows)]
-const WINDOWS_CMD_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command. Git Bash is not installed, so commands execute in cmd.exe. Use Windows syntax (dir, copy, del, type); POSIX utilities and pipelines may not be available. Quote URLs containing query parameters, especially `&` or `|`, with double quotes; unquoted URL operators are rejected before execution. Use `webfetch` for HTTP reads. For PowerShell-specific APIs, prefix with: powershell -NoProfile -Command '...'. This is your primary tool for local Windows commands. Always include error handling and use appropriate timeouts. Prefer targeted commands over full output. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended.";
+const WINDOWS_CMD_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command. Git Bash is not installed, so commands execute in cmd.exe. Use Windows syntax (dir, copy, del, type); POSIX utilities and pipelines may not be available. Quote URLs containing query parameters, especially `&` or `|`, with double quotes; unquoted URL operators are rejected before execution. Use `webfetch` for HTTP reads. For PowerShell-specific APIs, prefix with: powershell -NoProfile -Command '...'. This is your primary tool for local Windows commands. Always include error handling and use appropriate timeouts. Prefer targeted commands over full output. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended. A command that goes silent for a sustained stretch is moved to the background automatically (not killed): you receive a task id, the output it produces stays readable with the `bg` tool while it runs, and the session wakes on completion. Pass \"auto_background\": false to keep a command in the foreground.";
 
 /// Keep the leading `head` bytes and trailing `tail` bytes of `text`, with a
 /// marker naming exactly how much was removed in between.
@@ -247,7 +247,11 @@ fn truncate_middle(text: &str, head: usize, tail: usize) -> String {
 
 /// Default staleness (no stdout/stderr activity) before a foreground command is
 /// auto-detached. The process continues and its result remains available.
-const DEFAULT_AUTO_BACKGROUND_IDLE_MS: u64 = 30_000;
+/// Ninety seconds, not thirty: on a non-TTY child (Windows especially),
+/// `git clone` and a cold `cargo build` routinely go quiet for longer
+/// than 30 s while working normally, and detaching them exiles their
+/// output to the background flow the user did not ask for.
+const DEFAULT_AUTO_BACKGROUND_IDLE_MS: u64 = 90_000;
 /// Floor for the configurable idle window. Below this the heuristic fires often
 /// enough to be disruptive, and a command that prints once a minute would flap.
 const MIN_AUTO_BACKGROUND_IDLE_MS: u64 = 10_000;
@@ -349,6 +353,7 @@ async fn read_stream_capped_tracked<R>(
     reader: &mut R,
     cap: usize,
     activity: ActivityTracker,
+    live_sink: Option<Arc<std::sync::Mutex<String>>>,
 ) -> String
 where
     R: AsyncRead + Unpin,
@@ -361,9 +366,29 @@ where
             Ok(read) => {
                 activity.record();
                 let room = cap.saturating_sub(kept.len());
+                let mut kept_chunk: &[u8] = &[];
                 if room > 0 {
                     let take = room.min(read);
                     kept.extend_from_slice(&chunk[..take]);
+                    kept_chunk = &chunk[..take];
+                }
+                // Mirror what this stream kept into the shared live
+                // buffer, so a command adopted by the background manager
+                // can report the output produced so far while it runs
+                // instead of only after it exits.
+                if let Some(sink) = &live_sink
+                    && !kept_chunk.is_empty()
+                    && let Ok(mut sink) = sink.lock()
+                {
+                    let room = cap.saturating_sub(sink.len());
+                    if room > 0 {
+                        let text = String::from_utf8_lossy(kept_chunk);
+                        let mut end = room.min(text.len());
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        sink.push_str(&text[..end]);
+                    }
                 }
             }
             Err(_) => break,
@@ -392,7 +417,7 @@ fn auto_background_output(
          Status file: {}\n\n\
          The command is still running; do not rerun it unless you intentionally want a second copy.\n\
          {} Use `bg` with action=\"status\" and \
-         task_id=\"{}\" to check progress, or action=\"wait\" to block on completion.\n\
+         task_id=\"{}\" to check progress, action=\"output\" to read the output produced so far, or action=\"wait\" to block on completion.\n\
          Continue only independent work; wait for the result before any dependent action or final claim.\n\
          If it was silent because it is genuinely interactive, rerun it in the foreground with \
          \"auto_background\": false.",
@@ -1103,6 +1128,7 @@ mod utf8_truncation_tests {
     };
     use super::{BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
     use serde_json::json;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     /// Regression: a pipeline whose *first* stage failed reported success.
@@ -1508,34 +1534,29 @@ mod utf8_truncation_tests {
     /// measurement rather than only advancing it.
     #[test]
     fn activity_tracker_measures_silence_from_last_output() {
-        let tracker = ActivityTracker::new();
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(
-            tracker.idle() >= Duration::from_millis(20),
-            "a silent command accrues idle time"
-        );
-        tracker.record();
-        assert!(
-            tracker.idle() < Duration::from_millis(20),
-            "output must reset the idle clock"
-        );
+        let mut tracker = ActivityTracker::new();
+        tracker.origin -= Duration::from_secs(1);
         let clone = tracker.clone();
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(clone.idle() >= tracker.idle());
+        assert!(tracker.idle() >= Duration::from_secs(1));
+
+        let earliest_record = tracker.origin.elapsed().as_millis() as u64;
+        tracker.record();
+        let latest_record = tracker.origin.elapsed().as_millis() as u64;
+        let recorded = clone.last_activity_ms.load(Ordering::Relaxed);
+        assert!((earliest_record..=latest_record).contains(&recorded));
     }
 
     /// Both streams must feed the tracker: a command that only writes to stderr
     /// is still making progress and must not be detached.
     #[tokio::test]
     async fn tracked_reader_marks_activity_on_every_stream() {
-        let tracker = ActivityTracker::new();
-        std::thread::sleep(Duration::from_millis(25));
-        let before = tracker.idle();
+        let mut tracker = ActivityTracker::new();
+        tracker.origin -= Duration::from_secs(1);
         let mut reader = std::io::Cursor::new(b"partial progress\n".to_vec());
-        let captured = read_stream_capped_tracked(&mut reader, 1024, tracker.clone()).await;
+        let captured = read_stream_capped_tracked(&mut reader, 1024, tracker.clone(), None).await;
         assert_eq!(captured, "partial progress\n");
         assert!(
-            tracker.idle() < before,
+            tracker.last_activity_ms.load(Ordering::Relaxed) >= 1_000,
             "reader output must refresh activity"
         );
     }
@@ -2094,12 +2115,20 @@ impl BashTool {
         let awaiting_input = Arc::new(AtomicBool::new(false));
         let awaiting_input_for_work = Arc::clone(&awaiting_input);
         let activity_for_input = activity.clone();
+        // Live mirror of the command's captured output. The reader tasks
+        // append as bytes arrive; if the command is adopted by the
+        // background manager, the manager serves this buffer so
+        // `bg output`/`tail` show progress while the command still runs.
+        let live_output = Arc::new(std::sync::Mutex::new(String::new()));
+        let live_output_for_work = Arc::clone(&live_output);
 
         // Run the command (read stdout/stderr, service stdin, wait for exit) in a
         // dedicated task so that, if it exceeds the foreground timeout, we can hand
         // the still-running task off to the background manager instead of killing it.
         let mut work_handle: tokio::task::JoinHandle<Result<ToolOutput>> =
             tokio::spawn(async move {
+                let live_output_stdout = Arc::clone(&live_output_for_work);
+                let live_output_stderr = Arc::clone(&live_output_for_work);
                 let stdout_task = tokio::spawn(async move {
                     let mut buf = String::new();
                     if let Some(mut out) = stdout_handle {
@@ -2107,6 +2136,7 @@ impl BashTool {
                             &mut out,
                             MAX_CAPTURED_STREAM_BYTES,
                             activity_for_stdout,
+                            Some(live_output_stdout),
                         )
                         .await;
                     }
@@ -2120,6 +2150,7 @@ impl BashTool {
                             &mut err,
                             MAX_CAPTURED_STREAM_BYTES,
                             activity_for_stderr,
+                            Some(live_output_stderr),
                         )
                         .await;
                     }
@@ -2291,13 +2322,16 @@ impl BashTool {
         // background manager, which wakes this session on completion.
         let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
         let info = crate::background::global()
-            .adopt_with_options(
+            .adopt_with_live_output(
                 "bash",
                 Some(display_name.clone()),
                 &ctx.session_id,
-                params.notify,
-                automatic_background_wake(params.wake, ctx.execution_mode),
+                (
+                    params.notify,
+                    automatic_background_wake(params.wake, ctx.execution_mode),
+                ),
                 work_handle,
+                Some(live_output),
             )
             .await;
 
@@ -2333,7 +2367,7 @@ impl BashTool {
              Status file: {}\n\n\
              The command is still running; do not rerun it unless you intentionally want a second copy.\n\
              Use `bg` with action=\"wait\" and task_id=\"{}\" to wait for completion or the next progress checkpoint.\n\
-             Use `bg` with action=\"output\" and task_id=\"{}\" to inspect output.\n\
+             Use `bg` with action=\"output\" and task_id=\"{}\" to inspect the output produced so far while it runs.\n\
              If you expected it to finish quickly and it did not, the `timeout` parameter is in MILLISECONDS; pass a larger value or omit it.",
             timeout_ms as f64 / 1000.0,
             info.task_id,

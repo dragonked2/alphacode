@@ -966,6 +966,15 @@ mod tests {
         }
         .write();
 
+        // Keep the marker fresh even if the runner pauses before polling the
+        // handoff. This test checks the deadline for a live reload.
+        std::fs::File::options()
+            .write(true)
+            .open(reload_marker_path())
+            .expect("open reload marker")
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .expect("set reload marker modification time");
+
         let status =
             await_reload_handoff(&temp.path().join("missing.sock"), Duration::from_millis(50))
                 .await;

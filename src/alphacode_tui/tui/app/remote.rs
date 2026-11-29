@@ -1549,9 +1549,9 @@ fn detect_starved_queued_followup(app: &mut App) -> bool {
 /// event) always fires first. Never below 2 minutes.
 fn stall_timeout() -> Duration {
     const MIN_STALL_TIMEOUT: Duration = Duration::from_secs(2 * 60);
-    const GRACE: Duration = Duration::from_secs(30);
-    let provider_idle = crate::provider::max_stream_idle_timeout();
-    provider_idle.saturating_add(GRACE).max(MIN_STALL_TIMEOUT)
+    crate::alphacode_provider_core::transport::stream_event_watchdog_timeout()
+        .saturating_add(Duration::from_secs(30))
+        .max(MIN_STALL_TIMEOUT)
 }
 
 /// Human-readable stall duration for user-facing stall messages, e.g.
@@ -1984,7 +1984,7 @@ mod stall_guard_tests {
 
     #[test]
     fn stall_timeout_never_below_two_minutes() {
-        // Even with the default 180s provider idle timeout, the client stall
+        // Even with the default provider idle timeout, the client stall
         // guard must give the server-side timeout room to fire first.
         let timeout = stall_timeout();
         assert!(

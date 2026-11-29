@@ -594,6 +594,7 @@ impl BackgroundTaskManager {
             started_at_rfc3339,
             delivery_flags: delivery_flags_tx,
             handle,
+            live_output: None,
         };
 
         tasks.insert(task_id.clone(), running_task);
@@ -635,6 +636,26 @@ impl BackgroundTaskManager {
         notify: bool,
         wake: bool,
         handle: JoinHandle<Result<crate::alphacode_tool_types::ToolOutput>>,
+    ) -> BackgroundTaskInfo {
+        self.adopt_with_live_output(
+            tool_name,
+            display_name,
+            session_id,
+            (notify, wake),
+            handle,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn adopt_with_live_output(
+        &self,
+        tool_name: &str,
+        display_name: Option<String>,
+        session_id: &str,
+        (notify, wake): (bool, bool),
+        handle: JoinHandle<Result<crate::alphacode_tool_types::ToolOutput>>,
+        live_output: Option<Arc<std::sync::Mutex<String>>>,
     ) -> BackgroundTaskInfo {
         // Until registration owns the task, cancelling this future must abort
         // it rather than detach its raw JoinHandle. Acquire the registry before
@@ -840,6 +861,7 @@ impl BackgroundTaskManager {
             started_at_rfc3339: initial_status.started_at.clone(),
             delivery_flags: delivery_flags_tx,
             handle: wrapper_handle,
+            live_output,
         };
 
         tasks.insert(task_id.clone(), running_task);
@@ -912,8 +934,21 @@ impl BackgroundTaskManager {
         self.tasks.read().await.contains_key(task_id)
     }
 
-    /// Get full output of a task
+    /// Get full output of a task. For a still-running adopted task the
+    /// output file does not exist yet — it is written at completion —
+    /// so serve the producer's live mirror when it has content; the
+    /// file takes over once the task finishes and its entry is pruned.
     pub async fn output(&self, task_id: &str) -> Option<String> {
+        {
+            let tasks = self.tasks.read().await;
+            if let Some(task) = tasks.get(task_id)
+                && let Some(live) = &task.live_output
+                && let Ok(buffer) = live.lock()
+                && !buffer.is_empty()
+            {
+                return Some(buffer.clone());
+            }
+        }
         let output_path = self.output_path_for(task_id);
         fs::read_to_string(&output_path).await.ok()
     }

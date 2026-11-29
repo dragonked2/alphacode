@@ -43,6 +43,7 @@ import {
   type ScheduleResult,
 } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
+import { useDialogA11y } from '../../utils/useDialogA11y';
 
 interface SettingsModalProps {
   onClose: () => void;
@@ -51,6 +52,7 @@ interface SettingsModalProps {
 
 export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   const { lang, dir } = useTranslation();
+  const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
   const { theme, toggleTheme, fontSize, setFontSize, settingsSection, setSettingsSection } = useApp();
 
@@ -351,6 +353,11 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
       onClick={e => e.target === e.currentTarget && onClose()}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={lang === 'ar' ? 'الإعدادات' : 'Settings'}
+        tabIndex={-1}
         className="rounded-2xl w-full max-w-4xl max-h-[88vh] overflow-hidden flex flex-col shadow-2xl animate-scaleIn border"
         style={{
           background: 'var(--ac-bg-window)',
@@ -384,6 +391,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
           </div>
           <button
             onClick={onClose}
+            aria-label={lang === 'ar' ? 'إغلاق' : 'Close'}
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/10 transition-colors cursor-pointer"
           >
             <X size={16} />
@@ -1065,13 +1073,13 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   {usageData ? (
                     <div className="space-y-3">
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-                        <div className="p-2.5 rounded-lg bg-[#0A0D14] border border-white/5">
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
                           <div className="text-[10px] text-zinc-500">SESSION TOKENS</div>
                           <div className="text-sm font-bold text-zinc-100 mt-0.5">
                             {usageData.session.total_tokens.toLocaleString()}
                           </div>
                         </div>
-                        <div className="p-2.5 rounded-lg bg-[#0A0D14] border border-white/5">
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
                           <div className="text-[10px] text-zinc-500">SESSION COST</div>
                           <div className="text-sm font-bold text-emerald-400 mt-0.5">
                             {typeof usageData.session.estimated_cost_usd === 'number'
@@ -1079,13 +1087,13 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                               : '—'}
                           </div>
                         </div>
-                        <div className="p-2.5 rounded-lg bg-[#0A0D14] border border-white/5">
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
                           <div className="text-[10px] text-zinc-500">LIFETIME TOKENS</div>
                           <div className="text-sm font-bold text-zinc-100 mt-0.5">
                             {usageData.lifetime.total_tokens.toLocaleString()}
                           </div>
                         </div>
-                        <div className="p-2.5 rounded-lg bg-[#0A0D14] border border-white/5">
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
                           <div className="text-[10px] text-zinc-500">LIFETIME COST</div>
                           <div className="text-sm font-bold text-emerald-400 mt-0.5">
                             {typeof usageData.lifetime.estimated_cost_usd === 'number'
@@ -1098,7 +1106,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       {usageData.providers.length > 0 && (
                         <div className="space-y-2">
                           {usageData.providers.map((p, idx) => (
-                            <div key={idx} className="p-2.5 rounded-lg bg-[#0A0D14] border border-white/5 text-xs space-y-1.5">
+                            <div key={idx} className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs space-y-1.5">
                               <div className="flex items-center justify-between font-semibold">
                                 <span className="text-zinc-200">{p.provider_name}</span>
                                 {p.hard_limit_reached && (
@@ -1148,7 +1156,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                     <div className="space-y-3">
                       <div className="space-y-1.5">
                         {doctorData.checks.map((c, idx) => (
-                          <div key={idx} className="flex items-start justify-between gap-3 p-2 rounded-lg bg-[#0A0D14] border border-white/5 text-xs">
+                          <div key={idx} className="flex items-start justify-between gap-3 p-2 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs">
                             <span className="font-semibold text-zinc-200">{c.label}</span>
                             <div className="flex items-center gap-2 text-right">
                               <span className="font-mono text-zinc-400 text-[11px]">{c.detail}</span>
@@ -1276,7 +1284,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       <p className="text-xs text-zinc-500 italic">{isAr ? 'لا توجد ذكريات محفوظة.' : 'No memory entries stored.'}</p>
                     ) : (
                       memories.map(m => (
-                        <div key={m.id} className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[#0A0D14] border border-white/5 text-xs">
+                        <div key={m.id} className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs">
                           <div className="min-w-0">
                             <div className="flex items-center gap-2">
                               <span className="font-mono font-bold text-[#F1C86A]">{m.category}</span>
@@ -1325,7 +1333,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                         const jobId = String(item.id || idx);
                         const paused = Boolean(item.paused);
                         return (
-                          <div key={jobId} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[#0A0D14] border border-white/5 text-xs">
+                          <div key={jobId} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs">
                             <div className="min-w-0 font-mono">
                               <div className="text-zinc-200 font-semibold truncate">{String(item.prompt || item.name || jobId)}</div>
                               <div className="text-[10px] text-zinc-400">{String(item.cron || item.schedule || '')}</div>

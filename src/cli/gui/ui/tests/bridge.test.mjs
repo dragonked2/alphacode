@@ -70,3 +70,57 @@ test('sending during a disconnect ends the placeholder with an explanation', asy
   assert.equal(messages[2].isStreaming, false);
   assert.match(messages[2].content, /disconnected/);
 });
+
+test('workflow polling is opt-in and repeated snapshots emit once', async t => {
+  const bridge = await loadBridge('workflow');
+  t.after(() => bridge.stopPolling());
+  const workflow = [];
+  const requests = [];
+  bridge.onWorkflow(state => workflow.push(state));
+  bridge.ws = {
+    readyState: WebSocket.OPEN,
+    send: wire => requests.push(JSON.parse(wire)),
+  };
+
+  bridge.pollStatus();
+  assert.equal(requests[0].include_workflow, false);
+  const snapshot = {
+    workflow: {
+      available: true,
+      intention: '',
+      swarm: [{ session_id: 'worker-1', status: 'running' }],
+      swarm_plan: { items: [{ content: 'Check formatting', status: 'ready' }] },
+    },
+  };
+  bridge.handleBackendResponse({ ...snapshot, request_id: requests[0].request_id });
+  assert.equal(workflow.length, 0);
+
+  bridge.setWorkflowRequested(true);
+  assert.equal(requests[1].include_workflow, true);
+  bridge.handleBackendResponse({ ...snapshot, request_id: requests[1].request_id });
+  bridge.handleBackendResponse(snapshot);
+  assert.equal(workflow.length, 2);
+  assert.equal(workflow[1].agents[0].status, 'working');
+  assert.equal(workflow[1].plan, '• Check formatting (ready)');
+
+  bridge.setActiveSessionId('another-chat');
+  assert.deepEqual(workflow[2].agents, []);
+});
+
+test('identical status snapshots avoid republishing chat and model state', async t => {
+  const bridge = await loadBridge('deduplicate-status');
+  t.after(() => bridge.stopPolling());
+  const sessions = [];
+  const models = [];
+  bridge.onSessions(state => sessions.push(state));
+  bridge.onModelInfo(state => models.push(state));
+  const status = { sessions: [{ id: 'chat-1', title: 'Demo' }], model: 'local', models: ['local'] };
+  bridge.handleBackendResponse(status);
+  const sessionCount = sessions.length;
+  const modelCount = models.length;
+  bridge.handleBackendResponse(status);
+  assert.equal(sessions.length, sessionCount);
+  assert.equal(models.length, modelCount);
+  bridge.handleBackendResponse({ ...status, sessions: [{ id: 'chat-1', title: 'Renamed' }] });
+  assert.equal(sessions.length, sessionCount + 1);
+});

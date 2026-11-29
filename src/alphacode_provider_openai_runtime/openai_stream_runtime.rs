@@ -132,13 +132,11 @@ pub(super) async fn stream_response(
         }
     };
 
-    let response = crate::alphacode_provider_core::transport::send_with_initial_response_timeout(
-        builder.body(body),
-        idle_timeout,
-    )
-    .await
-    .context("Failed to send request to OpenAI API")
-    .map_err(OpenAIStreamFailure::Other)?;
+    let response =
+        crate::alphacode_provider_core::transport::send_stream_request(builder.body(body))
+            .await
+            .context("Failed to send request to OpenAI API")
+            .map_err(OpenAIStreamFailure::Other)?;
 
     let connect_ms = connect_start.elapsed().as_millis();
     crate::alphacode_base::logging::info(&format!(
@@ -258,7 +256,6 @@ pub(super) async fn stream_response(
 
     // Stream the response
     let mut stream = OpenAIResponsesStream::new(response.bytes_stream());
-    let mut saw_message_end = false;
 
     // Idle timeout between streamed events. Without this, a silently dead
     // connection (or a provider that never emits) would hang forever; with a
@@ -267,10 +264,10 @@ pub(super) async fn stream_response(
     // `[provider] stream_idle_timeout_secs` / `ALPHACODE_STREAM_IDLE_TIMEOUT_SECS`
     // (issue #434).
     use futures::StreamExt;
-    loop {
+    let saw_message_end = loop {
         let result = match tokio::time::timeout(idle_timeout, stream.next()).await {
             Ok(Some(result)) => result,
-            Ok(None) => break, // stream ended normally
+            Ok(None) => break false,
             Err(_) => {
                 log_openai_stream_lifecycle(
                     crate::alphacode_base::logging::LogLevel::Warn,
@@ -292,9 +289,7 @@ pub(super) async fn stream_response(
         };
         match result {
             Ok(event) => {
-                if matches!(event, StreamEvent::MessageEnd { .. }) {
-                    saw_message_end = true;
-                }
+                let ended = matches!(event, StreamEvent::MessageEnd { .. });
                 if let StreamEvent::Error { message, .. } = &event {
                     if let Some(model_name) = request.get("model").and_then(|m| m.as_str()) {
                         maybe_record_runtime_model_unavailable_from_stream_error(
@@ -336,6 +331,9 @@ pub(super) async fn stream_response(
                     );
                     return Ok(());
                 }
+                if ended {
+                    break true;
+                }
             }
             Err(e) => {
                 log_openai_stream_lifecycle(
@@ -350,13 +348,10 @@ pub(super) async fn stream_response(
                         ),
                     ],
                 );
-                return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
-                    "Stream error: {}",
-                    e
-                )));
+                return Err(OpenAIStreamFailure::Other(e));
             }
         }
-    }
+    };
 
     if !saw_message_end {
         log_openai_stream_lifecycle(
@@ -371,7 +366,7 @@ pub(super) async fn stream_response(
             ],
         );
         return Err(OpenAIStreamFailure::Other(anyhow::anyhow!(
-            "OpenAI HTTPS stream ended before message completion marker"
+            crate::alphacode_provider_core::turn_stream::INCOMPLETE_STREAM
         )));
     }
 

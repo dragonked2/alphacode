@@ -930,6 +930,19 @@ pub(crate) fn agent_facing_error(tool_name: &str, error: &anyhow::Error) -> Stri
                 None
             }
         }
+        "bg" => {
+            if base.contains("Unknown action") {
+                Some(
+                    "The action value was not recognized. Send exactly one of the listed actions as a plain string with no extra characters, e.g. {\"action\": \"wait\", \"task_id\": \"...\"}.",
+                )
+            } else if base.contains("Missing task_id") {
+                Some(
+                    "Provide the task_id from the background handoff message, or use latest=true to act on the most recent task.",
+                )
+            } else {
+                None
+            }
+        }
         "webfetch" | "websearch" | "scrapling" => {
             if base.contains("missing field") {
                 Some(
@@ -1844,6 +1857,14 @@ impl Registry {
             ));
         }
         schema_preflight::normalize_scalar_arguments(&parameter_schema, &mut input);
+        let recovered_enum_fields =
+            schema_preflight::normalize_enum_arguments(&parameter_schema, &mut input);
+        if recovered_enum_fields > 0 {
+            crate::logging::info(&format!(
+                "Recovered {recovered_enum_fields} corrupted enum argument(s) for tool '{resolved_name}' [session {}]",
+                ctx.session_id
+            ));
+        }
 
         // Validate the same canonical payload the native parser accepts.
         // Otherwise preflight rejects recoverable todo forms before normalization.

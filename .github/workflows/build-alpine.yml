@@ -15,9 +15,8 @@ name: build-alpine
 # evdev, wl-clipboard-rs, resvg, image — is pure Rust, so no cmake/go/perl
 # toolchain is needed here.
 #
-# Artifacts: alphacode-linux-musl-{aarch64,x86_64}.tar.gz (+ .sha256). Tag pushes also
-# attach the files to the release next to the glibc ones; the names never
-# collide with release.yml's alphacode-linux-{arm64,x86_64}.tar.gz.
+# Manual runs and release tags produce Alpine archives with checksums. Tagged
+# runs also attach them to the release alongside the glibc archives.
 
 on:
   # Prime default-branch caches when the dependency/build configuration changes;
@@ -59,7 +58,7 @@ jobs:
             os: ubuntu-22.04
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -93,7 +92,7 @@ jobs:
       # links and runs there. Only the toolchain the release.yml build needs
       # on top: build-base, pkgconf, libxkbcommon-dev.
       - name: Cache Alpine Cargo dependencies and artifacts
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             .alpine-cargo/registry
@@ -105,7 +104,7 @@ jobs:
             alpine-3.22-${{ matrix.triple }}-1.94.1-
 
       - name: Setup Node.js for GUI frontend build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -185,6 +184,7 @@ jobs:
             readelf -d /src/target/release/alphacode | grep NEEDED || true
 
       - name: Archive + checksum
+        if: github.event_name != 'push' || github.ref_type == 'tag'
         shell: bash
         run: |
           tar -czf "$ARCHIVE.tar.gz" -C target/release alphacode
@@ -194,7 +194,8 @@ jobs:
           ARCHIVE: ${{ matrix.archive }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || github.ref_type == 'tag'
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: |
@@ -204,7 +205,7 @@ jobs:
 
       - name: Attach to release (tag builds only)
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           files: |

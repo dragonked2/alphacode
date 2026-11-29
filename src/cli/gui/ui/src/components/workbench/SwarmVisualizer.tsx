@@ -45,6 +45,7 @@ interface SwarmVisualizerProps {
   className?: string;
   title?: string;
   workflow?: WorkflowState;
+  connected?: boolean;
   agents?: SwarmAgent[];
   messages?: SwarmBoardMessage[];
   onPostMessage?: (text: string) => void;
@@ -134,8 +135,9 @@ function renderBoardText(text: string) {
 
 export function SwarmVisualizer({
   className,
-  title = 'AlphaCode Multi-Agent Swarm',
+  title = 'Swarm activity',
   workflow,
+  connected = false,
   agents: propAgents,
   messages: propMessages,
   onPostMessage,
@@ -213,47 +215,50 @@ export function SwarmVisualizer({
         );
       case 'killed':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-zinc-800 text-zinc-400 border border-white/5">
-            <Skull className="w-3 h-3 text-zinc-500" />
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-zinc-800 text-[var(--ac-text-muted)] border border-[var(--ac-border-subtle)]">
+            <Skull className="w-3 h-3 text-[var(--ac-text-dim)]" />
             {isAr ? 'متوقف' : 'Stopped'}
           </span>
         );
     }
   };
 
+  const waiting = workflow?.available === undefined;
+  const unavailable = !connected || workflow?.available === false;
   const hasAnySwarmState = agents.length > 0 || messages.length > 0 || todos.length > 0 || Boolean(planText);
 
   return (
     <div
       className={cn(
-        'flex flex-col bg-[#0A0D14] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl',
+        'flex flex-col bg-[var(--ac-bg-canvas)] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl',
         className,
       )}
       dir={dir}
     >
       {/* Top Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-[#121620] border-b border-[var(--ac-border)] shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
         <div className="flex items-center gap-3">
           <div className="p-2 rounded-xl bg-gradient-to-br from-[#F1C86A]/20 to-[#393124] border border-[#F1C86A]/30 text-[#F1C86A]">
             <Users className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-base font-bold text-white tracking-tight flex items-center gap-2">
+            <h2 className="text-base font-bold text-[var(--ac-text)] tracking-tight flex items-center gap-2">
               <span>{isAr ? 'منسق سرب الوكلاء المتعددين' : title}</span>
               <span
                 className={cn(
                   'text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded border',
                   agents.length > 0
                     ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                    : 'bg-white/5 text-zinc-400 border-white/10',
+                    : 'bg-[var(--ac-control)] text-[var(--ac-text-muted)] border-[var(--ac-border)]',
                 )}
               >
-                {workflow?.available === false
+                {unavailable
                   ? (isAr ? 'غير متاح' : 'Unavailable')
-                  : agents.length > 0 ? (isAr ? 'نشط' : 'Live') : (isAr ? 'خامل' : 'Idle')}
+                  : waiting ? (isAr ? 'جارٍ التحميل' : 'Loading')
+                  : agents.some(agent => agent.state === 'working') ? (isAr ? 'نشط' : 'Running') : (isAr ? 'خامل' : 'Idle')}
               </span>
             </h2>
-            <p className="text-xs text-zinc-400">
+            <p className="text-xs text-[var(--ac-text-muted)]">
               {isAr
                 ? `متصل بحالة سير العمل الحية • ${agents.length} وكيل • ${todos.length} مهمة`
                 : `Live backend workflow state • ${agents.length} agents • ${todos.length} todos`}
@@ -263,11 +268,11 @@ export function SwarmVisualizer({
 
         {/* Swarm Quick Stats */}
         <div className="flex items-center gap-2 text-xs font-mono">
-          <span className="px-2.5 py-1 rounded-lg bg-[#181D29] border border-white/10 text-zinc-300 flex items-center gap-1.5">
+          <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5">
             <Cpu className="w-3.5 h-3.5 text-[#F1C86A]" />
             <span>{isAr ? 'النشطون:' : 'Active:'} {agents.filter(a => a.state === 'working').length}</span>
           </span>
-          <span className="px-2.5 py-1 rounded-lg bg-[#181D29] border border-white/10 text-zinc-300 flex items-center gap-1.5">
+          <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5">
             <MessageSquare className="w-3.5 h-3.5 text-sky-400" />
             <span>{messages.length} {isAr ? 'رسائل' : 'msgs'}</span>
           </span>
@@ -281,14 +286,15 @@ export function SwarmVisualizer({
             <Users className="w-8 h-8 text-[#F1C86A]" />
           </div>
           <h3 className="text-base font-bold text-white mb-1">
-            {workflow?.available === false
+            {unavailable
               ? (isAr ? 'بيانات العمل غير متاحة' : 'Workflow data unavailable')
-              : (isAr ? 'لا يوجد سرب وكلاء نشط حالياً' : 'No active swarm session')}
+              : waiting ? (isAr ? 'جارٍ تحميل النشاط' : 'Loading workflow activity')
+              : (isAr ? 'لا يوجد سرب وكلاء نشط حالياً' : 'No active swarm in this chat')}
           </h3>
-          <p className="text-xs text-zinc-400 max-w-md mb-5 leading-relaxed">
+          <p className="text-xs text-[var(--ac-text-muted)] max-w-md mb-5 leading-relaxed">
             {isAr
               ? 'ابدأ تنفيذ `/swarm` في المحادثة أو أدخل مهمة أدناه لإطلاق وكلاء متعاونين على مساحة العمل النشطة.'
-              : (workflow?.detail || 'No agent activity has been reported for this chat.')}
+              : (workflow?.detail || (connected ? 'Agent progress appears here for the selected live chat.' : 'Reconnect to AlphaCode to see live workflow activity.'))}
           </p>
 
           <div className="flex items-center gap-2 w-full max-w-lg">
@@ -298,7 +304,7 @@ export function SwarmVisualizer({
               onChange={e => setSwarmTaskInput(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && handleStartSwarm()}
               placeholder={isAr ? 'مثال: راجع الأمان وأصلح الاختبارات عبر السرب…' : 'e.g. Audit security and fix failing tests across modules…'}
-              className="flex-1 bg-[#181D29] border border-white/10 rounded-xl px-3.5 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
+              className="flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-xl px-3.5 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
             />
             <button
               onClick={handleStartSwarm}
@@ -314,9 +320,9 @@ export function SwarmVisualizer({
         <div className="flex-1 flex flex-col overflow-hidden">
           {/* Roster Cards Grid */}
           {agents.length > 0 && (
-            <div className="p-4 bg-[#0E121A] border-b border-[var(--ac-border)] shrink-0">
+            <div className="p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
               <div className="flex items-center justify-between mb-2.5">
-                <h3 className="text-xs font-bold text-zinc-300 uppercase tracking-wider flex items-center gap-1.5">
+                <h3 className="text-xs font-bold text-[var(--ac-text)] uppercase tracking-wider flex items-center gap-1.5">
                   <Bot className="w-3.5 h-3.5 text-[#F1C86A]" />
                   {isAr ? 'الوكلاء النشطون' : 'Active Swarm Roster'}
                 </h3>
@@ -340,8 +346,8 @@ export function SwarmVisualizer({
                       className={cn(
                         'p-3 rounded-xl border transition-all cursor-pointer flex flex-col justify-between group relative overflow-hidden',
                         isSelected
-                          ? 'bg-[#1A202F] border-[#F1C86A] shadow-lg shadow-[#F1C86A]/10'
-                          : 'bg-[#121622] border-white/5 hover:border-white/15 hover:bg-[#161C2A]',
+                          ? 'bg-[var(--ac-control-hover)] border-[#F1C86A] shadow-lg shadow-[#F1C86A]/10'
+                          : 'bg-[var(--ac-bg-code)] border-[var(--ac-border-subtle)] hover:border-white/15 hover:bg-[var(--ac-control-hover)]',
                       )}
                     >
                       <div>
@@ -362,18 +368,18 @@ export function SwarmVisualizer({
                           {getAgentStateBadge(agent.state)}
                         </div>
 
-                        <div className="text-[11px] text-zinc-400 font-medium mb-1 line-clamp-1">
+                        <div className="text-[11px] text-[var(--ac-text-muted)] font-medium mb-1 line-clamp-1">
                           {agent.role}
                         </div>
                         {agent.brief && (
-                          <p className="text-[10px] text-zinc-500 leading-normal line-clamp-2 mb-2 font-mono">
+                          <p className="text-[10px] text-[var(--ac-text-dim)] leading-normal line-clamp-2 mb-2 font-mono">
                             {agent.brief}
                           </p>
                         )}
                       </div>
 
-                      <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 pt-2 border-t border-white/5">
-                        <span className="text-zinc-500 truncate max-w-[140px]">
+                      <div className="flex items-center justify-between text-[10px] font-mono text-[var(--ac-text-muted)] pt-2 border-t border-[var(--ac-border-subtle)]">
+                        <span className="text-[var(--ac-text-dim)] truncate max-w-[140px]">
                           {agent.model || 'session'}
                         </span>
                         {agent.tasksCompleted !== undefined && agent.totalTasks !== undefined && (
@@ -391,26 +397,26 @@ export function SwarmVisualizer({
 
           {/* Plan & Todos strip when present */}
           {(planText || todos.length > 0) && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-4 bg-[#0C1018] border-b border-[var(--ac-border)] shrink-0 max-h-48 overflow-y-auto">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0 max-h-48 overflow-y-auto">
               {planText && (
-                <div className="p-3 rounded-xl bg-[#121622] border border-white/5 space-y-1.5">
+                <div className="p-3 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] space-y-1.5">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-[#F1C86A]">
                     <Compass className="w-3.5 h-3.5" />
                     <span>{isAr ? 'خطة التنفيذ الحالية' : 'Active Workflow Plan'}</span>
                   </div>
-                  <pre className="text-[11px] text-zinc-300 whitespace-pre-wrap font-mono leading-relaxed">
+                  <pre className="text-[11px] text-[var(--ac-text)] whitespace-pre-wrap font-mono leading-relaxed">
                     {planText}
                   </pre>
                 </div>
               )}
               {todos.length > 0 && (
-                <div className="p-3 rounded-xl bg-[#121622] border border-white/5 space-y-1.5">
+                <div className="p-3 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-bold text-emerald-300">
                     <span className="flex items-center gap-1.5">
                       <ListChecks className="w-3.5 h-3.5" />
                       {isAr ? 'المهام' : 'Workflow Todos'}
                     </span>
-                    <span className="font-mono text-[11px] text-zinc-400">
+                    <span className="font-mono text-[11px] text-[var(--ac-text-muted)]">
                       {todos.filter(t => t.done).length}/{todos.length}
                     </span>
                   </div>
@@ -422,7 +428,7 @@ export function SwarmVisualizer({
                         ) : (
                           <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                         )}
-                        <span className={cn(t.done ? 'line-through text-zinc-500' : 'text-zinc-200')}>
+                        <span className={cn(t.done ? 'line-through text-[var(--ac-text-dim)]' : 'text-[var(--ac-text)]')}>
                           {t.title}
                         </span>
                       </div>
@@ -434,30 +440,30 @@ export function SwarmVisualizer({
           )}
 
           {/* Live Swarm Board Message Stream */}
-          <div className="flex-1 flex flex-col min-h-[200px] bg-[#0A0D14] overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-2 bg-[#121620] border-b border-white/5 text-xs text-zinc-400 shrink-0">
+          <div className="flex-1 flex flex-col min-h-[200px] bg-[var(--ac-bg-canvas)] overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-2 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border-subtle)] text-xs text-[var(--ac-text-muted)] shrink-0">
               <div className="flex items-center gap-2">
                 <Hash className="w-3.5 h-3.5 text-[#F1C86A]" />
-                <span className="font-semibold text-zinc-200">
+                <span className="font-semibold text-[var(--ac-text)]">
                   {isAr ? 'سجل رسائل السرب' : 'Swarm Activity & Messages'}
                 </span>
                 {activeFilterAgent && (
-                  <span className="text-zinc-400 font-mono text-[11px]">
+                  <span className="text-[var(--ac-text-muted)] font-mono text-[11px]">
                     (filtered: @{activeFilterAgent})
                   </span>
                 )}
               </div>
-              <span className="text-[11px] font-mono text-zinc-500">
+              <span className="text-[11px] font-mono text-[var(--ac-text-dim)]">
                 {filteredMessages.length} {isAr ? 'رسالة' : 'messages'}
               </span>
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3 font-mono text-xs">
               {filteredMessages.length === 0 ? (
-                <div className="text-center py-8 text-zinc-500 text-xs font-sans">
+                <div className="text-center py-8 text-[var(--ac-text-dim)] text-xs font-sans">
                   {isAr
                     ? 'لا توجد رسائل مسجلة بعد. استخدم الحقل أدناه لإرسال توجيه للسرب.'
-                    : 'No swarm board messages recorded yet. Post an instruction below to dispatch to the active session.'}
+                    : 'No board messages are available for this chat.'}
                 </div>
               ) : (
                 filteredMessages.map(msg => {
@@ -466,7 +472,7 @@ export function SwarmVisualizer({
                   return (
                     <div
                       key={msg.seq}
-                      className="flex items-start gap-3 p-3 rounded-xl bg-[#121622] border border-white/5 hover:border-white/10 transition-colors"
+                      className="flex items-start gap-3 p-3 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)] transition-colors"
                     >
                       <div
                         className={cn(
@@ -480,18 +486,18 @@ export function SwarmVisualizer({
                         <div className="flex items-center justify-between gap-2 mb-1">
                           <div className="flex items-center gap-2">
                             <span className="font-bold text-white font-mono text-xs">@{msg.agent}</span>
-                            <span className="text-[10px] text-zinc-500">
+                            <span className="text-[10px] text-[var(--ac-text-dim)]">
                               {author?.role || 'Agent'}
                             </span>
                           </div>
-                          <div className="flex items-center gap-2 text-[10px] text-zinc-500">
+                          <div className="flex items-center gap-2 text-[10px] text-[var(--ac-text-dim)]">
                             <span>{formatTime(msg.timestamp)}</span>
-                            <span className="px-1.5 py-0.2 rounded bg-white/5 border border-white/5 text-zinc-400">
+                            <span className="px-1.5 py-0.2 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text-muted)]">
                               #{msg.seq}
                             </span>
                           </div>
                         </div>
-                        <div className="text-xs text-zinc-300 leading-relaxed break-words font-sans whitespace-pre-wrap">
+                        <div className="text-xs text-[var(--ac-text)] leading-relaxed break-words font-sans whitespace-pre-wrap">
                           {renderBoardText(msg.text)}
                         </div>
                       </div>
@@ -502,7 +508,7 @@ export function SwarmVisualizer({
             </div>
 
             {/* Post Message Input Bar */}
-            <div className="p-3 bg-[#0E121A] border-t border-[var(--ac-border)] flex items-center gap-2 shrink-0">
+            <div className="p-3 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] flex items-center gap-2 shrink-0">
               <input
                 type="text"
                 value={boardInput}
@@ -511,9 +517,9 @@ export function SwarmVisualizer({
                 placeholder={
                   isAr
                     ? "أرسل توجيهاً أو أمراً للجلسة/السرب (مثال: '/swarm status' أو '@agent ...')"
-                    : "Send instruction or command to active swarm/session (e.g. '/swarm status')"
+                    : 'Send a message to the selected chat'
                 }
-                className="flex-1 bg-[#181D29] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
+                className="flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
               />
               <button
                 onClick={handleSend}

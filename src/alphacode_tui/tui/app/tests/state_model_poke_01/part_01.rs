@@ -1104,7 +1104,7 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
     );
     let diagram_bottom = diagram.y + diagram.height;
     assert!(messages.y >= diagram_bottom, "transcript overlaps diagram");
-    let expected_banner_rows = 3;
+    let expected_banner_rows = crate::alphacode_brand::WORDMARK_BLOCK.len() as u16 + 3;
     assert_eq!(
         messages.y - diagram_bottom,
         expected_banner_rows,

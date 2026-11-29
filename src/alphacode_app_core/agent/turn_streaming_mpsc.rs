@@ -508,6 +508,7 @@ impl Agent {
             let mut usage_cache_read: Option<u64> = None;
             let mut usage_cache_creation: Option<u64> = None;
             let mut saw_message_end = false;
+            let mut native_tool_started = false;
             let mut stop_reason: Option<String> = None;
             let mut sdk_tool_results: std::collections::HashMap<String, (String, bool)> =
                 std::collections::HashMap::new();
@@ -532,11 +533,9 @@ impl Agent {
             let mut retry_after_compaction = false;
             let mut retry_after_provider_error = false;
             let mut keepalive = stream_keepalive_ticker();
-            // Dead-stream detection: track when the last real stream event
-            // arrived. If the keepalive fires and the stream has been silent
-            // for >120s, the stream is considered hung (TCP half-open etc.).
+            let dead_stream_timeout =
+                crate::alphacode_provider_core::transport::stream_event_watchdog_timeout();
             let mut last_stream_event = Instant::now();
-            const DEAD_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
             loop {
                 let next_event = std::pin::pin!(stream.next());
                 let event = tokio::select! {
@@ -558,30 +557,15 @@ impl Agent {
                         break;
                     }
                     _ = keepalive.tick() => {
-                        // Dead-stream guard: if no real stream event arrived
-                        // within the timeout, the stream is hung.
-                        if last_stream_event.elapsed() > DEAD_STREAM_TIMEOUT {
-                            log_agent_provider_stream_lifecycle(
-                                logging::LogLevel::Error,
-                                self,
-                                "stream_dead_timeout",
-                                api_start,
-                                vec![
-                                    ("mode", "mpsc".to_string()),
-                                    (
-                                        "silence_secs",
-                                        last_stream_event.elapsed().as_secs().to_string(),
-                                    ),
-                                ],
-                            );
-                            logging::error(&format!(
-                                "Provider stream hung: no events for {}s (dead stream timeout)",
+                        if last_stream_event.elapsed() > dead_stream_timeout {
+                            Some(Err(anyhow::anyhow!(
+                                "Provider stream event timeout after {} seconds",
                                 last_stream_event.elapsed().as_secs()
-                            ));
-                            break;
+                            )))
+                        } else {
+                            send_stream_keepalive_mpsc(&event_tx);
+                            continue;
                         }
-                        send_stream_keepalive_mpsc(&event_tx);
-                        continue;
                     }
                     event = next_event => event,
                 };
@@ -620,6 +604,7 @@ impl Agent {
                         let err_str =
                             super::response_recovery::provider_error_text_for_recovery(&e);
                         if !provider_manages_tools
+                            && !native_tool_started
                             && self.try_auto_compact_after_context_limit(&err_str)
                         {
                             log_agent_provider_stream_lifecycle(
@@ -678,6 +663,7 @@ impl Agent {
                             );
                         }
                         if !provider_manages_tools
+                            && !native_tool_started
                             && text_content.is_empty()
                             && reasoning_content.is_empty()
                             && tool_calls.is_empty()
@@ -686,6 +672,11 @@ impl Agent {
                                 &mut provider_error_continuations,
                             )?
                         {
+                            let _ = event_tx.send(ServerEvent::StatusDetail {
+                                detail: format!(
+                                    "Provider request interrupted. Continuing from saved context in {delay}s (attempt {provider_error_continuations})."
+                                ),
+                            });
                             if delay > 0 {
                                 logging::info(&format!(
                                     "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
@@ -1077,6 +1068,7 @@ impl Agent {
                         tool_name,
                         input,
                     } => {
+                        native_tool_started = true;
                         // Execute native tool and send result back to SDK bridge
                         let native_result = self
                             .execute_native_goal_tool(request_id, tool_name, input)
@@ -1094,6 +1086,7 @@ impl Agent {
                         retry_after_secs,
                     } => {
                         if !provider_manages_tools
+                            && !native_tool_started
                             && self.try_auto_compact_after_context_limit(&message)
                         {
                             log_agent_provider_stream_lifecycle(
@@ -1159,6 +1152,7 @@ impl Agent {
                             );
                         }
                         if !provider_manages_tools
+                            && !native_tool_started
                             && text_content.is_empty()
                             && reasoning_content.is_empty()
                             && tool_calls.is_empty()
@@ -1167,6 +1161,11 @@ impl Agent {
                                 &mut provider_error_continuations,
                             )?
                         {
+                            let _ = event_tx.send(ServerEvent::StatusDetail {
+                                detail: format!(
+                                    "Provider request interrupted. Continuing from saved context in {delay}s (attempt {provider_error_continuations})."
+                                ),
+                            });
                             if delay > 0 {
                                 logging::info(&format!(
                                     "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
@@ -2265,21 +2264,40 @@ mod tests {
     #[derive(Clone)]
     struct FailOnceProvider {
         calls: Arc<AtomicUsize>,
+        partial_text: Option<&'static str>,
     }
 
     #[async_trait::async_trait]
     impl crate::alphacode_app_core::provider::Provider for FailOnceProvider {
         async fn complete(
             &self,
-            _messages: &[Message],
+            messages: &[Message],
             _tools: &[ToolDefinition],
             _system: &str,
             _resume_session_id: Option<&str>,
         ) -> anyhow::Result<crate::alphacode_app_core::provider::EventStream> {
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(partial) = self.partial_text {
+                    return Ok(Box::pin(tokio_stream::iter([
+                        Ok(StreamEvent::TextDelta(partial.to_owned())),
+                        Err(anyhow::anyhow!(
+                            "connection reset by peer\n\"retry_after_seconds\":1"
+                        )),
+                    ])));
+                }
                 anyhow::bail!("status: 503 service unavailable\nRetry-After: 0");
             }
 
+            if let Some(partial) = self.partial_text {
+                assert_eq!(
+                    messages
+                        .iter()
+                        .flat_map(|message| &message.content)
+                        .filter(|block| matches!(block, ContentBlock::Text { text, .. } if text == partial))
+                        .count(),
+                    1,
+                );
+            }
             Ok(Box::pin(tokio_stream::iter([
                 Ok(StreamEvent::TextDelta("Recovered".to_string())),
                 Ok(StreamEvent::MessageEnd {
@@ -2305,6 +2323,7 @@ mod tests {
     fn ordinary_provider_rate_limit_stops_after_one_recovery() {
         let provider = Arc::new(FailOnceProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: None,
         });
         let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
         let mut attempts = 0;
@@ -2334,6 +2353,7 @@ mod tests {
         let _restore_home = RestoreAlphacodeHome(previous_home);
         let provider = Arc::new(FailOnceProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: None,
         });
         let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
         agent.add_message(Role::User, Message::user("Summarize the result").content);
@@ -2374,6 +2394,7 @@ mod tests {
     fn exhausted_transport_does_not_restart_the_retry_budget() {
         let provider = Arc::new(FailOnceProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: None,
         });
         let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
         let error = crate::alphacode_provider_core::retry::stream_retry_limit_reached(
@@ -2396,6 +2417,7 @@ mod tests {
     fn long_provider_retry_after_is_not_retried_early() {
         let provider = Arc::new(FailOnceProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: None,
         });
         let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
         let mut attempts = 0;
@@ -2458,13 +2480,13 @@ mod tests {
         let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
         let error = "Alphax Free request failed (status: 429 Too Many Requests).\nAlphax Free is rate limited.";
         let mut attempts = 0;
-        for retry in 1..=Agent::MAX_FREE_ROUTE_RATE_LIMIT_RETRIES {
-            assert!(
+        let short_wait = format!("{error}\n\"retry_after_seconds\":22");
+        for retry in 1..=20 {
+            assert_eq!(
                 agent
-                    .maybe_continue_after_provider_error(error, &mut attempts)
-                    .unwrap()
-                    .is_some(),
-                "free-route retry {retry} should stay within the owner-raised budget"
+                    .maybe_continue_after_provider_error(&short_wait, &mut attempts)
+                    .unwrap(),
+                Some(22)
             );
             assert_eq!(attempts, retry);
         }
@@ -2472,16 +2494,25 @@ mod tests {
             agent
                 .maybe_continue_after_provider_error(error, &mut attempts)
                 .unwrap(),
-            None,
-            "the turn stops once the free-route rate-limit budget is exhausted"
+            None
         );
-        assert_eq!(attempts, Agent::MAX_FREE_ROUTE_RATE_LIMIT_RETRIES);
+        assert_eq!(attempts, 20);
+        attempts = 0;
+        let long_wait = format!("{error}\n\"retry_after_seconds\":3208");
+        assert_eq!(
+            agent
+                .maybe_continue_after_provider_error(&long_wait, &mut attempts)
+                .unwrap(),
+            None
+        );
+        assert_eq!(attempts, 0);
     }
 
     #[test]
     fn non_free_provider_keeps_single_rate_limit_retry() {
         let provider = Arc::new(FailOnceProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: None,
         });
         let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
         let error = "status: 429 Too Many Requests";
@@ -2501,7 +2532,7 @@ mod tests {
             None,
             "a non-free provider stops after one rate-limit retry"
         );
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, 1);
     }
 
     struct RestoreAlphacodeHome(Option<std::ffi::OsString>);
@@ -2517,6 +2548,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connection_reset_preserves_partial_output_for_continuation() {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp_home = tempfile::tempdir().unwrap();
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+        let _restore_home = RestoreAlphacodeHome(previous_home);
+
+        let provider = Arc::new(FailOnceProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: Some("The first paragraph arrived."),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            crate::alphacode_app_core::tool::Registry::empty(),
+        );
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            agent.run_once_streaming_mpsc("Write a short note", Vec::new(), None, event_tx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        let mut saw_retry_status = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if let ServerEvent::StatusDetail { detail } = event {
+                saw_retry_status |= detail.contains("Continuing from saved context");
+            }
+        }
+        assert!(saw_retry_status);
+    }
+
+    #[tokio::test]
     async fn transient_request_error_restarts_the_outer_turn() {
         let _env_lock = crate::storage::lock_test_env();
         let temp_home = tempfile::tempdir().expect("temporary AlphaCode home");
@@ -2526,6 +2592,7 @@ mod tests {
 
         let provider = Arc::new(FailOnceProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: None,
         });
         let mut agent = Agent::new(
             provider.clone(),
@@ -2752,6 +2819,7 @@ What would you like to work on today?";
         let _restore_home = RestoreAlphacodeHome(previous_home);
         let provider = Arc::new(FailOnceProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            partial_text: None,
         });
         let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
         let mut call = tool_call("bash", json!({"command": "verify"}));

@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
+import { useDialogA11y } from '../../utils/useDialogA11y';
 import { Search, File, FileCode, FileJson, FileText, FileType, X, CornerDownLeft } from 'lucide-react';
 import { cn } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
@@ -13,11 +14,11 @@ interface QuickOpenModalProps {
 export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
+  const dialogRef = useDialogA11y(onClose);
 
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<string[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -25,7 +26,6 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
       setQuery('');
       setSelectedIndex(0);
       bridge.fetchFiles().then(setFiles);
-      setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [isOpen]);
 
@@ -62,9 +62,6 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
         onOpenFile(filtered[selectedIndex]);
         onClose();
       }
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
     }
   };
 
@@ -78,12 +75,11 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
       }}
       dir={dir}
     >
-      <div className="w-full max-w-2xl bg-[#0F131D] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleIn">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="w-full max-w-2xl bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleIn">
         {/* Search Input Bar */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[#141926]">
+        <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[var(--ac-bg-code)]">
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
           <input
-            ref={inputRef}
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}

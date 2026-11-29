@@ -191,6 +191,25 @@ pub fn push_error_with_hint(message: impl Into<String>, hint: impl Into<String>)
     push(Severity::Error, message, Some(hint.into()));
 }
 
+/// How long a diagnostics-carrying error toast stays up. The transcript
+/// keeps only a one-line summary of a failure, so a toast holding the
+/// full error is the only in-session copy of the cause; expiring it
+/// after the default seconds destroys the evidence before the user can
+/// read it. It still dismisses with Esc and never expires while
+/// expanded, like every toast.
+pub const DIAGNOSTIC_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Push an error toast whose hint carries full diagnostics (e.g. the
+/// complete provider error behind a one-line transcript summary).
+pub fn push_error_with_diagnostics(message: impl Into<String>, hint: impl Into<String>) {
+    push_with_ttl(
+        Severity::Error,
+        message.into(),
+        Some(hint.into()),
+        DIAGNOSTIC_TTL,
+    );
+}
+
 /// Push an error toast with a recovery suggestion (e.g. "Did you mean /login?").
 pub fn push_error_with_recovery(message: impl Into<String>, recovery: impl Into<String>) {
     push_with_recovery(Severity::Error, message, Some(recovery.into()));

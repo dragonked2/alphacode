@@ -78,7 +78,7 @@ jobs:
     name: build, sign (test certificate), verify
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # build.rs embeds the git hash in the version string.
           fetch-depth: 0
@@ -91,7 +91,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Cache cargo
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -123,7 +123,7 @@ jobs:
           esac
 
       - name: Setup Node.js for GUI frontend build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -231,7 +231,7 @@ jobs:
       # guidance means by "GitHub requires you to put it in a zip file".
       - name: Upload unsigned binaries for signing
         id: rehearsal-upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rehearsal-unsigned-alphacode-windows-x86_64
           path: |
@@ -326,7 +326,7 @@ jobs:
           Write-Host "Signed archive verified."
 
       - name: Upload the signed rehearsal archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rehearsal-signed-alphacode-windows-x86_64
           # Wildcard: the connector names the zip after the artifact name, not

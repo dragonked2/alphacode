@@ -290,7 +290,8 @@ pub(super) async fn run_stream_with_retries(
     let mut next_retry_delay = None;
     let mut compatibility_repaired = false;
 
-    for attempt in 0..MAX_RETRIES {
+    let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+    for attempt in 0..max_attempts {
         if attempt > 0 {
             let delay = crate::alphacode_provider_core::retry_after::retry_delay(
                 attempt,
@@ -318,22 +319,20 @@ pub(super) async fn run_stream_with_retries(
                 "Retrying API request using {} (attempt {}/{})",
                 auth.label(),
                 attempt + 1,
-                MAX_RETRIES
+                max_attempts
             ));
         }
 
         crate::alphacode_base::logging::info(&format!(
             "API stream attempt {}/{} over HTTPS transport (model: {}, endpoint: {}, auth: {})",
             attempt + 1,
-            MAX_RETRIES,
+            max_attempts,
             model,
             api_base,
             auth.label()
         ));
 
-        // Track whether this attempt streams replay-visible output so a
-        // mid-stream transport fault can roll the partial output back on the
-        // consumer before the retry replays the response from the top.
+        // Keep streamed output available for turn-level continuation.
         let (attempt_tx, attempt_guard) =
             crate::alphacode_provider_core::attempt_tracker::track_attempt_output(tx.clone());
 
@@ -370,42 +369,31 @@ pub(super) async fn run_stream_with_retries(
             }
             Err(e) => {
                 let saw_output = attempt_guard.finish().await;
+                // An interrupted generation belongs to the turn recovery path.
+                if saw_output {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
                 // Full anyhow chain ({:#}) so a `.context(...)`-wrapped transport
                 // cause (e.g. TLS BadRecordMac) is visible to the classifier.
                 let error_str = format!("{e:#}").to_lowercase();
                 if is_retryable_error(&error_str)
-                    && attempt + 1 < MAX_RETRIES
+                    && attempt + 1 < max_attempts
                     && !crate::alphacode_provider_core::retry_after::requires_manual_retry(&e)
                 {
-                    if saw_output {
-                        // Partial output already reached the consumer; tell it
-                        // to discard the partial attempt so the retried
-                        // response replays cleanly instead of duplicating.
-                        crate::alphacode_base::logging::warn(&format!(
-                            "Transient API error after partial output; rolling back partial attempt and retrying: {}",
-                            e
-                        ));
-                        let _ = tx
-                            .send(Ok(StreamEvent::RetryRollback {
-                                attempt: attempt + 2,
-                                max: MAX_RETRIES,
-                            }))
-                            .await;
-                    } else {
-                        crate::alphacode_base::logging::info(&format!(
-                            "Transient API error, will retry: {}",
-                            e
-                        ));
-                    }
+                    crate::alphacode_base::logging::info(&format!(
+                        "Transient API error, will retry: {}",
+                        e
+                    ));
                     next_retry_delay =
                         crate::alphacode_provider_core::retry_after::retry_after_from_error(&e);
                     continue;
                 }
 
-                let e = if attempt + 1 == MAX_RETRIES {
+                let e = if attempt + 1 == max_attempts {
                     crate::alphacode_provider_core::retry::stream_retry_limit_reached(
                         e,
-                        MAX_RETRIES,
+                        max_attempts,
                     )
                 } else {
                     e
@@ -505,10 +493,7 @@ async fn stream_response(
     req = super::apply_opencode_provider_headers(req, &api_base);
 
     let suppress_upstream_error_details = is_alphax_free_gateway(&api_base);
-    let response = crate::alphacode_provider_core::transport::send_with_initial_response_timeout(
-        req.body(request_body.clone()),
-        stream_idle_timeout,
-    )
+    let response = crate::alphacode_provider_core::transport::send_stream_request(req.body(request_body.clone()))
     .await
     .map_err(|error| {
         let hint = local_endpoint_troubleshooting_hint(&api_base, &model);
@@ -540,8 +525,17 @@ async fn stream_response(
         let status = response.status();
         let retry_after =
             crate::alphacode_provider_core::retry_after::retry_after(response.headers());
+        let response_url = response.url().clone();
         let upstream_body =
             crate::alphacode_base::util::http_error_body(response, "HTTP error").await;
+        let retry_after =
+            crate::alphacode_provider_core::transport::observe_error_body_retry_after(
+                &response_url,
+                status,
+                retry_after,
+                &upstream_body,
+            )
+            .await;
         if status.as_u16() == 401 {
             match &auth {
                 ProviderAuth::AuthorizationBearer { token, .. } => {
@@ -702,7 +696,7 @@ async fn stream_response(
     // models (e.g. DeepSeek) that think silently for minutes before emitting
     // tokens don't trip a premature timeout (issue #196). Resolved from
     // `[provider] stream_idle_timeout_secs` / `ALPHACODE_STREAM_IDLE_TIMEOUT_SECS`,
-    // defaulting to 180s. Shared with the native provider paths (issue #434).
+    // defaulting to 300s. Shared with the native provider paths (issue #434).
     let idle_timeout_secs = stream_idle_timeout.as_secs();
 
     loop {
@@ -712,7 +706,7 @@ async fn stream_response(
                 let detail = if suppress_upstream_error_details {
                     "the automatic route returned an invalid stream".to_string()
                 } else {
-                    error.to_string()
+                    format!("{error:#}")
                 };
                 anyhow::bail!(
                     "OpenAI-compatible stream error\n  endpoint: {}\n  model: {}\n  auth: {}\n  mode: streaming\n  error: {}",
@@ -829,10 +823,7 @@ async fn stream_via_responses_endpoint(
             .header("X-Title", "Alphacode");
     }
 
-    let response = crate::alphacode_provider_core::transport::send_with_initial_response_timeout(
-        req.json(&request),
-        stream_idle_timeout,
-    )
+    let response = crate::alphacode_provider_core::transport::send_stream_request(req.json(&request))
     .await
     .map_err(|error| {
         let hint = local_endpoint_troubleshooting_hint(&api_base, &model);
@@ -864,8 +855,17 @@ async fn stream_via_responses_endpoint(
         let status = response.status();
         let retry_after =
             crate::alphacode_provider_core::retry_after::retry_after(response.headers());
+        let response_url = response.url().clone();
         let upstream_body =
             crate::alphacode_base::util::http_error_body(response, "HTTP error").await;
+        let retry_after =
+            crate::alphacode_provider_core::transport::observe_error_body_retry_after(
+                &response_url,
+                status,
+                retry_after,
+                &upstream_body,
+            )
+            .await;
         if status.as_u16() == 401 {
             match &auth {
                 ProviderAuth::AuthorizationBearer { token, .. } => {
@@ -952,7 +952,7 @@ async fn stream_via_responses_endpoint(
                 let detail = if suppress_upstream_error_details {
                     "the automatic route returned an invalid stream".to_string()
                 } else {
-                    error.to_string()
+                    format!("{error:#}")
                 };
                 anyhow::bail!(
                     "OpenAI Responses stream error\n  endpoint: {}\n  model: {}\n  auth: {}\n  mode: streaming\n  error: {}",
@@ -1040,6 +1040,85 @@ mod tests {
         assert!(requires_manual_retry(&safe));
         assert!(safe.to_string().contains("rate limit cooldown"));
         assert!(!format!("{safe:#}").contains("private upstream URL"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_after_a_delta_preserves_output_without_post_replay() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (server_tx, server_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+            let event = r#"data: {"choices":[{"delta":{"content":"partial response"}}]}"#;
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{event}\n\n"
+            );
+            socket.write_all(wire.as_bytes()).await.unwrap();
+            // Close only after the consumer observes the delta, so a body
+            // failure cannot race with delivery of the first chunk.
+            server_rx.await.unwrap();
+            socket.shutdown().await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let request = serde_json::json!({
+            "model": "fixture", "messages": [{"role":"user", "content":"hello"}], "stream": true,
+        });
+        let request_body = bytes::Bytes::from(serde_json::to_vec(&request).unwrap());
+        let (tx, mut rx) = mpsc::channel(32);
+        let worker = tokio::spawn(run_stream_with_retries(
+            Client::builder().no_proxy().build().unwrap(),
+            base,
+            ProviderAuth::None {
+                label: "fixture".into(),
+            },
+            false,
+            request,
+            request_body,
+            None,
+            super::super::openrouter_responses_fallback::ResponsesFallbackContext {
+                messages: Vec::new(),
+                system: String::new(),
+                tools: Vec::new(),
+            },
+            tx,
+            Arc::new(Mutex::new(None)),
+            "fixture".into(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let StreamEvent::TextDelta(text) = rx.recv().await.unwrap().unwrap() {
+                    assert_eq!(text, "partial response");
+                    break;
+                }
+            }
+            server_tx.send(()).unwrap();
+            loop {
+                match rx.recv().await.unwrap() {
+                    Err(error) => {
+                        assert!(crate::alphacode_provider_core::retry::is_retryable_message(
+                            &format!("{error:#}").to_ascii_lowercase()
+                        ));
+                        break;
+                    }
+                    Ok(StreamEvent::RetryRollback { .. } | StreamEvent::MessageEnd { .. }) => {
+                        panic!("a disconnected generation cannot be replayed or marked complete");
+                    }
+                    Ok(_) => {}
+                }
+            }
+            worker.await.unwrap();
+            assert!(rx.recv().await.is_none());
+            server.await.unwrap();
+        })
+        .await
+        .expect("interrupted provider should promptly surface its transport error");
     }
 
     #[tokio::test]

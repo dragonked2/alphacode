@@ -134,9 +134,6 @@ const DEFAULT_MODEL: &str = crate::alphacode_provider_core::DEFAULT_CLAUDE_MODEL
 /// API version header
 const API_VERSION: &str = "2023-06-01";
 
-/// Maximum number of attempts for one provider stream.
-const MAX_RETRIES: u32 = crate::alphacode_provider_core::retry::MAX_ATTEMPTS;
-
 /// Retained for back-compat with helpers that still reference it. The unified
 /// [] policy owns the real backoff math now.
 #[allow(dead_code)]
@@ -862,7 +859,8 @@ impl Provider for AnthropicProvider {
 
         // Spawn task to handle streaming with retry logic.
         // This includes forced OAuth refresh on auth failures.
-        crate::alphacode_provider_core::request_audit::spawn(async move {
+        let cancelled = tx.clone();
+        crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
             if tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https/sse".to_string(),
@@ -1222,7 +1220,8 @@ impl Provider for AnthropicProvider {
         let model_state = Arc::clone(&self.model);
 
         // Spawn task to handle streaming with retry logic
-        crate::alphacode_provider_core::request_audit::spawn(async move {
+        let cancelled = tx.clone();
+        crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
             if tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https/sse".to_string(),
@@ -1275,7 +1274,8 @@ async fn run_stream_with_retries(
     // model only falls back to genuinely new candidates.
     let mut tried_models: Vec<String> = vec![original_model.clone()];
 
-    for attempt in 0..MAX_RETRIES {
+    let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+    for attempt in 0..max_attempts {
         if attempt > 0 {
             // Backoff: prefer the server's Retry-After hint, otherwise fall back
             // to the unified retry policy (5s base for rate limits, 1s base for
@@ -1288,7 +1288,7 @@ async fn run_stream_with_retries(
                 .send(Ok(StreamEvent::ConnectionPhase {
                     phase: crate::alphacode_message_types::ConnectionPhase::Retrying {
                         attempt: attempt + 1,
-                        max: MAX_RETRIES,
+                        max: max_attempts,
                     },
                 }))
                 .await
@@ -1299,13 +1299,11 @@ async fn run_stream_with_retries(
             crate::alphacode_base::logging::info(&format!(
                 "Retrying Anthropic API request (attempt {}/{})",
                 attempt + 1,
-                MAX_RETRIES
+                max_attempts
             ));
         }
 
-        // Track whether this attempt streams replay-visible output so a
-        // mid-stream transport fault can roll the partial output back on the
-        // consumer before the retry replays the response from the top.
+        // Keep streamed output available for turn-level continuation.
         let (attempt_tx, attempt_guard) =
             crate::alphacode_provider_core::attempt_tracker::track_attempt_output(tx.clone());
 
@@ -1337,6 +1335,11 @@ async fn run_stream_with_retries(
             }
             Err(e) => {
                 let saw_output = attempt_guard.finish().await;
+                // An interrupted generation belongs to the turn recovery path.
+                if saw_output {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
                 // Use the full anyhow source chain ({:#}) rather than just the top
                 // context. The underlying cause (e.g. the HTTP/2 "stream error" or
                 // a connection reset) lives deeper than "Failed to send request to
@@ -1441,30 +1444,13 @@ async fn run_stream_with_retries(
 
                 // Check if this is a transient/retryable error
                 if is_retryable_error(&error_str)
-                    && attempt + 1 < MAX_RETRIES
+                    && attempt + 1 < max_attempts
                     && !crate::alphacode_provider_core::retry_after::requires_manual_retry(&e)
                 {
-                    if saw_output {
-                        // The fault hit mid-stream after partial output reached
-                        // the consumer. Tell it to discard the partial attempt
-                        // so the retried response replays cleanly instead of
-                        // duplicating.
-                        crate::alphacode_base::logging::warn(&format!(
-                            "Transient error after partial output; rolling back partial attempt and retrying: {}",
-                            e
-                        ));
-                        let _ = tx
-                            .send(Ok(StreamEvent::RetryRollback {
-                                attempt: attempt + 2,
-                                max: MAX_RETRIES,
-                            }))
-                            .await;
-                    } else {
-                        crate::alphacode_base::logging::info(&format!(
-                            "Transient error, will retry: {}",
-                            e
-                        ));
-                    }
+                    crate::alphacode_base::logging::info(&format!(
+                        "Transient error, will retry: {}",
+                        e
+                    ));
                     next_retry_delay =
                         crate::alphacode_provider_core::retry_after::retry_after_from_error(&e);
                     last_error = Some(e);
@@ -1480,10 +1466,10 @@ async fn run_stream_with_retries(
                         )))
                         .await;
                 } else {
-                    let e = if attempt + 1 == MAX_RETRIES {
+                    let e = if attempt + 1 == max_attempts {
                         crate::alphacode_provider_core::retry::stream_retry_limit_reached(
                             e,
-                            MAX_RETRIES,
+                            max_attempts,
                         )
                     } else {
                         e
@@ -1501,7 +1487,7 @@ async fn run_stream_with_retries(
     if let Some(e) = last_error {
         let _ = tx
             .send(Err(
-                crate::alphacode_provider_core::retry::stream_retry_limit_reached(e, MAX_RETRIES),
+                crate::alphacode_provider_core::retry::stream_retry_limit_reached(e, max_attempts),
             ))
             .await;
     }
@@ -1641,12 +1627,10 @@ async fn stream_response(
             .header("anthropic-beta", beta_header);
     }
 
-    let response = crate::alphacode_provider_core::transport::send_with_initial_response_timeout(
-        req.json(&request),
-        stream_idle_timeout,
-    )
-    .await
-    .context("Failed to send request to Anthropic API")?;
+    let response =
+        crate::alphacode_provider_core::transport::send_stream_request(req.json(&request))
+            .await
+            .context("Failed to send request to Anthropic API")?;
 
     let connect_ms = connect_start.elapsed().as_millis();
     crate::alphacode_base::logging::info(&format!(
@@ -1696,10 +1680,12 @@ async fn stream_response(
     // Idle timeout between streamed chunks. Configurable via
     // `[provider] stream_idle_timeout_secs` / `ALPHACODE_STREAM_IDLE_TIMEOUT_SECS`
     // so slow reasoning models don't trip a premature timeout (issue #434).
-    loop {
+    'stream: loop {
         let chunk = match tokio::time::timeout(stream_idle_timeout, stream.next()).await {
             Ok(Some(chunk_result)) => chunk_result.context("Error reading stream chunk")?,
-            Ok(None) => break, // stream ended normally
+            Ok(None) => {
+                anyhow::bail!(crate::alphacode_provider_core::turn_stream::INCOMPLETE_STREAM)
+            }
             Err(_) => {
                 crate::alphacode_base::logging::warn(&format!(
                     "Anthropic SSE stream timed out (no data for {}s)",
@@ -1723,8 +1709,12 @@ async fn stream_response(
                 {
                     anyhow::bail!("Retryable stream error: {}", message);
                 }
+                let ended = matches!(stream_event, StreamEvent::MessageEnd { .. });
                 if tx.send(Ok(stream_event)).await.is_err() {
                     return Ok(()); // Receiver dropped
+                }
+                if ended {
+                    break 'stream;
                 }
             }
         }
@@ -2005,6 +1995,7 @@ struct SseEvent {
 struct SseStreamState {
     current_tool_use: Option<ToolUseAccumulator>,
     current_thinking_block: bool,
+    stop_reason: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
@@ -2158,15 +2149,15 @@ fn process_sse_event(
                 if let Some(usage) = parsed.usage {
                     state.output_tokens = usage.output_tokens.map(|t| t as u64);
                 }
-                if let Some(stop_reason) = parsed.delta.stop_reason {
-                    events.push(StreamEvent::MessageEnd {
-                        stop_reason: Some(stop_reason),
-                    });
+                if parsed.delta.stop_reason.is_some() {
+                    state.stop_reason = parsed.delta.stop_reason;
                 }
             }
         }
         "message_stop" => {
-            // Final message stop - we may have already sent MessageEnd via message_delta
+            events.push(StreamEvent::MessageEnd {
+                stop_reason: state.stop_reason.take(),
+            });
         }
         "ping" => {
             // Keepalive. Surface it as a phase event instead of swallowing it:

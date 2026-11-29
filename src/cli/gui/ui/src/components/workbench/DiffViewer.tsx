@@ -305,13 +305,13 @@ export function DiffViewer({
   return (
     <div
       className={cn(
-        'flex flex-col bg-[#0A0D14] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl h-full',
+        'flex flex-col bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl h-full',
         className,
       )}
       dir={dir}
     >
       {/* Top Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#121620] border-b border-[var(--ac-border)]">
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)]">
         <div className="flex items-center gap-2.5">
           <div className="p-1.5 rounded-lg bg-[#F1C86A]/10 border border-[#F1C86A]/20 text-[#F1C86A]">
             <GitPullRequest className="w-4 h-4" />
@@ -340,20 +340,20 @@ export function DiffViewer({
           <button
             onClick={refreshDiffs}
             disabled={isLoading}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#181D29] hover:bg-[#202738] text-zinc-300 border border-white/5 transition-colors cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-zinc-300 border border-white/5 transition-colors cursor-pointer"
             title={isAr ? 'تحديث الفروقات من Git' : 'Refresh Working Tree Diffs'}
           >
             <RefreshCw size={13} className={cn(isLoading && 'animate-spin text-[#F1C86A]')} />
             <span className="hidden sm:inline">{isAr ? 'تحديث' : 'Refresh'}</span>
           </button>
 
-          <div className="flex items-center bg-[#181D29] p-0.5 rounded-lg border border-white/5">
+          <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-white/5">
             <button
               onClick={() => setViewMode('unified')}
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'unified'
-                  ? 'bg-[#252C3D] text-[#F1C86A] shadow-sm'
+                  ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-200',
               )}
             >
@@ -365,7 +365,7 @@ export function DiffViewer({
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'split'
-                  ? 'bg-[#252C3D] text-[#F1C86A] shadow-sm'
+                  ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm'
                   : 'text-zinc-400 hover:text-zinc-200',
               )}
             >
@@ -377,7 +377,7 @@ export function DiffViewer({
           <button
             onClick={handleCopyPatch}
             disabled={!activeFile}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#181D29] hover:bg-[#202738] text-zinc-300 border border-white/5 transition-colors cursor-pointer disabled:opacity-50"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-zinc-300 border border-white/5 transition-colors cursor-pointer disabled:opacity-50"
           >
             {copiedFile ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copiedFile ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
@@ -530,7 +530,7 @@ export function DiffViewer({
 
           {/* Active File Path Sub-header + Per-file Git Actions */}
           {activeFile && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[#0E121A] border-b border-white/5 text-xs font-mono text-zinc-400 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-[var(--ac-bg-window)] border-b border-white/5 text-xs font-mono text-zinc-400 shrink-0">
               <div className="flex items-center gap-2 truncate">
                 <span className="text-zinc-500 uppercase text-[10px] px-1.5 py-0.5 rounded bg-black/40 border border-white/5">
                   {activeFile.status}

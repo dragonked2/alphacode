@@ -238,8 +238,7 @@ impl Provider for OpenAIProvider {
                         .map(Vec::as_slice)
                         .unwrap_or_default();
                     // Track output: a continuation that streams partial output
-                    // and then fails falls through to a fresh-connection replay
-                    // from the top, which must roll the partial output back.
+                    // and then fails leaves that output available to turn recovery.
                     let (attempt_tx, attempt_guard) =
                         crate::alphacode_provider_core::attempt_tracker::track_attempt_output(
                             tx.clone(),
@@ -296,21 +295,13 @@ impl Provider for OpenAIProvider {
                                     ("error", err.clone()),
                                 ],
                             );
-                            crate::alphacode_base::logging::warn(&format!(
-                                "Persistent WS continuation failed: {}; using fresh connection",
-                                err
-                            ));
                             if saw_output {
-                                // The failed continuation already streamed
-                                // partial output; the fresh connection below
-                                // replays the response from the top, so roll
-                                // the partial output back on the consumer.
                                 let _ = tx
-                                    .send(Ok(StreamEvent::RetryRollback {
-                                        attempt: 1,
-                                        max: MAX_RETRIES,
-                                    }))
+                                    .send(Err(anyhow::anyhow!(
+                                        "Connection interrupted during WebSocket stream: {err}"
+                                    )))
                                     .await;
+                                return;
                             }
                             log_openai_stream_lifecycle(
                                 crate::alphacode_base::logging::LogLevel::Warn,
@@ -331,13 +322,14 @@ impl Provider for OpenAIProvider {
                 let mut skip_backoff_once = false;
                 let mut next_retry_delay = None;
 
-                for attempt in 0..MAX_RETRIES {
+                let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+                for attempt in 0..max_attempts {
                     if attempt > 0 {
                         emit_connection_phase(
                             &tx,
                             crate::alphacode_message_types::ConnectionPhase::Retrying {
                                 attempt: attempt + 1,
-                                max: MAX_RETRIES,
+                                max: max_attempts,
                             },
                         )
                         .await;
@@ -355,7 +347,7 @@ impl Provider for OpenAIProvider {
                         crate::alphacode_base::logging::info(&format!(
                             "Retrying OpenAI API request (attempt {}/{})",
                             attempt + 1,
-                            MAX_RETRIES
+                            max_attempts
                         ));
                     }
                     skip_backoff_once = false;
@@ -404,7 +396,7 @@ impl Provider for OpenAIProvider {
                         vec![
                             ("model", model_for_transport.clone()),
                             ("attempt", (attempt + 1).to_string()),
-                            ("max_attempts", MAX_RETRIES.to_string()),
+                            ("max_attempts", max_attempts.to_string()),
                             ("transport", transport_label.to_string()),
                             ("transport_mode", transport_mode.as_str().to_string()),
                             ("forced_https", force_https_for_request.to_string()),
@@ -413,7 +405,7 @@ impl Provider for OpenAIProvider {
                     crate::alphacode_base::logging::info(&format!(
                         "OpenAI stream attempt {}/{} using transport '{}'; model='{}'; mode='{}'",
                         attempt + 1,
-                        MAX_RETRIES,
+                        max_attempts,
                         transport_label,
                         model_for_transport,
                         transport_mode.as_str()
@@ -528,16 +520,8 @@ impl Provider for OpenAIProvider {
                             ));
                             emit_status_detail(&tx, format!("https fallback: {}", reason)).await;
                             if saw_output {
-                                // Partial output already reached the consumer
-                                // before the websocket fault; roll it back so
-                                // the HTTPS replay renders cleanly instead of
-                                // duplicating.
-                                let _ = tx
-                                    .send(Ok(StreamEvent::RetryRollback {
-                                        attempt: attempt + 2,
-                                        max: MAX_RETRIES,
-                                    }))
-                                    .await;
+                                let _ = tx.send(Err(error)).await;
+                                return;
                             }
                             force_https_for_request = true;
                             skip_backoff_once = true;
@@ -575,27 +559,19 @@ impl Provider for OpenAIProvider {
                             continue;
                         }
                         Err(OpenAIStreamFailure::Other(error)) => {
+                            if saw_output {
+                                let _ = tx.send(Err(error)).await;
+                                return;
+                            }
                             let elapsed_ms = attempt_started.elapsed().as_millis();
                             // Full anyhow chain ({:#}) so a send-level transport
                             // cause wrapped behind `.context("Failed to send
                             // request to OpenAI API")` (e.g. TLS BadRecordMac) is
                             // visible to the retry classifier.
                             let error_str = format!("{error:#}").to_lowercase();
-                            if is_retryable_error(&error_str) && attempt + 1 < MAX_RETRIES
+                            if is_retryable_error(&error_str) && attempt + 1 < max_attempts
                                 && !crate::alphacode_provider_core::retry_after::requires_manual_retry(&error)
                             {
-                                if saw_output {
-                                    // Partial output already reached the
-                                    // consumer; roll it back so the retried
-                                    // response replays cleanly instead of
-                                    // duplicating.
-                                    let _ = tx
-                                        .send(Ok(StreamEvent::RetryRollback {
-                                            attempt: attempt + 2,
-                                            max: MAX_RETRIES,
-                                        }))
-                                        .await;
-                                }
                                 log_openai_stream_lifecycle(
                                     crate::alphacode_base::logging::LogLevel::Warn,
                                     "retry_scheduled",
@@ -631,10 +607,10 @@ impl Provider for OpenAIProvider {
                                     ("elapsed_ms", elapsed_ms.to_string()),
                                 ],
                             );
-                            let error = if attempt + 1 == MAX_RETRIES {
+                            let error = if attempt + 1 == max_attempts {
                                 crate::alphacode_provider_core::retry::stream_retry_limit_reached(
                                     error,
-                                    MAX_RETRIES,
+                                    max_attempts,
                                 )
                             } else {
                                 error
@@ -652,7 +628,7 @@ impl Provider for OpenAIProvider {
                         "retries_exhausted",
                         vec![
                             ("model", model_for_transport.clone()),
-                            ("max_attempts", MAX_RETRIES.to_string()),
+                            ("max_attempts", max_attempts.to_string()),
                             ("error", e.to_string()),
                         ],
                     );
@@ -660,7 +636,7 @@ impl Provider for OpenAIProvider {
                         .send(Err(
                             crate::alphacode_provider_core::retry::stream_retry_limit_reached(
                                 e,
-                                MAX_RETRIES,
+                                max_attempts,
                             ),
                         ))
                         .await;

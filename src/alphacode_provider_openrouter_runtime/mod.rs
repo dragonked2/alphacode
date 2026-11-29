@@ -52,9 +52,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::{RwLock, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
-/// Maximum number of retries for transient errors
-const MAX_RETRIES: u32 = crate::alphacode_provider_core::retry::MAX_ATTEMPTS;
-
 /// Base delay for exponential backoff (in milliseconds)
 /// Retained for back-compat; the unified [] policy
 /// owns the real backoff math now.

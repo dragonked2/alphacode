@@ -232,6 +232,11 @@ pub(super) struct RunningTask {
     pub(super) started_at_rfc3339: String,
     pub(super) delivery_flags: watch::Sender<(bool, bool)>,
     pub(super) handle: JoinHandle<Result<TaskResult>>,
+    /// Live mirror of an adopted task's output so far, fed by the
+    /// producer while the task runs. The output *file* is written only
+    /// at completion; without this, `output()` has nothing to serve for
+    /// the whole run. `None` for tasks the manager spawned itself.
+    pub(super) live_output: Option<std::sync::Arc<std::sync::Mutex<String>>>,
 }
 
 /// Result from a background task execution

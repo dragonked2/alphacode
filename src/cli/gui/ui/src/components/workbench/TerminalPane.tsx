@@ -322,14 +322,14 @@ export function TerminalPane({
   return (
     <div
       className={cn(
-        'flex flex-col bg-[#0A0D14] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl h-full',
+        'flex flex-col bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-xl overflow-hidden shadow-2xl h-full',
         isMaximized && 'fixed inset-4 z-50 rounded-2xl',
         className,
       )}
       dir={dir}
     >
       {/* Top Header */}
-      <div className="flex items-center justify-between px-4 py-2.5 bg-[#121620] border-b border-[var(--ac-border)] shrink-0 select-none">
+      <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)] shrink-0 select-none">
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200 min-w-0">
             <Terminal size={14} className="text-[#F1C86A] shrink-0" />

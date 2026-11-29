@@ -46,12 +46,36 @@ impl App {
         self.status = ProcessingStatus::WaitingForNetwork {
             listener: plan.listener_summary,
         };
-        renderer.draw_full(self, terminal)?;
+        let ready = self
+            .wait_for_retry_with_input(
+                crate::network_retry::wait_until_probably_online(),
+                terminal,
+                event_stream,
+                bus_receiver,
+                renderer,
+            )
+            .await?;
+        if ready {
+            self.push_display_message(DisplayMessage::system(
+                "Network connectivity looks restored. Retrying request.",
+            ));
+        }
+        Ok(ready)
+    }
 
+    async fn wait_for_retry_with_input(
+        &mut self,
+        wait: impl std::future::Future<Output = ()>,
+        terminal: &mut DefaultTerminal,
+        event_stream: &mut EventStream,
+        bus_receiver: Option<&mut tokio::sync::broadcast::Receiver<crate::bus::BusEvent>>,
+        renderer: &mut super::run_shell::StatusSpinnerRenderer,
+    ) -> Result<bool> {
+        renderer.draw_full(self, terminal)?;
         let mut bus_receiver = bus_receiver;
         let mut redraw =
             super::run_shell::redraw_timer(crate::alphacode_tui::tui::redraw_interval(self));
-        let mut reconnect = std::pin::pin!(crate::network_retry::wait_until_probably_online());
+        let mut wait = std::pin::pin!(wait);
         loop {
             tokio::select! {
                 event = event_stream.next_live() => match event {
@@ -100,12 +124,7 @@ impl App {
                         renderer.draw_full(self, terminal)?;
                     }
                 }
-                _ = &mut reconnect => {
-                    self.push_display_message(DisplayMessage::system(
-                        "Network connectivity looks restored. Retrying request.",
-                    ));
-                    return Ok(true);
-                }
+                _ = &mut wait => return Ok(true),
             }
         }
     }
@@ -149,7 +168,7 @@ impl App {
         // connectivity probes: a busy upstream is reachable, it just cannot
         // serve this request yet, so the wait is a sleep rather than a
         // reconnect watch.
-        let mut provider_busy_retries: u8 = 0;
+        let mut provider_busy_retries: u32 = 0;
 
         'turn_loop: loop {
             // Mark the turn as in-flight work: from here until the turn ends,
@@ -904,30 +923,36 @@ impl App {
                                     StreamEvent::SessionId(sid) => {
                                         self.provider_session_id = Some(sid);
                                     }
-                                    StreamEvent::Error { message, .. } => {
+                                    StreamEvent::Error { message, retry_after_secs } => {
                                         let no_partial_output = text_content.is_empty()
                                             && tool_calls.is_empty()
                                             && current_tool.is_none()
                                             && self.streaming.streaming_text.is_empty()
                                             && !saw_message_end;
-                                        // A busy/overloaded provider is a wait, not a
-                                        // failure. Retry inside the turn while the request
-                                        // is still validly formed; only a non-retryable
-                                        // error class should reach the prompt.
+                                        let busy_retry_budget =
+                                            if crate::alphacode_provider_core::retry::embedded_http_status(&message) == Some(429) {
+                                                crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(
+                                                    &self.provider.display_name(),
+                                                )
+                                            } else {
+                                                1
+                                            };
                                         if no_partial_output
-                                            && provider_busy_retries
-                                                < App::PROVIDER_BUSY_MAX_RETRIES
+                                            && provider_busy_retries < busy_retry_budget
+                                            && !provider_manages_tools
                                             && crate::alphacode_app_core::agent::is_provider_busy_error(&message)
+                                            && let Some(wait) = App::provider_busy_backoff(
+                                                provider_busy_retries,
+                                                retry_after_secs.into_iter().chain(
+                                                    crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(&message)
+                                                ).max(),
+                                            )
                                         {
                                             provider_busy_retries += 1;
-                                            let wait = App::provider_busy_backoff(
-                                                provider_busy_retries,
-                                                crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(&message),
-                                            );
                                             crate::logging::warn(&format!(
                                                 "Provider busy; retrying in-turn (attempt {}/{}) after {}s: {}",
                                                 provider_busy_retries,
-                                                App::PROVIDER_BUSY_MAX_RETRIES,
+                                                busy_retry_budget,
                                                 wait.as_secs(),
                                                 message
                                             ));
@@ -935,12 +960,19 @@ impl App {
                                                 listener: format!(
                                                     "provider busy - retry {}/{} in {}s",
                                                     provider_busy_retries,
-                                                    App::PROVIDER_BUSY_MAX_RETRIES,
+                                                    busy_retry_budget,
                                                     wait.as_secs()
                                                 ),
                                             };
-                                            status_spinner_renderer.draw_full(self, terminal)?;
-                                            tokio::time::sleep(wait).await;
+                                            if !self.wait_for_retry_with_input(
+                                                tokio::time::sleep(wait),
+                                                terminal,
+                                                event_stream,
+                                                bus_receiver.as_deref_mut(),
+                                                &mut status_spinner_renderer,
+                                            ).await? {
+                                                return Ok(());
+                                            }
                                             continue 'turn_loop;
                                         }
                                         if network_retry_available && !provider_manages_tools && no_partial_output
