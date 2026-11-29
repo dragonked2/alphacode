@@ -41,6 +41,7 @@ import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { bridge } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
+import { useDialogA11y } from '../../utils/useDialogA11y';
 
 export type CommandCategory = 'All' | 'Slash Commands' | 'Navigation' | 'System' | 'Tools';
 
@@ -67,6 +68,7 @@ interface CommandPaletteProps {
 
 export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen }: CommandPaletteProps) {
   const { lang, dir, toggleLang } = useTranslation();
+  const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
 
   const {
@@ -748,6 +750,11 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       onClick={e => e.target === e.currentTarget && onClose()}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={lang === 'ar' ? 'لوحة الأوامر' : 'Command palette'}
+        tabIndex={-1}
         className="w-full max-w-2xl rounded-2xl overflow-hidden flex flex-col shadow-2xl animate-scaleIn"
         style={{
           background: 'var(--ac-bg-elevated)',

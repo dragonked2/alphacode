@@ -43,6 +43,7 @@ import {
   type ScheduleResult,
 } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
+import { useDialogA11y } from '../../utils/useDialogA11y';
 
 interface SettingsModalProps {
   onClose: () => void;
@@ -51,6 +52,7 @@ interface SettingsModalProps {
 
 export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   const { lang, dir } = useTranslation();
+  const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
   const { theme, toggleTheme, fontSize, setFontSize, settingsSection, setSettingsSection } = useApp();
 
@@ -351,6 +353,11 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
       onClick={e => e.target === e.currentTarget && onClose()}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={lang === 'ar' ? 'الإعدادات' : 'Settings'}
+        tabIndex={-1}
         className="rounded-2xl w-full max-w-4xl max-h-[88vh] overflow-hidden flex flex-col shadow-2xl animate-scaleIn border"
         style={{
           background: 'var(--ac-bg-window)',

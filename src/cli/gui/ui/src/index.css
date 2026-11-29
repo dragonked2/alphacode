@@ -73,7 +73,7 @@ body.light {
 
   --ac-text:            #161B26;
   --ac-text-muted:      #4B5568;
-  --ac-text-dim:        #737E94;
+  --ac-text-dim:        #5C677D;
 
   --ac-border:          rgba(15, 23, 42, 0.10);
   --ac-border-subtle:   rgba(15, 23, 42, 0.06);
@@ -209,4 +209,49 @@ body.light {
 }
 .ac-typing-dot {
   animation: acBounceDot 1.15s infinite ease-in-out;
+}
+
+/* ---- Accessibility ---- */
+/* Keyboard focus ring: only for keyboard users, never for mouse clicks. */
+:focus-visible {
+  outline: 2px solid var(--ac-gold-bright);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+[role="dialog"]:focus { outline: none; }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Respect the OS "reduce motion" setting. Functional spinners keep turning
+   (slowly) so progress is still visible. */
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .spin {
+    animation: spin 2.4s linear infinite !important;
+  }
+  .ac-typing-dot {
+    animation: none !important;
+    opacity: 0.8;
+  }
+}
+
+/* Windows high-contrast mode: use system colors for edges and focus. */
+@media (forced-colors: active) {
+  :focus-visible { outline: 2px solid Highlight; }
+  .ac-surface, .ac-elevated { border-color: CanvasText; }
 }
