@@ -216,7 +216,11 @@ impl RootCauseKey {
 /// `Tenant`, `tenant ` and `TENANT` are the same boundary. Path traversal in a
 /// code-path string would otherwise create a new root cause per spelling.
 fn normalize(value: &str) -> String {
-    value.trim().to_lowercase().replace(['\\', '/'], "/")
+    // Collapse internal whitespace too: the doc comment always claimed
+    // "whitespace-collapsed" but only the ends were trimmed, so
+    // "tenant  api" and "tenant api" split into different root causes.
+    let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.to_lowercase().replace(['\\', '/'], "/")
 }
 
 /// What happened to a finding during deduplication.
@@ -270,7 +274,11 @@ impl DedupCandidate {
             endpoint: None,
             vuln_class: VulnerabilityClass::Custom("other".into()),
             title: String::new(),
-            code_path_shared_confirmed: true,
+            // Default to *unconfirmed*, per the module doctrine ("when
+            // unknown, refuse to merge and flag"): defaulting to true
+            // made every caller who never thought about code paths
+            // silently merge findings.
+            code_path_shared_confirmed: false,
         }
     }
 
@@ -342,6 +350,22 @@ impl Deduplicator {
     }
 
     /// Submit a candidate and learn what happened to it.
+    /// Record a finding's disposition, replacing any earlier one for
+    /// the same finding id: resubmission used to append a second entry,
+    /// leaving `disposition_of` reading the stale first one.
+    fn record_disposition(&mut self, finding_id: &str, disposition: DedupDisposition) {
+        if let Some(slot) = self
+            .dispositions
+            .iter_mut()
+            .find(|(id, _)| id == finding_id)
+        {
+            slot.1 = disposition;
+        } else {
+            self.dispositions
+                .push((finding_id.to_string(), disposition));
+        }
+    }
+
     pub fn submit(&mut self, candidate: DedupCandidate) -> DedupDisposition {
         // Compare against existing groups first: a partial key match is a
         // *related* finding, which is worth surfacing even when it is not a
@@ -377,8 +401,7 @@ impl Deduplicator {
                         candidate.finding_id, primary
                     ));
                 }
-                self.dispositions
-                    .push((candidate.finding_id.clone(), disposition.clone()));
+                self.record_disposition(&candidate.finding_id, disposition.clone());
                 disposition
             }
             Some(idx) => {
@@ -400,14 +423,16 @@ impl Deduplicator {
                         primary,
                         disposition_reason(&disposition)
                     ));
-                    self.dispositions
-                        .push((candidate.finding_id.clone(), disposition.clone()));
+                    self.record_disposition(&candidate.finding_id, disposition.clone());
                     return disposition;
                 }
                 let primary = self.groups[idx].primary_finding_id.clone();
                 let describe = candidate.root_cause.describe();
                 let group = &mut self.groups[idx];
-                group.member_finding_ids.push(candidate.finding_id.clone());
+                // Resubmitting the same finding must not count it twice.
+                if !group.member_finding_ids.contains(&candidate.finding_id) {
+                    group.member_finding_ids.push(candidate.finding_id.clone());
+                }
                 if let Some(endpoint) = candidate.endpoint.clone()
                     && !group.observed_endpoints.contains(&endpoint)
                 {
@@ -418,8 +443,7 @@ impl Deduplicator {
                     candidate.finding_id
                 ));
                 let disposition = DedupDisposition::Merged { into: primary };
-                self.dispositions
-                    .push((candidate.finding_id.clone(), disposition.clone()));
+                self.record_disposition(&candidate.finding_id, disposition.clone());
                 disposition
             }
         }

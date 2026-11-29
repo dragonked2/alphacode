@@ -52,3 +52,136 @@ description: Mobile API hunting — the API behind the app as the real attack su
 - Separate "app stores X insecurely" (needs a device-compromise story) from "server trusts Y" ( remotely exploitable) — triage pays very differently.
 - State app version, API version, and whether the current web API shares the flaw (version skew is part of the report).
 - Never test deep-link/WebView chains against other users' devices; your own two devices/accounts prove the chain.
+
+---
+
+## FIXTURES AND THE VERSION MATRIX
+
+Mobile findings need a matrix, not anecdotes. Set up:
+
+- **Two controlled accounts** (A actor, B control) usable on both the
+  mobile API and the web API, with B owning a private object carrying
+  a synthetic canary value.
+- **Two client identities:** the current app version and the oldest
+  version the server still accepts (old APKs are downloadable from
+  mirrors; the server rarely enforces upgrades). Record for every test
+  which (account × app version × API version) produced the result.
+
+| Surface | Current app | Old app version | Web |
+| --- | --- | --- | --- |
+| `GET /v2/objects/{B's id}` (canary) | deny | — | deny |
+| `GET /v1/objects/{B's id}` (canary) | n/a (app moved on) | **canary returned** | endpoint retired |
+| `POST /v1/objects/{id}/export` | n/a | untested → test | deny |
+
+The filled cell is the finding pattern: the v1 endpoint kept the old
+middleware after the web and current app moved to v2. Version skew is
+a *matrix* claim — one cell alone is an anecdote.
+
+## DIFFERENTIAL METHOD — THE API WITHOUT THE APP
+
+For every mobile-specific claim, re-run the request from a plain HTTP
+client with only the bearer token:
+
+1. If it works without the app, the control was client-side — the
+   strongest possible framing ("no app, no attestation, no device
+   signal required").
+2. If it fails without the app, identify the exact signal that gates
+   it (header, signature, attestation token) and test that signal's
+   forgeability separately: is `X-App-Version: 1.0` believed? Is the
+   request signature computed with a key shipped in the binary (then
+   it is a speed bump, extractable by anyone with the APK)?
+3. Replay B's canary request with A's token at each step. Never let a
+   "the app wouldn't let me" stand in for a server answer.
+
+## WORKED EXAMPLE — VERSION-SKEW BOLA
+
+```http
+GET /api/v1/users/4471/profile HTTP/1.1
+Host: api.target.com
+Authorization: Bearer <ACCOUNT-A>
+X-App-Version: 2.3.1
+```
+```http
+HTTP/1.1 200 OK
+{"id":4471,"email":"b@example.com","phone":"+1…","note":"canary-B-41"}
+```
+Controls that make it a report: the same request against `/api/v2/`
+returns 403; A's own profile via v1 returns A's data (endpoint is
+live, not an error page); B's canary is B's fixture, created by B.
+Root cause: v1 authorization middleware not backported. One finding,
+both versions cited, fix = enforce the v2 check on v1 or retire v1.
+
+## HEADER AND SIGNAL TRUST — THE MOBILE-SPECIFIC SEAM
+
+Servers routinely trust signals that only exist because the app sends
+them. Test each as a hypothesis:
+
+| Signal | Abuse if trusted |
+| --- | --- |
+| `X-App-Version` / version in UA | Claim an old version to reach deprecated endpoints, or a *future* version to unlock staged features |
+| `X-Device-Id` | Present another device's ID to inherit its risk trust, push routing, or "remembered device" status |
+| App-supplied geo / locale / timezone | Price, content, and KYC-region decisions taken from headers |
+| Request signing with in-binary key | Extract key from APK, sign arbitrary requests — signing is then obfuscation, say so precisely |
+| `X-Platform: ios` feature gates | Flip platform to reach the other platform's beta/internal endpoints |
+
+## SYNC, OFFLINE, AND BACKGROUND SURFACES
+
+- **Bulk sync endpoints** (`/sync`, `/changes`, delta uploads) accept
+  batches and are the mobile twin of the batch-IDOR problem: include
+  B's object ID in A's sync *download* filter and in a sync *upload*
+  (modify B's object by syncing a "local edit" of it).
+- **Client timestamps trusted:** last-write-wins conflict resolution
+  keyed on a client-supplied `updated_at` lets a stale (or forged)
+  client overwrite newer server state — including, in shared objects,
+  another user's edits.
+- **Offline queue replay:** actions queued offline (payments, posts,
+  deletions) replay on reconnect — test whether entitlement is
+  re-checked at replay time or only when the action was queued
+  (queue as Pro, downgrade, reconnect: does the Pro action execute?).
+- **Push-driven deep actions:** notification payloads carrying object
+  IDs or action URLs that the app executes with the session attached;
+  a notification *you* can trigger to another user (via a mention,
+  share, or message) is a delivery vehicle — test the action's own
+  authorization, on your two accounts.
+
+## LOCAL DATA — KEEP THE SEVERITY HONEST
+
+Unencrypted SQLite/Realm stores, tokens in logs, credentials in the
+iOS backgrounding snapshot or Android recents thumbnail, sensitive
+text in keyboard autocomplete caches: all real, all requiring device
+access to exploit. Report them as local-exposure findings with the
+precondition stated plainly ("attacker needs the unlocked device or a
+backup"), and hunt the *server-side* consequence instead where one
+exists — a backup-extractable refresh token that never rotates (§2)
+is remotely exploitable once obtained and ranks accordingly; a
+plaintext cached profile photo does not.
+
+Third-party SDKs are part of this surface: analytics and crash
+reporters receiving full request URLs (with tokens as query params),
+session-replay tools capturing credential fields, and ad SDKs
+receiving object IDs all move target data to processors the program
+may not have assessed. Capture the outbound call from your own
+device, name the data and the destination, and stop there.
+
+## FALSE-POSITIVE TRAPS
+
+- Pinning "bypassed" with a Frida script on your own rooted device is
+  not a finding — pinning is a speed bump by design; the finding is
+  always what the API then allows.
+- Attestation absent on a *public, unauthenticated* endpoint — nothing
+  was being gated.
+- The old-version endpoint returns the canary because B's object is
+  shared/public in that product's model — re-check the fixture policy
+  (same trap as REST IDOR).
+- A "device binding bypass" where the token also worked because the
+  program's sessions are simply long-lived web sessions — name the
+  actual property (no rotation, no revocation) instead.
+
+## REPORTING CHECKLIST — ADDITIONS
+
+- [ ] Version matrix attached (account × app version × API version per result)
+- [ ] Every claim re-run from a plain HTTP client, or the gating signal named and tested
+- [ ] Trusted-signal claims state the signal and the decision it drove
+- [ ] Sync/batch endpoints tested with the second account's object ID
+- [ ] Local-exposure findings carry their device-access precondition, unexaggerated
+- [ ] SDK data flows evidenced from own-device captures only

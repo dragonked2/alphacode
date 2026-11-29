@@ -157,6 +157,11 @@ pub struct ActionOutcomeStats {
     pub total_information_gain: f32,
     pub failure_modes: HashMap<String, u32>,
     pub verification_successes: u32,
+    /// Verification attempts, counted separately from executions:
+    /// folding them into `executions` made the bucket's `success_rate()`
+    /// read 0.0 forever (verifications never increment `successes`).
+    #[serde(default)]
+    pub verification_attempts: u32,
 }
 
 impl ActionOutcomeStats {
@@ -176,11 +181,21 @@ impl ActionOutcomeStats {
     /// `verification_successes` existed but no code path ever incremented
     /// it, so verification quality was unmeasurable.
     pub fn record_verification(&mut self, success: bool) {
-        // An attempt is an execution: without counting failures the
-        // success rate has no denominator.
-        self.executions += 1;
+        // Attempts get their own denominator (`verification_attempts`):
+        // counting them as executions without counting them as successes
+        // corrupted the bucket's execution success rate.
+        self.verification_attempts += 1;
         if success {
             self.verification_successes += 1;
+        }
+    }
+
+    /// Share of verification attempts that succeeded.
+    pub fn verification_rate(&self) -> f32 {
+        if self.verification_attempts == 0 {
+            0.0
+        } else {
+            self.verification_successes as f32 / self.verification_attempts as f32
         }
     }
 
@@ -314,10 +329,16 @@ pub fn lesson_adjustment(action_id: &str, state_hint: &str, lessons: &[Lesson]) 
         if !mentions_action {
             continue;
         }
+        // A lesson with no when-lists is unscoped: `to_lessons` produces
+        // exactly those (the action mention lives only in the text), and
+        // they were dropped whenever any state hint was present — which
+        // the one production caller always passes — so most failure
+        // lessons never adjusted anything.
         let relevant = state_hint.is_empty()
+            || (lesson.avoid_when.is_empty() && lesson.useful_when.is_empty())
             || lesson.avoid_when.iter().any(|s| state_hint.contains(s))
             || lesson.useful_when.iter().any(|s| state_hint.contains(s));
-        if !relevant && !state_hint.is_empty() {
+        if !relevant {
             continue;
         }
         if lesson.kind.is_some() {

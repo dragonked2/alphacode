@@ -109,8 +109,12 @@ impl SecurityOperator {
         target: &str,
         mode: &str,
     ) -> OperatorDecision {
+        // Normalise before matching: "CTF", "bug-bounty" and "pentest "
+        // used to fall through to BugBounty silently, flipping scope
+        // enforcement and dropping the mode's skill route.
+        let normalized = mode.trim().to_lowercase().replace('-', "_");
         let scope = super::scope::LiveScope::new(
-            match mode {
+            match normalized.as_str() {
                 "bug_bounty" => super::scope::EngagementMode::BugBounty,
                 "pentest" => super::scope::EngagementMode::Pentest,
                 "ctf" => super::scope::EngagementMode::Ctf,

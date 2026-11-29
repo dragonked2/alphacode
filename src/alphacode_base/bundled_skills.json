@@ -230,6 +230,10 @@
     "path": "bundled_skills/bugbounty/hunt-desync/SKILL.md"
    },
    {
+    "key": "hunt-http3",
+    "path": "bundled_skills/bugbounty/hunt-http3/SKILL.md"
+   },
+   {
     "key": "llm-injection",
     "path": "bundled_skills/bugbounty/llm-injection/SKILL.md"
    },

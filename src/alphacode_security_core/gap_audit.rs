@@ -319,6 +319,19 @@ impl GapAudit {
         }) {
             return self;
         }
+        // An Invalid cell's blocker ("session canary failed") is the
+        // reason the cell could not be tested; a later non-test insert
+        // must not silently drop it — the limitations paragraph exists
+        // to surface exactly that text. A real test (coverage) or a
+        // fresh Invalid verdict may still replace it.
+        if self.cells.get(&key).is_some_and(|existing| {
+            existing.state == CellState::Invalid
+                && existing.blocker.is_some()
+                && cell.state != CellState::Invalid
+                && !cell.state.counts_as_coverage()
+        }) {
+            return self;
+        }
         self.cells.insert(key, cell);
         self
     }
@@ -454,9 +467,23 @@ impl GapAudit {
 
     /// Gaps that a single experiment can close without new fixtures.
     pub fn quick_wins(&self) -> Vec<Gap> {
+        // A cell with no oracle is not closable by a single experiment —
+        // no observation would distinguish the hypothesis from its
+        // rival — so it is not a quick win even when nothing blocks it.
+        let no_oracle: std::collections::HashSet<(&str, &str)> = self
+            .cells
+            .values()
+            .filter(|c| c.oracle == super::effort_planner::OracleStrength::None)
+            .map(|c| (c.surface.as_str(), c.class.as_str()))
+            .collect();
         self.gaps()
             .into_iter()
-            .filter(|g| !g.needs_setup && g.blocker.is_none() && g.state.is_measurable_gap())
+            .filter(|g| {
+                !g.needs_setup
+                    && g.blocker.is_none()
+                    && g.state.is_measurable_gap()
+                    && !no_oracle.contains(&(g.surface.as_str(), g.class.as_str()))
+            })
             .collect()
     }
 

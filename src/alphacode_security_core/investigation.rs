@@ -875,17 +875,29 @@ impl InvestigationIntelligence {
                     && matches!(decide(policy, &lead.asset), ScopeDecision::Allowed { .. })
             })
             .max_by(|a, b| {
-                if a.research.plan.is_some() || b.research.plan.is_some() {
-                    return a
-                        .priority_score()
-                        .total_cmp(&b.priority_score())
-                        .then_with(|| b.id.cmp(&a.id));
-                }
-                let utility = |lead: &InvestigationLead| {
-                    u128::from(lead.information_gain) + u128::from(lead.impact_potential)
+                // One scalar key per lead, computed before comparing.
+                // The old comparator chose its metric per pair (plan
+                // score when either lead had a plan, utility ratio when
+                // neither did), which is not a transitive ordering: the
+                // "maximum" depended on iteration order, and any planned
+                // lead beat every unplanned one by construction
+                // (unplanned scores exactly 0.0). The rule is now
+                // explicit and total: planned leads rank by plan score;
+                // unplanned leads rank below them by utility per unit
+                // cost and risk.
+                let key = |lead: &InvestigationLead| -> (u8, f64) {
+                    if lead.research.plan.is_some() {
+                        (1, lead.priority_score())
+                    } else {
+                        let utility =
+                            f64::from(lead.information_gain) + f64::from(lead.impact_potential);
+                        let denom = (f64::from(lead.cost) + 1.0) * (f64::from(lead.risk) + 1.0);
+                        (0, utility / denom)
+                    }
                 };
-                (utility(a) * (u128::from(b.cost) + 1) * (u128::from(b.risk) + 1))
-                    .cmp(&(utility(b) * (u128::from(a.cost) + 1) * (u128::from(a.risk) + 1)))
+                let (ka, kb) = (key(a), key(b));
+                ka.0.cmp(&kb.0)
+                    .then_with(|| ka.1.total_cmp(&kb.1))
                     .then_with(|| b.id.cmp(&a.id))
             })
     }

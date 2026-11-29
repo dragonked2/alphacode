@@ -441,6 +441,10 @@ pub fn plan_with_budget(
         .iter()
         .map(|h| (h.id.clone(), (h.setup_cost + h.probe_cost).max(0.0)))
         .collect();
+    let setup_costs: std::collections::HashMap<String, f64> = items
+        .iter()
+        .map(|h| (h.id.clone(), h.setup_cost.max(0.0)))
+        .collect();
     let mut full = plan(items);
     if !budget_hours.is_finite() || budget_hours <= 0.0 {
         return (full, Vec::new());
@@ -457,6 +461,13 @@ pub fn plan_with_budget(
             deferred.push(item);
         }
     }
+    // The backlog must describe the admitted plan, not the unfiltered
+    // one: it previously summed setup over *all* items, so a budgeted
+    // plan overstated the setup it actually carried.
+    full.setup_backlog = admitted
+        .iter()
+        .map(|item| setup_costs.get(&item.id).copied().unwrap_or(0.0))
+        .sum();
     full.ordered = admitted;
     (full, deferred)
 }

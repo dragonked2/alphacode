@@ -258,14 +258,13 @@ impl Hypothesis {
             .iter()
             .filter(|(_, supports)| *supports == Some(true))
             .count();
-        // Retain explicit contradictory analysis as a blocker until resolved.
-        let refuting = self
-            .evidence
+        // Refuting evidence is held to the same standard as supporting:
+        // the same non-empty, non-analysis/payload filter applies. An
+        // empty `Some(false)` item used to cap confidence on its own.
+        let refuting = observations
             .iter()
-            .filter(|e| e.supports_hypothesis == Some(false))
-            .map(|e| e.data.as_str())
-            .collect::<HashSet<_>>()
-            .len();
+            .filter(|(_, supports)| *supports == Some(false))
+            .count();
         let total = supporting + refuting;
 
         if total == 0 {
@@ -346,7 +345,20 @@ impl Hypothesis {
                 .contains(&prediction.to_ascii_lowercase())
         {
             // The prediction was observed: this is not a negative result.
+            // Undo the reassessment an earlier negative streak caused —
+            // the counter was reset but the status and auto-blocker were
+            // stranded, leaving a live hypothesis marked un-testable.
             self.equivalent_negative_count = 0;
+            if self.status == HypothesisStatus::InsufficientData {
+                self.status = HypothesisStatus::InProgress;
+            }
+            if self
+                .blocker
+                .as_deref()
+                .is_some_and(|b| b.contains("equivalent negative probes"))
+            {
+                self.blocker = None;
+            }
             return None;
         }
 

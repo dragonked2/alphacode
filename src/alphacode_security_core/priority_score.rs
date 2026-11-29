@@ -90,7 +90,13 @@ pub fn score(inputs: &PriorityInputs) -> (f64, bool) {
         return (0.0, true);
     }
 
-    let impact = inputs.impact.clamp(1.0, 5.0);
+    // NaN-safe, unlike a bare clamp: a NaN impact used to flow through
+    // and silently bottom-rank the hypothesis with inadmissible=false.
+    let impact = if inputs.impact.is_finite() {
+        inputs.impact.clamp(1.0, 5.0)
+    } else {
+        1.0
+    };
     let reachability = clamp01(inputs.reachability);
     let state_sufficiency = clamp01(inputs.state_sufficiency);
     let evidence_yield = clamp01(inputs.evidence_yield);

@@ -96,6 +96,12 @@ pub fn canonical_skill_id(id: &str) -> &str {
         "sqli" | "sql-injection" | "ldap-injection" | "ldap-security" => "hunt-sqli",
         "nosqli" | "nosql-injection" | "nosql-security" => "hunt-nosql",
         "ssrf" => "hunt-ssrf",
+        // Operator decision emissions (operator.rs): these three ids
+        // are what the operator asks to load, and they resolved to
+        // nothing before this mapping existed.
+        "validation" => "finding-validation",
+        "chain-analysis" => "chain-reasoning",
+        "vulnerability-report" => "report",
         "idor" | "cross-tenant-access" | "missing-authorization" | "broken-access-control" => {
             "hunt-idor"
         }
@@ -176,6 +182,24 @@ pub fn canonical_skill_id(id: &str) -> &str {
         "webauthn" | "passkey" | "passkeys" | "fido" | "fido2" => "hunt-passkeys",
         "nextjs" => "hunt-nextjs",
         "mobile-security" | "mobile-api" => "hunt-mobile-api",
+        // Technology-router ids whose bundled equivalents live under
+        // different names. `skills_for_technology` emits these for
+        // language/framework/infra detections; without arms they passed
+        // through unchanged and resolved to nothing — the operator
+        // collected them into `skills_to_load` as silent no-ops.
+        "certificate-analysis" | "tls-security" | "vpn-security" | "network-security" => {
+            "network-cloud-triage"
+        }
+        "crypto-attack" | "cryptography" => "crypto-audit",
+        "dns-rebinding" => "hunt-ssrf",
+        "dns-security" => "recon-deep",
+        "dotnet-security" | "go-security" | "java-security" | "php-security"
+        | "python-security" | "rails-security" | "rust-security" | "source-code-audit" => {
+            "code-audit"
+        }
+        "firmware-analysis" | "iot-security" => "client-reverse",
+        "hybrid-app-security" | "mobile-api-security" => "hunt-mobile-api",
+        "http3" | "quic" | "http3-security" => "hunt-http3",
         // Per-technique bypass ids -> the skill that teaches the family
         "bypass-clte_smuggle" | "bypass-tete_obfuscation" | "bypass-h2_downgrade_desync" => {
             "hunt-desync"
@@ -533,6 +557,9 @@ impl SkillRouter {
             skills.push("web-server-security".to_string());
             skills.push("http-smuggling".to_string());
         }
+        if lower.contains("http/3") || lower.contains("http3") || has_token("quic") {
+            skills.push("http3-security".to_string());
+        }
         if lower.contains("redis") || lower.contains("memcached") {
             skills.push("cache-security".to_string());
             skills.push("cache-poisoning".to_string());
@@ -678,7 +705,7 @@ impl SkillRouter {
             }
             VulnerabilityClass::InsecureStorage => vec!["secret-analysis".to_string()],
             VulnerabilityClass::LdapInjection | VulnerabilityClass::LdapInjectionAdvanced => {
-                vec!["command-injection".to_string()]
+                vec!["ldap-injection".to_string()]
             }
             // Modern vulnerability classes
             VulnerabilityClass::PrototypePollution => vec!["prototype-pollution".to_string()],
@@ -1056,6 +1083,10 @@ mod tests {
             "hunt-subdomain-takeover",
             "hunt-cache-poisoning",
             "hunt-desync",
+            "hunt-http3",
+            "code-audit",
+            "crypto-audit",
+            "finding-validation",
             "hunt-oauth",
             "hunt-saml-sso",
             "hunt-crlf",
@@ -1153,6 +1184,115 @@ mod tests {
                 BUNDLED_KEYS.contains(&canonical_skill_id(bypass)),
                 "{bypass}"
             );
+        }
+    }
+
+    #[test]
+    fn technology_router_ids_resolve_to_bundled_keys() {
+        // The technology router emitted ids (dns-rebinding, tls-security,
+        // java-security, …) that canonicalized to nothing and were loaded
+        // as silent no-ops. Every id it can emit must land on a bundled
+        // key after canonicalization.
+        const BUNDLED_KEYS: &[&str] = &[
+            "bugbounty",
+            "recon",
+            "recon-js",
+            "recon-deep",
+            "hunt-xss",
+            "hunt-sqli",
+            "hunt-nosql",
+            "hunt-ssrf",
+            "hunt-ssrf-advanced",
+            "hunt-idor",
+            "hunt-ssti",
+            "hunt-xxe",
+            "hunt-path-traversal",
+            "hunt-csrf",
+            "hunt-cors",
+            "hunt-open-redirect",
+            "hunt-auth-bypass",
+            "hunt-mfa",
+            "hunt-api",
+            "hunt-race",
+            "hunt-business-logic",
+            "cross-feature-workflows",
+            "hunt-upload",
+            "hunt-deserialization",
+            "hunt-headers",
+            "hunt-apikey-leak",
+            "hunt-prototype-pollution",
+            "hunt-graphql",
+            "hunt-jwt",
+            "hunt-websocket",
+            "hunt-subdomain-takeover",
+            "hunt-cache-poisoning",
+            "hunt-desync",
+            "hunt-http3",
+            "hunt-oauth",
+            "hunt-saml-sso",
+            "hunt-crlf",
+            "hunt-account-recovery",
+            "hunt-memory",
+            "supply-chain",
+            "findings-lifecycle",
+            "hunt-realtime",
+            "advanced-techniques",
+            "network-cloud-triage",
+            "cloud-config",
+            "hunt-passkeys",
+            "hunt-nextjs",
+            "hunt-mobile-api",
+            "client-reverse",
+            "code-audit",
+            "crypto-audit",
+            "ctf",
+            "nodejs-security",
+            "web3-security-research",
+        ];
+        for tech in [
+            "graphql",
+            "grpc",
+            "websockets",
+            "rest api",
+            "soap",
+            "json-rpc",
+            "react",
+            "nextjs",
+            "java spring",
+            "php laravel",
+            "python django",
+            "go gin",
+            "rust actix",
+            ".net core",
+            "ruby on rails",
+            "dns",
+            "tls",
+            "vpn",
+            "iot",
+            "firmware",
+            "mobile",
+            "network",
+            "cryptography",
+            "source code",
+            "certificate",
+            "http/3 quic",
+            "nginx",
+            "aws",
+            "mysql",
+            "mongodb",
+            "redis",
+            "elasticsearch",
+            "kafka",
+            "kubernetes",
+            "webauthn",
+        ] {
+            for id in SkillRouter::skills_for_technology(tech) {
+                let canonical = canonical_skill_id(&id);
+                assert!(
+                    BUNDLED_KEYS.contains(&canonical),
+                    "tech '{tech}' emits '{id}' -> '{canonical}', not a bundled key"
+                );
+            }
         }
     }
 

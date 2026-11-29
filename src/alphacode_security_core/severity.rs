@@ -125,18 +125,38 @@ impl CvssInputs {
         if !self.is_complete() {
             return None;
         }
-        let av = self.attack_vector.as_deref().unwrap_or("");
-        let ac = self.attack_complexity.as_deref().unwrap_or("");
-        let scope_changed = self.scope.as_deref() == Some("changed");
-        let pr = self.privileges_required.as_deref().unwrap_or("");
-        let ui = self.user_interaction.as_deref().unwrap_or("");
-        let c = self.confidentiality.as_deref().unwrap_or("");
-        let i = self.integrity.as_deref().unwrap_or("");
-        let a = self.availability.as_deref().unwrap_or("");
+        // Normalise case first: every comparison below is against
+        // lowercase literals, so CVSS-canonical spellings ("Network",
+        // "N", "High") used to fail every band check and fall through
+        // to a confident `Low` instead of rating — or refusing.
+        let lower = |v: &Option<String>| v.as_deref().unwrap_or("").to_lowercase();
+        let av_owned = lower(&self.attack_vector);
+        let ac_owned = lower(&self.attack_complexity);
+        let pr_owned = lower(&self.privileges_required);
+        let ui_owned = lower(&self.user_interaction);
+        let c_owned = lower(&self.confidentiality);
+        let i_owned = lower(&self.integrity);
+        let a_owned = lower(&self.availability);
+        let av = av_owned.as_str();
+        let ac = ac_owned.as_str();
+        let scope_changed =
+            matches!(self.scope.as_deref(), Some(s) if s.eq_ignore_ascii_case("changed"));
+        let pr = pr_owned.as_str();
+        let ui = ui_owned.as_str();
+        let c = c_owned.as_str();
+        let i = i_owned.as_str();
+        let a = a_owned.as_str();
 
         let impact = [c, i, a];
         let all_high = impact.iter().all(|&x| x == "high");
         let any_high = impact.contains(&"high");
+
+        // Zero impact is zero impact: with C/I/A all `none`, no
+        // combination of reachability bands above Low — the network /
+        // no-privileges clause used to return High here.
+        if impact.iter().all(|&x| x == "none") {
+            return Some(Severity::Low);
+        }
 
         // Network + no privs + no UI + any high impact => critical band.
         // High attack complexity caps the band: a race-window or
@@ -354,11 +374,26 @@ pub struct ProgramPolicy {
 
 impl ProgramPolicy {
     fn class_matches(list: &[String], class: &str) -> Option<String> {
-        let needle = class.to_lowercase();
+        // Token-boundary matching: substring-both-ways meant an empty
+        // entry matched *every* class and a one-character entry ("s",
+        // "x") matched nearly all, flagging every finding as known or
+        // out of scope. Entries now match on whole tokens (split on
+        // `_`, `-`, spaces, `/`), and tokens under 2 chars never match.
+        let tokens = |text: &str| -> Vec<String> {
+            text.to_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| t.len() >= 2)
+                .map(str::to_string)
+                .collect()
+        };
+        let needle_tokens = tokens(class);
+        if needle_tokens.is_empty() {
+            return None;
+        }
         list.iter()
             .find(|entry| {
-                let e = entry.to_lowercase();
-                needle.contains(&e) || e.contains(&needle)
+                let entry_tokens = tokens(entry);
+                !entry_tokens.is_empty() && entry_tokens.iter().any(|t| needle_tokens.contains(t))
             })
             .cloned()
     }

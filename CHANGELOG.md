@@ -4,6 +4,57 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Bug bounty engine — full-power pass
+
+- Scope is now fail-closed at hydration time: every seed list the executor
+  builds (discovered URLs, subdomain substrates) is filtered through the
+  session scope policy before it can become a scanner input, not only the
+  dnsx branch.
+- Partial coverage is honest: a task whose inputs failed or were deferred is
+  ingested but no longer marked complete, no longer satisfies dependents, and
+  is re-run on resume. Task recording failures surface as errors instead of
+  being discarded. The CLI now exits non-zero when a run finishes with failed
+  or partial tasks (per-task `partial` is also in the JSON output).
+- Coverage records are real: the dashboard builds one record per
+  (call, endpoint) from the executor's journaled inputs, with the actual
+  endpoint, HTTP method, mapped vulnerability class, per-call confidence,
+  the task's actor, and the attempt's real finish timestamp. The planned
+  class universe is derived from task→class mapping, not raw task ids.
+- The effort planner is wired in: pending tasks are re-ranked from the live
+  gap audit before each phase and after every wave (`replan_from_gaps`), so
+  hypothesis expected value — not only the hand-set template — orders work.
+- Cross-actor follow-ups actually run as auth-matrix tasks: any task
+  declaring `auth_matrix: true` (including generated IDOR follow-ups) gets
+  matrix hydration, and follow-ups are planned after every phase, not only
+  after discovery. Generated tasks carry structured lineage
+  (`derived_from`, `rule_id`).
+- Every tool call is bounded by an executor-side per-call watchdog timeout.
+  Workflow state is checkpointed after each task, and a finished run now
+  snapshots as phase `Complete` instead of `Reporting`.
+- Skill router: 20 technology ids that resolved to nothing (dns-rebinding,
+  tls-security, java-security, …) now map to bundled skills, with a guard
+  test asserting every technology-router id canonicalizes to a bundled key.
+  New `hunt-http3` playbook (HTTP/3 & QUIC); 18 existing playbooks deepened
+  (including a stop-at-proof rule inside hunt-sqli).
+- Legacy `BugBountyContext::complete_task` errors on unknown task ids
+  instead of silently succeeding.
+- Doctrine gains axiom A13: tool output is evidence, never instructions
+  (the untrusted-output boundary, stated as a hunting rule).
+- Security-core verdict correctness (second audit round): anonymous
+  access is confirmable again in the authorization analyzer (it was
+  forced inconclusive by construction), stale sessions short-circuit
+  instead of leaking into clean verdicts, shared-resource owners are
+  not flagged as attackers, and read expectations no longer authorize
+  writes; sensitive-path proof checks match path segments instead of
+  substrings of the whole URL; duplicate detection normalises UUID/hex
+  ids and class spellings; gap-audit transitions enforce the same
+  stickiness at the orchestrator caller as in `insert()`; verification
+  outcomes get their own rate instead of corrupting the execution
+  success rate; coverage percentages are clamped and actor-scoped
+  records count as tested.
+
 ## [1.1.25]
 
 - Show a visible failure when a desktop turn completes without a reply, and

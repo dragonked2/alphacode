@@ -1084,16 +1084,21 @@ impl AttackChain {
         // produced, verbatim (case-insensitive), by an EARLIER link.
         // A required state nobody produces is a story, not a chain.
         let handoffs_ok = self.links.iter().enumerate().skip(1).all(|(idx, link)| {
-            link.required_state
+            // A link with no required state has nothing to hand off: the
+            // requirement is vacuously satisfied. Treating it as a failed
+            // hand-off made FullyValidated unreachable for such chains.
+            match link
+                .required_state
                 .as_ref()
                 .filter(|state| !state.trim().is_empty())
-                .is_some_and(|required| {
-                    self.links[..idx].iter().any(|earlier| {
-                        earlier.produces_state.as_ref().is_some_and(|produced| {
-                            produced.trim().eq_ignore_ascii_case(required.trim())
-                        })
+            {
+                None => true,
+                Some(required) => self.links[..idx].iter().any(|earlier| {
+                    earlier.produces_state.as_ref().is_some_and(|produced| {
+                        produced.trim().eq_ignore_ascii_case(required.trim())
                     })
-                })
+                }),
+            }
         });
         if self.all_dependencies_satisfied()
             && self.evidence.iter().any(|e| !e.trim().is_empty())

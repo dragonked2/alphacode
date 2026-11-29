@@ -3,6 +3,11 @@
 //! This module extends the standard agent loop with bug bounty-specific
 //! capabilities: intelligent tool chaining, attack surface tracking,
 //! vulnerability correlation, and explicit task tracking.
+//!
+//! NOTE: this is a legacy, self-contained task model. The production CLI
+//! workflow runs through `bugbounty_orchestrator` + `bugbounty_executor`;
+//! this context is retained for the agent loop's bookkeeping only and
+//! must not grow a second, divergent execution path.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -366,16 +371,23 @@ impl BugBountyContext {
     }
 
     /// Complete a task.
+    ///
+    /// An unknown id is an error, not a silent success: silently
+    /// returning `Ok` for a task that was never registered made callers
+    /// believe work had been recorded when it had not.
     pub async fn complete_task(&self, task_id: &str, result: String) -> Result<()> {
         let mut pending = self.pending_tasks.write().await;
         let mut completed = self.completed_tasks.write().await;
 
-        if let Some(pos) = pending.iter().position(|t| t.id == task_id) {
-            let mut task = pending.remove(pos);
-            task.completed = true;
-            task.result = Some(result);
-            completed.push(task);
-        }
+        let Some(pos) = pending.iter().position(|t| t.id == task_id) else {
+            anyhow::bail!(
+                "unknown task `{task_id}`: it was never registered or has already completed"
+            );
+        };
+        let mut task = pending.remove(pos);
+        task.completed = true;
+        task.result = Some(result);
+        completed.push(task);
 
         Ok(())
     }

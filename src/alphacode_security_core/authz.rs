@@ -251,7 +251,10 @@ impl ResourceRef {
     pub fn declares_access_for(&self, identity: &TestIdentity) -> bool {
         match self.visibility {
             ResourceVisibility::Public => true,
-            ResourceVisibility::Shared => self.shared_with.contains(&identity.id),
+            ResourceVisibility::Shared => {
+                self.owner.as_deref() == Some(identity.id.as_str())
+                    || self.shared_with.contains(&identity.id)
+            }
             ResourceVisibility::Private => self.owner.as_deref() == Some(identity.id.as_str()),
             ResourceVisibility::Undetermined => false,
         }
@@ -631,7 +634,12 @@ pub struct AuthorizationAssessment {
 impl AuthorizationAssessment {
     pub fn confidence(&self) -> Confidence {
         if !self.verdict.is_vulnerability() {
-            return if self.verdict == AuthorizationVerdict::Inconclusive {
+            // A clean verdict drawn while requirements are still unmet
+            // (a fresh session, a declared owner) is not high-confidence:
+            // the evidence that would settle it was never collected.
+            return if self.verdict == AuthorizationVerdict::Inconclusive
+                || !self.unmet_requirements.is_empty()
+            {
                 Confidence::Low
             } else {
                 Confidence::High
@@ -642,9 +650,11 @@ impl AuthorizationAssessment {
         // notch rather than nudging it down.
         match (self.supporting_exchanges, self.unmet_requirements.len()) {
             (0..=1, _) => Confidence::Low,
-            (2, 0) => Confidence::Certain,
+            // Monotonic in evidence: the old arms gave Certain at
+            // exactly 2 exchanges but only High at 3+, so collecting
+            // *more* corroboration lowered the stated confidence.
+            (_, 0) => Confidence::Certain,
             (2, 1) => Confidence::High,
-            (_, 0) => Confidence::High,
             _ => Confidence::Medium,
         }
     }
@@ -699,7 +709,13 @@ impl AuthorizationMatrix {
     }
 
     /// Declare that `identity` is expected to reach `resource`.
+    ///
+    /// The most recent declaration for a pair wins: the set previously
+    /// kept contradictory allow+deny entries side by side, and lookup
+    /// order silently resolved every contradiction to "denied".
     pub fn expect_allowed(&mut self, identity: &str, resource: &str) -> &mut Self {
+        self.read_expectations
+            .retain(|e| !(e.identity == identity && e.resource == resource));
         self.read_expectations.insert(ExpectationKey {
             identity: identity.to_string(),
             resource: resource.to_string(),
@@ -710,6 +726,8 @@ impl AuthorizationMatrix {
 
     /// Declare that `identity` is expected to be refused `resource`.
     pub fn expect_denied(&mut self, identity: &str, resource: &str) -> &mut Self {
+        self.read_expectations
+            .retain(|e| !(e.identity == identity && e.resource == resource));
         self.read_expectations.insert(ExpectationKey {
             identity: identity.to_string(),
             resource: resource.to_string(),
@@ -1261,9 +1279,14 @@ fn analyze_access_inner(
         );
     }
 
-    // An unauthenticated or stale session makes every response uninformative
-    // about the authorization check.
-    let session_usable = identity.is_none_or(|i| i.authenticated);
+    // A stale session makes every response uninformative about the
+    // authorization check. The anonymous identity is exempt: having no
+    // session at all is its defining property, and an unauthenticated
+    // caller reaching a private object is the strongest IDOR signal
+    // there is — treating it as a dead session made anonymous access
+    // unconfirmable by construction.
+    let session_usable =
+        identity.is_none_or(|i| i.authenticated || i.roles.contains(&Role::Anonymous));
     if !session_usable {
         causes.push(FalsePositiveCause::StaleSession);
         requirements.push(AuthzRequirement {
@@ -1273,6 +1296,17 @@ fn analyze_access_inner(
                               nothing about the authorization check"
             ),
         });
+        // Short-circuit: no verdict below this point (enforced, public,
+        // authorized) can be trusted when the session itself was dead.
+        return finish(
+            AuthorizationVerdict::Inconclusive,
+            causes,
+            requirements,
+            format!(
+                "{identity_id} has no usable session, so no authorization \
+                 verdict can be drawn from its responses"
+            ),
+        );
     }
 
     let Some(identity) = identity else {
@@ -1330,7 +1364,9 @@ fn analyze_access_inner(
             );
         }
         ResourceVisibility::Shared => {
-            if resource.shared_with.contains(&identity.id) {
+            if resource.owner.as_deref() == Some(identity.id.as_str())
+                || resource.shared_with.contains(&identity.id)
+            {
                 causes.push(FalsePositiveCause::AuthorizedSharing);
                 return finish(
                     AuthorizationVerdict::AuthorizedAccess,
@@ -1373,8 +1409,12 @@ fn analyze_access_inner(
     }
 
     // A declared expectation overrides the ownership reading when the two
-    // disagree, and the disagreement is itself worth surfacing.
-    if let Some(expected_allowed) = case.matrix.expectation(&identity.id, resource_label)
+    // disagree, and the disagreement is itself worth surfacing. The
+    // matrix stores *read* expectations only, so it may authorize a Read
+    // and nothing else — applying it to writes would wave through
+    // exactly the BFLA/write-authz failures this analyzer exists to catch.
+    if operation == AccessOperation::Read
+        && let Some(expected_allowed) = case.matrix.expectation(&identity.id, resource_label)
         && expected_allowed
     {
         causes.push(FalsePositiveCause::AuthorizedSharing);

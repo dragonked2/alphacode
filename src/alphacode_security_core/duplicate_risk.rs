@@ -68,28 +68,79 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     intersection / union
 }
 
+/// Is this path segment an object identifier rather than a route word?
+/// Numeric ids were the only shape recognised before, so the same
+/// endpoint carrying a UUID or hex id scored as a *different* endpoint
+/// and real duplicates slipped through as novel.
+fn is_id_segment(seg: &str) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.bytes().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // UUID: 8-4-4-4-12 hex groups.
+    let groups: Vec<&str> = seg.split('-').collect();
+    if groups.len() == 5
+        && groups.iter().map(|g| g.len()).collect::<Vec<_>>() == [8, 4, 4, 4, 12]
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    // Bare hex id (Mongo ObjectId, hashes, tokens) of 8+ chars.
+    seg.len() >= 8 && seg.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Endpoint tokens keep short segments (`v1`, `v2`): the title
+/// tokenizer's ≥3-char filter made `/api/v1/users` and `/api/v2/users`
+/// token-identical.
+fn endpoint_tokens(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(str::to_string)
+        .collect()
+}
+
 /// Endpoint similarity: exact path, or one path is the other with an id
 /// segment changed (the classic `/orders/123` vs `/orders/456` duplicate).
 fn endpoint_similarity(a: &str, b: &str) -> f64 {
     let norm = |p: &str| {
         p.trim_matches('/')
             .split('/')
-            .map(|seg| {
-                if !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_digit()) {
-                    "{id}"
-                } else {
-                    seg
-                }
-            })
+            .map(|seg| if is_id_segment(seg) { "{id}" } else { seg })
             .collect::<Vec<_>>()
             .join("/")
     };
     let (na, nb) = (norm(a), norm(b));
+    if na.is_empty() || nb.is_empty() {
+        // Two missing endpoints are not an exact match.
+        return 0.0;
+    }
     if na == nb {
         return 1.0;
     }
-    let (ta, tb) = (tokens(&na), tokens(&nb));
+    let (ta, tb) = (endpoint_tokens(&na), endpoint_tokens(&nb));
     jaccard(&ta, &tb)
+}
+
+/// Class similarity: exact equality was the only match before, so
+/// `"idor"` vs `"idor_bola"` — the same class in two spellings — scored
+/// 0.0 and lost the full class term. Classes match when they are equal
+/// or one extends the other at an underscore boundary.
+fn class_similarity(a: &str, b: &str) -> f64 {
+    let norm = |c: &str| c.to_lowercase().replace('-', "_");
+    let (a, b) = (norm(a), norm(b));
+    if a == b
+        || a.strip_prefix(&b).is_some_and(|rest| rest.starts_with('_'))
+        || b.strip_prefix(&a).is_some_and(|rest| rest.starts_with('_'))
+    {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// Score one candidate against the known-report list.
@@ -106,11 +157,7 @@ pub fn duplicate_risk(candidate: &CandidateFinding, known: &[KnownReport]) -> Du
     for report in known {
         let title_sim = jaccard(&cand_title, &tokens(&report.title));
         let endpoint_sim = endpoint_similarity(&candidate.endpoint, &report.endpoint);
-        let class_sim = if cand_class == report.vuln_class.to_lowercase() {
-            1.0
-        } else {
-            0.0
-        };
+        let class_sim = class_similarity(&cand_class, &report.vuln_class);
         let similarity = 0.5 * title_sim + 0.3 * endpoint_sim + 0.2 * class_sim;
         if best.as_ref().is_none_or(|(s, _)| similarity > *s) {
             best = Some((similarity, report.title.clone()));
@@ -121,7 +168,15 @@ pub fn duplicate_risk(candidate: &CandidateFinding, known: &[KnownReport]) -> Du
         Some((sim, _)) => (sim, None),
         None => (0.0, None),
     };
-    let multiplier = (1.0 - 0.9 * closest_similarity).clamp(0.1, 1.0);
+    // One threshold for naming and pricing: a resemblance too weak to
+    // name (below 0.45) used to cut the candidate's priority by up to
+    // ~40% anyway — an invisible, unarguable discount.
+    let priced_similarity = if closest_match.is_some() {
+        closest_similarity
+    } else {
+        0.0
+    };
+    let multiplier = (1.0 - 0.9 * priced_similarity).clamp(0.1, 1.0);
     DuplicateRisk {
         novelty: 1.0 - closest_similarity,
         multiplier,

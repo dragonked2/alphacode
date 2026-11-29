@@ -102,6 +102,10 @@ pub struct ControlRecord {
     /// Server-reported remaining budget, when the target exposes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining_reported: Option<i64>,
+    /// Spend counter value at the moment this key first classified as
+    /// `ControlWorks`; spend after that point is the waste metric.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_at_close: Option<u32>,
     pub timestamp: String,
 }
 
@@ -164,11 +168,32 @@ impl ControlLedger {
         let key = ControlRecord::key(&surface, &control_class);
         let attempts = self.spend.get(&key).copied().unwrap_or(0);
 
-        let downgrade_blocked = self
-            .records
-            .get(&key)
-            .map(|existing| existing.outcome.is_candidate() && !outcome.is_candidate())
+        // Outcome strength is a lattice: a later classification may
+        // only replace a record with one at least as strong. The old
+        // guard protected candidates only, so a later `Invalid` (a
+        // measurement failure) erased a proven `ControlWorks` and
+        // reopened a closed question — contradicting the gap audit,
+        // which refuses exactly that downgrade.
+        fn strength(outcome: &ControlOutcome) -> u8 {
+            match outcome {
+                ControlOutcome::ControlBypassed | ControlOutcome::Finding => 4,
+                ControlOutcome::ControlWorks => 3,
+                ControlOutcome::Observation => 2,
+                ControlOutcome::Invalid => 1,
+            }
+        }
+        let existing = self.records.get(&key);
+        let downgrade_blocked = existing
+            .map(|e| strength(&outcome) < strength(&e.outcome))
             .unwrap_or(false);
+        let spend_at_close = if outcome == ControlOutcome::ControlWorks {
+            match existing {
+                Some(e) if e.outcome == ControlOutcome::ControlWorks => e.spend_at_close,
+                _ => Some(attempts),
+            }
+        } else {
+            existing.and_then(|e| e.spend_at_close)
+        };
 
         if !downgrade_blocked {
             self.records.insert(
@@ -180,6 +205,7 @@ impl ControlLedger {
                     reason: reason.into(),
                     attempts,
                     remaining_reported: None,
+                    spend_at_close,
                     timestamp: chrono::Utc::now().to_rfc3339(),
                 },
             );
@@ -265,16 +291,21 @@ impl ControlLedger {
 
     /// Total attempts spent on controls that were already known to work. This
     /// is the waste metric from the retrospective; it should trend to zero.
+    /// Only spend *after* the key first closed as `ControlWorks` counts:
+    /// the attempts that established the control works are the probing
+    /// cost, not waste.
     pub fn wasted_attempts(&self) -> u32 {
-        self.spend
-            .iter()
-            .filter(|(key, _)| {
-                self.records
-                    .get(*key)
-                    .map(|r| r.outcome == ControlOutcome::ControlWorks)
-                    .unwrap_or(false)
+        self.records
+            .values()
+            .filter(|r| r.outcome == ControlOutcome::ControlWorks)
+            .map(|r| {
+                let total = self
+                    .spend
+                    .get(&ControlRecord::key(&r.surface, &r.control_class))
+                    .copied()
+                    .unwrap_or(0);
+                total.saturating_sub(r.spend_at_close.unwrap_or(total))
             })
-            .map(|(_, n)| *n)
             .sum()
     }
 
@@ -387,6 +418,11 @@ mod tests {
 
         // The core rule: a limiter that throttles correctly ends the question.
         assert!(!ledger.should_continue("POST /login", "rate_limit"));
+        // The two attempts above *established* that the control works —
+        // probing cost, not waste. Only spend after the close is waste.
+        assert_eq!(ledger.wasted_attempts(), 0);
+        ledger.charge_attempt("POST /login", "rate_limit");
+        ledger.charge_attempt("POST /login", "rate_limit");
         assert_eq!(ledger.wasted_attempts(), 2);
         assert!(ledger.candidates().is_empty());
     }

@@ -46,8 +46,81 @@ Middleware is a *matcher*, not a wall. For every protected route, test whether m
 - Batch requests (`?batch=1`) mixing a permitted query with a privileged mutation; input validation via zod checks *shape*, not *ownership* — every id argument is a BOLA candidate.
 - Subscription/websocket procedures authenticating once at handshake and never re-checking on topic change (pair with `hunt-realtime`).
 
+## 7. FIXTURES AND CONTROLS
+
+Next.js differentials are easy to hallucinate from a single response. Set up
+the controls before probing:
+
+- **Two accounts, one canary object each.** Create a private page or record
+  under account A containing a unique synthetic string. Every leak claim is
+  "B's response (or an anonymous response) contains A's canary bytes" —
+  matched in the raw body, never inferred from a rendered page.
+- **Layer map for the target route.** Record which layers are present for
+  the route under test: CDN cache headers (`x-nextjs-cache`, `cf-cache-status`,
+  `age`), middleware evidence (redirects/rewrites on sibling paths), and
+  whether the route is static, ISR, or dynamic (`x-nextjs-prerender`,
+  response timing). A "middleware bypass" against a route middleware never
+  guarded is a fixture error, not a finding.
+- **Entitled control.** A loads the protected route normally and the canary
+  renders. **Negative control:** a sibling route that *does* enforce auth in
+  the handler returns 401/403 to B — proving the app can check, and this
+  path doesn't.
+- **Cache isolation.** Repeat every cross-user test with a cache-busting
+  query parameter and compare against the un-busted response; note which
+  one the claim rests on.
+
+## 8. WORKED EXAMPLE — ROUTE HANDLER CACHED ACROSS USERS
+
+```text
+Target: GET /api/profile/export (route handler reading the session cookie)
+1. A (logged in) requests it → 200, body contains A's canary email token.
+   Response headers: x-nextjs-cache: MISS, no Cache-Control: private.
+2. B (logged in, different account) requests the same URL within the ISR
+   window → 200, body still contains A's canary. x-nextjs-cache: HIT.
+3. Negative control: B requests /api/profile (a dynamic handler) → B's own
+   data only. The app distinguishes users elsewhere; this handler doesn't.
+4. Cache-bust repeat: B requests /api/profile/export?cb=2 → MISS, B's own
+   data. Confirms the shared cache, not the handler logic, served A's data.
+Conclusion: the handler opted into static caching while reading cookies —
+one user's export is served to every authenticated user until revalidation.
+Severity from the exported data class, demonstrated with A's canary only.
+```
+
+## 9. FALSE-POSITIVE TRAPS
+
+- **Your own session in the "leak."** Browser prefetch and shared devtools
+  state make B's tab show A's data because it *is* A's session. Run actor
+  tests in isolated profiles or with raw HTTP tooling and distinct cookies.
+- **Public-by-design flight data.** RSC payloads include everything the
+  page renders publicly; a prop that looks internal (`role: "admin"` on a
+  public profile) is not a leak unless a protected value crosses. Match on
+  the canary, not on field names.
+- **Middleware theatre.** A path the matcher misses that returns the login
+  page's RSC payload — with no protected data in it — is a routing quirk,
+  not an auth bypass. The protected bytes must actually be present.
+- **Stale-version claims.** CVE-2025-29927-class header bypasses are fixed
+  on current lines; reporting them against a patched deployment because
+  the header is *accepted* (but no longer trusted) wastes the report.
+  Demonstrate the skipped check, not the accepted header.
+- **CDN, not Next.js.** A shared-cache leak may be the CDN's cache key,
+  not the app's. The cache-bust differential in §7 assigns the layer;
+  report against the layer that is wrong.
+
 ## REPORTING CHECKLIST
 - Name the disagreement: which layer (middleware, edge, RSC, cache, action) believed what, and which layer was wrong.
 - Show the raw flight/RSC response when claiming a payload leak — rendered screenshots hide the bug.
 - Version matters: state the Next.js version evidence (headers, chunk paths) and whether the issue survives on the current release line.
 - For Server Actions, include the action id and the page it was harvested from; unauthenticated and wrong-user calls are separate evidence lines.
+
+```
+[ ] Canary fixture: A's private object, B/anonymous capture contains its
+    exact bytes in the raw response (not a screenshot)
+[ ] Entitled control and a negative-control route captured for the same
+    route family
+[ ] Cache state (HIT/MISS, cache-bust repeat) recorded for every
+    cross-user claim
+[ ] Layer map stated: CDN, middleware, handler, RSC, Data Cache — which
+    one held the wrong belief
+[ ] Sibling surfaces checked or listed untested: route handler vs page
+    vs Server Action vs prefetch payload for the same object
+```

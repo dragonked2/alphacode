@@ -233,6 +233,7 @@ async fn orchestrate(
                 .map(|o| json!({
                     "task": o.task_id,
                     "ok": o.ok,
+                    "partial": o.partial,
                     "note": o.note,
                 }))
                 .collect::<Vec<_>>(),
@@ -253,9 +254,23 @@ async fn orchestrate(
     println!("{}", summary);
     println!("Workflow disposition: {disposition}");
     let failed = outcomes.iter().filter(|o| !o.ok).count();
+    let partial = outcomes.iter().filter(|o| o.ok && o.partial).count();
     if failed > 0 {
         println!(
             "\n{failed} task(s) failed. Re-run with --resume to retry only what did not complete."
+        );
+    }
+    if partial > 0 {
+        println!(
+            "\n{partial} task(s) finished with partial coverage (failed or deferred inputs). Re-run with --resume to attempt the rest."
+        );
+    }
+    // A run that left work failed or partial must not report success to
+    // scripts and CI: the report is written either way, but the exit
+    // code tells the truth about completeness.
+    if failed > 0 || partial > 0 {
+        anyhow::bail!(
+            "bug bounty workflow incomplete: {failed} failed, {partial} partial; re-run with --resume to retry only what did not complete"
         );
     }
     Ok(())
