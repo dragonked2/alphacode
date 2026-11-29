@@ -181,7 +181,8 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Cold Intel macOS builds can use most of an hour before integration tests link.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 120 || 60 }}
     steps:
       - uses: actions/checkout@v5
       - name: Install Linux system deps
