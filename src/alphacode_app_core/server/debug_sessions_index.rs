@@ -192,7 +192,7 @@ fn derive_smart_title(info: &SessionInfo) -> String {
 
 /// Collapse a session into the desktop sidebar's row shape.
 ///
-/// Fields mirror what `gui.ps1` renders: `id`, `title`, `detail`, plus the
+/// Fields mirror what the desktop session list renders: `id`, `title`, `detail`, plus the
 /// metadata a desktop workspace needs to label the chat (state, source, model,
 /// saved bookmark, working directory, last activity).
 fn session_row(info: &SessionInfo) -> Value {

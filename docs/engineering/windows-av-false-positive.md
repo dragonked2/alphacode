@@ -61,14 +61,9 @@ host.
 
 ## What changed
 
-- The host is built either way but is **no longer embedded by default**. It is
-  staged beside the binary (`build.rs` copies it to the cargo profile directory)
-  and shipped inside the release archive as a sibling.
-- `resolve_desktop_host()` looks for it in this order: explicit
-  `ALPHACODE_DESKTOP_HOST` → beside the running executable → the legacy
-  `~/.alphacode/gui/` location (so an in-place upgrade still finds the copy a
-  previous version extracted). Only the opt-in `embedded-gui-host` feature can
-  write an extracted copy, and it says so in the error path.
+- The Windows shortcut launcher is staged beside the CLI by `build.rs`
+  and shipped as a sibling in the release archive. It starts that adjacent
+  executable with `--gui`.
 - The release workflow assembles the Windows archive explicitly
   (`zip -j alphacode.exe AlphaCode.Desktop.exe`) instead of letting the generic
   action zip one binary, and fails if either input is missing.
@@ -341,7 +336,7 @@ Two consequences, both measured rather than assumed:
   appended block was invisible).
 - The AV-trigger guard now also runs against `AlphaCode.Desktop.exe` in both
   `release.yml` and `scripts/release-build.sh`; previously only the CLI was
-  scanned even though the host embeds `gui.ps1`.
+  scanned alongside the CLI.
 
 ### Measured results
 

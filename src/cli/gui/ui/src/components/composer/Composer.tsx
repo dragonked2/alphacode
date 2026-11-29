@@ -46,6 +46,7 @@ export function Composer({
   const isAr = lang === 'ar';
   const { setToolsCatalogOpen } = useApp();
 
+  const [connection, setConnection] = useState(() => bridge.getStatus());
   const [text, setText] = useState('');
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
   const [model, setModel] = useState(() => bridge.getModelInfo().model || '');
@@ -66,15 +67,16 @@ export function Composer({
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const MAX = 16_000;
+  const promptByteLimit = 64 * 1024;
+  const promptBytes = new TextEncoder().encode(text.trim()).length;
+  const isTooLarge = promptBytes > promptByteLimit;
 
   // Sync real models & capabilities from AlphaCode engine
   useEffect(() => {
+    const offStatus = bridge.onStatus(setConnection);
     const offModel = bridge.onModelInfo((info: ModelInfo) => {
       setModelInfo(info);
-      if (info.model) {
-        setModel(info.model);
-      }
+      setModel(info.model);
       if (info.effort) {
         const matchedEffort = EFFORTS.find(e => e.toLowerCase() === info.effort.toLowerCase());
         if (matchedEffort) setEffort(matchedEffort);
@@ -90,7 +92,7 @@ export function Composer({
     const onPrefillPrompt = (event: Event) => {
       const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean }>).detail;
       if (!detail || typeof detail.prompt !== 'string') return;
-      setText(detail.prompt.slice(0, MAX));
+      setText(detail.prompt);
       if (detail.focus !== false) {
         window.setTimeout(() => {
           const ta = textareaRef.current;
@@ -105,6 +107,7 @@ export function Composer({
     window.addEventListener('alphacode:open-model-picker', onOpenModelPicker);
     window.addEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     return () => {
+      offStatus();
       offModel();
       offCap();
       window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
@@ -220,7 +223,7 @@ export function Composer({
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
-    if (!hasWorkspace || !trimmed || isStreaming) return;
+    if (!hasWorkspace || !trimmed || isStreaming || isTooLarge) return;
 
     // Record into prompt history
     setPromptHistory(prev => {
@@ -257,7 +260,7 @@ export function Composer({
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [hasWorkspace, text, isStreaming, onSend, model, effort, modelList]);
+  }, [hasWorkspace, text, isStreaming, onSend, model, effort, modelList, isTooLarge]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -336,6 +339,16 @@ export function Composer({
 
   const selectedModel =
     modelList.find(m => m.id === model) || (model ? { id: model, label: model, provider: modelInfo.provider || '' } : null);
+  const modelStatus = connection !== 'connected'
+    ? (isAr ? 'جارٍ الاتصال بـ AlphaCode' : 'Connecting to AlphaCode')
+    : modelInfo.catalogAvailable === undefined
+      ? (isAr ? 'جاري تحميل النماذج…' : 'Loading models…')
+      : !modelInfo.catalogAvailable
+        ? (isAr ? 'خدمة النماذج غير متاحة' : 'Model service unavailable')
+        : modelList.length > 0
+          ? (isAr ? 'اختر نموذجًا' : 'Choose a model')
+          : (isAr ? 'اتصل بمزود في الإعدادات' : 'Connect a provider in Settings');
+
   const filteredModels = modelList.filter(m =>
     m.label.toLowerCase().includes(modelSearch.toLowerCase()) ||
     m.id.toLowerCase().includes(modelSearch.toLowerCase()) ||
@@ -486,7 +499,7 @@ export function Composer({
             >
               <span style={{ color: 'var(--ac-gold)' }}>◆</span>
               <span className="max-w-[180px] truncate">
-                {selectedModel?.label || (isAr ? 'جاري تحميل النماذج…' : 'Loading models…')}
+                {connection === 'connected' && selectedModel ? selectedModel.label : modelStatus}
               </span>
               {selectedModel?.provider && (
                 <span
@@ -530,7 +543,7 @@ export function Composer({
                   {filteredModels.length === 0 ? (
                     <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
                       {modelList.length === 0
-                        ? (isAr ? 'في انتظار اتصال المحرك بالنماذج…' : 'Connecting to backend models…')
+                        ? modelStatus
                         : (isAr ? 'لا توجد نماذج مطابقة' : 'No matching models')}
                     </div>
                   ) : (
@@ -625,13 +638,11 @@ export function Composer({
 
           <div className="flex-1" />
 
-          {/* Char count */}
-          <span
-            className="text-xs font-mono"
-            style={{ color: text.length > MAX * 0.9 ? 'var(--ac-danger)' : 'var(--ac-text-dim)' }}
-          >
-            {text.length.toLocaleString()} / {MAX.toLocaleString()}
-          </span>
+          {isTooLarge && (
+            <span id="prompt-limit" role="status" className="text-xs" style={{ color: 'var(--ac-danger)' }}>
+              {isAr ? 'الرسالة أكبر من 64 كيلوبايت. اختصرها قبل الإرسال.' : 'This message exceeds 64 KB. Shorten it before sending.'}
+            </span>
+          )}
         </div>
 
         {/* Textarea */}
@@ -640,7 +651,8 @@ export function Composer({
             ref={textareaRef}
             value={text}
             disabled={!hasWorkspace}
-            onChange={e => setText(e.target.value.slice(0, MAX))}
+            aria-describedby={isTooLarge ? 'prompt-limit' : undefined}
+            onChange={e => setText(e.target.value)}
             onKeyDown={handleKeyDown}
             dir={textDir}
             placeholder={
@@ -695,10 +707,10 @@ export function Composer({
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!hasWorkspace || !text.trim()}
+                disabled={!hasWorkspace || !text.trim() || isTooLarge}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
-                  hasWorkspace && text.trim()
+                  hasWorkspace && text.trim() && !isTooLarge
                     ? {
                         background: 'var(--ac-gold)',
                         color: 'var(--ac-gold-text)',

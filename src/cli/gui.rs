@@ -26,6 +26,9 @@ mod db;
 #[path = "gui/provider_connections.rs"]
 mod provider_connections;
 
+#[path = "gui/turn_state.rs"]
+mod turn_state;
+
 #[path = "gui/transcript_text.rs"]
 mod transcript_text;
 use transcript_text::{append_bounded, display_text, display_text_tail};
@@ -577,13 +580,19 @@ fn push_unique_workspace(list: &mut Vec<String>, dir: &str) {
     }
 }
 
-fn resolve_default_startup_working_dir(gui_state: &GuiPersistentState) -> Option<String> {
-    gui_state
-        .active_workspace
-        .as_deref()
-        .or(gui_state.last_working_dir.as_deref())
-        .and_then(normalize_existing_dir)
-        .filter(|dir| !user_home_dir_or_install(Path::new(dir)))
+fn resolve_default_startup_working_dir(
+    gui_state: &GuiPersistentState,
+    launch_dir: Option<&Path>,
+) -> Option<String> {
+    [
+        launch_dir.and_then(Path::to_str),
+        gui_state.active_workspace.as_deref(),
+        gui_state.last_working_dir.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(normalize_existing_dir)
+    .find(|dir| !user_home_dir_or_install(Path::new(dir)))
 }
 
 #[derive(Default)]
@@ -603,6 +612,8 @@ struct Bridge {
     provider: String,
     effort: String,
     runtime_for: Option<String>,
+    runtime_available: bool,
+    last_reconnect_attempt: Option<Instant>,
     workflow_requested: bool,
     gui_state: GuiPersistentState,
 }
@@ -719,7 +730,12 @@ impl Bridge {
         gui_state
             .collapsed_workspaces
             .retain(|w| Path::new(w).is_dir() && !user_home_dir_or_install(Path::new(w)));
-        let startup_dir = resolve_default_startup_working_dir(&gui_state);
+        let launch_dir = std::env::current_dir().ok();
+        let startup_dir = resolve_default_startup_working_dir(&gui_state, launch_dir.as_deref());
+        if let Some(dir) = &startup_dir {
+            gui_state.active_workspace = Some(dir.clone());
+            push_unique_workspace(&mut gui_state.workspaces, dir);
+        }
         let bridge = Self {
             gui_state,
             ..Self::default()
@@ -1682,7 +1698,7 @@ fn cap_utf8_bytes(bytes: &[u8], cap: usize) -> (String, bool) {
         return (String::from_utf8_lossy(bytes).into_owned(), false);
     }
     let mut text = String::from_utf8_lossy(&bytes[..cap]).into_owned();
-    text.push_str("\nâ€¦[output truncated]");
+    text.push_str("\n…[output truncated]");
     (text, true)
 }
 
@@ -2019,10 +2035,7 @@ impl Bridge {
                 run_owned_chat(Arc::clone(&state), rx, cancel_rx, control_rx, client).await
             {
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-                state.busy = false;
-                state.live_thinking.active = false;
-                state.input_request = None;
-                state.error = Some(format!("{error:#}"));
+                state.finish_turn("Connection interrupted", Some(format!("{error:#}")));
             }
         });
     }
@@ -2121,12 +2134,22 @@ impl Bridge {
             self.models.clear();
             self.model_options.clear();
             self.effort.clear();
+            self.runtime_available = false;
             self.runtime_for = Some(selected.to_string());
         }
-        // Do not keep offering a stale catalog after disconnect/auth changes.
+        let auth_epoch = provider_connections::auth_completed_epoch();
+        // The daemon holds the agent lock during generation. Keep the last
+        // successful catalog for this chat and auth epoch while it is busy.
+        if self.runtime_available
+            && auth_epoch == self.last_auth_epoch
+            && self.is_owned_selected(Some(selected))
+            && self.owned.lock().unwrap_or_else(|e| e.into_inner()).busy
+        {
+            return;
+        }
         self.models.clear();
         self.model_options.clear();
-        let auth_epoch = provider_connections::auth_completed_epoch();
+        self.runtime_available = false;
         let action = if auth_epoch != self.last_auth_epoch {
             "refresh_auth"
         } else {
@@ -2140,6 +2163,7 @@ impl Bridge {
         .ok()
         .and_then(Result::ok)
         {
+            self.runtime_available = true;
             self.last_auth_epoch = auth_epoch;
             self.model = value
                 .get("model")
@@ -2307,7 +2331,7 @@ impl Bridge {
             self.owned
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .detail = "Cancelling the current turnâ€¦".to_string();
+                .detail = "Cancelling the current turn…".to_string();
             return Ok(json!({"ok": true, "cancelled": true}));
         }
 
@@ -4856,6 +4880,7 @@ impl Bridge {
             "effort": self.effort,
             "models": self.models,
             "model_options": self.model_options,
+            "model_catalog_available": self.runtime_available,
             "dictation_available": dictation_available,
             "workflow": workflow,
             "provider_connection": self.connections.status(),
@@ -4898,7 +4923,7 @@ impl Bridge {
             // Consume the request before enqueueing. Duplicate or stale input
             // must never become the next chat prompt, especially passwords.
             state.input_request = None;
-            state.detail = "Sending command inputâ€¦".to_string();
+            state.detail = "Sending command input…".to_string();
         }
         let sender = self
             .prompt_tx
@@ -4927,7 +4952,8 @@ impl Bridge {
         let target_id = session_id.trim();
         if !self.is_owned_selected(Some(target_id))
             && !self.sessions.contains_key(target_id)
-            && self.stored_ids.contains(target_id)
+            && is_safe_session_id(target_id)
+            && (self.stored_ids.contains(target_id) || crate::session::session_exists(target_id))
         {
             self.resume_stored_chat(target_id).await?;
         }
@@ -4971,14 +4997,20 @@ impl Bridge {
                 state.generated_images.clear();
                 state.turn_started_at = Some(Instant::now());
                 state.api_call_started_at = Some(Instant::now());
-                state.detail = "Connecting to AlphaCodeâ€¦".to_string();
+                state.detail = "Connecting to AlphaCode…".to_string();
             }
             self.ensure_owned_chat();
             let (accepted, confirmation) = oneshot::channel();
-            let sender = self
-                .prompt_tx
-                .as_ref()
-                .context("AlphaCode GUI connection unavailable")?;
+            let Some(sender) = self.prompt_tx.as_ref() else {
+                self.owned
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .finish_turn(
+                        "Could not send prompt",
+                        Some("AlphaCode GUI connection unavailable".into()),
+                    );
+                bail!("AlphaCode GUI connection unavailable");
+            };
             if sender
                 .send(DesktopInput {
                     content: prompt.to_string(),
@@ -5086,7 +5118,7 @@ fn apply_owned_server_event(
                 guard.api_call_started_at = Some(Instant::now());
             }
             append_reply(&mut guard.reply, &text);
-            guard.detail = "Writing a responseâ€¦".to_string();
+            guard.detail = "Writing a response…".to_string();
             None
         }
         ServerEvent::TextReplace { text } => {
@@ -5100,7 +5132,7 @@ fn apply_owned_server_event(
             }
             append_bounded(&mut guard.live_thinking.text, &text, MAX_THINKING_BYTES);
             guard.live_thinking.active = true;
-            guard.detail = "Thinkingâ€¦".to_string();
+            guard.detail = "Thinking…".to_string();
             None
         }
         ServerEvent::ReasoningDone { duration_secs } => {
@@ -5248,7 +5280,7 @@ fn apply_owned_server_event(
             guard.live_thinking = LiveThinking::default();
             guard.live_tools.clear();
             guard.api_call_started_at = Some(Instant::now());
-            guard.detail = format!("Retrying attempt {attempt}/{max}â€¦");
+            guard.detail = format!("Retrying attempt {attempt}/{max}…");
             None
         }
         ServerEvent::SessionRenamed {
@@ -5883,20 +5915,14 @@ async fn run_owned_chat(
                 let _ = input.accepted.send(Ok(()));
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                 state.input_request = None;
-                state.detail = "Continuing the commandâ€¦".to_string();
+                state.detail = "Continuing the command…".to_string();
                 continue;
             }
             if let Some(remaining) = apply_owned_server_event(&state, event) {
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                 match remaining {
                     ServerEvent::Done { id } if id == request_id => {
-                        state.busy = false;
-                        state.live_thinking.active = false;
-                        state.input_request = None;
-                        state.error = None;
-                        state.detail = "Response ready".to_string();
-                        state.turn_started_at = None;
-                        state.api_call_started_at = None;
+                        state.finish_response();
                         let finished_sid = state.session_id.clone();
                         drop(state);
                         if let Some(sid) = finished_sid {
@@ -5907,22 +5933,11 @@ async fn run_owned_chat(
                         break;
                     }
                     ServerEvent::Interrupted => {
-                        state.busy = false;
-                        state.live_thinking.active = false;
-                        state.input_request = None;
-                        state.error = None;
-                        state.detail = "Interrupted".to_string();
-                        state.turn_started_at = None;
-                        state.api_call_started_at = None;
+                        state.finish_turn("Interrupted", None);
                         break;
                     }
                     ServerEvent::ProviderGuardrail { message, .. } => {
-                        state.busy = false;
-                        state.live_thinking.active = false;
-                        state.input_request = None;
-                        state.error = Some(message);
-                        state.turn_started_at = None;
-                        state.api_call_started_at = None;
+                        state.finish_turn("Response blocked", Some(message));
                         break;
                     }
                     ServerEvent::Error {
@@ -5933,12 +5948,7 @@ async fn run_owned_chat(
                         if retry_after_secs.is_some() {
                             state.detail = format!("Retrying: {message}");
                         } else {
-                            state.busy = false;
-                            state.live_thinking.active = false;
-                            state.input_request = None;
-                            state.error = Some(message);
-                            state.turn_started_at = None;
-                            state.api_call_started_at = None;
+                            state.finish_turn("Response failed", Some(message));
                             break;
                         }
                     }
@@ -6034,6 +6044,14 @@ impl Bridge {
             }
             "status" => {
                 self.workflow_requested = request.include_workflow;
+                if self.prompt_tx.as_ref().is_some_and(mpsc::Sender::is_closed)
+                    && self
+                        .last_reconnect_attempt
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(5))
+                {
+                    self.last_reconnect_attempt = Some(Instant::now());
+                    self.ensure_owned_chat();
+                }
                 self.snapshot(request.session_id.as_deref()).await
             }
             "reconnect" => {
@@ -6251,283 +6269,121 @@ impl Bridge {
     }
 }
 
-pub(crate) async fn run(once: bool, preview: bool, bridge: bool, no_update: bool) -> Result<()> {
+pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     if once {
         println!("{}", Bridge::default().snapshot(None).await);
         return Ok(());
     }
-    if bridge {
-        let mut state = Bridge::with_saved_state();
-        state.ensure_owned_chat();
-        let live_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-        let writer_handle = tokio::spawn(async move {
-            let mut stdout = tokio::io::stdout();
-            while let Some(response) = out_rx.recv().await {
-                if let Ok(mut encoded) = serde_json::to_vec(&response) {
-                    encoded.push(b'\n');
-                    if stdout.write_all(&encoded).await.is_err() {
-                        break;
-                    }
-                    if stdout.flush().await.is_err() {
-                        break;
-                    }
+    let mut state = Bridge::with_saved_state();
+    state.ensure_owned_chat();
+    let live_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer_handle = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(response) = out_rx.recv().await {
+            if let Ok(mut encoded) = serde_json::to_vec(&response) {
+                encoded.push(b'\n');
+                if stdout.write_all(&encoded).await.is_err() {
+                    break;
                 }
-            }
-        });
-
-        let (work_tx, mut work_rx) = mpsc::unbounded_channel::<(BridgeRequest, Option<String>)>();
-        let out_tx_worker = out_tx.clone();
-        let live_sessions_worker = Arc::clone(&live_sessions);
-        let worker_handle = tokio::spawn(async move {
-            while let Some((request, req_id_echo)) = work_rx.recv().await {
-                let mut response = state.handle_bridge_request(request).await;
-                {
-                    let mut live = live_sessions_worker
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    *live = state.sessions.keys().cloned().collect();
-                }
-                if let Some(req_id) = req_id_echo
-                    && response.is_object()
-                    && response.get("request_id").is_none()
-                {
-                    response["request_id"] = json!(req_id);
-                }
-                if out_tx_worker.send(response).is_err() {
+                if stdout.flush().await.is_err() {
                     break;
                 }
             }
-        });
+        }
+    });
 
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        while let Some(line) = lines.next_line().await? {
-            let parsed = serde_json::from_str::<BridgeRequest>(&line);
-            let req_id_echo = parsed
-                .as_ref()
-                .ok()
-                .and_then(|r| r.request_id.clone())
-                .filter(|id| !id.trim().is_empty());
-            match parsed {
-                Ok(request)
-                    if request.action == "transcript"
-                        && request
-                            .session_id
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|id| {
-                                id != OWN_CHAT
-                                    && is_safe_session_id(id)
-                                    && !live_sessions
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .contains(id)
-                                    && crate::session::session_exists(id)
-                            }) =>
-                {
-                    // Load stored session transcript immediately from disk without
-                    // waiting behind `resume_chat` connecting to the daemon.
-                    let id = request
+    let (work_tx, mut work_rx) = mpsc::unbounded_channel::<(BridgeRequest, Option<String>)>();
+    let out_tx_worker = out_tx.clone();
+    let live_sessions_worker = Arc::clone(&live_sessions);
+    let worker_handle = tokio::spawn(async move {
+        while let Some((request, req_id_echo)) = work_rx.recv().await {
+            let mut response = state.handle_bridge_request(request).await;
+            {
+                let mut live = live_sessions_worker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *live = state.sessions.keys().cloned().collect();
+            }
+            if let Some(req_id) = req_id_echo
+                && response.is_object()
+                && response.get("request_id").is_none()
+            {
+                response["request_id"] = json!(req_id);
+            }
+            if out_tx_worker.send(response).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await? {
+        let parsed = serde_json::from_str::<BridgeRequest>(&line);
+        let req_id_echo = parsed
+            .as_ref()
+            .ok()
+            .and_then(|r| r.request_id.clone())
+            .filter(|id| !id.trim().is_empty());
+        match parsed {
+            Ok(request)
+                if request.action == "transcript"
+                    && request
                         .session_id
                         .as_deref()
                         .map(str::trim)
-                        .unwrap_or_default()
-                        .to_string();
-                    let out_tx_fast = out_tx.clone();
-                    tokio::spawn(async move {
-                        let mut response = load_stored_transcript_response(&id).await;
-                        if let Some(req_id) = req_id_echo
-                            && response.is_object()
-                            && response.get("request_id").is_none()
-                        {
-                            response["request_id"] = json!(req_id);
-                        }
-                        let _ = out_tx_fast.send(response);
-                    });
-                }
-                Ok(request) => {
-                    if work_tx.send((request, req_id_echo)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    let mut response =
-                        json!({"ok": false, "error": "Unknown or unsupported bridge action"});
-                    if let Some(req_id) = req_id_echo {
+                        .is_some_and(|id| {
+                            id != OWN_CHAT
+                                && is_safe_session_id(id)
+                                && !live_sessions
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .contains(id)
+                                && crate::session::session_exists(id)
+                        }) =>
+            {
+                // Load stored session transcript immediately from disk without
+                // waiting behind `resume_chat` connecting to the daemon.
+                let id = request
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
+                let out_tx_fast = out_tx.clone();
+                tokio::spawn(async move {
+                    let mut response = load_stored_transcript_response(&id).await;
+                    if let Some(req_id) = req_id_echo
+                        && response.is_object()
+                        && response.get("request_id").is_none()
+                    {
                         response["request_id"] = json!(req_id);
                     }
-                    if out_tx.send(response).is_err() {
-                        break;
-                    }
+                    let _ = out_tx_fast.send(response);
+                });
+            }
+            Ok(request) => {
+                if work_tx.send((request, req_id_echo)).is_err() {
+                    break;
+                }
+            }
+            Err(_) => {
+                let mut response =
+                    json!({"ok": false, "error": "Unknown or unsupported bridge action"});
+                if let Some(req_id) = req_id_echo {
+                    response["request_id"] = json!(req_id);
+                }
+                if out_tx.send(response).is_err() {
+                    break;
                 }
             }
         }
-        drop(work_tx);
-        let _ = worker_handle.await;
-        drop(out_tx);
-        let _ = writer_handle.await;
-        return Ok(());
     }
-    launch(preview, no_update)
-}
-
-#[cfg(windows)]
-fn launch(preview: bool, no_update: bool) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    let host = resolve_desktop_host()?;
-    let mut command = std::process::Command::new(&host);
-    command
-        .arg("-Executable")
-        .arg(std::env::current_exe()?)
-        .creation_flags(0x0800_0000)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if preview {
-        command.arg("-Preview");
-    }
-    if no_update {
-        command.env("ALPHACODE_NO_AUTO_UPDATE", "1");
-    }
-    command
-        .spawn()
-        .context("Could not open the AlphaCode GUI")?;
+    drop(work_tx);
+    let _ = worker_handle.await;
+    drop(out_tx);
+    let _ = writer_handle.await;
     Ok(())
-}
-
-/// File name of the Windows GUI host, shipped beside `alphacode.exe`.
-///
-/// Single source of truth for the sibling lookup. `build.rs` compiles
-/// `OUT_DIR/AlphaCode.Desktop.exe` and stages it into the cargo profile
-/// directory, `scripts/install.ps1` copies it into the bin directory, and the
-/// release archive uses `zip -j` so both land at the root together. Changing the
-/// name in any one of those places without the others makes `alphacode gui` fail
-/// to find its host; [`tests::desktop_host_filename_matches_release_packaging`]
-/// pins this value so the drift is caught here.
-#[cfg(windows)]
-const DESKTOP_HOST_FILENAME: &str = "AlphaCode.Desktop.exe";
-
-/// Locate the Windows GUI host (`AlphaCode.Desktop.exe`).
-///
-/// The host ships *alongside* `alphacode.exe`, not embedded inside it. A nested
-/// PE that is written to disk and launched at runtime is the exact shape generic
-/// packer/dropper heuristics score â€” BitDefender (`Gen:Variant.Barys`, resold as
-/// ALYac/Arcibit/eScan/Emsisoft/GData/VIPRE) flagged the embedded layout â€” so
-/// the default build carries no second executable in its data section.
-///
-/// Resolution order:
-/// 1. `ALPHACODE_DESKTOP_HOST` â€” explicit override for packaging/tests.
-/// 2. The versioned release host, when its CLI exactly matches the running CLI.
-/// 3. Beside the running executable â€” the release archive and `cargo build`
-///    layouts, and the directory the installer writes.
-/// 4. `~/.alphacode/gui/` â€” where older builds unpacked the embedded copy, so
-///    an install upgraded in place keeps finding its host.
-///
-/// Only the legacy `embedded-gui-host` feature still writes an extracted copy,
-/// into the directory from (4).
-#[cfg(windows)]
-fn resolve_desktop_host() -> Result<std::path::PathBuf> {
-    if let Some(explicit) = std::env::var_os("ALPHACODE_DESKTOP_HOST") {
-        let path = std::path::PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
-        }
-        bail!(
-            "ALPHACODE_DESKTOP_HOST points at {}, which is not a file",
-            path.display()
-        );
-    }
-
-    // Older updaters copied only the new CLI to the launcher, leaving the
-    // previous GUI beside it. Prefer the release's companion host when the
-    // versioned CLI is byte-for-byte identical to the running executable.
-    if let (Ok(exe), Ok(versioned)) = (
-        std::env::current_exe(),
-        crate::alphacode_build_support::version_binary_path(crate::alphacode_build_meta::semver()),
-    ) && let Some(host) = matching_versioned_desktop_host(&exe, &versioned)
-    {
-        return Ok(host);
-    }
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(directory) = exe.parent()
-    {
-        let sibling = directory.join(DESKTOP_HOST_FILENAME);
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
-    }
-
-    let legacy = crate::storage::alphacode_dir()?.join("gui");
-    let legacy_host = legacy.join(DESKTOP_HOST_FILENAME);
-    if legacy_host.is_file() {
-        return Ok(legacy_host);
-    }
-
-    // Only builds compiled with the opt-in feature can materialise a host.
-    // Everything else must ship the sibling file, and saying so plainly beats
-    // writing a PE to disk to produce the same error one step later.
-    #[cfg(feature = "embedded-gui-host")]
-    {
-        let bytes: &[u8] = include_bytes!(env!("ALPHACODE_DESKTOP_HOST_BYTES"));
-        if !bytes.is_empty() {
-            std::fs::create_dir_all(&legacy)?;
-            let temporary = legacy.join(format!("AlphaCode.Desktop.{}.tmp", std::process::id()));
-            std::fs::write(&temporary, bytes)?;
-            let installed = std::fs::rename(&temporary, &legacy_host)
-                .or_else(|_| std::fs::copy(&temporary, &legacy_host).map(|_| ()));
-            let _ = std::fs::remove_file(&temporary);
-            installed.context(
-                "Could not update the desktop host; close any open AlphaCode GUI and try again",
-            )?;
-            return Ok(legacy_host);
-        }
-    }
-
-    bail!(
-        "The Windows GUI host (AlphaCode.Desktop.exe) was not found next to {}. \
-         Reinstall AlphaCode, or run `alphacode gui --once` for status without the GUI. \
-         Builds from source need a native Windows build so the host is compiled.",
-        std::env::current_exe()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "alphacode.exe".to_string())
-    )
-}
-
-#[cfg(windows)]
-fn matching_versioned_desktop_host(
-    exe: &std::path::Path,
-    versioned: &std::path::Path,
-) -> Option<PathBuf> {
-    use std::io::Read;
-    let host = versioned.parent()?.join(DESKTOP_HOST_FILENAME);
-    if !host.is_file() {
-        return None;
-    }
-    let mut left = std::fs::File::open(exe).ok()?;
-    let mut right = std::fs::File::open(versioned).ok()?;
-    if left.metadata().ok()?.len() != right.metadata().ok()?.len() {
-        return None;
-    }
-    let mut a = [0_u8; 64 * 1024];
-    let mut b = [0_u8; 64 * 1024];
-    loop {
-        let count = left.read(&mut a).ok()?;
-        right.read_exact(&mut b[..count]).ok()?;
-        if a[..count] != b[..count] {
-            return None;
-        }
-        if count == 0 {
-            return Some(host);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn launch(_preview: bool, _no_update: bool) -> Result<()> {
-    bail!(
-        "The AlphaCode GUI currently supports Windows. Use `alphacode gui --once` for status on this platform"
-    )
 }
 
 /// Replace free-pool model ids with the product display name.
@@ -6557,27 +6413,7 @@ fn hidden_pool_models_to_display_names(models: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
-    #[test]
-    fn versioned_host_is_used_only_for_identical_cli() {
-        let temp = tempfile::tempdir().unwrap();
-        let launcher = temp.path().join("launcher.exe");
-        let version_dir = temp.path().join("version");
-        std::fs::create_dir_all(&version_dir).unwrap();
-        let versioned = version_dir.join("alphacode.exe");
-        let host = version_dir.join(DESKTOP_HOST_FILENAME);
-        std::fs::write(&launcher, b"same binary").unwrap();
-        std::fs::write(&versioned, b"same binary").unwrap();
-        std::fs::write(&host, b"matching host").unwrap();
-        assert_eq!(
-            matching_versioned_desktop_host(&launcher, &versioned),
-            Some(host)
-        );
-        std::fs::write(&versioned, b"different!!").unwrap();
-        assert_eq!(matching_versioned_desktop_host(&launcher, &versioned), None);
-    }
-
-    /// The resolver looks for `DESKTOP_HOST_FILENAME` beside `alphacode.exe`.
+    /// The shortcut launcher is built and installed beside `alphacode.exe`.
     /// That name also appears in `build.rs` (what gets compiled and staged) and
     /// in `scripts/install.ps1` (what gets copied). If the three drift apart,
     /// `alphacode gui` reports "host not found" for every packaged user while
@@ -6586,6 +6422,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn desktop_host_filename_matches_build_and_installer() {
+        const DESKTOP_HOST_FILENAME: &str = "AlphaCode.Desktop.exe";
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let build_rs = std::fs::read_to_string(root.join("build.rs"))
             .expect("build.rs is part of the source tree");
@@ -6627,6 +6464,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn release_guards_cover_the_gui_host_too() {
+        const DESKTOP_HOST_FILENAME: &str = "AlphaCode.Desktop.exe";
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert!(
             root.join("scripts").join("verify-pe-metadata.py").is_file(),
@@ -7242,7 +7080,7 @@ mod tests {
         assert_eq!(reloaded.lang.as_deref(), Some("ar"));
         assert_eq!(reloaded.font_size, Some(16));
         assert_eq!(reloaded.sidebar_open, Some(false));
-        assert!(resolve_default_startup_working_dir(&reloaded).is_some());
+        assert!(resolve_default_startup_working_dir(&reloaded, None).is_some());
 
         let fake_session_id = "test_delete_session_123";
         let spath = crate::session::session_path(fake_session_id).unwrap();
@@ -7344,6 +7182,25 @@ mod tests {
                 .ends_with("You\nSecond prompt\n\nAlphaCode\n")
         );
         assert_eq!(display_text_tail("abcdef", 3), "def");
+    }
+
+    #[test]
+    fn startup_prefers_launch_folder_and_skips_stale_saved_workspace() {
+        let launch = tempfile::tempdir().unwrap();
+        let saved = tempfile::tempdir().unwrap();
+        let state = GuiPersistentState {
+            active_workspace: Some(saved.path().join("missing").display().to_string()),
+            last_working_dir: Some(saved.path().display().to_string()),
+            ..GuiPersistentState::default()
+        };
+        assert_eq!(
+            resolve_default_startup_working_dir(&state, Some(launch.path())),
+            normalize_existing_dir(launch.path().to_str().unwrap())
+        );
+        assert_eq!(
+            resolve_default_startup_working_dir(&state, None),
+            normalize_existing_dir(saved.path().to_str().unwrap())
+        );
     }
 
     #[tokio::test]

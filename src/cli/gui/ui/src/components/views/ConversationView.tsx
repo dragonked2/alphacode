@@ -1039,6 +1039,7 @@ function ThinkingProcessCard({
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [copiedThinking, setCopiedThinking] = useState(false);
+  const stepCount = thinking.split('\n').filter(line => line.trim()).length;
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -1089,7 +1090,7 @@ function ThinkingProcessCard({
                 color: 'var(--ac-text-muted)',
               }}
             >
-              {thinking.split('\n').length} {isAr ? 'خطوة' : 'steps'}
+              {stepCount} {isAr ? 'خطوة' : stepCount === 1 ? 'step' : 'steps'}
             </span>
           )}
           <button
@@ -1311,7 +1312,7 @@ function MessageBubble({
       </div>
 
       {/* Content */}
-      <div className={cn('flex flex-col gap-1.5 max-w-[78%]', isUser ? 'items-end' : 'items-start')}>
+      <div className={cn('flex min-w-0 max-w-[78%] flex-col gap-1.5', isUser ? 'items-end' : 'items-start')}>
         {/* Header */}
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold" style={{ color: isErrorBanner ? 'var(--ac-danger)' : 'var(--ac-text-muted)' }}>
@@ -1360,7 +1361,7 @@ function MessageBubble({
         ) : (
           (cleanContent.trim().length > 0 || message.isStreaming) && (
             <div
-              className="rounded-2xl px-4 py-3 text-sm leading-relaxed select-text cursor-text"
+              className="max-w-full rounded-2xl px-4 py-3 text-sm leading-relaxed [overflow-wrap:anywhere] select-text cursor-text"
               style={
                 isUser
                   ? {

@@ -647,32 +647,7 @@ pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
         }
     } else {
         println!("Launching AlphaCode Native Desktop Window...");
-        let url_clone = url.clone();
-        tokio::task::block_in_place(move || {
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::cli::gui::desktop::run_desktop_window(&url_clone)
-            }));
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    eprintln!(
-                        "Native window error ({err:#}), trying standalone desktop window mode..."
-                    );
-                    if !crate::cli::gui::desktop::launch_app_mode_window(&url_clone) {
-                        eprintln!("Falling back to system browser...");
-                        let _ = open::that(&url_clone);
-                    }
-                }
-                Err(_) => {
-                    eprintln!("Native window unexpected fault, launching app mode window...");
-                    if !crate::cli::gui::desktop::launch_app_mode_window(&url_clone) {
-                        eprintln!("Falling back to system browser...");
-                        let _ = open::that(&url_clone);
-                    }
-                }
-            }
-        });
-        Ok(())
+        tokio::task::block_in_place(|| crate::cli::gui::desktop::run_desktop_window(&url))
     }
 }
 

@@ -156,21 +156,15 @@ pub(crate) struct Args {
 pub(crate) enum Command {
     /// Open the desktop GUI.
     Gui {
-        /// Open a preview without connecting to a server.
-        #[arg(long)]
-        preview: bool,
         /// Print a machine-readable status snapshot.
-        #[arg(long, conflicts_with = "preview")]
+        #[arg(long)]
         once: bool,
         /// Internal desktop transport.
-        #[arg(long, hide = true, conflicts_with_all = ["once", "preview"])]
+        #[arg(long, hide = true, conflicts_with = "once")]
         bridge: bool,
         /// Open the web GUI in the default browser (served on localhost).
-        #[arg(long, conflicts_with_all = ["once", "preview", "bridge"])]
+        #[arg(long, conflicts_with_all = ["once", "bridge"])]
         web: bool,
-        /// Launch the legacy WPF host interface.
-        #[arg(long, conflicts_with_all = ["once", "preview", "bridge", "web"])]
-        legacy: bool,
     },
     /// Start the agent server (background daemon)
     Serve {

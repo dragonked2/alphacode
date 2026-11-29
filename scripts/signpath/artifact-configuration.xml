@@ -7,7 +7,7 @@
   configuration that you can replace with this file.
 
   Why the root element is <zip-file>: the release ships TWO Windows binaries,
-  alphacode.exe (the CLI) and AlphaCode.Desktop.exe (the .NET/WPF GUI host).
+  alphacode.exe (the CLI) and AlphaCode.Desktop.exe (the Windows desktop shortcut launcher).
   They must be Authenticode-signed. A ZIP root lets SignPath sign both in a
   single signing request, which is the shape the CI upload step produces
   (actions/upload-artifact@v4 stores a ZIP).

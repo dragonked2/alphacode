@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, KeyboardEvent } from 'react';
+import { useState, useRef, useEffect, KeyboardEvent } from 'react';
 import {
   Terminal,
   Play,
@@ -26,6 +26,7 @@ export interface CommandHistoryItem {
 interface TerminalPaneProps {
   className?: string;
   initialCommands?: CommandHistoryItem[];
+  onOpenChat?: () => void;
   onExecuteCommand?: (cmd: string) => Promise<{ stdout: string; stderr?: string; exitCode: number }>;
 }
 
@@ -107,27 +108,14 @@ function renderAnsi(text: string) {
 export function TerminalPane({
   className,
   initialCommands,
+  onOpenChat,
   onExecuteCommand,
 }: TerminalPaneProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
   const [workingDir, setWorkingDir] = useState<string>(bridge.getActiveWorkingDir());
 
-  const defaultBanner: CommandHistoryItem[] = useMemo(
-    () => [
-      {
-        id: 'banner-welcome',
-        command: 'status',
-        timestamp: Date.now(),
-        stdout: `\x1b[36mAlphaCode Workbench Shell\x1b[0m\nWorkspace: \x1b[33m${workingDir || 'active workspace'}\x1b[0m\n\x1b[90mRun real shell commands in your workspace, or CLI slash commands (/help, /doctor, /usage, /model, /diff, /compact).\x1b[0m`,
-        exitCode: 0,
-        durationMs: 0,
-      },
-    ],
-    [workingDir],
-  );
-
-  const [history, setHistory] = useState<CommandHistoryItem[]>(initialCommands ?? defaultBanner);
+  const [history, setHistory] = useState<CommandHistoryItem[]>(initialCommands ?? []);
   const [inputVal, setInputVal] = useState('');
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [isRunning, setIsRunning] = useState(false);
@@ -343,15 +331,9 @@ export function TerminalPane({
       {/* Top Header */}
       <div className="flex items-center justify-between px-4 py-2.5 bg-[#121620] border-b border-[var(--ac-border)] shrink-0 select-none">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-rose-500/80 inline-block" />
-            <span className="w-2.5 h-2.5 rounded-full bg-amber-500/80 inline-block" />
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/80 inline-block" />
-          </div>
-          <div className="h-3 w-px bg-white/10 mx-1" />
           <div className="flex items-center gap-2 text-xs font-semibold text-zinc-200 min-w-0">
             <Terminal size={14} className="text-[#F1C86A] shrink-0" />
-            <span>{isAr ? 'طرفية مساحة العمل الحية' : 'AlphaCode Shell Terminal'}</span>
+            <span>{isAr ? 'طرفية مساحة العمل الحية' : 'Workspace Terminal'}</span>
             <span className="text-[11px] font-mono text-zinc-500 truncate">
               ({workingDir || 'workspace'})
             </span>
@@ -359,8 +341,14 @@ export function TerminalPane({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {onOpenChat && (
+            <button type="button" onClick={onOpenChat} className="px-2.5 py-1 rounded-lg text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]">
+              {isAr ? 'فتح المحادثة' : 'Open Chat'}
+            </button>
+          )}
           <button
             onClick={handleCopyHistory}
+            disabled={history.length === 0}
             className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-zinc-400 hover:text-zinc-200 hover:bg-white/5 transition-colors cursor-pointer"
             title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy terminal output'}
           >
@@ -378,6 +366,8 @@ export function TerminalPane({
           </button>
 
           <button
+            aria-label={isAr ? 'حجم الطرفية' : 'Toggle terminal size'}
+            aria-pressed={isMaximized}
             onClick={() => setIsMaximized(!isMaximized)}
             className="p-1 rounded-lg text-zinc-400 hover:text-zinc-200 hover:bg-white/5 transition-colors cursor-pointer"
           >
@@ -408,6 +398,13 @@ export function TerminalPane({
         style={{ fontFamily: 'var(--ac-font-code)' }}
         dir="ltr"
       >
+        {history.length === 0 && (
+          <p className="text-zinc-400">
+            {isAr
+              ? 'نفّذ أوامر النظام مثل git status هنا. لإرسال رسالة إلى AlphaCode، افتح المحادثة.'
+              : 'Run shell commands such as git status here. To message AlphaCode, open Chat.'}
+          </p>
+        )}
         {history.map(item => (
           <div key={item.id} className="space-y-1">
             <div className="flex items-center gap-2 text-zinc-400">
@@ -461,7 +458,8 @@ export function TerminalPane({
           value={inputVal}
           onChange={e => setInputVal(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Run real shell command (git status, cargo test, ls) or slash command (/doctor, /usage, /help)..."
+          aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
+          placeholder={isAr ? 'أدخل أمرًا مثل git status' : 'Enter a shell command or /help'}
           disabled={isRunning}
           className="flex-1 bg-transparent text-zinc-100 placeholder:text-zinc-600 outline-none font-mono"
           autoFocus

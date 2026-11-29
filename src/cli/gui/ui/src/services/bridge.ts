@@ -48,6 +48,8 @@ export interface SwarmMessageItem {
 }
 
 export interface WorkflowState {
+  available?: boolean;
+  detail?: string;
   todos: TodoItem[];
   agents: AgentStatus[];
   plan: string;
@@ -85,6 +87,7 @@ export interface ModelInfo {
   effort: string;
   models: string[];
   modelOptions?: Array<{ id: string; name?: string; provider?: string }>;
+  catalogAvailable?: boolean;
 }
 
 export interface CapabilityToolDescriptor {
@@ -481,6 +484,7 @@ class BridgeService {
   private gitBranchHandlers = new Set<(branch: string) => void>();
   private ownedSessionIdHandlers = new Set<(sessionId: string) => void>();
   private currentOwnedSessionId = '';
+  private activeStatusRequest?: { id: string; deadline: number };
 
   connect(url?: string) {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -516,6 +520,8 @@ class BridgeService {
       this.ws.onclose = () => {
         this.setStatus('disconnected');
         this.stopPolling();
+        this.activeStatusRequest = undefined;
+        if (this.isBusy) this.failStreamingTurn('Connection interrupted. Check the chat before retrying.');
         this.rejectAllPending(new Error('WebSocket disconnected'));
         this.scheduleReconnect(url);
       };
@@ -639,7 +645,10 @@ class BridgeService {
   private pollStatus() {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
+    const now = Date.now();
+    if (this.activeStatusRequest && this.activeStatusRequest.deadline > now) return;
     const statusReqId = `status-${++this.statusSeq}`;
+    this.activeStatusRequest = { id: statusReqId, deadline: now + 10000 };
     this.ws.send(
       JSON.stringify({
         action: 'status',
@@ -668,6 +677,22 @@ class BridgeService {
     }
   }
 
+  private failStreamingTurn(message: string) {
+    this.isBusy = false;
+    this.lastAssistantStreaming = false;
+    if (!this.activeAssistantMsgId) return;
+    this.messageHandlers.forEach(h =>
+      h({
+        id: this.activeAssistantMsgId!,
+        sessionId: this.activeSessionId,
+        role: 'assistant',
+        content: `⚠️ ${message}`,
+        timestamp: Date.now(),
+        isStreaming: false,
+      }),
+    );
+  }
+
   private handleBackendResponse(data: Record<string, unknown>) {
     // 1. Correlated request_id resolution
     const reqId = typeof data.request_id === 'string' ? data.request_id : undefined;
@@ -686,6 +711,7 @@ class BridgeService {
     }
 
     if (reqId && reqId.startsWith('status-')) {
+      if (this.activeStatusRequest?.id === reqId) this.activeStatusRequest = undefined;
       const seq = Number(reqId.slice('status-'.length));
       if (Number.isFinite(seq) && seq <= this.minValidStatusSeq) {
         return;
@@ -694,23 +720,12 @@ class BridgeService {
 
     if (data.ok === false && data.error) {
       console.warn('Backend returned error:', data.error);
-      if (data.action === 'prompt' && this.activeAssistantMsgId) {
+      if (data.action === 'prompt') {
         const targetSessionId =
           typeof data.session_id === 'string' && data.session_id.trim()
             ? data.session_id.trim()
             : this.activeSessionId;
-        this.isBusy = false;
-        this.lastAssistantStreaming = false;
-        this.messageHandlers.forEach(h =>
-          h({
-            id: this.activeAssistantMsgId!,
-            sessionId: targetSessionId,
-            role: 'assistant',
-            content: `⚠️ ${String(data.error)}`,
-            timestamp: Date.now(),
-            isStreaming: false,
-          }),
-        );
+        if (targetSessionId === this.activeSessionId) this.failStreamingTurn(String(data.error));
       }
       return;
     }
@@ -731,8 +746,11 @@ class BridgeService {
     // Model info
     if (data.model || data.models) {
       this.modelInfo = {
-        model: String(data.model || this.modelInfo.model),
-        provider: String(data.provider || this.modelInfo.provider),
+        model: typeof data.model === 'string' ? data.model : this.modelInfo.model,
+        provider: typeof data.provider === 'string' ? data.provider : this.modelInfo.provider,
+        catalogAvailable: typeof data.model_catalog_available === 'boolean'
+          ? data.model_catalog_available
+          : this.modelInfo.catalogAvailable,
         effort: String(data.effort || this.modelInfo.effort),
         models: Array.isArray(data.models) ? (data.models as string[]) : this.modelInfo.models,
         modelOptions: Array.isArray(data.model_options)
@@ -966,6 +984,8 @@ class BridgeService {
             : '';
 
       const workflowState: WorkflowState = {
+        available: typeof wf.available === 'boolean' ? wf.available : undefined,
+        detail: typeof wf.detail === 'string' ? wf.detail : undefined,
         todos: rawTodos.map((item: Record<string, unknown>) => ({
           id: String(item.id || crypto.randomUUID()),
           title: String(item.content || item.title || ''),
@@ -973,13 +993,13 @@ class BridgeService {
         })),
         agents: rawSwarm.map((member: Record<string, unknown>) => ({
           id: String(member.session_id || member.id || ''),
-          name: String(member.name || member.session_id || 'Agent'),
+          name: String(member.friendly_name || member.name || member.session_id || 'Agent'),
           status:
-            member.status === 'working'
+            member.status === 'working' || member.status === 'running'
               ? 'working'
               : member.status === 'completed' || member.status === 'done'
                 ? 'done'
-                : member.status === 'error'
+                : member.status === 'error' || member.status === 'failed'
                   ? 'error'
                   : 'idle',
           model: member.model ? String(member.model) : member.role ? String(member.role) : undefined,
@@ -1002,9 +1022,7 @@ class BridgeService {
 
     // Live transcript + structured live_thinking + live_tools + generated_images
     if (data.action === 'status' || typeof data.reply === 'string' || data.live_thinking || data.live_tools) {
-      const ownedBusy = Boolean(data.owned_busy);
-      this.isBusy = ownedBusy;
-      this.processLiveStatusTurn(data, ownedBusy);
+      this.processLiveStatusTurn(data, Boolean(data.owned_busy));
     }
 
     this.scheduleNextPoll();
@@ -1019,6 +1037,7 @@ class BridgeService {
       sessionsList.find(s => String(s.id || '') === this.activeSessionId) ??
       (this.activeSessionId === '__companion__' ? sessionsList[0] : undefined);
     const effectiveBusy = isOwnedActive ? ownedBusy : activeBackendSession?.state === 'working';
+    this.isBusy = effectiveBusy;
     const reply = isOwnedActive
       ? typeof data.reply === 'string'
         ? data.reply
@@ -1230,6 +1249,8 @@ class BridgeService {
       }
       this.ws.send(JSON.stringify({ action: 'prompt', session_id: targetSessionId, prompt: content }));
       this.scheduleNextPoll(60);
+    } else {
+      this.failStreamingTurn('AlphaCode is disconnected. Wait for it to reconnect before retrying.');
     }
 
     return userMsg;

@@ -761,10 +761,12 @@ mod tests {
         assert!(args.gui);
         assert!(!should_spawn_background_update_check(&args));
         assert!(matches!(
-            parse_args(&["alphacode", "gui", "--preview"]).command,
-            Some(Command::Gui { preview: true, .. })
+            parse_args(&["alphacode", "gui", "--once"]).command,
+            Some(Command::Gui { once: true, .. })
         ));
         assert!(validate_gui_args(&parse_args(&["alphacode", "--gui", "run", "hello"])).is_err());
+        assert!(Args::try_parse_from(["alphacode", "gui", "--legacy"]).is_err());
+        assert!(Args::try_parse_from(["alphacode", "gui", "--preview"]).is_err());
     }
 
     #[test]
@@ -774,8 +776,8 @@ mod tests {
         assert!(!should_check_desktop_bridge_updates(&bridge, false));
         let disabled = parse_args(&["alphacode", "--no-update", "gui", "--bridge"]);
         assert!(!should_check_desktop_bridge_updates(&disabled, true));
-        let preview = parse_args(&["alphacode", "gui", "--preview"]);
-        assert!(!should_check_desktop_bridge_updates(&preview, true));
+        let snapshot = parse_args(&["alphacode", "gui", "--once"]);
+        assert!(!should_check_desktop_bridge_updates(&snapshot, true));
     }
 
     #[test]

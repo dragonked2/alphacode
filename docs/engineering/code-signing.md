@@ -460,7 +460,7 @@ leave it as the project default and omit the slug at call sites.
 The configuration is a `<zip-file>` root with two `<pe-file>` entries,
 `alphacode.exe` and `AlphaCode.Desktop.exe`, each `<authenticode-sign/>`. It
 matches the exact two-file layout the Windows release archive has had since
-1.1.22 (see `resolve_desktop_host` and the packaging step in
+1.1.22 (see the packaging step in
 `.github/workflows/release.yml`).
 
 > If the portal offers **Update from an artifact sample**, you may instead
@@ -583,8 +583,7 @@ passes. This is verified two ways:
 - The GitHub connector requires that every job leading up to the signing request
   run on GitHub-hosted runners for OSS projects. `release.yml` builds Windows on
   `windows-latest`, so this holds; a self-hosted runner would break it.
-- `AlphaCode.Desktop.exe` is a .NET/WPF host that embeds `gui.ps1`. Signing it
-  is correct and expected; it is a sibling of the CLI, not an embedded payload.
+- Sign `AlphaCode.Desktop.exe`, the Windows shortcut launcher shipped beside the CLI.
 - The signing steps run in the same job that builds the archive, before the
   asset is uploaded, so a signed release has no unsigned window. This could not
   be exercised before the SignPath account was configured; the first tagged

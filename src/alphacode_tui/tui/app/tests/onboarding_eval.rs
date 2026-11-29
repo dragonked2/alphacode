@@ -629,7 +629,7 @@ fn node_props(n: GraphNode) -> NodeProps {
         Start => NodeProps { is_decision: false, has_default: false, is_ready: false, is_terminal: false },
         // Forced Yes/No: there is no timeout default on the OpenAI sign-in prompt.
         LoginOpenAi => NodeProps { is_decision: true, has_default: false, is_ready: false, is_terminal: false },
-        // Import review auto-commits the highlighted choice on DECISION_TIMEOUT.
+        // Import review returns to manual sign-in on DECISION_TIMEOUT.
         LoginImport => NodeProps { is_decision: true, has_default: true, is_ready: false, is_terminal: false },
         // Recovery fallback: a single Enter opens the provider picker.
         LoginRecovery => NodeProps { is_decision: true, has_default: false, is_ready: false, is_terminal: false },

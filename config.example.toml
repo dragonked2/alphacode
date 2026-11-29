@@ -1,0 +1,5 @@
+# Copy this file to ~/.alphacode/config.toml, or use ALPHACODE_HOME
+# to choose the directory. Leave provider selection to alphacode login.
+[display]
+# Align the transcript at the left edge of the terminal.
+centered = false

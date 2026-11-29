@@ -747,8 +747,7 @@ fn parse_bool(value: &str) -> bool {
     )
 }
 
-/// Embed the application icon and compile the Windows desktop host. The host
-/// embeds its WPF script so an installed binary needs no adjacent source files.
+/// Embed the application icon and build the Windows shortcut launcher.
 fn configure_windows_desktop(root: &Path, info: &BuildInfo) {
     let target = env::var("TARGET").unwrap_or_default();
     if !target.contains("windows") {
@@ -761,131 +760,22 @@ fn configure_windows_desktop(root: &Path, info: &BuildInfo) {
         .join("app-icons")
         .join("alphacode.manifest");
     let host_source = root.join("src").join("cli").join("gui").join("GuiHost.cs");
-    let diagnostics = root
-        .join("src")
-        .join("cli")
-        .join("gui")
-        .join("GuiDiagnostics.cs");
-    let ui = root.join("src").join("cli").join("gui").join("gui.ps1");
-    for path in [&icon, &manifest, &host_source, &diagnostics, &ui] {
+    for path in [&icon, &manifest, &host_source] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
-    let host = out.join("AlphaCode.Desktop.exe");
-    let legacy_host = out.join("AlphaCode.Legacy.exe");
-    if !cfg!(windows) {
-        // Cross-builds cannot use Windows PowerShell's .NET Framework host.
-        for path in [&host, &legacy_host] {
-            fs::write(path, []).expect("write unavailable GUI host marker");
-        }
-        println!("cargo:warning=Windows GUI host requires a native Windows build");
-    } else {
-        let windir = PathBuf::from(env::var_os("WINDIR").expect("WINDIR"));
-        let compiler = windir
+    if cfg!(windows) {
+        let compiler = PathBuf::from(env::var_os("WINDIR").expect("WINDIR"))
             .join("Microsoft.NET")
             .join("Framework64")
             .join("v4.0.30319")
             .join("csc.exe");
-        let automation = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[System.Management.Automation.PSObject].Assembly.Location",
-            ])
-            .output()
-            .expect("find Windows PowerShell assembly");
-        assert!(
-            automation.status.success(),
-            "could not find Windows PowerShell assembly"
-        );
-        let assembly = String::from_utf8(automation.stdout).expect("PowerShell assembly path");
-        let identity = format!(
-            "{} ({}{})",
-            info.build_version,
-            info.git_hash,
-            if info.git_dirty { ", dirty" } else { "" }
-        );
-        let (major, minor, patch) = release_version_triplet();
-        let host_specs = [
-            (
-                "AlphaCode.Desktop.exe",
-                "AlphaCode Desktop",
-                "GuiBuildInfo.cs",
-                false,
-            ),
-            (
-                "AlphaCode.Legacy.exe",
-                "AlphaCode Legacy GUI",
-                "GuiLegacyBuildInfo.cs",
-                true,
-            ),
-        ];
-        for (exe_name, title, meta_file, legacy_default) in host_specs {
-            let output_exe = out.join(exe_name);
-            compile_windows_gui_host(
-                &compiler,
-                assembly.trim(),
-                &out,
-                &output_exe,
-                &icon,
-                &manifest,
-                &host_source,
-                &diagnostics,
-                &ui,
-                &identity,
-                (major, minor, patch),
-                exe_name,
-                title,
-                meta_file,
-                legacy_default,
-            );
-        }
-    }
-    println!(
-        "cargo:rustc-env=ALPHACODE_DESKTOP_HOST_BYTES={}",
-        host.display()
-    );
-    // The host is *built* either way; only the embedding is opt-in.
-    //
-    // Shipping it as a sibling file (and embedding nothing) removes the
-    // strongest generic-verdict signal from the main executable: an unsigned PE
-    // that carries a second, complete, unsigned PE in its data section and later
-    // writes it to disk and launches it is exactly the packer/dropper shape
-    // heuristic engines score. BitDefender's `Gen:Variant.Barys` (also surfaced
-    // as ALYac/Arcibit/eScan/Emsisoft/GData/VIPRE) flagged the 1.0.92 Windows
-    // release for this, not for anything the program does.
-    //
-    // The `embedded-gui-host` cargo feature selects the legacy behaviour:
-    //   enabled  -> `include_bytes!` embeds the host (single-file release)
-    //   disabled -> the host ships as a sibling `AlphaCode.Desktop.exe`
-    // `src/cli/gui.rs` reads the feature, so the env var is only a path hint.
-    let embed_host = env::var_os("CARGO_FEATURE_EMBEDDED_GUI_HOST").is_some();
-    if embed_host {
-        println!(
-            "cargo:warning=embedded-gui-host enabled: the release binary contains a nested PE"
-        );
-    }
-    // Publish the built host next to the binary so the release archive and a
-    // local `cargo build` both end up with the sibling the launcher expects.
-    // `OUT_DIR` is `<profile>/build/<pkg>-<hash>/out`, so the third ancestor is
-    // the profile directory that also holds `alphacode.exe`.
-    if cfg!(windows)
-        && let Some(profile_dir) = out.ancestors().nth(3)
-    {
-        for (src_host, exe_name) in [
-            (&host, "AlphaCode.Desktop.exe"),
-            (&legacy_host, "AlphaCode.Legacy.exe"),
-        ] {
-            let sibling = profile_dir.join(exe_name);
-            let current = std::fs::read(&sibling).ok();
-            let built = std::fs::read(src_host).ok();
-            if current.as_deref() != built.as_deref()
-                && let Err(error) = std::fs::copy(src_host, &sibling)
-            {
-                println!(
-                    "cargo:warning=could not stage {}: {error}",
-                    sibling.display()
-                );
+        let host = out.join("AlphaCode.Desktop.exe");
+        compile_windows_gui_host(&compiler, &host, &icon, &manifest, &host_source, info);
+        // OUT_DIR is <profile>/build/<package>/out.
+        if let Some(profile_dir) = out.ancestors().nth(3) {
+            let sibling = profile_dir.join("AlphaCode.Desktop.exe");
+            if fs::read(&sibling).ok() != fs::read(&host).ok() {
+                fs::copy(&host, &sibling).expect("stage Windows desktop launcher");
             }
         }
     }
@@ -948,69 +838,53 @@ fn configure_windows_desktop(root: &Path, info: &BuildInfo) {
     }
 }
 
-/// Compile one Windows GUI host executable (.NET Framework `csc.exe`) with embedded WPF script,
-/// icon, manifest, and `.rsrc` VERSIONINFO metadata (declared via C# assembly attributes so no PE
-/// overlay is appended).
-#[allow(clippy::too_many_arguments)]
+/// Compile the shortcut launcher with icon, manifest and Windows version metadata.
 fn compile_windows_gui_host(
     compiler: &Path,
-    automation_assembly: &str,
-    out: &Path,
     output_exe: &Path,
     icon: &Path,
     manifest: &Path,
     host_source: &Path,
-    diagnostics: &Path,
-    ui: &Path,
-    identity: &str,
-    version: (u64, u64, u64),
-    exe_name: &str,
-    title: &str,
-    meta_file: &str,
-    legacy_default: bool,
+    info: &BuildInfo,
 ) {
-    let (major, minor, patch) = version;
-    let literal = |value: &str| value.replace('"', "\"\"");
-    let metadata_source = out.join(meta_file);
+    let (major, minor, patch) = release_version_triplet();
+    let identity = format!(
+        "{} ({}{})",
+        info.build_version,
+        info.git_hash,
+        if info.git_dirty { ", dirty" } else { "" }
+    );
+    let metadata_source = output_exe.with_extension("build-info.cs");
     // csc.exe synthesises the whole VERSIONINFO resource from these assembly
     // attributes and links it into `.rsrc`, avoiding a PE overlay and ensuring
     // Windows reports ProductName/CompanyName/LegalCopyright cleanly.
     fs::write(
         &metadata_source,
         format!(
-            "[assembly: System.Reflection.AssemblyTitle(\"{}\")]\n\
+            "[assembly: System.Reflection.AssemblyTitle(\"AlphaCode Desktop\")]\n\
              [assembly: System.Reflection.AssemblyProduct(\"AlphaCode\")]\n\
              [assembly: System.Reflection.AssemblyCompany(\"AlphaCode\")]\n\
              [assembly: System.Reflection.AssemblyCopyright(\"Copyright (c) Ali Essam\")]\n\
              [assembly: System.Reflection.AssemblyFileVersion(\"{major}.{minor}.{patch}.0\")]\n\
              [assembly: System.Reflection.AssemblyVersion(\"{major}.{minor}.{patch}.0\")]\n\
              [assembly: System.Reflection.AssemblyInformationalVersion(@\"{}\")]\n",
-            literal(title),
-            literal(identity)
+            identity.replace('"', "\"\"")
         ),
     )
     .expect("write GUI build identity");
     let mut cmd = Command::new(compiler);
     cmd.args(["/nologo", "/target:winexe"])
         .arg(format!("/out:{}", output_exe.display()))
-        .arg(format!("/reference:{automation_assembly}"))
-        .arg("/reference:System.Web.Extensions.dll")
-        .arg("/reference:System.Core.dll")
-        .arg(format!("/resource:{},AlphaCode.UI", ui.display()))
         .arg(format!("/win32icon:{}", icon.display()))
         .arg(format!("/win32manifest:{}", manifest.display()));
-    if legacy_default {
-        cmd.arg("/define:LEGACY_DEFAULT");
-    }
     let result = cmd
         .arg(host_source)
-        .arg(diagnostics)
         .arg(&metadata_source)
         .output()
         .expect("start desktop host compiler");
     assert!(
         result.status.success(),
-        "{exe_name} build failed: {} {}",
+        "AlphaCode.Desktop.exe build failed: {} {}",
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );

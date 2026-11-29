@@ -358,8 +358,7 @@ impl ImportReview {
         self.checked.iter().filter(|&&c| c).count()
     }
 
-    /// Seconds left before the screen auto-commits its default (import all
-    /// currently-checked logins).
+    /// Seconds left before the review closes without importing credentials.
     pub(crate) fn seconds_remaining(&self) -> u64 {
         DECISION_TIMEOUT
             .saturating_sub(self.shown_at.elapsed())

@@ -248,7 +248,9 @@ export function SwarmVisualizer({
                     : 'bg-white/5 text-zinc-400 border-white/10',
                 )}
               >
-                {agents.length > 0 ? (isAr ? 'نشط' : 'Live') : (isAr ? 'خامل' : 'Idle')}
+                {workflow?.available === false
+                  ? (isAr ? 'غير متاح' : 'Unavailable')
+                  : agents.length > 0 ? (isAr ? 'نشط' : 'Live') : (isAr ? 'خامل' : 'Idle')}
               </span>
             </h2>
             <p className="text-xs text-zinc-400">
@@ -279,12 +281,14 @@ export function SwarmVisualizer({
             <Users className="w-8 h-8 text-[#F1C86A]" />
           </div>
           <h3 className="text-base font-bold text-white mb-1">
-            {isAr ? 'لا يوجد سرب وكلاء نشط حالياً' : 'No Active Swarm Session'}
+            {workflow?.available === false
+              ? (isAr ? 'بيانات العمل غير متاحة' : 'Workflow data unavailable')
+              : (isAr ? 'لا يوجد سرب وكلاء نشط حالياً' : 'No active swarm session')}
           </h3>
           <p className="text-xs text-zinc-400 max-w-md mb-5 leading-relaxed">
             {isAr
               ? 'ابدأ تنفيذ `/swarm` في المحادثة أو أدخل مهمة أدناه لإطلاق وكلاء متعاونين على مساحة العمل النشطة.'
-              : 'Launch a multi-agent `/swarm` workflow from here or via chat to inspect live agent states, plans, todos, and board messages.'}
+              : (workflow?.detail || 'No agent activity has been reported for this chat.')}
           </p>
 
           <div className="flex items-center gap-2 w-full max-w-lg">

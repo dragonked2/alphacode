@@ -75,7 +75,7 @@ python3 scripts/verify-pe-single-image.py "$HOST" || exit 1
 echo "==> AV trigger guard"
 # The bundled skill corpus ships deflated; if it regressed to plaintext
 # include_str! storage the binary matches infostealer YARA rules again.
-# The GUI host embeds gui.ps1 as a managed resource, so it is scanned too:
+# Scan the desktop shortcut launcher alongside the CLI:
 # the release workflow's 1.1.21 gap was that only the CLI was checked.
 python3 scripts/verify-no-av-triggers.py "$BIN" || exit 1
 python3 scripts/verify-no-av-triggers.py "$HOST" || exit 1
@@ -102,7 +102,7 @@ ARCHIVE="alphacode-windows-x86_64"
 mkdir -p dist
 rm -f "dist/${ARCHIVE}.zip" "dist/${ARCHIVE}.sha256"
 # -j: both files at the archive root, so the GUI host is a sibling of the binary
-# and `resolve_desktop_host()` finds it without any installation step.
+# and the desktop launcher starts the adjacent CLI directly.
 if command -v zip >/dev/null 2>&1; then
     ( cd "$PROFILE_DIR" && zip -j -9 "$REPO/dist/${ARCHIVE}.zip" alphacode.exe AlphaCode.Desktop.exe )
 else

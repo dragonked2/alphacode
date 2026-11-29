@@ -7,9 +7,11 @@
 //! - Native window with dedicated title, icon, and sizing (1320x840)
 //! - Zero browser chrome (no tabs, no URL bar, no browser menus)
 //! - Isolated WebView2 profile in `%LOCALAPPDATA%\AlphaCode\webview_data`
-//! - Resilient fallback to Chromium App mode if native windowing cannot initialize
 
+#[cfg(any(windows, target_os = "macos"))]
+use anyhow::Context;
 use anyhow::Result;
+#[cfg(any(windows, target_os = "macos"))]
 use std::path::PathBuf;
 
 /// Check if the current process was launched directly from Windows Explorer (double-click)
@@ -49,6 +51,7 @@ pub fn hide_console_if_standalone() {}
 
 /// Resolve persistent webview data directory for storing session state,
 /// local storage, and caching across app restarts.
+#[cfg(any(windows, target_os = "macos"))]
 fn get_webview_data_dir() -> PathBuf {
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         PathBuf::from(local_app)
@@ -59,43 +62,6 @@ fn get_webview_data_dir() -> PathBuf {
     } else {
         std::env::temp_dir().join("alphacode-webview-data")
     }
-}
-
-/// Fallback to launching Microsoft Edge or Chrome in standalone `--app=` mode.
-/// This creates an OS desktop window without tabs or URL bar even if Tao/Wry fails.
-pub fn launch_app_mode_window(url: &str) -> bool {
-    let edge_paths = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    ];
-
-    let chrome_paths = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-    ];
-
-    let candidates = edge_paths.iter().chain(chrome_paths.iter());
-
-    for path_str in candidates {
-        let p = std::path::Path::new(path_str);
-        if p.exists() {
-            let user_data = get_webview_data_dir();
-            let app_arg = format!("--app={url}");
-            let user_arg = format!("--user-data-dir={}", user_data.display());
-
-            let mut cmd = std::process::Command::new(p);
-            cmd.arg(&app_arg)
-                .arg(&user_arg)
-                .arg("--window-size=1360,860")
-                .arg("--app-id=AlphaCode.Desktop");
-
-            if cmd.spawn().is_ok() {
-                return true;
-            }
-        }
-    }
-
-    false
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -242,7 +208,12 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
                 _ => {}
             }
         })
-        .build(&window)?;
+        .build(&window)
+        .context(if cfg!(windows) {
+            "Could not start the desktop web view. Check that the Microsoft Edge WebView2 Runtime is installed and up to date"
+        } else {
+            "Could not start the macOS desktop web view"
+        })?;
 
     event_loop.run(move |event, _, control_flow| {
         let _keep_alive = &webview;

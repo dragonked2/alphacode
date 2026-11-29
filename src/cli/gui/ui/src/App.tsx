@@ -202,6 +202,7 @@ export default function App() {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChatId;
+  const [chatError, setChatError] = useState<{ id: string; message: string } | null>(null);
   const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
   const loadingChatIdRef = useRef<string | null>(null);
   loadingChatIdRef.current = loadingChatId;
@@ -389,6 +390,13 @@ export default function App() {
             if (isAssistant && lastMsg?.role === 'assistant' && lastMsg.content === msg.content && !msg.isStreaming) {
               newMessages = [...chat.messages];
               newMessages[newMessages.length - 1] = msg;
+            } else if (isAssistant) {
+              // A reconnect or rekey can give the same turn a new stream ID.
+              // Retire only the superseded assistant bubble after the last prompt.
+              let lastPrompt = chat.messages.length - 1;
+              while (lastPrompt >= 0 && chat.messages[lastPrompt].role !== 'user') lastPrompt--;
+              const turn = chat.messages.slice(lastPrompt + 1);
+              newMessages = [...chat.messages.slice(0, lastPrompt + 1), ...turn.filter(message => !message.isStreaming), msg];
             } else {
               newMessages = [...chat.messages, msg];
             }
@@ -507,8 +515,7 @@ export default function App() {
         const placeholderIdx = prev.findIndex(
           c =>
             c.id === '__companion__' ||
-            (prevOwned && c.id === prevOwned) ||
-            (c.isLive && c.id === activeChatIdRef.current && !prev.some(other => other.id === realId)),
+            (prevOwned === realId && c.id === prevOwned),
         );
         const existingRealIdx = prev.findIndex(c => c.id === realId);
         if (placeholderIdx < 0 && existingRealIdx >= 0) {
@@ -548,7 +555,7 @@ export default function App() {
       });
       if (
         activeChatIdRef.current === '__companion__' ||
-        (prevOwned && activeChatIdRef.current === prevOwned)
+        activeChatIdRef.current === realId
       ) {
         setActiveChatId(realId);
         activeChatIdRef.current = realId;
@@ -723,6 +730,7 @@ export default function App() {
       userInteractedRef.current = true;
       setIsStreaming(false);
       streamingMsgIdRef.current = null;
+      setChatError(null);
       setActiveChatId(id);
       activeChatIdRef.current = id;
 
@@ -783,8 +791,17 @@ export default function App() {
       }
 
       if (!targetChat.isLive) {
-        setChats(prev => prev.map(c => (c.id === id ? { ...c, isLive: true } : c)));
-        bridge.resumeChat(id).catch(() => {});
+        try {
+          await bridge.resumeChat(id);
+          if (activeChatIdRef.current === id) {
+            setChats(prev => prev.map(c => (c.id === id ? { ...c, isLive: true } : c)));
+          }
+        } catch (error) {
+          if (activeChatIdRef.current === id) {
+            bridge.setActiveSessionId(id);
+            setChatError({ id, message: error instanceof Error ? error.message : String(error) });
+          }
+        }
       } else {
         bridge.setActiveSessionId(id);
       }
@@ -1111,6 +1128,11 @@ export default function App() {
         <main className="flex flex-col flex-1 overflow-hidden relative">
           {activeTab === 'chat' && (
             <div className="flex flex-col flex-1 overflow-hidden">
+              {chatError?.id === activeChatId && (
+                <div role="alert" className="px-4 py-2 text-sm text-[var(--ac-text)] border-b border-[var(--ac-border)]">
+                  {chatError.message}
+                </div>
+              )}
               <ConversationView
                 messages={activeChat?.messages ?? []}
                 chatId={activeChat?.id}
@@ -1137,7 +1159,7 @@ export default function App() {
 
           {activeTab === 'terminal' && (
             <div className="flex-1 overflow-hidden p-3 bg-[var(--ac-bg-canvas)]">
-              <TerminalPane className="h-full" />
+              <TerminalPane className="h-full" onOpenChat={() => setActiveTab('chat')} />
             </div>
           )}
 

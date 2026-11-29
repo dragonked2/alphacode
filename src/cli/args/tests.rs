@@ -2,7 +2,7 @@
 #[allow(clippy::module_inception)]
 mod tests {
     use super::super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser, error::ErrorKind};
 
     #[test]
     fn verify_args_parse() {
@@ -87,7 +87,37 @@ mod tests {
     #[test]
     fn verify_resume_flag() {
         let args = Args::try_parse_from(["alphacode", "--resume"]).unwrap();
-        assert!(args.resume.is_some());
+        assert_eq!(args.resume.as_deref(), Some(""));
+
+        let args = Args::try_parse_from(["alphacode", "--resume", "session-123"]).unwrap();
+        assert_eq!(args.resume.as_deref(), Some("session-123"));
+    }
+
+    #[test]
+    fn every_registered_subcommand_produces_help() {
+        fn check_help(command: &clap::Command, path: &mut Vec<String>) -> usize {
+            let mut checked = 0;
+            for child in command.get_subcommands() {
+                path.push(child.get_name().to_owned());
+                let error = Args::try_parse_from(path.iter().map(String::as_str).chain(["--help"]))
+                    .expect_err("help exits before running a command");
+                assert_eq!(
+                    error.kind(),
+                    ErrorKind::DisplayHelp,
+                    "{}: {error}",
+                    path.join(" ")
+                );
+                let help = error.to_string();
+                assert!(help.contains("Usage:"), "{}: {help}", path.join(" "));
+                checked += 1 + check_help(child, path);
+                path.pop();
+            }
+            checked
+        }
+
+        let cli = Args::command();
+        let checked = check_help(&cli, &mut vec![cli.get_name().to_owned()]);
+        assert!(checked >= cli.get_subcommands().count() && checked > 0);
     }
 
     #[test]

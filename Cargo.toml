@@ -1,6 +1,7 @@
 [package]
 name = "alphacode"
-version = "1.1.24"
+version = "1.1.25"
+rust-version = "1.94.1"
 authors = ["Ali Essam <tlbbeg313@gmail.com>"]
 description = "Terminal-native coding agent with multi-model orchestration, swarm coordination, and 40+ tools — built to make the smallest change that solves the problem."
 homepage = "https://alphacli.github.io/"
@@ -82,7 +83,7 @@ rand = "0.9.3"
 zeroize = { version = "1", features = ["derive"] }
 regex = "1"
 glob = "0.3"
-url = "2"
+url = "2.5.9"
 urlencoding = "2"
 base64 = "0.22"
 tempfile = "3"
@@ -173,7 +174,7 @@ azure_core = { version = "1", optional = true }
 qrcode = "0.14"
 
 # Local SQLite database for GUI state, workspaces, and chat metadata
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 httpdate = "1"
 azure_identity = { version = "1", default-features = false, features = ["tokio"], optional = true }
@@ -207,17 +208,6 @@ mermaid-renderer = ["dep:mermaid-rs-renderer"]
 serde = []
 dev-bins = []
 test-support = []
-# Windows GUI host. `alphacode gui` used to ship the .NET/WPF host as a
-# secondary PE embedded via `include_bytes!`, then write it to
-# `%USERPROFILE%\.alphacode\gui\AlphaCode.Desktop.exe` and execute it on first
-# run. That shape — one unsigned PE containing another unsigned PE, dropping and
-# launching it — is what generic packer/dropper heuristics score, and BitDefender
-# (also resold as ALYac/Arcibit/eScan/Emsisoft/GData/VIPRE) flagged the 1.0.92
-# Windows build as `Gen:Variant.Barys`. The host is now built and shipped
-# alongside the binary instead of inside it; enable this only for a build that
-# knowingly accepts the embedded-host trade-off.
-embedded-gui-host = []
-
 [target.'cfg(target_os = "linux")'.dependencies]
 # The mio reader can loop inside a read after the PTY hangs up. The poll-based
 # backend checks its timeout on EOF so the input worker can detect hangup.

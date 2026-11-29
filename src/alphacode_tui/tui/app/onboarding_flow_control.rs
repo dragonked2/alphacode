@@ -642,13 +642,13 @@ impl App {
                     "Telemetry settings - arrows move, Enter chooses, Esc goes back".to_string()
                 } else {
                     format!(
-                        "Found {total} login{} - Enter imports all (auto in {secs}s), or pick \"Import less\"",
+                        "Found {total} login{} - Enter imports all (review expires in {secs}s), or pick \"Import less\"",
                         if total == 1 { "" } else { "s" },
                     )
                 }
             } else {
                 format!(
-                    "Import {checked} of {total} login{} - Space toggles, arrows move, Enter imports (auto in {secs}s)",
+                    "Import {checked} of {total} login{} - Space toggles, arrows move, Enter imports (review expires in {secs}s)",
                     if total == 1 { "" } else { "s" },
                 )
             };
@@ -1557,9 +1557,8 @@ impl App {
             changed = true;
         }
 
-        // Drive the longer (60s) yes/no decision phases: the login-import
-        // walkthrough and the telemetry consent prompt. On timeout we pick the
-        // highlighted default; otherwise we keep the countdown notice fresh.
+        // A login import requires explicit approval. A timed-out review
+        // returns to manual sign-in. The continue prompt has its own default.
         let decision_timed_out = self
             .onboarding_flow
             .as_ref()
@@ -1570,8 +1569,12 @@ impl App {
                 import: Some(_), ..
             }) => {
                 if decision_timed_out {
-                    // Timeout default: import every currently-checked login.
-                    self.onboarding_finish_import_review();
+                    if let Some(flow) = self.onboarding_flow.as_mut() {
+                        flow.phase = OnboardingPhase::Login { import: None };
+                    }
+                    self.set_status_notice(
+                        "Login review expired. Press Enter to choose a provider.",
+                    );
                     return true;
                 }
                 // Keep the countdown notice fresh.

@@ -130,21 +130,9 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
     }
 
     match args.command {
-        Some(Command::Gui {
-            once,
-            preview,
-            bridge,
-            web,
-            legacy,
-        }) => {
-            if once || preview || bridge || legacy {
-                super::gui::run(
-                    once,
-                    preview,
-                    bridge,
-                    args.no_update || args.quiet || !args.auto_update,
-                )
-                .await?;
+        Some(Command::Gui { once, bridge, web }) => {
+            if once || bridge {
+                super::gui::run_bridge(once).await?;
             } else {
                 super::gui::web::run(args.no_update || args.quiet || !args.auto_update, web)
                     .await?;

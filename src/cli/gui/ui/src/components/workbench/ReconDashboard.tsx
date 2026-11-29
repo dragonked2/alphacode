@@ -89,9 +89,8 @@ export function ReconDashboard({
   const [searchQuery, setSearchQuery] = useState('');
 
   // Binary availability from real `doctor` diagnostics
-  const [binaries, setBinaries] = useState<DoctorReconTool[]>(
-    RECON_TOOLS.map(binary => ({ binary, purpose: '', present: false })),
-  );
+  const [binaries, setBinaries] = useState<DoctorReconTool[]>([]);
+  const [doctorError, setDoctorError] = useState('');
   const [loadingDoctor, setLoadingDoctor] = useState(false);
 
   // Real scan results (empty until a scan runs)
@@ -112,23 +111,16 @@ export function ReconDashboard({
 
   const refreshDoctorBinaries = useCallback(async () => {
     setLoadingDoctor(true);
+    setDoctorError('');
     try {
       const doc = await bridge.runDoctor();
-      if (Array.isArray(doc.recon_tools) && doc.recon_tools.length > 0) {
-        const byBin = new Map(doc.recon_tools.map(t => [t.binary.toLowerCase(), t]));
-        setBinaries(
-          RECON_TOOLS.map(
-            binary =>
-              byBin.get(binary) ?? {
-                binary,
-                purpose: '',
-                present: false,
-              },
-          ),
-        );
+      if (!Array.isArray(doc.recon_tools) || doc.recon_tools.length === 0) {
+        throw new Error('No tool availability data was returned.');
       }
-    } catch (err) {
-      console.warn('Failed to fetch recon binary diagnostics:', err);
+      setBinaries(doc.recon_tools.filter(tool => typeof tool.present === 'boolean'));
+    } catch (error) {
+      setBinaries([]);
+      setDoctorError(error instanceof Error ? error.message : String(error));
     } finally {
       setLoadingDoctor(false);
     }
@@ -382,9 +374,14 @@ export function ReconDashboard({
             <h2 className="text-base font-bold text-white tracking-tight flex items-center gap-2">
               <span>{isAr ? 'لوحة الاستطلاع الأمني الحية' : 'Security Reconnaissance Workbench'}</span>
               <span className="text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded bg-white/5 text-zinc-300 border border-white/10">
-                {installedCount}/{RECON_TOOLS.length} {isAr ? 'مثبت' : 'installed'}
+                {loadingDoctor
+                  ? (isAr ? 'جارٍ التحقق' : 'Checking tools')
+                  : doctorError || binaries.length === 0
+                    ? (isAr ? 'الحالة غير متاحة' : 'Status unavailable')
+                    : `${installedCount} ${isAr ? 'مثبت' : 'installed'}`}
               </span>
             </h2>
+            {doctorError && <p role="status" className="text-xs text-amber-400">{doctorError}</p>}
             <p className="text-xs text-zinc-400">
               {isAr
                 ? 'تشغيل مباشر لأدوات الاستطلاع المصرح بها عبر محرك AlphaCode'
@@ -403,7 +400,7 @@ export function ReconDashboard({
               const info = binaries.find(b => b.binary === tool);
               return (
                 <option key={tool} value={tool}>
-                  {tool} {info?.present ? '✓' : '(missing)'}
+                  {tool}{info ? (info.present ? ' ✓' : ' (missing)') : ''}
                 </option>
               );
             })}

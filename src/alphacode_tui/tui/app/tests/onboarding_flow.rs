@@ -441,6 +441,29 @@ fn import_review_decision_timer_counts_down_and_times_out() {
 }
 
 #[test]
+fn import_review_timeout_skips_every_checked_credential() {
+    use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
+    use crate::alphacode_tui::tui::app::onboarding_flow::{DECISION_TIMEOUT, ImportReview};
+
+    let mut app = create_test_app();
+    app.onboarding_flow = None;
+    app.begin_onboarding_flow_at_login();
+    app.onboarding_startup_checked = true;
+    let mut review =
+        ImportReview::new(vec![ExternalAuthReviewCandidate::fixture("Cursor", "Cursor")]).unwrap();
+    assert_eq!(review.checked_count(), 1);
+    review.shown_at -= DECISION_TIMEOUT + std::time::Duration::from_secs(1);
+    app.onboarding_flow.as_mut().unwrap().phase = OnboardingPhase::Login {
+        import: Some(review),
+    };
+
+    assert!(app.onboarding_tick());
+    assert!(matches!(app.onboarding_phase(), Some(OnboardingPhase::Login { import: None })));
+    assert!(app.onboarding_import_in_progress.is_none());
+    assert!(app.onboarding_import_failed_provider.is_none());
+}
+
+#[test]
 fn login_phase_enter_opens_login_picker() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();

@@ -78,7 +78,7 @@ alphacode doctor   # check your setup
 alphacode          # launch the terminal UI in your project folder
 ```
 
-Run `alphacode --gui` to open the native desktop workbench on Windows and macOS, or `alphacode gui --web` on any platform (including Linux). Release binaries ship with the GUI pre-built and require no Node.js installation (`alphacode gui --legacy` launches the legacy Windows WPF host).
+Run `alphacode --gui` to open the native desktop workbench on Windows and macOS, or `alphacode gui --web` on any platform (including Linux). Release binaries ship with the GUI pre-built and require no Node.js installation.
 
 > [!TIP]
 > Want to read the script first, pin a version, or build from source? See [Installation options](#installation-options).
@@ -531,7 +531,7 @@ Example command inside AlphaCode:
 Persistent sessions preserve context across terminal restarts and support longer debugging, research, security-review, and refactoring workflows.
 
 ```bash
-alphacode sessions list      # List saved sessions
+alphacode --resume      # List saved sessions
 alphacode --resume           # Resume the latest session
 alphacode --resume <id>      # Resume a specific session
 ```
@@ -930,11 +930,9 @@ On Windows you can also check command resolution with `Get-Command alphacode`.
 
 AlphaCode stores its configuration, sessions, and logs outside the project directory.
 
-| OS      | Configuration                              | Sessions                                   | Logs                                       |
-|---------|--------------------------------------------|--------------------------------------------|--------------------------------------------|
-| Linux   | `~/.config/alphacode/`                     | `~/.local/share/alphacode/sessions/`       | `~/.local/share/alphacode/logs/`           |
-| macOS   | `~/Library/Application Support/alphacode/` | `~/Library/Application Support/alphacode/` | `~/Library/Application Support/alphacode/` |
-| Windows | `%APPDATA%\alphacode\`                     | `%LOCALAPPDATA%\alphacode\sessions\`       | `%LOCALAPPDATA%\alphacode\logs\`           |
+The default state root is `~/.alphacode/` on Linux and macOS or
+`%USERPROFILE%/.alphacode/` on Windows. Set `ALPHACODE_HOME` to override it.
+The root contains `config.toml`, `sessions/`, and `logs/`.
 
 A health monitor records memory use, slow operations, error rates, and subsystem liveness in `health.json`.
 
@@ -975,7 +973,7 @@ See [`docs/configuration.md`](docs/configuration.md) for the full reference.
 | `alphacode model use <model>`   | Select a model                               |
 | `alphacode browser setup`       | Configure the browser bridge                 |
 | `alphacode browser status`      | Check browser connectivity                   |
-| `alphacode sessions list`       | List saved sessions                          |
+| `alphacode --resume`       | List saved sessions                          |
 | `alphacode --resume [id]`       | Resume the latest session, or a specific one |
 | `alphacode --version`           | Show the installed version                   |
 | `alphacode update`              | Update AlphaCode                             |
@@ -1138,29 +1136,24 @@ curl -fsSL https://raw.githubusercontent.com/dragonked2/alphacode/main/scripts/u
 
 <br>
 
-| Item     | Linux                                | macOS                                      | Windows                              |
-|----------|--------------------------------------|--------------------------------------------|--------------------------------------|
-| Binary   | `~/.local/bin/alphacode`             | `~/.local/bin/alphacode`                   | `%LOCALAPPDATA%\Programs\alphacode\` |
-| Config   | `~/.config/alphacode/`               | `~/Library/Application Support/alphacode/` | `%APPDATA%\alphacode\`               |
-| Sessions | `~/.local/share/alphacode/sessions/` | Application Support directory              | `%LOCALAPPDATA%\alphacode\sessions\` |
-| Logs     | `~/.local/share/alphacode/logs/`     | Application Support directory              | `%LOCALAPPDATA%\alphacode\logs\`     |
+| Item | Linux and macOS | Windows |
+| --- | --- | --- |
+| Binary | `~/.local/bin/alphacode` | `%LOCALAPPDATA%/Programs/alphacode/` |
+| Default state root | `~/.alphacode/` | `%USERPROFILE%/.alphacode/` |
 
 Remove only the binary to keep your settings and sessions. Delete the data directories only if you intend to remove local state as well.
 
 ```bash
 # Linux
 rm -f ~/.local/bin/alphacode
-rm -rf ~/.config/alphacode ~/.local/share/alphacode          # optional: config, sessions, logs
 
 # macOS
 rm -f ~/.local/bin/alphacode
-rm -rf "$HOME/Library/Application Support/alphacode"         # optional: config and local data
 ```
 
 ```powershell
 # Windows (PowerShell)
 Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Programs\alphacode"
-Remove-Item -Recurse -Force "$env:APPDATA\alphacode", "$env:LOCALAPPDATA\alphacode"   # optional: config and local data
 ```
 
 If you installed with `cargo install --path .`, run `cargo uninstall alphacode`. If you built from a clone, delete the cloned repository separately.
@@ -1312,7 +1305,7 @@ Yes, for authorized security research and testing. Only assess systems you own o
 
 <br>
 
-Persistent sessions and project memory support longer workflows across terminal restarts. Use `alphacode sessions list` and `alphacode --resume` to continue saved work.
+Persistent sessions and project memory support longer workflows across terminal restarts. Use `alphacode --resume` to list saved sessions, then `alphacode --resume <session-id>` to continue one.
 
 </details>
 

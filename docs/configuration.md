@@ -1,17 +1,13 @@
 # Configuration
 
-Alphacode stores its config, sessions, logs, and other state under
-platform-standard locations so it never litters your project directory.
-
-## Locations
-
-| OS | Config | Sessions | Logs |
-| --- | --- | --- | --- |
-| Linux | `~/.config/alphacode/` | `~/.local/share/alphacode/sessions/` | `~/.local/share/alphacode/logs/` |
-| macOS | `~/Library/Application Support/alphacode/` | same | same |
-| Windows | `%APPDATA%\alphacode\` | `%LOCALAPPDATA%\alphacode\sessions\` | `%LOCALAPPDATA%\alphacode\logs\` |
+Alphacode stores durable data outside the project. On Linux and macOS the
+default root is `~/.alphacode/`. On Windows it is `%USERPROFILE%/.alphacode/`.
+Set `ALPHACODE_HOME` to override this root on any platform. The root contains
+`config.toml`, `sessions/`, and `logs/`. Runtime sockets can use a separate root.
 
 ## Top-level config file
+
+[config.example.toml](../config.example.toml) contains a minimal configuration.
 
 The main config lives at `config.toml` inside the config directory. It is
 created the first time you run `alphacode login`. The schema is intentionally
@@ -72,15 +68,5 @@ state — never a corrupted one. Resume with `alphacode --resume`.
 
 ## Resetting
 
-To start fresh without uninstalling:
-
-```sh
-# Linux / macOS
-rm -rf ~/.config/alphacode ~/.local/share/alphacode
-
-# Windows (PowerShell)
-Remove-Item -Recurse -Force "$env:APPDATA\alphacode"
-Remove-Item -Recurse -Force "$env:LOCALAPPDATA\alphacode"
-```
-
-Sessions removed this way are not recoverable.
+To start fresh while keeping the binary, back up the state root and then remove
+that directory. Removing the state root also removes saved sessions.

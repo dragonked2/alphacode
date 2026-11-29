@@ -104,7 +104,7 @@ Get-Process -ErrorAction SilentlyContinue | Where-Object {
 Start-Sleep -Milliseconds 300
 
 # Remove legacy stale binaries/assets from earlier prototype layouts
-foreach ($stale in @('AlphaCode-Desktop.exe', 'alphacode-desktop.exe', 'AlphaCode.exe')) {
+foreach ($stale in @('AlphaCode-Desktop.exe', 'alphacode-desktop.exe', 'AlphaCode.exe', 'AlphaCode.Legacy.exe')) {
     $stalePath = Join-Path $releaseDir $stale
     if (Test-Path $stalePath) {
         Remove-Item -Force $stalePath
@@ -118,12 +118,10 @@ if (Test-Path $staleUi) {
 $stagedExe = Join-Path $releaseDir 'alphacode.exe'
 Copy-Item $builtExe $stagedExe -Force
 
-foreach ($hostName in @('AlphaCode.Desktop.exe', 'AlphaCode.Legacy.exe')) {
-    $builtHost = Join-Path $env:CARGO_TARGET_DIR "$profile\$hostName"
-    if (Test-Path $builtHost) {
-        Copy-Item $builtHost (Join-Path $releaseDir $hostName) -Force
-    }
-}
+$hostName = 'AlphaCode.Desktop.exe'
+$builtHost = Join-Path $env:CARGO_TARGET_DIR "$profile\$hostName"
+if (-not (Test-Path -LiteralPath $builtHost -PathType Leaf)) { throw "Missing desktop launcher $builtHost" }
+Copy-Item -LiteralPath $builtHost -Destination (Join-Path $releaseDir $hostName) -Force
 
 Write-Host "Build complete: $stagedExe" -ForegroundColor Green
 if ($Launch) {
