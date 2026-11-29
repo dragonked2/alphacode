@@ -777,6 +777,24 @@ Compare tools under the same conditions and record:
 
 </details>
 
+### Coding task benchmark
+
+Run a repeatable Python bug fix against a specific AlphaCode binary, provider,
+and model. Use a provider already configured on your machine. Each trial starts
+with a fresh copy of the same broken file and checks the resulting behavior with
+assertions kept outside the agent's workspace.
+
+```bash
+python scripts/coding_task_benchmark.py --provider ollama --model YOUR_LOCAL_MODEL --trials 5
+```
+
+Use `--binary` to compare builds. The JSON report records completion, behavior
+checks, wall-clock time, and usage when the provider reports it. Trials disable
+automatic follow-up turns. Omit `--model` to measure a provider's default route,
+for example `--provider alphax-free`. Use the same pinned provider and model,
+machine, and trial count for comparisons. This single fixture measures a
+specific repair workflow.
+
 ## Installation options
 
 The quick-start commands use the latest installer. Not sure which method to use?

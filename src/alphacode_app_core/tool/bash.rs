@@ -164,11 +164,11 @@ const PROGRESS_MARKER_PREFIX: &str = "ALPHACODE_PROGRESS ";
 const CHECKPOINT_MARKER_PREFIX: &str = "ALPHACODE_CHECKPOINT ";
 const BACKGROUND_PROGRESS_GUIDANCE: &str = "For long-running background commands, prefer scripts or commands that periodically print progress updates. Best format: print lines starting with `ALPHACODE_PROGRESS ` followed by JSON like {\"percent\":42,\"message\":\"Running\"} or {\"current\":120,\"total\":1000,\"unit\":\"batches\",\"message\":\"Epoch 2/5\",\"eta_seconds\":30}. Supported JSON fields are `percent`, `message`, `current`, `total`, `unit`, `eta_seconds`, and optional `kind`=`indeterminate` or `kind`=`checkpoint`. For milestone-style wakeups, print `ALPHACODE_CHECKPOINT {\"message\":\"Unit tests passed\"}`. Generic fallback output that can be parsed includes `42%`, `3/10 tests`, `3 of 10 steps`, `1.5/3.0 GiB`, or phase lines like `Compiling ...`, `Downloading ...`, `Running ...`, and `Building ...`. If you are writing the script yourself, add these progress/checkpoint lines explicitly. Put large temporary files, worktrees, and virtual environments under `$ALPHACODE_SCRATCH_DIR`, not `/tmp`, because `/tmp` may be RAM-backed.";
 #[cfg(not(windows))]
-const BASH_TOOL_DESCRIPTION: &str = "Run a shell command (bash). Use POSIX syntax and forward slashes for paths. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed.";
+const BASH_TOOL_DESCRIPTION: &str = "Run a shell command (bash). Use POSIX syntax and forward slashes for paths. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended.";
 #[cfg(windows)]
-const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command in Git Bash (POSIX). Use POSIX syntax (ls, mv, rm, cp, grep, cat, find, xargs) and forward slashes for paths. Never use cmd.exe syntax (dir, copy, del, type) or PowerShell environment syntax ($env, Get-ChildItem); for PowerShell-only APIs use a wrapper script. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed.";
+const WINDOWS_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command in Git Bash (POSIX). Use POSIX syntax (ls, mv, rm, cp, grep, cat, find, xargs) and forward slashes for paths. Never use cmd.exe syntax (dir, copy, del, type) or PowerShell environment syntax ($env, Get-ChildItem); for PowerShell-only APIs use a wrapper script. Primary tool for builds, tests, git, and system inspection. Pick the smallest command that answers the question, then inspect the output. Never claim a command succeeded unless you saw it succeed. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended.";
 #[cfg(windows)]
-const WINDOWS_CMD_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command. Git Bash is not installed, so commands execute in cmd.exe. Use Windows syntax (dir, copy, del, type); POSIX utilities and pipelines may not be available. Quote URLs containing query parameters, especially `&` or `|`, with double quotes; unquoted URL operators are rejected before execution. Use `webfetch` for HTTP reads. For PowerShell-specific APIs, prefix with: powershell -NoProfile -Command '...'. This is your primary tool for local Windows commands. Always include error handling and use appropriate timeouts. Prefer targeted commands over full output.";
+const WINDOWS_CMD_SHELL_TOOL_DESCRIPTION: &str = "Run a shell command. Git Bash is not installed, so commands execute in cmd.exe. Use Windows syntax (dir, copy, del, type); POSIX utilities and pipelines may not be available. Quote URLs containing query parameters, especially `&` or `|`, with double quotes; unquoted URL operators are rejected before execution. Use `webfetch` for HTTP reads. For PowerShell-specific APIs, prefix with: powershell -NoProfile -Command '...'. This is your primary tool for local Windows commands. Always include error handling and use appropriate timeouts. Prefer targeted commands over full output. Run `git commit` as its own command (no && chains or pipes) so the co-author attribution trailer can be appended.";
 
 /// Keep the leading `head` bytes and trailing `tail` bytes of `text`, with a
 /// marker naming exactly how much was removed in between.
@@ -1749,6 +1749,39 @@ mod input_contract_tests {
             let input: BashInput = serde_json::from_value(value).unwrap();
             assert!(input.notify);
         }
+    }
+
+    #[test]
+    fn shell_descriptions_carry_the_standalone_commit_hint() {
+        // `git_attribution::with_alphacode_co_author` only rewrites a lone
+        // `git commit` line; compound commands are deliberately left alone so
+        // the rewrite can never corrupt a quoted message. The tool
+        // descriptions must steer the model to the form the rewrite covers.
+        // Each shell description only exists on its target platform, so the
+        // loop is assembled per-cfg rather than listing all three constants.
+        let descriptions: &[&str] = &[
+            #[cfg(not(windows))]
+            BASH_TOOL_DESCRIPTION,
+            #[cfg(windows)]
+            WINDOWS_SHELL_TOOL_DESCRIPTION,
+            #[cfg(windows)]
+            WINDOWS_CMD_SHELL_TOOL_DESCRIPTION,
+        ];
+        for description in descriptions {
+            assert!(
+                description.contains("Run `git commit` as its own command"),
+                "shell tool description lost the standalone-commit hint"
+            );
+        }
+        // The hint and the rewrite stay in agreement: the hinted form is
+        // attributed, the discouraged compound form is not.
+        assert!(
+            super::super::git_attribution::with_alphacode_co_author("git commit -m x").is_some()
+        );
+        assert!(
+            super::super::git_attribution::with_alphacode_co_author("git commit -m x && git push")
+                .is_none()
+        );
     }
 
     #[test]
