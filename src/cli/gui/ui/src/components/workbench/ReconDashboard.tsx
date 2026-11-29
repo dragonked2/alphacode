@@ -559,7 +559,7 @@ export function ReconDashboard({
           onClick={() => setActiveTab('subdomains')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'subdomains' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
+            activeTab === 'subdomains' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
@@ -575,7 +575,7 @@ export function ReconDashboard({
           onClick={() => setActiveTab('ports')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'ports' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
+            activeTab === 'ports' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
@@ -591,7 +591,7 @@ export function ReconDashboard({
           onClick={() => setActiveTab('http')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'http' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
+            activeTab === 'http' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
@@ -607,7 +607,7 @@ export function ReconDashboard({
           onClick={() => setActiveTab('vulns')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
-            activeTab === 'vulns' ? 'bg-[#191F2D] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
+            activeTab === 'vulns' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
@@ -630,7 +630,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('raw')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'raw' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+              activeTab === 'raw' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
             <Terminal className="w-3.5 h-3.5 text-[#F1C86A]" />
@@ -641,7 +641,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('subdomains')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'subdomains' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+              activeTab === 'subdomains' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
             <Globe className="w-3.5 h-3.5 text-sky-400" />
@@ -652,7 +652,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('http')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'http' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+              activeTab === 'http' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
             <Server className="w-3.5 h-3.5 text-emerald-400" />
@@ -663,7 +663,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('ports')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'ports' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+              activeTab === 'ports' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
             <Radio className="w-3.5 h-3.5 text-amber-400" />
@@ -674,7 +674,7 @@ export function ReconDashboard({
             onClick={() => setActiveTab('vulns')}
             className={cn(
               'px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer',
-              activeTab === 'vulns' ? 'bg-[#212738] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+              activeTab === 'vulns' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
             <AlertOctagon className="w-3.5 h-3.5 text-rose-400" />
@@ -728,8 +728,8 @@ export function ReconDashboard({
         ) : activeTab === 'raw' ? (
           <div className="space-y-3" dir="ltr">
             {rawOutputs.map((run, idx) => (
-              <div key={idx} className="rounded-xl border border-[var(--ac-border)] bg-[#0D111A] overflow-hidden">
-                <div className="flex items-center justify-between px-3.5 py-2 bg-[#141926] border-b border-[var(--ac-border-subtle)] text-xs font-mono">
+              <div key={idx} className="rounded-xl border border-[var(--ac-border)] bg-[var(--ac-bg-canvas)] overflow-hidden">
+                <div className="flex items-center justify-between px-3.5 py-2 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border-subtle)] text-xs font-mono">
                   <div className="flex items-center gap-2">
                     <span className="text-[#F1C86A] font-bold">{run.tool}</span>
                     <span className="text-[var(--ac-text-muted)]">→</span>
@@ -754,7 +754,7 @@ export function ReconDashboard({
               </div>
             ) : (
               filteredVulns.map(v => (
-                <div key={v.id} className="p-3.5 rounded-xl bg-[#121622] border border-[var(--ac-border-subtle)]">
+                <div key={v.id} className="p-3.5 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)]">
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2">
                       {getSeverityBadge(v.severity, v.cvss)}
@@ -850,7 +850,7 @@ export function ReconDashboard({
               httpProbes.map((probe, idx) => (
                 <div
                   key={idx}
-                  className="p-3 rounded-lg bg-[#121622] border border-[var(--ac-border-subtle)] flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs font-mono"
+                  className="p-3 rounded-lg bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs font-mono"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     {getStatusBadge(probe.statusCode)}

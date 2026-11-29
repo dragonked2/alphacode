@@ -346,8 +346,8 @@ export function SwarmVisualizer({
                       className={cn(
                         'p-3 rounded-xl border transition-all cursor-pointer flex flex-col justify-between group relative overflow-hidden',
                         isSelected
-                          ? 'bg-[#1A202F] border-[#F1C86A] shadow-lg shadow-[#F1C86A]/10'
-                          : 'bg-[#121622] border-[var(--ac-border-subtle)] hover:border-white/15 hover:bg-[#161C2A]',
+                          ? 'bg-[var(--ac-control-hover)] border-[#F1C86A] shadow-lg shadow-[#F1C86A]/10'
+                          : 'bg-[var(--ac-bg-code)] border-[var(--ac-border-subtle)] hover:border-white/15 hover:bg-[var(--ac-control-hover)]',
                       )}
                     >
                       <div>
@@ -397,9 +397,9 @@ export function SwarmVisualizer({
 
           {/* Plan & Todos strip when present */}
           {(planText || todos.length > 0) && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-4 bg-[#0C1018] border-b border-[var(--ac-border)] shrink-0 max-h-48 overflow-y-auto">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0 max-h-48 overflow-y-auto">
               {planText && (
-                <div className="p-3 rounded-xl bg-[#121622] border border-[var(--ac-border-subtle)] space-y-1.5">
+                <div className="p-3 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] space-y-1.5">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-[#F1C86A]">
                     <Compass className="w-3.5 h-3.5" />
                     <span>{isAr ? 'خطة التنفيذ الحالية' : 'Active Workflow Plan'}</span>
@@ -410,7 +410,7 @@ export function SwarmVisualizer({
                 </div>
               )}
               {todos.length > 0 && (
-                <div className="p-3 rounded-xl bg-[#121622] border border-[var(--ac-border-subtle)] space-y-1.5">
+                <div className="p-3 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] space-y-1.5">
                   <div className="flex items-center justify-between text-xs font-bold text-emerald-300">
                     <span className="flex items-center gap-1.5">
                       <ListChecks className="w-3.5 h-3.5" />
@@ -472,7 +472,7 @@ export function SwarmVisualizer({
                   return (
                     <div
                       key={msg.seq}
-                      className="flex items-start gap-3 p-3 rounded-xl bg-[#121622] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)] transition-colors"
+                      className="flex items-start gap-3 p-3 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)] transition-colors"
                     >
                       <div
                         className={cn(
