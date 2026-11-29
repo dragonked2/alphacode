@@ -14,6 +14,13 @@ have actually happened in this repository or that GitHub rejects at load time:
 * A `steps.<id>` referenced before the step that defines it, which silently
   evaluates to an empty string.
 * Shell bodies that bash cannot parse (the CI runner would die mid-step).
+* Duplicate keys in a mapping. YAML keeps the last one and discards the rest
+  silently, so a copy-pasted `env:` entry can shadow a value that another key
+  was also meant to set.
+* A `run:` body that invokes a file from this repository (`scripts/...`) in a
+  job that never runs `actions/checkout`. The job starts in an empty workspace,
+  so the script is absent and the step dies with
+  `can't open file '.../scripts/...'`, only after the expensive jobs finished.
 
 Usage:
     python scripts/check-workflows.py            # offline checks
@@ -146,6 +153,95 @@ def check_shell_bodies(path, job_name, steps, problems):
             )
 
 
+SCRIPT_REF_RE = re.compile(r"(?<![\w./-])((?:\./)?scripts/[A-Za-z0-9_./-]+)")
+
+
+def _iter_mapping_keys(node, path, prefix=""):
+    """Yield (dotted-key-path, key) for every scalar key in a YAML mapping tree."""
+    import yaml
+
+    if isinstance(node, yaml.MappingNode):
+        seen = set()
+        for key_node, value_node in node.value:
+            if isinstance(key_node, yaml.ScalarNode):
+                key = key_node.value
+                location = f"{prefix}.{key}" if prefix else key
+                if key in seen:
+                    yield location, key, key_node.start_mark.line + 1
+                seen.add(key)
+                yield from _iter_mapping_keys(value_node, path, location)
+    elif isinstance(node, yaml.SequenceNode):
+        for index, item in enumerate(node.value):
+            yield from _iter_mapping_keys(item, path, f"{prefix}[{index}]")
+
+
+def check_duplicate_keys(yaml, path, problems):
+    """Fail on duplicate mapping keys.
+
+    PyYAML's `safe_load` silently keeps the last duplicate, so `git diff` looks
+    like the key is still there while the value it was meant to set is gone.
+    That is exactly how a copy-pasted `env:` block shipped two `REPO:` keys in
+    the release job with no error anywhere.
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            root = yaml.compose(handle)
+    except Exception:  # noqa: BLE001 - check_yaml already reported parse errors
+        return
+    if root is None:
+        return
+    reported = set()
+    for location, key, line in _iter_mapping_keys(root, path):
+        if (location, key) in reported:
+            continue
+        reported.add((location, key))
+        problems.append(
+            f"{path}:{line}: duplicate key '{key}' in {location}; YAML keeps "
+            "only the last value and discards the others silently."
+        )
+
+
+def check_repo_scripts_have_checkout(path, job_name, steps, problems):
+    """A job that runs a repository script must have checked the repo out.
+
+    `actions/checkout` does not run implicitly. A job whose steps start from an
+    empty workspace and then run `python3 scripts/....py` fails with
+    `can't open file`, and when that job is the release publisher it fails
+    *after* every build has succeeded and the release is already public.
+    """
+    bodies = []
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict):
+            continue
+        body = step.get("run")
+        if isinstance(body, str):
+            name = step.get("name") or f"steps[{index}]"
+            bodies.append((name, body))
+
+    if not bodies:
+        return
+
+    checkout = any(
+        isinstance(step, dict)
+        and str(step.get("uses", "")).startswith("actions/checkout")
+        for step in steps
+    )
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name, body in bodies:
+        for token in sorted(set(SCRIPT_REF_RE.findall(body))):
+            relative = token[2:] if token.startswith("./") else token
+            if not os.path.isfile(os.path.join(root, relative)):
+                continue  # prose, a generated path, or an artifact
+            if checkout:
+                continue
+            problems.append(
+                f"{path}:{job_name}:{name}: runs repository script '{relative}' "
+                "but the job has no `actions/checkout` step, so the file is "
+                "absent from the runner; add a checkout before it."
+            )
+            break
+
+
 def remote_ref_exists(repo, ref):
     url = f"https://api.github.com/repos/{repo}/git/ref/tags/{ref}"
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
@@ -223,6 +319,7 @@ def main(argv: list[str]) -> int:
 
     problems: list[str] = []
     for path in paths:
+        check_duplicate_keys(yaml, path, problems)
         document = check_yaml(yaml, path, problems)
         if document is None:
             continue
@@ -231,6 +328,7 @@ def main(argv: list[str]) -> int:
             check_step_references(path, job_name, steps, problems)
             check_unique_ids(path, job_name, steps, problems)
             check_shell_bodies(path, job_name, steps, problems)
+            check_repo_scripts_have_checkout(path, job_name, steps, problems)
 
     if remote:
         check_action_refs(paths, problems)

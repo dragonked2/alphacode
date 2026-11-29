@@ -85,6 +85,10 @@ jobs:
         working-directory: src/cli/gui/ui
         run: npm ci
 
+      - name: Test GUI bridge
+        working-directory: src/cli/gui/ui
+        run: npm test
+
       - name: Build GUI frontend assets
         working-directory: src/cli/gui/ui
         run: npm run build
@@ -165,9 +169,14 @@ jobs:
           # image, or embed the build machine's profile path (1.1.21 host flags).
           python scripts/verify-pe-metadata.py "$BIN"
           python scripts/verify-pe-metadata.py "$HOST"
-          # The host embeds `gui.ps1`, so it needs the AV-trigger scan too.
+          # Verify the desktop shortcut launcher alongside the CLI.
           python scripts/verify-no-av-triggers.py "$BIN"
           python scripts/verify-no-av-triggers.py "$HOST"
+
+      - name: Verify Windows desktop shortcut launcher
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/tests/gui-launcher.tests.ps1 -Launcher "target/${{ matrix.target }}/release/AlphaCode.Desktop.exe"
 
   test:
     name: test (${{ matrix.os }})
@@ -204,6 +213,7 @@ jobs:
           key: cargo-test-opt0-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-test-opt0-${{ matrix.os }}-
+      - run: cargo check --workspace --all-targets --locked
       - run: cargo test --lib --locked -- --test-threads=4
       - run: cargo test --test llamacpp_compat --locked
       - run: cargo test --test provider_request_audit --locked
@@ -272,6 +282,8 @@ jobs:
             target
           key: cargo-lint-${{ hashFiles('Cargo.lock') }}
       - run: cargo clippy --locked --lib --all-targets -- -D warnings
+      - name: Compile the optional Bedrock provider
+        run: cargo check --locked --lib --features bedrock
       # Same gap as in the test job: the workspace member needs its own run.
       - run: cargo clippy -p alphagrep --locked --all-targets -- -D warnings
       - name: Verify Linux musl build does not pull gtk/webkit2gtk
@@ -285,17 +297,35 @@ jobs:
           fi
           echo "OK: x86_64-unknown-linux-musl has no gtk/webkit2gtk/tao/wry dependencies"
 
-  gui-diagnostics:
-    name: Windows GUI diagnostics
-    runs-on: windows-latest
-    timeout-minutes: 5
+  dependency-audit:
+    name: Cargo dependency audit
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      # The shipped WPF host uses .NET Framework and Windows PowerShell 5.1,
-      # including System.Web.Extensions. PowerShell 7 cannot compile this host.
-      - name: Verify callback recovery and diagnostic privacy
-        shell: powershell
-        run: ./scripts/tests/gui-callback.tests.ps1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          rust-version: 1.94.1
+          arguments: --locked
+          command: check advisories bans licenses
+
+  workflow-validation:
+    name: Workflow and packaging checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Validate workflows and release packaging
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/workflow-checks"
+          checker="$RUNNER_TEMP/workflow-checks/bin/python"
+          "$checker" -m pip install PyYAML pytest
+          "$checker" scripts/check-workflows.py
+          "$checker" -m pytest -q scripts/tests/test_signpath_archive_tool.py
+          # Guards the validator itself: these cases encode the two release-job
+          # defects that shipped (a missing `actions/checkout` before a step
+          # that runs `scripts/discord-release-announce.py`, and a duplicated
+          # `env:` key), so the validator cannot silently stop catching them.
+          "$checker" -m pytest -q scripts/tests/test_check_workflows.py
 
   installer-smoke:
     name: installer smoke

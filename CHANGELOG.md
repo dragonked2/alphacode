@@ -4,6 +4,28 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.25]
+
+- Show a visible failure when a desktop turn completes without a reply, and
+  keep the error visible in the owning chat while the transcript is open.
+- Open the React desktop app from the CLI and Windows shortcut. Remove the
+  legacy PowerShell GUI and implicit browser fallbacks.
+- Start an eligible workspace from the launch directory and keep status polling
+  from blocking prompts or model loading.
+- Preserve pasted chat text beyond 16,000 characters. Show the bridge's 64 KiB
+  send limit without truncating drafts.
+- Show when workbench diagnostics and workflow state are unavailable.
+- Check out the release revision before the Discord announcement step reads
+  its script and release notes. The workflow validator now also rejects a job
+  that runs a repository script without `actions/checkout`, and any duplicated
+  YAML key that would be silently shadowed.
+- Review expiry now returns to manual sign-in without importing credentials.
+- Declare Rust 1.94.1 as the minimum supported compiler.
+- Add a Cargo dependency audit for advisories, bans, and licenses.
+- Update the URL parser and bundled SQLite to patched versions.
+- Correct the state-root paths and the command for listing sessions.
+- Configure weekly dependency updates and add all-targets and Bedrock CI checks.
+
 ## [1.1.24] - 2026-11-29
 
 ### TUI and console

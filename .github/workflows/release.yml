@@ -225,11 +225,11 @@ jobs:
       #
       # Why this matters. The 1.0.92 Windows release shipped as a single
       # unsigned 94 MB PE, and two things made generic engines score it:
-      #   * `alphacode.exe` carried the .NET/WPF GUI host as a *nested* PE
+      #   * `alphacode.exe` carried the former Windows GUI host as a *nested* PE
       #     (`include_bytes!`) and unpacked + executed it on first run - the
       #     packer/dropper shape BitDefender reports as `Gen:Variant.Barys`
       #     (resold as ALYac/Arcibit/eScan/Emsisoft/GData/VIPRE). The host is
-      #     now a sibling file (see `resolve_desktop_host`), so the main binary
+      #     now a sibling shortcut launcher, so the main binary
       #     contains no second executable.
       #   * a lone unattributed .exe looks like a dropped payload; a program
       #     directory with a published checksum reads as a product.
@@ -304,7 +304,7 @@ jobs:
           # packages the Windows archive in Python for exactly these reasons;
           # keep the two paths identical. Writing with arcname=basename keeps
           # `zip -j` semantics, so both files land at the archive root and
-          # `resolve_desktop_host()` still finds the host as a sibling.
+          # The desktop shortcut launcher starts its sibling alphacode.exe.
           python - "$BIN" "$HOST" "${ARCHIVE_BASE}.zip" <<'PY'
           import os, sys, zipfile
 
@@ -351,7 +351,7 @@ jobs:
           # last section, which left 684 bytes of overlay and made Windows
           # report ProductName/CompanyName/LegalCopyright as empty. Both defects
           # are gone now, and these checks keep them gone. The host must also be
-          # scanned for AV trigger strings, not just the CLI - it embeds gui.ps1.
+          # scanned for AV trigger strings alongside the CLI.
           python scripts/verify-pe-metadata.py "target/$TARGET/release/AlphaCode.Desktop.exe"
           python scripts/verify-pe-metadata.py "target/$TARGET/release/alphacode.exe"
           python scripts/verify-no-av-triggers.py "target/$TARGET/release/AlphaCode.Desktop.exe"
@@ -686,6 +686,9 @@ jobs:
     # one combined SHA256SUMS so `sha256sum -c SHA256SUMS` works after
     # downloading the whole release.
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -751,14 +754,14 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: gh release edit "$RELEASE_TAG" --draft=false --latest
 
-
       - name: Post release announcement to Discord
         shell: bash
         env:
           WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           ready=1
