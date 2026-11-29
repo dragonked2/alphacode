@@ -250,7 +250,7 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
                 assert!(rendered.contains("-workspace"), "{rendered}");
                 let wordmark = crate::alphacode_brand::WORDMARK_BLOCK;
                 assert_eq!(banner.len(), wordmark.len() + 3);
-                assert!(banner[0].starts_with(wordmark[0].trim_end()));
+                assert_eq!(banner[0].trim(), wordmark[0].trim());
                 assert!(banner[wordmark.len()].contains("AlphaCode"));
             } else {
                 assert!(rendered.contains("AlphaCode"), "{rendered}");

@@ -69,7 +69,7 @@ fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
             .collect();
         let wordmark = crate::alphacode_brand::WORDMARK_BLOCK;
         let identity_row = wordmark.len();
-        assert!(rows[0].starts_with(wordmark[0].trim_end()));
+        assert_eq!(rows[0].trim(), wordmark[0].trim());
         assert!(rows[identity_row].contains("AlphaCode"));
         assert_eq!(
             usize::from(last_layout_snapshot().unwrap().messages_area.y),
