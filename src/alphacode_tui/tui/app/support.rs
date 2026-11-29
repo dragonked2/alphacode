@@ -118,18 +118,26 @@ fn gather_diagnostics(app: &App) -> SupportDiagnostics {
         (None, None, None)
     };
 
+    // Prefer the full stream error: the transcript's error messages
+    // carry only a one-line summary, so diagnostics gathered from them
+    // lose the provider's actual message.
     let last_error = app
-        .display_messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "error")
-        .map(|message| {
-            let mut content = message.content.trim().to_string();
+        .last_stream_error
+        .clone()
+        .or_else(|| {
+            app.display_messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "error")
+                .map(|message| message.content.trim().to_string())
+        })
+        .map(|content| {
             const MAX_ERROR_LEN: usize = 500;
             if content.chars().count() > MAX_ERROR_LEN {
-                content = content.chars().take(MAX_ERROR_LEN).collect::<String>() + "…";
+                content.chars().take(MAX_ERROR_LEN).collect::<String>() + "…"
+            } else {
+                content
             }
-            content
         });
 
     SupportDiagnostics {

@@ -53,7 +53,10 @@ fn error_has_extra_details(error: &str) -> bool {
 
 fn show_expandable_error_details(summary: &str, error: &str) {
     if error_has_extra_details(error) {
-        crate::alphacode_tui::tui::ui_error_toast::push_error_with_hint(
+        // The transcript keeps only the summary; the toast is the only
+        // in-session copy of the full error, so it must not expire on
+        // the default toast clock.
+        crate::alphacode_tui::tui::ui_error_toast::push_error_with_diagnostics(
             summary.to_string(),
             error.to_string(),
         );
