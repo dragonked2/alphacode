@@ -999,12 +999,8 @@ impl BackgroundTaskManager {
                 event = bus_rx.recv() => {
                     match event {
                         Ok(BusEvent::BackgroundTaskCompleted(event)) if event.task_id == task_id => {
-                            // The completion event is published just *before* the
-                            // status file is written, and the task is only pruned
-                            // from the live map after that write — but a caller
-                            // that woke late can still observe the pruned state.
-                            // Return the terminal result the event proves instead
-                            // of `None`, which callers read as "task unknown".
+                            // Prefer the persisted record. If it is unavailable,
+                            // the event still proves the terminal outcome.
                             let task = self
                                 .status(task_id)
                                 .await
@@ -1713,6 +1709,12 @@ fn running_snapshot_from_progress(event: &BackgroundTaskProgressEvent) -> TaskSt
 /// variant this one can fill in the real outcome. It deliberately leaves
 /// `progress` empty rather than inventing one.
 fn terminal_snapshot_from_event(event: &BackgroundTaskCompleted) -> TaskStatusFile {
+    let error = match (&event.status, event.exit_code) {
+        (BackgroundTaskStatus::Failed, Some(code)) if code != 0 => {
+            Some(format!("Command exited with code {code}"))
+        }
+        _ => None,
+    };
     TaskStatusFile {
         task_id: event.task_id.clone(),
         tool_name: event.tool_name.clone(),
@@ -1720,9 +1722,7 @@ fn terminal_snapshot_from_event(event: &BackgroundTaskCompleted) -> TaskStatusFi
         session_id: event.session_id.clone(),
         status: event.status.clone(),
         exit_code: event.exit_code,
-        // The completion event carries output, not a separate error string;
-        // the status already distinguishes Completed from Failed.
-        error: None,
+        error,
         started_at: String::new(),
         completed_at: None,
         duration_secs: Some(event.duration_secs),
