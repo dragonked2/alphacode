@@ -15,20 +15,22 @@ export function useDialogA11y(onClose: () => void) {
   useEffect(() => {
     if (!node) return;
     const previous = document.activeElement as HTMLElement | null;
+    const focusable = () =>
+      Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        el => el.offsetParent !== null,
+      );
     if (!node.contains(document.activeElement)) {
-      const first = node.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-      (first ?? node).focus();
+      (focusable()[0] ?? node).focus();
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         closeRef.current();
         return;
       }
       if (e.key !== 'Tab') return;
-      const items = Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        el => el.offsetParent !== null,
-      );
+      const items = focusable();
       if (items.length === 0) {
         e.preventDefault();
         return;

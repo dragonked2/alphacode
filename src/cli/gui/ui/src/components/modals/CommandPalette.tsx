@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Search,
   Command,
@@ -85,7 +85,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeCategory, setActiveCategory] = useState<CommandCategory>('All');
-  const inputRef = useRef<HTMLInputElement>(null);
 
   const sendToEngine = useCallback(
     (promptText: string) => {
@@ -695,10 +694,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     setSelectedIdx(0);
   }, [query, activeCategory]);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
   const handleExecuteSelected = useCallback(() => {
     const trimmed = query.trim();
     if (trimmed.startsWith('/')) {
@@ -735,11 +730,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       } else if (e.key === 'Enter') {
         e.preventDefault();
         handleExecuteSelected();
-      } else if (e.key === 'Escape') {
-        onClose();
       }
     },
-    [filtered, handleExecuteSelected, onClose],
+    [filtered, handleExecuteSelected],
   );
 
   return (
@@ -770,7 +763,6 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             <Command size={15} style={{ color: 'var(--ac-gold)' }} />
           </div>
           <input
-            ref={inputRef}
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}

@@ -19,7 +19,6 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<string[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -27,7 +26,6 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
       setQuery('');
       setSelectedIndex(0);
       bridge.fetchFiles().then(setFiles);
-      setTimeout(() => inputRef.current?.focus(), 50);
     }
   }, [isOpen]);
 
@@ -64,9 +62,6 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
         onOpenFile(filtered[selectedIndex]);
         onClose();
       }
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
     }
   };
 
@@ -85,7 +80,6 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
         <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[var(--ac-bg-code)]">
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
           <input
-            ref={inputRef}
             type="text"
             value={query}
             onChange={e => setQuery(e.target.value)}
