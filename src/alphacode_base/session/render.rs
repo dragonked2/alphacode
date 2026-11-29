@@ -586,8 +586,8 @@ mod tests {
         role: Role,
         display_role: Option<StoredDisplayRole>,
         text: &str,
-    ) -> super::StoredMessage {
-        super::StoredMessage {
+    ) -> crate::alphacode_session_types::StoredMessage {
+        crate::alphacode_session_types::StoredMessage {
             id: "m1".to_string(),
             role,
             content: vec![ContentBlock::Text {
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn tool_results_render_even_without_text() {
-        let msg = super::StoredMessage {
+        let msg = crate::alphacode_session_types::StoredMessage {
             id: "m2".to_string(),
             role: Role::User,
             content: vec![ContentBlock::ToolResult {
