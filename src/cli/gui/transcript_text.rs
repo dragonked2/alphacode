@@ -1,0 +1,49 @@
+use crate::message::strip_ansi_escape_sequences;
+
+fn clean_display_text(text: &str) -> String {
+    let mut clean = strip_ansi_escape_sequences(text);
+    clean.retain(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'));
+    clean
+}
+
+pub(super) fn display_text(text: &str, max_bytes: usize) -> String {
+    let mut clean = clean_display_text(text);
+    clean.truncate(clean.floor_char_boundary(max_bytes));
+    clean
+}
+
+pub(super) fn display_text_tail(text: &str, max_bytes: usize) -> String {
+    let mut clean = clean_display_text(text);
+    trim_to_tail(&mut clean, max_bytes);
+    clean
+}
+
+pub(super) fn append_bounded(buf: &mut String, text: &str, max_bytes: usize) {
+    buf.push_str(text);
+    trim_to_tail(buf, max_bytes);
+}
+
+fn trim_to_tail(text: &mut String, max_bytes: usize) {
+    if text.len() > max_bytes {
+        let start = text.ceil_char_boundary(text.len() - max_bytes);
+        text.drain(..start);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_bounded, display_text, display_text_tail};
+
+    #[test]
+    fn transcript_previews_limit_bytes_without_splitting_utf8() {
+        let text = "\x1b[31m界🦀\x1b[0m\u{7}a";
+        assert_eq!(display_text(text, 6), "界");
+        assert_eq!(display_text_tail(text, 5), "🦀a");
+        assert_eq!(display_text_tail(text, 4), "a");
+        assert_eq!(display_text_tail(text, 0), "");
+
+        let mut buffer = String::from("界");
+        append_bounded(&mut buffer, "🦀a", 6);
+        assert_eq!(buffer, "🦀a");
+    }
+}

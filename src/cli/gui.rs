@@ -26,6 +26,10 @@ mod db;
 #[path = "gui/provider_connections.rs"]
 mod provider_connections;
 
+#[path = "gui/transcript_text.rs"]
+mod transcript_text;
+use transcript_text::{append_bounded, display_text, display_text_tail};
+
 #[path = "gui/web.rs"]
 pub mod web;
 
@@ -1226,42 +1230,6 @@ impl Bridge {
                 json!({"ok": false, "action": "reveal_path", "error": format!("{err}")})
             }
         }
-    }
-}
-
-fn display_text(text: &str, limit: usize) -> String {
-    let clean = crate::message::strip_ansi_escape_sequences(text);
-    let mut bytes = 0usize;
-    clean
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .take_while(|ch| {
-            bytes = bytes.saturating_add(ch.len_utf8());
-            bytes <= limit
-        })
-        .collect()
-}
-
-fn display_text_tail(text: &str, limit: usize) -> String {
-    let cleaned: Vec<char> = crate::message::strip_ansi_escape_sequences(text)
-        .chars()
-        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect();
-    if cleaned.len() <= limit {
-        cleaned.into_iter().collect()
-    } else {
-        cleaned[cleaned.len() - limit..].iter().collect()
-    }
-}
-
-fn append_bounded(buf: &mut String, text: &str, max_bytes: usize) {
-    buf.push_str(text);
-    if buf.len() > max_bytes {
-        let mut start = buf.len() - max_bytes;
-        while !buf.is_char_boundary(start) {
-            start += 1;
-        }
-        buf.drain(..start);
     }
 }
 
