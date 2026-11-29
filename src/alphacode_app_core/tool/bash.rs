@@ -1128,6 +1128,7 @@ mod utf8_truncation_tests {
     };
     use super::{BashTool, Tool, ToolContext, format_command_output, read_stream_capped};
     use serde_json::json;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     /// Regression: a pipeline whose *first* stage failed reported success.
@@ -1549,11 +1550,8 @@ mod utf8_truncation_tests {
     /// is still making progress and must not be detached.
     #[tokio::test]
     async fn tracked_reader_marks_activity_on_every_stream() {
-        let tracker = ActivityTracker::new();
-        let tracker = ActivityTracker {
-            origin: tracker.origin - Duration::from_secs(1),
-            ..tracker
-        };
+        let mut tracker = ActivityTracker::new();
+        tracker.origin -= Duration::from_secs(1);
         let mut reader = std::io::Cursor::new(b"partial progress\n".to_vec());
         let captured = read_stream_capped_tracked(&mut reader, 1024, tracker.clone(), None).await;
         assert_eq!(captured, "partial progress\n");
