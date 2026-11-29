@@ -543,6 +543,13 @@ pub struct BugBountyOrchestrator {
     task_pool: Arc<crate::alphacode_security_core::probe_runtime::ProbePool>,
 }
 
+/// Lifecycle mirror rows for the hypothesis set: (class, surface, blocker)
+/// for every planned gap, consumed by `HypothesisSet::mirror`.
+type HypothesisMirrorRows = Vec<(String, String, Option<String>)>;
+
+/// Classes whose latest measurement came back Invalid: (class, blocker).
+type InvalidHypothesisRows = Vec<(String, Option<String>)>;
+
 impl BugBountyOrchestrator {
     /// Create a new orchestrator for the given target.
     pub fn new(target: impl Into<String>) -> Self {
@@ -660,8 +667,8 @@ impl BugBountyOrchestrator {
     pub async fn replan_from_gaps(&self) -> EffortPlan {
         let (hypotheses, mirror, invalid): (
             Vec<EvidencedHypothesis>,
-            Vec<(String, String, Option<String>)>,
-            Vec<(String, Option<String>)>,
+            HypothesisMirrorRows,
+            InvalidHypothesisRows,
         ) = {
             let audit = self.gap_audit.read().await;
             let mut best_by_class: HashMap<String, AuditCell> = HashMap::new();
@@ -681,7 +688,7 @@ impl BugBountyOrchestrator {
             // Lifecycle mirror data: (class, surface, blocker) for every
             // planned gap, plus the classes whose measurement came back
             // Invalid in this audit.
-            let mirror: Vec<(String, String, Option<String>)> = best_by_class
+            let mirror: HypothesisMirrorRows = best_by_class
                 .values()
                 .map(|cell| {
                     (
@@ -691,7 +698,7 @@ impl BugBountyOrchestrator {
                     )
                 })
                 .collect();
-            let invalid: Vec<(String, Option<String>)> = audit
+            let invalid: InvalidHypothesisRows = audit
                 .planned_cells()
                 .into_iter()
                 .filter(|cell| cell.state == CellState::Invalid)
