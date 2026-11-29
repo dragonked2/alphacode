@@ -1230,8 +1230,7 @@ async fn execute_task(
         // a tool that ignores its timeout must not stall the whole wave.
         // The per-call budget is the task's estimated duration, clamped
         // to a sane envelope.
-        let call_budget =
-            std::time::Duration::from_secs(task.estimated_duration.max(30).min(900) as u64);
+        let call_budget = std::time::Duration::from_secs(task.estimated_duration.clamp(30, 900));
         let (output, failed) =
             match tokio::time::timeout(call_budget, run_task_tool(&tool, input.clone(), call_ctx))
                 .await
