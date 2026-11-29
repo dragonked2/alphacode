@@ -123,6 +123,12 @@ pub struct TaskCoverage {
     pub stop_reason: String,
     pub input_manifest: String,
     pub raw_artifacts: Vec<String>,
+    /// The controlled identity this attempt ran as, when the task declared
+    /// one (`params.actor`). Feeds per-actor coverage (Doctrine A12):
+    /// without it the dashboard can only record anonymous coverage, which
+    /// never satisfies a cross-actor authorization cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 impl TaskCoverage {
@@ -402,6 +408,17 @@ pub struct BugBountyOrchestrator {
     /// engagement is what makes the wrap-up audit derive from data instead of
     /// recollection.
     pub gap_audit: Arc<RwLock<GapAudit>>,
+    /// Per-tool outcome history, recorded as execution waves complete.
+    /// This is the feedback signal the scheduler was missing: until now
+    /// the learning engine's outcome stats existed but no live code fed
+    /// them, so task order never changed in response to what a hunt
+    /// actually found. `adapt_pending_priorities` consumes this map.
+    pub tool_outcomes:
+        Arc<RwLock<HashMap<String, crate::alphacode_security_core::ActionOutcomeStats>>>,
+    /// The priority each task had when first observed, captured before
+    /// any adaptation. Adaptations are always recomputed from this base
+    /// so repeated waves cannot compound drift.
+    base_priorities: Arc<RwLock<HashMap<String, u32>>>,
     task_pool: Arc<crate::alphacode_security_core::probe_runtime::ProbePool>,
 }
 
@@ -424,6 +441,8 @@ impl BugBountyOrchestrator {
             tool_resolution_cache: Arc::new(RwLock::new(HashMap::new())),
             control_ledger: Arc::new(RwLock::new(ControlLedger::new())),
             gap_audit: Arc::new(RwLock::new(GapAudit::new())),
+            tool_outcomes: Arc::new(RwLock::new(HashMap::new())),
+            base_priorities: Arc::new(RwLock::new(HashMap::new())),
             task_pool: Arc::new(
                 crate::alphacode_security_core::probe_runtime::ProbePool::new(6)
                     .expect("positive concurrency"),
@@ -603,6 +622,20 @@ impl BugBountyOrchestrator {
             let exchanges = self.observed_exchanges.read().await;
             proof.verify_report_evidence(Some(&exchanges))
         };
+        // Feed the verdict into the learning stats. Round 1 gave
+        // `ActionOutcomeStats` a `record_verification` counter that no
+        // code path ever called, so verification success rates were
+        // structurally always zero; the gate is the one place a
+        // verification outcome truly exists. Keyed separately from tool
+        // names so priority adaptation (which looks stats up by tool)
+        // is unaffected.
+        {
+            let mut outcomes = self.tool_outcomes.write().await;
+            outcomes
+                .entry("proof_verification".to_string())
+                .or_default()
+                .record_verification(verdict.verified);
+        }
         if verdict.verified {
             self.verified_findings.write().await.insert(
                 id.clone(),
@@ -1537,6 +1570,178 @@ impl BugBountyOrchestrator {
     /// discovered surface was exercised. Surfaces that were never reached are
     /// reported as gaps, never as a clean result.
     ///
+    /// Generate follow-up tasks from what the hunt has already found.
+    ///
+    /// Until now the task graph was fixed at `initialize()` time: a
+    /// confirmed IDOR changed nothing about what ran next. This closes
+    /// that loop with an explicit, auditable rule table — a finding whose
+    /// id/detail names a class spawns the sibling-class probe that class
+    /// implies (IDOR -> cross-actor authz retest as the *peer* actor,
+    /// which also feeds per-actor coverage; XSS -> deep dalfox pass;
+    /// SQLi -> sqlmap; SSRF -> nuclei SSRF templates). Rules are
+    /// keyword-matched against the recorded id+detail, generated ids are
+    /// deterministic, and existing ids are never duplicated, so calling
+    /// this after every discovery wave is safe.
+    pub async fn plan_followup_tasks(&self) -> Vec<BountyTask> {
+        const RULES: &[(&[&str], &str, &str, &str)] = &[
+            (
+                &["idor", "bola", "broken access"],
+                "authz_cross_actor",
+                "httpx",
+                "Cross-actor authorization retest (BFLA/tenant sibling of an object-level finding)",
+            ),
+            (
+                &["xss", "cross-site scripting"],
+                "xss_deep",
+                "dalfox",
+                "Deep XSS pass on the surface that produced a scripting finding",
+            ),
+            (
+                &["sqli", "sql injection"],
+                "sqli_deep",
+                "sqlmap",
+                "Deep SQL injection pass on the surface that produced an injection finding",
+            ),
+            (
+                &["ssrf", "server-side request"],
+                "ssrf_templates",
+                "nuclei",
+                "SSRF template sweep after a server-side request finding",
+            ),
+        ];
+        let vulns = self.vulnerabilities.read().await;
+        if vulns.is_empty() {
+            return Vec::new();
+        }
+        let mut tasks = self.tasks.write().await;
+        let mut created = Vec::new();
+        for (vuln_id, detail) in vulns.iter() {
+            let haystack = format!("{vuln_id} {detail}").to_lowercase();
+            for (keywords, rule_id, tool, rationale) in RULES {
+                if !keywords.iter().any(|k| haystack.contains(k)) {
+                    continue;
+                }
+                let slug: String = vuln_id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                    .collect();
+                let id = format!("followup_{rule_id}_{slug}");
+                if tasks.contains_key(&id) {
+                    continue;
+                }
+                let dependency = tasks
+                    .keys()
+                    .find(|existing| {
+                        existing.as_str() != id
+                            && keywords.iter().any(|k| existing.to_lowercase().contains(k))
+                    })
+                    .cloned();
+                let params = if *rule_id == "authz_cross_actor" {
+                    serde_json::json!({"url": [], "auth_matrix": true, "actor": "peer"})
+                } else {
+                    serde_json::json!({"url": []})
+                };
+                let task = BountyTask {
+                    id: id.clone(),
+                    name: format!("Follow-up: {rationale}"),
+                    description: format!(
+                        "Generated by plan_followup_tasks from finding '{vuln_id}': {rationale}."
+                    ),
+                    tool: tool.to_string(),
+                    params,
+                    phase: BountyPhase::Exploitation,
+                    completed: false,
+                    result: None,
+                    dependencies: dependency.into_iter().collect(),
+                    priority: 45,
+                    estimated_duration: 120,
+                    retry_count: 0,
+                    max_retries: 1,
+                };
+                tasks.insert(id, task.clone());
+                created.push(task);
+            }
+        }
+        created
+    }
+
+    /// Record one wave of outcomes into the per-tool learning stats.
+    ///
+    /// An outcome is *useful evidence* when the task's coverage audit shows
+    /// at least one successful, non-partial call; for executors that do not
+    /// record coverage, a non-empty successful result counts instead. Cost
+    /// is the task's estimated duration, so the stats reflect effort spent.
+    pub async fn record_task_outcomes(&self, results: &[(String, Result<String>)]) {
+        if results.is_empty() {
+            return;
+        }
+        let tasks = self.tasks.read().await;
+        let coverage = self.execution_coverage.read().await;
+        let mut outcomes = self.tool_outcomes.write().await;
+        for (id, result) in results {
+            let Some(task) = tasks.get(id) else { continue };
+            let audited = coverage.iter().rev().find(|a| &a.task_id == id);
+            let useful_evidence = match audited {
+                Some(audit) => audit.successful_calls > 0 && !audit.is_partial(),
+                None => result.as_ref().is_ok_and(|out| !out.trim().is_empty()),
+            };
+            outcomes.entry(task.tool.clone()).or_default().record(
+                result.is_ok(),
+                useful_evidence,
+                task.estimated_duration,
+                if useful_evidence { 1.0 } else { 0.1 },
+            );
+        }
+    }
+
+    /// Recompute pending task priorities from per-tool outcome history.
+    ///
+    /// The adjustment is deliberately small and bounded (at most 2 bands)
+    /// so the hand-set phase order stays recognisable: a tool that keeps
+    /// producing evidence pulls its pending tasks earlier; a tool whose
+    /// calls mostly fail pushes its tasks later instead of burning the
+    /// same budget every wave. Tasks need at least two recorded outcomes
+    /// for their tool before they move — one lucky or unlucky run is not
+    /// a trend. Recomputed from `base_priorities` every call, so waves
+    /// cannot compound the adjustment.
+    pub async fn adapt_pending_priorities(&self) {
+        let outcomes = self.tool_outcomes.read().await;
+        if outcomes.is_empty() {
+            return;
+        }
+        let mut bases = self.base_priorities.write().await;
+        let mut tasks = self.tasks.write().await;
+        for task in tasks.values_mut() {
+            let base = *bases.entry(task.id.clone()).or_insert(task.priority);
+            if task.completed {
+                continue;
+            }
+            let Some(stats) = outcomes.get(&task.tool) else {
+                continue;
+            };
+            if stats.executions < 2 {
+                continue;
+            }
+            let adjustment: i64 = if stats.evidence_rate() >= 0.5 {
+                -2
+            } else if stats.success_rate() < 0.34 {
+                2
+            } else if stats.success_rate() >= 0.75 {
+                -1
+            } else {
+                0
+            };
+            task.priority = (i64::from(base) + adjustment).clamp(0, i64::from(base) + 4) as u32;
+        }
+    }
+
+    /// Snapshot of per-tool outcome stats (for reports and tests).
+    pub async fn tool_outcomes_snapshot(
+        &self,
+    ) -> HashMap<String, crate::alphacode_security_core::ActionOutcomeStats> {
+        self.tool_outcomes.read().await.clone()
+    }
+
     /// The universe of vuln classes is the *planned task graph*, not the set of
     /// attempts that happened to run. Deriving it from `execution_coverage` made
     /// `untested_classes` vacuous by construction: a task that never ran has no
@@ -1547,8 +1752,12 @@ impl BugBountyOrchestrator {
     /// source because it is populated by `initialize()` (or restored on resume)
     /// and contains work that was planned and never executed.
     pub async fn coverage_dashboard(&self) -> CoverageDashboard {
-        let (subdomains, urls, tasks) =
-            tokio::join!(self.subdomains.read(), self.urls.read(), self.tasks.read(),);
+        let (subdomains, urls, tasks, services) = tokio::join!(
+            self.subdomains.read(),
+            self.urls.read(),
+            self.tasks.read(),
+            self.services.read(),
+        );
         let attempts = self.execution_coverage.read().await;
 
         let mut tracker = CoverageTracker::new();
@@ -1572,7 +1781,7 @@ impl BugBountyOrchestrator {
                 result,
                 confidence: if attempt.is_partial() { 0.0 } else { 0.8 },
                 agent: None,
-                actor: None,
+                actor: attempt.actor.clone(),
                 skill_used: Some(attempt.tool.clone()),
                 timestamp: String::new(),
                 notes: if attempt.is_partial() {
@@ -1586,6 +1795,22 @@ impl BugBountyOrchestrator {
                     None
                 },
             });
+        }
+
+        // Technology coverage: for each discovered service, the classes
+        // actually attempted against hosts running it (matched by the
+        // attempt's target containing the service's host). TechCoverage
+        // had no writer before this; it is derived only from attempts
+        // that really ran, never from the plan alone.
+        {
+            let planned: Vec<String> = tasks.keys().cloned().collect();
+            for (host, service) in services.iter() {
+                for attempt in attempts.iter() {
+                    if attempt.target.contains(host.as_str()) {
+                        tracker.record_tech_attempt(service, &attempt.task_id, &planned);
+                    }
+                }
+            }
         }
 
         // The planned universe. `BTreeSet` keeps the dashboard deterministic so
@@ -1663,6 +1888,10 @@ impl BugBountyOrchestrator {
                     .await;
             }
         }
+
+        // Feedback loop: what this wave produced reorders what is left.
+        self.record_task_outcomes(&results).await;
+        self.adapt_pending_priorities().await;
 
         results
     }
@@ -1765,12 +1994,22 @@ impl BugBountyOrchestrator {
             // incremented `retry_count` — and the phase then reported success
             // for work that never produced output. Retry only errors that a
             // second attempt can actually clear.
+            // Feedback loop, per wave: outcomes recorded, pending
+            // priorities recomputed before the next wave is selected.
+            self.record_task_outcomes(&wave).await;
+            self.adapt_pending_priorities().await;
             let retry_ids = self.note_failed_attempts(&wave).await;
             // A task stays queued only while an attempt remains; everything
             // else is finished (succeeded, or out of retries).
             let finished: Vec<&String> = wave.iter().map(|(id, _)| id).collect();
             remaining.retain(|id| !finished.contains(&id) || retry_ids.contains(id));
             all_results.extend(wave);
+        }
+
+        // Findings from discovery change the graph itself: sibling-class
+        // follow-ups are planned before the phase is reported complete.
+        if phase == BountyPhase::VulnerabilityDiscovery {
+            self.plan_followup_tasks().await;
         }
 
         all_results
@@ -2672,6 +2911,7 @@ mod tests {
                 stop_reason: StopReason::SurfaceExhausted.as_str().to_string(),
                 input_manifest: String::new(),
                 raw_artifacts: Vec::new(),
+                actor: None,
             });
         orchestrator
             .execution_coverage
@@ -2692,6 +2932,7 @@ mod tests {
                 stop_reason: "incomplete".to_string(),
                 input_manifest: String::new(),
                 raw_artifacts: Vec::new(),
+                actor: None,
             });
 
         let dashboard = orchestrator.coverage_dashboard().await;
@@ -2835,6 +3076,7 @@ mod tests {
             stop_reason: if partial { "interrupted" } else { "complete" }.to_string(),
             input_manifest: String::new(),
             raw_artifacts: Vec::new(),
+            actor: None,
         };
 
         orchestrator.record_attempt(attempt(1, true)).await;
@@ -2885,12 +3127,143 @@ mod tests {
             stop_reason: "complete".to_string(),
             input_manifest: String::new(),
             raw_artifacts: Vec::new(),
+            actor: None,
         };
         orchestrator
             .record_attempt(attempt("recon_subfinder"))
             .await;
         orchestrator.record_attempt(attempt("recon_amass")).await;
         assert_eq!(orchestrator.execution_coverage.read().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn adaptive_priorities_promote_evidence_tools_and_demote_failing_tools() {
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        orchestrator.initialize().await.unwrap();
+        // Two pending tasks on different tools, same base priority band.
+        let (good_id, bad_id) = {
+            let tasks = orchestrator.tasks.read().await;
+            let mut by_tool: Vec<(String, String, u32)> = tasks
+                .values()
+                .filter(|t| !t.completed)
+                .map(|t| (t.id.clone(), t.tool.clone(), t.priority))
+                .collect();
+            by_tool.sort();
+            // Pick two tasks in the same priority band with different tools.
+            let first = by_tool.first().expect("tasks exist").clone();
+            let second = by_tool
+                .iter()
+                .find(|(_, tool, prio)| *tool != first.1 && *prio == first.2)
+                .expect("a second tool in the same band")
+                .clone();
+            (first.0, second.0)
+        };
+        let (good_tool, bad_tool, base) = {
+            let tasks = orchestrator.tasks.read().await;
+            (
+                tasks[&good_id].tool.clone(),
+                tasks[&bad_id].tool.clone(),
+                tasks[&good_id].priority,
+            )
+        };
+        let _ = good_tool;
+        let _ = bad_tool;
+        // Feed two successful, evidence-producing outcomes for good_id's
+        // tool and two failures for bad_id's tool — via synthetic results
+        // keyed to OTHER completed tasks of those tools is complex; instead
+        // record outcomes directly against the two pending tasks' ids by
+        // marking them as result carriers is wrong (they are pending), so
+        // use dedicated completed carrier tasks sharing the tools.
+        let mk = |id: &str, tool: &str| BountyTask {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            tool: tool.to_string(),
+            params: serde_json::json!({}),
+            phase: BountyPhase::Reconnaissance,
+            completed: true,
+            result: None,
+            dependencies: Vec::new(),
+            priority: 99,
+            estimated_duration: 10,
+            retry_count: 0,
+            max_retries: 0,
+        };
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            let gt = tasks[&good_id].tool.clone();
+            let bt = tasks[&bad_id].tool.clone();
+            tasks.insert("carrier_good_1".into(), mk("carrier_good_1", &gt));
+            tasks.insert("carrier_good_2".into(), mk("carrier_good_2", &gt));
+            tasks.insert("carrier_bad_1".into(), mk("carrier_bad_1", &bt));
+            tasks.insert("carrier_bad_2".into(), mk("carrier_bad_2", &bt));
+        }
+        orchestrator
+            .record_task_outcomes(&[
+                ("carrier_good_1".into(), Ok("hosts found".to_string())),
+                ("carrier_good_2".into(), Ok("more hosts".to_string())),
+                ("carrier_bad_1".into(), Err(anyhow::anyhow!("tool missing"))),
+                ("carrier_bad_2".into(), Err(anyhow::anyhow!("tool missing"))),
+            ])
+            .await;
+        orchestrator.adapt_pending_priorities().await;
+        let tasks = orchestrator.tasks.read().await;
+        assert!(
+            tasks[&good_id].priority < base,
+            "evidence-producing tool promoted: {} !< {base}",
+            tasks[&good_id].priority
+        );
+        assert!(
+            tasks[&bad_id].priority > base,
+            "failing tool demoted: {} !> {base}",
+            tasks[&bad_id].priority
+        );
+        // Idempotent: a second adaptation recomputes from base, no drift.
+        drop(tasks);
+        orchestrator.adapt_pending_priorities().await;
+        let tasks = orchestrator.tasks.read().await;
+        assert_eq!(tasks[&good_id].priority, base - 2);
+        assert_eq!(tasks[&bad_id].priority, base + 2);
+    }
+
+    #[tokio::test]
+    async fn verification_verdicts_feed_learning_stats() {
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        // A proof with no observed exchanges cannot verify: the gate is
+        // fail-closed, and the failed verdict still counts as an outcome.
+        let proof = crate::alphacode_security_core::ProofObject::new("f1");
+        let verdict = orchestrator.record_verified_finding("f1", proof).await;
+        assert!(!verdict.verified);
+        assert_eq!(orchestrator.verified_finding_count().await, 0);
+        let snapshot = orchestrator.tool_outcomes_snapshot().await;
+        let stats = snapshot.get("proof_verification").expect("stats recorded");
+        assert_eq!(stats.executions, 1);
+        assert_eq!(stats.verification_successes, 0);
+    }
+
+    #[tokio::test]
+    async fn followup_tasks_are_generated_from_findings_once() {
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        orchestrator.initialize().await.unwrap();
+        orchestrator
+            .record_vulnerability("idor_orders", "IDOR in order details")
+            .await;
+        let created = orchestrator.plan_followup_tasks().await;
+        assert_eq!(created.len(), 1);
+        let task = &created[0];
+        assert_eq!(task.tool, "httpx");
+        assert_eq!(task.phase, BountyPhase::Exploitation);
+        assert_eq!(task.params["actor"], "peer");
+        assert_eq!(task.params["auth_matrix"], true);
+        // Idempotent: planning again creates nothing new.
+        assert!(orchestrator.plan_followup_tasks().await.is_empty());
+        // Unrelated findings generate nothing.
+        let orch2 = BugBountyOrchestrator::new("example.com");
+        orch2.initialize().await.unwrap();
+        orch2
+            .record_vulnerability("tls_old", "TLS 1.0 enabled")
+            .await;
+        assert!(orch2.plan_followup_tasks().await.is_empty());
     }
 
     #[tokio::test]

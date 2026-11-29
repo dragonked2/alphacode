@@ -141,7 +141,7 @@ pub use scope_gate::{
     ScopeDecision, ScopePattern, ScopePolicy, decide, normalize_host, parse_ipv4_cidr,
 };
 pub use severity::{
-    CvssInputs, EvidenceTier as SeverityEvidenceTier, FindingReport, ReportSection,
+    CvssInputs, EvidenceTier as SeverityEvidenceTier, FindingReport, ProgramPolicy, ReportSection,
     SeverityAssessment, SeverityAssessmentInput, category_natural_severity, ceiling_for_evidence,
 };
 pub use skill_router::{SecuritySkillDescriptor, SkillFamily, SkillRoute, SkillRouter};

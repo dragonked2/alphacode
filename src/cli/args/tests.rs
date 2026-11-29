@@ -36,6 +36,37 @@ mod tests {
     }
 
     #[test]
+    fn verify_bug_bounty_orchestrate_parses() {
+        // Regression: Orchestrate once defined a local `resume: bool`
+        // whose clap id collided with the global `resume: Option<String>`,
+        // panicking clap's downcast on every orchestrate invocation.
+        let args = Args::try_parse_from([
+            "alphacode",
+            "bug-bounty",
+            "orchestrate",
+            "http://localhost:3000",
+            "--dry-run",
+            "--resume-run",
+        ])
+        .unwrap();
+        match args.command {
+            Some(Command::BugBounty {
+                command:
+                    BugBountyCommand::Orchestrate {
+                        resume_run,
+                        dry_run,
+                        ..
+                    },
+                ..
+            }) => {
+                assert!(resume_run);
+                assert!(dry_run);
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+    }
+
+    #[test]
     fn verify_update_command() {
         let args = Args::try_parse_from(["alphacode", "update"]).unwrap();
         assert!(matches!(args.command, Some(Command::Update)));

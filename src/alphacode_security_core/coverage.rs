@@ -16,6 +16,14 @@ pub struct CoverageTracker {
     pub tech_coverage: HashMap<String, TechCoverage>,
     /// Overall statistics.
     pub stats: CoverageStats,
+    /// Index from endpoint to the storage keys of its test results.
+    /// `record_test` used to rescan EVERY recorded test (twice) on every
+    /// insert to rebuild one endpoint's coverage — O(N^2) over a hunt.
+    /// With this index a rebuild touches only the endpoint's own tests.
+    /// Rebuilt lazily if a tracker is deserialized from state written
+    /// before the index existed.
+    #[serde(default)]
+    pub endpoint_keys: HashMap<String, HashSet<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,8 +139,51 @@ impl CoverageTracker {
         }
     }
 
+    /// Record that an attack class was attempted against a technology.
+    ///
+    /// `TechCoverage` existed as a struct but had no writer anywhere in
+    /// the codebase — the map was structurally always empty, so any
+    /// tech-specific coverage claim in a report was fiction. The caller
+    /// supplies the class universe so `attack_classes_remaining` is
+    /// computed against the same planned graph as the rest of the
+    /// dashboard.
+    pub fn record_tech_attempt(&mut self, technology: &str, class: &str, universe: &[String]) {
+        let entry = self
+            .tech_coverage
+            .entry(technology.to_string())
+            .or_insert_with(|| TechCoverage {
+                technology: technology.to_string(),
+                attack_classes_attempted: Vec::new(),
+                attack_classes_remaining: universe.to_vec(),
+                relevant_cves_checked: Vec::new(),
+            });
+        if !entry.attack_classes_attempted.iter().any(|c| c == class) {
+            entry.attack_classes_attempted.push(class.to_string());
+            entry.attack_classes_attempted.sort();
+        }
+        entry.attack_classes_remaining = universe
+            .iter()
+            .filter(|c| !entry.attack_classes_attempted.contains(c))
+            .cloned()
+            .collect();
+    }
+
+    /// Rebuild `endpoint_keys` from `test_results` (post-deserialize heal).
+    fn rebuild_endpoint_keys(&mut self) {
+        self.endpoint_keys.clear();
+        for (key, record) in &self.test_results {
+            self.endpoint_keys
+                .entry(record.endpoint.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+    }
+
     /// Record a test result.
     pub fn record_test(&mut self, record: TestRecord) {
+        if self.endpoint_keys.is_empty() && !self.test_results.is_empty() {
+            self.rebuild_endpoint_keys();
+        }
         let key = Self::key_for(
             &record.endpoint,
             &record.method,
@@ -140,6 +191,10 @@ impl CoverageTracker {
             record.actor.as_deref(),
         );
         let previous = self.test_results.insert(key.clone(), record.clone());
+        self.endpoint_keys
+            .entry(record.endpoint.clone())
+            .or_default()
+            .insert(key.clone());
         if record.result.is_completed() {
             self.retained_signals.remove(&key);
         } else if let Some(prior) = previous.as_ref().filter(|r| r.result.is_positive()) {
@@ -182,10 +237,14 @@ impl CoverageTracker {
         // other sets: a class is cross-actor covered only when two or
         // more distinct named actors completed it here.
         let mut class_actors: HashMap<String, HashSet<String>> = HashMap::new();
-        for retained in self
-            .test_results
-            .values()
-            .filter(|r| &r.endpoint == endpoint)
+        let endpoint_key_list: Vec<String> = self
+            .endpoint_keys
+            .get(endpoint)
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default();
+        for retained in endpoint_key_list
+            .iter()
+            .filter_map(|k| self.test_results.get(k))
         {
             if retained.result.is_completed() {
                 ep_cov.methods_tested.insert(retained.method.clone());
@@ -221,10 +280,9 @@ impl CoverageTracker {
             .map(|(class, _)| class)
             .collect();
 
-        for retained in self
-            .retained_signals
-            .values()
-            .filter(|r| &r.endpoint == endpoint)
+        for retained in endpoint_key_list
+            .iter()
+            .filter_map(|k| self.retained_signals.get(k))
         {
             ep_cov
                 .vuln_classes_with_signal

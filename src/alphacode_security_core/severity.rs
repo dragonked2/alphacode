@@ -196,6 +196,12 @@ pub struct SeverityAssessment {
     pub cvss: Option<CvssInputs>,
     /// Any program policy context supplied by the caller. Never invented.
     pub program_policy_context: Option<String>,
+    /// Duplicate-report risk against known reports, when the caller
+    /// supplied a candidate identity and a known-report list. This does
+    /// not change the severity — a duplicate of a Critical is still
+    /// Critical — it prices whether reporting it earns anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_risk: Option<super::duplicate_risk::DuplicateRisk>,
 }
 
 /// The maximum severity the evidence tier supports.
@@ -239,6 +245,26 @@ impl SeverityAssessment {
             proposed = Severity::Medium;
         }
 
+        // Duplicate-risk scoring (Doctrine A11): only when the caller
+        // supplied both a candidate identity and known reports.
+        let duplicate_risk = match (
+            &input.candidate_title,
+            &input.candidate_endpoint,
+            &input.candidate_class,
+        ) {
+            (Some(title), Some(endpoint), Some(class)) if !input.known_reports.is_empty() => {
+                Some(super::duplicate_risk::duplicate_risk(
+                    &super::duplicate_risk::CandidateFinding {
+                        title: title.clone(),
+                        endpoint: endpoint.clone(),
+                        vuln_class: class.clone(),
+                    },
+                    &input.known_reports,
+                ))
+            }
+            _ => None,
+        };
+
         let mut rationale = format!(
             "Evidence tier: {} (ceiling {}). {}",
             input.evidence_tier.as_str(),
@@ -272,6 +298,25 @@ impl SeverityAssessment {
                 );
             }
         }
+        if let (Some(policy), Some(class)) = (&input.program_policy, &input.candidate_class) {
+            if let Some(entry) = policy.out_of_scope_match(class) {
+                rationale.push_str(&format!(
+                    " Program policy: class matches out-of-scope entry \"{entry}\" —                      do not report under this program."
+                ));
+            } else if let Some(entry) = policy.known_issue_match(class) {
+                rationale.push_str(&format!(
+                    " Program policy: class matches known-issue entry \"{entry}\" —                      establish that this instance is not the known issue before reporting."
+                ));
+            }
+        }
+        if let Some(risk) = &duplicate_risk
+            && let Some(closest) = &risk.closest_match
+        {
+            rationale.push_str(&format!(
+                " Duplicate risk: {:.0}% similar to known report \"{closest}\" —                  duplicates earn nothing (Doctrine A11); establish novelty before reporting.",
+                risk.closest_similarity * 100.0
+            ));
+        }
         Self {
             proposed,
             evidence_ceiling: ceiling,
@@ -285,7 +330,47 @@ impl SeverityAssessment {
             evidence_needed_for_higher: missing_evidence(input),
             cvss,
             program_policy_context: input.program_policy_context.clone(),
+            duplicate_risk,
         }
+    }
+}
+
+/// Structured program policy that [`SeverityAssessment::assess`] actually
+/// consults. The free-text `program_policy_context` is still carried for
+/// humans, but text cannot gate anything; this struct can: classes the
+/// program lists as known issues or out of scope are matched against the
+/// candidate class and flagged in the assessment instead of being
+/// discovered at triage.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProgramPolicy {
+    /// Vulnerability classes the program already knows about (any
+    /// spelling; matched case-insensitively as substrings both ways).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_issue_classes: Vec<String>,
+    /// Vulnerability classes the program excludes from scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_of_scope_classes: Vec<String>,
+}
+
+impl ProgramPolicy {
+    fn class_matches(list: &[String], class: &str) -> Option<String> {
+        let needle = class.to_lowercase();
+        list.iter()
+            .find(|entry| {
+                let e = entry.to_lowercase();
+                needle.contains(&e) || e.contains(&needle)
+            })
+            .cloned()
+    }
+
+    /// The known-issue entry matching this class, if any.
+    pub fn known_issue_match(&self, class: &str) -> Option<String> {
+        Self::class_matches(&self.known_issue_classes, class)
+    }
+
+    /// The out-of-scope entry matching this class, if any.
+    pub fn out_of_scope_match(&self, class: &str) -> Option<String> {
+        Self::class_matches(&self.out_of_scope_classes, class)
     }
 }
 
@@ -305,6 +390,24 @@ pub struct SeverityAssessmentInput {
     pub rationale_basis: String,
     pub cvss: Option<CvssInputs>,
     pub program_policy_context: Option<String>,
+    /// Candidate identity for duplicate-risk scoring (Doctrine A11):
+    /// when all three are present and `known_reports` is non-empty,
+    /// `assess` scores the candidate against the known reports and
+    /// attaches the result to the assessment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_class: Option<String>,
+    /// Reports the program already knows: disclosed, known-issue, or
+    /// previously submitted by the operator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_reports: Vec<super::duplicate_risk::KnownReport>,
+    /// Structured program policy consulted by `assess` (known-issue and
+    /// out-of-scope class gates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_policy: Option<ProgramPolicy>,
 }
 
 /// What is still missing to justify a higher severity — computed from the
@@ -622,7 +725,65 @@ mod tests {
             rationale_basis: "reproduction demonstrates the lock leak in isolation".into(),
             cvss: None,
             program_policy_context: None,
+            candidate_title: None,
+            candidate_endpoint: None,
+            candidate_class: None,
+            known_reports: Vec::new(),
+            program_policy: None,
         }
+    }
+
+    #[test]
+    fn assess_consults_structured_program_policy() {
+        let mut inp = input(EvidenceTier::Reproduced);
+        inp.candidate_class = Some("idor_bola".into());
+        inp.program_policy = Some(ProgramPolicy {
+            known_issue_classes: vec!["IDOR".into()],
+            out_of_scope_classes: vec!["self-xss".into()],
+        });
+        let assessment = SeverityAssessment::assess(&inp);
+        assert!(
+            assessment.rationale.contains("known-issue"),
+            "{}",
+            assessment.rationale
+        );
+        inp.program_policy = Some(ProgramPolicy {
+            known_issue_classes: Vec::new(),
+            out_of_scope_classes: vec!["bola".into()],
+        });
+        let assessment = SeverityAssessment::assess(&inp);
+        assert!(
+            assessment.rationale.contains("out-of-scope"),
+            "{}",
+            assessment.rationale
+        );
+        // No policy supplied: no policy language appears.
+        let clean = SeverityAssessment::assess(&input(EvidenceTier::Reproduced));
+        assert!(!clean.rationale.contains("Program policy"));
+    }
+
+    #[test]
+    fn assess_flags_duplicate_risk_without_changing_severity() {
+        let mut inp = input(EvidenceTier::ImpactValidated);
+        inp.demonstrated_impact = "cross-tenant order read demonstrated".into();
+        inp.candidate_title =
+            Some("IDOR in order details endpoint allows viewing other users orders".into());
+        inp.candidate_endpoint = Some("/api/orders/42".into());
+        inp.candidate_class = Some("idor_bola".into());
+        inp.known_reports = vec![super::super::duplicate_risk::KnownReport {
+            title: "IDOR in order details endpoint allows viewing other users orders".into(),
+            endpoint: "/api/orders/{id}".into(),
+            vuln_class: "idor_bola".into(),
+            source: "disclosed".into(),
+        }];
+        let assessment = SeverityAssessment::assess(&inp);
+        let risk = assessment.duplicate_risk.expect("risk scored");
+        assert!(risk.closest_match.is_some());
+        assert!(assessment.rationale.contains("Duplicate risk"));
+        // Severity is unaffected: a duplicate of a serious bug is still
+        // rated on its evidence; the risk prices the payout, not the bug.
+        let clean = SeverityAssessment::assess(&input(EvidenceTier::ImpactValidated));
+        assert!(clean.duplicate_risk.is_none());
     }
 
     /// The mission's headline rule: a Critical-sounding category with only a

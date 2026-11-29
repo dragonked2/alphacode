@@ -101,3 +101,93 @@ Alg confusion → forge admin token → Critical
 Claim manipulation → privilege escalation → Critical
 Key brute → forge any token → Critical
 ```
+
+## VERIFICATION DIFFERENTIALS — WHERE BUGS ACTUALLY LIVE
+
+A JWT check is only as strong as the weakest verifier that accepts the
+token. Inventory every consumer before attacking any one of them: the API
+gateway, the app server, websocket auth, background workers, and any
+second service that validates the same token with a different library.
+The classic bug is a differential — the gateway verifies strictly, a
+downstream service trusts the header after its own lenient parse, and the
+forged token only needs to survive the second check.
+
+## ALG CONFUSION (RS256 -> HS256)
+
+Works when the verifier can be made to treat the RSA **public** key as an
+HMAC secret. The public key is public: fetch it from the JWKS endpoint,
+the TLS certificate, or error messages. Re-sign the tampered payload with
+HS256 using the public key bytes **exactly as the library expects them**
+(PEM string vs raw — the formatting mismatch is why most attempts fail;
+try both). Signal worth pursuing: the same key material is reachable, and
+the verifier's algorithm is chosen from the token header rather than
+pinned server-side. If the server pins the algorithm per-key, stop — the
+class is dead, record the negative.
+
+## NONE AND HEADER INJECTION
+
+- `alg: none` variants: `none`, `None`, `NONE`, empty signature, missing
+  third segment. Modern libraries reject these; older and hand-rolled
+  verifiers still appear in internal services.
+- `kid` is a lookup key and an injection point: path traversal
+  (`kid: ../../dev/null` with an empty-string HMAC), SQL injection in the
+  key lookup, and command injection in shell-out verifiers.
+- `jwk` / `jku` / `x5u` headers: if the verifier honours an
+  attacker-supplied key URL or embedded JWK, host your own JWKS on a
+  domain you control, sign with the matching private key, and the token
+  verifies against *your* key. Restrictive allowlists on the URL host are
+  the real control; test subdomain and redirect seams only within scope.
+
+## WEAK SECRET DISCIPLINE
+
+Offline cracking (hashcat mode 16500) against a wordlist is legitimate
+**only on tokens you issued to your own test accounts** and within
+program rules — some programs forbid automated cracking; check first.
+Prioritise evidence the secret is weak before burning compute: short
+tokens, secrets leaked in JS bundles or public repos (search the org's
+GitHub for the signing config), framework defaults (`secret`,
+`your-256-bit-secret`, changeme-style values from tutorials). One
+recovered weak secret forges every user including admins — that is the
+impact statement, proven by minting a token for your *second* test
+account, never a real user.
+
+## CLAIM-LEVEL TESTS
+
+- Identity swap: change `sub`/`user_id` to your second account's id,
+  keep everything else. The two-account rule is the whole proof.
+- Role/scope: flip `role`, `admin`, `scope`, tenant/org claims — test
+  each claim separately; servers often verify one and trust another.
+- Time: expired token replay, `exp` removed, `nbf` in the future,
+  clock-skew tolerance measured in hours instead of minutes.
+- Audience/issuer: token minted for service A replayed at service B
+  (missing `aud` check), staging-issued token accepted in production.
+- Type confusion: refresh token used as access token, ID token used as
+  access token, session cookie value swapped with the JWT.
+
+## STORAGE AND LEAKAGE SURFACES
+
+Tokens in `localStorage` are one XSS away from theft — report the pair
+together, not as two mediums. Tokens in URLs leak via Referer, logs and
+browser history. Long-lived tokens with no revocation story plus a
+leakage surface is the realistic account-takeover chain.
+
+## FALSE-POSITIVE TRAPS
+
+- The API returns 200 but the *data* is still the attacker's own — the
+  server ignored the forged claim and served the session's real identity.
+  Always verify with a canary field only the victim test account has.
+- Signature-stripped tokens accepted by a *public* endpoint that never
+  required auth — prove against an authenticated endpoint.
+- Gateway strips/rewrites the Authorization header so your forged token
+  never reached the verifier; the 401 you see is the gateway's, and the
+  200 you see may be too.
+
+## REPORTING CHECKLIST
+
+- [ ] Algorithm/key-source inventory for every verifier that saw the token
+- [ ] Forged token built from your own account's token, target = second test account
+- [ ] Canary proof the forged identity was honoured (victim-only field/action)
+- [ ] Exact key material source if confusion/jku (URL fetched, timestamp)
+- [ ] Claim-by-claim results table (which claims are verified, which trusted)
+- [ ] Impact stated as the highest privilege mintable, with the minting shown once
+- [ ] Negatives recorded (pinned alg, strict kid allowlist) so retest is cheap

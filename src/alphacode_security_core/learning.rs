@@ -176,6 +176,9 @@ impl ActionOutcomeStats {
     /// `verification_successes` existed but no code path ever incremented
     /// it, so verification quality was unmeasurable.
     pub fn record_verification(&mut self, success: bool) {
+        // An attempt is an execution: without counting failures the
+        // success rate has no denominator.
+        self.executions += 1;
         if success {
             self.verification_successes += 1;
         }

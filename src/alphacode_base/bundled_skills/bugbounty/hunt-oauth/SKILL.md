@@ -173,3 +173,67 @@ if __name__ == "__main__":
     test_saml_unsigned(f"{base}/saml/acs")
     print("\n=== Done ===")
 ```
+
+## GRANT-TYPE CONFUSION
+
+Clients and servers routinely accept more grants than the UI uses. Enumerate what the token endpoint actually honors, per client:
+
+- **Implicit remnants** — `response_type=token` / `id_token` on a client now using code flow. If the authorize endpoint still issues them, tokens land in URL fragments (see leakage below). Test every `response_type` combination, including hybrids (`code id_token`).
+- **Password / client_credentials on public clients** — a SPA or mobile `client_id` that can use `grant_type=password` or `client_credentials` turns a public identifier into a credential.
+- **Grant swapping mid-flow** — code issued under one grant redeemed under another; `refresh_token` accepted at endpoints meant for codes; device-code endpoints that skip user confirmation. Also test: does the token endpoint verify the code was issued to *this* `client_id`, or any client in the same tenant?
+- **Scope escalation at redemption** — request a narrow scope at authorize, then ask for more at the token or refresh call. Servers that re-read scope from the request instead of the grant are a silent privilege escalation.
+
+## REDIRECT_URI VALIDATION SEAMS
+
+Beyond the payload list above, hunt the *comparison logic*: exact-string vs prefix vs registered-domain-only matching, path normalization before comparison (`/callback/../evil`, trailing slash, case, default ports), fragment/query tolerance, and multiple registered URIs where only the first is validated. For chaining an open redirect on the target's own domain into `redirect_uri`, work the open-redirect ladder (parameter pollution, path tricks, host confusion) — a first-party open redirect plus domain-only validation is a full code-theft chain.
+
+## STATE AND NONCE — ABSENCE IS ONLY HALF THE BUG
+
+- **Missing state** matters only if the *client* accepts a callback without verifying it — test at the relying party: start no flow, then hit its callback with a code from your own flow. If it binds your code to a victim session (login CSRF), that's the finding.
+- **Weak state**: static per-client, predictable (timestamp/counter), too short, or not bound to the browser session that started the flow — replay a state value across two of your own browsers to prove binding failure.
+- **Nonce (OIDC)**: replay an `id_token` from flow A into flow B with a different nonce; acceptance means the client never checks it. Also test tokens with the nonce claim stripped.
+
+## PKCE — DOWNGRADE AND BINDING
+
+- **Downgrade**: send `code_challenge_method=plain` when S256 was used at registration; omit the challenge entirely on a second authorize call with the same client — servers that treat PKCE as optional-per-request allow stripping it.
+- **Missing verifier binding**: exchange a code with a *wrong* `code_verifier` (should fail), then with *no* verifier, then with the verifier belonging to a different code. Any success = PKCE is decorative.
+- **Cross-client binding**: code + verifier are only meaningful if bound to the client AND the redirect_uri used at authorize; test redemption with a different `redirect_uri` than the one the code was issued for.
+
+## TOKEN LEAKAGE
+
+- **Referer** — tokens/codes in URLs (implicit flow, callback query strings) leak when the callback page loads third-party resources or links off-site. Land the code on a page you control via the referrer and read your server log — your own code only.
+- **Browser history / logs** — fragment tokens persist in history on shared machines; query-string codes persist in proxy, analytics, and error logs. Check whether codes are single-use and short-lived: replay your own code after 10 minutes and after one successful exchange. A code that redeems twice is a finding by itself.
+- **Mixed content / open redirect on callback** — a callback that then redirects to a user-controlled URL carries the code along (see redirect seams above).
+
+## ACCOUNT LINKING TAKEOVER
+
+The highest-impact modern OAuth bug is in *linking*, not login:
+
+- **Pre-account-takeover** — register an account with the victim's email at the IdP (or at the target, unverified). If the target later lets the victim "Sign in with X" and silently merges by email without verifying ownership at *both* sides, you retain access to what is now the victim's account. Test the full lifecycle with your own two accounts/emails: create unverified, link, then "recover" and see whose credentials still work.
+- **Linking without re-auth** — an already-logged-in session that can attach a new IdP identity with no password/step-up check turns any session theft or CSRF into permanent ATO.
+- **Email trust mismatch** — IdP returns an unverified `email` claim; the target treats it as proof of identity. Compare behavior across providers: the one that doesn't require `email_verified=true` is the seam.
+
+## CLIENT CREDENTIAL EXPOSURE
+
+Decompile the mobile app / inspect the SPA bundle: embedded `client_secret`, private keys, or a confidential client shipped to devices. A secret in a binary is public — prove it by completing a confidential-client-only call (e.g. token exchange signed with the extracted secret) using your own account. Also check test/staging clients left enabled in production tenants with weaker redirect validation.
+
+## PROOF DISCIPLINE
+
+- Use **your own two accounts** (attacker + victim) for every chain — linking, fixation, code replay.
+- Codes and tokens are observed **only on a server you own**; never exchange, redeem, or probe a code belonging to another user, even one that leaks to you — report its existence, stop there.
+- Redact tokens in the report except the minimum prefix needed to show type/issuer.
+
+## FALSE-POSITIVE TRAPS
+
+- Missing `state` on a client that uses PKCE + strict redirect and server-side flow binding may not be exploitable — show the callback acceptance, not just the missing parameter.
+- A permissive `redirect_uri` on a *confidential* server-side client where codes still require the client secret is lower impact than the same flaw on a public client — state which.
+- `alg=none` "accepted" because the endpoint ignores the JWT entirely and 401s downstream — verify an actual protected resource returned data.
+
+## REPORTING CHECKLIST
+
+- [ ] Flow diagram: which grant, which client type (public/confidential), which step fails
+- [ ] Both accounts are yours; every code/token shown was issued to them
+- [ ] For redirect flaws: full Location chain from authorize to your server log line
+- [ ] For PKCE/state: the exact request that should have failed and its successful response
+- [ ] For linking: lifecycle timeline (created unverified → linked → access retained)
+- [ ] Token lifetime/replay results with timestamps
