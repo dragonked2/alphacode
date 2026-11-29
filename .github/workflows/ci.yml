@@ -75,7 +75,7 @@ jobs:
             release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-
 
       - name: Setup Node.js for GUI frontend build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
