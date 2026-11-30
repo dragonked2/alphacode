@@ -220,3 +220,110 @@ test('a status timeout removes the cached running worker until a fresh update', 
   assert.deepEqual(workflow.at(-1).agents, []);
   assert.match(workflow.at(-1).detail, /timed out/);
 });
+
+test('live reasoning publishes while the slow status request is still pending', async t => {
+  const bridge = await loadBridge('live-reasoning');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.pollStatus();
+  bridge.sendMessage('Explain this project', '', 'Auto');
+
+  assert.deepEqual(sent.map(request => request.action), ['status', 'prompt']);
+  const sample = {
+    owned_session_id: 'local-session',
+    client_prompt_id: sent[1].request_id,
+    live_reply: '',
+    owned_busy: true,
+  };
+  bridge.handleBackendResponse({
+    ...sample,
+    client_prompt_id: 'previous-turn',
+    action: 'live_status',
+    owned_snapshot_seq: 1,
+    live_thinking: { text: 'Stale', active: true },
+  });
+  assert.equal(messages.length, 2);
+
+  bridge.handleBackendResponse({
+    ...sample,
+    action: 'live_status',
+    owned_snapshot_seq: 3,
+    live_thinking: { text: 'Reviewing the workspace', active: true },
+  });
+  const thinking = messages.at(-1);
+  assert.equal(thinking.thinking, 'Reviewing the workspace');
+  assert.equal(thinking.thinkingActive, true);
+  assert.equal(thinking.isStreaming, true);
+  assert.equal(thinking.content, '');
+
+  bridge.handleBackendResponse({
+    ...sample,
+    action: 'status',
+    request_id: sent[0].request_id,
+    owned_snapshot_seq: 2,
+    live_thinking: { text: 'Out of order', active: true },
+  });
+  assert.equal(messages.at(-1), thinking);
+
+  bridge.handleBackendResponse({
+    ...sample,
+    action: 'live_status',
+    owned_snapshot_seq: 4,
+    live_thinking: { text: 'Reviewing the workspace', active: false },
+    live_reply: 'The project starts here.',
+  });
+  const writing = messages.at(-1);
+  assert.equal(writing.id, thinking.id);
+  assert.equal(writing.thinkingActive, false);
+  assert.equal(writing.isStreaming, true);
+
+  bridge.handleBackendResponse({
+    ...sample,
+    action: 'live_status',
+    owned_snapshot_seq: 5,
+    owned_busy: false,
+    live_thinking: { text: thinking.thinking, active: false },
+    live_reply: 'The project starts here.',
+  });
+  assert.equal(messages.at(-1).id, thinking.id);
+  assert.equal(messages.at(-1).isStreaming, false);
+});
+
+test('file listings share one request and late responses stay in their original workspace', async t => {
+  const bridge = await loadBridge('workspace-files');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+
+  const first = bridge.listWorkspaceEntries('workspace-a');
+  assert.equal(bridge.listWorkspaceEntries('workspace-a'), first);
+  const second = bridge.listWorkspaceEntries('workspace-b');
+  assert.equal(sent.length, 2);
+  bridge.handleBackendResponse({ request_id: sent[1].request_id, files: ['b.txt'], folders: ['empty'] });
+  bridge.handleBackendResponse({ request_id: sent[0].request_id, files: ['a.txt'], limited: true });
+  assert.deepEqual(await first, { files: ['a.txt'], folders: [], limited: true });
+  assert.deepEqual(await second, { files: ['b.txt'], folders: ['empty'], limited: false });
+  assert.deepEqual(await bridge.fetchFiles('', 'workspace-b'), ['b.txt']);
+  assert.equal(sent.length, 2);
+});
+
+test('a rejected workspace leaves the active directory intact', async t => {
+  const bridge = await loadBridge('workspace-error');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.setActiveWorkingDir('good-workspace');
+
+  const invalid = bridge.selectWorkspace('missing-workspace');
+  bridge.handleBackendResponse({ request_id: sent[0].request_id, ok: false, error: 'Missing directory' });
+  await assert.rejects(invalid, /Missing directory/);
+  assert.equal(bridge.getActiveWorkingDir(), 'good-workspace');
+
+  const valid = bridge.selectWorkspace('other-workspace');
+  bridge.handleBackendResponse({ request_id: sent[1].request_id, ok: true, working_dir: 'canonical-workspace' });
+  assert.equal(await valid, 'canonical-workspace');
+  assert.equal(bridge.getActiveWorkingDir(), 'canonical-workspace');
+});

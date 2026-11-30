@@ -19,7 +19,7 @@ import {
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, isRTLText } from '../../utils/helpers';
-import { SlashCommandsMenu, SlashCommand } from '../workbench';
+import { SlashCommandsMenu, type SlashCommand } from '../workbench/SlashCommandsMenu';
 import { bridge, type ModelInfo } from '../../services/bridge';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
@@ -31,7 +31,7 @@ interface ComposerProps {
   hasWorkspace: boolean;
   showWorkspacePrompt?: boolean;
   activeWorkspacePath?: string;
-  onOpenWorkspace?: (path: string) => void;
+  onOpenWorkspace: (path: string) => Promise<boolean>;
   onSend: (content: string, model: string, effort: string) => void;
   onStop: () => void;
 }
@@ -48,7 +48,7 @@ export function Composer({
 }: ComposerProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
-  const { setToolsCatalogOpen } = useApp();
+  const { setToolsCatalogOpen, openSettingsSection } = useApp();
 
   const [connection, setConnection] = useState(() => bridge.getStatus());
   const [text, setText] = useState('');
@@ -156,7 +156,7 @@ export function Composer({
 
       // Query bridge files
       bridge
-        .fetchFiles(q)
+        .fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir())
         .then((files: string[]) => {
           if (current && Array.isArray(files)) {
             setMatchingFiles(files.slice(0, 15));
@@ -170,7 +170,7 @@ export function Composer({
       setFileMenuOpen(false);
       setMatchingFiles([]);
     }
-  }, [text]);
+  }, [text, activeWorkspacePath]);
 
   const handleSelectSlashCommand = useCallback((cmd: SlashCommand) => {
     if (cmd.command.toLowerCase() === '/model') {
@@ -217,16 +217,12 @@ export function Composer({
     try {
       const picked = await bridge.pickFolder();
       if (picked) {
-        if (onOpenWorkspace) {
-          onOpenWorkspace(picked);
-        } else {
-          bridge.switchWorkspace(picked);
-        }
+        await onOpenWorkspace(picked);
       }
-    } catch (err) {
-      console.warn('Folder picker failed:', err);
+    } catch {
+      openSettingsSection('workspace');
     }
-  }, [onOpenWorkspace]);
+  }, [onOpenWorkspace, openSettingsSection]);
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();

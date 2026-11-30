@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{OnceCell, mpsc, oneshot};
+use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 
 use crate::alphacode_app_core::server::{connect_socket, socket_path};
 use crate::alphacode_app_core::transport::{ReadHalf, WriteHalf};
@@ -38,6 +39,8 @@ pub mod web;
 
 #[path = "gui/desktop.rs"]
 pub mod desktop;
+
+static OWNED_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const OWN_CHAT: &str = "__companion__";
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -95,6 +98,8 @@ struct OwnedChat {
     busy: bool,
     prompt_pre_recorded: bool,
     turn_seq: u64,
+    client_prompt_id: Option<String>,
+    live_notify: Option<Arc<Notify>>,
     error: Option<String>,
     detail: String,
     reply: String,
@@ -116,6 +121,30 @@ struct OwnedChat {
     session_output_tokens: u64,
     session_cache_read_tokens: u64,
     session_cache_creation_tokens: u64,
+}
+
+impl OwnedChat {
+    fn notify_live_change(&self) {
+        if let Some(notify) = &self.live_notify {
+            notify.notify_one();
+        }
+    }
+
+    fn live_update(&self) -> Value {
+        json!({
+            "action": "live_status",
+            "owned_snapshot_seq": OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
+            "client_prompt_id": self.client_prompt_id,
+            "owned_session_id": self.session_id,
+            "owned_busy": self.busy,
+            "owned_error": self.error,
+            "input_request": self.input_request,
+            "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
+            "live_thinking": self.live_thinking,
+            "live_tools": self.live_tools,
+            "generated_images": self.generated_images,
+        })
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -600,6 +629,7 @@ struct Bridge {
     connections: provider_connections::ProviderConnections,
     last_auth_epoch: u64,
     owned: Arc<Mutex<OwnedChat>>,
+    owned_watch: Option<watch::Sender<Arc<Mutex<OwnedChat>>>>,
     prompt_tx: Option<mpsc::Sender<DesktopInput>>,
     cancel_tx: Option<mpsc::Sender<()>>,
     control_tx: Option<mpsc::Sender<OwnedControl>>,
@@ -1996,6 +2026,19 @@ impl Bridge {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     }
 
+    fn replace_owned_chat(&mut self, mut chat: OwnedChat) {
+        chat.live_notify = self
+            .owned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .live_notify
+            .clone();
+        self.owned = Arc::new(Mutex::new(chat));
+        if let Some(sender) = &self.owned_watch {
+            sender.send_replace(Arc::clone(&self.owned));
+        }
+    }
+
     fn has_valid_owned_workspace(&self) -> bool {
         self.owned
             .lock()
@@ -2580,11 +2623,13 @@ impl Bridge {
                 .and_then(|d| normalize_existing_dir(&d))
                 .filter(|d| !user_home_dir_or_install(Path::new(d)))
         };
-        self.owned = Arc::new(Mutex::new(OwnedChat {
+        self.replace_owned_chat(OwnedChat {
             detail: "New chat ready. Send a prompt to begin.".to_string(),
             working_dir: normalized_dir.clone(),
             ..OwnedChat::default()
-        }));
+        });
+        // Warm the session while the user composes the first message.
+        self.ensure_owned_chat();
         self.runtime_for = None;
         Ok(json!({
             "ok": true,
@@ -2653,7 +2698,7 @@ impl Bridge {
 
         // Keep the previous conversation available until the daemon confirms
         // that the new connection is attached to the requested session.
-        self.owned = Arc::new(Mutex::new(restored));
+        self.replace_owned_chat(restored);
         self.runtime_for = None;
         self.start_owned_chat(Some(client));
         let snapshot = self.snapshot(Some(OWN_CHAT)).await;
@@ -2893,39 +2938,54 @@ impl Bridge {
         json!({"ok": true, "session_id": id, "transcript": result})
     }
 
-    async fn diff(&self, selected: Option<&str>) -> Value {
-        let directory = self.resolve_workspace_dir(None, selected);
-
-        let diff_out = tokio::process::Command::new("git")
-            .args(["diff", "HEAD"])
-            .current_dir(&directory)
-            .output()
-            .await;
-
-        let status_out = tokio::process::Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&directory)
-            .output()
-            .await;
-
-        let diff_text = diff_out
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-
-        let status_text = status_out
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
+    async fn diff(&self, custom_dir: Option<&str>, selected: Option<&str>) -> Value {
+        let directory = self.resolve_workspace_dir(custom_dir, selected);
+        let git = |args: &[&str]| {
+            let mut command = tokio::process::Command::new("git");
+            command
+                .args(["-c", "core.quotepath=false"])
+                .args(args)
+                .current_dir(&directory);
+            command
+        };
+        let (diff_out, status_out) = tokio::join!(
+            git(&["diff", "--no-ext-diff", "HEAD"]).output(),
+            git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output()
+        );
+        let status = match status_out {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                return json!({"ok": false, "action": "diff", "error": error.trim()});
+            }
+            Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
+        };
+        let diff_out = match diff_out {
+            Ok(output) if output.status.success() => Ok(output),
+            Ok(output) => match git(&["rev-parse", "--verify", "HEAD"]).output().await {
+                Ok(head) if !head.status.success() => {
+                    git(&["diff", "--no-ext-diff", "--cached"]).output().await
+                }
+                _ => Ok(output),
+            },
+            Err(error) => Err(error),
+        };
+        let diff = match diff_out {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                return json!({"ok": false, "action": "diff", "error": error.trim()});
+            }
+            Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
+        };
 
         let git_branch = git_current_branch(&directory).await;
-
         json!({
             "ok": true,
             "action": "diff",
             "working_dir": directory.display().to_string(),
-            "diff": diff_text,
-            "status": status_text,
+            "diff": String::from_utf8_lossy(&diff),
+            "status": String::from_utf8_lossy(&status),
             "git_branch": git_branch,
         })
     }
@@ -2943,9 +3003,11 @@ impl Bridge {
         }
 
         let dir_clone = directory.clone();
-        let files = tokio::task::spawn_blocking(move || {
-            let mut list = Vec::new();
+        let entries = tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            let mut folders = Vec::new();
             let walker = walkdir::WalkDir::new(&dir_clone)
+                .sort_by_file_name()
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|entry| {
@@ -2961,31 +3023,50 @@ impl Bridge {
                             || file_name == ".system_generated"))
                 });
 
-            for entry in walker.flatten() {
-                if entry.file_type().is_file()
-                    && let Ok(rel) = entry.path().strip_prefix(&dir_clone)
-                {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    list.push(rel_str);
-                    if list.len() >= 1000 {
-                        break;
-                    }
+            for entry in walker.into_iter().skip(1) {
+                let entry = entry?;
+                let Ok(relative) = entry.path().strip_prefix(&dir_clone) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                if entry.file_type().is_file() {
+                    files.push(relative);
+                } else if entry.file_type().is_dir() {
+                    folders.push(relative);
+                }
+                if files.len() + folders.len() >= 1000 {
+                    return Ok::<_, walkdir::Error>((files, folders, true));
                 }
             }
-            list
+            Ok((files, folders, false))
         })
-        .await
-        .unwrap_or_default();
+        .await;
+        let (files, folders, limited) = match entries {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(error)) => {
+                return json!({"ok": false, "action": "files", "error": error.to_string()});
+            }
+            Err(error) => {
+                return json!({"ok": false, "action": "files", "error": error.to_string()});
+            }
+        };
 
         json!({
             "ok": true,
             "action": "files",
             "working_dir": directory.display().to_string(),
             "files": files,
+            "folders": folders,
+            "limited": limited,
         })
     }
 
-    async fn read_file(&self, path: Option<&str>, selected: Option<&str>) -> Value {
+    async fn read_file(
+        &self,
+        path: Option<&str>,
+        custom_dir: Option<&str>,
+        selected: Option<&str>,
+    ) -> Value {
         let requested = match path.map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => p,
             None => {
@@ -2997,7 +3078,7 @@ impl Bridge {
             }
         };
 
-        let directory = self.resolve_workspace_dir(None, selected);
+        let directory = self.resolve_workspace_dir(custom_dir, selected);
         let canonical_target = match resolve_existing_in_workspace(&directory, requested) {
             Ok(path) => path,
             Err(err) => {
@@ -3019,35 +3100,32 @@ impl Bridge {
             });
         }
 
-        match tokio::fs::File::open(&canonical_target).await {
-            Ok(mut file) => {
-                use tokio::io::AsyncReadExt;
-                let mut buffer = vec![0u8; MAX_FILE_READ_BYTES];
-                match file.read(&mut buffer).await {
-                    Ok(bytes_read) => {
-                        buffer.truncate(bytes_read);
-                        let content = String::from_utf8_lossy(&buffer).to_string();
-                        json!({
-                            "ok": true,
-                            "action": "read_file",
-                            "path": requested,
-                            "content": content
-                        })
-                    }
-                    Err(err) => json!({
-                        "ok": false,
-                        "action": "read_file",
-                        "path": requested,
-                        "error": format!("Failed to read file: {err:#}")
-                    }),
-                }
+        let read = async {
+            use tokio::io::AsyncReadExt;
+            let file = tokio::fs::File::open(&canonical_target).await?;
+            let mut bytes = Vec::new();
+            file.take((MAX_FILE_READ_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await?;
+            anyhow::ensure!(
+                bytes.len() <= MAX_FILE_READ_BYTES,
+                "File exceeds the desktop editor's {} KiB limit",
+                MAX_FILE_READ_BYTES / 1024
+            );
+            anyhow::ensure!(
+                !bytes.contains(&0),
+                "The desktop editor only opens UTF-8 text files"
+            );
+            String::from_utf8(bytes).context("The desktop editor only opens UTF-8 text files")
+        }
+        .await;
+        match read {
+            Ok(content) => {
+                json!({"ok": true, "action": "read_file", "path": requested, "content": content})
             }
-            Err(err) => json!({
-                "ok": false,
-                "action": "read_file",
-                "path": requested,
-                "error": format!("Cannot open file: {err:#}")
-            }),
+            Err(error) => {
+                json!({"ok": false, "action": "read_file", "path": requested, "error": error.to_string()})
+            }
         }
     }
 
@@ -4476,7 +4554,12 @@ impl Bridge {
                 json!({"ok": res["ok"], "action": "slash_command", "command": cmd, "kind": "config", "data": res})
             }
             "/git" => {
-                let res = self.diff(request.session_id.as_deref()).await;
+                let res = self
+                    .diff(
+                        request.working_dir.as_deref(),
+                        request.session_id.as_deref(),
+                    )
+                    .await;
                 json!({"ok": res["ok"], "action": "slash_command", "command": cmd, "kind": "git", "data": res})
             }
             "/agents" => {
@@ -4652,7 +4735,7 @@ impl Bridge {
                     _ => unreachable!(),
                 };
                 let target_session = request.session_id.as_deref().unwrap_or(OWN_CHAT);
-                match self.submit(target_session, &prompt).await {
+                match self.submit(target_session, &prompt, None).await {
                     Ok(()) => json!({
                         "ok": true,
                         "action": "slash_command",
@@ -4733,6 +4816,8 @@ impl Bridge {
             conversation,
             live_reply,
             owned_turn_seq,
+            owned_snapshot_seq,
+            client_prompt_id,
             last_context_tokens,
             tokens_per_sec,
             session_input_tokens,
@@ -4816,6 +4901,8 @@ impl Bridge {
                 conversation,
                 live_reply,
                 turn_seq,
+                OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
+                owned.client_prompt_id.clone(),
                 owned.last_context_tokens,
                 owned.tokens_per_sec,
                 owned.session_input_tokens,
@@ -4889,6 +4976,8 @@ impl Bridge {
             "reply": display_text_tail(&conversation, MAX_REPLY_BYTES),
             "live_reply": display_text_tail(&live_reply, MAX_REPLY_BYTES),
             "owned_turn_seq": owned_turn_seq,
+            "owned_snapshot_seq": owned_snapshot_seq,
+            "client_prompt_id": client_prompt_id,
             "owned_busy": owned_busy,
             "owned_error": owned_error,
             "owned_session_id": owned_session_id,
@@ -4966,7 +5055,12 @@ impl Bridge {
         Ok(())
     }
 
-    async fn submit(&mut self, session_id: &str, prompt: &str) -> Result<()> {
+    async fn submit(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        client_prompt_id: Option<&str>,
+    ) -> Result<()> {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Enter a prompt between 1 and 65,536 bytes");
         }
@@ -5010,6 +5104,7 @@ impl Bridge {
                 );
                 state.prompt_pre_recorded = true;
                 state.turn_seq = state.turn_seq.saturating_add(1);
+                state.client_prompt_id = client_prompt_id.map(str::to_owned);
                 state.busy = true;
                 state.error = None;
                 state.live_thinking = LiveThinking::default();
@@ -5019,6 +5114,7 @@ impl Bridge {
                 state.turn_started_at = Some(Instant::now());
                 state.api_call_started_at = Some(Instant::now());
                 state.detail = "Connecting to AlphaCode…".to_string();
+                state.notify_live_change();
             }
             self.ensure_owned_chat();
             let (accepted, confirmation) = oneshot::channel();
@@ -5133,6 +5229,22 @@ fn apply_owned_server_event(
     event: ServerEvent,
 ) -> Option<ServerEvent> {
     let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.busy
+        && matches!(
+            &event,
+            ServerEvent::TextDelta { .. }
+                | ServerEvent::TextReplace { .. }
+                | ServerEvent::ReasoningDelta { .. }
+                | ServerEvent::ReasoningDone { .. }
+                | ServerEvent::ToolStart { .. }
+                | ServerEvent::ToolInput { .. }
+                | ServerEvent::ToolExec { .. }
+                | ServerEvent::ToolDone { .. }
+                | ServerEvent::GeneratedImage { .. }
+        )
+    {
+        guard.notify_live_change();
+    }
     match event {
         ServerEvent::TextDelta { text } => {
             if guard.api_call_started_at.is_none() {
@@ -5917,6 +6029,10 @@ async fn run_owned_chat(
                         is_password,
                     });
                 }
+                state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .notify_live_change();
                 let input = tokio::select! {
                     input = prompts.recv() => input.context("AlphaCode GUI closed while command awaited input")?,
                     Some(()) = cancels.recv() => {
@@ -5937,6 +6053,7 @@ async fn run_owned_chat(
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                 state.input_request = None;
                 state.detail = "Continuing the command…".to_string();
+                state.notify_live_change();
                 continue;
             }
             if let Some(remaining) = apply_owned_server_event(&state, event) {
@@ -6108,12 +6225,15 @@ impl Bridge {
                     .submit(
                         request.session_id.as_deref().unwrap_or(OWN_CHAT),
                         request.prompt.as_deref().unwrap_or(""),
+                        request.request_id.as_deref(),
                     )
                     .await
                 {
-                    Ok(()) => json!({"ok": true, "action": "prompt", "sent": true}),
+                    Ok(()) => {
+                        json!({"ok": true, "action": "prompt", "sent": true, "session_id": request.session_id})
+                    }
                     Err(error) => {
-                        json!({"ok": false, "action": "prompt", "error": format!("{error:#}")})
+                        json!({"ok": false, "action": "prompt", "session_id": request.session_id, "error": format!("{error:#}")})
                     }
                 }
             }
@@ -6254,7 +6374,13 @@ impl Bridge {
                     .await
             }
             "transcript" => self.transcript(request.session_id.as_deref()).await,
-            "diff" => self.diff(request.session_id.as_deref()).await,
+            "diff" => {
+                self.diff(
+                    request.working_dir.as_deref(),
+                    request.session_id.as_deref(),
+                )
+                .await
+            }
             "files" => {
                 self.list_files(
                     request.working_dir.as_deref(),
@@ -6264,8 +6390,12 @@ impl Bridge {
             }
             "pick_folder" => pick_folder().await,
             "read_file" => {
-                self.read_file(request.path.as_deref(), request.session_id.as_deref())
-                    .await
+                self.read_file(
+                    request.path.as_deref(),
+                    request.working_dir.as_deref(),
+                    request.session_id.as_deref(),
+                )
+                .await
             }
             "write_file" => self.write_file(&request).await,
             "create_file" => self.create_file(&request).await,
@@ -6299,9 +6429,35 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
         return Ok(());
     }
     let mut state = Bridge::with_saved_state();
+    let notify = Arc::new(Notify::new());
+    state
+        .owned
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .live_notify = Some(Arc::clone(&notify));
+    let (owned_tx, owned_rx) = watch::channel(Arc::clone(&state.owned));
+    state.owned_watch = Some(owned_tx);
     state.ensure_owned_chat();
-    let live_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let live_sessions = Arc::new(Mutex::new(BTreeMap::<String, CompanionSession>::new()));
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let capability_owned = owned_rx.clone();
+    let live_tx = out_tx.clone();
+    let live_handle = tokio::spawn(async move {
+        loop {
+            notify.notified().await;
+            // Batch small token deltas. This only wakes during active turns and
+            // never waits for status, file, or workflow requests.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let snapshot = owned_rx
+                .borrow()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .live_update();
+            if live_tx.send(snapshot).is_err() {
+                break;
+            }
+        }
+    });
     let writer_handle = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(response) = out_rx.recv().await {
@@ -6317,17 +6473,51 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
         }
     });
 
+    // Catalog discovery touches the daemon and disk. Keep it off the prompt
+    // queue so opening the GUI or switching workspaces cannot delay a send.
+    let (capability_tx, mut capability_rx) =
+        watch::channel::<Option<(Option<String>, Option<String>)>>(None);
+    let capability_output = out_tx.clone();
+    let capability_sessions = Arc::clone(&live_sessions);
+    let capability_handle = tokio::spawn(async move {
+        while capability_rx.changed().await.is_ok() {
+            let Some((session_id, request_id)) = capability_rx.borrow_and_update().clone() else {
+                continue;
+            };
+            let context = Bridge {
+                owned: Arc::clone(&*capability_owned.borrow()),
+                sessions: capability_sessions
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone(),
+                ..Bridge::default()
+            };
+            let mut response = context.runtime_capabilities(session_id.as_deref()).await;
+            response["selected_session_id"] = json!(session_id);
+            if let Some(id) = request_id {
+                response["request_id"] = json!(id);
+            }
+            if capability_output.send(response).is_err() {
+                break;
+            }
+        }
+    });
+
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<(BridgeRequest, Option<String>)>();
     let out_tx_worker = out_tx.clone();
     let live_sessions_worker = Arc::clone(&live_sessions);
     let worker_handle = tokio::spawn(async move {
         while let Some((request, req_id_echo)) = work_rx.recv().await {
+            let refresh_sessions = matches!(
+                request.action.as_str(),
+                "status" | "resume_chat" | "reconnect"
+            );
             let mut response = state.handle_bridge_request(request).await;
-            {
+            if refresh_sessions {
                 let mut live = live_sessions_worker
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                *live = state.sessions.keys().cloned().collect();
+                live.clone_from(&state.sessions);
             }
             if let Some(req_id) = req_id_echo
                 && response.is_object()
@@ -6350,6 +6540,9 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             .and_then(|r| r.request_id.clone())
             .filter(|id| !id.trim().is_empty());
         match parsed {
+            Ok(request) if request.action == "capabilities" => {
+                capability_tx.send_replace(Some((request.session_id, req_id_echo)));
+            }
             Ok(request)
                 if request.action == "transcript"
                     && request
@@ -6362,7 +6555,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                                 && !live_sessions
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .contains(id)
+                                    .contains_key(id)
                                 && crate::session::session_exists(id)
                         }) =>
             {
@@ -6405,6 +6598,10 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     }
     drop(work_tx);
     let _ = worker_handle.await;
+    live_handle.abort();
+    capability_handle.abort();
+    let _ = live_handle.await;
+    let _ = capability_handle.await;
     drop(out_tx);
     let _ = writer_handle.await;
     Ok(())
@@ -6733,14 +6930,19 @@ mod tests {
     #[tokio::test]
     async fn gui_rejects_empty_oversized_and_unknown_targets_without_connecting() {
         let mut bridge = Bridge::default();
-        assert!(bridge.submit(OWN_CHAT, " ").await.is_err());
+        assert!(bridge.submit(OWN_CHAT, " ", None).await.is_err());
         assert!(
             bridge
-                .submit(OWN_CHAT, &"x".repeat(MAX_PROMPT_BYTES + 1))
+                .submit(OWN_CHAT, &"x".repeat(MAX_PROMPT_BYTES + 1), None)
                 .await
                 .is_err()
         );
-        assert!(bridge.submit("missing-session", "hello").await.is_err());
+        assert!(
+            bridge
+                .submit("missing-session", "hello", None)
+                .await
+                .is_err()
+        );
         assert!(!bridge.owned.lock().unwrap().busy);
     }
 
@@ -6785,7 +6987,7 @@ mod tests {
     #[tokio::test]
     async fn gui_reports_missing_external_sessions() {
         let mut bridge = Bridge::default();
-        assert!(bridge.submit("other-session", "hello").await.is_err());
+        assert!(bridge.submit("other-session", "hello", None).await.is_err());
     }
 
     #[test]
@@ -7189,7 +7391,7 @@ mod tests {
         });
 
         bridge
-            .submit("resumed-session-uuid", "Second prompt")
+            .submit("resumed-session-uuid", "Second prompt", None)
             .await
             .unwrap();
         responder.await.unwrap();
@@ -7367,7 +7569,7 @@ mod tests {
             let _ = p2.accepted.send(Ok(()));
         });
 
-        bridge.submit(OWN_CHAT, "Turn 1").await.unwrap();
+        bridge.submit(OWN_CHAT, "Turn 1", None).await.unwrap();
         tokio::task::yield_now().await;
         while bridge.owned.lock().unwrap().busy {
             tokio::task::yield_now().await;
@@ -7375,7 +7577,7 @@ mod tests {
         let snap1 = bridge.snapshot(Some(OWN_CHAT)).await;
         assert_eq!(snap1["live_reply"], "Answer 1");
 
-        bridge.submit(OWN_CHAT, "Turn 2").await.unwrap();
+        bridge.submit(OWN_CHAT, "Turn 2", None).await.unwrap();
         let snap2 = bridge.snapshot(Some(OWN_CHAT)).await;
         // live_reply must be current turn only (empty before Turn 2 streams), never "Answer 1"
         assert_eq!(snap2["live_reply"], "");
@@ -7398,7 +7600,7 @@ mod tests {
         assert!(bridge.owned.lock().unwrap().working_dir.is_none());
 
         // submit without open workspace fails with exact message
-        let err_none = bridge.submit(OWN_CHAT, "Fix bug").await.unwrap_err();
+        let err_none = bridge.submit(OWN_CHAT, "Fix bug", None).await.unwrap_err();
         assert!(
             err_none
                 .to_string()
@@ -7408,7 +7610,7 @@ mod tests {
 
         // Non-existent directory also rejected
         bridge.owned.lock().unwrap().working_dir = Some("Z:/does_not_exist_12345".into());
-        let err_missing = bridge.submit(OWN_CHAT, "Fix bug").await.unwrap_err();
+        let err_missing = bridge.submit(OWN_CHAT, "Fix bug", None).await.unwrap_err();
         assert!(
             err_missing
                 .to_string()

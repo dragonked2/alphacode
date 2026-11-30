@@ -1,3 +1,4 @@
+import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Search,
@@ -85,6 +86,7 @@ export function ToolsCatalogModal({
 }: ToolsCatalogModalProps) {
   const { lang, dir } = useTranslation();
   const isAr = lang === 'ar';
+  const dialogRef = useDialogA11y(onClose);
 
   const [capabilities, setCapabilities] = useState<CapabilitiesInfo>(bridge.getCapabilities());
   const [searchQuery, setSearchQuery] = useState('');
@@ -307,8 +309,14 @@ export function ToolsCatalogModal({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/75 backdrop-blur-md animate-fadeIn"
       dir={dir}
+      onClick={event => { if (event.target === event.currentTarget) onClose(); }}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="tools-catalog-title"
+        tabIndex={-1}
         className="relative w-full max-w-6xl h-[90vh] flex flex-col rounded-2xl overflow-hidden shadow-2xl border"
         style={{
           background: 'var(--ac-bg-window)',
@@ -336,8 +344,8 @@ export function ToolsCatalogModal({
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold tracking-wide" style={{ color: 'var(--ac-text)' }}>
-                  {isAr ? 'مستودع أدوات ومهارات AlphaCode الحية' : 'AlphaCode Live Capabilities & Tools'}
+                <h2 id="tools-catalog-title" className="text-base font-semibold" style={{ color: 'var(--ac-text)' }}>
+                  {isAr ? 'الأدوات والمهارات' : 'Tools and skills'}
                 </h2>
                 <span
                   className="px-2 py-0.5 text-xs font-semibold rounded-full font-mono"
@@ -391,6 +399,7 @@ export function ToolsCatalogModal({
 
             <button
               onClick={onClose}
+              aria-label={isAr ? 'إغلاق' : 'Close'}
               className="w-9 h-9 rounded-xl flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer"
               style={{ color: 'var(--ac-text-muted)' }}
               title={isAr ? 'إغلاق (Esc)' : 'Close (Esc)'}

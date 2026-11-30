@@ -103,7 +103,7 @@ export function TelemetryBar({
   return (
     <footer
       className={cn(
-        'relative flex flex-wrap items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-bg-window)] border-t border-[var(--ac-border)] text-xs select-none z-20',
+        'ac-statusbar relative flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-1.5 bg-[var(--ac-bg-window)] border-t border-[var(--ac-border)] text-xs select-none z-20',
         className,
       )}
       dir={dir}
@@ -125,7 +125,7 @@ export function TelemetryBar({
           {effectiveMax > 0 && (
             <>
               <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">({tokenPercent}%)</span>
-              <div className="w-24 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ml-1">
+              <div className="ac-status-progress w-20 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ml-1">
                 <div
                   className={cn('h-full transition-all duration-500 rounded-full', getProgressColor())}
                   style={{ width: `${tokenPercent}%` }}
@@ -162,7 +162,7 @@ export function TelemetryBar({
       </div>
 
       {/* Middle & Right side metrics */}
-      <div className="flex items-center gap-3 text-[var(--ac-text-muted)] font-mono text-[11px] flex-wrap">
+      <div className="ac-status-metrics flex min-w-0 items-center gap-x-3 gap-y-1 text-[var(--ac-text-muted)] font-mono text-[11px] flex-wrap">
         {/* Live Streaming Generation Speed (tok/s) */}
         <div
           className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text)]"
@@ -182,7 +182,7 @@ export function TelemetryBar({
         {/* Active Workspace Path */}
         {activeWsFolder && (
           <div
-            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)] text-[var(--ac-text)] max-w-[170px] truncate"
+            className="ac-status-workspace flex items-center gap-1.5 text-[var(--ac-text)] max-w-[170px] truncate"
             title={`${isAr ? 'مساحة العمل:' : 'Workspace:'} ${effectiveWs}`}
           >
             <FolderOpen className="w-3 h-3 text-[var(--ac-gold)] shrink-0" />
@@ -197,7 +197,7 @@ export function TelemetryBar({
             title={isAr ? 'النموذج النشط ومزود الخدمة' : 'Active Model & Provider'}
           >
             <Cpu className="w-3 h-3 text-[var(--ac-gold)]" />
-            <span className="font-semibold">{effectiveModel}</span>
+            <span className="max-w-32 truncate font-semibold" title={effectiveModel}>{effectiveModel}</span>
             {effectiveProvider && (
               <span className="text-[10px] text-[var(--ac-text-dim)] uppercase">({effectiveProvider})</span>
             )}
@@ -205,15 +205,15 @@ export function TelemetryBar({
         )}
 
         {/* Real Session Cost & Token Usage from backend ledger */}
-        <div
-          className="relative flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors"
-          onClick={() => setShowCostDetails(!showCostDetails)}
-        >
+        <div className="relative">
+          <button type="button" aria-expanded={showCostDetails} onClick={() => setShowCostDetails(!showCostDetails)}
+            className="flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors">
           <DollarSign className="w-3.5 h-3.5 text-[var(--ac-success)]" />
           <span>{isAr ? 'التكلفة:' : 'Cost:'}</span>
           <span className="text-[var(--ac-text)] font-semibold">
             {effectiveCost !== null ? `$${effectiveCost.toFixed(4)}` : '—'}
           </span>
+          </button>
 
           {showCostDetails && (
             <div className="absolute bottom-full mb-2 end-0 w-60 p-2.5 rounded-xl bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] shadow-2xl text-[11px] space-y-1.5 z-50">

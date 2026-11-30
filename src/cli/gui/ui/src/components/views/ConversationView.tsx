@@ -41,7 +41,7 @@ interface ConversationViewProps {
   isLoadingChat?: boolean;
   hasWorkspace?: boolean;
   activeWorkspacePath?: string;
-  onOpenWorkspace?: (path: string) => void;
+  onOpenWorkspace: (path: string) => Promise<boolean>;
   onRenameChat?: (id: string, newTitle: string) => void;
   onBookmarkChat?: (id: string, saved: boolean) => void;
   onRunSessionCommand?: (command: '/copy' | '/rewind' | '/compact' | '/clear') => void;
@@ -74,7 +74,7 @@ export function ConversationView({
 }: ConversationViewProps) {
   const { t, dir, lang } = useTranslation();
   const isAr = lang === 'ar';
-  const { openSettingsSection, setToolsCatalogOpen } = useApp();
+  const { activeTab, openSettingsSection, setToolsCatalogOpen } = useApp();
   const transcriptRef = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
   const [showLatest, setShowLatest] = useState(false);
@@ -102,18 +102,10 @@ export function ConversationView({
   const handleOpenProjectFolder = useCallback(async () => {
     try {
       const picked = await bridge.pickFolder();
-      if (picked) {
-        if (onOpenWorkspace) {
-          onOpenWorkspace(picked);
-        } else {
-          bridge.switchWorkspace(picked);
-        }
-        return;
-      }
+      if (picked) await onOpenWorkspace(picked);
     } catch {
-      // Fallback to workspace settings if native folder picker fails
+      openSettingsSection('workspace');
     }
-    openSettingsSection('workspace');
   }, [onOpenWorkspace, openSettingsSection]);
 
   // Search in conversation state
@@ -188,7 +180,7 @@ export function ConversationView({
   }, [messages]);
 
   useEffect(() => {
-    scrollToLatest();
+    if (activeTab === 'chat') scrollToLatest();
   }, [chatId, scrollToLatest]);
 
   useEffect(() => {
@@ -226,6 +218,7 @@ export function ConversationView({
 
   // Global Ctrl+F keyboard shortcut for search
   useEffect(() => {
+    if (activeTab !== 'chat') return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
@@ -241,7 +234,7 @@ export function ConversationView({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [searchOpen]);
+  }, [searchOpen, activeTab]);
 
   // Search navigation handlers
   const handleNextMatch = () => {
@@ -325,7 +318,7 @@ export function ConversationView({
   ];
 
   return (
-    <div className="flex flex-col flex-1 h-full overflow-hidden relative" dir={dir}>
+    <div className="flex flex-col flex-1 min-h-0 overflow-hidden relative" dir={dir}>
       {/* Top Header Strip: Bookmark, Title & Inline Rename, Search Trigger */}
       <div
         className="flex items-center justify-between px-4 py-2 border-b shrink-0 z-10 select-none"
@@ -387,8 +380,10 @@ export function ConversationView({
               </button>
             </div>
           ) : (
-            <div
-              className="flex items-center gap-1.5 min-w-0 group cursor-pointer"
+            <button
+              type="button"
+              disabled={!chatId || !onRenameChat}
+              className="flex items-center gap-1.5 min-w-0 group cursor-pointer disabled:cursor-default"
               onClick={startEditingTitle}
               title={isAr ? 'انقر لتعديل اسم المحادثة' : 'Click to rename conversation'}
             >
@@ -403,7 +398,7 @@ export function ConversationView({
                 className="opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
                 style={{ color: 'var(--ac-text-dim)' }}
               />
-            </div>
+            </button>
           )}
         </div>
 
@@ -594,7 +589,7 @@ export function ConversationView({
           followLatest.current = atLatest;
           setShowLatest(!atLatest);
         }}
-        className="ac-transcript flex-1 overflow-y-auto px-4 py-6 space-y-6"
+        className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6 space-y-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
         {isLoadingChat && messages.length === 0 ? (
@@ -679,15 +674,17 @@ export function ConversationView({
             </div>
           </div>
         ) : messages.length === 0 && (
-          <div className="min-h-full flex items-center justify-center py-4">
-            <div className="w-full max-w-xl mx-auto flex flex-col gap-6">
+          <div className="ac-chat-welcome-frame">
+            <div className="ac-chat-welcome">
               <div className="flex items-center gap-4">
                 <BrandMark size={56} />
                 <div className="min-w-0">
-                  <h1 className="text-2xl font-semibold tracking-tight">{t('appTitle')}</h1>
+                  <h1 className="ac-chat-welcome-title">
+                    {effectiveHasWorkspace ? (isAr ? 'محادثة جديدة' : 'Start a conversation') : (isAr ? 'افتح مساحة عمل' : 'Open a workspace')}
+                  </h1>
                   <p className="text-sm text-[var(--ac-text-muted)]">
                     {effectiveHasWorkspace
-                      ? isAr ? 'ابدأ محادثة حول مشروعك.' : 'Start a conversation about your project.'
+                      ? isAr ? 'اسأل عن مشروعك أو صف التغيير الذي تريده.' : 'Ask about your project or describe a change you want to make.'
                       : isAr ? 'اختر مجلداً للعمل فيه.' : 'Choose a folder to start working.'}
                   </p>
                 </div>
@@ -870,26 +867,26 @@ export function ConversationView({
   );
 }
 
-function extractThinking(content: string) {
-  const match = content.match(/<(thinking|thought)>([\s\S]*?)<\/\1>/i);
-  if (match) {
-    return {
-      thinking: match[2].trim(),
-      cleanContent: content.replace(/<(thinking|thought)>[\s\S]*?<\/\1>/i, '').trim(),
-    };
+function extractThinking(content: string, streaming = false) {
+  const opening = /^\s*<(think|thinking|thought)>/i.exec(content);
+  if (!opening) return { thinking: null, cleanContent: content, active: false };
+  const remainder = content.slice(opening[0].length);
+  const closing = '</' + opening[1].toLowerCase() + '>';
+  const end = remainder.toLowerCase().indexOf(closing);
+  if (end >= 0) {
+    return { thinking: remainder.slice(0, end).trim(), cleanContent: remainder.slice(end + closing.length).trimStart(), active: false };
   }
-  return {
-    thinking: null,
-    cleanContent: content,
-  };
+  return streaming
+    ? { thinking: remainder.trim(), cleanContent: '', active: true }
+    : { thinking: null, cleanContent: content, active: false };
 }
 
 function ThinkingProcessCard({
   thinking,
-  isStreaming,
+  isThinking,
 }: {
   thinking: string;
-  isStreaming?: boolean;
+  isThinking?: boolean;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [copiedThinking, setCopiedThinking] = useState(false);
@@ -899,10 +896,10 @@ function ThinkingProcessCard({
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (isStreaming && !collapsed && scrollRef.current) {
+    if (isThinking && !collapsed && scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [thinking, isStreaming, collapsed]);
+  }, [thinking, isThinking, collapsed]);
 
   return (
     <div
@@ -922,15 +919,16 @@ function ThinkingProcessCard({
       >
         <button
           type="button"
+          aria-expanded={!collapsed}
           onClick={() => setCollapsed(v => !v)}
           className="flex items-center gap-2 flex-1 text-start cursor-pointer"
         >
           {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-          <Brain size={14} className={cn(isStreaming && 'animate-pulse')} style={{ color: 'var(--ac-gold)' }} />
+          <Brain size={14} className={cn(isThinking && 'animate-pulse')} style={{ color: 'var(--ac-gold)' }} />
           <span>{isAr ? 'عملية التفكير والتحليل' : 'Thinking Process'}</span>
         </button>
         <div className="flex items-center gap-2 text-[10px] font-mono shrink-0" style={{ color: 'var(--ac-text-dim)' }}>
-          {isStreaming ? (
+          {isThinking ? (
             <span className="flex items-center gap-1" style={{ color: 'var(--ac-gold)' }}>
               <Sparkles size={11} className="animate-spin" />
               <span>{isAr ? 'جاري التحليل…' : 'Reasoning…'}</span>
@@ -1118,7 +1116,9 @@ const MessageBubble = React.memo(function MessageBubble({
   const isAr = lang === 'ar';
   const [copiedMsg, setCopiedMsg] = useState(false);
   const isUser = message.role === 'user';
-  const extracted = isUser ? { thinking: null, cleanContent: message.content } : extractThinking(message.content);
+  const extracted = isUser || message.thinking
+    ? { thinking: null, cleanContent: message.content, active: false }
+    : extractThinking(message.content, message.isStreaming);
   const structuredThinking = !isUser && message.thinking ? message.thinking : extracted.thinking;
   const cleanContent = extracted.cleanContent;
   const images = message.images ?? [];
@@ -1202,7 +1202,7 @@ const MessageBubble = React.memo(function MessageBubble({
 
         {/* Collapsible Thinking Process Card from structured live_thinking or <thinking> tags */}
         {structuredThinking && (
-          <ThinkingProcessCard thinking={structuredThinking} isStreaming={message.isStreaming} />
+          <ThinkingProcessCard thinking={structuredThinking} isThinking={message.thinking ? Boolean(message.thinkingActive) : extracted.active} />
         )}
 
         {/* Bubble or Error Alert Card */}

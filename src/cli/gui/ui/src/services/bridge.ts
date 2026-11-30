@@ -9,6 +9,7 @@ export interface ChatMessage {
   content: string;
   timestamp: number;
   thinking?: string;
+  thinkingActive?: boolean;
   toolCalls?: ToolCall[];
   images?: string[];
   isStreaming?: boolean;
@@ -392,7 +393,17 @@ type ProviderConnectionHandler = (status: ProviderConnectionStatus) => void;
 type TranscriptHandler = (transcript: TranscriptPayload) => void;
 type StoredSessionsHandler = (sessions: StoredSession[]) => void;
 type TokenMetricsHandler = (metrics: TokenMetrics) => void;
-type FilesHandler = (files: string[]) => void;
+export interface WorkspaceEntries {
+  files: string[];
+  folders: string[];
+  limited: boolean;
+}
+
+type WorkspaceFileCache = {
+  key: string;
+  expires: number;
+  promise: Promise<WorkspaceEntries>;
+};
 type SlashCommandsHandler = (cmds: SlashCommandEntry[]) => void;
 
 function safeParseJson(raw: string): Record<string, unknown> {
@@ -444,8 +455,6 @@ class BridgeService {
   private transcriptHandlers = new Set<TranscriptHandler>();
   private storedSessionsHandlers = new Set<StoredSessionsHandler>();
   private tokenMetricsHandlers = new Set<TokenMetricsHandler>();
-  private filesHandlers = new Set<FilesHandler>();
-  private diffHandlers = new Set<(diff: string, status?: string) => void>();
   private slashCommandsHandlers = new Set<SlashCommandsHandler>();
 
   private modelInfo: ModelInfo = {
@@ -478,8 +487,7 @@ class BridgeService {
     lifetimeRequests: 0,
   };
 
-  private cachedFiles: string[] = [];
-  private fileRequests: Array<(files: string[]) => void> = [];
+  private workspaceFileCache?: WorkspaceFileCache;
 
   private providersList: ProviderDescriptor[] = [];
   private providerConnection: ProviderConnectionStatus | null = null;
@@ -492,6 +500,9 @@ class BridgeService {
   private providersRequest?: Promise<boolean>;
   private accountsRequest?: Promise<AccountListResult>;
   private activeStatusRequest?: { id: string; deadline: number };
+  private lastOwnedSnapshot = 0;
+  private liveUpdatesSupported = false;
+  private submittedPromptId?: string;
 
   connect(url?: string) {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -510,6 +521,10 @@ class BridgeService {
       this.ws = new WebSocket(url);
 
       this.ws.onopen = () => {
+        this.lastOwnedSnapshot = 0;
+        this.liveUpdatesSupported = false;
+        this.submittedPromptId = undefined;
+        this.publishInputRequest(null);
         this.sessionsSnapshot = '';
         this.storedSessionsSnapshot = '';
         this.modelSnapshot = '';
@@ -585,7 +600,13 @@ class BridgeService {
         timer,
       });
 
-      this.ws!.send(JSON.stringify(wire));
+      try {
+        this.ws!.send(JSON.stringify(wire));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pendingRequests.delete(requestId);
+        reject(error);
+      }
     });
   }
 
@@ -600,7 +621,10 @@ class BridgeService {
   private setStatus(s: ConnectionStatus) {
     if (s === this.status) return;
     this.status = s;
-    if (s === 'disconnected' && this.workflowRequested) this.resetWorkflow();
+    if (s === 'disconnected') {
+      this.workspaceFileCache = undefined;
+      if (this.workflowRequested) this.resetWorkflow();
+    }
     this.statusHandlers.forEach(h => h(s));
   }
 
@@ -643,6 +667,8 @@ class BridgeService {
   setActiveSessionId(sessionId: string) {
     if (this.activeSessionId !== sessionId) {
       this.activeSessionId = sessionId;
+      this.submittedPromptId = undefined;
+      this.publishInputRequest(null);
       this.resetWorkflow();
       this.activeAssistantMsgId = null;
       this.lastAssistantSignature = '';
@@ -698,7 +724,7 @@ class BridgeService {
     if (this.pollingTimer) {
       clearTimeout(this.pollingTimer);
     }
-    const delay = delayMs ?? (this.isBusy ? 160 : this.workflowRequested ? 1500 : 3200);
+    const delay = delayMs ?? ((this.isBusy && !this.liveUpdatesSupported) ? 160 : this.workflowRequested ? 1500 : 3200);
     this.pollingTimer = setTimeout(() => {
       this.pollStatus();
       this.scheduleNextPoll();
@@ -731,6 +757,22 @@ class BridgeService {
   private handleBackendResponse(data: Record<string, unknown>) {
     // 1. Correlated request_id resolution
     const reqId = typeof data.request_id === 'string' ? data.request_id : undefined;
+    if (data.action === 'prompt' && reqId?.startsWith('prompt-')) {
+      if (this.submittedPromptId === reqId && data.ok === false) {
+        this.failStreamingTurn(String(data.error || 'The prompt could not be sent.'));
+        this.submittedPromptId = undefined;
+      }
+      return;
+    }
+
+    if (data.action === 'live_status') {
+      if (!this.acceptOwnedTurnSnapshot(data)) return;
+      this.updateOwnedSessionId(data.owned_session_id);
+      this.publishInputRequest(data.input_request);
+      this.processLiveStatusTurn(data, Boolean(data.owned_busy));
+      return;
+    }
+
     if (reqId && this.pendingRequests.has(reqId)) {
       const pending = this.pendingRequests.get(reqId)!;
       this.pendingRequests.delete(reqId);
@@ -778,7 +820,51 @@ class BridgeService {
     this.applyBroadcastFields(data);
   }
 
+  private matchesOwnedSession(ownedId: unknown) {
+    return this.activeSessionId === '__companion__' ||
+      (typeof ownedId === 'string' && ownedId === this.activeSessionId);
+  }
+
+  private acceptOwnedTurnSnapshot(data: Record<string, unknown>) {
+    if (!this.matchesOwnedSession(data.owned_session_id)) return false;
+    const seq = data.owned_snapshot_seq;
+    if (typeof seq !== 'number') return true;
+    this.liveUpdatesSupported = true;
+    if (seq <= this.lastOwnedSnapshot) return false;
+    if (this.submittedPromptId && data.client_prompt_id !== this.submittedPromptId) return false;
+    this.lastOwnedSnapshot = seq;
+    if (data.owned_busy === false) this.submittedPromptId = undefined;
+    return true;
+  }
+
+  private updateOwnedSessionId(id: unknown) {
+    if (typeof id !== 'string' || !id.trim() || id === this.currentOwnedSessionId) return;
+    this.currentOwnedSessionId = id;
+    if (this.activeSessionId === '__companion__') this.activeSessionId = id;
+    this.ownedSessionIdHandlers.forEach(handler => handler(id));
+  }
+
+  private lastInputRequest: InputRequest | null = null;
+
+  private publishInputRequest(value: unknown) {
+    if (value === undefined) return;
+    const input = value as InputRequest | null;
+    if (this.lastInputRequest?.request_id === input?.request_id) return;
+    this.lastInputRequest = input;
+    this.inputRequestHandlers.forEach(handler => handler(input));
+  }
+
   private applyBroadcastFields(data: Record<string, unknown>) {
+    if (data.action === 'capabilities' &&
+        typeof data.selected_session_id === 'string' &&
+        data.selected_session_id !== this.activeSessionId &&
+        !(data.selected_session_id === '__companion__' && this.activeSessionId === this.currentOwnedSessionId)) {
+      return;
+    }
+
+    const ownedSelected = this.matchesOwnedSession(data.owned_session_id);
+    const currentOwnedTurn = ownedSelected && this.acceptOwnedTurnSnapshot(data);
+
     // Model info
     if (data.model || data.models) {
       this.modelInfo = {
@@ -832,16 +918,7 @@ class BridgeService {
       }
     }
 
-    if (typeof data.owned_session_id === 'string' && data.owned_session_id.trim()) {
-      const ownedId = data.owned_session_id.trim();
-      if (ownedId !== this.currentOwnedSessionId) {
-        this.currentOwnedSessionId = ownedId;
-        if (this.activeSessionId === '__companion__') {
-          this.activeSessionId = ownedId;
-        }
-        this.ownedSessionIdHandlers.forEach(h => h(ownedId));
-      }
-    }
+    if (!ownedSelected || currentOwnedTurn) this.updateOwnedSessionId(data.owned_session_id);
 
     // Stored sessions
     if (data.stored && typeof data.stored === 'object') {
@@ -928,15 +1005,6 @@ class BridgeService {
       this.slashCommandsHandlers.forEach(h => h(this.slashCommandsList));
     }
 
-    // Files list
-    if (Array.isArray(data.files)) {
-      this.cachedFiles = (data.files as unknown[]).map(String);
-      const pending = [...this.fileRequests];
-      this.fileRequests = [];
-      pending.forEach(cb => cb(this.cachedFiles));
-      this.filesHandlers.forEach(h => h(this.cachedFiles));
-    }
-
     // Real token_metrics
     if (data.token_metrics && typeof data.token_metrics === 'object') {
       const tm = data.token_metrics as Record<string, unknown>;
@@ -964,11 +1032,6 @@ class BridgeService {
     }
 
     // Diff response (from `diff` or `git_action`)
-    if (typeof data.diff === 'string' || typeof data.status === 'string') {
-      const diffStr = typeof data.diff === 'string' ? data.diff : '';
-      const statusStr = typeof data.status === 'string' ? data.status : '';
-      this.diffHandlers.forEach(h => h(diffStr, statusStr));
-    }
 
     // Git branch
     if (typeof data.git_branch === 'string' && data.git_branch.trim()) {
@@ -1018,9 +1081,7 @@ class BridgeService {
     }
 
     // Input/permission request
-    if (data.input_request !== undefined) {
-      this.inputRequestHandlers.forEach(h => h(data.input_request as InputRequest | null));
-    }
+    if (currentOwnedTurn) this.publishInputRequest(data.input_request);
 
     // Workflow state
     if (this.workflowRequested && data.workflow && typeof data.workflow === 'object') {
@@ -1080,7 +1141,7 @@ class BridgeService {
 
     // Live transcript + structured live_thinking + live_tools + generated_images
     if (data.action === 'status' || typeof data.reply === 'string' || data.live_thinking || data.live_tools) {
-      this.processLiveStatusTurn(data, Boolean(data.owned_busy));
+      if (!ownedSelected || currentOwnedTurn) this.processLiveStatusTurn(data, Boolean(data.owned_busy));
     }
 
     this.scheduleNextPoll();
@@ -1110,6 +1171,7 @@ class BridgeService {
       isOwnedActive && rawThinking && typeof rawThinking.text === 'string' && rawThinking.text.trim()
         ? rawThinking.text.trim()
         : undefined;
+    const thinkingActive = effectiveBusy && Boolean(thinkingText && rawThinking?.active);
 
     // Parse structured live_tools
     const rawTools =
@@ -1212,6 +1274,7 @@ class BridgeService {
     const signature = JSON.stringify({
       displayContent,
       thinkingText,
+      thinkingActive,
       toolCalls,
       images,
       effectiveBusy,
@@ -1244,6 +1307,7 @@ class BridgeService {
       content: displayContent,
       timestamp: Date.now(),
       thinking: thinkingText,
+      thinkingActive,
       toolCalls,
       images: images.length > 0 ? images : undefined,
       isStreaming: effectiveBusy,
@@ -1299,14 +1363,18 @@ class BridgeService {
     );
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      if (model && model !== this.modelInfo.model) {
+      const id = 'prompt-' + crypto.randomUUID();
+      this.submittedPromptId = id;
+      const chosenEffort = effort.toLowerCase();
+      const currentEffort = this.modelInfo.effort.toLowerCase();
+      if (model && model !== this.modelInfo.model && this.modelInfo.catalogAvailable) {
         this.ws.send(JSON.stringify({ action: 'model', session_id: targetSessionId, model }));
       }
-      if (effort && effort !== this.modelInfo.effort) {
-        this.ws.send(JSON.stringify({ action: 'effort', session_id: targetSessionId, effort }));
+      if (chosenEffort && chosenEffort !== 'auto' && chosenEffort !== currentEffort) {
+        this.ws.send(JSON.stringify({ action: 'effort', session_id: targetSessionId, effort: chosenEffort }));
       }
-      this.ws.send(JSON.stringify({ action: 'prompt', session_id: targetSessionId, prompt: content }));
-      this.scheduleNextPoll(60);
+      this.ws.send(JSON.stringify({ action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content }));
+      if (!this.liveUpdatesSupported) this.scheduleNextPoll(60);
     } else {
       this.failStreamingTurn('AlphaCode is disconnected. Wait for it to reconnect before retrying.');
     }
@@ -1324,9 +1392,7 @@ class BridgeService {
   cancel(sessionId?: string) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ action: 'cancel', session_id: sessionId || this.activeSessionId }));
-      this.isBusy = false;
-      this.lastAssistantStreaming = false;
-      this.scheduleNextPoll(300);
+      if (!this.liveUpdatesSupported) this.scheduleNextPoll(300);
     }
   }
 
@@ -1350,6 +1416,7 @@ class BridgeService {
       this.activeWorkingDir = normalizedDir;
     }
     this.activeSessionId = '__companion__';
+    this.submittedPromptId = undefined;
     this.resetWorkflow();
     this.currentOwnedSessionId = '';
     this.activeAssistantMsgId = null;
@@ -1571,76 +1638,53 @@ class BridgeService {
     this.cancelProviderConnect();
   }
 
-  fetchDiff(sessionId?: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ action: 'diff', session_id: sessionId || this.activeSessionId }));
-    }
+  async fetchDiff(workingDir = this.activeWorkingDir): Promise<{ diff: string; status: string }> {
+    const response = await this.request<{ diff?: string; status?: string }>(
+      { action: 'diff', working_dir: workingDir || undefined, session_id: this.activeSessionId },
+      15000,
+    );
+    return { diff: response.diff ?? '', status: response.status ?? '' };
   }
 
-  onDiff(h: (diff: string, status?: string) => void) {
-    this.diffHandlers.add(h);
-    return () => {
-      this.diffHandlers.delete(h);
+  listWorkspaceEntries(workingDir = this.activeWorkingDir, refresh = false): Promise<WorkspaceEntries> {
+    const sessionId = this.activeSessionId;
+    const key = workingDir || sessionId;
+    const existing = this.workspaceFileCache;
+    if (!refresh && existing?.key === key && Date.now() < existing.expires) return existing.promise;
+
+    const entry: WorkspaceFileCache = {
+      key,
+      expires: Infinity,
+      promise: this.request<{ files?: string[]; folders?: string[]; limited?: boolean }>(
+        { action: 'files', working_dir: workingDir || undefined, session_id: sessionId },
+        10000,
+      ).then(response => {
+        entry.expires = Date.now() + 3000;
+        return {
+          files: response.files ?? [],
+          folders: response.folders ?? [],
+          limited: response.limited === true,
+        };
+      }).catch(error => {
+        if (this.workspaceFileCache === entry) this.workspaceFileCache = undefined;
+        throw error;
+      }),
     };
+    this.workspaceFileCache = entry;
+    return entry.promise;
   }
 
-  async fetchFiles(query?: string): Promise<string[]> {
-    const filterFiles = (list: string[]) => {
-      if (!query || !query.trim()) return list.slice(0, 100);
-      const q = query.toLowerCase().trim();
-      return list.filter(f => f.toLowerCase().includes(q)).slice(0, 100);
-    };
-
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({
-          action: 'files',
-          working_dir: this.activeWorkingDir || undefined,
-          session_id: this.activeSessionId,
-        }),
-      );
-
-      return new Promise<string[]>(resolve => {
-        let done = false;
-        const timer = setTimeout(() => {
-          if (!done) {
-            done = true;
-            resolve(filterFiles(this.cachedFiles));
-          }
-        }, 1200);
-
-        this.fileRequests.push(files => {
-          if (!done) {
-            done = true;
-            clearTimeout(timer);
-            resolve(filterFiles(files));
-          }
-        });
-      });
-    }
-
-    return filterFiles(this.cachedFiles);
+  async fetchFiles(query: string, workingDir: string): Promise<string[]> {
+    const { files } = await this.listWorkspaceEntries(workingDir);
+    const needle = query.toLowerCase().trim();
+    return files.filter(path => path.toLowerCase().includes(needle)).slice(0, 100);
   }
-
-  onFiles(h: FilesHandler) {
-    this.filesHandlers.add(h);
-    if (this.cachedFiles.length > 0) {
-      h(this.cachedFiles);
-    }
-    return () => {
-      this.filesHandlers.delete(h);
-    };
-  }
-
-  // ── IDE Actions (request_id correlated) ──
 
   async pickFolder(): Promise<string | null> {
-    try {
-      const res = await this.request<{ cancelled?: boolean; path?: string }>({ action: 'pick_folder' }, 60000);
-      return res.cancelled ? null : res.path ? String(res.path) : null;
-    } catch {
-      return null;
-    }
+    const result = await this.request<{ cancelled?: boolean; path?: string }>({ action: 'pick_folder' }, 60000);
+    if (result.cancelled) return null;
+    if (result.path) return result.path;
+    throw new Error('The folder picker did not return a path.');
   }
 
   async readFile(path: string): Promise<string> {
@@ -2093,22 +2137,11 @@ class BridgeService {
     };
   }
 
-  async selectWorkspace(workingDir: string): Promise<Record<string, unknown>> {
-    this.activeWorkingDir = workingDir;
-    this.workingDirHandlers.forEach(h => h(workingDir));
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return {};
-    }
-    const res = await this.request({ action: 'workspace_select', working_dir: workingDir });
-    this.fetchFiles();
-    return res;
-  }
-
-  async addWorkspace(workingDir: string): Promise<Record<string, unknown>> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return {};
-    }
-    return this.request({ action: 'workspace_add', working_dir: workingDir });
+  async selectWorkspace(workingDir: string): Promise<string> {
+    const result = await this.request<{ working_dir?: string }>({ action: 'workspace_select', working_dir: workingDir });
+    const path = result.working_dir || workingDir;
+    this.setActiveWorkingDir(path);
+    return path;
   }
 
   async removeWorkspace(workingDir: string): Promise<Record<string, unknown>> {
@@ -2132,15 +2165,8 @@ class BridgeService {
     return this.request({ action: 'workspace_collapse', working_dir: workingDir, collapsed });
   }
 
-  switchWorkspace(workingDir: string) {
-    this.addWorkspace(workingDir)
-      .then(() => this.selectWorkspace(workingDir))
-      .catch(() => {
-        this.selectWorkspace(workingDir).catch(() => {});
-      });
-  }
-
   disconnect() {
+    this.workspaceFileCache = undefined;
     this.stopPolling();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

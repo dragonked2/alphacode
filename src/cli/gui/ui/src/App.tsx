@@ -4,18 +4,9 @@ import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
 import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
 import { WorkflowPanel } from './components/workflow/WorkflowPanel';
-import { CommandPalette } from './components/modals/CommandPalette';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
-import { ToolsCatalogModal } from './components/tools/ToolsCatalogModal';
-import {
-  TerminalPane,
-  DiffViewer,
-  FileExplorer,
-  ReconDashboard,
-  SwarmVisualizer,
-  TelemetryBar,
-  PermissionRequestCard,
-} from './components/workbench';
+import { TelemetryBar } from './components/workbench/TelemetryBar';
+import { PermissionRequestCard } from './components/workbench/PermissionRequestCard';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { bridge } from './services/bridge';
@@ -33,9 +24,16 @@ import type {
   ModelInfo,
 } from './services/bridge';
 
+const CommandPalette = lazy(() => import('./components/modals/CommandPalette').then(module => ({ default: module.CommandPalette })));
 const SettingsModal = lazy(() =>
   import('./components/modals/SettingsModal').then(module => ({ default: module.SettingsModal })),
 );
+const ToolsCatalogModal = lazy(() => import('./components/tools/ToolsCatalogModal').then(module => ({ default: module.ToolsCatalogModal })));
+const TerminalPane = lazy(() => import('./components/workbench/TerminalPane').then(module => ({ default: module.TerminalPane })));
+const DiffViewer = lazy(() => import('./components/workbench/DiffViewer').then(module => ({ default: module.DiffViewer })));
+const FileExplorer = lazy(() => import('./components/workbench/FileExplorer').then(module => ({ default: module.FileExplorer })));
+const ReconDashboard = lazy(() => import('./components/workbench/ReconDashboard').then(module => ({ default: module.ReconDashboard })));
+const SwarmVisualizer = lazy(() => import('./components/workbench/SwarmVisualizer').then(module => ({ default: module.SwarmVisualizer })));
 
 interface Chat {
   id: string;
@@ -182,9 +180,11 @@ export default function App() {
   const {
     sidebarOpen,
     setSidebarOpen,
+    restoreSidebarPreference,
     setTheme,
     setFontSize,
     workflowOpen,
+    setWorkflowOpen,
     commandPaletteOpen,
     setCommandPaletteOpen,
     settingsOpen,
@@ -233,7 +233,19 @@ export default function App() {
   const [providerConnection, setProviderConnection] = useState<ProviderConnectionStatus | null>(null);
   const [providerInputText, setProviderInputText] = useState('');
   const [quickOpen, setQuickOpen] = useState(false);
-  const [selectedExplorerFile, setSelectedExplorerFile] = useState<string | null>(null);
+  const [selectedExplorerFile, setSelectedExplorerFile] = useState<{ path: string; workingDir: string }>();
+  const [terminalVisited, setTerminalVisited] = useState(false);
+  const [filesVisited, setFilesVisited] = useState(false);
+  const [workspaceError, setWorkspaceError] = useState('');
+  const workspaceSwitchPending = useRef(false);
+  const fileDirty = useRef(false);
+  const setFileDirty = useCallback((dirty: boolean) => { fileDirty.current = dirty; }, []);
+
+  useEffect(() => {
+    if (activeTab === 'terminal') setTerminalVisited(true);
+    if (activeTab === 'explorer') setFilesVisited(true);
+  }, [activeTab]);
+
 
   const activeChat = chats.find(c => c.id === activeChatId) ?? chats[0] ?? null;
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
@@ -258,15 +270,16 @@ export default function App() {
         guiStateHydratedRef.current = true;
         bridge.getGuiState().then(res => {
           const st = res?.state;
-          if (!st) return;
+          if (!st) {
+            guiStateHydratedRef.current = false;
+            return;
+          }
           if (st.theme === 'dark' || st.theme === 'light') {
             setTheme(st.theme);
-          } else {
-            setTheme('dark');
           }
           if (st.lang === 'en' || st.lang === 'ar') setLang(st.lang);
           if (typeof st.font_size === 'number') setFontSize(st.font_size);
-          if (typeof st.sidebar_open === 'boolean') setSidebarOpen(st.sidebar_open);
+          if (typeof st.sidebar_open === 'boolean') restoreSidebarPreference(st.sidebar_open);
           if (Array.isArray(st.workspaces)) {
             setSavedWorkspaces(st.workspaces);
           }
@@ -287,7 +300,7 @@ export default function App() {
             setChats(prev => prev.map(c => ({ ...c, pinned: pinSet.has(c.id) })));
           }
           const initialDir = st.active_workspace || res.active_working_dir || st.last_working_dir || '';
-          if (initialDir) {
+          if (initialDir && !userInteractedRef.current) {
             setWorkingDir(prev => prev || initialDir);
             bridge.setActiveWorkingDir(initialDir);
             setChats(prev =>
@@ -309,7 +322,7 @@ export default function App() {
               ),
             );
           }
-        }).catch(() => {});
+        }).catch(() => { guiStateHydratedRef.current = false; });
       }
     });
 
@@ -378,6 +391,7 @@ export default function App() {
               existing.content === msg.content &&
               existing.isStreaming === msg.isStreaming &&
               (msg.thinking ?? existing.thinking) === existing.thinking &&
+              msg.thinkingActive === existing.thinkingActive &&
               sameTools &&
               sameImages
             ) {
@@ -682,7 +696,8 @@ export default function App() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+          settingsOpen || commandPaletteOpen || toolsCatalogOpen || quickOpen || pendingPermission) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setCommandPaletteOpen(true);
@@ -699,31 +714,45 @@ export default function App() {
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [setCommandPaletteOpen, setToolsCatalogOpen, toolsCatalogOpen, setActiveTab, activeTab]);
+  }, [setCommandPaletteOpen, setToolsCatalogOpen, toolsCatalogOpen, setActiveTab, activeTab,
+    settingsOpen, commandPaletteOpen, quickOpen, pendingPermission]);
 
   useEffect(() => {
     bridge.setWorkflowRequested(workflowOpen || activeTab === 'swarm');
   }, [workflowOpen, activeTab]);
 
+  const allowWorkspaceChange = useCallback(() => !fileDirty.current || window.confirm(
+    isAr ? 'هل تريد تجاهل تعديلات الملف غير المحفوظة؟' : 'Discard your unsaved file edits?',
+  ), [isAr]);
+
+  const handleSelectWorkspace = useCallback(async (path: string): Promise<boolean> => {
+    const trimmed = path.trim();
+    if (!trimmed || workspaceSwitchPending.current) return false;
+    if (normalizeWsKey(trimmed) === normalizeWsKey(workingDir)) return true;
+    if (!allowWorkspaceChange()) return false;
+    userInteractedRef.current = true;
+    workspaceSwitchPending.current = true;
+    setWorkspaceError('');
+    try {
+      await bridge.selectWorkspace(trimmed);
+      return true;
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : String(error));
+      return false;
+    } finally {
+      workspaceSwitchPending.current = false;
+    }
+  }, [allowWorkspaceChange, workingDir]);
+
   const handleNewChat = useCallback(
-    (targetWorkspaceDir?: string) => {
+    async (targetWorkspaceDir?: string) => {
+      const explicitDir = targetWorkspaceDir?.trim();
+      if (explicitDir && !await handleSelectWorkspace(explicitDir)) return;
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       userInteractedRef.current = true;
       setLoadingChatId(null);
-      const explicitDir = targetWorkspaceDir?.trim() || undefined;
-      const dirToUse = explicitDir || workingDir || undefined;
-      if (explicitDir && normalizeWsKey(explicitDir) !== normalizeWsKey(workingDir)) {
-        setWorkingDir(explicitDir);
-        const explicitKey = normalizeWsKey(explicitDir);
-        if (!savedWorkspaces.some(w => normalizeWsKey(w) === explicitKey)) {
-          setSavedWorkspaces(prev =>
-            prev.some(w => normalizeWsKey(w) === explicitKey) ? prev : [explicitDir, ...prev].slice(0, 24),
-          );
-          bridge.addWorkspace(explicitDir).catch(() => {});
-        }
-        bridge.selectWorkspace(explicitDir).catch(() => {});
-      }
+      const dirToUse = bridge.getActiveWorkingDir() || workingDir || undefined;
       ownedSessionIdRef.current = '';
       setIsStreaming(false);
       streamingMsgIdRef.current = null;
@@ -733,7 +762,7 @@ export default function App() {
       activeChatIdRef.current = '__companion__';
       bridge.newChat(dirToUse).catch(() => {});
     },
-    [createChat, workingDir, savedWorkspaces, setActiveTab, setSidebarOpen],
+    [createChat, workingDir, handleSelectWorkspace, setActiveTab, setSidebarOpen],
   );
 
   const handleSelectChat = useCallback(
@@ -797,65 +826,6 @@ export default function App() {
     [chatError?.id, chats, workingDir, setActiveTab, setSidebarOpen],
   );
 
-  const handleSelectWorkspace = useCallback((wsPath: string) => {
-    const trimmed = wsPath.trim();
-    if (!trimmed) return;
-    userInteractedRef.current = true;
-    setWorkingDir(trimmed);
-    bridge.selectWorkspace(trimmed).catch(() => {});
-    setChats(prev =>
-      prev.map(c =>
-        (c.id === '__companion__' || (ownedSessionIdRef.current && c.id === ownedSessionIdRef.current)) &&
-        c.messages.length === 0
-          ? {
-              ...c,
-              workingDir: trimmed,
-              title: resolveReadableChatTitle({
-                existingTitle: c.title,
-                messages: c.messages,
-                id: c.id,
-                workingDir: trimmed,
-              }),
-            }
-          : c,
-      ),
-    );
-  }, []);
-
-  const handleSwitchWorkspace = useCallback((newDir: string) => {
-    const trimmed = newDir.trim();
-    if (!trimmed) return;
-    const key = normalizeWsKey(trimmed);
-    userInteractedRef.current = true;
-    setWorkingDir(trimmed);
-    setSavedWorkspaces(prev =>
-      prev.some(w => normalizeWsKey(w) === key) ? prev : [trimmed, ...prev].slice(0, 24),
-    );
-    bridge
-      .addWorkspace(trimmed)
-      .then(() => bridge.selectWorkspace(trimmed))
-      .catch(() => {
-        bridge.selectWorkspace(trimmed).catch(() => {});
-      });
-    setChats(prev =>
-      prev.map(c =>
-        (c.id === '__companion__' || (ownedSessionIdRef.current && c.id === ownedSessionIdRef.current)) &&
-        c.messages.length === 0
-          ? {
-              ...c,
-              workingDir: trimmed,
-              title: resolveReadableChatTitle({
-                existingTitle: c.title,
-                messages: c.messages,
-                id: c.id,
-                workingDir: trimmed,
-              }),
-            }
-          : c,
-      ),
-    );
-  }, []);
-
   const handleToggleCollapseWorkspace = useCallback((wsPath: string) => {
     const key = normalizeWsKey(wsPath);
     setCollapsedWorkspaces(prev => {
@@ -879,6 +849,7 @@ export default function App() {
   const handleRemoveWorkspace = useCallback(
     (wsPath: string) => {
       const key = normalizeWsKey(wsPath);
+      if (normalizeWsKey(workingDir) === key && !allowWorkspaceChange()) return;
       setSavedWorkspaces(prev => prev.filter(w => normalizeWsKey(w) !== key));
       setPinnedWorkspaces(prev => prev.filter(w => normalizeWsKey(w) !== key));
       if (normalizeWsKey(workingDir) === key) {
@@ -887,7 +858,7 @@ export default function App() {
       }
       bridge.removeWorkspace(wsPath).catch(() => {});
     },
-    [workingDir],
+    [workingDir, allowWorkspaceChange],
   );
 
   const handleSend = useCallback(
@@ -929,7 +900,6 @@ export default function App() {
   );
 
   const handleStop = useCallback(() => {
-    setIsStreaming(false);
     bridge.cancel();
   }, []);
 
@@ -1020,6 +990,13 @@ export default function App() {
         activeProvider={modelInfo.provider}
         providers={providers}
       />
+
+      {workspaceError && !settingsOpen && (
+        <div className="ac-inline-error">
+          <span role="alert">{workspaceError}</span>
+          <button type="button" onClick={() => setWorkspaceError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
+        </div>
+      )}
 
       {providerConnection && (providerConnection.phase === 'connecting' || providerConnection.phase === 'waiting_input') && (() => {
         const { authUrl, summary } = parseProviderConnectionBanner(providerConnection.detail);
@@ -1116,15 +1093,14 @@ export default function App() {
               onDeleteChat={handleDeleteChat}
               onRenameChat={handleRenameChat}
               onPinChat={handlePinChat}
-              onSwitchWorkspace={handleSwitchWorkspace}
+              onSwitchWorkspace={handleSelectWorkspace}
               onBookmarkChat={handleBookmarkChat}
             />
           </>
         )}
 
-        <main className="flex flex-col flex-1 min-w-0 overflow-hidden relative">
-          {activeTab === 'chat' && (
-            <div className="ac-chat-workspace flex flex-col flex-1 overflow-hidden">
+        <main className="ac-workbench-main flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden relative">
+            <div hidden={activeTab !== 'chat'} className="ac-chat-workspace flex flex-col flex-1 min-h-0 overflow-hidden">
               {chatError?.id === activeChatId && (
                 <div className="ac-inline-error">
                   <span role="alert">{chatError.message}</span>
@@ -1141,7 +1117,7 @@ export default function App() {
                 isLoadingChat={activeChat?.id === loadingChatId}
                 hasWorkspace={hasWorkspace}
                 activeWorkspacePath={activeWorkspacePath}
-                onOpenWorkspace={handleSwitchWorkspace}
+                onOpenWorkspace={handleSelectWorkspace}
                 onRenameChat={handleRenameChat}
                 onBookmarkChat={handleBookmarkChat}
                 onRunSessionCommand={handleRunSessionCommand}
@@ -1152,46 +1128,53 @@ export default function App() {
                 hasWorkspace={hasWorkspace}
                 showWorkspacePrompt={(activeChat?.messages.length ?? 0) > 0}
                 activeWorkspacePath={activeWorkspacePath}
-                onOpenWorkspace={handleSwitchWorkspace}
+                onOpenWorkspace={handleSelectWorkspace}
                 onSend={handleSend}
                 onStop={handleStop}
               />
             </div>
-          )}
 
-          {activeTab === 'terminal' && (
-            <div className="flex-1 overflow-hidden p-3 bg-[var(--ac-bg-canvas)]">
-              <TerminalPane className="h-full" onOpenChat={() => setActiveTab('chat')} />
+          <Suspense fallback={<div className="ac-pane-loading" role="status">{isAr ? 'جاري تحميل العرض…' : 'Loading view…'}</div>}>
+          {(terminalVisited || activeTab === 'terminal') && (
+            <div hidden={activeTab !== 'terminal'} className="ac-workbench-pane">
+              <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={() => setActiveTab('chat')} />
             </div>
           )}
 
           {activeTab === 'diff' && (
-            <div className="flex-1 overflow-hidden p-3 bg-[var(--ac-bg-canvas)]">
-              <DiffViewer className="h-full" />
+            <div className="ac-workbench-pane">
+              <DiffViewer key={workingDir} className="h-full" workspaceDir={workingDir} connectionStatus={connectionStatus} />
             </div>
           )}
 
-          {activeTab === 'explorer' && (
-            <div className="flex-1 overflow-hidden p-3 bg-[var(--ac-bg-canvas)]">
+          {(filesVisited || activeTab === 'explorer') && (
+            <div hidden={activeTab !== 'explorer'} className="ac-workbench-pane">
               <FileExplorer
+                key={workingDir}
                 className="h-full"
-                initialSelectedFile={selectedExplorerFile}
+                active={activeTab === 'explorer'}
+                workingDir={workingDir}
+                connectionStatus={connectionStatus}
+                openRequest={selectedExplorerFile?.workingDir === workingDir ? selectedExplorerFile : undefined}
+                onDirtyChange={setFileDirty}
                 onAskAgent={filePath => {
                   setActiveTab('chat');
-                  handleSend(`Please inspect and explain file @${filePath}`, modelInfo.model, modelInfo.effort);
+                  window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
+                    detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true },
+                  }));
                 }}
               />
             </div>
           )}
 
           {activeTab === 'recon' && (
-            <div className="flex-1 overflow-hidden p-3 bg-[var(--ac-bg-canvas)]">
+            <div className="ac-workbench-pane">
               <ReconDashboard className="h-full" />
             </div>
           )}
 
           {activeTab === 'swarm' && (
-            <div className="flex-1 overflow-hidden p-3 bg-[var(--ac-bg-canvas)]">
+            <div className="ac-workbench-pane">
               <SwarmVisualizer
                 className="h-full"
                 workflow={workflow}
@@ -1201,9 +1184,15 @@ export default function App() {
               />
             </div>
           )}
+          </Suspense>
         </main>
 
-        {workflowOpen && <WorkflowPanel workflow={workflow} />}
+        {workflowOpen && (
+          <>
+            <button type="button" className="ac-workflow-backdrop" aria-label={isAr ? 'إغلاق سير العمل' : 'Close workflow'} onClick={() => setWorkflowOpen(false)} />
+            <WorkflowPanel workflow={workflow} onClose={() => setWorkflowOpen(false)} />
+          </>
+        )}
       </div>
 
       <TelemetryBar
@@ -1213,7 +1202,9 @@ export default function App() {
         onCompactContext={() => handleRunSessionCommand('/compact')}
       />
 
-      <ToolsCatalogModal
+      {toolsCatalogOpen && (
+        <Suspense fallback={<div className="ac-dialog-loading" role="status">{isAr ? 'جاري فتح الأدوات…' : 'Opening tools…'}</div>}>
+        <ToolsCatalogModal
         isOpen={toolsCatalogOpen}
         onClose={() => setToolsCatalogOpen(false)}
         onExecuteTool={(tool, params) => {
@@ -1221,7 +1212,9 @@ export default function App() {
           handleSend(cmd, modelInfo.model, modelInfo.effort);
           setToolsCatalogOpen(false);
         }}
-      />
+        />
+        </Suspense>
+      )}
 
       {pendingPermission && (
         <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
@@ -1247,21 +1240,24 @@ export default function App() {
         <Suspense fallback={<div className="ac-dialog-loading" role="status">
           {isAr ? 'جاري فتح الإعدادات…' : 'Opening settings…'}
         </div>}>
-          <SettingsModal onClose={() => setSettingsOpen(false)} />
+          <SettingsModal onClose={() => setSettingsOpen(false)} onSelectWorkspace={handleSelectWorkspace} workspaceError={workspaceError} />
         </Suspense>
       )}
       {commandPaletteOpen && (
+        <Suspense fallback={<div className="ac-dialog-loading" role="status">{isAr ? 'جاري فتح الأوامر…' : 'Opening commands…'}</div>}>
         <CommandPalette
           onClose={() => setCommandPaletteOpen(false)}
           onNewChat={handleNewChat}
           onQuickOpen={() => setQuickOpen(true)}
         />
+        </Suspense>
       )}
       <QuickOpenModal
         isOpen={quickOpen}
+        workingDir={workingDir}
         onClose={() => setQuickOpen(false)}
         onOpenFile={filePath => {
-          setSelectedExplorerFile(filePath);
+          setSelectedExplorerFile({ path: filePath, workingDir });
           setActiveTab('explorer');
         }}
       />

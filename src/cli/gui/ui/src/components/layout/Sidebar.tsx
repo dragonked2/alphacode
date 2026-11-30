@@ -54,7 +54,7 @@ interface SidebarProps {
   onDeleteChat: (id: string) => void;
   onRenameChat?: (id: string, newTitle: string) => void;
   onPinChat?: (id: string, pinned: boolean) => void;
-  onSwitchWorkspace?: (newDir: string) => void;
+  onSwitchWorkspace?: (newDir: string) => Promise<boolean>;
   onBookmarkChat?: (id: string, saved: boolean) => void;
 }
 
@@ -114,7 +114,7 @@ export function Sidebar({
   const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [unassignedCollapsed, setUnassignedCollapsed] = useState(true);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isPickingFolder, setIsPickingFolder] = useState(false);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -131,27 +131,16 @@ export function Sidebar({
   }, [contextMenu]);
 
   const handlePickFolder = async () => {
+    if (isPickingFolder) return;
+    setIsPickingFolder(true);
     try {
       const picked = await bridge.pickFolder();
-      if (picked && onSwitchWorkspace) {
-        onSwitchWorkspace(picked);
-        return;
-      }
-    } catch (err) {
-      console.warn('Native folder picker failed, using browser picker:', err);
-    }
-    // Secondary fallback: trigger hidden folder input
-    fileInputRef.current?.click();
-  };
-
-  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (files && files.length > 0) {
-      const firstPath = files[0].webkitRelativePath;
-      const topFolder = firstPath.split('/')[0];
-      if (topFolder && onSwitchWorkspace) {
-        onSwitchWorkspace(topFolder);
-      }
+      if (picked) await onSwitchWorkspace?.(picked);
+    } catch {
+      setWorkspaceInput(workingDir);
+      setIsEditingWorkspace(true);
+    } finally {
+      setIsPickingFolder(false);
     }
   };
 
@@ -169,12 +158,9 @@ export function Sidebar({
     setIsEditingWorkspace(true);
   };
 
-  const handleApplyWorkspace = () => {
+  const handleApplyWorkspace = async () => {
     const trimmed = workspaceInput.trim();
-    if (trimmed && onSwitchWorkspace) {
-      onSwitchWorkspace(trimmed);
-    }
-    setIsEditingWorkspace(false);
+    if (trimmed && await onSwitchWorkspace?.(trimmed)) setIsEditingWorkspace(false);
   };
 
   const handleWorkspaceKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -319,22 +305,13 @@ export function Sidebar({
         {/* Prominent Native "Open Folder..." Button */}
         <button
           onClick={handlePickFolder}
+          disabled={isPickingFolder}
           className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-md bg-[var(--ac-bg-surface)] border border-[var(--ac-border)] hover:border-[var(--ac-border-glow)] text-[var(--ac-text)] font-semibold text-xs transition-colors cursor-pointer mb-2.5 active:scale-98"
           title={isAr ? 'فتح مجلد من جهازك عبر مستكشف الملفات' : 'Open project folder from your PC using Explorer'}
         >
           <FolderPlus size={15} className="text-[var(--ac-gold)]" />
           <span>{isAr ? 'فتح مجلد مشروع…' : 'Open Folder…'}</span>
         </button>
-
-        {/* Hidden File Input for browser fallback */}
-        <input
-          ref={fileInputRef}
-          type="file"
-          webkitdirectory=""
-          multiple
-          onChange={handleFileInputChange}
-          style={{ display: 'none' }}
-        />
 
         {/* Workspace Path Input Box if editing */}
         {isEditingWorkspace ? (
@@ -345,6 +322,7 @@ export function Sidebar({
             <input
               autoFocus
               type="text"
+              aria-label={isAr ? 'مسار المجلد' : 'Workspace folder path'}
               value={workspaceInput}
               onChange={e => setWorkspaceInput(e.target.value)}
               onKeyDown={handleWorkspaceKeyDown}
@@ -370,6 +348,14 @@ export function Sidebar({
         ) : (
           /* Active Workspace Card */
           <div
+            role="button"
+            tabIndex={0}
+            onKeyDown={e => {
+              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault();
+                handleStartEditWorkspace();
+              }
+            }}
             onClick={handleStartEditWorkspace}
             className="group flex items-center justify-between px-2.5 py-2 rounded-xl border border-[var(--ac-border-subtle)] bg-[var(--ac-bg-surface)] hover:border-[var(--ac-gold)] transition-all cursor-pointer mb-2.5 shadow-sm"
             title={workingDir || (isAr ? 'اضغط لتحديد مجلد العمل' : 'Click to change workspace folder')}
@@ -572,6 +558,8 @@ export function Sidebar({
                       return (
                         <div
                           key={chat.id}
+                          role="group"
+                          aria-label={chat.title}
                           onClick={() => !isRenaming && onSelectChat(chat.id)}
                           onContextMenu={e => {
                             e.preventDefault();
@@ -620,12 +608,14 @@ export function Sidebar({
                                   className="w-full px-1.5 py-0.5 rounded text-xs bg-[var(--ac-bg-canvas)] border border-[var(--ac-gold)] text-[var(--ac-text)] outline-none"
                                 />
                               ) : (
-                                <div className="text-xs truncate flex items-center gap-1">
+                                <button type="button" aria-current={isActive ? 'true' : undefined}
+                                  className="w-full text-start text-xs truncate flex items-center gap-1"
+                                  onClick={event => { event.stopPropagation(); onSelectChat(chat.id); }}>
                                   <span className="truncate">{truncate(chat.title, 32)}</span>
                                   {chat.pinned && chat.saved && (
                                     <Star size={10} className="text-amber-400 fill-amber-400 shrink-0" />
                                   )}
-                                </div>
+                                </button>
                               )}
                               <div className="text-[11px] text-[var(--ac-text-dim)] truncate mt-0.5">
                                 {truncate(chat.preview, 38)}
@@ -634,7 +624,7 @@ export function Sidebar({
                           </div>
 
                           {/* Hover Actions: Rename, Pin, Bookmark & Delete */}
-                          <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                          <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity shrink-0">
                             {onRenameChat && (
                               <button
                                 onClick={e => {
@@ -739,7 +729,11 @@ export function Sidebar({
                       <div className="flex items-start gap-2 min-w-0 flex-1">
                         <Clock size={12} className="text-[var(--ac-text-dim)] mt-0.5 shrink-0" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-xs truncate">{truncate(chat.title, 32)}</div>
+                          <button type="button" aria-current={isActive ? 'true' : undefined}
+                            className="block w-full text-start text-xs truncate"
+                            onClick={event => { event.stopPropagation(); onSelectChat(chat.id); }}>
+                            {truncate(chat.title, 32)}
+                          </button>
                           <div className="text-[11px] text-[var(--ac-text-dim)] truncate mt-0.5">
                             {truncate(chat.preview, 38)}
                           </div>
@@ -750,7 +744,7 @@ export function Sidebar({
                           e.stopPropagation();
                           onDeleteChat(chat.id);
                         }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer shrink-0"
+                        className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer shrink-0"
                         title={isAr ? 'حذف المحادثة' : 'Delete Chat'}
                       >
                         <Trash2 size={11} />

@@ -393,6 +393,7 @@ async fn ws_bridge(
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 
+    stream.set_nodelay(true)?;
     let ws = tokio_tungstenite::accept_hdr_async(
         stream,
         |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {

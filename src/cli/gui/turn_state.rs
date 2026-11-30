@@ -14,6 +14,7 @@ impl OwnedChat {
         self.api_call_started_at = None;
         self.detail = detail.to_owned();
         self.error = error;
+        self.notify_live_change();
     }
 
     pub(super) fn finish_response(&mut self) {
