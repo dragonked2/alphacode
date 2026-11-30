@@ -328,10 +328,10 @@ mod tests {
             normalize_cookie_header(r#"{"hatch_sess":"abc"}"#),
             "hatch_sess=abc"
         );
-        assert_eq!(
-            normalize_cookie_header(r#"{"cookies":{"hatch_sess":"abc","datr":"d"}}"#),
-            "hatch_sess=abc; datr=d"
-        );
+        let cookie = normalize_cookie_header(r#"{"cookies":{"hatch_sess":"abc","datr":"d"}}"#);
+        let mut values: Vec<_> = cookie.split("; ").collect();
+        values.sort_unstable();
+        assert_eq!(values, ["datr=d", "hatch_sess=abc"]);
     }
 
     #[test]

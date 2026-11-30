@@ -12,6 +12,7 @@
 pub mod auth;
 pub mod gateway;
 pub mod login;
+mod noise;
 pub mod proto;
 
 pub use auth::{StoredSession, normalize_cookie_header};

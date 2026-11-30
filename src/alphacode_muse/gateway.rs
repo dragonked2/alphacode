@@ -103,12 +103,10 @@ impl MuseGateway {
             .context("Failed to connect to the Muse gateway")?;
 
         // Noise_XX handshake, initiator side, empty payloads both ways.
-        let params: snow::params::NoiseParams = "Noise_XX_25519_AESGCM_SHA256"
-            .parse()
-            .context("Invalid Noise parameter set")?;
-        let private = rand::random::<[u8; 32]>();
-        let builder = snow::Builder::new(params).local_private_key(&private);
-        let mut handshake = builder
+        let private = zeroize::Zeroizing::new(rand::random::<[u8; 32]>());
+        let mut handshake = super::noise::builder()?
+            .local_private_key(private.as_ref())
+            .context("Invalid Noise private key")?
             .build_initiator()
             .context("Failed to start the Noise handshake")?;
 
