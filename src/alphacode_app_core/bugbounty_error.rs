@@ -165,6 +165,60 @@ pub enum BountyError {
     },
 }
 
+/// Whether a failed attempt is worth retrying, decided from the typed
+/// error — never from substring-matching a rendered message.
+///
+/// `Unknown` is for errors that carry no retry signal (a bare message with
+/// no typed source). Callers fall back to the legacy string markers for
+/// those, and only those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryClass {
+    /// A second attempt can plausibly clear this (timeout, transient
+    /// network fault, exhausted resource).
+    Transient,
+    /// Retrying replays the same mistake (not installed, out of scope,
+    /// failed validation, missing prerequisite).
+    Permanent,
+    /// The error carries no retry signal.
+    Unknown,
+}
+
+/// Classify an `anyhow` error by its typed payload, if it has one.
+///
+/// Checks, in order: a wrapped [`BountyError`] (its own [`RetryClass`]),
+/// a [`std::io::Error`] (by [`std::io::ErrorKind`]), and a Tokio timeout
+/// ([`tokio::time::error::Elapsed`]). Anything else is [`RetryClass::Unknown`]
+/// — a rendered message string is never inspected here.
+pub fn classify_retry(err: &anyhow::Error) -> RetryClass {
+    if let Some(bounty) = err.downcast_ref::<BountyError>() {
+        return bounty.retry_class();
+    }
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        return match io_err.kind() {
+            std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe => RetryClass::Transient,
+            std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::AlreadyExists
+            | std::io::ErrorKind::AddrInUse
+            | std::io::ErrorKind::AddrNotAvailable => RetryClass::Permanent,
+            _ => RetryClass::Unknown,
+        };
+    }
+    if err.downcast_ref::<tokio::time::error::Elapsed>().is_some() {
+        return RetryClass::Transient;
+    }
+    RetryClass::Unknown
+}
+
 impl BountyError {
     /// Create a tool execution error.
     pub fn tool_execution(tool: impl Into<String>, reason: impl Into<String>) -> Self {
@@ -213,6 +267,19 @@ impl BountyError {
             tool: tool.into(),
             timeout_secs,
             partial_output,
+        }
+    }
+
+    /// Create an invalid-tool-output error.
+    pub fn invalid_tool_output(
+        tool: impl Into<String>,
+        reason: impl Into<String>,
+        raw_output: Option<String>,
+    ) -> Self {
+        Self::InvalidToolOutput {
+            tool: tool.into(),
+            reason: reason.into(),
+            raw_output,
         }
     }
 
@@ -338,27 +405,36 @@ impl BountyError {
     }
 
     /// Check if this error is transient and a retry might succeed.
+    ///
+    /// Decided from the variant, never from the rendered message: a timeout
+    /// is transient because it is a [`BountyError::ToolTimeout`], not
+    /// because the word "timeout" appears in the text. A [`BountyError::ToolExecution`]
+    /// (or [`BountyError::Internal`]) with a typed source is classified from
+    /// that source ([`classify_retry`]); one with only a free-form reason
+    /// carries no retry signal.
     pub fn is_transient(&self) -> bool {
+        matches!(self.retry_class(), RetryClass::Transient)
+    }
+
+    /// Typed retry classification for this error.
+    pub fn retry_class(&self) -> RetryClass {
         match self {
-            Self::ToolExecution { source, .. } => {
-                // Check if the underlying error is transient
-                source.as_ref().is_some_and(|e| {
-                    let msg = e.to_string().to_lowercase();
-                    msg.contains("timeout")
-                        || msg.contains("connection reset")
-                        || msg.contains("connection refused")
-                        || msg.contains("temporarily unavailable")
-                        || msg.contains("resource temporarily unavailable")
-                        || msg.contains("would block")
-                        || msg.contains("broken pipe")
-                        || msg.contains("unexpected eof")
-                        || msg.contains("dns")
-                })
+            Self::ToolTimeout { .. } | Self::ResourceExhausted { .. } => RetryClass::Transient,
+            Self::NetworkError { is_transient, .. } => {
+                if *is_transient {
+                    RetryClass::Transient
+                } else {
+                    RetryClass::Permanent
+                }
             }
-            Self::ToolTimeout { .. } => true,
-            Self::NetworkError { is_transient, .. } => *is_transient,
-            Self::ResourceExhausted { .. } => true,
-            _ => false,
+            Self::ToolExecution { source, .. } | Self::Internal { source, .. } => match source {
+                Some(source) => classify_retry(source),
+                None => RetryClass::Unknown,
+            },
+            // Every other variant names a condition a second attempt cannot
+            // clear: not installed, out of scope, failed validation, missing
+            // prerequisite, bad configuration, unparseable output.
+            _ => RetryClass::Permanent,
         }
     }
 
@@ -529,15 +605,86 @@ mod tests {
 
     #[test]
     fn test_transient_detection() {
+        // A typed timeout source classifies transient; the classification
+        // reads the error kind, not the message text.
+        let err = BountyError::tool_execution_with_source(
+            "httpx",
+            "timeout",
+            anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection timeout",
+            )),
+        );
+        assert!(err.is_transient());
+        assert_eq!(err.retry_class(), RetryClass::Transient);
+
+        // A bare message with no typed source carries no retry signal, even
+        // when the text happens to contain a transient-sounding word.
         let err = BountyError::tool_execution_with_source(
             "httpx",
             "timeout",
             anyhow::anyhow!("connection timeout"),
         );
-        assert!(err.is_transient());
+        assert!(!err.is_transient());
+        assert_eq!(err.retry_class(), RetryClass::Unknown);
 
         let err = BountyError::tool_execution("nuclei", "invalid template");
         assert!(!err.is_transient());
+        assert_eq!(err.retry_class(), RetryClass::Unknown);
+    }
+
+    #[test]
+    fn test_retry_class_by_variant() {
+        assert_eq!(
+            BountyError::tool_timeout("katana", 60, None).retry_class(),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            BountyError::network_error("fetch", "reset", true).retry_class(),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            BountyError::network_error("fetch", "refused", false).retry_class(),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            BountyError::resource_exhausted("fds", "too many open files", None).retry_class(),
+            RetryClass::Transient
+        );
+        assert_eq!(
+            BountyError::tool_not_found("nuclei", None, vec![]).retry_class(),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            BountyError::out_of_scope("evil.com", "not in allowlist", None).retry_class(),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            BountyError::prerequisite_not_met("nuclei", "recon phase").retry_class(),
+            RetryClass::Permanent
+        );
+        assert_eq!(
+            BountyError::invalid_tool_output("httpx", "not JSON", None).retry_class(),
+            RetryClass::Permanent
+        );
+    }
+
+    #[test]
+    fn test_classify_retry_typed_sources() {
+        let io_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert_eq!(classify_retry(&io_err), RetryClass::Transient);
+        let io_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert_eq!(classify_retry(&io_err), RetryClass::Permanent);
+        let plain = anyhow::anyhow!("connection reset by peer");
+        assert_eq!(classify_retry(&plain), RetryClass::Unknown);
+        let typed = anyhow::Error::new(BountyError::tool_timeout("x", 5, None));
+        assert_eq!(classify_retry(&typed), RetryClass::Transient);
     }
 
     #[test]

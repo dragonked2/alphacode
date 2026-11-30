@@ -33,11 +33,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, RwLock as StdRwLock};
 
 use serde_json::Value;
 
+use crate::alphacode_security_core::probe_runtime::HostRateLimiter;
 use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy};
 use crate::tool::ToolContext;
 
@@ -54,6 +56,11 @@ struct SessionScopeState {
     decisions: HashMap<String, ScopeDecision>,
     /// Live network permits for this session (rate/concurrency budget).
     permits: SessionPermits,
+    /// Per-host pacing for this session, built from the installed policy
+    /// (policy rate as the default profile, plus explicit per-host
+    /// profiles). Rebuilt whenever the policy changes, so a new rate does
+    /// not keep waiting on buckets accrued under the old one.
+    host_limiter: Arc<HostRateLimiter>,
 }
 
 /// Rate/concurrency budget for network tools, keyed by session.
@@ -250,6 +257,12 @@ pub(crate) fn is_shell_tool(tool: &str) -> bool {
 pub fn set_session_scope(session_id: &str, policy: Option<ScopePolicy>) {
     let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
     let entry = scopes.entry(session_id.to_string()).or_default();
+    entry.host_limiter = Arc::new(
+        policy
+            .as_ref()
+            .map(ScopePolicy::host_rate_limiter)
+            .unwrap_or_default(),
+    );
     entry.policy = policy;
     // A policy change invalidates cached decisions so stale allow/deny results
     // cannot survive an updated config.
@@ -276,6 +289,22 @@ pub fn session_scope_policy(session_id: &str) -> Option<ScopePolicy> {
         .unwrap_or_else(|p| p.into_inner())
         .get(session_id)
         .and_then(|s| s.policy.clone())
+}
+
+/// Resolve the per-host pacing limiter for a session. Sessions without
+/// installed scope state get a process-wide default limiter (1 req/s,
+/// burst 1 per host) — the behaviour the hardcoded limiter had before
+/// profiles existed — so a guarded session that never installed a policy
+/// is paced exactly as it was.
+pub fn session_host_limiter(session_id: &str) -> Arc<HostRateLimiter> {
+    static DEFAULT_LIMITER: LazyLock<Arc<HostRateLimiter>> =
+        LazyLock::new(|| Arc::new(HostRateLimiter::default()));
+    SESSION_SCOPES
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .map(|state| state.host_limiter.clone())
+        .unwrap_or_else(|| DEFAULT_LIMITER.clone())
 }
 
 /// Extract the best single target for a scope check from raw tool input.

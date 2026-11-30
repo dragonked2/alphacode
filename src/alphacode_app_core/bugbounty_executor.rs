@@ -25,6 +25,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::alphacode_app_core::bugbounty_error::BountyError;
 use crate::alphacode_app_core::bugbounty_orchestrator::{
     BountyPhase, BountyTask, BugBountyOrchestrator, StopReason, TaskCoverage,
 };
@@ -429,6 +430,60 @@ async fn restore_execution_audits(orchestrator: &BugBountyOrchestrator, dir: &Pa
     Ok(())
 }
 
+/// Resolve interrupted coverage journals on resume.
+///
+/// An attempt whose `in_flight_input_index` is set was cut off mid-call:
+/// the input may or may not have executed, so its outcome is
+/// indeterminate — and `execute_task` refuses any task with such an
+/// attempt, which made a resumed run error on that task forever
+/// (nothing ever cleared the flag). Resolution moves the in-flight
+/// index into the deferred set, clears the flag and records the stop
+/// reason; the input is NOT replayed here — a one-shot setup call must
+/// never be silently re-executed, and the report already renders
+/// deferred inputs as open work requiring review before any retry.
+/// The resolved journal is written back to its `coverage/*.json` audit
+/// file (derived from the attempt's manifest name) so the next resume
+/// sees the resolved state instead of re-resolving it. Returns the
+/// task ids whose journals were resolved.
+async fn reconcile_resume(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Result<Vec<String>> {
+    let mut resolved = Vec::new();
+    let mut attempts = orchestrator.execution_coverage.write().await;
+    for attempt in attempts.iter_mut() {
+        let Some(index) = attempt.in_flight_input_index.take() else {
+            continue;
+        };
+        if !attempt.deferred_input_indices.contains(&index) {
+            attempt.deferred_input_indices.push(index);
+        }
+        attempt.deferred_input_indices.sort_unstable();
+        attempt.stop_reason = format!(
+            "input {index} interrupted by a previous run; outcome indeterminate, deferred for review (was: {})",
+            attempt.stop_reason
+        );
+        // The audit file shares the manifest's prefix: the manifest is
+        // `coverage/{prefix}.inputs.json`, the audit `coverage/{prefix}.json`.
+        if let Some(base) = attempt.input_manifest.strip_suffix(".inputs.json") {
+            atomic_write(
+                &dir.join(format!("{base}.json")),
+                &serde_json::to_vec_pretty(&*attempt)?,
+            )?;
+        } else {
+            tracing::warn!(
+                "cannot persist reconciled journal for task {}: unexpected manifest {}",
+                attempt.task_id,
+                attempt.input_manifest
+            );
+        }
+        tracing::warn!(
+            "task {}: input {} had an indeterminate outcome after interruption; deferred, not replayed",
+            attempt.task_id,
+            index
+        );
+        resolved.push(attempt.task_id.clone());
+    }
+    Ok(resolved)
+}
+
 // --- target hydration ----------------------------------------------------------
 
 /// A URL recovered from prior task output, trimmed to the address itself.
@@ -685,9 +740,10 @@ async fn build_tool_inputs(
             let mut seeds_vec = collect_all_urls(seeds);
             seeds_vec.truncate(MATRIX_TARGET_CAP);
             if seeds_vec.is_empty() {
-                return Err(anyhow!(
-                    "no endpoints discovered yet; the auth matrix needs the surface phase first"
-                ));
+                return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
+                    task.id.clone(),
+                    "no endpoints discovered yet; the auth matrix needs the surface phase first",
+                )));
             }
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("url");
@@ -706,9 +762,10 @@ async fn build_tool_inputs(
             listed.extend(seeds.live.iter().cloned());
             let listed = cap_strings(listed, HTTPX_TARGET_CAP);
             if listed.is_empty() {
-                return Err(anyhow!(
-                    "no targets for httpx — reconnaissance found nothing"
-                ));
+                return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
+                    task.id.clone(),
+                    "no targets for httpx — reconnaissance found nothing",
+                )));
             }
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("targets");
@@ -816,9 +873,10 @@ async fn build_tool_inputs(
                 NUCLEI_TARGET_CAP,
             );
             if listed.is_empty() {
-                return Err(anyhow!(
-                    "no live hosts to scan; run the surface phase first"
-                ));
+                return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
+                    task.id.clone(),
+                    "no live hosts to scan; run the surface phase first",
+                )));
             }
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("target");
@@ -870,7 +928,10 @@ async fn build_tool_inputs(
         ("corsy", _) | ("crlfuzz", _) => {
             let urls = cap_strings(collect_all_urls(seeds), MISC_URL_CAP);
             if urls.is_empty() {
-                return Err(anyhow!("no URLs discovered yet"));
+                return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
+                    task.id.clone(),
+                    "no URLs discovered yet",
+                )));
             }
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("url");
@@ -903,9 +964,10 @@ async fn build_tool_inputs(
         ("gospider", _) => {
             let urls = cap_strings(collect_all_urls(seeds), GOPIDER_SEED_CAP);
             if urls.is_empty() {
-                return Err(anyhow!(
-                    "no URLs discovered yet; the surface phase has not run"
-                ));
+                return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
+                    task.id.clone(),
+                    "no URLs discovered yet; the surface phase has not run",
+                )));
             }
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("url");
@@ -1041,6 +1103,11 @@ pub struct TaskOutcome {
     /// it, but no one should treat the surface as fully tested.
     pub partial: bool,
     pub note: String,
+    /// Typed error category for a failed task (`BountyError::category`,
+    /// e.g. `tool_timeout`), when the failure carried a typed error.
+    /// Surfaced in the report and the CLI JSON so a failure can be
+    /// triaged without re-parsing the note.
+    pub error_category: Option<String>,
 }
 
 fn truncate_utf8_bytes(text: &mut String, max_bytes: usize) {
@@ -1111,11 +1178,12 @@ async fn execute_task(
             })
     };
     if let Some((index, manifest)) = interrupted {
-        return Err(anyhow!(
-            "{}: prior input {:?} has an indeterminate outcome; inspect actual state and resolve its coverage journal before replay; manifest: {manifest}",
-            task.id,
-            index
-        ));
+        return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
+            task.id.clone(),
+            format!(
+                "prior input {index:?} has an indeterminate outcome; inspect actual state and resolve its coverage journal before replay; manifest: {manifest}"
+            ),
+        )));
     }
     // Resolve the task's tool to an installed binary before hydrating inputs.
     // The executor used to run `task.tool` verbatim, so a missing scanner
@@ -1126,12 +1194,11 @@ async fn execute_task(
         && !crate::alphacode_app_core::tool::bounty_bridge::SUPPORTED_TASK_TOOLS
             .contains(&tool.as_str())
     {
-        return Err(anyhow!(
-            "{}: tool '{}' is not installed; its fallback '{}' is not wired for orchestrator tasks",
-            task.id,
-            task.tool,
-            tool
-        ));
+        return Err(anyhow::Error::new(BountyError::tool_not_found(
+            task.tool.clone(),
+            Some(format!("alphacode bugbounty install {}", task.tool)),
+            vec![tool.clone()],
+        )));
     }
     if tool == task.tool
         && !matches!(
@@ -1139,12 +1206,11 @@ async fn execute_task(
             crate::alphacode_app_core::bugbounty_doctor::ToolStatus::Present { .. }
         )
     {
-        return Err(anyhow!(
-            "{}: tool '{}' is not installed and no fallback is available; install it with `alphacode bugbounty install {}` and retry",
-            task.id,
-            task.tool,
-            task.tool
-        ));
+        return Err(anyhow::Error::new(BountyError::tool_not_found(
+            task.tool.clone(),
+            Some(format!("alphacode bugbounty install {}", task.tool)),
+            Vec::new(),
+        )));
     }
     if tool != task.tool {
         tracing::info!(
@@ -1158,10 +1224,13 @@ async fn execute_task(
     let seeds = collect_seeds(orchestrator).await;
     let inputs = build_tool_inputs(task, orchestrator, dir, &seeds).await?;
     if inputs.is_empty() {
-        return Err(anyhow!(
-            "no {} inputs hydrated — run the prerequisite phase first",
-            task.tool
-        ));
+        return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
+            task.id.clone(),
+            format!(
+                "no {} inputs hydrated — run the prerequisite phase first",
+                task.tool
+            ),
+        )));
     }
 
     use sha2::{Digest, Sha256};
@@ -1211,6 +1280,10 @@ async fn execute_task(
     let mut seen_lines = HashSet::new();
     let mut consecutive_failures = 0u32;
     let mut stop_reason = "all hydrated calls attempted".to_string();
+    // The first failed call usually names the cause (a missing binary
+    // fails every call the same way); it is what the all-failed return
+    // reports, with the aggregate as context.
+    let mut first_error: Option<anyhow::Error> = None;
     for (i, input) in inputs.iter().enumerate() {
         coverage.inputs_attempted = i + 1;
         coverage.in_flight_input_index = Some(i);
@@ -1231,18 +1304,42 @@ async fn execute_task(
         // The per-call budget is the task's estimated duration, clamped
         // to a sane envelope.
         let call_budget = std::time::Duration::from_secs(task.estimated_duration.clamp(30, 900));
-        let (output, failed) =
+        // The typed error rides alongside the transcript: the transcript
+        // keeps the "[error] ..." rendering the report ingests, while
+        // the typed error is what the all-failed return and the outcome
+        // category are built from. A tool-layer error arrives as a plain
+        // anyhow message (the tools stringify spawn failures), so it is
+        // wrapped as a ToolExecution with the original kept as its
+        // source — unless it already carries a typed payload.
+        let (output, failed, call_error) =
             match tokio::time::timeout(call_budget, run_task_tool(&tool, input.clone(), call_ctx))
                 .await
             {
-                Ok(Ok(out)) => (out.output, false),
-                Ok(Err(err)) => (format!("[error] {err}"), true),
+                Ok(Ok(out)) => (out.output, false, None),
+                Ok(Err(err)) => {
+                    let transcript = format!("[error] {err}");
+                    let typed = if err.downcast_ref::<BountyError>().is_some() {
+                        err
+                    } else {
+                        anyhow::Error::new(BountyError::tool_execution_with_source(
+                            tool.clone(),
+                            err.to_string(),
+                            err,
+                        ))
+                    };
+                    (transcript, true, Some(typed))
+                }
                 Err(_) => (
                     format!(
                         "[error] tool call exceeded the per-call budget of {}s and was abandoned",
                         call_budget.as_secs()
                     ),
                     true,
+                    Some(anyhow::Error::new(BountyError::tool_timeout(
+                        tool.clone(),
+                        call_budget.as_secs(),
+                        None,
+                    ))),
                 ),
             };
         // Preserve the returned transcript separately before creating a bounded
@@ -1282,7 +1379,17 @@ async fn execute_task(
             coverage.aggregate_output_truncated = true;
         }
         truncate_utf8_bytes(&mut raw_text, 256 * 1024);
-        let binary_missing = failed && output.contains("failed to run ");
+        // Typed first: a ToolNotFound payload names the missing binary
+        // without re-parsing the transcript. The tool layer still
+        // stringifies spawn failures ("failed to run <tool>"), so the
+        // transcript stays as the fallback until run_task_tool types
+        // them — the fallback is what makes this check fire today.
+        let binary_missing = failed
+            && call_error.as_ref().is_some_and(|err| {
+                err.downcast_ref::<BountyError>()
+                    .is_some_and(|bounty| matches!(bounty, BountyError::ToolNotFound { .. }))
+                    || err.to_string().contains("failed to run ")
+            });
         let should_stop = binary_missing || consecutive_failures >= 2 || lines.len() >= 2_000;
         if should_stop {
             stop_reason = if binary_missing {
@@ -1294,6 +1401,9 @@ async fn execute_task(
             }
             .to_string();
             coverage.stop_reason = stop_reason.clone();
+        }
+        if failed && first_error.is_none() {
+            first_error = call_error;
         }
         atomic_write(&audit_path, &serde_json::to_vec_pretty(&coverage)?)?;
         if should_stop {
@@ -1311,6 +1421,17 @@ async fn execute_task(
     let raw_path = dir.join(format!("{}.txt", task.id));
     atomic_write(&raw_path, raw_text.as_bytes())?;
     if successes == 0 {
+        // The first failure names the cause; the aggregate (deferred
+        // count, audit path) rides as context on top of it, so the
+        // rendered message is unchanged and the typed payload still
+        // downcasts for the outcome category and retry decisions.
+        if let Some(err) = first_error {
+            return Err(err.context(format!(
+                "{}: all attempted executions failed; {deferred} hydrated calls deferred; audit: {}",
+                task.tool,
+                audit_path.display()
+            )));
+        }
         return Err(anyhow!(
             "{}: all attempted executions failed; {deferred} hydrated calls deferred; audit: {}",
             task.tool,
@@ -1341,14 +1462,22 @@ pub async fn run_workflow(
     dir: &Path,
     resume: bool,
 ) -> Result<Vec<TaskOutcome>> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| anyhow!("failed to create output directory {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        anyhow::Error::new(BountyError::state_persistence(
+            "create",
+            format!("failed to create output directory {}: {e}", dir.display()),
+            Some(dir.to_path_buf()),
+        ))
+    })?;
 
     if !resume && (dir.join(STATE_FILE).try_exists()? || dir.join("coverage").try_exists()?) {
-        return Err(anyhow!(
-            "output directory {} contains prior assessment state; use --resume or choose a fresh directory",
-            dir.display()
-        ));
+        return Err(anyhow::Error::new(BountyError::configuration(
+            format!(
+                "output directory {} contains prior assessment state; use --resume or choose a fresh directory",
+                dir.display()
+            ),
+            None,
+        )));
     }
 
     if resume {
@@ -1368,6 +1497,21 @@ pub async fn run_workflow(
         orchestrator.initialize().await?;
     };
     restore_execution_audits(orchestrator, dir).await?;
+    if resume {
+        // Interrupted journals are resolved before anything executes:
+        // until the in-flight flag is cleared `execute_task` refuses
+        // the task outright. Partial tasks are then re-queued whole so
+        // the phase loop re-runs them in this same run.
+        let resolved = reconcile_resume(orchestrator, dir).await?;
+        let requeued = orchestrator.retest_incomplete_tasks().await;
+        if !resolved.is_empty() || !requeued.is_empty() {
+            tracing::info!(
+                "resume reconciliation: {} interrupted journal(s) resolved, {} partial task(s) re-queued for retest",
+                resolved.len(),
+                requeued.len()
+            );
+        }
+    }
     write_workflow_receipt(orchestrator, dir, "running", None).await?;
     let result = execute_workflow(orchestrator, dir).await;
     match result {
@@ -1470,12 +1614,16 @@ async fn execute_workflow(
                         ok: true,
                         partial,
                         note,
+                        error_category: None,
                     });
                 }
                 Err(err) => outcomes.push(TaskOutcome {
                     task_id: id,
                     ok: false,
                     partial: false,
+                    error_category: err
+                        .downcast_ref::<BountyError>()
+                        .map(|bounty| bounty.category().to_string()),
                     note: err.to_string(),
                 }),
             }
@@ -1571,10 +1719,14 @@ async fn write_report(
     gaps.write_gaps(&dir.join("gaps.md"))?;
     let contradictions = orchestrator.evidence_contradictions().await;
     if !contradictions.is_empty() {
-        return Err(anyhow!(
-            "coverage contradicts control evidence: {}",
-            contradictions.join("; ")
-        ));
+        return Err(anyhow::Error::new(BountyError::validation(
+            "coverage",
+            format!(
+                "coverage contradicts control evidence: {}",
+                contradictions.join("; ")
+            ),
+            None,
+        )));
     }
     let summary = orchestrator.get_summary().await;
     let mut md = String::from("# Bug bounty run report\n\n");
@@ -1676,7 +1828,15 @@ async fn write_report(
         } else {
             &outcome.note
         };
-        md.push_str(&format!("- `{}` — {mark}: {note}\n", outcome.task_id));
+        let category = outcome
+            .error_category
+            .as_deref()
+            .map(|category| format!(" [{category}]"))
+            .unwrap_or_default();
+        md.push_str(&format!(
+            "- `{}` — {mark}: {note}{category}\n",
+            outcome.task_id
+        ));
     }
 
     md.push_str("\n## Raw output files\n\n");
@@ -1797,6 +1957,59 @@ mod tests {
         let report = std::fs::read_to_string(dir.path().join("report.md")).unwrap();
         assert!(report.contains("Planned security coverage"));
         assert!(report.contains("gaps.md"));
+    }
+
+    /// An interrupted journal resolves to a deferred input, never a
+    /// replay: the in-flight flag clears, the input lands in the
+    /// deferred set, the audit file on disk is resolved too, and a
+    /// second reconcile finds nothing left to do.
+    #[tokio::test]
+    async fn reconcile_resume_defers_indeterminate_inputs_without_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let orch = BugBountyOrchestrator::new("example.com");
+        let attempt = TaskCoverage {
+            target: "example.com".to_string(),
+            task_id: "scan_idor".to_string(),
+            tool: "httpx".to_string(),
+            inputs_planned: 3,
+            inputs_attempted: 2,
+            successful_calls: 1,
+            in_flight_input_index: Some(1),
+            failed_input_indices: Vec::new(),
+            deferred_input_indices: Vec::new(),
+            omitted_observation_lines: 0,
+            aggregate_output_truncated: false,
+            stop_reason: "execution interrupted before completion".to_string(),
+            input_manifest: "coverage/abc123.inputs.json".to_string(),
+            raw_artifacts: Vec::new(),
+            actor: None,
+            input_endpoints: Vec::new(),
+            finished_at: None,
+        };
+        std::fs::create_dir_all(dir.path().join("coverage")).unwrap();
+        atomic_write(
+            &dir.path().join("coverage/abc123.json"),
+            &serde_json::to_vec_pretty(&attempt).unwrap(),
+        )
+        .unwrap();
+        orch.record_attempt(attempt).await;
+        let resolved = reconcile_resume(&orch, dir.path()).await.unwrap();
+        assert_eq!(resolved, vec!["scan_idor".to_string()]);
+        {
+            let attempts = orch.execution_coverage.read().await;
+            let attempt = &attempts[0];
+            assert_eq!(attempt.in_flight_input_index, None);
+            assert_eq!(attempt.deferred_input_indices, vec![1]);
+            assert!(attempt.stop_reason.contains("indeterminate"));
+        }
+        let on_disk: TaskCoverage = serde_json::from_slice(
+            &std::fs::read(dir.path().join("coverage/abc123.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.in_flight_input_index, None);
+        assert_eq!(on_disk.deferred_input_indices, vec![1]);
+        let resolved_again = reconcile_resume(&orch, dir.path()).await.unwrap();
+        assert!(resolved_again.is_empty());
     }
 
     #[tokio::test]
