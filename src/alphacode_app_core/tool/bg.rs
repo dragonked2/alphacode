@@ -28,9 +28,8 @@ fn default_wait_return_on_progress() -> bool {
 /// Default `wait` block. Sixty seconds manufactured a polling loop:
 /// the builds this tool waits on run 10–12 minutes, so a model that
 /// followed the default literally re-issued wait/status/output ~10
-/// times per build. Five minutes halves the churn; the timeout return
-/// text carries the rest (the session is woken on completion — end the
-/// turn instead of polling).
+/// times per build. Five minutes halves the churn. A timeout leaves the
+/// task running and preserves its configured completion delivery.
 const DEFAULT_WAIT_SECONDS: u64 = 300;
 const MAX_WAIT_SECONDS: u64 = 60 * 60;
 const DEFAULT_TAIL_LINES: usize = 80;
@@ -335,6 +334,18 @@ fn output_preview(output: &str, tail: Option<usize>) -> (String, bool) {
     } else {
         (output.to_string(), false)
     }
+}
+
+fn format_wait_timeout(seconds: u64, task_id: &str, wake: bool) -> String {
+    let delivery = if wake {
+        "Completion is configured to wake this session."
+    } else {
+        "Completion will not wake this session. If you need the result, wait again or enable wake with action=\"delivery\"."
+    };
+    format!(
+        "No terminal event within {seconds}s. Task {task_id} is still running. {delivery} \
+         Any success claim requires a terminal result.\n\n"
+    )
 }
 
 fn wait_reason_label(reason: background::BackgroundTaskWaitReason) -> &'static str {
@@ -761,16 +772,6 @@ impl Tool for BgTool {
                 let wait_duration = Duration::from_secs(capped_wait);
 
                 if task_ids.len() > 1 {
-                    // Blocking on `wait` *is* the rendezvous with the result. If
-                    // the task also carries `wake`, its completion injects a
-                    // background-task turn while this call is still running, so
-                    // the agent gets the same result twice and the injected turn
-                    // races the wait's own return. Clear the flag the moment we
-                    // are committed to waiting; the caller can re-arm it with
-                    // `action="delivery"` if it really wants a wake afterwards.
-                    for id in &task_ids {
-                        let _ = manager.update_delivery(id, true, false).await;
-                    }
                     let mode = params.wait_mode.as_deref().unwrap_or("any");
                     let mode = if matches!(mode, "all" | "first_failure") {
                         mode
@@ -814,9 +815,6 @@ impl Tool for BgTool {
                         "Missing task_id; provide a task_id or use latest=true"
                     ));
                 };
-                // See the multi-task branch above: blocking here is the
-                // rendezvous, so the completion must not also wake the agent.
-                let _ = manager.update_delivery(&task_id, true, false).await;
                 match manager
                     .wait(
                         &task_id,
@@ -844,12 +842,9 @@ impl Tool for BgTool {
                             background::BackgroundTaskWaitReason::Checkpoint => {
                                 "Background task emitted a checkpoint event.\n\n".to_string()
                             }
-                            background::BackgroundTaskWaitReason::Timeout => format!(
-                                "No terminal event before max wait of {}s; the task is still running. \
-                                 It will wake this session when it completes — end your turn and do \
-                                 other work instead of polling wait/status/output. Task: {}\n\n",
-                                capped_wait, task_id
-                            ),
+                            background::BackgroundTaskWaitReason::Timeout => {
+                                format_wait_timeout(capped_wait, &task_id, task.wake)
+                            }
                         };
                         output.push_str(&format_task_details(&task));
                         if requested_wait > MAX_WAIT_SECONDS {
@@ -923,6 +918,60 @@ impl Tool for BgTool {
 mod tests {
     use super::*;
     use anyhow::{Result, anyhow};
+
+    #[tokio::test]
+    async fn wait_timeout_preserves_completion_wake_and_reports_the_setting() -> Result<()> {
+        let manager = background::global();
+        let session_id = "test-bg-wait-delivery";
+        let tool = BgTool::new();
+        for wake in [true, false] {
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let task = manager
+                .spawn_with_notify("bash", None, session_id, true, wake, |_| async move {
+                    blocked.await?;
+                    Ok(background::TaskResult::completed(Some(0)))
+                })
+                .await;
+            let context = ToolContext {
+                session_id: session_id.to_string(),
+                message_id: "test".into(),
+                tool_call_id: "wait".into(),
+                working_dir: None,
+                stdin_request_tx: None,
+                graceful_shutdown_signal: None,
+                execution_mode: crate::alphacode_tool_core::ToolExecutionMode::AgentTurn,
+            };
+            let output = tool
+                .execute(
+                    json!({
+                        "action": "wait",
+                        "task_id": task.task_id,
+                        "max_wait_seconds": 0,
+                        "return_on_progress": false,
+                    }),
+                    context,
+                )
+                .await?;
+            let running = manager.status(&task.task_id).await.unwrap();
+            release.send(()).unwrap();
+            let finished = manager
+                .wait(&task.task_id, Duration::from_secs(5), false)
+                .await
+                .unwrap();
+
+            assert_eq!(running.status, BackgroundTaskStatus::Running);
+            assert_eq!(running.wake, wake);
+            assert_eq!(finished.task.status, BackgroundTaskStatus::Completed);
+            assert_eq!(finished.task.wake, wake);
+            let expected = if wake {
+                "configured to wake this session"
+            } else {
+                "will not wake this session"
+            };
+            assert!(output.output.contains(expected));
+        }
+        Ok(())
+    }
 
     #[test]
     fn kill_is_advertised_and_resolves_to_the_existing_cancel_action() -> Result<()> {

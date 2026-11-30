@@ -952,7 +952,7 @@ impl crate::alphacode_tui::tui::TuiState for App {
         let todos = if todos_are_swarm_plan {
             crate::alphacode_tui::tui::info_widget::swarm_plan_todos(&self.swarm_plan_items)
         } else {
-            super::helpers::gather_todos_and_goals_for_session(session_id).0
+            super::helpers::gather_session_todo_snapshot(session_id).todos
         };
         if !todos.is_empty() {
             let total = todos.len();
@@ -1484,13 +1484,14 @@ impl crate::alphacode_tui::tui::TuiState for App {
             Some(self.session.id.as_str())
         };
         let todos_are_swarm_plan = self.swarm_enabled && !self.swarm_plan_items.is_empty();
+        let todo_snapshot = super::helpers::gather_session_todo_snapshot(session_id);
         let (todos, todo_goals) = if todos_are_swarm_plan {
             (
                 crate::alphacode_tui::tui::info_widget::swarm_plan_todos(&self.swarm_plan_items),
                 Vec::new(),
             )
         } else {
-            super::helpers::gather_todos_and_goals_for_session(session_id)
+            (todo_snapshot.todos, todo_snapshot.goals)
         };
 
         let context_snapshot = self.context_snapshot();
@@ -1760,7 +1761,15 @@ impl crate::alphacode_tui::tui::TuiState for App {
             native_compaction_threshold_tokens,
             session_count,
             session_name,
-            session_title: self.session.display_title().map(str::to_owned),
+            session_title: self
+                .session
+                .custom_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+                .or(todo_snapshot.title)
+                .or_else(|| self.session.display_title().map(str::to_owned)),
             session_version: {
                 let live_server = self
                     .remote_server_version

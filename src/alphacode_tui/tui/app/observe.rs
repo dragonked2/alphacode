@@ -109,11 +109,7 @@ impl App {
         if (name == "todo" || name == "todowrite" || name == "todo_write")
             && let Some(session_id) = self.active_client_session_id().map(str::to_string)
         {
-            super::helpers::invalidate_todos_cache(&session_id);
-            // Local sessions also receive TodoUpdated, while remote sessions only
-            // observe the completed tool call. Refresh here as well so both paths
-            // adopt the same todo-derived title that /resume displays.
-            self.update_terminal_title();
+            self.refresh_after_todo_write(&session_id);
             // Long-task subscribe nudge: arms while incomplete todos exist,
             // fires once when a 1h+ batch completes with quality gates passed.
             self.note_todo_update_for_subscribe_nudge(&session_id);
@@ -124,6 +120,15 @@ impl App {
         if name == "schedule" {
             super::helpers::invalidate_ambient_info_cache();
         }
+    }
+
+    pub(super) fn refresh_after_todo_write(&mut self, session_id: &str) {
+        super::helpers::refresh_todos_cache_now(session_id);
+        self.update_terminal_title();
+        self.refresh_todos_view_now();
+        self.refresh_pinned_todos_now();
+        self.todo_card_probed_at = None;
+        self.refresh_todo_card_if_needed();
     }
 
     /// Surface private todo quality-gate decisions to the user without exposing
