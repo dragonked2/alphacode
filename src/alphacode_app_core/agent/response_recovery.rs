@@ -1215,6 +1215,19 @@ Let me confirm the cookie name and cache behavior with a baseline request.",
             "First, let me fetch the page…",
             "OK, let me send the payload now.",
             "Next, I'll verify the cache is poisoned.",
+            // Regression: a long mid-task status report whose final line is
+            // the announcement. This exact shape ended a live session when
+            // the streaming loop lacked the announced-call recovery.
+            "Scope is captured and the source is cloned locally. The live probe returned 401 as expected — auth is required.
+
+Current state:
+- Scope recorded, with rate limits and exclusions.
+- Source repos cloned locally.
+- One high-value lead identified for the audit.
+
+I'll proceed with the source audit now, focusing on the service boundaries.
+
+Let me run targeted greps.",
         ] {
             assert!(
                 Agent::visible_text_announces_missing_tool_call(text),
