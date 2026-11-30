@@ -66,6 +66,49 @@ fn todo_alias_shows_card() {
 }
 
 #[test]
+fn completed_todo_write_refreshes_the_session_widget_and_card() {
+    let _env_lock = crate::storage::lock_test_env();
+    let mut app = create_test_app();
+    let session_id = app.session.id.clone();
+    app.session.title = Some("Earlier request".into());
+    assert_eq!(
+        app.info_widget_data().session_title.as_deref(),
+        Some("Earlier request")
+    );
+    app.todo_card_probed_at = Some(std::time::Instant::now());
+
+    let item = pinned_band_todo("t1", "Verify the build", "in_progress");
+    crate::todo::save_todos(&session_id, &[item]).unwrap();
+    app.note_tool_completed(
+        &crate::message::ToolCall {
+            id: "write".into(),
+            name: "todo".into(),
+            input: serde_json::Value::Null,
+            intent: None,
+            thought_signature: None,
+        },
+        false,
+    );
+
+    let widget = app.info_widget_data();
+    assert_eq!(widget.todos[0].content, "Verify the build");
+    assert_eq!(widget.session_title.as_deref(), Some("Verify the build"));
+    assert!(app.display_messages.iter().any(|message| {
+        message.role == "todos" && message.content.contains("Verify the build")
+    }));
+
+    app.session.custom_title = Some("My session".into());
+    assert_eq!(
+        app.info_widget_data().session_title.as_deref(),
+        Some("My session")
+    );
+
+    crate::todo::save_todos(&session_id, &[]).unwrap();
+    app.refresh_after_todo_write(&session_id);
+    assert!(app.info_widget_data().todos.is_empty());
+}
+
+#[test]
 fn refresh_todo_card_updates_content_when_todos_change() {
     let _env_lock = crate::storage::lock_test_env();
     let mut app = create_test_app();

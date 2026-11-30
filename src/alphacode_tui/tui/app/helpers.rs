@@ -31,12 +31,7 @@ static GIT_INFO_CACHE: Mutex<Option<GitInfoCacheEntry>> = Mutex::new(None);
 /// assessments (closed feedback loop etc.). Module-level so the app can force a
 /// refresh the moment it persists a todo write locally, instead of showing
 /// the previous list until the TTL lapses.
-type TodosCacheEntry = (
-    std::time::Instant,
-    Vec<TodoItem>,
-    Vec<crate::todo::TodoGoal>,
-    bool,
-);
+type TodosCacheEntry = (std::time::Instant, SessionTodoSnapshot, bool);
 type TodosCache = std::collections::HashMap<String, TodosCacheEntry>;
 static TODOS_CACHE: std::sync::LazyLock<Mutex<TodosCache>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
@@ -81,27 +76,35 @@ pub(crate) fn invalidate_git_info_cache() {
     }
 }
 
-/// Force the todos widget cache to refetch the given session on its next read.
-///
-/// Call this right after the app persists a local todo write so the info widget
-/// reflects the new list immediately rather than after the 1s TTL.
-pub(crate) fn invalidate_todos_cache(session_id: &str) {
-    if let Ok(mut cache) = TODOS_CACHE.lock()
-        && let Some((ts, _todos, _goals, refreshing)) = cache.get_mut(session_id)
-    {
-        *ts = backdated_now(Duration::from_secs(3600));
-        *refreshing = false;
+#[derive(Clone, Default)]
+pub(super) struct SessionTodoSnapshot {
+    pub(super) todos: Vec<TodoItem>,
+    pub(super) goals: Vec<crate::todo::TodoGoal>,
+    pub(super) title: Option<String>,
+}
+
+impl SessionTodoSnapshot {
+    fn load(session_id: &str) -> anyhow::Result<Self> {
+        let todos = crate::todo::load_todos(session_id)?;
+        let goals = crate::todo::load_goals(session_id)?;
+        let plan = crate::todo::load_plan(session_id)?;
+        let title = crate::todo::derive_session_title(&todos, &plan);
+        Ok(Self {
+            todos,
+            goals,
+            title,
+        })
     }
 }
 
-/// Refresh immediately when the local bus reports a completed todo write.
+/// Refresh immediately when the client observes a completed todo write.
 pub(crate) fn refresh_todos_cache_now(session_id: &str) {
-    let todos = crate::todo::load_todos(session_id).unwrap_or_default();
-    let goals = crate::todo::load_goals(session_id).unwrap_or_default();
-    if let Ok(mut cache) = TODOS_CACHE.lock() {
+    if let Ok(mut cache) = TODOS_CACHE.lock()
+        && let Ok(snapshot) = SessionTodoSnapshot::load(session_id)
+    {
         cache.insert(
             session_id.to_string(),
-            (std::time::Instant::now(), todos, goals, false),
+            (std::time::Instant::now(), snapshot, false),
         );
     }
 }
@@ -1008,64 +1011,52 @@ pub(super) fn gather_git_info() -> Option<GitInfo> {
     None
 }
 
-/// Fetch a session's todos plus its goal-level assessments through the same
-/// stale-while-revalidate cache, so the info widget can render goal metadata
-/// (closed feedback loop and objectives) without extra disk reads per frame.
-pub(super) fn gather_todos_and_goals_for_session(
-    session_id: Option<&str>,
-) -> (Vec<TodoItem>, Vec<crate::todo::TodoGoal>) {
+/// Load the current session's todo and title data through the same cache.
+pub(super) fn gather_session_todo_snapshot(session_id: Option<&str>) -> SessionTodoSnapshot {
     use std::time::Instant;
 
     const TTL: Duration = Duration::from_secs(1);
 
     let Some(session_id) = session_id else {
-        return (Vec::new(), Vec::new());
+        return SessionTodoSnapshot::default();
     };
 
-    fn fetch(session_id: &str) -> (Vec<TodoItem>, Vec<crate::todo::TodoGoal>) {
-        (
-            crate::todo::load_todos(session_id).unwrap_or_default(),
-            crate::todo::load_goals(session_id).unwrap_or_default(),
-        )
-    }
-
     if let Ok(mut cache) = TODOS_CACHE.lock() {
-        if let Some((ts, todos, goals, refreshing)) = cache.get_mut(session_id) {
-            if ts.elapsed() < TTL {
-                return (todos.clone(), goals.clone());
+        if let Some((ts, snapshot, refreshing)) = cache.get_mut(session_id) {
+            if ts.elapsed() < TTL || *refreshing {
+                return snapshot.clone();
             }
-            if *refreshing {
-                return (todos.clone(), goals.clone());
-            }
-            let stale = (todos.clone(), goals.clone());
+            let stale = snapshot.clone();
             *refreshing = true;
             let refresh_generation = *ts;
             let session_id = session_id.to_string();
             std::thread::spawn(move || {
-                let (todos, goals) = fetch(&session_id);
+                let refreshed = SessionTodoSnapshot::load(&session_id);
                 if let Ok(mut cache) = TODOS_CACHE.lock()
-                    && cache
-                        .get(&session_id)
-                        .is_some_and(|(ts, _, _, refreshing)| {
-                            *ts == refresh_generation && *refreshing
-                        })
+                    && let Some((ts, snapshot, refreshing)) = cache.get_mut(&session_id)
+                    && *ts == refresh_generation
+                    && *refreshing
                 {
-                    cache.insert(session_id, (Instant::now(), todos, goals, false));
+                    if let Ok(refreshed) = refreshed {
+                        *snapshot = refreshed;
+                    }
+                    *ts = Instant::now();
+                    *refreshing = false;
                 }
             });
             return stale;
         }
 
-        // Seed the first frame synchronously: an asynchronous first read can
-        // finish after the last redraw of a restored, deeply idle session.
-        let (todos, goals) = fetch(session_id);
+        // Seed the first frame so a restored idle session shows its snapshot
+        // even if there is no subsequent render after a background read.
+        let snapshot = SessionTodoSnapshot::load(session_id).unwrap_or_default();
         cache.insert(
             session_id.to_string(),
-            (Instant::now(), todos.clone(), goals.clone(), false),
+            (Instant::now(), snapshot.clone(), false),
         );
-        return (todos, goals);
+        return snapshot;
     }
-    (Vec::new(), Vec::new())
+    SessionTodoSnapshot::default()
 }
 
 /// The user's active goal for a session, resolved for the Session card.
