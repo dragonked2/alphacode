@@ -237,6 +237,8 @@ export default function App() {
   const [terminalVisited, setTerminalVisited] = useState(false);
   const [filesVisited, setFilesVisited] = useState(false);
   const [workspaceError, setWorkspaceError] = useState('');
+  const [newChatError, setNewChatError] = useState('');
+  const newChatPending = useRef(false);
   const workspaceSwitchPending = useRef(false);
   const fileDirty = useRef(false);
   const setFileDirty = useCallback((dirty: boolean) => { fileDirty.current = dirty; }, []);
@@ -746,13 +748,24 @@ export default function App() {
 
   const handleNewChat = useCallback(
     async (targetWorkspaceDir?: string) => {
+      if (newChatPending.current) return;
+      newChatPending.current = true;
+      setNewChatError('');
       const explicitDir = targetWorkspaceDir?.trim();
-      if (explicitDir && !await handleSelectWorkspace(explicitDir)) return;
+      let dirToUse: string | undefined;
+      try {
+        if (explicitDir && !await handleSelectWorkspace(explicitDir)) return;
+        dirToUse = await bridge.newChat(bridge.getActiveWorkingDir() || workingDir || undefined);
+      } catch (error) {
+        setNewChatError(error instanceof Error ? error.message : String(error));
+        return;
+      } finally {
+        newChatPending.current = false;
+      }
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       userInteractedRef.current = true;
       setLoadingChatId(null);
-      const dirToUse = bridge.getActiveWorkingDir() || workingDir || undefined;
       ownedSessionIdRef.current = '';
       setIsStreaming(false);
       streamingMsgIdRef.current = null;
@@ -760,7 +773,6 @@ export default function App() {
       setChats(prev => [chat, ...prev.filter(c => c.id !== '__companion__')]);
       setActiveChatId('__companion__');
       activeChatIdRef.current = '__companion__';
-      bridge.newChat(dirToUse).catch(() => {});
     },
     [createChat, workingDir, handleSelectWorkspace, setActiveTab, setSidebarOpen],
   );
@@ -990,6 +1002,13 @@ export default function App() {
         activeProvider={modelInfo.provider}
         providers={providers}
       />
+
+      {newChatError && (
+        <div className="ac-inline-error">
+          <span role="alert">{newChatError}</span>
+          <button type="button" onClick={() => setNewChatError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
+        </div>
+      )}
 
       {workspaceError && !settingsOpen && (
         <div className="ac-inline-error">

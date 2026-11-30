@@ -1410,33 +1410,26 @@ class BridgeService {
     }
   }
 
-  async newChat(workingDir?: string): Promise<void> {
+  async newChat(workingDir?: string) {
     const normalizedDir = workingDir?.trim() || undefined;
-    if (normalizedDir) {
-      this.activeWorkingDir = normalizedDir;
-    }
+    const result = await this.request<{ working_dir?: string | null }>({
+      action: 'new_chat',
+      working_dir: normalizedDir,
+    });
+    if (result.working_dir) this.setActiveWorkingDir(result.working_dir);
     this.activeSessionId = '__companion__';
     this.submittedPromptId = undefined;
+    this.publishInputRequest(null);
     this.resetWorkflow();
     this.currentOwnedSessionId = '';
+    this.minValidStatusSeq = this.statusSeq;
     this.activeAssistantMsgId = null;
     this.lastAssistantSignature = '';
     this.lastAssistantStreaming = false;
-    this.minValidStatusSeq = this.statusSeq;
     this.isBusy = false;
-
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      await this.request({ action: 'new_chat', working_dir: normalizedDir });
-      this.activeSessionId = '__companion__';
-      this.currentOwnedSessionId = '';
-      this.minValidStatusSeq = this.statusSeq;
-      this.activeAssistantMsgId = null;
-      this.lastAssistantSignature = '';
-      this.lastAssistantStreaming = false;
-      this.isBusy = false;
-      this.pollStatus();
-      this.fetchCapabilities('__companion__');
-    }
+    this.pollStatus();
+    this.fetchCapabilities('__companion__');
+    return result.working_dir || undefined;
   }
 
   private parseTranscriptPayload(

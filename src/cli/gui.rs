@@ -843,16 +843,22 @@ impl Bridge {
                     .is_none_or(|prev| !db::workspace_paths_equal(prev, &clean));
                 owned.working_dir = Some(clean.clone());
                 if changed && owned.transcript.is_empty() && owned.reply.is_empty() {
-                    owned.session_id = None;
                     reset_idle_connection = true;
                 }
             }
         }
         if reset_idle_connection {
+            self.replace_owned_chat(OwnedChat {
+                working_dir: Some(clean.clone()),
+                ..OwnedChat::default()
+            });
             self.prompt_tx = None;
             self.cancel_tx = None;
             self.control_tx = None;
             self.runtime_for = None;
+            if self.owned_watch.is_some() {
+                self.ensure_owned_chat();
+            }
         }
         json!({
             "ok": true,
@@ -2628,8 +2634,10 @@ impl Bridge {
             working_dir: normalized_dir.clone(),
             ..OwnedChat::default()
         });
-        // Warm the session while the user composes the first message.
-        self.ensure_owned_chat();
+        // Warm the session while a connected desktop user composes.
+        if self.owned_watch.is_some() {
+            self.ensure_owned_chat();
+        }
         self.runtime_for = None;
         Ok(json!({
             "ok": true,
