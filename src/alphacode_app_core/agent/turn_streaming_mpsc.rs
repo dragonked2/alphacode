@@ -2855,6 +2855,86 @@ What would you like to work on today?";
         );
     }
 
+    fn todo_item(id: &str, status: &str) -> crate::alphacode_task_types::TodoItem {
+        crate::alphacode_task_types::TodoItem {
+            id: id.to_string(),
+            content: format!("todo {id}"),
+            status: status.to_string(),
+            priority: "medium".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Rewind must roll the persisted todo state back with the transcript:
+    /// work recorded by rewound-away turns must not survive for auto-poke to
+    /// resurrect, and undo must restore the pre-rewind state exactly.
+    #[tokio::test]
+    async fn rewind_rolls_back_todo_state_and_undo_restores_it() {
+        let _env_lock = crate::storage::lock_test_env();
+        let temp_home = tempfile::tempdir().expect("temporary AlphaCode home");
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+        let _restore_home = RestoreAlphacodeHome(previous_home);
+
+        let provider = Arc::new(GreetingProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut agent = Agent::new(
+            provider.clone(),
+            crate::alphacode_app_core::tool::Registry::empty(),
+        );
+        let session_id = agent.session.id.clone();
+
+        // Turn 1 starts from a single pending todo.
+        crate::todo::save_todos(&session_id, &[todo_item("first", "pending")]).expect("seed todos");
+        let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_once_streaming_mpsc("start", Vec::new(), None, event_tx.clone())
+            .await
+            .expect("first turn");
+
+        // The first turn's work completes "first" and plans "second"; the
+        // second turn runs from that state, then completes "second" and
+        // plans "third".
+        crate::todo::save_todos(
+            &session_id,
+            &[
+                todo_item("first", "completed"),
+                todo_item("second", "pending"),
+            ],
+        )
+        .expect("save turn 1 outcome");
+        agent
+            .run_once_streaming_mpsc("continue", Vec::new(), None, event_tx)
+            .await
+            .expect("second turn");
+        crate::todo::save_todos(
+            &session_id,
+            &[
+                todo_item("first", "completed"),
+                todo_item("second", "completed"),
+                todo_item("third", "pending"),
+            ],
+        )
+        .expect("save turn 2 outcome");
+
+        // Rewind to the very first message: the todo state must return to
+        // what it was when the transcript held one visible message — the
+        // single pending "first" — not keep the later turns' leftovers.
+        agent.rewind_to_message(1).expect("rewind");
+        let rolled_back = crate::todo::load_todos(&session_id).expect("load rolled back");
+        assert_eq!(rolled_back.len(), 1);
+        assert_eq!(rolled_back[0].id, "first");
+        assert_eq!(rolled_back[0].status, "pending");
+
+        // Undo restores the pre-rewind todo state exactly.
+        agent.undo_rewind().expect("undo rewind");
+        let restored = crate::todo::load_todos(&session_id).expect("load restored");
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored[2].id, "third");
+        assert_eq!(restored[2].status, "pending");
+    }
+
     fn tool_call(name: &str, input: serde_json::Value) -> ToolCall {
         ToolCall {
             id: "toolu_test".to_string(),

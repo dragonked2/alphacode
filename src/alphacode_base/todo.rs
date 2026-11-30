@@ -1150,6 +1150,73 @@ pub fn clear_session_todos(session_id: &str) {
     }
 }
 
+/// A point-in-time copy of everything the todo state layer persists for one
+/// session: the todo list, goal assessments, the plan, and the quality-gate
+/// observation log. Lifecycle operations (clear / fork / rewind) move this
+/// state as a unit so the four files can never drift apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionTodoState {
+    pub todos: Vec<TodoItem>,
+    pub goals: Vec<TodoGoal>,
+    pub plan: TodoPlan,
+    pub gate_observations: Vec<GateObservation>,
+}
+
+/// Load the full persisted todo state for a session.
+pub fn load_session_state(session_id: &str) -> Result<SessionTodoState> {
+    Ok(SessionTodoState {
+        todos: load_todos(session_id)?,
+        goals: load_goals(session_id)?,
+        plan: load_plan(session_id)?,
+        gate_observations: load_gate_observations(session_id)?,
+    })
+}
+
+/// Replace a session's persisted todo state with `state`. Components that are
+/// empty in `state` remove the corresponding file, so restoring a snapshot
+/// taken before any state existed returns the session to having no files at
+/// all rather than empty placeholder documents.
+pub fn restore_session_state(session_id: &str, state: &SessionTodoState) -> Result<()> {
+    if state.todos.is_empty() {
+        clear_todos(session_id)?;
+    } else {
+        save_todos(session_id, &state.todos)?;
+    }
+    if state.goals.is_empty() {
+        clear_goals(session_id)?;
+    } else {
+        save_goals(session_id, &state.goals)?;
+    }
+    if state.plan == TodoPlan::default() {
+        clear_plan(session_id)?;
+    } else {
+        save_plan(session_id, &state.plan)?;
+    }
+    if state.gate_observations.is_empty() {
+        clear_gate_observations(session_id)?;
+    } else {
+        save_gate_observations(session_id, &state.gate_observations)?;
+    }
+    Ok(())
+}
+
+/// Remove every persisted todo-state file for a session (todos, goals, plan,
+/// gate observations). This is the shared clear behind every session-reset
+/// path — server `/clear`, local TUI `/clear`, agent reset — so a cleared
+/// session always resumes empty no matter which surface cleared it.
+pub fn clear_session_state(session_id: &str) -> Result<()> {
+    clear_session_todos_checked(session_id)
+}
+
+/// Copy the full persisted todo state from one session to another, replacing
+/// whatever the destination had. This is the shared fork/transfer helper:
+/// split, clone, transfer, and overnight forks all inherit the same state
+/// with the same semantics.
+pub fn copy_session_state(source_session_id: &str, target_session_id: &str) -> Result<()> {
+    let state = load_session_state(source_session_id)?;
+    restore_session_state(target_session_id, &state)
+}
+
 fn clear_todos(session_id: &str) -> Result<()> {
     remove_if_present(&todo_path(session_id)?)
 }
@@ -1377,6 +1444,99 @@ mod tests {
         // Clearing an absent log is not an error, since the digest path clears
         // unconditionally.
         clear_gate_observations(session).expect("clear again");
+
+        match previous_home {
+            Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
+    }
+
+    fn sample_todo(id: &str, status: &str) -> TodoItem {
+        TodoItem {
+            content: format!("todo {id}"),
+            status: status.to_string(),
+            priority: "medium".to_string(),
+            id: id.to_string(),
+            ..TodoItem::default()
+        }
+    }
+
+    fn seed_session_state(session: &str) {
+        save_todos(
+            session,
+            &[
+                sample_todo("one", "completed"),
+                sample_todo("two", "pending"),
+            ],
+        )
+        .expect("save todos");
+        save_goals(
+            session,
+            &[TodoGoal {
+                group: Some("core".to_string()),
+                closed_feedback_loop: Some(80),
+                ..TodoGoal::default()
+            }],
+        )
+        .expect("save goals");
+        save_plan(
+            session,
+            &TodoPlan {
+                user_intention: Some("ship the lifecycle fix".to_string()),
+                ..TodoPlan::default()
+            },
+        )
+        .expect("save plan");
+        append_gate_observations(session, &[intent_observation(Some(70))]).expect("append obs");
+    }
+
+    /// The lifecycle helpers move all four state files as a unit: a fork copy
+    /// must carry goals/plan/gate observations (not just the todo list), a
+    /// clear must remove everything so the session resumes empty, and a
+    /// snapshot/restore round-trip must reproduce the state exactly.
+    #[test]
+    fn session_state_copy_clear_and_restore_round_trip() {
+        let _guard = crate::storage::lock_test_env();
+        let previous_home = std::env::var_os("ALPHACODE_HOME");
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", dir.path());
+
+        let source = "lifecycle-source";
+        let target = "lifecycle-target";
+        seed_session_state(source);
+        let expected = load_session_state(source).expect("load source state");
+        assert_eq!(expected.todos.len(), 2);
+        assert_eq!(expected.goals.len(), 1);
+        assert_eq!(expected.gate_observations.len(), 1);
+
+        copy_session_state(source, target).expect("copy state");
+        assert_eq!(
+            load_session_state(target).expect("load copied state"),
+            expected,
+            "fork copy must carry todos, goals, plan, and gate observations"
+        );
+
+        clear_session_state(target).expect("clear state");
+        assert_eq!(
+            load_session_state(target).expect("load cleared state"),
+            SessionTodoState::default(),
+            "a cleared session must resume with no todo state at all"
+        );
+        assert!(!todos_exist(target).expect("todos file check"));
+
+        // Snapshot, wipe, restore: the rewind rollback path.
+        let snapshot = load_session_state(source).expect("snapshot source");
+        clear_session_state(source).expect("clear source");
+        restore_session_state(source, &snapshot).expect("restore snapshot");
+        assert_eq!(
+            load_session_state(source).expect("load restored state"),
+            expected
+        );
+
+        // Restoring an empty snapshot removes files instead of writing
+        // placeholder documents.
+        restore_session_state(source, &SessionTodoState::default()).expect("restore empty");
+        assert!(!todos_exist(source).expect("todos file check after empty restore"));
 
         match previous_home {
             Some(value) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", value),

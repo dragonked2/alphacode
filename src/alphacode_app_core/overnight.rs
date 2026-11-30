@@ -102,10 +102,13 @@ pub fn start_overnight_run(options: OvernightStartOptions) -> Result<OvernightLa
     }
     child.save()?;
 
-    if !options.use_current_session
-        && let Ok(todos) = crate::todo::load_todos(&options.parent_session.id)
-    {
-        let _ = crate::todo::save_todos(&coordinator_session_id, &todos);
+    if !options.use_current_session {
+        // The coordinator inherits the parent's full todo state (todos,
+        // goals, plan, gate observations) via the shared lifecycle helper.
+        // Best effort, like the previous todos-only copy: a failed copy must
+        // not abort the overnight run.
+        let _ =
+            crate::todo::copy_session_state(&options.parent_session.id, &coordinator_session_id);
     }
 
     let manifest = OvernightManifest {

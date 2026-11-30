@@ -312,7 +312,12 @@ pub(super) fn reset_current_session(app: &mut App) {
     let old_session_id = app.session.id.clone();
     app.session.mark_closed();
     let _ = app.session.save();
-    crate::todo::clear_session_todos(&old_session_id);
+    // Use the checked shared lifecycle helper (not the legacy error-swallowing
+    // clear) so a failed wipe is surfaced instead of silently leaving the old
+    // session's plan behind to be resurrected on resume.
+    if let Err(error) = crate::todo::clear_session_state(&old_session_id) {
+        eprintln!("AlphaCode: failed to clear todo state for {old_session_id}: {error:#}");
+    }
     app.clear_provider_messages();
     app.clear_display_messages();
     // A streaming mermaid preview (STREAMING_PREVIEW_DIAGRAM) belongs to the
@@ -670,7 +675,10 @@ fn clone_session_for_review(
     provider_key_override: Option<String>,
 ) -> anyhow::Result<(String, String)> {
     let parent_session_id = current_feedback_target_session_id(app);
-    let mut child = Session::create(Some(parent_session_id), Some(session_title.to_string()));
+    let mut child = Session::create(
+        Some(parent_session_id.clone()),
+        Some(session_title.to_string()),
+    );
     child.replace_messages(app.session.messages.clone());
     child.compaction = app.session.compaction.clone();
     child.working_dir = app.session.working_dir.clone();
@@ -681,6 +689,9 @@ fn clone_session_for_review(
     child.autojudge_enabled = Some(false);
     child.status = crate::session::SessionStatus::Closed;
     child.save()?;
+    // Clone forks inherit the parent's full todo state via the shared
+    // lifecycle helper, like every other fork path.
+    crate::todo::copy_session_state(&parent_session_id, &child.id)?;
     Ok((child.id.clone(), child.display_name().to_string()))
 }
 
@@ -701,6 +712,9 @@ fn clone_session_for_prompt(app: &App) -> anyhow::Result<(String, String)> {
     // continuing (and duplicating) the parent's current turn.
     child.append_fork_notice(&parent_session_id, app.session.display_name());
     child.save()?;
+    // Clone forks inherit the parent's full todo state via the shared
+    // lifecycle helper, like every other fork path.
+    crate::todo::copy_session_state(&parent_session_id, &child.id)?;
     Ok((child.id.clone(), child.display_name().to_string()))
 }
 

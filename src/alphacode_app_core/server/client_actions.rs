@@ -686,6 +686,11 @@ fn clone_split_session(parent_session_id: &str) -> anyhow::Result<(String, Strin
     // continuing (and duplicating) the parent's current turn.
     child.append_fork_notice(parent_session_id, parent.display_name());
     child.save()?;
+    // Forks inherit the parent's full todo state (todos, goals, plan, gate
+    // observations) via the shared lifecycle helper — the same semantics as
+    // transfer and overnight forks. Split forks previously copied nothing,
+    // so the child started with an empty list mid-task.
+    crate::todo::copy_session_state(parent_session_id, &child.id)?;
 
     let name = child.display_name().to_string();
     Ok((child.id.clone(), name))
@@ -708,7 +713,6 @@ fn create_transfer_child_session(
     parent: &Session,
     compaction: Option<crate::session::StoredCompactionState>,
 ) -> anyhow::Result<(String, String)> {
-    let todos = crate::todo::load_todos(parent_session_id).unwrap_or_default();
     let mut child = Session::create(Some(parent_session_id.to_string()), None);
     child.messages.clear();
     child.compaction = compaction;
@@ -725,7 +729,11 @@ fn create_transfer_child_session(
     child.provider_session_id = None;
     child.status = crate::session::SessionStatus::Closed;
     child.save()?;
-    crate::todo::save_todos(&child.id, &todos)?;
+    // Transfer inherits the parent's full todo state (todos, goals, plan,
+    // gate observations) via the shared lifecycle helper — previously only
+    // the bare todo list was copied, losing the gate assessments and the
+    // plan's user intention (and with them the derived session title).
+    crate::todo::copy_session_state(parent_session_id, &child.id)?;
     Ok((child.id.clone(), child.display_name().to_string()))
 }
 

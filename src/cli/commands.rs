@@ -2738,17 +2738,81 @@ async fn wait_for_cold_cache_mcp_tools(registry: &crate::tool::Registry) {
     }
 }
 
+/// Default cap on total turns (the initial turn plus auto-poke follow-ups)
+/// for a headless `alphacode run` when `ALPHACODE_RUN_AUTO_POKE_MAX_TURNS`
+/// is unset. Previously the run loops had no default cap at all and poked
+/// indefinitely while any todo stayed incomplete; the TUI bounds
+/// self-continuation with a no-progress budget, and the run loops now carry
+/// both budgets (see `MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES`).
+const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 25;
+
+/// No-progress budget for headless run auto-poke, mirroring the TUI's
+/// `MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS` (3): stop poking when the incomplete
+/// todo set has not changed across this many consecutive pokes.
+const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 3;
+
+fn parse_run_auto_poke_max_turns(value: Option<&str>) -> Option<usize> {
+    match value {
+        None => Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS),
+        Some(raw) => match raw.trim().parse::<usize>() {
+            // An explicit 0 is the deliberate opt-out: no turn cap (the
+            // previous unbounded behaviour), chosen by the operator.
+            Ok(0) => None,
+            Ok(turns) => Some(turns),
+            Err(_) => Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS),
+        },
+    }
+}
+
 fn run_command_auto_poke_max_turns() -> Option<usize> {
-    std::env::var("ALPHACODE_RUN_AUTO_POKE_MAX_TURNS")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
+    parse_run_auto_poke_max_turns(
+        std::env::var("ALPHACODE_RUN_AUTO_POKE_MAX_TURNS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn run_command_auto_poke_limit_reached(turns_completed: usize, max_turns: Option<usize>) -> bool {
     max_turns
         .map(|max_turns| turns_completed >= max_turns)
         .unwrap_or(false)
+}
+
+/// Tracks the incomplete-todo set across consecutive auto-poke follow-ups in
+/// a headless run, mirroring the TUI's no-progress budget.
+#[derive(Debug, Default)]
+struct RunPokeProgressTracker {
+    last_incomplete_ids: Option<Vec<String>>,
+    no_progress_pokes: usize,
+}
+
+impl RunPokeProgressTracker {
+    /// Record a poke issued for `todos`; returns `true` once the incomplete
+    /// set has repeated unchanged across `MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES`
+    /// consecutive pokes, meaning further pokes are futile.
+    fn record_incomplete_poke(&mut self, todos: &[crate::todo::TodoItem]) -> bool {
+        let mut ids: Vec<String> = todos
+            .iter()
+            .filter(|todo| todo.status != "completed" && todo.status != "cancelled")
+            .map(|todo| todo.id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        if self.last_incomplete_ids.as_deref() == Some(ids.as_slice()) {
+            self.no_progress_pokes += 1;
+        } else {
+            self.last_incomplete_ids = Some(ids);
+            self.no_progress_pokes = 0;
+        }
+        self.no_progress_pokes >= MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES
+    }
+
+    /// A non-incomplete follow-up (gate digest, confidence summary) means
+    /// the run has moved to a different phase; the no-progress streak resets.
+    fn reset(&mut self) {
+        self.last_incomplete_ids = None;
+        self.no_progress_pokes = 0;
+    }
 }
 
 const RUN_TODO_CONFIDENCE_THRESHOLD: u8 = 90;
@@ -2900,6 +2964,7 @@ async fn run_single_message_command_plain_with_auto_poke(
 ) -> Result<()> {
     let mut next_message = message.to_string();
     let max_turns = run_command_auto_poke_max_turns();
+    let mut poke_progress = RunPokeProgressTracker::default();
     let mut turns_completed = 0usize;
     let mut confidence_spike_challenged = false;
     let mut gate_digest_delivered = false;
@@ -2912,11 +2977,15 @@ async fn run_single_message_command_plain_with_auto_poke(
         let todos = run_todos(agent.session_id());
         let gate_digest =
             take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
-        match build_run_auto_poke_follow_up_from_todos(
+        let follow_up = build_run_auto_poke_follow_up_from_todos(
             &todos,
             confidence_spike_challenged,
             gate_digest,
-        ) {
+        );
+        if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
+            poke_progress.reset();
+        }
+        match follow_up {
             Some(RunAutoPokeFollowUp::GateDigest { message }) => {
                 if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
                     if let Some(max_turns) = max_turns {
@@ -2954,6 +3023,13 @@ async fn run_single_message_command_plain_with_auto_poke(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
+                if poke_progress.record_incomplete_poke(&todos) {
+                    eprintln!(
+                        "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes; {} todo(s) are still unfinished.",
+                        count
+                    );
+                    break;
+                }
                 if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
                     if let Some(max_turns) = max_turns {
                         eprintln!(
@@ -2981,6 +3057,7 @@ async fn run_single_message_command_capture_with_auto_poke(
 ) -> Result<String> {
     let mut next_message = message.to_string();
     let max_turns = run_command_auto_poke_max_turns();
+    let mut poke_progress = RunPokeProgressTracker::default();
     let mut outputs = Vec::new();
     let mut turns_completed = 0usize;
     let mut confidence_spike_challenged = false;
@@ -2994,11 +3071,15 @@ async fn run_single_message_command_capture_with_auto_poke(
         let todos = run_todos(agent.session_id());
         let gate_digest =
             take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
-        match build_run_auto_poke_follow_up_from_todos(
+        let follow_up = build_run_auto_poke_follow_up_from_todos(
             &todos,
             confidence_spike_challenged,
             gate_digest,
-        ) {
+        );
+        if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
+            poke_progress.reset();
+        }
+        match follow_up {
             Some(RunAutoPokeFollowUp::GateDigest { message }) => {
                 if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
                     if let Some(max_turns) = max_turns {
@@ -3033,6 +3114,13 @@ async fn run_single_message_command_capture_with_auto_poke(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
+                if poke_progress.record_incomplete_poke(&todos) {
+                    outputs.push(format!(
+                        "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes; {} todo(s) are still unfinished.",
+                        count
+                    ));
+                    break;
+                }
                 if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
                     if let Some(max_turns) = max_turns {
                         outputs.push(format!(
@@ -3083,6 +3171,7 @@ async fn run_single_message_command_ndjson(
     )?;
 
     let max_turns = run_command_auto_poke_max_turns();
+    let mut poke_progress = RunPokeProgressTracker::default();
     let mut next_message = message.to_string();
     let mut result: Result<()> = Ok(());
     let mut turns_completed = 0usize;
@@ -3130,11 +3219,15 @@ async fn run_single_message_command_ndjson(
         let todos = run_todos(&session_id);
         let gate_digest =
             take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
-        match build_run_auto_poke_follow_up_from_todos(
+        let follow_up = build_run_auto_poke_follow_up_from_todos(
             &todos,
             confidence_spike_challenged,
             gate_digest,
-        ) {
+        );
+        if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
+            poke_progress.reset();
+        }
+        match follow_up {
             Some(RunAutoPokeFollowUp::GateDigest { message }) => {
                 if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
                     if let Some(max_turns) = max_turns {
@@ -3185,6 +3278,18 @@ async fn run_single_message_command_ndjson(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
+                if poke_progress.record_incomplete_poke(&todos) {
+                    write_json_line(
+                        &mut stdout,
+                        &serde_json::json!({
+                            "type": "auto_poke_stopped",
+                            "session_id": session_id,
+                            "incomplete_todos": count,
+                            "reason": "no_progress",
+                        }),
+                    )?;
+                    break;
+                }
                 if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
                     if let Some(max_turns) = max_turns {
                         write_json_line(
@@ -3594,5 +3699,79 @@ fn filter_cli_model_routes_for_choice(
         routes.to_vec()
     } else {
         filtered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todo(id: &str, status: &str) -> crate::todo::TodoItem {
+        crate::todo::TodoItem {
+            id: id.to_string(),
+            content: format!("todo {id}"),
+            status: status.to_string(),
+            priority: "medium".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The headless run auto-poke budget must be finite by default: an unset
+    /// env var used to mean "poke forever" while any todo stayed incomplete.
+    #[test]
+    fn run_auto_poke_default_budget_is_finite() {
+        assert_eq!(
+            parse_run_auto_poke_max_turns(None),
+            Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS)
+        );
+        assert!(parse_run_auto_poke_max_turns(None).is_some());
+        // Unparseable values fall back to the finite default, not to
+        // unbounded.
+        assert_eq!(
+            parse_run_auto_poke_max_turns(Some("not-a-number")),
+            Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS)
+        );
+    }
+
+    #[test]
+    fn run_auto_poke_env_override_wins() {
+        assert_eq!(parse_run_auto_poke_max_turns(Some("7")), Some(7));
+        assert_eq!(parse_run_auto_poke_max_turns(Some(" 12 ")), Some(12));
+        // An explicit 0 is the deliberate opt-out: no turn cap.
+        assert_eq!(parse_run_auto_poke_max_turns(Some("0")), None);
+    }
+
+    #[test]
+    fn run_auto_poke_limit_reached_only_with_a_cap() {
+        assert!(!run_command_auto_poke_limit_reached(100, None));
+        assert!(!run_command_auto_poke_limit_reached(3, Some(25)));
+        assert!(run_command_auto_poke_limit_reached(25, Some(25)));
+    }
+
+    /// The no-progress tracker stops a run whose incomplete set never
+    /// changes, and resets as soon as the set moves.
+    #[test]
+    fn run_poke_progress_tracker_stops_on_unchanged_incomplete_set() {
+        let stuck = vec![todo("a", "pending"), todo("b", "in_progress")];
+        let mut tracker = RunPokeProgressTracker::default();
+        for _ in 0..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
+            assert!(!tracker.record_incomplete_poke(&stuck));
+        }
+        assert!(tracker.record_incomplete_poke(&stuck));
+
+        // A changed set (one item completed) resets the streak.
+        let progressed = vec![todo("a", "completed"), todo("b", "in_progress")];
+        assert!(!tracker.record_incomplete_poke(&progressed));
+
+        // Completed/cancelled items are not part of the tracked set.
+        let mut tracker = RunPokeProgressTracker::default();
+        let with_done = vec![
+            todo("a", "pending"),
+            todo("x", "completed"),
+            todo("y", "cancelled"),
+        ];
+        let without_done = vec![todo("a", "pending")];
+        assert!(!tracker.record_incomplete_poke(&with_done));
+        assert!(!tracker.record_incomplete_poke(&without_done));
     }
 }
