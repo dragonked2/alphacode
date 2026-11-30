@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(limiter.max_failures, MAX_PAIRING_FAILURES);
         assert_eq!(limiter.lockout, PAIRING_LOCKOUT);
         assert!(
-            MAX_PAIRING_FAILURES >= 3,
+            limiter.max_failures >= 3,
             "lockout must not be trivially far away"
         );
     }

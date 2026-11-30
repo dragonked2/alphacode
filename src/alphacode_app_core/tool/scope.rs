@@ -967,10 +967,11 @@ fn dynamic_shell_target_message(tool: &str) -> String {
 fn cache_decision(session_id: &str, target: String, decision: ScopeDecision) {
     let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
     if let Some(state) = scopes.get_mut(session_id) {
-        if state.decisions.len() >= MAX_CACHED_DECISIONS && !state.decisions.contains_key(&target) {
-            if let Some(victim) = state.decisions.keys().next().cloned() {
-                state.decisions.remove(&victim);
-            }
+        if state.decisions.len() >= MAX_CACHED_DECISIONS
+            && !state.decisions.contains_key(&target)
+            && let Some(victim) = state.decisions.keys().next().cloned()
+        {
+            state.decisions.remove(&victim);
         }
         state.decisions.insert(target, decision);
     }

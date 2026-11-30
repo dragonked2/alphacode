@@ -31,21 +31,17 @@ pub(super) fn ensure_task_dir(dir: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        match std::fs::DirBuilder::new()
+        if let Err(error) = std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
         {
-            Ok(()) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                tracing::warn!(
-                    "Failed to create background task dir {}: {}",
-                    dir.display(),
-                    error
-                );
-                return;
-            }
+            tracing::warn!(
+                "Failed to create background task dir {}: {}",
+                dir.display(),
+                error
+            );
+            return;
         }
         if let Err(error) = crate::alphacode_core::fs::set_directory_permissions_owner_only(dir) {
             tracing::warn!(
