@@ -97,6 +97,7 @@ impl Agent {
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
         let mut announced_tool_continuations = 0u32;
+        let mut deferred_work_continuations = 0u32;
         let mut security_report_corrections = 0u32;
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
@@ -336,7 +337,11 @@ impl Agent {
                         }
                         continue;
                     }
-                    return Err(e);
+                    // Match the streaming loop: explain the final provider
+                    // error instead of returning the raw payload.
+                    return Err(super::response_recovery::annotate_final_turn_error(
+                        e, &err_text,
+                    ));
                 }
             };
 
@@ -536,7 +541,11 @@ impl Agent {
                             store_reasoning_content,
                         );
                         self.persist_session_best_effort("failed provider stream");
-                        return Err(e);
+                        let err_text =
+                            super::response_recovery::provider_error_text_for_recovery(&e);
+                        return Err(super::response_recovery::annotate_final_turn_error(
+                            e, &err_text,
+                        ));
                     }
                 };
 
@@ -1008,7 +1017,15 @@ impl Agent {
                             store_reasoning_content,
                         );
                         self.persist_session_best_effort("failed provider stream");
-                        return Err(StreamError::new(message, retry_after_secs).into());
+                        let stream_error: anyhow::Error =
+                            StreamError::new(message, retry_after_secs).into();
+                        let err_text = super::response_recovery::provider_error_text_for_recovery(
+                            &stream_error,
+                        );
+                        return Err(super::response_recovery::annotate_final_turn_error(
+                            stream_error,
+                            &err_text,
+                        ));
                     }
                 }
             }
@@ -1231,6 +1248,15 @@ impl Agent {
                 )? {
                     continue;
                 }
+                // A provider that reports stop_reason "tool_use" but delivers
+                // no parseable call has stranded the turn the same way; the
+                // streaming loop already rescues this — keep the loops in step.
+                if self.maybe_continue_stranded_tool_use(
+                    stop_reason.as_deref(),
+                    &mut incomplete_continuations,
+                )? {
+                    continue;
+                }
                 // A reply that says "Let me run X" and then stops has told the
                 // user what it is about to do and done nothing. The turn is
                 // over, so no tool can arrive later; ask for the call it
@@ -1240,6 +1266,19 @@ impl Agent {
                     && self.maybe_continue_announced_tool_call(
                         &text_content,
                         &mut announced_tool_continuations,
+                    )?
+                {
+                    continue;
+                }
+                // A reply that reports its own work as partial or deferred
+                // ("Status: PARTIAL", "next steps (not done): ...") and then
+                // stops has not finished the task; push it to continue
+                // instead of ending the turn at a checkpoint.
+                if !visible_text_is_empty
+                    && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && self.maybe_continue_deferred_work(
+                        &text_content,
+                        &mut deferred_work_continuations,
                     )?
                 {
                     continue;
@@ -1269,7 +1308,27 @@ impl Agent {
                     }
                     if text_content.trim().is_empty() {
                         text_content = format!("[provider guardrail] {}", notice);
+                    } else {
+                        // Non-empty text on a guardrail stop previously
+                        // swallowed the notice outside print mode; attach it
+                        // so server/TUI callers see why the turn ended.
+                        text_content =
+                            format!("{}\n\n[provider guardrail] {}", text_content, notice);
                     }
+                }
+                // Every continuation above declined: if the reply itself
+                // describes unfinished work, the budget ran out — say so in
+                // the returned text instead of ending silently.
+                if !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && let Some(notice) = Self::work_remaining_notice(&text_content)
+                {
+                    logging::warn(
+                        "Turn ended with work the reply described as unfinished; continuation budget exhausted",
+                    );
+                    if print_output {
+                        println!("\n[turn ended] {}", notice);
+                    }
+                    text_content = format!("{}\n\n[turn ended] {}", text_content, notice);
                 }
                 logging::info("Turn complete - no tool calls, returning");
                 if print_output {

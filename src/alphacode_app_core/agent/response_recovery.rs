@@ -765,6 +765,72 @@ impl Agent {
         Ok(true)
     }
 
+    /// Whether the visible reply reports the task as unfinished and defers
+    /// the rest (a checkpoint summary) instead of completing it. The marker
+    /// list lives in `crate::todo::text_defers_remaining_work` so the TUI
+    /// auto-poke decision applies the exact same test at turn end.
+    pub(crate) fn visible_text_defers_remaining_work(text: &str) -> bool {
+        crate::todo::text_defers_remaining_work(text)
+    }
+
+    /// Ask the model to keep working when its reply reports partial or
+    /// deferred work and then stops. Same shape as
+    /// [`Self::maybe_continue_announced_tool_call`], but triggered by the
+    /// reply's own status/next-steps content rather than an announced tool
+    /// call: a model that works in prose chunks and summarizes each chunk
+    /// ("Status: PARTIAL — ... Next steps (not done): ...") otherwise ends
+    /// every turn at a checkpoint and waits for the user to say "continue".
+    pub(crate) fn maybe_continue_deferred_work(
+        &mut self,
+        visible_text: &str,
+        attempts: &mut u32,
+    ) -> Result<bool> {
+        if !Self::visible_text_defers_remaining_work(visible_text) {
+            return Ok(false);
+        }
+        if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
+            logging::warn(
+                "Response reported deferred work but the continuation budget is exhausted; ending turn",
+            );
+            return Ok(false);
+        }
+        *attempts += 1;
+        logging::warn(&format!(
+            "Response reported partial or deferred work and stopped; requesting continuation (attempt {}/{})",
+            attempts,
+            Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
+        ));
+        self.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "[System reminder: your last message reports the task as partial or lists steps as not done, and then stopped. The task is not finished. Continue now with the next unfinished step and emit the tool calls for it. Do not end with another checkpoint summary, status report, or an offer to continue — keep working until the task is actually complete or you hit a blocker you cannot resolve yourself.]"
+                    .to_string(),
+                cache_control: None,
+            }],
+        );
+        self.session.save()?;
+        Ok(true)
+    }
+
+    /// User-facing notice for a turn that is ending even though the reply
+    /// itself describes unfinished work (an announced next step or a
+    /// deferral summary) — reached only after every continuation helper has
+    /// declined, which in practice means the continuation budget ran out.
+    /// Returns `None` for ordinary completed replies so a normal turn end
+    /// stays silent.
+    pub(crate) fn work_remaining_notice(visible_text: &str) -> Option<String> {
+        if Self::visible_text_announces_missing_tool_call(visible_text)
+            || Self::visible_text_defers_remaining_work(visible_text)
+        {
+            Some(
+                "The agent ended its turn with work it described as unfinished, after the automatic continuation attempts ran out. Send Continue to resume from this checkpoint."
+                    .to_string(),
+            )
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn is_stranded_tool_use_stop(stop_reason: Option<&str>) -> bool {
         stop_reason
             .map(str::trim)
@@ -1255,6 +1321,49 @@ The cache is now poisoned and serving the payload.",
             assert!(
                 !Agent::visible_text_announces_missing_tool_call(text),
                 "must not append a wasted continuation: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_work_endings_are_detected() {
+        for text in [
+            // The live-session shapes: a chunk summary that reports partial
+            // delivery, names the remaining steps, and waits for the user.
+            "I've laid the foundation (auth transport seam + provider adapter) and the workspace compiles.\n\nNext steps (not done): catalog/login entries, lifecycle mapping, provider factory wiring, tests. These are large and I'll continue in a follow-up if you want.",
+            "Status: PARTIAL — foundation delivered, wiring pending. This can be picked up from this checkpoint.",
+            "The provider compiles. I'm pausing there — the remaining work is the catalog wiring.",
+            "Foundation is in. Let me know if you'd like me to continue with the catalog/login wiring next.",
+            "Two modules are wired in. The factory registration is not yet wired, and the CLI surface still needs to be updated.",
+        ] {
+            assert!(
+                Agent::visible_text_defers_remaining_work(text),
+                "must request continuation of the deferred work: {text:?}"
+            );
+            assert!(
+                Agent::work_remaining_notice(text).is_some(),
+                "must surface a work-remaining notice: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_answers_do_not_trigger_a_deferred_work_continuation() {
+        for text in [
+            "The lab is solved. The victim's browser ran alert(document.cookie).",
+            // A bare closing pleasantry names no deferred work.
+            "Let me know if you want me to keep going?",
+            "All tests pass and the PR is open. Summary of changes is above.",
+            "Done — the catalog, login flow, and factory wiring are all implemented and covered by tests.",
+            "",
+        ] {
+            assert!(
+                !Agent::visible_text_defers_remaining_work(text),
+                "must not append a wasted continuation: {text:?}"
+            );
+            assert!(
+                Agent::work_remaining_notice(text).is_none(),
+                "must not warn about remaining work: {text:?}"
             );
         }
     }

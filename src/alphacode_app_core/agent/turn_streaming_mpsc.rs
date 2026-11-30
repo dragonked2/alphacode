@@ -122,6 +122,7 @@ impl Agent {
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
         let mut announced_tool_continuations = 0u32;
+        let mut deferred_work_continuations = 0u32;
         let mut security_report_corrections = 0u32;
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
@@ -1547,6 +1548,22 @@ impl Agent {
                         {
                             continue;
                         }
+                        // A reply that reports its own work as partial or
+                        // deferred ("Status: PARTIAL", "next steps (not
+                        // done): ...") and then stops has not finished the
+                        // task; push it to continue instead of ending the
+                        // turn at a checkpoint. Same recovery as the
+                        // non-streaming loop.
+                        if saw_message_end
+                            && !text_content.trim().is_empty()
+                            && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && self.maybe_continue_deferred_work(
+                                &text_content,
+                                &mut deferred_work_continuations,
+                            )?
+                        {
+                            continue;
+                        }
                         if let Some(mission) = open_mission
                             && saw_message_end
                             && !text_content.trim().is_empty()
@@ -1577,6 +1594,29 @@ impl Agent {
                             ));
                             let _ = event_tx.send(ServerEvent::ProviderGuardrail {
                                 stop_reason: stop_reason.clone(),
+                                message: notice,
+                            });
+                        }
+                        // Every continuation above declined: if the reply
+                        // itself describes unfinished work, the continuation
+                        // budget ran out — tell the user instead of ending
+                        // silently at the checkpoint.
+                        if saw_message_end
+                            && !self.is_graceful_shutdown()
+                            && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && let Some(notice) = Self::work_remaining_notice(&text_content)
+                        {
+                            logging::warn(
+                                "Turn ended with work the reply described as unfinished; continuation budget exhausted",
+                            );
+                            let _ = event_tx.send(ServerEvent::Notification {
+                                from_session: "agent".to_string(),
+                                from_name: Some("agent".to_string()),
+                                notification_type: NotificationType::Message {
+                                    scope: Some("turn_end".to_string()),
+                                    channel: None,
+                                    tldr: None,
+                                },
                                 message: notice,
                             });
                         }

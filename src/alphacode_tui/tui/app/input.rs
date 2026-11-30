@@ -1935,6 +1935,52 @@ impl App {
         }
         if incomplete.is_empty() {
             if todos.is_empty() {
+                // No registered plan: the only continuation signal left is
+                // the reply itself. A model that never calls the todo tool
+                // otherwise disarms auto-poke at its first turn end and can
+                // never self-resume, so when the reply reports its own work
+                // as partial or deferred, poke from the text instead of
+                // disarming silently.
+                let last_message = self
+                    .display_messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "assistant" || message.role == "user");
+                let defers_work = last_message.is_some_and(|message| {
+                    message.role == "assistant"
+                        && crate::todo::text_defers_remaining_work(&message.content)
+                        && !explicitly_waits_for_user(&message.content)
+                });
+                if defers_work {
+                    if self.auto_poke_incomplete_attempts >= Self::MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS
+                    {
+                        crate::logging::warn(&format!(
+                            "Auto-poke stopped after {} attempts; the agent's last message still described unfinished work.",
+                            self.auto_poke_incomplete_attempts,
+                        ));
+                        self.push_display_message(DisplayMessage::system(format!(
+                            "⚠️ Stopped poking after {} attempts. The agent's last message still described unfinished work. Send Continue to resume.",
+                            self.auto_poke_incomplete_attempts,
+                        )));
+                        self.auto_poke_incomplete_todos = false;
+                        self.auto_poke_incomplete_attempts = 0;
+                        self.auto_poke_last_incomplete_ids.clear();
+                        return false;
+                    }
+                    self.auto_poke_incomplete_attempts += 1;
+                    crate::logging::info(&format!(
+                        "AUTO_POKE_DECISION action=queue_continuation reason=deferred_work_no_todos attempt={}",
+                        self.auto_poke_incomplete_attempts,
+                    ));
+                    self.push_display_message(DisplayMessage::system(
+                        "👉 The agent stopped with work it described as unfinished. We poked it for you. /poke off to stop."
+                            .to_string(),
+                    ));
+                    self.queued_messages
+                        .push(crate::todo::DEFERRED_WORK_CONTINUATION_MESSAGE.to_string());
+                    self.pending_queued_dispatch = true;
+                    return true;
+                }
                 crate::logging::info(
                     "AUTO_POKE_DECISION action=disarm reason=no_todos incomplete=0",
                 );

@@ -45,7 +45,7 @@ use crate::alphacode_app_core::logging;
 use crate::alphacode_app_core::message::{
     ContentBlock, Message, Role, StreamEvent, TOOL_OUTPUT_MISSING_TEXT, ToolCall, ToolDefinition,
 };
-use crate::alphacode_app_core::protocol::{HistoryMessage, ServerEvent};
+use crate::alphacode_app_core::protocol::{HistoryMessage, NotificationType, ServerEvent};
 use crate::alphacode_app_core::provider::{Provider, ProviderRuntimeState};
 use crate::alphacode_app_core::session::{
     GitState, Session, SessionStatus, StoredDisplayRole, StoredMessage,
