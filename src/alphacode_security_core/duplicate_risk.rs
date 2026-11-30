@@ -226,13 +226,27 @@ mod tests {
     #[test]
     fn same_endpoint_different_class_is_discounted_not_collapsed() {
         let candidate = CandidateFinding {
+            title: "Order details endpoint allows viewing other users orders without a rate limit"
+                .into(),
+            endpoint: "/api/orders/999".into(),
+            vuln_class: "rate_limit_bypass".into(),
+        };
+        let risk = duplicate_risk(&candidate, &known());
+        assert!(risk.closest_match.is_some());
+        assert!(risk.multiplier > 0.2, "multiplier {}", risk.multiplier);
+        assert!(risk.multiplier < 1.0, "multiplier {}", risk.multiplier);
+    }
+
+    #[test]
+    fn weak_same_endpoint_match_keeps_full_priority() {
+        let candidate = CandidateFinding {
             title: "Rate limit missing on order details endpoint".into(),
             endpoint: "/api/orders/999".into(),
             vuln_class: "rate_limit_bypass".into(),
         };
         let risk = duplicate_risk(&candidate, &known());
-        assert!(risk.multiplier > 0.2, "multiplier {}", risk.multiplier);
-        assert!(risk.multiplier < 1.0, "multiplier {}", risk.multiplier);
+        assert!(risk.closest_match.is_none());
+        assert_eq!(risk.multiplier, 1.0);
     }
 
     #[test]

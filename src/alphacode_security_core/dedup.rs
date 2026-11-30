@@ -574,9 +574,12 @@ mod tests {
         let a = DedupCandidate::new("f-1", idor_key("resolver::find_invoice"))
             .with_endpoint("/api/v1/invoices/1")
             .with_class(VulnerabilityClass::IdorBola);
-        let b = DedupCandidate::new("f-2", idor_key("resolver::find_invoice"))
-            .with_endpoint("/graphql")
-            .with_class(VulnerabilityClass::IdorBola);
+        let b = DedupCandidate {
+            code_path_shared_confirmed: true,
+            ..DedupCandidate::new("f-2", idor_key("resolver::find_invoice"))
+                .with_endpoint("/graphql")
+                .with_class(VulnerabilityClass::IdorBola)
+        };
 
         assert_eq!(dedup.submit(a), DedupDisposition::Primary);
         assert_eq!(
@@ -666,15 +669,18 @@ mod tests {
                 "app/handlers/Invoice",
             ),
         ));
-        let disposition = dedup.submit(DedupCandidate::new(
-            "f-2",
-            RootCauseKey::new(
-                SecurityInvariant::ObjectOwnership,
-                "TENANT",
-                VulnerableOperation::Read,
-                "App\\Handlers\\Invoice",
-            ),
-        ));
+        let disposition = dedup.submit(DedupCandidate {
+            code_path_shared_confirmed: true,
+            ..DedupCandidate::new(
+                "f-2",
+                RootCauseKey::new(
+                    SecurityInvariant::ObjectOwnership,
+                    "TENANT",
+                    VulnerableOperation::Read,
+                    "App\\Handlers\\Invoice",
+                ),
+            )
+        });
         assert!(
             matches!(disposition, DedupDisposition::Merged { .. }),
             "{disposition:?}"
@@ -736,7 +742,10 @@ mod tests {
     fn every_group_can_explain_itself() {
         let mut dedup = Deduplicator::new();
         dedup.submit(DedupCandidate::new("f-1", idor_key("r")).with_endpoint("/a"));
-        dedup.submit(DedupCandidate::new("f-2", idor_key("r")).with_endpoint("/b"));
+        dedup.submit(DedupCandidate {
+            code_path_shared_confirmed: true,
+            ..DedupCandidate::new("f-2", idor_key("r")).with_endpoint("/b")
+        });
         let explanation = dedup.groups()[0].explain();
         assert!(explanation.contains("2 finding(s)"), "{explanation}");
         assert!(explanation.contains("2 endpoint(s)"), "{explanation}");
@@ -747,7 +756,10 @@ mod tests {
     fn annotations_mark_the_survivor_and_the_merged_findings() {
         let mut dedup = Deduplicator::new();
         dedup.submit(DedupCandidate::new("f-1", idor_key("r")).with_endpoint("/a"));
-        dedup.submit(DedupCandidate::new("f-2", idor_key("r")).with_endpoint("/b"));
+        dedup.submit(DedupCandidate {
+            code_path_shared_confirmed: true,
+            ..DedupCandidate::new("f-2", idor_key("r")).with_endpoint("/b")
+        });
 
         let mut findings = vec![
             Finding::new(

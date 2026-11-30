@@ -72,10 +72,6 @@ adheres to [Semantic Versioning](https://semver.org/).
   already demonstrably works is deprioritized in queue selection and
   in the published hunt queue, whose ordering and per-entry rationales
   now come from the priority engine's `rank`.
-- Attack chains exist: the Chain phase assembles the investigation's
-  verified transitions into chains, validates hand-offs through the
-  chain engine and computes combined severity, published as
-  `attack-chains.json` (the existing `chains.json` shape is unchanged).
 - The hypothesis lifecycle runs in the orchestrator: gap-audit
   hypotheses are mirrored into a persistent set when replanned, fed
   supporting evidence and recorded negatives as task outcomes land,

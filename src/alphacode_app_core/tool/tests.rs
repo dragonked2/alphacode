@@ -2221,6 +2221,11 @@ async fn guarded_hunt_runs_phase_gates_canaries_classification_and_gap_first_rep
     }
     let root = crate::engagement_runtime::hunt_directory(&ctx.session_id).unwrap();
     assert!(root.join("coverage.jsonl").exists());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(root.join("decisions.json")).unwrap())
+            .unwrap(),
+        json!([])
+    );
     assert!(root.join("gaps.md").exists());
     assert!(
         std::fs::read_to_string(root.join("report.md"))

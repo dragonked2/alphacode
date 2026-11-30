@@ -3439,9 +3439,14 @@ mod tests {
     #[tokio::test]
     async fn coverage_dashboard_distinguishes_untested_from_refuted() {
         let orchestrator = BugBountyOrchestrator::new("example.com");
-        orchestrator.initialize().await.unwrap();
         orchestrator.record_subdomain("a.example.com").await;
         orchestrator.record_subdomain("b.example.com").await;
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            for id in ["check_headers", "check_cors"] {
+                tasks.insert(id.into(), task(id, BountyPhase::AttackSurfaceMapping, &[]));
+            }
+        }
 
         // One completed attempt and one partial attempt.
         orchestrator
@@ -3450,8 +3455,8 @@ mod tests {
             .await
             .push(TaskCoverage {
                 target: "a.example.com".to_string(),
-                task_id: "recon_subfinder".to_string(),
-                tool: "subfinder".to_string(),
+                task_id: "check_headers".to_string(),
+                tool: "noop".to_string(),
                 inputs_planned: 1,
                 inputs_attempted: 1,
                 successful_calls: 1,
@@ -3473,12 +3478,12 @@ mod tests {
             .await
             .push(TaskCoverage {
                 target: "b.example.com".to_string(),
-                task_id: "recon_assetfinder".to_string(),
-                tool: "assetfinder".to_string(),
+                task_id: "check_cors".to_string(),
+                tool: "noop".to_string(),
                 inputs_planned: 2,
                 inputs_attempted: 1,
-                successful_calls: 1,
-                in_flight_input_index: Some(1),
+                successful_calls: 0,
+                in_flight_input_index: Some(0),
                 failed_input_indices: Vec::new(),
                 deferred_input_indices: Vec::new(),
                 omitted_observation_lines: 0,
@@ -3498,44 +3503,22 @@ mod tests {
         assert_eq!(dashboard.stats.endpoints_tested, 1);
         assert!(!dashboard.is_exhaustive());
         assert_eq!(dashboard.incomplete_tests.len(), 1);
-        assert_eq!(
-            dashboard.incomplete_tests[0].vuln_class,
-            "recon_assetfinder"
-        );
-        // The completed attempt is refuted, not untested.
-        assert!(
-            dashboard
-                .refuted_classes
-                .contains(&"recon_subfinder".to_string())
-        );
-        assert!(
-            !dashboard
-                .refuted_classes
-                .contains(&"recon_assetfinder".to_string())
-        );
-        assert!(
-            dashboard
-                .untested_classes
-                .contains(&"recon_assetfinder".to_string())
-        );
+        assert_eq!(dashboard.incomplete_tests[0].vuln_class, "cors");
+        assert_eq!(dashboard.refuted_classes, ["security-headers"]);
+        assert_eq!(dashboard.untested_classes, ["cors"]);
     }
-    /// A planned task that never ran must be reported as an untested gap, not
-    /// silently omitted. The universe of classes used to be derived from the
-    /// attempts that happened to run, which made `untested_classes` vacuous by
-    /// construction: work that never executed never entered the universe.
+    /// Every mapped class in the plan remains untested until a test completes.
     #[tokio::test]
-    async fn dashboard_reports_unrun_planned_tasks_as_untested() {
+    async fn dashboard_reports_unrun_planned_classes_as_untested() {
         let orchestrator = BugBountyOrchestrator::new("example.com");
-        orchestrator.initialize().await.unwrap();
-        // Nothing has run: every planned task is a gap.
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            for id in ["inventory", "check_headers", "check_cors_a", "check_cors_b"] {
+                tasks.insert(id.into(), task(id, BountyPhase::AttackSurfaceMapping, &[]));
+            }
+        }
         let dashboard = orchestrator.coverage_dashboard().await;
-        let planned = orchestrator.tasks.read().await.len();
-        assert!(planned > 0, "initialize() must produce a task graph");
-        assert_eq!(
-            dashboard.untested_classes.len(),
-            planned,
-            "every unrun planned task must be an untested gap"
-        );
+        assert_eq!(dashboard.untested_classes, ["cors", "security-headers"]);
         assert!(dashboard.tested_endpoints.is_empty());
         // The task graph, not the attempt log, defines the universe.
         assert!(!dashboard.is_exhaustive());
@@ -3797,8 +3780,9 @@ mod tests {
         assert_eq!(orchestrator.verified_finding_count().await, 0);
         let snapshot = orchestrator.tool_outcomes_snapshot().await;
         let stats = snapshot.get("proof_verification").expect("stats recorded");
-        assert_eq!(stats.executions, 1);
+        assert_eq!(stats.verification_attempts, 1);
         assert_eq!(stats.verification_successes, 0);
+        assert_eq!(stats.executions, 0);
     }
 
     #[tokio::test]
