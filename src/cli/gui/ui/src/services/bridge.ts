@@ -1428,11 +1428,17 @@ class BridgeService {
       working_dir: normalizedDir,
     });
     if (result.working_dir) this.setActiveWorkingDir(result.working_dir);
+    this.resetOwnedChat(true);
+    return result.working_dir || undefined;
+  }
+
+  private resetOwnedChat(selectReplacement: boolean) {
+    this.currentOwnedSessionId = '';
+    if (!selectReplacement) return;
     this.activeSessionId = '__companion__';
     this.submittedPromptId = undefined;
     this.publishInputRequest(null);
     this.resetWorkflow();
-    this.currentOwnedSessionId = '';
     this.minValidStatusSeq = this.statusSeq;
     this.activeAssistantMsgId = null;
     this.lastAssistantSignature = '';
@@ -1440,7 +1446,6 @@ class BridgeService {
     this.isBusy = false;
     this.pollStatus();
     this.fetchCapabilities('__companion__');
-    return result.working_dir || undefined;
   }
 
   private parseTranscriptPayload(
@@ -1503,7 +1508,7 @@ class BridgeService {
 
     const res = await this.request({ action: 'resume_chat', session_id: sessionId });
     if (this.activeSessionId !== sessionId) return;
-    this.currentOwnedSessionId = sessionId;
+    this.updateOwnedSessionId(sessionId);
     this.minValidStatusSeq = this.statusSeq;
     this.activeAssistantMsgId = null;
     this.lastAssistantSignature = '';
@@ -1542,30 +1547,21 @@ class BridgeService {
     return payload;
   }
 
-  renameChat(sessionId: string, title: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.request({ action: 'rename', session_id: sessionId, title })
-        .then(() => {
-          this.pollStatus();
-          this.fetchStoredSessions();
-        })
-        .catch(() => {});
-    }
+  async renameChat(sessionId: string, title: string): Promise<string> {
+    const response = await this.request<{ detail?: { display_title?: string } }>({
+      action: 'rename',
+      session_id: sessionId,
+      title,
+    });
+    this.pollStatus();
+    this.fetchStoredSessions();
+    return response.detail?.display_title || title;
   }
 
-  archiveChat(sessionId: string, saved: boolean, label?: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.request({ action: 'archive', session_id: sessionId, saved, title: label })
-        .then(() => {
-          this.pollStatus();
-          this.fetchStoredSessions();
-        })
-        .catch(() => {});
-    }
-  }
-
-  bookmarkChat(id: string, saved: boolean, label?: string) {
-    this.archiveChat(id, saved, label);
+  async bookmarkChat(sessionId: string, saved: boolean, label?: string): Promise<void> {
+    await this.request({ action: 'archive', session_id: sessionId, saved, title: label });
+    this.pollStatus();
+    this.fetchStoredSessions();
   }
 
   fetchProviders(): Promise<boolean> {
@@ -1691,25 +1687,25 @@ class BridgeService {
     throw new Error('The folder picker did not return a path.');
   }
 
-  async readFile(path: string): Promise<string> {
+  async readFile(path: string, workingDir = this.activeWorkingDir): Promise<string> {
     const res = await this.request<{ content?: string }>({
       action: 'read_file',
       path: path.replace(/\\/g, '/'),
-      working_dir: this.activeWorkingDir || undefined,
+      working_dir: workingDir || undefined,
       session_id: this.activeSessionId,
     });
     return String(res.content ?? '');
   }
 
-  async writeFile(path: string, content: string): Promise<{ path: string; bytes_written: number }> {
-    const res = await this.request<{ path: string; bytes_written: number }>({
+  async writeFile(path: string, content: string, expectedContent: string, workingDir: string): Promise<void> {
+    await this.request({
       action: 'write_file',
       path: path.replace(/\\/g, '/'),
       content,
-      working_dir: this.activeWorkingDir || undefined,
+      expected_content: expectedContent,
+      working_dir: workingDir || undefined,
       session_id: this.activeSessionId,
     });
-    return { path: String(res.path), bytes_written: Number(res.bytes_written ?? 0) };
   }
 
   async createFile(path: string, content = ''): Promise<{ path: string; bytes_written: number }> {
@@ -1992,12 +1988,17 @@ class BridgeService {
     });
   }
 
-  async deleteChat(sessionId: string): Promise<void> {
-    await this.request({
+  async deleteChat(sessionId: string): Promise<{ reset_owned?: boolean; working_dir?: string | null }> {
+    const result = await this.request<{ reset_owned?: boolean; working_dir?: string | null }>({
       action: 'delete_chat',
       session_id: sessionId,
     });
+    if (result.reset_owned) {
+      const selectReplacement = this.activeSessionId === sessionId || this.activeSessionId === '__companion__';
+      this.resetOwnedChat(selectReplacement);
+    }
     this.fetchStoredSessions();
+    return result;
   }
 
   async revealPath(path: string): Promise<void> {
@@ -2165,23 +2166,14 @@ class BridgeService {
   }
 
   async removeWorkspace(workingDir: string): Promise<Record<string, unknown>> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return {};
-    }
     return this.request({ action: 'workspace_remove', working_dir: workingDir });
   }
 
   async pinWorkspace(workingDir: string, pinned: boolean): Promise<Record<string, unknown>> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return {};
-    }
     return this.request({ action: 'workspace_pin', working_dir: workingDir, pinned });
   }
 
   async collapseWorkspace(workingDir: string, collapsed: boolean): Promise<Record<string, unknown>> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return {};
-    }
     return this.request({ action: 'workspace_collapse', working_dir: workingDir, collapsed });
   }
 

@@ -65,9 +65,11 @@ interface CommandPaletteProps {
   onExecuteCommand?: (cmd: string) => void;
   onQuickOpen?: () => void;
   onSessionCommand: (command: '/rewind' | '/compact') => void;
+  onBookmarkChat: (id: string, saved: boolean, label?: string) => void;
+  onRenameChat: (id: string, title: string) => void;
 }
 
-export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen, onSessionCommand }: CommandPaletteProps) {
+export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen, onSessionCommand, onBookmarkChat, onRenameChat }: CommandPaletteProps) {
   const { lang, dir, toggleLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
@@ -203,7 +205,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           const sessionId = bridge.getActiveSessionId();
           const title = arg || window.prompt(isAr ? 'أدخل اسم الإشارة المرجعية:' : 'Enter bookmark label:');
           if (title !== null) {
-            bridge.archiveChat(sessionId, true, title || undefined);
+            onBookmarkChat(sessionId, true, title || undefined);
           }
           onClose();
         },
@@ -218,7 +220,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         category: 'Slash Commands',
         icon: <BookmarkX size={15} className="text-zinc-400" />,
         action: () => {
-          bridge.archiveChat(bridge.getActiveSessionId(), false);
+          onBookmarkChat(bridge.getActiveSessionId(), false);
           onClose();
         },
       },
@@ -235,7 +237,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           const sessionId = bridge.getActiveSessionId();
           const title = arg || window.prompt(isAr ? 'أدخل الاسم الجديد للمحادثة:' : 'Enter new title:');
           if (title && title.trim()) {
-            bridge.renameChat(sessionId, title.trim());
+            onRenameChat(sessionId, title.trim());
           }
           onClose();
         },
@@ -639,6 +641,8 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       onClose,
       onQuickOpen,
       onSessionCommand,
+      onBookmarkChat,
+      onRenameChat,
       openSettingsSection,
       setToolsCatalogOpen,
       setWorkflowOpen,

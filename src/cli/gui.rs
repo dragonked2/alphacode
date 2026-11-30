@@ -202,6 +202,9 @@ struct BridgeRequest {
     /// File contents for `write_file` / `create_file`.
     #[serde(default)]
     content: Option<String>,
+    /// Contents the desktop editor opened before editing an existing file.
+    #[serde(default)]
+    expected_content: Option<String>,
     /// Git operation for `git_action`: "stage" | "unstage" | "discard" | "commit".
     #[serde(default)]
     git_op: Option<String>,
@@ -1175,91 +1178,103 @@ impl Bridge {
 
     async fn delete_stored_chat(&mut self, id: &str) -> Result<Value> {
         let id = id.trim();
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-        {
-            bail!("Invalid session identifier");
+        anyhow::ensure!(is_safe_session_id(id), "Invalid session identifier");
+        let (owned_id, busy) = {
+            let owned = self.owned.lock().unwrap_or_else(|error| error.into_inner());
+            (owned.session_id.clone(), owned.busy)
+        };
+        let targets_owned = id == OWN_CHAT || owned_id.as_deref() == Some(id);
+        if targets_owned {
+            anyhow::ensure!(!busy, "Stop the current turn before deleting this chat");
+        } else {
+            anyhow::ensure!(
+                self.sessions
+                    .get(id)
+                    .is_none_or(|session| session.state == "offline")
+                    && !crate::session::user_session_presence()
+                        .iter()
+                        .any(|presence| presence.session_id == id),
+                "Close this chat in its other AlphaCode window before deleting it"
+            );
         }
-        let owned_id = self
-            .owned
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .session_id
-            .clone();
-        if id == OWN_CHAT || owned_id.as_deref() == Some(id) {
-            let _ = self.submit_new_chat(None).await;
-            if let Some(real_id) = owned_id.as_deref().filter(|sid| *sid != OWN_CHAT) {
-                let real_owned = real_id.to_string();
-                let removed = tokio::task::spawn_blocking(move || -> Result<bool> {
-                    let mut deleted = false;
-                    let s_path = crate::session::session_path(&real_owned)?;
-                    if s_path.exists() {
-                        std::fs::remove_file(&s_path)?;
-                        deleted = true;
-                    }
-                    let j_path = crate::session::session_journal_path(&real_owned)?;
-                    if j_path.exists() {
-                        let _ = std::fs::remove_file(&j_path);
-                    }
-                    if let Ok(db) = db::GuiDb::open_default() {
-                        let _ = db.delete_chat(&real_owned);
-                    }
-                    Ok(deleted)
-                })
-                .await??;
-                self.stored_ids.remove(real_id);
-                self.gui_state.pinned_chats.retain(|c| c != real_id);
-                if self.gui_state.last_session_id.as_deref() == Some(real_id) {
-                    self.gui_state.last_session_id = None;
+
+        // Rotating the daemon session closes and persists the old conversation
+        // before it acknowledges the new ID. Deleting a still-connected
+        // session would let normal disconnect cleanup write it back to disk.
+        let rotated = targets_owned
+            && owned_id.is_some()
+            && self
+                .control_tx
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed());
+        if rotated {
+            self.send_owned_control(OwnedControl::Clear).await?;
+        } else if targets_owned && let Some(owned_id) = owned_id.as_deref() {
+            anyhow::ensure!(
+                !crate::session::user_session_presence()
+                    .iter()
+                    .any(|presence| presence.session_id == owned_id),
+                "The chat connection is still closing. Try again once it closes"
+            );
+        }
+
+        let stored_id = if targets_owned {
+            owned_id.as_deref()
+        } else {
+            Some(id)
+        };
+        let mut removed = false;
+        if let Some(stored_id) = stored_id.filter(|id| *id != OWN_CHAT) {
+            let stored = stored_id.to_owned();
+            removed = tokio::task::spawn_blocking(move || -> Result<bool> {
+                let snapshot = crate::session::session_path(&stored)?;
+                let journal = crate::session::session_journal_path(&stored)?;
+                let remove = |path: &Path| match std::fs::remove_file(path) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error),
+                };
+                let deleted_journal =
+                    remove(&journal).context("Could not delete the chat journal")?;
+                let deleted_snapshot =
+                    remove(&snapshot).context("Could not delete the chat history")?;
+                if let Ok(db) = db::GuiDb::open_default() {
+                    let _ = db.delete_chat(&stored);
                 }
-                let _ = save_gui_state(&self.gui_state);
-                crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
-                return Ok(json!({
-                    "ok": true,
-                    "action": "delete_chat",
-                    "session_id": id,
-                    "deleted": removed,
-                }));
+                Ok(deleted_snapshot || deleted_journal)
+            })
+            .await??;
+            self.stored_ids.remove(stored_id);
+            self.gui_state
+                .pinned_chats
+                .retain(|pinned| pinned != stored_id);
+            if self.gui_state.last_session_id.as_deref() == Some(stored_id) {
+                self.gui_state.last_session_id = None;
             }
-            return Ok(json!({
-                "ok": true,
-                "action": "delete_chat",
-                "session_id": id,
-                "deleted": true,
-            }));
+            let _ = save_gui_state(&self.gui_state);
+            crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
         }
-        let id_owned = id.to_string();
-        let removed = tokio::task::spawn_blocking(move || -> Result<bool> {
-            let mut deleted = false;
-            let s_path = crate::session::session_path(&id_owned)?;
-            if s_path.exists() {
-                std::fs::remove_file(&s_path)?;
-                deleted = true;
-            }
-            let j_path = crate::session::session_journal_path(&id_owned)?;
-            if j_path.exists() {
-                let _ = std::fs::remove_file(&j_path);
-            }
-            if let Ok(db) = db::GuiDb::open_default() {
-                let _ = db.delete_chat(&id_owned);
-            }
-            Ok(deleted)
-        })
-        .await??;
-        self.stored_ids.remove(id);
-        self.gui_state.pinned_chats.retain(|c| c != id);
-        if self.gui_state.last_session_id.as_deref() == Some(id) {
-            self.gui_state.last_session_id = None;
-        }
-        let _ = save_gui_state(&self.gui_state);
-        crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
+
+        let replacement_dir = if rotated {
+            self.owned
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .working_dir
+                .clone()
+        } else if targets_owned {
+            self.submit_new_chat(None).await?["working_dir"]
+                .as_str()
+                .map(str::to_owned)
+        } else {
+            None
+        };
         Ok(json!({
             "ok": true,
             "action": "delete_chat",
             "session_id": id,
-            "deleted": removed,
+            "deleted": removed || targets_owned,
+            "reset_owned": targets_owned,
+            "working_dir": replacement_dir,
         }))
     }
 
@@ -1590,34 +1605,92 @@ fn resolve_target_in_workspace(workspace: &Path, requested: &str) -> Result<(Pat
     Ok((canonical_dir, resolved))
 }
 
-fn write_file_in_workspace(workspace: &Path, requested: &str, content: &str) -> Result<Value> {
-    if content.len() > MAX_FILE_WRITE_BYTES {
-        bail!(
-            "File content exceeds maximum allowed size of {} bytes",
-            MAX_FILE_WRITE_BYTES
-        );
+fn write_file_in_workspace(
+    workspace: &Path,
+    requested: &str,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<Value> {
+    let limit = if expected.is_some() {
+        MAX_FILE_READ_BYTES
+    } else {
+        MAX_FILE_WRITE_BYTES
+    };
+    if content.len() > limit || expected.is_some_and(|text| text.len() > limit) {
+        bail!("File content exceeds maximum allowed size of {limit} bytes");
     }
     let (canonical_dir, target) = resolve_target_in_workspace(workspace, requested)?;
     if target == canonical_dir || target.is_dir() {
         bail!("Target path is a directory, not a file");
     }
-    if let Some(parent) = target.parent()
-        && !parent.exists()
-    {
-        if !parent.starts_with(&canonical_dir) {
-            bail!("Access denied: parent directory is outside the active workspace");
+    if let Some(expected) = expected {
+        save_workspace_edit(&target, expected.as_bytes(), content.as_bytes())?;
+    } else {
+        if let Some(parent) = target.parent()
+            && !parent.exists()
+        {
+            if !parent.starts_with(&canonical_dir) {
+                bail!("Access denied: parent directory is outside the active workspace");
+            }
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create parent directory: {}", parent.display())
+            })?;
         }
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
+        std::fs::write(&target, content.as_bytes())
+            .with_context(|| format!("Failed to write file: {}", target.display()))?;
     }
-    std::fs::write(&target, content.as_bytes())
-        .with_context(|| format!("Failed to write file: {}", target.display()))?;
     Ok(json!({
         "ok": true,
         "action": "write_file",
         "path": requested.trim(),
         "bytes_written": content.len(),
     }))
+}
+
+/// Compare against the reviewed version on the bridge and publish a complete
+/// replacement. A failed write leaves the existing file in place.
+fn save_workspace_edit(target: &Path, expected: &[u8], content: &[u8]) -> Result<()> {
+    use std::io::{Read, Write};
+
+    const CONFLICT: &str =
+        "This file changed on disk. Copy your edits and reopen the file before saving.";
+    let parent = target.parent().context("File has no parent directory")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Could not prepare a save in {}", parent.display()))?;
+    temporary.write_all(content)?;
+    temporary.as_file().sync_all()?;
+
+    let current = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(CONFLICT)
+            } else {
+                anyhow::Error::new(error).context("Could not open the file for saving")
+            }
+        })?;
+    let metadata = current.metadata()?;
+    let cap = expected.len().max(content.len());
+    if !metadata.is_file() || metadata.len() > cap as u64 {
+        bail!(CONFLICT);
+    }
+    let mut bytes = Vec::new();
+    current.take((cap + 1) as u64).read_to_end(&mut bytes)?;
+    // A response lost after a successful save can be retried safely.
+    if bytes.as_slice() == content {
+        return Ok(());
+    }
+    if bytes.as_slice() != expected {
+        bail!(CONFLICT);
+    }
+    std::fs::set_permissions(temporary.path(), metadata.permissions())?;
+    temporary
+        .persist(target)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Could not replace {}", target.display()))?;
+    Ok(())
 }
 
 fn create_file_in_workspace(workspace: &Path, requested: &str, content: &str) -> Result<Value> {
@@ -3159,8 +3232,9 @@ impl Bridge {
         );
         let path = request.path.clone().unwrap_or_default();
         let content = request.content.clone().unwrap_or_default();
+        let expected = request.expected_content.clone();
         match tokio::task::spawn_blocking(move || {
-            write_file_in_workspace(&workspace, &path, &content)
+            write_file_in_workspace(&workspace, &path, &content, expected.as_deref())
         })
         .await
         {
@@ -5513,6 +5587,9 @@ async fn handle_idle_control(
                         ServerEvent::SessionId { session_id } => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             s.session_id = Some(session_id.clone());
+                            s.title = None;
+                            s.saved = false;
+                            s.client_prompt_id = None;
                             s.reply.clear();
                             s.transcript.clear();
                             s.live_thinking = LiveThinking::default();
@@ -7053,10 +7130,15 @@ mod tests {
         std::fs::write(&secret, "top secret").unwrap();
 
         // Direct parent traversal & nested non-existent ancestor traversal
-        assert!(write_file_in_workspace(&workspace, "../outside/secret.txt", "pwn").is_err());
+        assert!(write_file_in_workspace(&workspace, "../outside/secret.txt", "pwn", None).is_err());
         assert!(
-            write_file_in_workspace(&workspace, "sub/missing/../../../outside/pwn.txt", "pwn")
-                .is_err()
+            write_file_in_workspace(
+                &workspace,
+                "sub/missing/../../../outside/pwn.txt",
+                "pwn",
+                None
+            )
+            .is_err()
         );
         assert!(create_file_in_workspace(&workspace, "../outside/new.txt", "pwn").is_err());
         assert!(create_dir_in_workspace(&workspace, "../outside/evil_dir").is_err());
@@ -7078,7 +7160,7 @@ mod tests {
         assert!(workspace.join("src/main.rs").is_file());
         // Valid write, rename, create_dir, and delete
         let written =
-            write_file_in_workspace(&workspace, "src/main.rs", "fn main() { 1; }\n").unwrap();
+            write_file_in_workspace(&workspace, "src/main.rs", "fn main() { 1; }\n", None).unwrap();
         assert_eq!(written["ok"], true);
         let dir_res = create_dir_in_workspace(&workspace, "nested/dir").unwrap();
         assert_eq!(dir_res["ok"], true);
@@ -7094,10 +7176,33 @@ mod tests {
 
         // Absolute outside path & NUL byte are blocked
         assert!(
-            write_file_in_workspace(&workspace, &secret.to_string_lossy(), "overwrite").is_err()
+            write_file_in_workspace(&workspace, &secret.to_string_lossy(), "overwrite", None)
+                .is_err()
         );
-        assert!(write_file_in_workspace(&workspace, "bad\0name.txt", "x").is_err());
+        assert!(write_file_in_workspace(&workspace, "bad\0name.txt", "x", None).is_err());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "top secret");
+    }
+
+    #[test]
+    fn editor_save_checks_the_reviewed_contents_and_accepts_a_retry() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("note.txt");
+        std::fs::write(&file, "on disk").unwrap();
+        let conflict =
+            write_file_in_workspace(workspace.path(), "note.txt", "my changes", Some("old text"));
+        assert!(
+            conflict
+                .unwrap_err()
+                .to_string()
+                .contains("changed on disk")
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "on disk");
+
+        for _ in 0..2 {
+            write_file_in_workspace(workspace.path(), "note.txt", "my changes", Some("on disk"))
+                .unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "my changes");
     }
 
     #[tokio::test]

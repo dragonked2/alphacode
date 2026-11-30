@@ -243,6 +243,8 @@ export default function App() {
   const [workspaceError, setWorkspaceError] = useState('');
   const [newChatError, setNewChatError] = useState('');
   const newChatPending = useRef(false);
+  const pendingChatDeletes = useRef(new Set<string>());
+  const deletedChatIds = useRef(new Set<string>());
   const workspaceSwitchPending = useRef(false);
   const fileDirty = useRef(false);
   const setFileDirty = useCallback((dirty: boolean) => { fileDirty.current = dirty; }, []);
@@ -489,11 +491,18 @@ export default function App() {
 
     const offSessions = bridge.onSessions((backendSessions: BackendSession[]) => {
       setChats(prev => {
-        const updated = [...prev];
+        const ownedId = ownedSessionIdRef.current;
+        const liveIds = new Set(backendSessions.filter(session => session.state !== 'offline').map(session =>
+          session.id === '__companion__' && ownedId ? ownedId : session.id,
+        ));
+        const updated = prev.map(chat =>
+          chat.isLive && !liveIds.has(chat.id) ? { ...chat, isLive: false } : chat,
+        );
         const indices = new Map(updated.map((chat, index) => [chat.id, index]));
         for (const s of backendSessions) {
           const targetId =
             s.id === '__companion__' && ownedSessionIdRef.current ? ownedSessionIdRef.current : s.id;
+          if (deletedChatIds.current.has(targetId)) continue;
           const idx = indices.get(targetId);
           if (idx !== undefined) {
             const nextDir = s.working_dir || updated[idx].workingDir;
@@ -507,7 +516,7 @@ export default function App() {
                 workingDir: nextDir,
               }),
               preview: s.detail || updated[idx].preview,
-              isLive: !s.saved,
+              isLive: liveIds.has(targetId),
               saved: Boolean(s.saved),
               workingDir: nextDir,
             };
@@ -522,7 +531,7 @@ export default function App() {
               }),
               preview: s.detail || 'Live session',
               timestamp: Date.now(),
-              isLive: !s.saved,
+              isLive: liveIds.has(s.id),
               saved: Boolean(s.saved),
               messages: [],
               workingDir: s.working_dir,
@@ -594,6 +603,7 @@ export default function App() {
         const updated = [...prev];
         const indices = new Map(updated.map((chat, index) => [chat.id, index]));
         for (const s of storedList) {
+          if (deletedChatIds.current.has(s.id)) continue;
           const idx = indices.get(s.id);
           if (idx !== undefined) {
             const nextDir = s.working_dir || updated[idx].workingDir;
@@ -828,40 +838,51 @@ export default function App() {
     [chatError?.id, chats, workingDir, setActiveTab, setSidebarOpen],
   );
 
-  const handleToggleCollapseWorkspace = useCallback((wsPath: string) => {
+  const handleToggleCollapseWorkspace = useCallback(async (wsPath: string) => {
     const key = normalizeWsKey(wsPath);
-    setCollapsedWorkspaces(prev => {
-      const nextCollapsed = !(prev[wsPath] || prev[key]);
-      const next = { ...prev, [wsPath]: nextCollapsed, [key]: nextCollapsed };
-      bridge.collapseWorkspace(wsPath, nextCollapsed).catch(() => {});
-      return next;
-    });
+    const collapsed = !(collapsedWorkspaces[wsPath] || collapsedWorkspaces[key]);
+    setWorkspaceError('');
+    try {
+      await bridge.collapseWorkspace(wsPath, collapsed);
+      setCollapsedWorkspaces(prev => ({ ...prev, [wsPath]: collapsed, [key]: collapsed }));
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : String(error));
+    }
+  }, [collapsedWorkspaces]);
+
+  const handlePinWorkspace = useCallback(async (wsPath: string, pin: boolean) => {
+    const key = normalizeWsKey(wsPath);
+    setWorkspaceError('');
+    try {
+      await bridge.pinWorkspace(wsPath, pin);
+      setPinnedWorkspaces(prev => pin
+        ? [wsPath, ...prev.filter(path => normalizeWsKey(path) !== key)]
+        : prev.filter(path => normalizeWsKey(path) !== key));
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : String(error));
+    }
   }, []);
 
-  const handlePinWorkspace = useCallback((wsPath: string, pin: boolean) => {
+  const handleRemoveWorkspace = useCallback(async (wsPath: string) => {
     const key = normalizeWsKey(wsPath);
-    setPinnedWorkspaces(prev =>
-      pin
-        ? [wsPath, ...prev.filter(w => normalizeWsKey(w) !== key)]
-        : prev.filter(w => normalizeWsKey(w) !== key),
-    );
-    bridge.pinWorkspace(wsPath, pin).catch(() => {});
-  }, []);
-
-  const handleRemoveWorkspace = useCallback(
-    (wsPath: string) => {
-      const key = normalizeWsKey(wsPath);
-      if (normalizeWsKey(workingDir) === key && !allowWorkspaceChange()) return;
-      setSavedWorkspaces(prev => prev.filter(w => normalizeWsKey(w) !== key));
-      setPinnedWorkspaces(prev => prev.filter(w => normalizeWsKey(w) !== key));
-      if (normalizeWsKey(workingDir) === key) {
-        setWorkingDir('');
-        bridge.setActiveWorkingDir('');
-      }
-      bridge.removeWorkspace(wsPath).catch(() => {});
-    },
-    [workingDir, allowWorkspaceChange],
-  );
+    if (workspaceSwitchPending.current) return;
+    if (normalizeWsKey(bridge.getActiveWorkingDir()) === key && !allowWorkspaceChange()) return;
+    workspaceSwitchPending.current = true;
+    setWorkspaceError('');
+    try {
+      await bridge.removeWorkspace(wsPath);
+      setSavedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
+      setPinnedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
+      setCollapsedWorkspaces(prev => Object.fromEntries(
+        Object.entries(prev).filter(([path]) => normalizeWsKey(path) !== key),
+      ));
+      if (normalizeWsKey(bridge.getActiveWorkingDir()) === key) bridge.setActiveWorkingDir('');
+    } catch (error) {
+      setWorkspaceError(error instanceof Error ? error.message : String(error));
+    } finally {
+      workspaceSwitchPending.current = false;
+    }
+  }, [allowWorkspaceChange]);
 
   const handleSend = useCallback(
     (content: string, model: string, effort: string) => {
@@ -905,46 +926,67 @@ export default function App() {
     bridge.cancel();
   }, []);
 
-  const handleDeleteChat = useCallback(
-    (id: string) => {
-      userInteractedRef.current = true;
-      if (id === '__companion__') {
-        handleNewChat();
-        return;
-      }
-      setChats(prev => {
-        const next = prev.filter(c => c.id !== id);
-        if (activeChatId === id) {
-          const companion = next.find(c => c.id === '__companion__');
-          if (companion) {
-            setActiveChatId('__companion__');
-            activeChatIdRef.current = '__companion__';
-            bridge.setActiveSessionId('__companion__');
-          } else {
-            const fresh = createChat(true, '__companion__', 'New Conversation', workingDir || undefined);
-            setActiveChatId('__companion__');
-            activeChatIdRef.current = '__companion__';
-            bridge.newChat(workingDir || undefined).catch(() => {});
-            return [fresh, ...next];
-          }
-        }
-        return next;
-      });
-      setPinnedChats(prev => {
-        if (!prev.includes(id)) return prev;
-        const next = prev.filter(item => item !== id);
-        pinnedChatsRef.current = next;
-        bridge.saveGuiState({ pinned_chats: next }).catch(() => {});
-        return next;
-      });
-      bridge.deleteChat(id).catch(() => {});
-    },
-    [activeChatId, createChat, handleNewChat, workingDir],
-  );
+  const handleDeleteChat = useCallback(async (id: string) => {
+    const chat = chats.find(item => item.id === id);
+    if (!chat || pendingChatDeletes.current.has(id)) return;
+    const shouldConfirm = id !== '__companion__' || chat.messages.length > 0;
+    if (shouldConfirm && !window.confirm(isAr
+      ? 'هل تريد حذف هذه المحادثة نهائيًا؟'
+      : 'Permanently delete this conversation?')) return;
 
-  const handleBookmarkChat = useCallback((id: string, saved: boolean) => {
-    setChats(prev => prev.map(c => (c.id === id ? { ...c, saved } : c)));
-    bridge.bookmarkChat(id, saved);
+    userInteractedRef.current = true;
+    pendingChatDeletes.current.add(id);
+    setSessionActionError('');
+    try {
+      const result = await bridge.deleteChat(id);
+      if (id !== '__companion__') deletedChatIds.current.add(id);
+      const previousOwned = ownedSessionIdRef.current;
+      if (result.reset_owned) ownedSessionIdRef.current = '';
+      setPinnedChats(prev => {
+        const next = prev.filter(pinned => pinned !== id);
+        pinnedChatsRef.current = next;
+        return next;
+      });
+
+      const deletingActive = activeChatIdRef.current === id;
+      const remainingOwned = !result.reset_owned && previousOwned && previousOwned !== id
+        && !deletedChatIds.current.has(previousOwned);
+      const replacementId = remainingOwned ? previousOwned : '__companion__';
+      const addDraft = result.reset_owned || (deletingActive && !remainingOwned);
+      const draftDir = result.reset_owned ? result.working_dir || undefined : bridge.getActiveWorkingDir() || undefined;
+      setChats(prev => {
+        const remaining = prev.filter(item => item.id !== id && (!result.reset_owned || item.id !== '__companion__'));
+        if (addDraft && !remaining.some(item => item.id === '__companion__')) {
+          return [createChat(true, '__companion__', undefined, draftDir), ...remaining];
+        }
+        return remaining;
+      });
+
+      if (deletingActive) {
+        activeChatIdRef.current = replacementId;
+        setActiveChatId(replacementId);
+        setChatError(null);
+        setLoadingChatId(null);
+        loadingChatIdRef.current = null;
+        setIsStreaming(false);
+        streamingMsgIdRef.current = null;
+        bridge.setActiveSessionId(replacementId);
+      }
+    } catch (error) {
+      setSessionActionError(error instanceof Error ? error.message : String(error));
+    } finally {
+      pendingChatDeletes.current.delete(id);
+    }
+  }, [chats, createChat, isAr]);
+
+  const handleBookmarkChat = useCallback(async (id: string, saved: boolean, label?: string) => {
+    setSessionActionError('');
+    try {
+      await bridge.bookmarkChat(id, saved, label);
+      setChats(prev => prev.map(chat => (chat.id === id ? { ...chat, saved } : chat)));
+    } catch (error) {
+      setSessionActionError(error instanceof Error ? error.message : String(error));
+    }
   }, []);
 
   const handlePinChat = useCallback((id: string, pinned: boolean) => {
@@ -957,9 +999,14 @@ export default function App() {
     });
   }, []);
 
-  const handleRenameChat = useCallback((id: string, newTitle: string) => {
-    setChats(prev => prev.map(c => (c.id === id ? { ...c, title: newTitle } : c)));
-    bridge.renameChat(id, newTitle);
+  const handleRenameChat = useCallback(async (id: string, newTitle: string) => {
+    setSessionActionError('');
+    try {
+      const title = await bridge.renameChat(id, newTitle);
+      setChats(prev => prev.map(chat => (chat.id === id ? { ...chat, title } : chat)));
+    } catch (error) {
+      setSessionActionError(error instanceof Error ? error.message : String(error));
+    }
   }, []);
 
   const handleRunSessionCommand = useCallback(
@@ -1261,6 +1308,8 @@ export default function App() {
           onNewChat={handleNewChat}
           onQuickOpen={() => setQuickOpen(true)}
           onSessionCommand={handleRunSessionCommand}
+          onBookmarkChat={handleBookmarkChat}
+          onRenameChat={handleRenameChat}
         />
         </Suspense>
       )}

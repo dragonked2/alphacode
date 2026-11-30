@@ -76,6 +76,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   const [showPreview, setShowPreview] = useState(false);
   const listRequest = useRef(0);
   const readRequest = useRef(0);
+  const savePending = useRef(false);
 
   // Inline CRUD prompt bar state
   const [pendingAction, setPendingAction] = useState<ExplorerAction | null>(null);
@@ -140,7 +141,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
     setReadError('');
     setSaveFeedback(null);
     try {
-      const content = await bridge.readFile(normalized);
+      const content = await bridge.readFile(normalized, workingDir);
       if (readRequest.current !== request) return;
       setOriginalContent(content);
       setEditorContent(content);
@@ -149,7 +150,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
     } finally {
       if (readRequest.current === request) setLoadingContent(false);
     }
-  }, []);
+  }, [workingDir]);
 
   const openFile = (filePath: string) => {
     if (selectedFile === filePath && !readError) {
@@ -178,20 +179,16 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
   // Save handler (Ctrl+S or button)
   const handleSaveFile = useCallback(async () => {
-    if (!selectedFile || isSaving || originalContent === null || !isDirty) return;
+    if (!selectedFile || savePending.current || originalContent === null || !isDirty) return;
+    savePending.current = true;
     setIsSaving(true);
     setSaveFeedback(null);
     try {
-      const currentContent = await bridge.readFile(selectedFile);
-      if (currentContent !== originalContent) {
-        throw new Error(isAr ? 'تغيّر الملف على القرص. انسخ تعديلاتك وأعد فتح الملف.' : 'This file changed on disk. Copy your edits and reopen the file before saving.');
-      }
-      if (bridge.getActiveWorkingDir() !== workingDir) return;
       const withoutCrlf = editorContent.replace(/\r\n/g, '\n');
       const contentsToSave = originalContent.includes('\r\n') && !originalContent.replace(/\r\n/g, '').includes('\n')
         ? withoutCrlf.replace(/\n/g, '\r\n')
         : editorContent;
-      await bridge.writeFile(selectedFile, contentsToSave);
+      await bridge.writeFile(selectedFile, contentsToSave, originalContent, workingDir);
       setOriginalContent(contentsToSave);
       setEditorContent(contentsToSave);
       setSaveFeedback({ type: 'ok', msg: isAr ? 'تم الحفظ' : 'Saved' });
@@ -202,9 +199,10 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         msg: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      savePending.current = false;
       setIsSaving(false);
     }
-  }, [selectedFile, editorContent, originalContent, isSaving, isAr, isDirty, workingDir]);
+  }, [selectedFile, editorContent, originalContent, isAr, isDirty, workingDir]);
 
   // Ctrl+S / Cmd+S shortcut while editing
   useEffect(() => {
