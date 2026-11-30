@@ -356,18 +356,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn task_dir_lives_under_the_private_runtime_dir_not_shared_tmp() {
+    fn task_dir_uses_the_platform_runtime_dir() {
         let dir = task_dir();
+        // On macOS, temp_dir() and runtime_dir() can both return the
+        // OS-provided per-user TMPDIR. The Unix mode is tested below.
         assert_eq!(
-            dir.parent(),
-            Some(crate::storage::runtime_dir().as_path()),
-            "background tasks must not use the shared predictable /tmp dir"
-        );
-        assert_eq!(dir.file_name().unwrap(), "alphacode-bg-tasks");
-        assert_ne!(
             dir,
-            std::env::temp_dir().join("alphacode-bg-tasks"),
-            "the old world-traversable shared location must not come back"
+            crate::storage::runtime_dir().join("alphacode-bg-tasks")
         );
     }
 
