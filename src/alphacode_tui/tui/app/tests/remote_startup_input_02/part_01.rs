@@ -1247,10 +1247,13 @@ fn test_ctrl_tab_is_inert_after_queue_mode_removal() {
 }
 
 #[test]
-fn auto_poke_starts_disabled_by_default() {
+fn auto_poke_starts_enabled_by_default() {
     with_temp_alphacode_home(|| {
         let app = create_test_app();
-        assert!(!app.auto_poke_incomplete_todos);
+        assert!(
+            app.auto_poke_incomplete_todos,
+            "auto-poke is on by default; features.auto_poke = false or /poke off disables it"
+        );
     });
 }
 
