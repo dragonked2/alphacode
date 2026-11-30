@@ -74,6 +74,9 @@ anyhow = "1"
 libc = "0.2"
 chrono = { version = "0.4", features = ["serde", "clock"], default-features = false }
 sha2 = "0.10"
+# Muse.ai remote-agent transport: Noise_XX_25519_AESGCM_SHA256 over WebSocket.
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+prost = "0.14"
 sha1 = "0.10"
 hmac = "0.12"
 hex = "0.4"

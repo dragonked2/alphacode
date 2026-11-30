@@ -173,6 +173,16 @@ impl MultiProvider {
                     ))
                 }
             }
+            ActiveProvider::Muse => {
+                if let Some(muse) = self.muse_provider() {
+                    muse.complete(messages, tools, system, resume_session_id)
+                        .await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Muse.ai is not connected. Run alphacode login --provider muse."
+                    ))
+                }
+            }
         }
     }
 
@@ -347,6 +357,22 @@ impl MultiProvider {
                 } else {
                     Err(anyhow::anyhow!(
                         "OpenRouter credentials not available. Set OPENROUTER_API_KEY environment variable."
+                    ))
+                }
+            }
+            ActiveProvider::Muse => {
+                if let Some(muse) = self.muse_provider() {
+                    muse.complete_split(
+                        messages,
+                        tools,
+                        system_static,
+                        system_dynamic,
+                        resume_session_id,
+                    )
+                    .await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "Muse.ai is not connected. Run alphacode login --provider muse."
                     ))
                 }
             }

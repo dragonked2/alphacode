@@ -27,6 +27,7 @@ pub enum RuntimeProviderId {
     Gemini,
     Antigravity,
     AutoImport,
+    Muse,
 }
 
 impl RuntimeProviderId {
@@ -47,6 +48,7 @@ impl RuntimeProviderId {
             Self::Gemini => "gemini",
             Self::Antigravity => "antigravity",
             Self::AutoImport => "auto-import",
+            Self::Muse => "muse",
         }
     }
 
@@ -67,6 +69,7 @@ impl RuntimeProviderId {
             Self::Gemini => "Gemini",
             Self::Antigravity => "Antigravity",
             Self::AutoImport => "Auto Import",
+            Self::Muse => "Muse.ai",
         }
     }
 }

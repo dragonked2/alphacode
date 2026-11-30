@@ -1556,7 +1556,20 @@ pub const GOOGLE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescript
     order: LoginProviderSurfaceOrder::new(Some(13), None, None, None, None),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 62] = [
+pub const MUSE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "muse",
+    display_name: "Muse.ai",
+    auth_kind: LoginProviderAuthKind::AccountSession,
+    auth_state_key: LoginProviderAuthStateKey::Muse,
+    auth_status_method: "imported account session",
+    aliases: &["muse-ai", "muse.ai"],
+    menu_detail: "import a session for your personal agent",
+    recommended: false,
+    target: LoginProviderTarget::Muse,
+    order: LoginProviderSurfaceOrder::new(Some(45), Some(45), Some(45), Some(45), Some(45)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 63] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     ALPHAX_FREE_LOGIN_PROVIDER,
@@ -1619,4 +1632,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 62] = [
     GEMINI_API_LOGIN_PROVIDER,
     ANTIGRAVITY_LOGIN_PROVIDER,
     GOOGLE_LOGIN_PROVIDER,
+    MUSE_LOGIN_PROVIDER,
 ];

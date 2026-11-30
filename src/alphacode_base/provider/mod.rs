@@ -358,6 +358,8 @@ pub struct MultiProvider {
     bedrock: RwLock<Option<Arc<bedrock::BedrockProvider>>>,
     /// OpenRouter API provider
     openrouter: RwLock<Option<Arc<dyn Provider>>>,
+    /// Muse.ai stateful remote-agent provider.
+    muse: RwLock<Option<Arc<dyn Provider>>>,
     /// Direct OpenAI-compatible runtimes keyed by profile id.
     ///
     /// These use the same wire protocol implementation as OpenRouter, but must
@@ -499,6 +501,7 @@ impl MultiProvider {
             ("ge", self.gemini_provider().is_some()),
             ("cu", self.cursor_provider().is_some()),
             ("be", self.bedrock_provider().is_some()),
+            ("mu", self.muse_provider().is_some()),
             ("or", self.openrouter_provider().is_some()),
         ]
         .iter()
@@ -1080,6 +1083,14 @@ impl MultiProvider {
                 self.set_active_provider(ActiveProvider::Bedrock);
                 Ok(())
             }
+            ActiveProvider::Muse => {
+                let Some(muse) = self.muse_provider() else {
+                    anyhow::bail!("Muse.ai is not connected. Run alphacode login --provider muse.");
+                };
+                muse.set_model(model)?;
+                self.set_active_provider(ActiveProvider::Muse);
+                Ok(())
+            }
             ActiveProvider::OpenRouter => {
                 // Decide whether the slot must be rebound to the real
                 // OpenRouter API-key runtime. Rebinding repairs a slot left
@@ -1379,6 +1390,27 @@ impl MultiProvider {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(bedrock);
         }
 
+        {
+            let mut muse = self
+                .muse
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if crate::alphacode_muse::login::has_stored_session() {
+                if muse.is_none() {
+                    let provider: Arc<dyn Provider> =
+                        Arc::new(crate::alphacode_provider_muse::MuseProvider::new());
+                    newly_initialized.push((
+                        ActiveProvider::Muse,
+                        Arc::clone(&provider),
+                        "Muse.ai",
+                    ));
+                    *muse = Some(provider);
+                }
+            } else {
+                *muse = None;
+            }
+        }
+
         // Login must populate newly configured, non-active profiles now, rather
         // than waiting for the scheduler's initial delay or ten-minute sweep.
         catalog_scheduler::refresh_configured_profile_catalogs("auth changed");
@@ -1403,6 +1435,7 @@ impl MultiProvider {
             ActiveProvider::Bedrock => self
                 .bedrock_provider()
                 .map(|p| (p as Arc<dyn Provider>, "AWS Bedrock")),
+            ActiveProvider::Muse => self.muse_provider().map(|p| (p, "Muse.ai")),
         };
         if let Some((provider, label)) = provider_to_refresh {
             self.spawn_post_auth_model_refresh(provider, label);
@@ -1555,6 +1588,7 @@ impl MultiProvider {
             ActiveProvider::Gemini => "gemini",
             ActiveProvider::Cursor => "cursor",
             ActiveProvider::Bedrock => "bedrock",
+            ActiveProvider::Muse => "muse",
             ActiveProvider::OpenRouter => {
                 if let Some(openrouter) = self.active_openrouter_execution_provider()
                     && let Some((_provider, api_method, _detail)) =
@@ -1633,6 +1667,7 @@ impl Provider for MultiProvider {
             ActiveProvider::Cursor => "Cursor",
             ActiveProvider::Bedrock => "Bedrock",
             ActiveProvider::OpenRouter => "OpenRouter",
+            ActiveProvider::Muse => "Muse.ai",
         }
     }
 
@@ -1692,6 +1727,10 @@ impl Provider for MultiProvider {
                 .active_openrouter_execution_provider()
                 .map(|o| o.model())
                 .unwrap_or_else(|| "anthropic/claude-sonnet-4".to_string()),
+            ActiveProvider::Muse => self
+                .muse_provider()
+                .map(|o| o.model())
+                .unwrap_or_else(|| "muse".to_string()),
         }
     }
 
@@ -1824,6 +1863,7 @@ impl Provider for MultiProvider {
                 .cursor_provider()
                 .map(|provider| provider.supports_image_input())
                 .unwrap_or(false),
+            ActiveProvider::Muse => false,
             ActiveProvider::Bedrock => self
                 .bedrock_provider()
                 .map(|provider| provider.supports_image_input())
@@ -2087,6 +2127,12 @@ impl Provider for MultiProvider {
                     with_current(&*openrouter, openrouter.available_models_for_switching())
                 })
                 .unwrap_or_default(),
+            // Muse exposes a single stateful agent, not a model list; the
+            // picker shows the agent itself rather than invented model ids.
+            ActiveProvider::Muse => self
+                .muse_provider()
+                .map(|muse| with_current(&*muse, Vec::new()))
+                .unwrap_or_default(),
         }
     }
 
@@ -2196,6 +2242,13 @@ impl Provider for MultiProvider {
                     Ok(())
                 }
             }
+            ActiveProvider::Muse => {
+                if let Some(p) = self.muse_provider() {
+                    p.prefetch_models().await
+                } else {
+                    Ok(())
+                }
+            }
         };
 
         if let Err(err) = result {
@@ -2260,6 +2313,10 @@ impl Provider for MultiProvider {
                 .unwrap_or(false),
             ActiveProvider::Bedrock => false, // alphacode executes Bedrock tool calls
             ActiveProvider::OpenRouter => false, // alphacode executes tools
+            // Muse responses are plain prose from a remote agent; Alphacode
+            // always executes tools locally, never interprets Muse text as
+            // commands.
+            ActiveProvider::Muse => false,
         }
     }
 
@@ -2467,6 +2524,9 @@ impl Provider for MultiProvider {
                 .active_openrouter_execution_provider()
                 .map(|o| o.supports_compaction())
                 .unwrap_or(false),
+            // Muse owns its own (large) remote context; Alphacode compaction
+            // applies to locally-managed transcripts only.
+            ActiveProvider::Muse => false,
         }
     }
 
@@ -2506,6 +2566,7 @@ impl Provider for MultiProvider {
                 .active_openrouter_execution_provider()
                 .map(|o| o.uses_alphacode_compaction())
                 .unwrap_or(false),
+            ActiveProvider::Muse => false,
         }
     }
 
@@ -2612,6 +2673,9 @@ impl Provider for MultiProvider {
                     Err(anyhow::anyhow!("OpenRouter provider unavailable"))
                 }
             }
+            ActiveProvider::Muse => Err(anyhow::anyhow!(
+                "Muse.ai does not support native compaction; it manages its own remote context"
+            )),
         }
     }
 
@@ -2669,6 +2733,7 @@ impl Provider for MultiProvider {
                 .cursor_provider()
                 .map(|o| o.context_window())
                 .unwrap_or(DEFAULT_CONTEXT_LIMIT),
+            ActiveProvider::Muse => DEFAULT_CONTEXT_LIMIT,
             ActiveProvider::Bedrock => self
                 .bedrock_provider()
                 .map(|o| o.context_window())
@@ -2747,6 +2812,13 @@ impl Provider for MultiProvider {
         } else {
             None
         };
+        // Muse holds only an in-process session handle, so a fork starts a
+        // fresh agent session rather than sharing one.
+        let muse = if self.muse_provider().is_some() {
+            Some(Arc::new(crate::alphacode_provider_muse::MuseProvider::new()) as Arc<dyn Provider>)
+        } else {
+            None
+        };
 
         let provider = Self {
             claude: RwLock::new(claude),
@@ -2758,6 +2830,7 @@ impl Provider for MultiProvider {
             cursor: RwLock::new(cursor_provider),
             bedrock: RwLock::new(bedrock_provider),
             openrouter: RwLock::new(openrouter),
+            muse: RwLock::new(muse),
             openai_compatible_profiles: RwLock::new(HashMap::new()),
             active_openai_compatible_profile: RwLock::new(None),
             active: RwLock::new(active),
@@ -2819,6 +2892,7 @@ impl Provider for MultiProvider {
             ActiveProvider::Cursor => None,
             ActiveProvider::Bedrock => None,
             ActiveProvider::OpenRouter => None,
+            ActiveProvider::Muse => None,
         }
     }
 

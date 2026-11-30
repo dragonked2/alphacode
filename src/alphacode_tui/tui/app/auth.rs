@@ -586,6 +586,12 @@ impl App {
             crate::provider_catalog::LoginProviderTarget::Antigravity => {
                 self.start_antigravity_login()
             }
+            crate::provider_catalog::LoginProviderTarget::Muse => {
+                self.push_display_message(DisplayMessage::system(
+                    "Enter the path to your Muse.ai session export.".to_string(),
+                ));
+                self.begin_pending_login(PendingLogin::MuseSessionFile);
+            }
             crate::provider_catalog::LoginProviderTarget::Google => {
                 crate::telemetry::record_auth_surface_blocked(
                     provider.id,
@@ -2425,6 +2431,23 @@ impl App {
                 self.push_display_message(DisplayMessage::system(
                     "Exchanging Antigravity callback for tokens...".to_string(),
                 ));
+            }
+            PendingLogin::MuseSessionFile => {
+                self.set_status_notice("Login: validating Muse session...");
+                tokio::spawn(async move {
+                    let result =
+                        crate::alphacode_muse::login::import_session(std::path::Path::new(&input))
+                            .await;
+                    let (success, message) = match result {
+                        Ok(()) => (true, "Muse.ai connected.".to_string()),
+                        Err(error) => (false, format!("Muse login failed: {error:#}")),
+                    };
+                    Bus::global().publish(BusEvent::LoginCompleted(LoginCompleted {
+                        provider: "muse".to_string(),
+                        success,
+                        message,
+                    }));
+                });
             }
             PendingLogin::OrcaRouterOAuth {
                 attempt,

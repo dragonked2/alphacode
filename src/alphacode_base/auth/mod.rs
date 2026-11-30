@@ -261,7 +261,8 @@ fn available_provider_base_readiness(provider: LoginProviderDescriptor) -> AuthR
         | crate::provider_catalog::LoginProviderTarget::Copilot
         | crate::provider_catalog::LoginProviderTarget::Gemini
         | crate::provider_catalog::LoginProviderTarget::Antigravity
-        | crate::provider_catalog::LoginProviderTarget::Google => AuthReadinessLevel::Authenticated,
+        | crate::provider_catalog::LoginProviderTarget::Google
+        | crate::provider_catalog::LoginProviderTarget::Muse => AuthReadinessLevel::Authenticated,
         _ => AuthReadinessLevel::CredentialPresent,
     }
 }
@@ -423,6 +424,7 @@ impl AuthStatus {
             || self.antigravity == AuthState::Available
             || self.gemini == AuthState::Available
             || self.cursor == AuthState::Available
+            || self.muse == AuthState::Available
     }
 
     /// Emit a structured, non-secret snapshot of which providers currently have
@@ -491,6 +493,7 @@ impl AuthStatus {
             LoginProviderAuthStateKey::Gemini => self.gemini,
             LoginProviderAuthStateKey::Cursor => self.cursor,
             LoginProviderAuthStateKey::Google => self.google,
+            LoginProviderAuthStateKey::Muse => self.muse,
         }
     }
 
@@ -589,6 +592,7 @@ impl AuthStatus {
                     AuthState::NotConfigured
                 }
             }
+            crate::provider_catalog::LoginProviderTarget::Muse => self.muse,
             _ => self.state_for_key(provider.auth_state_key),
         }
     }
@@ -1099,6 +1103,12 @@ fn build_auth_status_uncached(mode: AuthProbeMode) -> (AuthStatus, Vec<(&'static
     });
     record_auth_probe_step(&mut timings, "google", || probe_google_status(&mut status));
 
+    record_auth_probe_step(&mut timings, "muse", || {
+        if crate::alphacode_muse::login::has_stored_session() {
+            status.muse = AuthState::Available;
+        }
+    });
+
     (status, timings)
 }
 
@@ -1399,6 +1409,13 @@ fn assessment_for_key(
             AuthCredentialSource::None,
             "not configured".to_string(),
             AuthExpiryConfidence::Unknown,
+            AuthRefreshSupport::Unknown,
+            AuthValidationMethod::Unknown,
+        ),
+        LoginProviderAuthStateKey::Muse => (
+            AuthCredentialSource::AlphacodeManagedFile,
+            "imported Muse account session".to_string(),
+            AuthExpiryConfidence::PresenceOnly,
             AuthRefreshSupport::Unknown,
             AuthValidationMethod::Unknown,
         ),
@@ -2072,6 +2089,10 @@ pub fn logout_login_provider(
         LoginProviderTarget::Copilot => {
             copilot::clear_tokens()?;
             "Logged out of GitHub Copilot.".to_string()
+        }
+        LoginProviderTarget::Muse => {
+            crate::alphacode_muse::auth::clear()?;
+            "Removed the local Muse.ai session.".to_string()
         }
         LoginProviderTarget::AutoImport => "Auto-import is not a sign-in session.".to_string(),
     };

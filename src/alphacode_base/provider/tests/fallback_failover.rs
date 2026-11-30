@@ -181,6 +181,7 @@ fn test_initial_provider_allows_cross_provider_switch_and_reports_target_credent
             gemini: RwLock::new(None),
             cursor: RwLock::new(None),
             bedrock: RwLock::new(None),
+            muse: RwLock::new(None),
             openrouter: RwLock::new(None),
             openai_compatible_profiles: RwLock::new(std::collections::HashMap::new()),
             active_openai_compatible_profile: RwLock::new(None),
@@ -215,6 +216,7 @@ fn test_auto_default_prefers_claude_over_openai_when_both_available() {
         bedrock: false,
         openrouter: false,
         copilot_premium_zero: false,
+        muse: false,
     });
     assert_eq!(active, ActiveProvider::Claude);
 }
@@ -231,6 +233,7 @@ fn test_auto_default_prefers_copilot_when_zero_premium_mode_enabled() {
         bedrock: false,
         openrouter: true,
         copilot_premium_zero: true,
+        muse: false,
     });
     assert_eq!(active, ActiveProvider::Copilot);
 }
@@ -299,6 +302,7 @@ fn test_no_provider_error_mentions_tokens_and_details() {
         gemini: RwLock::new(None),
         cursor: RwLock::new(None),
         bedrock: RwLock::new(None),
+        muse: RwLock::new(None),
         openrouter: RwLock::new(None),
         openai_compatible_profiles: RwLock::new(std::collections::HashMap::new()),
         active_openai_compatible_profile: RwLock::new(None),
@@ -339,6 +343,7 @@ fn test_active_compat_profile_counts_as_configured_openrouter_slot() {
                 gemini: RwLock::new(None),
                 cursor: RwLock::new(None),
                 bedrock: RwLock::new(None),
+                muse: RwLock::new(None),
                 openrouter: RwLock::new(None),
                 openai_compatible_profiles: RwLock::new(std::collections::HashMap::new()),
                 active_openai_compatible_profile: RwLock::new(None),

@@ -47,6 +47,7 @@ pub mod alphacode_import_core;
 pub mod alphacode_logging;
 pub mod alphacode_memory_types;
 pub mod alphacode_message_types;
+pub mod alphacode_muse;
 pub mod alphacode_notify_email;
 pub mod alphacode_overnight_core;
 #[cfg(feature = "pdf")]
@@ -69,6 +70,7 @@ pub mod alphacode_provider_env;
 pub mod alphacode_provider_gemini;
 pub mod alphacode_provider_gemini_runtime;
 pub mod alphacode_provider_metadata;
+pub mod alphacode_provider_muse;
 pub mod alphacode_provider_openai;
 pub mod alphacode_provider_openai_runtime;
 pub mod alphacode_provider_openrouter;

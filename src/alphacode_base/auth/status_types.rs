@@ -48,6 +48,8 @@ pub struct AuthStatus {
     pub cursor: AuthState,
     /// Google/Gmail OAuth configured
     pub google: AuthState,
+    /// Muse.ai account session imported into Alphacode.
+    pub muse: AuthState,
     /// Google Gmail has send capability (Full tier)
     pub google_can_send: bool,
 }
