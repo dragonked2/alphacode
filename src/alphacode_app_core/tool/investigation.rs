@@ -646,10 +646,6 @@ impl Tool for InvestigationTool {
                 )
             })?,
             "finalize_finding" => runtime::update(&ctx.session_id, |state| {
-                use crate::alphacode_security_core::{
-                    EngagementMode, LiveScope, QualityControl, SecurityContext, ValidationEngine,
-                    VerifierVerdict,
-                };
                 let mut finding = params
                     .finding
                     .clone()
@@ -674,41 +670,25 @@ impl Tool for InvestigationTool {
                     "finding proof no longer matches observed exchanges"
                 );
                 finding.proof = Some(proof.clone());
-                let context = SecurityContext::new(
-                    ctx.session_id.clone(),
-                    state.research.objective.clone(),
-                    LiveScope::new(EngagementMode::BugBounty, lead.asset.clone()),
-                );
-                let mut validation = ValidationEngine::validate(&finding, &context);
-                // The adversarial half of validation runs here, where the
-                // finding is finalized: the review tries to disprove the
-                // finding, its confidence adjustment is applied, and an
-                // independent arbitration verdict over the review is
-                // returned with the gates so the agent can corroborate
-                // before the report phase re-runs the same decision path.
-                let review =
-                    QualityControl::adversarial_review(&finding, &validation, "finalize_finding");
-                validation.final_confidence = QualityControl::apply_confidence_adjustment(
-                    validation.final_confidence,
-                    review.confidence_adjustment,
-                );
-                let arbitration = VerifierVerdict::decide(
-                    finding.id.clone(),
-                    "adversarial_review".to_string(),
-                    true,
-                    review.alternative_explanations.clone(),
-                    review.attempted_disproof.clone(),
-                );
-                validation.adversarial_review = Some(review);
+                // The gates, adversarial review, arbitration and severity
+                // assessment run through the one decision path the
+                // Validate and Report phases consume
+                // (`decide_hunt_finding`); this arm used to duplicate
+                // that sequence inline, so a finding finalized here could
+                // pass gates the report phase then failed. The proof and
+                // scope gates live inside that path, and the error
+                // contract is unchanged: a finding whose gates fail still
+                // errors out here.
+                let decision = runtime::decide_hunt_finding(state, &finding, &policy)?;
                 ensure!(
-                    validation.overall_passed,
+                    decision.validation.overall_passed,
                     "finding failed mandatory validation gates: {}",
-                    serde_json::to_string(&validation)?
+                    serde_json::to_string(&decision.validation)?
                 );
                 state.research.findings.retain(|old| old.id != finding.id);
                 state.research.findings.push(finding);
                 Ok(
-                    json!({"validation":validation,"arbitration":arbitration,"report":"requires one independently evidenced impact edge and gap audit"}),
+                    json!({"validation":decision.validation,"arbitration":decision.arbitration,"severity_assessment":decision.severity_assessment,"report":"requires one independently evidenced impact edge and gap audit"}),
                 )
             })?,
             "classify_control" => runtime::update(&ctx.session_id, |state| {

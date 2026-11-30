@@ -1,7 +1,7 @@
 //! Target-independent execution guards for hypothesis-driven probes.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 /// Persist this alongside the hypothesis queue, including parked entries.
@@ -134,39 +134,182 @@ impl ProbePool {
     }
 }
 
-/// Per-host pacing, independent of global concurrency and mutation exclusion.
-/// A burst of one is intentional: callers cannot unleash a queued burst after idle.
-pub struct HostRateLimiter {
-    interval: std::time::Duration,
-    hosts: Mutex<BTreeMap<String, Arc<Mutex<tokio::time::Instant>>>>,
+/// Pacing profile for one host: sustained rate plus a burst allowance.
+///
+/// The sustained rate is the long-run ceiling; `burst` is how many requests
+/// may go out at once after idle. A burst of 1 means no burst at all:
+/// strictly one request per `1/rate` interval, which is the historical
+/// behaviour of [`HostRateLimiter`] and remains the default.
+///
+/// No ARTEX reference exists anywhere in this repo (no type, doc, skill or
+/// config names it), so no ARTEX-specific rate or burst is assumed here:
+/// profiles default to the behaviour the limiter already had, and any
+/// per-host override is explicit in the session [`ScopePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPacingProfile {
+    /// Sustained requests per second for this host. Must be positive.
+    pub requests_per_second: u32,
+    /// How many requests may go out at once after idle. Must be positive.
+    pub burst: u32,
 }
-impl HostRateLimiter {
-    pub fn new(requests_per_second: u32) -> Result<Self, &'static str> {
+
+impl Default for HostPacingProfile {
+    fn default() -> Self {
+        Self {
+            requests_per_second: 1,
+            burst: 1,
+        }
+    }
+}
+
+impl HostPacingProfile {
+    pub fn new(requests_per_second: u32, burst: u32) -> Result<Self, &'static str> {
         if requests_per_second == 0 {
             return Err("host rate must be positive");
         }
+        if burst == 0 {
+            return Err("host burst must be positive");
+        }
         Ok(Self {
-            interval: std::time::Duration::from_secs_f64(1.0 / f64::from(requests_per_second)),
-            hosts: Mutex::new(BTreeMap::new()),
+            requests_per_second,
+            burst,
         })
     }
+}
+
+/// Per-host token bucket: fractional tokens refill at the profile rate,
+/// capped at the profile burst.
+#[derive(Debug)]
+struct HostBucket {
+    tokens: f64,
+    last_refill: tokio::time::Instant,
+}
+
+impl HostBucket {
+    fn new(profile: HostPacingProfile) -> Self {
+        // Start full: a host seen for the first time may use its burst
+        // immediately, then settles to the sustained rate.
+        Self {
+            tokens: f64::from(profile.burst),
+            last_refill: tokio::time::Instant::now(),
+        }
+    }
+
+    fn refill(&mut self, profile: HostPacingProfile, now: tokio::time::Instant) {
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * f64::from(profile.requests_per_second))
+                .min(f64::from(profile.burst));
+            self.last_refill = now;
+        }
+    }
+}
+
+/// Per-host pacing, independent of global concurrency and mutation exclusion.
+///
+/// Each host gets a token bucket from its pacing profile (see
+/// [`HostPacingProfile`]): tokens refill at the host's sustained rate up to
+/// its burst, and a request waits until a token is available. Hosts without
+/// an explicit profile use the default profile. A burst of one is the
+/// default: callers cannot unleash a queued burst after idle unless a
+/// profile explicitly allows it.
+#[derive(Debug)]
+pub struct HostRateLimiter {
+    default_profile: HostPacingProfile,
+    profiles: StdMutex<BTreeMap<String, HostPacingProfile>>,
+    buckets: StdMutex<BTreeMap<String, Arc<Mutex<HostBucket>>>>,
+}
+
+impl Default for HostRateLimiter {
+    fn default() -> Self {
+        Self::new(1).expect("positive host rate")
+    }
+}
+
+impl HostRateLimiter {
+    pub fn new(requests_per_second: u32) -> Result<Self, &'static str> {
+        Ok(Self {
+            default_profile: HostPacingProfile::new(requests_per_second, 1)?,
+            profiles: StdMutex::new(BTreeMap::new()),
+            buckets: StdMutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// Build a limiter with an explicit default profile and per-host
+    /// overrides. Hosts absent from `profiles` use `default_profile`.
+    pub fn from_profiles(
+        default_profile: HostPacingProfile,
+        profiles: BTreeMap<String, HostPacingProfile>,
+    ) -> Self {
+        Self {
+            default_profile,
+            profiles: StdMutex::new(
+                profiles
+                    .into_iter()
+                    .map(|(host, profile)| (normalize_host_key(&host), profile))
+                    .collect(),
+            ),
+            buckets: StdMutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Set (or replace) one host's pacing profile. The host key is
+    /// normalized the same way `wait()` normalizes it.
+    pub fn set_profile(&self, host: &str, profile: HostPacingProfile) {
+        self.profiles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(normalize_host_key(host), profile);
+    }
+
+    /// The profile that governs one host: its explicit profile, or the
+    /// default when it has none.
+    pub fn profile_for(&self, host: &str) -> HostPacingProfile {
+        let key = normalize_host_key(host);
+        self.profiles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .copied()
+            .unwrap_or(self.default_profile)
+    }
+
     pub async fn wait(&self, host: &str) -> Result<(), &'static str> {
         if host.trim().is_empty() {
             return Err("host required");
         }
-        let key = host.trim_end_matches('.').to_ascii_lowercase();
-        let clock = self
-            .hosts
+        let key = normalize_host_key(host);
+        let profile = self.profile_for(&key);
+        let bucket = self
+            .buckets
             .lock()
-            .await
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(key)
-            .or_insert_with(|| Arc::new(Mutex::new(tokio::time::Instant::now())))
+            .or_insert_with(|| Arc::new(Mutex::new(HostBucket::new(profile))))
             .clone();
-        let mut next = clock.lock().await;
-        tokio::time::sleep_until(*next).await;
-        *next = tokio::time::Instant::now() + self.interval;
-        Ok(())
+        // Hold the bucket lock across the sleep: concurrent callers for the
+        // same host queue here, and each one refills from the time that has
+        // actually passed before deciding whether to sleep again. Without
+        // the lock a burst of waiters would all read the same token count.
+        let mut state = bucket.lock().await;
+        loop {
+            let now = tokio::time::Instant::now();
+            state.refill(profile, now);
+            if state.tokens >= 1.0 {
+                state.tokens -= 1.0;
+                return Ok(());
+            }
+            let deficit = 1.0 - state.tokens;
+            let wait = std::time::Duration::from_secs_f64(
+                deficit / f64::from(profile.requests_per_second),
+            );
+            tokio::time::sleep(wait).await;
+        }
     }
+}
+
+fn normalize_host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Persist the secret in the same call that obtains it. An uncertain outcome
@@ -290,5 +433,93 @@ mod tests {
         assert!(pool.acquire(Some("account-b")).await.is_ok());
         drop(first);
         assert!(pool.acquire(Some("account-a")).await.is_ok());
+    }
+
+    #[test]
+    fn pacing_profile_requires_a_positive_rate_and_burst() {
+        assert!(HostPacingProfile::new(0, 1).is_err());
+        assert!(HostPacingProfile::new(1, 0).is_err());
+        assert!(HostPacingProfile::new(10, 3).is_ok());
+        assert_eq!(HostPacingProfile::default().requests_per_second, 1);
+        assert_eq!(HostPacingProfile::default().burst, 1);
+    }
+
+    #[test]
+    fn per_host_profiles_are_looked_up_by_normalized_host() {
+        let limiter = HostRateLimiter::from_profiles(
+            HostPacingProfile::default(),
+            [(
+                "api.example.test".to_string(),
+                HostPacingProfile::new(5, 2).unwrap(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(
+            limiter.profile_for("API.Example.Test."),
+            HostPacingProfile::new(5, 2).unwrap()
+        );
+        assert_eq!(
+            limiter.profile_for("other.example.test"),
+            HostPacingProfile::default()
+        );
+        limiter.set_profile("new.example.test", HostPacingProfile::new(7, 1).unwrap());
+        assert_eq!(
+            limiter.profile_for("new.example.test"),
+            HostPacingProfile::new(7, 1).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn burst_allows_immediate_requests_then_settles_to_rate() {
+        // 10 rps, burst 3: the first three waits are immediate, the fourth
+        // waits ~100 ms for the next token. Bounds are loose so a loaded
+        // machine does not flake the test.
+        let limiter =
+            HostRateLimiter::from_profiles(HostPacingProfile::new(10, 3).unwrap(), BTreeMap::new());
+        let start = tokio::time::Instant::now();
+        for _ in 0..3 {
+            limiter.wait("burst.example.test").await.unwrap();
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "burst requests must not wait: {:?}",
+            start.elapsed()
+        );
+        limiter.wait("burst.example.test").await.unwrap();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(80),
+            "fourth request must wait for a refill: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn default_profile_with_burst_one_paces_every_request() {
+        let limiter = HostRateLimiter::new(10).unwrap();
+        let start = tokio::time::Instant::now();
+        limiter.wait("paced.example.test").await.unwrap();
+        limiter.wait("paced.example.test").await.unwrap();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(80),
+            "burst-1 profile must space requests: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn pacing_is_per_host() {
+        // Two waits on one host cost an interval; the other host's first
+        // wait is still immediate.
+        let limiter = HostRateLimiter::new(10).unwrap();
+        limiter.wait("a.example.test").await.unwrap();
+        limiter.wait("a.example.test").await.unwrap();
+        let start = tokio::time::Instant::now();
+        limiter.wait("b.example.test").await.unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "another host must not inherit the wait: {:?}",
+            start.elapsed()
+        );
     }
 }

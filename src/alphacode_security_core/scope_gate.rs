@@ -15,7 +15,10 @@
 //! this module into a gate in front of every tool call.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+
+use super::probe_runtime::{HostPacingProfile, HostRateLimiter};
 
 /// A parsed, human-authored scope rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +46,15 @@ pub enum ScopePattern {
 
 impl ScopePattern {
     /// Parse one human-authored rule into a pattern. Accepts, in order:
-    /// `203.0.113.5/24`, an IP literal, `*.example.com`, a full URL prefix,
-    /// and everything else as a hostname/domain.
+    /// `203.0.113.5/24`, an IP literal, `*.example.com`, an exact host
+    /// (`=api.example.com`, or `host:api.example.com` — the form
+    /// [`ScopePattern::describe`] renders, so a described rule re-parses),
+    /// a full URL prefix, and everything else as a hostname/domain.
+    ///
+    /// A bare host (`api.example.com`) stays a [`ScopePattern::Domain`]:
+    /// it matches the apex and all its subdomains. Only the `=` / `host:`
+    /// forms produce [`ScopePattern::Host`], which matches that hostname
+    /// alone.
     pub fn parse(input: &str) -> Option<ScopePattern> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -61,6 +71,21 @@ impl ScopePattern {
             if !suffix.is_empty() {
                 return Some(ScopePattern::SubdomainsOf(suffix.to_ascii_lowercase()));
             }
+        }
+        // Exact host. `=` has no other meaning in a rule and cannot occur
+        // in a hostname; `host:` is the canonical rendering from
+        // `describe()`, accepted case-insensitively. Both are checked here,
+        // before the bare-host fallthrough below, so neither can be mistaken
+        // for a domain rule.
+        if let Some(exact) = trimmed.strip_prefix('=') {
+            return normalize_host(exact).map(ScopePattern::Host);
+        }
+        if trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"host:"))
+        {
+            return normalize_host(trimmed[5..].trim()).map(ScopePattern::Host);
         }
         if trimmed.contains("://") {
             return Some(ScopePattern::UrlPrefix(trimmed.to_string()));
@@ -104,6 +129,14 @@ pub struct ScopePolicy {
     pub max_rate_rps: u32,
     /// Max concurrent network operations.
     pub max_concurrent: u32,
+    /// Per-host pacing profiles, keyed by normalized hostname (lowercase,
+    /// no trailing dot). A host without an entry uses the policy rate
+    /// (`max_rate_rps`, burst 1); a zero policy rate means "no policy rate"
+    /// and falls back to the limiter default (1 req/s, burst 1). See
+    /// [`HostPacingProfile`]: no ARTEX reference exists in this repo, so no
+    /// ARTEX-specific rate or burst is assumed — overrides are explicit.
+    #[serde(default)]
+    pub host_pacing: BTreeMap<String, HostPacingProfile>,
 }
 
 impl ScopePolicy {
@@ -134,7 +167,55 @@ impl ScopePolicy {
             excluded_vuln_classes: excluded_vuln_classes.to_vec(),
             max_rate_rps,
             max_concurrent,
+            host_pacing: BTreeMap::new(),
         }
+    }
+
+    /// Attach per-host pacing profiles (keyed by normalized hostname).
+    /// Profiles are consulted by [`ScopePolicy::pacing_profile_for`]; the
+    /// policy rate still governs hosts without an entry.
+    pub fn with_host_pacing(mut self, host_pacing: BTreeMap<String, HostPacingProfile>) -> Self {
+        self.host_pacing = host_pacing
+            .into_iter()
+            .map(|(host, profile)| (host.trim_end_matches('.').to_ascii_lowercase(), profile))
+            .collect();
+        self
+    }
+
+    /// The pacing profile governing one host: its explicit per-host profile
+    /// when present, otherwise the policy rate (`max_rate_rps`, burst 1),
+    /// otherwise the limiter default (1 req/s, burst 1) when the policy
+    /// declares no rate (0).
+    pub fn pacing_profile_for(&self, host: &str) -> HostPacingProfile {
+        let key = host.trim_end_matches('.').to_ascii_lowercase();
+        if let Some(profile) = self.host_pacing.get(&key) {
+            return *profile;
+        }
+        if self.max_rate_rps > 0 {
+            HostPacingProfile {
+                requests_per_second: self.max_rate_rps,
+                burst: 1,
+            }
+        } else {
+            HostPacingProfile::default()
+        }
+    }
+
+    /// Build the per-host limiter for this policy: the policy rate (or the
+    /// limiter default when the rate is 0) as the default profile, plus the
+    /// explicit per-host profiles.
+    pub fn host_rate_limiter(&self) -> HostRateLimiter {
+        HostRateLimiter::from_profiles(
+            if self.max_rate_rps > 0 {
+                HostPacingProfile {
+                    requests_per_second: self.max_rate_rps,
+                    burst: 1,
+                }
+            } else {
+                HostPacingProfile::default()
+            },
+            self.host_pacing.clone(),
+        )
     }
 }
 
@@ -442,7 +523,67 @@ mod tests {
             ScopePattern::parse("api.example.com"),
             Some(ScopePattern::Domain("api.example.com".into()))
         );
+        // Exact host: `=` is the authoring form, `host:` is the form
+        // `describe()` renders, so a described rule re-parses. Both match
+        // only that hostname; a bare host stays a Domain.
+        assert_eq!(
+            ScopePattern::parse("=api.example.com"),
+            Some(ScopePattern::Host("api.example.com".into()))
+        );
+        assert_eq!(
+            ScopePattern::parse("host:api.example.com"),
+            Some(ScopePattern::Host("api.example.com".into()))
+        );
+        assert_eq!(
+            ScopePattern::parse("HOST:API.Example.COM"),
+            Some(ScopePattern::Host("api.example.com".into()))
+        );
+        assert_eq!(
+            ScopePattern::parse("=api.example.com").map(|pattern| pattern.describe()),
+            Some("host:api.example.com".to_string())
+        );
+        assert_eq!(ScopePattern::parse("="), None);
+        assert_eq!(ScopePattern::parse("host:"), None);
         assert_eq!(ScopePattern::parse(""), None);
+    }
+
+    #[test]
+    fn exact_host_rule_matches_only_that_hostname() {
+        let p = policy(&["=api.example.com"], &[], true);
+        assert_eq!(
+            decide(&p, "api.example.com"),
+            ScopeDecision::Allowed {
+                matched: "host:api.example.com".into()
+            }
+        );
+        assert!(matches!(
+            decide(&p, "example.com"),
+            ScopeDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            decide(&p, "x.api.example.com"),
+            ScopeDecision::Denied { .. }
+        ));
+        // The `host:` spelling is the same rule.
+        let p = policy(&["host:api.example.com"], &[], true);
+        assert!(matches!(
+            decide(&p, "api.example.com"),
+            ScopeDecision::Allowed { .. }
+        ));
+        assert!(matches!(
+            decide(&p, "x.api.example.com"),
+            ScopeDecision::Denied { .. }
+        ));
+        // An exact-host exclusion carves one host out of a domain rule.
+        let p = policy(&["example.com"], &["host:api.example.com"], true);
+        assert!(matches!(
+            decide(&p, "api.example.com"),
+            ScopeDecision::Denied { .. }
+        ));
+        assert!(matches!(
+            decide(&p, "www.example.com"),
+            ScopeDecision::Allowed { .. }
+        ));
     }
 
     #[test]
@@ -512,6 +653,32 @@ mod tests {
         // enroll=true with zero in-scope rules must NOT deny everything.
         let p = policy(&[], &[], true);
         assert_eq!(decide(&p, "anything.test"), ScopeDecision::Pending);
+    }
+
+    #[test]
+    fn pacing_profile_prefers_per_host_then_policy_rate_then_default() {
+        let policy = policy(&["example.com"], &[], true).with_host_pacing(
+            [(
+                "api.example.com".to_string(),
+                HostPacingProfile::new(2, 3).unwrap(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        // The test `policy()` helper builds with max_rate_rps = 10.
+        assert_eq!(
+            policy.pacing_profile_for("API.Example.COM."),
+            HostPacingProfile::new(2, 3).unwrap()
+        );
+        assert_eq!(
+            policy.pacing_profile_for("other.example.com"),
+            HostPacingProfile::new(10, 1).unwrap()
+        );
+        let unrated = ScopePolicy::from_lists(&["example.com"], &[], true, &[], 0, 5);
+        assert_eq!(
+            unrated.pacing_profile_for("other.example.com"),
+            HostPacingProfile::default()
+        );
     }
 
     #[test]
