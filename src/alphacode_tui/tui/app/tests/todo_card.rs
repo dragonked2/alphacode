@@ -72,7 +72,7 @@ fn completed_todo_write_refreshes_the_session_widget_and_card() {
     let session_id = app.session.id.clone();
     app.session.title = Some("Earlier request".into());
     assert_eq!(
-        app.info_widget_data().session_title.as_deref(),
+        crate::alphacode_tui::tui::TuiState::info_widget_data(&app).session_title.as_deref(),
         Some("Earlier request")
     );
     app.todo_card_probed_at = Some(std::time::Instant::now());
@@ -90,7 +90,7 @@ fn completed_todo_write_refreshes_the_session_widget_and_card() {
         false,
     );
 
-    let widget = app.info_widget_data();
+    let widget = crate::alphacode_tui::tui::TuiState::info_widget_data(&app);
     assert_eq!(widget.todos[0].content, "Verify the build");
     assert_eq!(widget.session_title.as_deref(), Some("Verify the build"));
     assert!(app.display_messages.iter().any(|message| {
@@ -99,13 +99,13 @@ fn completed_todo_write_refreshes_the_session_widget_and_card() {
 
     app.session.custom_title = Some("My session".into());
     assert_eq!(
-        app.info_widget_data().session_title.as_deref(),
+        crate::alphacode_tui::tui::TuiState::info_widget_data(&app).session_title.as_deref(),
         Some("My session")
     );
 
     crate::todo::save_todos(&session_id, &[]).unwrap();
     app.refresh_after_todo_write(&session_id);
-    assert!(app.info_widget_data().todos.is_empty());
+    assert!(crate::alphacode_tui::tui::TuiState::info_widget_data(&app).todos.is_empty());
 }
 
 #[test]

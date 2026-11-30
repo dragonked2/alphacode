@@ -1477,9 +1477,7 @@ impl crate::alphacode_tui::tui::TuiState for App {
         }
     }
 
-    pub(super) fn info_widget_data(
-        &self,
-    ) -> crate::alphacode_tui::tui::info_widget::InfoWidgetData {
+    fn info_widget_data(&self) -> crate::alphacode_tui::tui::info_widget::InfoWidgetData {
         let session_id = if self.is_remote {
             self.remote_session_id.as_deref()
         } else {
