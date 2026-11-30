@@ -489,6 +489,8 @@ class BridgeService {
   private gitBranchHandlers = new Set<(branch: string) => void>();
   private ownedSessionIdHandlers = new Set<(sessionId: string) => void>();
   private currentOwnedSessionId = '';
+  private providersRequest?: Promise<boolean>;
+  private accountsRequest?: Promise<AccountListResult>;
   private activeStatusRequest?: { id: string; deadline: number };
 
   connect(url?: string) {
@@ -516,13 +518,11 @@ class BridgeService {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
         }
+        this.fetchStoredSessions();
+        this.fetchProviders();
         this.pollStatus();
         this.fetchCapabilities();
-        this.fetchProviders();
-        this.fetchStoredSessions();
-        this.fetchFiles();
-        this.fetchSlashCommands();
-        this.scheduleNextPoll(120);
+        this.scheduleNextPoll();
       };
 
       this.ws.onclose = () => {
@@ -661,6 +661,7 @@ class BridgeService {
   setWorkflowRequested(requested: boolean) {
     if (requested === this.workflowRequested) return;
     this.workflowRequested = requested;
+    this.minValidStatusSeq = this.statusSeq;
     this.resetWorkflow();
     if (requested) this.pollStatus();
   }
@@ -686,7 +687,7 @@ class BridgeService {
     if (this.pollingTimer) {
       clearTimeout(this.pollingTimer);
     }
-    const delay = delayMs ?? (this.isBusy ? 90 : 1800);
+    const delay = delayMs ?? (this.isBusy ? 160 : this.workflowRequested ? 1500 : 3200);
     this.pollingTimer = setTimeout(() => {
       this.pollStatus();
       this.scheduleNextPoll();
@@ -736,7 +737,8 @@ class BridgeService {
     if (reqId && reqId.startsWith('status-')) {
       if (this.activeStatusRequest?.id === reqId) this.activeStatusRequest = undefined;
       const seq = Number(reqId.slice('status-'.length));
-      if (Number.isFinite(seq) && seq <= this.minValidStatusSeq) {
+      if (Number.isFinite(seq) && (seq <= this.minValidStatusSeq || seq < this.statusSeq)) {
+        if (!this.activeStatusRequest) this.pollStatus();
         return;
       }
     }
@@ -977,12 +979,16 @@ class BridgeService {
     if (rawConn && typeof rawConn === 'object') {
       const prevPhase = this.providerConnection?.phase;
       const nextPhase = String(rawConn.phase || 'idle');
-      this.providerConnection = {
+      const connection = {
         provider: String(rawConn.provider || ''),
         phase: nextPhase,
         detail: String(rawConn.detail || ''),
       };
-      this.providerConnectionHandlers.forEach(h => h(this.providerConnection!));
+      if (connection.provider !== this.providerConnection?.provider ||
+          connection.phase !== prevPhase || connection.detail !== this.providerConnection?.detail) {
+        this.providerConnection = connection;
+        this.providerConnectionHandlers.forEach(handler => handler(connection));
+      }
       if ((nextPhase === 'completed' || nextPhase === 'succeeded') && prevPhase !== nextPhase) {
         this.fetchProviders();
         this.pollStatus();
@@ -1413,26 +1419,24 @@ class BridgeService {
     if (this.activeSessionId !== sessionId) this.resetWorkflow();
     this.activeSessionId = sessionId;
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      const res = await this.request({ action: 'resume_chat', session_id: sessionId });
-      this.activeSessionId = sessionId;
-      this.currentOwnedSessionId = sessionId;
-      this.minValidStatusSeq = this.statusSeq;
-      this.activeAssistantMsgId = null;
-      this.lastAssistantSignature = '';
-      this.lastAssistantStreaming = false;
-      this.isBusy = false;
-      if (res.transcript && !res.session_id) {
-        const payload = this.parseTranscriptPayload(res, sessionId);
-        if (payload) {
-          this.transcriptHandlers.forEach(h => h(payload));
-        }
+    const res = await this.request({ action: 'resume_chat', session_id: sessionId });
+    if (this.activeSessionId !== sessionId) return;
+    this.currentOwnedSessionId = sessionId;
+    this.minValidStatusSeq = this.statusSeq;
+    this.activeAssistantMsgId = null;
+    this.lastAssistantSignature = '';
+    this.lastAssistantStreaming = false;
+    this.isBusy = false;
+    if (res.transcript && !res.session_id) {
+      const payload = this.parseTranscriptPayload(res, sessionId);
+      if (payload) {
+        this.transcriptHandlers.forEach(h => h(payload));
       }
-      this.pollStatus();
-      this.fetchCapabilities(sessionId);
-      if (!res.transcript) {
-        void this.fetchTranscript(sessionId);
-      }
+    }
+    this.pollStatus();
+    this.fetchCapabilities(sessionId);
+    if (!res.transcript) {
+      await this.fetchTranscript(sessionId);
     }
   }
 
@@ -1448,20 +1452,12 @@ class BridgeService {
     }
   }
 
-  async fetchTranscript(sessionId: string): Promise<TranscriptPayload | null> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return null;
-    }
-    try {
-      const res = await this.request({ action: 'transcript', session_id: sessionId });
-      const payload = this.parseTranscriptPayload(res, sessionId);
-      if (payload && !res.session_id) {
-        this.transcriptHandlers.forEach(h => h(payload));
-      }
-      return payload;
-    } catch {
-      return null;
-    }
+  async fetchTranscript(sessionId: string): Promise<TranscriptPayload> {
+    const res = await this.request({ action: 'transcript', session_id: sessionId });
+    const payload = this.parseTranscriptPayload(res, sessionId);
+    if (!payload) throw new Error('The conversation transcript was unavailable.');
+    if (!res.session_id) this.transcriptHandlers.forEach(handler => handler(payload));
+    return payload;
   }
 
   renameChat(sessionId: string, title: string) {
@@ -1490,10 +1486,13 @@ class BridgeService {
     this.archiveChat(id, saved, label);
   }
 
-  fetchProviders() {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ action: 'providers' }));
+  fetchProviders(): Promise<boolean> {
+    if (!this.providersRequest) {
+      this.providersRequest = this.request({ action: 'providers' })
+        .then(response => Array.isArray(response.providers), () => false)
+        .finally(() => { this.providersRequest = undefined; });
     }
+    return this.providersRequest;
   }
 
   connectProvider(
@@ -1874,10 +1873,13 @@ class BridgeService {
     });
   }
 
-  async listAccounts(): Promise<AccountListResult> {
-    return this.request<AccountListResult & Record<string, unknown>>({
-      action: 'account_list',
-    });
+  listAccounts(): Promise<AccountListResult> {
+    if (!this.accountsRequest) {
+      this.accountsRequest = this.request<AccountListResult & Record<string, unknown>>({
+        action: 'account_list',
+      }).finally(() => { this.accountsRequest = undefined; });
+    }
+    return this.accountsRequest;
   }
 
   async switchAccount(provider: string, label: string): Promise<void> {

@@ -1,10 +1,9 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
 import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
 import { WorkflowPanel } from './components/workflow/WorkflowPanel';
-import { SettingsModal } from './components/modals/SettingsModal';
 import { CommandPalette } from './components/modals/CommandPalette';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
 import { ToolsCatalogModal } from './components/tools/ToolsCatalogModal';
@@ -33,6 +32,10 @@ import type {
   InputRequest,
   ModelInfo,
 } from './services/bridge';
+
+const SettingsModal = lazy(() =>
+  import('./components/modals/SettingsModal').then(module => ({ default: module.SettingsModal })),
+);
 
 interface Chat {
   id: string;
@@ -467,11 +470,12 @@ export default function App() {
     const offSessions = bridge.onSessions((backendSessions: BackendSession[]) => {
       setChats(prev => {
         const updated = [...prev];
+        const indices = new Map(updated.map((chat, index) => [chat.id, index]));
         for (const s of backendSessions) {
           const targetId =
             s.id === '__companion__' && ownedSessionIdRef.current ? ownedSessionIdRef.current : s.id;
-          const idx = updated.findIndex(c => c.id === targetId);
-          if (idx >= 0) {
+          const idx = indices.get(targetId);
+          if (idx !== undefined) {
             const nextDir = s.working_dir || updated[idx].workingDir;
             updated[idx] = {
               ...updated[idx],
@@ -488,6 +492,7 @@ export default function App() {
               workingDir: nextDir,
             };
           } else if (s.id !== '__companion__') {
+            indices.set(s.id, updated.length);
             updated.push({
               id: s.id,
               title: resolveReadableChatTitle({
@@ -567,9 +572,10 @@ export default function App() {
       const pinSet = new Set(pinnedChatsRef.current);
       setChats(prev => {
         const updated = [...prev];
+        const indices = new Map(updated.map((chat, index) => [chat.id, index]));
         for (const s of storedList) {
-          const idx = updated.findIndex(c => c.id === s.id);
-          if (idx >= 0) {
+          const idx = indices.get(s.id);
+          if (idx !== undefined) {
             const nextDir = s.working_dir || updated[idx].workingDir;
             updated[idx] = {
               ...updated[idx],
@@ -587,6 +593,7 @@ export default function App() {
               workingDir: nextDir,
             };
           } else {
+            indices.set(s.id, updated.length);
             updated.push({
               id: s.id,
               title: resolveReadableChatTitle({
@@ -609,9 +616,6 @@ export default function App() {
     });
 
     const offTranscript = bridge.onTranscript((t: TranscriptPayload) => {
-      if (loadingChatIdRef.current === t.sessionId) {
-        setLoadingChatId(null);
-      }
       setChats(prev =>
         prev.map(c => {
           if (c.id !== t.sessionId) return c;
@@ -736,7 +740,7 @@ export default function App() {
     async (id: string) => {
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
-      if (id === activeChatIdRef.current) return;
+      if (id === activeChatIdRef.current && chatError?.id !== id) return;
       userInteractedRef.current = true;
       setIsStreaming(false);
       streamingMsgIdRef.current = null;
@@ -764,59 +768,33 @@ export default function App() {
         return;
       }
 
-      if (targetChat.messages.length === 0) {
-        setLoadingChatId(id);
-        try {
-          const transcript = await bridge.fetchTranscript(id);
-          if (transcript && transcript.messages.length > 0) {
-            setChats(prev =>
-              prev.map(c =>
-                c.id === id && c.messages.length === 0
-                  ? {
-                      ...c,
-                      title: resolveReadableChatTitle({
-                        existingTitle: c.title,
-                        messages: transcript.messages,
-                        id: c.id,
-                        workingDir: c.workingDir,
-                      }),
-                      messages: transcript.messages,
-                      preview:
-                        transcript.messages[transcript.messages.length - 1]?.content.slice(0, 60) ||
-                        c.preview,
-                    }
-                  : c,
-              ),
-            );
-          }
-        } finally {
-          setLoadingChatId(prev => (prev === id ? null : prev));
-        }
-      } else {
-        setLoadingChatId(null);
-      }
-
-      if (activeChatIdRef.current !== id) {
-        return;
-      }
-
-      if (!targetChat.isLive) {
-        try {
+      const needsLoad = targetChat.messages.length === 0 || !targetChat.isLive;
+      loadingChatIdRef.current = needsLoad ? id : null;
+      setLoadingChatId(loadingChatIdRef.current);
+      try {
+        if (!targetChat.isLive) {
+          // The resume response includes the transcript. A separate history
+          // request would read and send the same data twice.
           await bridge.resumeChat(id);
           if (activeChatIdRef.current === id) {
             setChats(prev => prev.map(c => (c.id === id ? { ...c, isLive: true } : c)));
           }
-        } catch (error) {
-          if (activeChatIdRef.current === id) {
-            bridge.setActiveSessionId(id);
-            setChatError({ id, message: error instanceof Error ? error.message : String(error) });
-          }
+        } else {
+          bridge.setActiveSessionId(id);
+          if (targetChat.messages.length === 0) await bridge.fetchTranscript(id);
         }
-      } else {
-        bridge.setActiveSessionId(id);
+      } catch (error) {
+        if (activeChatIdRef.current === id) {
+          setChatError({ id, message: error instanceof Error ? error.message : String(error) });
+        }
+      } finally {
+        if (loadingChatIdRef.current === id) {
+          loadingChatIdRef.current = null;
+          setLoadingChatId(null);
+        }
       }
     },
-    [chats, workingDir, setActiveTab, setSidebarOpen],
+    [chatError?.id, chats, workingDir, setActiveTab, setSidebarOpen],
   );
 
   const handleSelectWorkspace = useCallback((wsPath: string) => {
@@ -914,6 +892,7 @@ export default function App() {
 
   const handleSend = useCallback(
     (content: string, model: string, effort: string) => {
+      if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return;
       const modelCmdMatch = content.trim().match(/^\/model(?:\s+(.+))?$/i);
       if (modelCmdMatch) {
         const requested = modelCmdMatch[1]?.trim();
@@ -1020,7 +999,7 @@ export default function App() {
       try {
         await bridge.executeSlashCommand(command);
         if (command === '/rewind' && activeChatIdRef.current) {
-          bridge.fetchTranscript(activeChatIdRef.current);
+          bridge.fetchTranscript(activeChatIdRef.current).catch(() => {});
         }
       } catch {
         bridge.sendMessage(command, modelInfo.model, modelInfo.effort);
@@ -1145,10 +1124,13 @@ export default function App() {
 
         <main className="flex flex-col flex-1 min-w-0 overflow-hidden relative">
           {activeTab === 'chat' && (
-            <div className="flex flex-col flex-1 overflow-hidden">
+            <div className="ac-chat-workspace flex flex-col flex-1 overflow-hidden">
               {chatError?.id === activeChatId && (
-                <div role="alert" className="px-4 py-2 text-sm text-[var(--ac-text)] border-b border-[var(--ac-border)]">
-                  {chatError.message}
+                <div className="ac-inline-error">
+                  <span role="alert">{chatError.message}</span>
+                  <button type="button" onClick={() => handleSelectChat(chatError.id)}>
+                    {isAr ? 'إعادة المحاولة' : 'Retry'}
+                  </button>
                 </div>
               )}
               <ConversationView
@@ -1164,14 +1146,17 @@ export default function App() {
                 onBookmarkChat={handleBookmarkChat}
                 onRunSessionCommand={handleRunSessionCommand}
               />
-              <Composer
-                isStreaming={isStreaming}
-                hasWorkspace={hasWorkspace}
-                activeWorkspacePath={activeWorkspacePath}
-                onOpenWorkspace={handleSwitchWorkspace}
-                onSend={handleSend}
-                onStop={handleStop}
-              />
+              {(hasWorkspace || (activeChat?.messages.length ?? 0) > 0) && (
+                <Composer
+                  isStreaming={isStreaming}
+                  isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
+                  hasWorkspace={hasWorkspace}
+                  activeWorkspacePath={activeWorkspacePath}
+                  onOpenWorkspace={handleSwitchWorkspace}
+                  onSend={handleSend}
+                  onStop={handleStop}
+                />
+              )}
             </div>
           )}
 
@@ -1259,7 +1244,13 @@ export default function App() {
         </div>
       )}
 
-      {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <Suspense fallback={<div className="ac-dialog-loading" role="status">
+          {isAr ? 'جاري فتح الإعدادات…' : 'Opening settings…'}
+        </div>}>
+          <SettingsModal onClose={() => setSettingsOpen(false)} />
+        </Suspense>
+      )}
       {commandPaletteOpen && (
         <CommandPalette
           onClose={() => setCommandPaletteOpen(false)}

@@ -124,3 +124,72 @@ test('identical status snapshots avoid republishing chat and model state', async
   bridge.handleBackendResponse({ ...status, sessions: [{ id: 'chat-1', title: 'Renamed' }] });
   assert.equal(sessions.length, sessionCount + 1);
 });
+
+test('a late workflow response cannot overwrite the current subscription', async t => {
+  const bridge = await loadBridge('workflow-race');
+  t.after(() => bridge.stopPolling());
+  const requests = [];
+  const workflow = [];
+  bridge.ws = {
+    readyState: WebSocket.OPEN,
+    send: wire => requests.push(JSON.parse(wire)),
+  };
+  bridge.onWorkflow(state => workflow.push(state));
+
+  bridge.setWorkflowRequested(true);
+  const stale = requests[0].request_id;
+  bridge.setWorkflowRequested(false);
+  bridge.setWorkflowRequested(true);
+  bridge.handleBackendResponse({
+    action: 'status',
+    request_id: stale,
+    workflow: { swarm: [{ session_id: 'old-worker', status: 'running' }] },
+  });
+
+  assert.deepEqual(workflow.at(-1).agents, []);
+  assert.equal(requests.length, 2);
+  bridge.handleBackendResponse({
+    action: 'status',
+    request_id: requests[1].request_id,
+    workflow: { swarm: [{ session_id: 'new-worker', status: 'running' }] },
+  });
+  assert.equal(workflow.at(-1).agents[0].id, 'new-worker');
+});
+
+test('concurrent provider and account loads each send one request', async t => {
+  const bridge = await loadBridge('settings-requests');
+  t.after(() => bridge.stopPolling());
+  const requests = [];
+  bridge.ws = {
+    readyState: WebSocket.OPEN,
+    send: wire => requests.push(JSON.parse(wire)),
+  };
+
+  const providers = bridge.fetchProviders();
+  assert.equal(bridge.fetchProviders(), providers);
+  const accounts = bridge.listAccounts();
+  assert.equal(bridge.listAccounts(), accounts);
+
+  assert.deepEqual(requests.map(request => request.action), ['providers', 'account_list']);
+  bridge.handleBackendResponse({ request_id: requests[0].request_id, providers: [] });
+  bridge.handleBackendResponse({ request_id: requests[1].request_id, accounts: [] });
+  assert.equal(await providers, true);
+  assert.deepEqual((await accounts).accounts, []);
+});
+
+test('transcript errors reach the chat instead of looking like empty history', async t => {
+  const bridge = await loadBridge('transcript-error');
+  t.after(() => bridge.stopPolling());
+  const requests = [];
+  bridge.ws = {
+    readyState: WebSocket.OPEN,
+    send: wire => requests.push(JSON.parse(wire)),
+  };
+  const transcript = bridge.fetchTranscript('saved-chat');
+  bridge.handleBackendResponse({
+    request_id: requests[0].request_id,
+    ok: false,
+    error: 'Session storage unavailable',
+  });
+  await assert.rejects(transcript, /Session storage unavailable/);
+});

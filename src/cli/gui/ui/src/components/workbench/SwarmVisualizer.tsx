@@ -225,6 +225,7 @@ export function SwarmVisualizer({
 
   const waiting = workflow?.available === undefined;
   const unavailable = !connected || workflow?.available === false;
+  const running = !unavailable && agents.some(agent => agent.state === 'working');
   const hasAnySwarmState = agents.length > 0 || messages.length > 0 || todos.length > 0 || Boolean(planText);
 
   return (
@@ -247,7 +248,7 @@ export function SwarmVisualizer({
               <span
                 className={cn(
                   'text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded border',
-                  agents.length > 0
+                  running
                     ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
                     : 'bg-[var(--ac-control)] text-[var(--ac-text-muted)] border-[var(--ac-border)]',
                 )}
@@ -255,7 +256,7 @@ export function SwarmVisualizer({
                 {unavailable
                   ? (isAr ? 'غير متاح' : 'Unavailable')
                   : waiting ? (isAr ? 'جارٍ التحميل' : 'Loading')
-                  : agents.some(agent => agent.state === 'working') ? (isAr ? 'نشط' : 'Running') : (isAr ? 'خامل' : 'Idle')}
+                  : running ? (isAr ? 'نشط' : 'Running') : (isAr ? 'خامل' : 'Idle')}
               </span>
             </h2>
             <p className="text-xs text-[var(--ac-text-muted)]">

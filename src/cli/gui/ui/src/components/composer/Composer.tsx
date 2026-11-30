@@ -27,6 +27,7 @@ type Effort = (typeof EFFORTS)[number];
 
 interface ComposerProps {
   isStreaming: boolean;
+  isLoadingChat?: boolean;
   hasWorkspace: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace?: (path: string) => void;
@@ -36,6 +37,7 @@ interface ComposerProps {
 
 export function Composer({
   isStreaming,
+  isLoadingChat = false,
   hasWorkspace,
   activeWorkspacePath,
   onOpenWorkspace,
@@ -226,7 +228,7 @@ export function Composer({
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
-    if (!hasWorkspace || !trimmed || isStreaming || isTooLarge) return;
+    if (!hasWorkspace || !trimmed || isStreaming || isLoadingChat || isTooLarge) return;
 
     // Record into prompt history
     setPromptHistory(prev => {
@@ -263,7 +265,7 @@ export function Composer({
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [hasWorkspace, text, isStreaming, onSend, model, effort, modelList, isTooLarge]);
+  }, [hasWorkspace, text, isStreaming, isLoadingChat, onSend, model, effort, modelList, isTooLarge]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -369,7 +371,7 @@ export function Composer({
 
   return (
     <div
-      className="shrink-0 px-4 pb-4 pt-2.5 relative"
+      className="ac-composer shrink-0 px-4 pb-4 pt-2.5 relative"
       style={{ background: 'var(--ac-bg-canvas)', borderTop: '1px solid var(--ac-border)' }}
     >
       {/* Floating Slash Commands Suggestion Menu */}
@@ -705,7 +707,9 @@ export function Composer({
           style={{ borderTop: '1px solid var(--ac-border-subtle)' }}
         >
           <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
-            {activeWorkspacePath
+            {isLoadingChat
+              ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
+              : activeWorkspacePath
               ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for newline')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
@@ -727,10 +731,10 @@ export function Composer({
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!hasWorkspace || !text.trim() || isTooLarge}
+                disabled={!hasWorkspace || isLoadingChat || !text.trim() || isTooLarge}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
-                  hasWorkspace && text.trim() && !isTooLarge
+                  hasWorkspace && !isLoadingChat && text.trim() && !isTooLarge
                     ? {
                         background: 'var(--ac-gold)',
                         color: 'var(--ac-gold-text)',

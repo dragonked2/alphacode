@@ -594,7 +594,7 @@ export function ConversationView({
           followLatest.current = atLatest;
           setShowLatest(!atLatest);
         }}
-        className="flex-1 overflow-y-auto px-4 py-6 space-y-6"
+        className="ac-transcript flex-1 overflow-y-auto px-4 py-6 space-y-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
         {isLoadingChat && messages.length === 0 ? (
@@ -1140,7 +1140,7 @@ const MessageBubble = React.memo(function MessageBubble({
       id={`msg-${message.id}`}
       onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
       className={cn(
-        'group/msg flex gap-3 fade-in rounded-xl transition-all duration-300 p-1 select-text',
+        'ac-message-slot group/msg flex gap-3 rounded-xl p-1 select-text',
         isUser ? 'flex-row-reverse' : 'flex-row',
         isActiveMatch && 'ring-2 ring-[var(--ac-gold)] bg-[rgba(245,196,81,0.08)] shadow-lg'
       )}
@@ -1166,7 +1166,7 @@ const MessageBubble = React.memo(function MessageBubble({
       </div>
 
       {/* Content */}
-      <div className={cn('flex min-w-0 max-w-[78%] flex-col gap-1.5', isUser ? 'items-end' : 'items-start')}>
+      <div className={cn('flex min-w-0 max-w-[92%] sm:max-w-[82%] flex-col gap-1.5', isUser ? 'items-end' : 'items-start')}>
         {/* Header */}
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold" style={{ color: isErrorBanner ? 'var(--ac-danger)' : 'var(--ac-text-muted)' }}>

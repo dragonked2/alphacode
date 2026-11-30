@@ -304,3 +304,61 @@ body.light {
   :focus-visible { outline: 2px solid Highlight; }
   .ac-surface, .ac-elevated { border-color: CanvasText; }
 }
+
+/* Give chat the same reading width at any window size. */
+.ac-chat-workspace {
+  container-type: inline-size;
+}
+
+.ac-transcript > .ac-message-slot {
+  max-inline-size: 54rem;
+  margin-inline: auto;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 7rem;
+}
+
+.ac-inline-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: .65rem 1rem;
+  color: var(--ac-text);
+  background: var(--ac-danger-bg);
+  border-block-end: 1px solid var(--ac-danger-border);
+  font-size: .875rem;
+}
+
+.ac-inline-error button {
+  flex: none;
+  padding: .35rem .7rem;
+  border: 1px solid var(--ac-border);
+  border-radius: .45rem;
+  background: var(--ac-bg-surface);
+  cursor: pointer;
+}
+
+.ac-inline-error button:hover {
+  background: var(--ac-bg-elevated);
+}
+
+@container (width < 480px) {
+  .ac-transcript {
+    padding-inline: .65rem;
+  }
+}
+
+.ac-composer {
+  inline-size: min(100%, 58rem);
+  margin-inline: auto;
+}
+
+.ac-dialog-loading {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  background: #0008;
+  color: var(--ac-text);
+}

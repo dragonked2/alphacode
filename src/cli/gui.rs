@@ -613,6 +613,8 @@ struct Bridge {
     effort: String,
     runtime_for: Option<String>,
     runtime_available: bool,
+    last_runtime_probe: Option<(Instant, u64)>,
+    git_branch_cache: Option<(PathBuf, Instant, String)>,
     last_reconnect_attempt: Option<Instant>,
     workflow_requested: bool,
     gui_state: GuiPersistentState,
@@ -2136,6 +2138,7 @@ impl Bridge {
             self.effort.clear();
             self.runtime_available = false;
             self.runtime_for = Some(selected.to_string());
+            self.last_runtime_probe = None;
         }
         let auth_epoch = provider_connections::auth_completed_epoch();
         // The daemon holds the agent lock during generation. Keep the last
@@ -2147,9 +2150,12 @@ impl Bridge {
         {
             return;
         }
-        self.models.clear();
-        self.model_options.clear();
-        self.runtime_available = false;
+        if self.last_runtime_probe.is_some_and(|(last, epoch)| {
+            epoch == auth_epoch && last.elapsed() < Duration::from_secs(3)
+        }) {
+            return;
+        }
+        self.last_runtime_probe = Some((Instant::now(), auth_epoch));
         let action = if auth_epoch != self.last_auth_epoch {
             "refresh_auth"
         } else {
@@ -2246,6 +2252,7 @@ impl Bridge {
             selected
         };
         let result = self.desktop_output("model", target, Some(model)).await?;
+        self.last_runtime_probe = None;
         // The server answers with the resolved model id, which for a free-pool
         // selection is the raw internal name. Re-apply the display mapping so a
         // successful switch does not flip the picker back to that name.
@@ -2273,6 +2280,7 @@ impl Bridge {
             selected
         };
         let result = self.desktop_output("effort", target, Some(&effort)).await?;
+        self.last_runtime_probe = None;
         self.effort = result
             .get("effort")
             .and_then(Value::as_str)
@@ -4687,13 +4695,14 @@ impl Bridge {
         sockets.sort();
         sockets.dedup();
         // A stale daemon must not hold up status from healthy ones.
-        let results =
+        let sessions =
             futures::future::join_all(sockets.into_iter().take(16).map(|(debug, socket)| {
                 tokio::time::timeout(Duration::from_millis(1200), server_sessions(debug, socket))
-            }))
-            .await;
-        let selected_reply = self.selected_reply(selected).await;
-        let workflow = if self.workflow_requested {
+            }));
+        let workflow = async {
+            if !self.workflow_requested {
+                return Value::Null;
+            }
             match tokio::time::timeout(
                 Duration::from_millis(1200),
                 self.desktop_output("workflow", selected, None),
@@ -4705,9 +4714,9 @@ impl Bridge {
                     json!({"available": false, "todos": [], "swarm": [], "swarm_plan": null, "detail": "Work data is unavailable for this chat. It may be saved, disconnected, or still starting."})
                 }
             }
-        } else {
-            Value::Null
         };
+        let (results, selected_reply, workflow) =
+            tokio::join!(sessions, self.selected_reply(selected), workflow);
         let previous = std::mem::take(&mut self.sessions);
         let mut connected = 0;
         let unavailable = results
@@ -4836,7 +4845,19 @@ impl Bridge {
             .count();
         let dictation_available = !crate::config::config().dictation.command.trim().is_empty();
         let git_branch = match active_dir.as_deref() {
-            Some(dir) if dir.is_dir() => git_current_branch(dir).await,
+            Some(dir) if dir.is_dir() => {
+                if let Some((path, updated, branch)) = &self.git_branch_cache
+                    && path == dir
+                    && updated.elapsed() < Duration::from_secs(3)
+                {
+                    branch.clone()
+                } else {
+                    let branch = git_current_branch(dir).await;
+                    self.git_branch_cache =
+                        Some((dir.to_path_buf(), Instant::now(), branch.clone()));
+                    branch
+                }
+            }
             _ => String::new(),
         };
 
@@ -6251,7 +6272,10 @@ impl Bridge {
             "create_dir" => self.create_dir(&request).await,
             "delete_path" => self.delete_path(&request).await,
             "rename_path" => self.rename_path(&request).await,
-            "git_action" => self.git_action(&request).await,
+            "git_action" => {
+                self.git_branch_cache = None;
+                self.git_action(&request).await
+            }
             "shell_exec" => self.shell_exec(&request).await,
             "slash_commands" => self.slash_commands_list(),
             "slash_command" => self.execute_slash_command(&request).await,

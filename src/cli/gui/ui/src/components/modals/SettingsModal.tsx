@@ -60,8 +60,12 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   const setSection = (s: SettingsSection) => setSettingsSection(s);
 
   // Provider & Multi-Account Auth State
-  const [providers, setProviders] = useState<ProviderDescriptor[]>([]);
+  const [providers, setProviders] = useState<ProviderDescriptor[]>(() => bridge.getProviders());
   const [accounts, setAccounts] = useState<AccountDescriptor[]>([]);
+  const [providersStatus, setProvidersStatus] = useState<'loading' | 'ready' | 'error'>(
+    () => bridge.getProviders().length > 0 ? 'ready' : 'loading',
+  );
+  const [accountsStatus, setAccountsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [authMethod, setAuthMethod] = useState<'api_key' | 'oauth' | 'local'>('api_key');
   const [apiKey, setApiKey] = useState('');
@@ -100,12 +104,19 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   const [customWorkspace, setCustomWorkspace] = useState('');
 
   const loadAccounts = useCallback(async () => {
+    setAccountsStatus('loading');
     try {
       const res = await bridge.listAccounts();
       setAccounts(Array.isArray(res.accounts) ? res.accounts : []);
+      setAccountsStatus('ready');
     } catch {
-      // Optional depending on provider configuration
+      setAccountsStatus('error');
     }
+  }, []);
+
+  const loadProviders = useCallback(async () => {
+    setProvidersStatus('loading');
+    setProvidersStatus(await bridge.fetchProviders() ? 'ready' : 'error');
   }, []);
 
   const loadConfig = useCallback(async () => {
@@ -143,17 +154,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   }, []);
 
   useEffect(() => {
-    bridge.fetchProviders();
-    bridge.fetchCapabilities();
-    loadAccounts();
-    loadConfig();
-
-    const offProviders = bridge.onProviders(list => {
-      setProviders(list);
-      if (list.length > 0 && !selectedProviderId) {
-        setSelectedProviderId(list[0].id);
-      }
-    });
+    const offProviders = bridge.onProviders(setProviders);
 
     const offConn = bridge.onProviderConnection(status => {
       setConnectionStatus(status);
@@ -178,27 +179,36 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
       offModel();
       offWorkingDir();
     };
-  }, [selectedProviderId, loadAccounts, loadConfig]);
+  }, [loadAccounts]);
 
   useEffect(() => {
     if (section === 'doctor') loadDiagnosticsAndUsage();
     if (section === 'memory') loadMemoryAndSchedule();
     if (section === 'config' || section === 'models') loadConfig();
-    if (section === 'providers') loadAccounts();
-  }, [section, loadDiagnosticsAndUsage, loadMemoryAndSchedule, loadConfig, loadAccounts]);
+    if (section !== 'providers') return;
+    const load = () => { loadProviders(); loadAccounts(); };
+    if (bridge.getStatus() === 'connected') load();
+    else {
+      setProvidersStatus('error');
+      setAccountsStatus('error');
+    }
+    return bridge.onStatus(status => { if (status === 'connected') load(); });
+  }, [section, loadDiagnosticsAndUsage, loadMemoryAndSchedule, loadConfig, loadAccounts, loadProviders]);
 
   const selectedProvider = providers.find(p => p.id === selectedProviderId) || providers[0];
 
+  const providerId = selectedProvider?.id;
+  const defaultAuthMethod = selectedProvider?.api_key ? 'api_key'
+    : selectedProvider?.oauth ? 'oauth' : 'local';
+  const defaultApiBase = selectedProvider?.local ? 'http://localhost:11434' : '';
+
   useEffect(() => {
-    if (selectedProvider) {
-      if (selectedProvider.api_key) setAuthMethod('api_key');
-      else if (selectedProvider.oauth) setAuthMethod('oauth');
-      else if (selectedProvider.local) setAuthMethod('local');
-      setApiKey('');
-      setApiBase(selectedProvider.local ? 'http://localhost:11434' : '');
-      setSetupValue('');
-    }
-  }, [selectedProviderId, selectedProvider]);
+    if (!providerId) return;
+    setAuthMethod(defaultAuthMethod);
+    setApiKey('');
+    setApiBase(defaultApiBase);
+    setSetupValue('');
+  }, [providerId, defaultAuthMethod, defaultApiBase]);
 
   const handleConnectProvider = useCallback(() => {
     if (!selectedProvider) return;
@@ -348,7 +358,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6"
-      style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(6px)' }}
+      style={{ background: 'rgba(0,0,0,0.55)' }}
       dir={dir}
       onClick={e => e.target === e.currentTarget && onClose()}
     >
@@ -362,7 +372,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
         style={{
           background: 'var(--ac-bg-window)',
           borderColor: 'var(--ac-border)',
-          boxShadow: '0 25px 60px rgba(0,0,0,0.7), 0 0 40px rgba(241, 200, 106, 0.08)',
+          boxShadow: '0 20px 60px var(--ac-shadow)',
         }}
       >
         {/* Header */}
@@ -374,19 +384,15 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
             <div className="w-8 h-8 rounded-xl bg-[var(--ac-gold-soft)] border border-[rgba(241,200,106,0.25)] flex items-center justify-center">
               <Sparkles size={16} style={{ color: 'var(--ac-gold)' }} />
             </div>
-            <div>
-              <h2 className="text-base font-bold tracking-wide" style={{ color: 'var(--ac-text)' }}>
-                {isAr ? 'مركز إعدادات وتشخيص AlphaCode' : 'AlphaCode Settings, CLI & Workbench Console'}
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-[var(--ac-text)]">
+                {isAr ? 'الإعدادات' : 'Settings'}
               </h2>
-              <p className="text-xs text-zinc-400">
-                {configState.config_path ? (
-                  <span className="font-mono">{configState.config_path}</span>
-                ) : (
-                  isAr
-                    ? 'إدارة المزودات، الحسابات، أدوار الوكلاء، التشكيل العربي، التشخيص، والاستهلاك الحقيقي'
-                    : 'Providers, multi-account auth, agent role mapping, Arabic shaping, diagnostics & real usage'
-                )}
-              </p>
+              {configState.config_path && (
+                <p className="truncate font-mono text-xs text-[var(--ac-text-muted)]" title={configState.config_path}>
+                  {configState.config_path}
+                </p>
+              )}
             </div>
           </div>
           <button
@@ -439,7 +445,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                     </p>
                   </div>
                   <button
-                    onClick={() => { bridge.fetchProviders(); loadAccounts(); }}
+                    onClick={() => { loadProviders(); loadAccounts(); }}
                     className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/10 transition-colors cursor-pointer"
                   >
                     <RefreshCw size={13} />
@@ -457,7 +463,16 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       {accounts.length} {isAr ? 'حساب' : accounts.length === 1 ? 'account' : 'accounts'}
                     </span>
                   </div>
-                  {accounts.length === 0 ? (
+                  {accountsStatus === 'loading' && accounts.length === 0 ? (
+                    <p className="px-4 py-3 text-sm text-[var(--ac-text-muted)]" role="status">
+                      {isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}
+                    </p>
+                  ) : accountsStatus === 'error' ? (
+                    <div className="ac-inline-error">
+                      <span role="alert">{isAr ? 'تعذر تحميل الحسابات' : 'Could not load accounts.'}</span>
+                      <button type="button" onClick={loadAccounts}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
+                    </div>
+                  ) : accounts.length === 0 ? (
                     <div className="text-xs text-zinc-400 py-1">
                       {isAr
                         ? 'لا توجد حسابات OAuth مسجلة حالياً. اختر أي مزود بالأسفل وسجل الدخول بالمتصفح ليظهر إيميلك وحالته هنا.'
@@ -541,7 +556,18 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-48 overflow-y-auto pr-1">
+                {providersStatus === 'loading' && providers.length === 0 && (
+                  <p role="status" className="text-sm text-[var(--ac-text-muted)]">
+                    {isAr ? 'جاري تحميل المزودات…' : 'Loading providers…'}
+                  </p>
+                )}
+                {providersStatus === 'error' && (
+                  <div className="ac-inline-error">
+                    <span role="alert">{isAr ? 'تعذر تحميل المزودات' : 'Could not refresh providers.'}</span>
+                    <button type="button" onClick={loadProviders}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pe-1">
                   {providers.map(p => {
                     const isSelected = selectedProvider?.id === p.id;
                     return (
