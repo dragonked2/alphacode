@@ -407,6 +407,64 @@ pub fn build_auto_poke_message(incomplete_count: usize) -> String {
     )
 }
 
+/// Synthetic continuation sent when the model ends a turn by reporting its
+/// own work as partial or deferred (a checkpoint summary) instead of
+/// finishing it. Registered in [`is_auto_poke_message`] so the transcript
+/// renderer treats it like every other synthetic continuation.
+pub const DEFERRED_WORK_CONTINUATION_MESSAGE: &str = "Your last message reported the task as partial or listed steps as not done, then stopped. Continue now with the next unfinished step and keep working until the task is complete. Do not end with another checkpoint summary, status report, or an offer to continue.";
+
+/// Whether a visible assistant reply reports the task as unfinished and
+/// defers the rest — a checkpoint summary ("Status: PARTIAL", "next steps
+/// (not done): ...", "I'm pausing there", "let me know if you'd like me to
+/// continue with ...") rather than a completed answer.
+///
+/// The markers are deliberately concrete-work signals, not closing
+/// pleasantries: a bare "let me know if you want me to keep going" does not
+/// match, while the same offer naming the deferred work ("...continue with
+/// the catalog/login wiring") does. The scan covers the whole reply, not
+/// just the last line, because deferral markers live mid-summary (the
+/// status label, the not-done list) while the last line is often a generic
+/// sign-off. Shared by the turn loops (in-turn recovery) and the TUI
+/// auto-poke decision (turn-end recovery) so the two cannot drift.
+pub fn text_defers_remaining_work(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const DEFERRAL_MARKERS: &[&str] = &[
+        // The prompt's own outcome labels, reported as the turn's status.
+        "status: partial",
+        "status: in_progress",
+        "status: in progress",
+        // Work the reply itself lists as unfinished.
+        "not done",
+        "not yet done",
+        "not yet complete",
+        "not yet completed",
+        "not yet implemented",
+        "not yet wired",
+        "remains to be",
+        "still needs to",
+        "still need to",
+        "work remaining",
+        "remaining work",
+        // Checkpoint-and-stop phrasing.
+        "i'm pausing",
+        "i am pausing",
+        "pausing there",
+        "pausing here",
+        "i'm stopping here",
+        "stopping here",
+        "from this checkpoint",
+        "continue in a follow-up",
+        "continue in a follow up",
+        // Offers to continue that name the deferred work as the next step.
+        "if you'd like me to continue",
+        "if you would like me to continue",
+        "if you want me to continue",
+        "if you'd like me to proceed",
+        "if you want me to proceed",
+    ];
+    DEFERRAL_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// Longest list of named todos a gate continuation will spell out, so a big
 /// plan cannot turn one nudge into a wall of text.
 const GATE_NAMED_TODO_LIMIT: usize = 6;
@@ -667,6 +725,7 @@ fn canonical_gate_text(message: &str) -> &str {
 pub fn is_auto_poke_message(message: &str) -> bool {
     let trimmed = canonical_gate_text(message);
     is_incomplete_poke(trimmed)
+        || trimmed.starts_with(DEFERRED_WORK_CONTINUATION_MESSAGE)
         || trimmed.starts_with(TODO_CLOSED_FEEDBACK_LOOP_CONTINUATION_MESSAGE)
         || trimmed.starts_with(LEGACY_TODO_HILL_CLIMBABILITY_CONTINUATION_MESSAGE)
         || trimmed.starts_with(LEGACY_TODO_ALIGNMENT_CONTINUATION_MESSAGE)

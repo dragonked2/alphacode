@@ -15,6 +15,25 @@ adheres to [Semantic Versioning](https://semver.org/).
   use — now applies the same recovery, asking for the described call
   instead of ending the turn on a promise. A regression test pins the
   mid-task status-report shape that previously ended a live session.
+- Sessions no longer end at a checkpoint summary. When a reply reports its
+  own work as partial or deferred ("Status: PARTIAL", "next steps (not
+  done): …", "I'm pausing there"), both turn loops now ask the model to
+  continue with the next unfinished step instead of ending the turn and
+  waiting for the user to type "continue". The detection is shared with
+  the TUI auto-poke decision, and bare closing pleasantries do not trigger
+  it.
+- Auto-poke is on by default and no longer disarms silently when a session
+  has no registered todos: if the final reply describes unfinished work,
+  the session is poked from the reply text (bounded by the existing
+  no-progress attempt cap, which now reports visibly when it stops). A
+  background-task wake turn now restates the session's open todos.
+- Turn-ending parity between the two loops: the non-streaming loop now
+  also rescues stranded `tool_use` stops, surfaces guardrail notices
+  alongside non-empty replies instead of only in print mode, tells the
+  user when a turn ends with work the reply described as unfinished
+  (continuation budget exhausted) instead of ending silently, and returns
+  the same plain-language provider error explanations as the streaming
+  loop.
 
 ## [1.1.26]
 

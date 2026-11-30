@@ -299,8 +299,9 @@ swarm = true
 # Mermaid: render Mermaid code blocks and tell the model that diagrams are supported
 mermaid = true
 # Auto-poke: automatically nudge the model to continue when it stops with
-# incomplete todos. Use /poke on to opt in for the session.
-auto_poke = false
+# incomplete todos, or with a reply that reports its own work as deferred.
+# Use /poke off to opt out for the session.
+auto_poke = true
 # Include timestamps in provider prompts. Session history always records its own timestamps.
 message_timestamps = false
 # Persist memory injections into session history instead of sending them as request-only ephemeral context

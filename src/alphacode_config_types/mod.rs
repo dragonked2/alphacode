@@ -1053,8 +1053,9 @@ pub struct FeatureConfig {
     /// Enable Mermaid rendering and Mermaid-specific model guidance (default: true)
     pub mermaid: bool,
     /// Default state of auto-poke (automatic follow-up when the model stops with
-    /// incomplete todos). `/poke on` / `/poke off` still override this per session
-    /// (default: false)
+    /// incomplete todos, or with a reply that reports its own work as deferred).
+    /// `/poke on` / `/poke off` still override this per session
+    /// (default: true)
     pub auto_poke: bool,
     /// Inject timestamps into user messages and tool results sent to the model (default: false)
     pub message_timestamps: bool,
@@ -1081,7 +1082,7 @@ impl Default for FeatureConfig {
             memory: true,
             swarm: true,
             mermaid: true,
-            auto_poke: false,
+            auto_poke: true,
             message_timestamps: false,
             persist_memory_injections: false,
             kv_cache_miss_notices: true,

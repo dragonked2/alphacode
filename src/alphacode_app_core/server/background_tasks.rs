@@ -54,14 +54,30 @@ pub(super) async fn dispatch_background_task_completion(
         ));
     }
 
+    // The wake turn is the session's one chance to pick the task back up, so
+    // restate what is still open instead of a bare "continue if useful": a
+    // wake brief that names the open todos gives the model its plan back.
+    let mut wake_hint = "A background task for this session just finished. Review the completion message and continue if useful.".to_string();
+    if let Ok(todos) = crate::todo::load_todos(&task.session_id) {
+        let open: Vec<&str> = todos
+            .iter()
+            .filter(|todo| todo.status != "completed" && todo.status != "cancelled")
+            .take(6)
+            .map(|todo| todo.content.as_str())
+            .collect();
+        if !open.is_empty() {
+            wake_hint.push_str(&format!(
+                " Open todos for this session: {}.",
+                open.join("; ")
+            ));
+        }
+    }
+
     if task.wake
         && !run_live_turn_if_idle(
             &task.session_id,
             &notification,
-            Some(
-                "A background task for this session just finished. Review the completion message and continue if useful."
-                    .to_string(),
-            ),
+            Some(wake_hint),
             sessions,
             LiveTurnSwarmContext::new(
                 swarm_members,
