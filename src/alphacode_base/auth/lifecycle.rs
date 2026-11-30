@@ -894,6 +894,7 @@ fn normalized_login_provider_id(provider_id: &str) -> Option<&'static str> {
         "copilot" => Some("copilot"),
         "gemini" => Some("gemini"),
         "antigravity" => Some("antigravity"),
+        "muse" => Some("muse"),
         _ => None,
     }
 }
@@ -1605,6 +1606,7 @@ mod tests {
             "copilot",
             "gemini",
             "antigravity",
+            "muse",
         ] {
             assert!(
                 covered.contains(&expected),
