@@ -2046,13 +2046,14 @@ impl Registry {
                 .and_then(|url| url::Url::parse(url).ok())
             && let Some(host) = url.host_str()
         {
-            static HOST_RATE: std::sync::LazyLock<
-                crate::alphacode_security_core::probe_runtime::HostRateLimiter,
-            > = std::sync::LazyLock::new(|| {
-                crate::alphacode_security_core::probe_runtime::HostRateLimiter::new(1)
-                    .expect("positive host rate")
-            });
-            HOST_RATE.wait(host).await.map_err(anyhow::Error::msg)?;
+            // Per-host pacing from the session policy: the policy rate is
+            // the default profile and explicit per-host profiles override
+            // it. Sessions without installed scope keep the historical
+            // default (1 req/s, burst 1 per host).
+            scope::session_host_limiter(&ctx.session_id)
+                .wait(host)
+                .await
+                .map_err(anyhow::Error::msg)?;
         }
 
         if resolved_name == "httpflow" {

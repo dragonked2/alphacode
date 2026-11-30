@@ -121,6 +121,7 @@ impl Agent {
         let mut context_limit_retries = 0u32;
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
+        let mut announced_tool_continuations = 0u32;
         let mut security_report_corrections = 0u32;
         // Counter for retries scheduled after a transient provider / transport
         // error (5xx, 429 with rate-limit words, network EOF, ...). Bounded
@@ -1529,6 +1530,23 @@ impl Agent {
                     &mut incomplete_continuations,
                 )? {
                     NoToolCallOutcome::Break => {
+                        // A reply that announces its next step in text
+                        // ("Let me run …") but emits no tool call has done
+                        // nothing; ask for the call it described instead of
+                        // ending the turn on a promise. The non-streaming
+                        // loop already recovers this way — keep the two
+                        // loops in step so streaming sessions get the same
+                        // recovery instead of ending silently mid-task.
+                        if saw_message_end
+                            && !text_content.trim().is_empty()
+                            && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && self.maybe_continue_announced_tool_call(
+                                &text_content,
+                                &mut announced_tool_continuations,
+                            )?
+                        {
+                            continue;
+                        }
                         if let Some(mission) = open_mission
                             && saw_message_end
                             && !text_content.trim().is_empty()

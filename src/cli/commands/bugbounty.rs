@@ -8,6 +8,7 @@
 use serde_json::json;
 
 use crate::alphacode_app_core::bugbounty_doctor::{self, ToolStatus};
+use crate::alphacode_app_core::bugbounty_error::BountyError;
 use crate::alphacode_app_core::bugbounty_install::{self, InstallOutcome};
 
 /// The pipeline most bug-bounty engagements need, used when `install` is
@@ -219,7 +220,23 @@ async fn orchestrate(
         return Ok(());
     }
 
-    let outcomes = bugbounty_executor::run_workflow(&orchestrator, &output_dir, resume).await?;
+    // A typed failure names its category and recovery hint on stderr
+    // before the error propagates to the top-level printer, so a
+    // failed run says *what kind* of failure it was, not just the
+    // message.
+    let outcomes = match bugbounty_executor::run_workflow(&orchestrator, &output_dir, resume).await
+    {
+        Ok(outcomes) => outcomes,
+        Err(err) => {
+            if let Some(bounty) = err.downcast_ref::<BountyError>() {
+                eprintln!("bug bounty failed [{}]: {err}", bounty.category());
+                if let Some(hint) = bounty.recovery_hint() {
+                    eprintln!("recovery: {hint}");
+                }
+            }
+            return Err(err);
+        }
+    };
 
     let summary = orchestrator.get_summary().await;
     let disposition = bugbounty_executor::workflow_disposition(&orchestrator).await;
@@ -234,6 +251,7 @@ async fn orchestrate(
                     "task": o.task_id,
                     "ok": o.ok,
                     "partial": o.partial,
+                    "error_category": o.error_category,
                     "note": o.note,
                 }))
                 .collect::<Vec<_>>(),

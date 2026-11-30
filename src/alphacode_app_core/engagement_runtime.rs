@@ -364,7 +364,7 @@ pub struct FindingDecision {
 
 /// Run the full decision path for a finding that already passed the
 /// proof and scope gates in [`validate_hunt_finding`].
-fn decide_hunt_finding(
+pub(crate) fn decide_hunt_finding(
     state: &EngagementRuntime,
     finding: &crate::alphacode_security_core::Finding,
     policy: &crate::alphacode_security_core::ScopePolicy,
@@ -395,6 +395,109 @@ fn decide_hunt_finding(
         arbitration,
         severity_assessment,
     })
+}
+
+/// Host of a URL or bare hostname, if the string parses as either.
+fn host_of_url(value: &str) -> Option<String> {
+    if let Ok(parsed) = url::Url::parse(value) {
+        return parsed.host_str().map(str::to_string);
+    }
+    // Bare hostname without a scheme.
+    let host = value.trim().trim_end_matches('/');
+    if !host.is_empty() && !host.contains('/') && !host.contains(' ') {
+        return Some(host.to_ascii_lowercase());
+    }
+    None
+}
+
+/// The operator's target root: the host of the first recorded exchange,
+/// else the host of the first investigation lead's asset, else the hunt
+/// objective itself. The operator's analyze handler reads the discovered
+/// surface, not the root, so the fallback only labels the scope.
+fn operator_target_root(state: &EngagementRuntime) -> String {
+    for exchange in &state.exchanges {
+        if let Some(host) = host_of_url(&exchange.url) {
+            return host;
+        }
+    }
+    for lead in state.research.investigation.leads().values() {
+        if let Some(host) = host_of_url(&lead.asset) {
+            return host;
+        }
+    }
+    state.research.objective.clone()
+}
+
+/// Build the operator's view of the live hunt surface from recorded
+/// exchanges (real request/response observations) and investigation
+/// leads (assets under test). Endpoints carry their observed method,
+/// path and status; `requires_auth` is set only on a 401/403, so an
+/// endpoint is never assumed authenticated — the operator's
+/// auth-bypass hypothesis fires only on observed evidence. Hosts come
+/// from exchange URLs and lead assets.
+fn operator_scope(state: &EngagementRuntime) -> crate::alphacode_security_core::LiveScope {
+    use crate::alphacode_security_core::{
+        DiscoveredEndpoint, DiscoveredHost, EngagementMode, LiveScope,
+    };
+    let mut scope = LiveScope::new(EngagementMode::BugBounty, operator_target_root(state));
+    for exchange in &state.exchanges {
+        let path = url::Url::parse(&exchange.url)
+            .map(|parsed| parsed.path().to_string())
+            .unwrap_or_default();
+        scope.add_endpoint(DiscoveredEndpoint {
+            url: exchange.url.clone(),
+            method: exchange.method.clone(),
+            path,
+            status_code: Some(exchange.status),
+            requires_auth: matches!(exchange.status, 401 | 403),
+            discovered_by: exchange.source_tool.clone(),
+            ..Default::default()
+        });
+        if let Some(host) = host_of_url(&exchange.url) {
+            scope.add_host(DiscoveredHost {
+                hostname: host,
+                ip_addresses: Vec::new(),
+                ports: Vec::new(),
+                technologies: Vec::new(),
+                services: Vec::new(),
+            });
+        }
+    }
+    for lead in state.research.investigation.leads().values() {
+        if let Some(host) = host_of_url(&lead.asset) {
+            scope.add_host(DiscoveredHost {
+                hostname: host,
+                ip_addresses: Vec::new(),
+                ports: Vec::new(),
+                technologies: Vec::new(),
+                services: Vec::new(),
+            });
+        }
+    }
+    scope
+}
+
+/// Ask the security operator what to do next with the hunt's live
+/// surface, following the `decide_hunt_finding` pattern: build a
+/// `SecurityContext` from the runtime's own state and run one operator
+/// action over it. `AnalyzeAndHypothesize` reads only the discovered
+/// surface, so the context carries no hypotheses or findings of its
+/// own — the operator derives its next actions and agent assignments
+/// from the endpoints, hosts and technologies the hunt actually
+/// recorded.
+fn decide_hunt_step(
+    state: &EngagementRuntime,
+) -> Result<crate::alphacode_security_core::OperatorDecision> {
+    use crate::alphacode_security_core::{OperatorAction, SecurityContext, SecurityOperator};
+    let context = SecurityContext::new(
+        state.research.session_id.clone(),
+        state.research.objective.clone(),
+        operator_scope(state),
+    );
+    Ok(SecurityOperator::decide(
+        &context,
+        OperatorAction::AnalyzeAndHypothesize,
+    ))
 }
 
 /// Build the severity-assessment input from the finding, its recorded
@@ -590,6 +693,16 @@ pub fn refresh_hunt_queue(
         crate::alphacode_security_core::research_session::write_private_atomic(
             &hunt_directory(session)?.join("hypotheses.json"),
             &serde_json::to_vec_pretty(&scored)?,
+        )?;
+        // The operator's next-step decision rides alongside the ranked
+        // queue so the live loop reads both on every refresh: which
+        // boundary to test next, which skills to load, which specialist
+        // agent to spawn — derived from the surface the hunt actually
+        // recorded, not from a stale plan.
+        let decision = decide_hunt_step(state)?;
+        crate::alphacode_security_core::research_session::write_private_atomic(
+            &hunt_directory(session)?.join("operator_decision.json"),
+            &serde_json::to_vec_pretty(&decision)?,
         )?;
         Ok(())
     })
@@ -1124,5 +1237,101 @@ impl EngagementRuntime {
         self.root_candidates.push(candidate.clone());
         self.dedup.submit(candidate);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A runtime with the given recorded exchanges, mirroring
+    /// `ensure_started`'s literal (there is no constructor).
+    fn runtime_with_exchanges(exchanges: Vec<HttpExchange>) -> EngagementRuntime {
+        EngagementRuntime {
+            version: 1,
+            policy: None,
+            research: ResearchSession::new("test-session", "hunt example.com"),
+            ledger: ResourceLedger::default(),
+            calls: BTreeMap::new(),
+            exchanges,
+            plans: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            proofs: BTreeMap::new(),
+            dedup: Deduplicator::new(),
+            root_candidates: Vec::new(),
+            retests: BTreeMap::new(),
+            session_guard: None,
+            controls: Default::default(),
+            coverage: Default::default(),
+            invalid_measurements: Default::default(),
+            phase_started_at: None,
+            dispatch_attempts: Default::default(),
+            bundles: Default::default(),
+            dns: Default::default(),
+            active_queue: Default::default(),
+            setup_intents: Default::default(),
+            parked: Default::default(),
+            session_headers: Default::default(),
+        }
+    }
+
+    fn exchange(url: &str, status: u16) -> HttpExchange {
+        HttpExchange {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            request_body: None,
+            status,
+            response_headers: Vec::new(),
+            response_body: None,
+            source_tool: "httpflow".to_string(),
+        }
+    }
+
+    /// The operator's next-step decision reads the surface the hunt
+    /// actually recorded: one observed endpoint yields the
+    /// authorization-boundary hypothesis and its specialist agent.
+    #[test]
+    fn operator_decision_follows_the_recorded_surface() {
+        let state = runtime_with_exchanges(vec![exchange("https://example.com/api/users", 200)]);
+        let decision = decide_hunt_step(&state).expect("operator decides");
+        assert_eq!(decision.action, "analyze");
+        assert_eq!(
+            decision.details,
+            "Analysis of 1 endpoints, 1 hosts, 0 technologies"
+        );
+        assert_eq!(
+            decision.next_actions,
+            vec![
+                "Prioritize object and action boundaries for authorization tests using permitted accounts and controls"
+                    .to_string()
+            ]
+        );
+        assert_eq!(decision.agents_to_spawn.len(), 1);
+        assert_eq!(decision.agents_to_spawn[0].agent_type, "analysis");
+        assert_eq!(
+            decision.agents_to_spawn[0].task,
+            "Authorization boundary testing"
+        );
+        assert_eq!(decision.agents_to_spawn[0].priority, 1);
+        assert!(!decision.skills_to_load.is_empty());
+    }
+
+    /// A 401 is observed evidence of an auth boundary, so the decision
+    /// adds the authentication-bypass hypothesis beside the
+    /// authorization one — never on an assumed-auth endpoint.
+    #[test]
+    fn operator_decision_adds_auth_bypass_only_on_observed_401() {
+        let state = runtime_with_exchanges(vec![exchange("https://example.com/admin", 401)]);
+        let decision = decide_hunt_step(&state).expect("operator decides");
+        assert_eq!(decision.next_actions.len(), 2);
+        assert!(
+            decision
+                .next_actions
+                .iter()
+                .any(|action| action.contains("authentication bypass")),
+            "401 endpoint must yield an auth-bypass hypothesis: {:?}",
+            decision.next_actions
+        );
+        assert_eq!(decision.agents_to_spawn.len(), 2);
     }
 }

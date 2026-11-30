@@ -896,6 +896,10 @@ impl GraphQlFieldAccess {
 }
 
 /// The outcome of reviewing GraphQL field access.
+///
+/// `supporting_exchanges` is a per-field count: for a reported leak it is
+/// the largest exchange count among the independently reported fields, never
+/// a sum across fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphQlAssessment {
     pub verdict: AuthorizationVerdict,
@@ -920,7 +924,111 @@ impl GraphQlAssessment {
 /// requesting identity is not its owner, the resolver resolved it, and the
 /// returned value was protected data rather than a permission message. Anything
 /// less is a lead.
+///
+/// Evidence is pooled **per field**, never across fields: the two-exchange
+/// floor and every requirement are judged on one field's own exchanges, so
+/// two different fields each observed once cannot jointly satisfy the floor
+/// for either of them. `supporting_exchanges` on the combined assessment is
+/// the largest per-field exchange count among the reported fields, not a sum.
 pub fn analyze_graphql(accesses: &[GraphQlFieldAccess]) -> GraphQlAssessment {
+    let mut by_field: std::collections::BTreeMap<&str, Vec<GraphQlFieldAccess>> =
+        std::collections::BTreeMap::new();
+    for access in accesses {
+        by_field
+            .entry(access.field_path.as_str())
+            .or_default()
+            .push(access.clone());
+    }
+    if by_field.is_empty() {
+        return GraphQlAssessment {
+            verdict: AuthorizationVerdict::Inconclusive,
+            leaking_fields: Vec::new(),
+            false_positive_causes: Vec::new(),
+            unmet_requirements: vec![AuthzRequirement {
+                kind: RequirementKind::EstablishBaseline,
+                detail: "no GraphQL field access was observed".into(),
+            }],
+            explanation: "no GraphQL field access was observed".to_string(),
+            supporting_exchanges: 0,
+        };
+    }
+    // One field: the per-field verdict is the whole answer, verbatim.
+    if by_field.len() == 1 {
+        let (_, group) = by_field.into_iter().next().expect("one field");
+        return analyze_graphql_field(&group);
+    }
+    // Split fields into independently reportable leaks and everything else.
+    // A pending field's unmet requirements never block a reportable field:
+    // they are leads, named in the explanation, not bars on another field's
+    // finding. They only surface structurally when nothing is reportable.
+    let mut reportable: Vec<GraphQlAssessment> = Vec::new();
+    let mut pending: Vec<(String, GraphQlAssessment)> = Vec::new();
+    let mut explanations = Vec::new();
+    for (field, group) in &by_field {
+        let assessment = analyze_graphql_field(group);
+        explanations.push(format!("{field}: {}", assessment.explanation));
+        if assessment.verdict == AuthorizationVerdict::GraphQlFieldLeak
+            && assessment.unmet_requirements.is_empty()
+        {
+            reportable.push(assessment);
+        } else {
+            pending.push((field.to_string(), assessment));
+        }
+    }
+    let mut leaking_fields = Vec::new();
+    let mut causes: Vec<FalsePositiveCause> = Vec::new();
+    let mut requirements = Vec::new();
+    let mut supporting_exchanges = 0usize;
+    let verdict =
+        if !reportable.is_empty() {
+            for assessment in &reportable {
+                leaking_fields.extend(assessment.leaking_fields.iter().cloned());
+                supporting_exchanges = supporting_exchanges.max(assessment.supporting_exchanges);
+                for cause in &assessment.false_positive_causes {
+                    if !causes.contains(cause) {
+                        causes.push(*cause);
+                    }
+                }
+            }
+            AuthorizationVerdict::GraphQlFieldLeak
+        } else if pending.iter().any(|(_, assessment)| {
+            assessment.verdict == AuthorizationVerdict::Inconclusive
+                || !assessment.unmet_requirements.is_empty()
+        }) {
+            for (field, assessment) in &pending {
+                for cause in &assessment.false_positive_causes {
+                    if !causes.contains(cause) {
+                        causes.push(*cause);
+                    }
+                }
+                requirements.extend(assessment.unmet_requirements.iter().map(|r| {
+                    AuthzRequirement {
+                        kind: r.kind,
+                        detail: format!("field `{field}`: {}", r.detail),
+                    }
+                }));
+            }
+            AuthorizationVerdict::Inconclusive
+        } else {
+            AuthorizationVerdict::CorrectlyEnforced
+        };
+    leaking_fields.sort();
+    leaking_fields.dedup();
+    GraphQlAssessment {
+        verdict,
+        leaking_fields,
+        false_positive_causes: causes,
+        unmet_requirements: requirements,
+        explanation: explanations.join("; "),
+        supporting_exchanges,
+    }
+}
+
+/// Review GraphQL field access for a single field.
+///
+/// Same rules as [`analyze_graphql`], scoped to one field's accesses: the
+/// two-exchange floor counts only this field's exchanges.
+fn analyze_graphql_field(accesses: &[GraphQlFieldAccess]) -> GraphQlAssessment {
     let leaks: Vec<&GraphQlFieldAccess> = accesses.iter().filter(|a| a.is_unprotected()).collect();
 
     if leaks.is_empty() {
@@ -2225,6 +2333,64 @@ mod tests {
         ];
         let assessment = analyze_graphql(&accesses);
         assert_eq!(assessment.verdict, AuthorizationVerdict::CorrectlyEnforced);
+    }
+
+    #[test]
+    fn graphql_exchanges_are_pooled_per_field_not_across_fields() {
+        // The pooling trap: two fields each observed once used to satisfy
+        // the two-exchange floor jointly, reporting a leak neither field
+        // had independently reproduced. Each field now needs its own
+        // second exchange.
+        let accesses = vec![
+            GraphQlFieldAccess::read("invoice", "invoice.owner.ssn", "low-1")
+                .with_parent(Some("owner-1".into()), ResourceVisibility::Private)
+                .observed(true, true)
+                .with_exchange("g1"),
+            GraphQlFieldAccess::read("invoice", "invoice.owner.email", "low-1")
+                .with_parent(Some("owner-1".into()), ResourceVisibility::Private)
+                .observed(true, true)
+                .with_exchange("g2"),
+        ];
+        let assessment = analyze_graphql(&accesses);
+        assert_eq!(assessment.verdict, AuthorizationVerdict::Inconclusive);
+        assert!(!assessment.is_reportable(), "{assessment:#?}");
+        assert!(assessment.leaking_fields.is_empty());
+        assert!(
+            assessment
+                .unmet_requirements
+                .iter()
+                .any(|r| r.kind == RequirementKind::RepeatIndependently),
+            "{assessment:#?}"
+        );
+    }
+
+    #[test]
+    fn graphql_reportable_field_does_not_carry_a_pending_field() {
+        // One field independently reproduced (two exchanges); a second field
+        // observed once is a lead, not part of the finding.
+        let accesses = vec![
+            GraphQlFieldAccess::read("invoice", "invoice.owner.ssn", "low-1")
+                .with_parent(Some("owner-1".into()), ResourceVisibility::Private)
+                .observed(true, true)
+                .with_exchange("g1"),
+            GraphQlFieldAccess::read("invoice", "invoice.owner.ssn", "low-1")
+                .with_parent(Some("owner-1".into()), ResourceVisibility::Private)
+                .observed(true, true)
+                .with_exchange("g2"),
+            GraphQlFieldAccess::read("invoice", "invoice.owner.email", "low-1")
+                .with_parent(Some("owner-1".into()), ResourceVisibility::Private)
+                .observed(true, true)
+                .with_exchange("g3"),
+        ];
+        let assessment = analyze_graphql(&accesses);
+        assert_eq!(assessment.verdict, AuthorizationVerdict::GraphQlFieldLeak);
+        assert!(assessment.is_reportable(), "{assessment:#?}");
+        assert_eq!(
+            assessment.leaking_fields,
+            vec!["invoice.owner.ssn".to_string()]
+        );
+        assert_eq!(assessment.supporting_exchanges, 2);
+        assert!(assessment.unmet_requirements.is_empty(), "{assessment:#?}");
     }
 
     #[test]

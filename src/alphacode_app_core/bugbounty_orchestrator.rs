@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::alphacode_app_core::bugbounty_error::{BountyError, RetryClass, classify_retry};
 use crate::alphacode_security_core::coverage::{self, CoverageDashboard, CoverageTracker};
 use crate::alphacode_security_core::proof::{HttpExchange, ProofObject, ProofVerdict};
 use crate::alphacode_security_core::{
@@ -391,6 +392,12 @@ const NO_SIGNAL_TURN_LIMIT: u32 = 10;
 
 /// Whether a failed task's error is one a second attempt can plausibly clear.
 ///
+/// Legacy fallback for errors that were already stringified before they
+/// reached the orchestrator (tool output, anyhow messages with no typed
+/// payload). Typed errors never reach this function: [`note_failed_attempts`]
+/// classifies those with [`RetryClass`] first (see `classify_retry`), and
+/// only falls back here when the error carries no retry signal at all.
+///
 /// Retrying is not free: another attempt spends budget and sends more traffic
 /// at the target. This therefore retries only *transient* conditions and
 /// deliberately excludes the ones that are permanent by construction.
@@ -544,6 +551,14 @@ pub struct BugBountyOrchestrator {
     /// actually found. `adapt_pending_priorities` consumes this map.
     pub tool_outcomes:
         Arc<RwLock<HashMap<String, crate::alphacode_security_core::ActionOutcomeStats>>>,
+    /// The adaptive decision cycle: fed by `record_task_outcomes` with
+    /// every wave's per-task outcome, so its action ranking, stopping
+    /// judgement and trajectory reflect what the hunt actually did —
+    /// not an empty history. The cycle is in-memory only and is NOT
+    /// persisted on `--resume` (the same pre-existing gap as
+    /// `tool_outcomes`): a resumed run rebuilds it from an empty
+    /// history. `cycle_snapshot` exposes its state for reports.
+    pub cycle: Arc<RwLock<crate::alphacode_security_core::AdaptiveCycle>>,
     /// The priority each task had when first observed, captured before
     /// any adaptation. Adaptations are always recomputed from this base
     /// so repeated waves cannot compound drift.
@@ -561,8 +576,9 @@ type InvalidHypothesisRows = Vec<(String, Option<String>)>;
 impl BugBountyOrchestrator {
     /// Create a new orchestrator for the given target.
     pub fn new(target: impl Into<String>) -> Self {
+        let target: String = target.into();
         Self {
-            target: target.into(),
+            target: target.clone(),
             intelligence: Arc::new(RwLock::new(Default::default())),
             current_phase: Arc::new(RwLock::new(BountyPhase::Reconnaissance)),
             tasks: Arc::new(RwLock::new(HashMap::new())),
@@ -584,6 +600,9 @@ impl BugBountyOrchestrator {
                 crate::alphacode_security_core::probe_runtime::ProbePool::new(6)
                     .expect("positive concurrency"),
             ),
+            cycle: Arc::new(RwLock::new(
+                crate::alphacode_security_core::AdaptiveCycle::new(target),
+            )),
         }
     }
 
@@ -1681,9 +1700,10 @@ impl BugBountyOrchestrator {
         let tool = {
             let mut tasks = self.tasks.write().await;
             let task = tasks.get_mut(task_id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown task `{task_id}`: it was never registered or has been removed"
-                )
+                anyhow::Error::new(BountyError::prerequisite_not_met(
+                    task_id,
+                    "unknown task: it was never registered or has been removed",
+                ))
             })?;
             task.completed = true;
             task.result = Some(result.clone());
@@ -1711,15 +1731,100 @@ impl BugBountyOrchestrator {
         let tool = {
             let mut tasks = self.tasks.write().await;
             let task = tasks.get_mut(task_id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "unknown task `{task_id}`: it was never registered or has been removed"
-                )
+                anyhow::Error::new(BountyError::prerequisite_not_met(
+                    task_id,
+                    "unknown task: it was never registered or has been removed",
+                ))
             })?;
             task.result = Some(result.clone());
             task.tool.clone()
         };
         self.ingest_tool_output(&tool, &result).await;
         Ok(())
+    }
+
+    /// Re-queue the tasks whose coverage journals are incomplete, so a
+    /// resumed run actually re-runs them instead of reporting the same
+    /// gap forever.
+    ///
+    /// Candidates are the tasks whose latest journaled attempt
+    /// [`TaskCoverage::is_partial`] — interrupted, failed or deferred
+    /// inputs, omitted lines, truncated output. A candidate that is
+    /// already incomplete stays incomplete; a candidate that completed
+    /// despite a partial journal is reset (`completed = false`, result
+    /// and retry budget cleared) so the phase loop re-runs it whole:
+    /// per-input resume is not possible — the executor hydrates the
+    /// full input set — so whole-task retest is the unit. A fresh
+    /// attempt supersedes the partial journal via `record_attempt`.
+    ///
+    /// A candidate is skipped when a follow-up task already covers it:
+    /// an existing `followup_*` task that lists the candidate as a
+    /// dependency, or whose `derived_from` finding names the
+    /// candidate's vuln class. Cross-actor authorization gaps are NOT
+    /// retest candidates here — `plan_followup_tasks` already spawns
+    /// the peer-actor retest for those.
+    ///
+    /// Returns the ids that were (re-)queued.
+    pub async fn retest_incomplete_tasks(&self) -> Vec<String> {
+        let partial_tasks: std::collections::HashSet<String> = {
+            let coverage = self.execution_coverage.read().await;
+            coverage
+                .iter()
+                .filter(|attempt| attempt.is_partial())
+                .map(|attempt| attempt.task_id.clone())
+                .collect()
+        };
+        if partial_tasks.is_empty() {
+            return Vec::new();
+        }
+        // Snapshot the follow-ups before taking the tasks write lock:
+        // (dependencies, derived_from finding id) per follow-up task.
+        let followups: Vec<(Vec<String>, Option<String>)> = {
+            let tasks = self.tasks.read().await;
+            tasks
+                .values()
+                .filter(|task| task.id.starts_with("followup_"))
+                .map(|task| {
+                    (
+                        task.dependencies.clone(),
+                        task.params
+                            .get("derived_from")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string),
+                    )
+                })
+                .collect()
+        };
+        let vulns = self.vulnerabilities.read().await;
+        let mut tasks = self.tasks.write().await;
+        let mut requeued = Vec::new();
+        for task_id in &partial_tasks {
+            let Some(task) = tasks.get_mut(task_id) else {
+                continue;
+            };
+            let class = vuln_class_for_task(task_id);
+            let covered = followups.iter().any(|(dependencies, derived_from)| {
+                dependencies.iter().any(|dep| dep == task_id)
+                    || derived_from.as_ref().is_some_and(|derived| {
+                        class.as_ref().is_some_and(|class| {
+                            let haystack = vulns
+                                .get(derived)
+                                .cloned()
+                                .unwrap_or_else(|| derived.clone());
+                            haystack.to_lowercase().contains(class.as_str())
+                        })
+                    })
+            });
+            if covered {
+                continue;
+            }
+            task.completed = false;
+            task.result = None;
+            task.retry_count = 0;
+            requeued.push(task_id.clone());
+        }
+        requeued.sort();
+        requeued
     }
 
     /// Get the current phase.
@@ -2024,6 +2129,7 @@ impl BugBountyOrchestrator {
         let coverage = self.execution_coverage.read().await;
         let mut outcomes = self.tool_outcomes.write().await;
         let mut hypothesis_updates: Vec<(String, bool, String)> = Vec::new();
+        let mut cycle_feed: Vec<(String, String, bool, bool, f32, String)> = Vec::new();
         for (id, result) in results {
             let Some(task) = tasks.get(id) else { continue };
             let audited = coverage.iter().rev().find(|a| &a.task_id == id);
@@ -2037,6 +2143,26 @@ impl BugBountyOrchestrator {
                 task.estimated_duration,
                 if useful_evidence { 1.0 } else { 0.1 },
             );
+            // The adaptive cycle eats the same outcome: one observation
+            // (tool output truncated to 512 chars — the cycle hashes
+            // content, so unbounded output would bloat its evidence
+            // graph) plus the per-task outcome record, with the same
+            // useful-evidence/info-gain convention as the learning
+            // stats. Collected here and fed after the guards drop so
+            // the cycle lock never nests inside the task/coverage
+            // locks.
+            let outcome_text: String = match result {
+                Ok(out) => out.chars().take(512).collect(),
+                Err(err) => format!("{err}").chars().take(512).collect(),
+            };
+            cycle_feed.push((
+                id.clone(),
+                task.tool.clone(),
+                result.is_ok(),
+                useful_evidence,
+                if useful_evidence { 1.0 } else { 0.1 },
+                outcome_text,
+            ));
             if let Some(class) = vuln_class_for_task(id) {
                 hypothesis_updates.push((class, useful_evidence, task.tool.clone()));
             }
@@ -2044,6 +2170,13 @@ impl BugBountyOrchestrator {
         drop(outcomes);
         drop(coverage);
         drop(tasks);
+        if !cycle_feed.is_empty() {
+            let mut cycle = self.cycle.write().await;
+            for (id, tool, success, useful_evidence, info_gain, text) in cycle_feed {
+                cycle.observe(tool, text.clone(), None);
+                cycle.record_outcome(id, success, useful_evidence, info_gain, text);
+            }
+        }
         // Feed the same outcomes into the hypothesis lifecycle: useful
         // evidence supports the class hypothesis; an outcome without it
         // is a recorded negative on the tool's dimension, so repeated
@@ -2119,6 +2252,15 @@ impl BugBountyOrchestrator {
         &self,
     ) -> HashMap<String, crate::alphacode_security_core::ActionOutcomeStats> {
         self.tool_outcomes.read().await.clone()
+    }
+
+    /// Snapshot of the adaptive cycle's live state: evidence ingested,
+    /// trajectory steps recorded and the last action the cycle recorded
+    /// an outcome for. The cycle is fed by `record_task_outcomes`
+    /// every wave; this is how its ranking and stopping judgement
+    /// become observable instead of running on an empty history.
+    pub async fn cycle_snapshot(&self) -> crate::alphacode_security_core::AdaptiveSnapshot {
+        self.cycle.read().await.snapshot()
     }
 
     /// The universe of vuln classes is the *planned task graph*, not the set of
@@ -2381,10 +2523,11 @@ impl BugBountyOrchestrator {
                     remaining
                 );
                 for id in remaining {
-                    all_results.push((
-                        id,
-                        Err(anyhow::anyhow!("blocked by unmet task dependencies")),
+                    let err = anyhow::Error::new(BountyError::prerequisite_not_met(
+                        id.clone(),
+                        "blocked by unmet task dependencies",
                     ));
+                    all_results.push((id, Err(err)));
                 }
                 break;
             }
@@ -2404,7 +2547,10 @@ impl BugBountyOrchestrator {
                         let resource = (!task.replay_safe()).then_some(self.target.as_str());
                         let result = match self.task_pool.acquire(resource).await {
                             Ok(_permit) => executor(&task).await,
-                            Err(error) => Err(anyhow::anyhow!(error)),
+                            Err(error) => Err(anyhow::Error::new(BountyError::internal(
+                                "probe pool acquire",
+                                error,
+                            ))),
                         };
                         (task.id.clone(), result)
                     }
@@ -2429,7 +2575,11 @@ impl BugBountyOrchestrator {
                     self.complete_task(id, text).await
                 };
                 if let Err(err) = recording {
-                    *result = Err(anyhow::anyhow!("task result could not be recorded: {err}"));
+                    *result = Err(anyhow::Error::new(BountyError::state_persistence(
+                        "record",
+                        format!("task result could not be recorded: {err}"),
+                        None,
+                    )));
                 }
             }
 
@@ -2475,13 +2625,22 @@ impl BugBountyOrchestrator {
     ///
     /// `max_retries` was declared on every task but never consumed, so the
     /// graph promised retries the engine never performed. Only failures a
-    /// second attempt can plausibly clear are retried; see [`retry_is_safe`].
+    /// second attempt can plausibly clear are retried. The decision is
+    /// typed first: an error carrying a [`BountyError`] (or an
+    /// [`std::io::Error`]) is classified from its variant/kind via
+    /// [`classify_retry`]; only an error with no typed payload falls back
+    /// to the legacy string markers in [`retry_is_safe`].
     async fn note_failed_attempts(&self, wave: &[(String, Result<String>)]) -> HashSet<String> {
         let mut retry_ids = HashSet::new();
         let mut tasks = self.tasks.write().await;
         for (id, result) in wave {
             let Err(err) = result else { continue };
-            if !retry_is_safe(&err.to_string()) {
+            let retryable = match classify_retry(err) {
+                RetryClass::Transient => true,
+                RetryClass::Permanent => false,
+                RetryClass::Unknown => retry_is_safe(&err.to_string()),
+            };
+            if !retryable {
                 continue;
             }
             let Some(task) = tasks.get_mut(id) else {
@@ -2549,11 +2708,12 @@ impl BugBountyOrchestrator {
                 failed
             );
             if failed > 0 {
-                anyhow::bail!(
-                    "phase {:?} has {} failed, blocked, or exhausted task(s); inspect task and coverage state before continuing",
-                    phase,
-                    failed
-                );
+                return Err(anyhow::Error::new(BountyError::internal(
+                    format!("phase {phase:?}"),
+                    format!(
+                        "{failed} failed, blocked, or exhausted task(s); inspect task and coverage state before continuing"
+                    ),
+                )));
             }
             self.advance_phase().await?;
         }
@@ -3403,6 +3563,120 @@ mod tests {
         );
     }
 
+    /// The adaptive cycle is fed by every recorded wave: one evidence
+    /// item per task outcome and one trajectory step naming the task.
+    /// Before this wiring the cycle was constructed but never fed, so
+    /// its ranking and stopping judgement ran on an empty history.
+    #[tokio::test]
+    async fn adaptive_cycle_is_fed_by_recorded_outcomes() {
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            tasks.insert(
+                "scan".into(),
+                task("scan", BountyPhase::Reconnaissance, &[]),
+            );
+        }
+        orchestrator
+            .record_task_outcomes(&[("scan".to_string(), Ok("200 OK".to_string()))])
+            .await;
+        let snapshot = orchestrator.cycle_snapshot().await;
+        assert_eq!(snapshot.evidence_items, 1);
+        assert_eq!(snapshot.trajectory_steps, 1);
+        assert_eq!(snapshot.selected_action.as_deref(), Some("scan"));
+        assert_eq!(snapshot.active_hypotheses, Vec::<String>::new());
+    }
+
+    fn partial_attempt(task_id: &str, planned: usize, successful: usize) -> TaskCoverage {
+        TaskCoverage {
+            target: "example.com".to_string(),
+            task_id: task_id.to_string(),
+            tool: "noop".to_string(),
+            inputs_planned: planned,
+            inputs_attempted: successful,
+            successful_calls: successful,
+            in_flight_input_index: None,
+            failed_input_indices: Vec::new(),
+            deferred_input_indices: Vec::new(),
+            omitted_observation_lines: 0,
+            aggregate_output_truncated: false,
+            stop_reason: "test".to_string(),
+            input_manifest: "coverage/test.inputs.json".to_string(),
+            raw_artifacts: Vec::new(),
+            actor: None,
+            input_endpoints: Vec::new(),
+            finished_at: None,
+        }
+    }
+
+    /// A task completed despite a partial journal is re-queued whole on
+    /// resume: the phase loop re-runs it and the fresh attempt
+    /// supersedes the partial journal.
+    #[tokio::test]
+    async fn retest_requeues_completed_but_partial_tasks() {
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            let mut scan = task("scan_idor", BountyPhase::Reconnaissance, &[]);
+            scan.completed = true;
+            scan.result = Some("old".to_string());
+            tasks.insert("scan_idor".into(), scan);
+        }
+        orchestrator
+            .record_attempt(partial_attempt("scan_idor", 3, 1))
+            .await;
+        assert_eq!(
+            orchestrator.retest_incomplete_tasks().await,
+            vec!["scan_idor".to_string()]
+        );
+        let tasks = orchestrator.tasks.read().await;
+        let scan = &tasks["scan_idor"];
+        assert!(!scan.completed);
+        assert_eq!(scan.result, None);
+        assert_eq!(scan.retry_count, 0);
+    }
+
+    /// A partial task is NOT re-queued when a follow-up already covers
+    /// it — here the follow-up's `derived_from` finding names the
+    /// candidate's class — while an uncovered partial task still is.
+    #[tokio::test]
+    async fn retest_skips_tasks_covered_by_followups() {
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        orchestrator.vulnerabilities.write().await.insert(
+            "httpx:abc".to_string(),
+            "possible idor in /api/users".to_string(),
+        );
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            let mut scan_idor = task("scan_idor", BountyPhase::Reconnaissance, &[]);
+            scan_idor.completed = true;
+            tasks.insert("scan_idor".into(), scan_idor);
+            let mut scan_xss = task("scan_xss", BountyPhase::Reconnaissance, &[]);
+            scan_xss.completed = true;
+            tasks.insert("scan_xss".into(), scan_xss);
+            let mut followup = task(
+                "followup_authz_cross_actor_httpx_abc",
+                BountyPhase::Exploitation,
+                &[],
+            );
+            followup.params = serde_json::json!({"derived_from": "httpx:abc"});
+            tasks.insert("followup_authz_cross_actor_httpx_abc".into(), followup);
+        }
+        orchestrator
+            .record_attempt(partial_attempt("scan_idor", 3, 1))
+            .await;
+        orchestrator
+            .record_attempt(partial_attempt("scan_xss", 2, 1))
+            .await;
+        assert_eq!(
+            orchestrator.retest_incomplete_tasks().await,
+            vec!["scan_xss".to_string()]
+        );
+        let tasks = orchestrator.tasks.read().await;
+        assert!(tasks["scan_idor"].completed);
+        assert!(!tasks["scan_xss"].completed);
+    }
+
     /// Coverage expansion landed only after the evidence gate.
     #[tokio::test]
     async fn coverage_tasks_are_registered() {
@@ -3539,6 +3813,54 @@ mod tests {
         ] {
             assert_eq!(retry_is_safe(error), expected, "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn typed_errors_decide_retries_without_string_matching() {
+        use crate::alphacode_app_core::bugbounty_error::BountyError;
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        orchestrator.initialize().await.unwrap();
+        let task_id = {
+            let mut tasks = orchestrator.tasks.write().await;
+            let task = tasks
+                .values_mut()
+                .find(|t| t.replay_safe())
+                .expect("a passive task");
+            task.max_retries = 2;
+            task.id.clone()
+        };
+        // Typed transient with no transient marker words in its message:
+        // the legacy string fallback would refuse this retry.
+        let wave = vec![(
+            task_id.clone(),
+            Err::<String, anyhow::Error>(anyhow::Error::new(BountyError::network_error(
+                "fetch",
+                "peer went away",
+                true,
+            ))),
+        )];
+        assert!(
+            orchestrator
+                .note_failed_attempts(&wave)
+                .await
+                .contains(&task_id)
+        );
+        // Typed permanent whose message contains a transient marker:
+        // the legacy string fallback would wrongly retry this.
+        let wave = vec![(
+            task_id.clone(),
+            Err::<String, anyhow::Error>(anyhow::Error::new(BountyError::network_error(
+                "fetch",
+                "connection reset by peer",
+                false,
+            ))),
+        )];
+        assert!(
+            !orchestrator
+                .note_failed_attempts(&wave)
+                .await
+                .contains(&task_id)
+        );
     }
 
     #[tokio::test]
