@@ -14,7 +14,7 @@ import {
   ChevronRight,
   RotateCcw,
   Minimize2,
-  Trash2,
+  Plus,
   FileDown,
   AlertTriangle,
   FolderOpen,
@@ -44,7 +44,9 @@ interface ConversationViewProps {
   onOpenWorkspace: (path: string) => Promise<boolean>;
   onRenameChat?: (id: string, newTitle: string) => void;
   onBookmarkChat?: (id: string, saved: boolean) => void;
-  onRunSessionCommand?: (command: '/copy' | '/rewind' | '/compact' | '/clear') => void;
+  onRunSessionCommand?: (command: '/rewind' | '/compact') => void;
+  onNewChat?: () => void;
+  sessionActionsDisabled?: boolean;
 }
 
 function dispatchPrefillPrompt(prompt: string) {
@@ -71,6 +73,8 @@ export function ConversationView({
   onRenameChat,
   onBookmarkChat,
   onRunSessionCommand,
+  onNewChat,
+  sessionActionsDisabled,
 }: ConversationViewProps) {
   const { t, dir, lang } = useTranslation();
   const isAr = lang === 'ar';
@@ -430,15 +434,17 @@ export function ConversationView({
               <>
                 <button
                   onClick={() => onRunSessionCommand('/rewind')}
+                  disabled={sessionActionsDisabled}
                   className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
                   style={{ color: 'var(--ac-text-muted)' }}
-                  title={isAr ? 'تراجع خطوة (/rewind)' : 'Rewind last turn (/rewind)'}
+                  title={isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}
                 >
                   <RotateCcw size={12} />
                   <span className="hidden xl:inline">/rewind</span>
                 </button>
                 <button
                   onClick={() => onRunSessionCommand('/compact')}
+                  disabled={sessionActionsDisabled}
                   className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
                   style={{ color: 'var(--ac-text-muted)' }}
                   title={isAr ? 'ضغط السياق (/compact)' : 'Compact context (/compact)'}
@@ -446,15 +452,18 @@ export function ConversationView({
                   <Minimize2 size={12} />
                   <span className="hidden xl:inline">/compact</span>
                 </button>
-                <button
-                  onClick={() => onRunSessionCommand('/clear')}
-                  className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-danger)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-                  style={{ color: 'var(--ac-text-muted)' }}
-                  title={isAr ? 'مسح الجلسة (/clear)' : 'Clear session (/clear)'}
-                >
-                  <Trash2 size={12} />
-                  <span className="hidden xl:inline">/clear</span>
-                </button>
+                {onNewChat && (
+                  <button
+                    type="button"
+                    onClick={() => onNewChat()}
+                    disabled={sessionActionsDisabled}
+                    className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
+                    title={isAr ? 'محادثة جديدة' : 'New chat'}
+                  >
+                    <Plus size={12} />
+                    <span className="hidden xl:inline">{isAr ? 'محادثة جديدة' : 'New chat'}</span>
+                  </button>
+                )}
               </>
             )}
 

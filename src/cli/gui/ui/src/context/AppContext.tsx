@@ -1,5 +1,4 @@
 import { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
-import type { PermissionRequestProps } from '../components/workbench';
 import { bridge } from '../services/bridge';
 
 export type Theme = 'dark' | 'light';
@@ -33,8 +32,6 @@ interface AppCtx {
   setToolsCatalogOpen: (v: boolean) => void;
   activeTab: MainViewTab;
   setActiveTab: (tab: MainViewTab) => void;
-  pendingPermission: PermissionRequestProps | null;
-  setPendingPermission: (req: PermissionRequestProps | null) => void;
   fontSize: number;
   setFontSize: (n: number) => void;
 }
@@ -85,7 +82,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('providers');
   const [toolsCatalogOpen, setToolsCatalogOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<MainViewTab>('chat');
-  const [pendingPermission, setPendingPermission] = useState<PermissionRequestProps | null>(null);
   const [fontSize, setFontSizeState] = useState(() => {
     try {
       const n = Number(localStorage.getItem(STORAGE_KEYS.fontSize));
@@ -173,8 +169,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setToolsCatalogOpen,
         activeTab,
         setActiveTab,
-        pendingPermission,
-        setPendingPermission,
         fontSize,
         setFontSize,
       }}

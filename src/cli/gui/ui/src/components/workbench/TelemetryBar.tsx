@@ -21,7 +21,8 @@ interface TelemetryBarProps {
   activeModel?: string;
   gitBranch?: string;
   workingDir?: string;
-  onCompactContext?: () => void;
+  compactDisabled?: boolean;
+  onCompactContext: () => Promise<boolean>;
 }
 
 export function TelemetryBar({
@@ -30,6 +31,7 @@ export function TelemetryBar({
   activeModel = '',
   gitBranch = '',
   workingDir = '',
+  compactDisabled,
   onCompactContext,
 }: TelemetryBarProps) {
   const { dir, lang } = useTranslation();
@@ -86,15 +88,10 @@ export function TelemetryBar({
     if (isCompacting) return;
     setIsCompacting(true);
     try {
-      if (onCompactContext) {
-        onCompactContext();
-      } else {
-        await bridge.executeSlashCommand('/compact');
+      if (await onCompactContext()) {
+        setCompactedSuccess(true);
+        window.setTimeout(() => setCompactedSuccess(false), 2500);
       }
-      setCompactedSuccess(true);
-      window.setTimeout(() => setCompactedSuccess(false), 2500);
-    } catch {
-      bridge.sendMessage('/compact', effectiveModel, liveModelInfo.effort || 'auto');
     } finally {
       setIsCompacting(false);
     }
@@ -138,7 +135,7 @@ export function TelemetryBar({
         {/* Compact trigger button */}
         <button
           onClick={handleCompact}
-          disabled={isCompacting}
+          disabled={isCompacting || compactDisabled}
           title={isAr ? 'ضغط وتقليص حجم نافذة السياق (/compact)' : 'Compact context window (/compact)'}
           className={cn(
             'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer',

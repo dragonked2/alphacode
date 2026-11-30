@@ -377,6 +377,12 @@ export interface SlashCommandExecResult {
   error?: string;
 }
 
+export interface RewindPoint {
+  index: number;
+  role: 'user' | 'assistant';
+  preview: string;
+}
+
 export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected';
 
 type MessageHandler = (msg: ChatMessage) => void;
@@ -518,9 +524,11 @@ class BridgeService {
     this.setStatus('connecting');
 
     try {
-      this.ws = new WebSocket(url);
+      const socket = new WebSocket(url);
+      this.ws = socket;
 
-      this.ws.onopen = () => {
+      socket.onopen = () => {
+        if (this.ws !== socket) return;
         this.lastOwnedSnapshot = 0;
         this.liveUpdatesSupported = false;
         this.submittedPromptId = undefined;
@@ -540,7 +548,10 @@ class BridgeService {
         this.scheduleNextPoll();
       };
 
-      this.ws.onclose = () => {
+      socket.onclose = () => {
+        if (this.ws !== socket) return;
+        this.ws = null;
+        this.publishInputRequest(null);
         this.setStatus('disconnected');
         this.stopPolling();
         this.activeStatusRequest = undefined;
@@ -549,11 +560,12 @@ class BridgeService {
         this.scheduleReconnect(url);
       };
 
-      this.ws.onerror = () => {
-        this.setStatus('disconnected');
+      socket.onerror = () => {
+        if (this.ws === socket) this.setStatus('disconnected');
       };
 
-      this.ws.onmessage = event => {
+      socket.onmessage = event => {
+        if (this.ws !== socket) return;
         try {
           const raw = String(event.data).trim();
           if (!raw) return;
@@ -1382,18 +1394,17 @@ class BridgeService {
     return userMsg;
   }
 
-  sendInput(requestId: string, promptText: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ action: 'input', request_id: requestId, prompt: promptText }));
-      this.scheduleNextPoll(150);
-    }
+  async sendInput(requestId: string, answer: string): Promise<void> {
+    await this.request({ action: 'input', input_request_id: requestId, prompt: answer });
+  }
+
+  async cancelTurn(sessionId = this.activeSessionId): Promise<void> {
+    await this.request({ action: 'cancel', session_id: sessionId });
+    if (!this.liveUpdatesSupported) this.scheduleNextPoll(300);
   }
 
   cancel(sessionId?: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ action: 'cancel', session_id: sessionId || this.activeSessionId }));
-      if (!this.liveUpdatesSupported) this.scheduleNextPoll(300);
-    }
+    void this.cancelTurn(sessionId).catch(error => console.warn('Unable to stop response:', error.message));
   }
 
   switchModel(model: string, sessionId?: string) {
@@ -1796,14 +1807,30 @@ class BridgeService {
     };
   }
 
-  async executeSlashCommand(command: string, messageIndex?: number): Promise<SlashCommandExecResult> {
+  async executeSlashCommand(command: string, messageIndex?: number, sessionId = this.activeSessionId): Promise<SlashCommandExecResult> {
     return this.request<SlashCommandExecResult & Record<string, unknown>>({
       action: 'slash_command',
       command,
       working_dir: this.activeWorkingDir || undefined,
-      session_id: this.activeSessionId,
+      session_id: sessionId,
       message_index: messageIndex,
     });
+  }
+
+  async compactSession(sessionId: string): Promise<void> {
+    const response = await this.executeSlashCommand('/compact', undefined, sessionId);
+    const data = response.data as { success?: boolean; message?: string } | undefined;
+    if (!data?.success) throw new Error(data?.message || 'The session could not be compacted.');
+    this.pollStatus();
+  }
+
+  async listRewindPoints(sessionId: string): Promise<RewindPoint[]> {
+    const response = await this.executeSlashCommand('/rewind', undefined, sessionId);
+    const points = (response.data as { messages?: RewindPoint[] } | undefined)?.messages;
+    if (response.kind !== 'rewind_list' || !Array.isArray(points)) {
+      throw new Error('The rewind points could not be loaded.');
+    }
+    return points;
   }
 
   async runDoctor(): Promise<DoctorResult> {
@@ -2165,8 +2192,14 @@ class BridgeService {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.ws?.close();
+    const socket = this.ws;
     this.ws = null;
+    socket?.close();
+    this.activeStatusRequest = undefined;
+    this.isBusy = false;
+    this.rejectAllPending(new Error('WebSocket disconnected'));
+    this.publishInputRequest(null);
+    this.setStatus('disconnected');
   }
 }
 

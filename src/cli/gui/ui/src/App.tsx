@@ -6,7 +6,8 @@ import { Composer } from './components/composer/Composer';
 import { WorkflowPanel } from './components/workflow/WorkflowPanel';
 import { QuickOpenModal } from './components/modals/QuickOpenModal';
 import { TelemetryBar } from './components/workbench/TelemetryBar';
-import { PermissionRequestCard } from './components/workbench/PermissionRequestCard';
+import { CommandInputModal } from './components/modals/CommandInputModal';
+import { RewindModal } from './components/modals/RewindModal';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { bridge } from './services/bridge';
@@ -193,8 +194,6 @@ export default function App() {
     setToolsCatalogOpen,
     activeTab,
     setActiveTab,
-    pendingPermission,
-    setPendingPermission,
     fontSize,
   } = useApp();
   const { dir, lang, setLang } = useTranslation();
@@ -236,6 +235,11 @@ export default function App() {
   const [selectedExplorerFile, setSelectedExplorerFile] = useState<{ path: string; workingDir: string }>();
   const [terminalVisited, setTerminalVisited] = useState(false);
   const [filesVisited, setFilesVisited] = useState(false);
+  const [commandInput, setCommandInput] = useState<InputRequest | null>(null);
+  const [rewindSessionId, setRewindSessionId] = useState<string>();
+  const [sessionActionError, setSessionActionError] = useState('');
+  const [compacting, setCompacting] = useState(false);
+  const compactPending = useRef(false);
   const [workspaceError, setWorkspaceError] = useState('');
   const [newChatError, setNewChatError] = useState('');
   const newChatPending = useRef(false);
@@ -653,21 +657,7 @@ export default function App() {
       );
     });
 
-    const offInputReq = bridge.onInputRequest((req: InputRequest | null) => {
-      if (req) {
-        setPendingPermission({
-          command: req.prompt,
-          toolName: req.is_password ? 'auth' : 'command',
-          riskLevel: req.is_password ? 'critical' : 'high',
-          workingDir,
-          onAllowOnce: () => bridge.sendInput(req.request_id, 'y'),
-          onAlwaysAllow: () => bridge.sendInput(req.request_id, 'y'),
-          onDeny: () => bridge.sendInput(req.request_id, 'n'),
-        });
-      } else {
-        setPendingPermission(null);
-      }
-    });
+    const offInputReq = bridge.onInputRequest(setCommandInput);
 
     const initChat = createChat(true, '__companion__', 'New Conversation');
     initChat.messages = [];
@@ -699,7 +689,7 @@ export default function App() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
-          settingsOpen || commandPaletteOpen || toolsCatalogOpen || quickOpen || pendingPermission) return;
+          settingsOpen || commandPaletteOpen || toolsCatalogOpen || quickOpen || commandInput || rewindSessionId) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setCommandPaletteOpen(true);
@@ -717,7 +707,7 @@ export default function App() {
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
   }, [setCommandPaletteOpen, setToolsCatalogOpen, toolsCatalogOpen, setActiveTab, activeTab,
-    settingsOpen, commandPaletteOpen, quickOpen, pendingPermission]);
+    settingsOpen, commandPaletteOpen, quickOpen, commandInput, rewindSessionId]);
 
   useEffect(() => {
     bridge.setWorkflowRequested(workflowOpen || activeTab === 'swarm');
@@ -973,21 +963,29 @@ export default function App() {
   }, []);
 
   const handleRunSessionCommand = useCallback(
-    async (command: '/copy' | '/rewind' | '/compact' | '/clear') => {
-      if (command === '/clear') {
-        handleNewChat();
-        return;
+    async (command: '/rewind' | '/compact') => {
+      const id = activeChatIdRef.current;
+      if (!id || compactPending.current || isStreaming || loadingChatIdRef.current === id) return false;
+      setSessionActionError('');
+      if (command === '/rewind') {
+        setRewindSessionId(id);
+        return true;
       }
+
+      compactPending.current = true;
+      setCompacting(true);
       try {
-        await bridge.executeSlashCommand(command);
-        if (command === '/rewind' && activeChatIdRef.current) {
-          bridge.fetchTranscript(activeChatIdRef.current).catch(() => {});
-        }
-      } catch {
-        bridge.sendMessage(command, modelInfo.model, modelInfo.effort);
+        await bridge.compactSession(id);
+        return true;
+      } catch (error) {
+        setSessionActionError(error instanceof Error ? error.message : String(error));
+        return false;
+      } finally {
+        compactPending.current = false;
+        setCompacting(false);
       }
     },
-    [handleNewChat, modelInfo.model, modelInfo.effort],
+    [isStreaming],
   );
 
   return (
@@ -996,6 +994,7 @@ export default function App() {
       dir={dir}
       style={{ fontSize: `${fontSize}px` }}
     >
+      <div className="contents" inert={Boolean(commandInput || toolsCatalogOpen || settingsOpen || commandPaletteOpen || quickOpen || rewindSessionId)}>
       <HeaderBar
         connectionStatus={connectionStatus}
         toolCount={capabilities.tools.length}
@@ -1007,6 +1006,13 @@ export default function App() {
         <div className="ac-inline-error">
           <span role="alert">{newChatError}</span>
           <button type="button" onClick={() => setNewChatError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
+        </div>
+      )}
+
+      {sessionActionError && (
+        <div className="ac-inline-error">
+          <span role="alert">{sessionActionError}</span>
+          <button type="button" onClick={() => setSessionActionError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
         </div>
       )}
 
@@ -1140,6 +1146,8 @@ export default function App() {
                 onRenameChat={handleRenameChat}
                 onBookmarkChat={handleBookmarkChat}
                 onRunSessionCommand={handleRunSessionCommand}
+                onNewChat={handleNewChat}
+                sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
               />
               <Composer
                 isStreaming={isStreaming}
@@ -1218,9 +1226,13 @@ export default function App() {
         activeToolCount={capabilities.tools.length}
         activeModel={modelInfo.model}
         workingDir={workingDir}
+        compactDisabled={isStreaming || compacting || connectionStatus !== 'connected' || !activeChat?.messages.length}
         onCompactContext={() => handleRunSessionCommand('/compact')}
       />
 
+      </div>
+
+      <div className="contents" inert={Boolean(commandInput)}>
       {toolsCatalogOpen && (
         <Suspense fallback={<div className="ac-dialog-loading" role="status">{isAr ? 'جاري فتح الأدوات…' : 'Opening tools…'}</div>}>
         <ToolsCatalogModal
@@ -1233,26 +1245,6 @@ export default function App() {
         }}
         />
         </Suspense>
-      )}
-
-      {pendingPermission && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <PermissionRequestCard
-            {...pendingPermission}
-            onAllowOnce={() => {
-              pendingPermission.onAllowOnce();
-              setPendingPermission(null);
-            }}
-            onAlwaysAllow={() => {
-              pendingPermission.onAlwaysAllow();
-              setPendingPermission(null);
-            }}
-            onDeny={() => {
-              pendingPermission.onDeny();
-              setPendingPermission(null);
-            }}
-          />
-        </div>
       )}
 
       {settingsOpen && (
@@ -1268,6 +1260,7 @@ export default function App() {
           onClose={() => setCommandPaletteOpen(false)}
           onNewChat={handleNewChat}
           onQuickOpen={() => setQuickOpen(true)}
+          onSessionCommand={handleRunSessionCommand}
         />
         </Suspense>
       )}
@@ -1280,6 +1273,31 @@ export default function App() {
           setActiveTab('explorer');
         }}
       />
+      {rewindSessionId && (
+        <RewindModal
+          key={rewindSessionId}
+          sessionId={rewindSessionId}
+          onClose={() => setRewindSessionId(undefined)}
+          onRefreshError={setSessionActionError}
+        />
+      )}
+      </div>
+      {commandInput && (
+        <CommandInputModal
+          key={commandInput.request_id}
+          request={commandInput}
+          onSubmit={async response => {
+            const id = commandInput.request_id;
+            await bridge.sendInput(id, response);
+            setCommandInput(current => current?.request_id === id ? null : current);
+          }}
+          onCancel={async () => {
+            const id = commandInput.request_id;
+            await bridge.cancelTurn('__companion__');
+            setCommandInput(current => current?.request_id === id ? null : current);
+          }}
+        />
+      )}
     </div>
   );
 }

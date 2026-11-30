@@ -64,9 +64,10 @@ interface CommandPaletteProps {
   onNewChat: () => void;
   onExecuteCommand?: (cmd: string) => void;
   onQuickOpen?: () => void;
+  onSessionCommand: (command: '/rewind' | '/compact') => void;
 }
 
-export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen }: CommandPaletteProps) {
+export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen, onSessionCommand }: CommandPaletteProps) {
   const { lang, dir, toggleLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
@@ -163,30 +164,15 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       },
       {
         id: 'slash-rewind',
-        nameEn: 'Rewind Turn (/rewind)',
-        nameAr: 'تراجع عن آخر جولة (/rewind)',
+        nameEn: 'Rewind Conversation (/rewind)',
+        nameAr: 'التراجع في المحادثة (/rewind)',
         descEn: 'Rewind conversation history to an earlier turn',
         descAr: 'إرجاع المحادثة لنقطة سابقة',
         slash: '/rewind',
         category: 'Slash Commands',
         icon: <RotateCcw size={15} className="text-amber-400" />,
         action: () => {
-          bridge.executeSlashCommand('/rewind').catch(() => sendToEngine('/rewind'));
-          onClose();
-        },
-      },
-      {
-        id: 'slash-clear',
-        nameEn: 'Clear Session (/clear)',
-        nameAr: 'مسح الجلسة (/clear)',
-        descEn: 'Reset conversation messages and session context',
-        descAr: 'مسح المحادثة الحالية وإعادة ضبط السياق',
-        slash: '/clear',
-        category: 'Slash Commands',
-        icon: <RotateCcw size={15} className="text-[#FFACB7]" />,
-        action: () => {
-          onNewChat();
-          setActiveTab('chat');
+          onSessionCommand('/rewind');
           onClose();
         },
       },
@@ -200,7 +186,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         category: 'Slash Commands',
         icon: <Minimize2 size={15} className="text-emerald-400" />,
         action: () => {
-          bridge.executeSlashCommand('/compact').catch(() => sendToEngine('/compact'));
+          onSessionCommand('/compact');
           onClose();
         },
       },
@@ -652,6 +638,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       setActiveTab,
       onClose,
       onQuickOpen,
+      onSessionCommand,
       openSettingsSection,
       setToolsCatalogOpen,
       setWorkflowOpen,

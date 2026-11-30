@@ -327,3 +327,17 @@ test('a rejected workspace leaves the active directory intact', async t => {
   assert.equal(await valid, 'canonical-workspace');
   assert.equal(bridge.getActiveWorkingDir(), 'canonical-workspace');
 });
+
+test('command replies carry a separate prompt ID and surface delivery failures', async () => {
+  const bridge = await loadBridge('command-input');
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+
+  const pending = bridge.sendInput('command-prompt-1', '');
+  assert.equal(sent[0].action, 'input');
+  assert.equal(sent[0].input_request_id, 'command-prompt-1');
+  assert.equal(sent[0].prompt, '');
+  assert.notEqual(sent[0].request_id, sent[0].input_request_id);
+  bridge.handleBackendResponse({ request_id: sent[0].request_id, ok: false, error: 'The command no longer needs input' });
+  await assert.rejects(pending, /no longer needs input/);
+});

@@ -170,6 +170,8 @@ struct BridgeRequest {
     #[serde(default)]
     request_id: Option<String>,
     #[serde(default)]
+    input_request_id: Option<String>,
+    #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
@@ -266,6 +268,12 @@ struct BridgeRequest {
 }
 
 struct DesktopInput {
+    content: String,
+    accepted: oneshot::Sender<Result<(), String>>,
+}
+
+struct DesktopCommandAnswer {
+    request_id: String,
     content: String,
     accepted: oneshot::Sender<Result<(), String>>,
 }
@@ -631,6 +639,7 @@ struct Bridge {
     owned: Arc<Mutex<OwnedChat>>,
     owned_watch: Option<watch::Sender<Arc<Mutex<OwnedChat>>>>,
     prompt_tx: Option<mpsc::Sender<DesktopInput>>,
+    input_tx: Option<mpsc::Sender<DesktopCommandAnswer>>,
     cancel_tx: Option<mpsc::Sender<()>>,
     control_tx: Option<mpsc::Sender<OwnedControl>>,
     sessions: BTreeMap<String, CompanionSession>,
@@ -853,6 +862,7 @@ impl Bridge {
                 ..OwnedChat::default()
             });
             self.prompt_tx = None;
+            self.input_tx = None;
             self.cancel_tx = None;
             self.control_tx = None;
             self.runtime_for = None;
@@ -2075,15 +2085,24 @@ impl Bridge {
 
     fn start_owned_chat(&mut self, client: Option<BridgeSocketClient>) {
         let (tx, rx) = mpsc::channel(1);
+        let (input_tx, input_rx) = mpsc::channel(1);
         let (cancel_tx, cancel_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(8);
         self.prompt_tx = Some(tx);
+        self.input_tx = Some(input_tx);
         self.cancel_tx = Some(cancel_tx);
         self.control_tx = Some(control_tx);
         let state = Arc::clone(&self.owned);
         tokio::spawn(async move {
-            if let Err(error) =
-                run_owned_chat(Arc::clone(&state), rx, cancel_rx, control_rx, client).await
+            if let Err(error) = run_owned_chat(
+                Arc::clone(&state),
+                rx,
+                input_rx,
+                cancel_rx,
+                control_rx,
+                client,
+            )
+            .await
             {
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                 state.finish_turn("Connection interrupted", Some(format!("{error:#}")));
@@ -2603,6 +2622,7 @@ impl Bridge {
         // Dropping the senders releases the old connection. Give the new worker
         // its own state so a late disconnect cannot overwrite the new chat.
         self.prompt_tx = None;
+        self.input_tx = None;
         self.cancel_tx = None;
         self.control_tx = None;
         let explicit_dir = working_dir
@@ -2709,12 +2729,7 @@ impl Bridge {
         self.replace_owned_chat(restored);
         self.runtime_for = None;
         self.start_owned_chat(Some(client));
-        let snapshot = self.snapshot(Some(OWN_CHAT)).await;
-        Ok(json!({
-            "ok": true,
-            "snapshot": snapshot,
-            "transcript": transcript_json,
-        }))
+        Ok(json!({"ok": true, "transcript": transcript_json}))
     }
 
     /// Tools/skills/MCP servers available to the selected chat, so the desktop
@@ -4349,6 +4364,17 @@ impl Bridge {
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let rest = parts.next().unwrap_or("").trim();
 
+        if matches!(cmd.as_str(), "/compact" | "/clear" | "/cls" | "/rewind")
+            && !self.is_owned_selected(request.session_id.as_deref())
+        {
+            return json!({
+                "ok": false,
+                "action": "slash_command",
+                "command": cmd,
+                "error": "This action is available only for a conversation opened by this desktop window"
+            });
+        }
+
         match cmd.as_str() {
             "/compact" => match self.send_owned_control(OwnedControl::Compact).await {
                 Ok(res) => {
@@ -4409,19 +4435,26 @@ impl Bridge {
                             let msgs = crate::session::render_messages(&session);
                             Ok::<_, anyhow::Error>(
                                 msgs.into_iter()
+                                    .filter(|message| matches!(message.role.as_str(), "user" | "assistant") && message.stored_index.is_some())
                                     .enumerate()
                                     .map(|(i, m)| json!({"index": i + 1, "role": m.role, "preview": display_text(&m.content, 200)}))
                                     .collect::<Vec<_>>(),
                             )
                         })
                         .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default()
+                        .context("Could not read rewind points")
+                        .and_then(|result| result)
                     } else {
-                        Vec::new()
+                        Ok(Vec::new())
                     };
-                    json!({"ok": true, "action": "slash_command", "command": cmd, "kind": "rewind_list", "data": {"messages": messages}})
+                    match messages {
+                        Ok(messages) => {
+                            json!({"ok": true, "action": "slash_command", "command": cmd, "kind": "rewind_list", "data": {"messages": messages}})
+                        }
+                        Err(error) => {
+                            json!({"ok": false, "action": "slash_command", "command": cmd, "error": format!("{error:#}")})
+                        }
+                    }
                 }
             }
             "/copy" => {
@@ -5029,6 +5062,11 @@ impl Bridge {
         if input.len() > MAX_PROMPT_BYTES {
             bail!("Command input is too long");
         }
+        let sender = self
+            .input_tx
+            .as_ref()
+            .filter(|sender| !sender.is_closed())
+            .context("Command connection closed; your input was not sent")?;
         {
             let mut state = self.owned.lock().unwrap_or_else(|error| error.into_inner());
             if state
@@ -5043,14 +5081,10 @@ impl Bridge {
             state.input_request = None;
             state.detail = "Sending command input…".to_string();
         }
-        let sender = self
-            .prompt_tx
-            .as_ref()
-            .filter(|sender| !sender.is_closed())
-            .context("Command connection closed; your input was not sent")?;
         let (accepted, confirmation) = oneshot::channel();
         sender
-            .send(DesktopInput {
+            .send(DesktopCommandAnswer {
+                request_id: request_id.to_owned(),
                 content: input.to_string(),
                 accepted,
             })
@@ -5577,6 +5611,10 @@ async fn handle_idle_control(
                         ServerEvent::History { id: hid, messages, .. } if hid == id => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             s.reply.clear();
+                            s.live_thinking = LiveThinking::default();
+                            s.live_tools.clear();
+                            s.generated_images.clear();
+                            s.side_pane_images.clear();
                             s.transcript = rebuild_transcript_from_history(&messages);
                             s.detail = format!("Rewound to message {message_index}");
                             return Ok::<_, anyhow::Error>(json!({"rewound": true, "message_index": message_index, "message_count": messages.len()}));
@@ -5615,6 +5653,10 @@ async fn handle_idle_control(
                         } if hid == id => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             s.reply.clear();
+                            s.live_thinking = LiveThinking::default();
+                            s.live_tools.clear();
+                            s.generated_images.clear();
+                            s.side_pane_images.clear();
                             s.transcript = rebuild_transcript_from_history(&messages);
                             s.detail = "Restored rewound messages".to_string();
                             return Ok::<_, anyhow::Error>(
@@ -5877,6 +5919,7 @@ async fn handle_idle_control(
 async fn run_owned_chat(
     state: Arc<Mutex<OwnedChat>>,
     mut prompts: mpsc::Receiver<DesktopInput>,
+    mut command_answers: mpsc::Receiver<DesktopCommandAnswer>,
     mut cancels: mpsc::Receiver<()>,
     mut controls: mpsc::Receiver<OwnedControl>,
     client: Option<BridgeSocketClient>,
@@ -5904,6 +5947,10 @@ async fn run_owned_chat(
                 Some(p) => p,
                 None => break,
             },
+            Some(answer) = command_answers.recv() => {
+                let _ = answer.accepted.send(Err("The command no longer needs input".to_owned()));
+                continue;
+            }
             Some(control) = controls.recv() => {
                 handle_idle_control(&mut client, &state, control).await?;
                 continue;
@@ -5990,11 +6037,34 @@ async fn run_owned_chat(
             }
         }
         let _ = prompt.accepted.send(Ok(()));
+        let mut command_request_id: Option<String> = None;
         loop {
             let event = tokio::select! {
                 event = client.read_event() => event?,
                 Some(()) = cancels.recv() => {
+                    if command_request_id.take().is_some() {
+                        let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+                        owned.input_request = None;
+                        owned.notify_live_change();
+                    }
                     client.cancel().await?;
+                    continue;
+                }
+                Some(answer) = command_answers.recv() => {
+                    if command_request_id.as_deref() != Some(answer.request_id.as_str()) {
+                        let _ = answer.accepted.send(Err("The command no longer needs input".to_owned()));
+                        continue;
+                    }
+                    command_request_id = None;
+                    if let Err(error) = client.send_stdin_response(&answer.request_id, &answer.content).await {
+                        let _ = answer.accepted.send(Err("Could not deliver command input".to_owned()));
+                        return Err(error);
+                    }
+                    let _ = answer.accepted.send(Ok(()));
+                    let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+                    owned.input_request = None;
+                    owned.detail = "Continuing the command…".to_owned();
+                    owned.notify_live_change();
                     continue;
                 }
                 Some(control) = controls.recv() => {
@@ -6028,40 +6098,15 @@ async fn run_owned_chat(
                 ..
             } = event
             {
-                {
-                    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-                    state.detail = display_text(&prompt, 240);
-                    state.input_request = Some(CommandInput {
-                        request_id: request_id.clone(),
-                        prompt: display_text(&prompt, 240),
-                        is_password,
-                    });
-                }
-                state
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .notify_live_change();
-                let input = tokio::select! {
-                    input = prompts.recv() => input.context("AlphaCode GUI closed while command awaited input")?,
-                    Some(()) = cancels.recv() => {
-                        client.cancel().await?;
-                        continue;
-                    }
-                };
-                if let Err(error) = client
-                    .send_stdin_response(&request_id, &input.content)
-                    .await
-                {
-                    let _ = input
-                        .accepted
-                        .send(Err("Could not deliver command input".to_string()));
-                    return Err(error);
-                }
-                let _ = input.accepted.send(Ok(()));
-                let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-                state.input_request = None;
-                state.detail = "Continuing the command…".to_string();
-                state.notify_live_change();
+                command_request_id = Some(request_id.clone());
+                let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+                owned.detail = display_text(&prompt, 240);
+                owned.input_request = Some(CommandInput {
+                    request_id,
+                    prompt: display_text(&prompt, 240),
+                    is_password,
+                });
+                owned.notify_live_change();
                 continue;
             }
             if let Some(remaining) = apply_owned_server_event(&state, event) {
@@ -6217,7 +6262,11 @@ impl Bridge {
             "input" => {
                 match self
                     .submit_input(
-                        request.request_id.as_deref().unwrap_or(""),
+                        request
+                            .input_request_id
+                            .as_deref()
+                            .or(request.request_id.as_deref())
+                            .unwrap_or(""),
                         request.prompt.as_deref().unwrap_or(""),
                     )
                     .await
@@ -6322,13 +6371,7 @@ impl Bridge {
                 }
             }
             "new_chat" => match self.submit_new_chat(request.working_dir.as_deref()).await {
-                Ok(mut value) => {
-                    if self.has_valid_owned_workspace() {
-                        self.ensure_owned_chat();
-                    }
-                    value["snapshot"] = self.snapshot(Some(OWN_CHAT)).await;
-                    value
-                }
+                Ok(value) => value,
                 Err(error) => {
                     json!({"ok": false, "action": "new_chat", "error": format!("{error:#}")})
                 }
@@ -6958,7 +7001,7 @@ mod tests {
     async fn command_input_accepts_empty_line_without_replacing_chat_draft_or_reply() {
         let mut bridge = Bridge::default();
         let (tx, mut rx) = mpsc::channel(1);
-        bridge.prompt_tx = Some(tx);
+        bridge.input_tx = Some(tx);
         {
             let mut state = bridge.owned.lock().unwrap();
             state.busy = true;
@@ -6976,7 +7019,8 @@ mod tests {
                 .is_err()
         );
         let receiver = tokio::spawn(async move {
-            let input: DesktopInput = rx.recv().await.unwrap();
+            let input: DesktopCommandAnswer = rx.recv().await.unwrap();
+            assert_eq!(input.request_id, "input-1");
             assert_eq!(input.content, "");
             let _ = input.accepted.send(Ok(()));
             assert!(rx.try_recv().is_err());
