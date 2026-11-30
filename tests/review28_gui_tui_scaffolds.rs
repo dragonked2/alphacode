@@ -34,6 +34,7 @@
 //!      glyphs (not reply text) on the top and bottom border rows.
 //!    - Repeat with the reply still streaming (busy state) and with a
 //!      pending-feedback row present, since those change chunk heights.
+//!
 //!    `draw_input` is currently `pub(super)` inside the TUI module, so an
 //!    integration test cannot call it directly; the test should either
 //!    live in the TUI module's own test tree or drive the public draw
