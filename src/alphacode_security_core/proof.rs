@@ -252,6 +252,7 @@ impl StatusClass {
 /// Path fragments that mark a route as one that should not simply serve `200`
 /// to anyone. Used to decide whether a success response is itself noteworthy.
 const SENSITIVE_PATH_MARKERS: &[&str] = &[
+    ".env",
     "admin",
     "actuator",
     "api-key",
@@ -1256,6 +1257,7 @@ mod tests {
         assert!(is_sensitive_path("/admin/users"));
         assert!(is_sensitive_path("/actuator/env"));
         assert!(is_sensitive_path("/.env"));
+        assert!(!is_sensitive_path("/.environment"));
         assert!(is_sensitive_path("/graphql"));
         assert!(!is_sensitive_path("/about/team"));
         assert!(!is_sensitive_path("/blog/post-1"));

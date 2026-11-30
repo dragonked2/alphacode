@@ -32,7 +32,7 @@ impl HuntPhase {
             ],
             Self::Rank => &["hypotheses.json"],
             Self::Probe => &["coverage.jsonl"],
-            Self::Validate => &["validation.json"],
+            Self::Validate => &["validation.json", "decisions.json"],
             Self::Chain => &["chains.json"],
             Self::GapAudit => &["gaps.md"],
             Self::Report => &["report.md"],

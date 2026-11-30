@@ -666,7 +666,10 @@ fn duplicate_root_cause(split: FixtureSplit, id: &'static str) -> BenchFixture {
     );
     let candidates = vec![
         DedupCandidate::new("f-1", key.clone()).with_endpoint("/api/v1/invoices/1"),
-        DedupCandidate::new("f-2", key.clone()).with_endpoint("/graphql"),
+        DedupCandidate {
+            code_path_shared_confirmed: true,
+            ..DedupCandidate::new("f-2", key.clone()).with_endpoint("/graphql")
+        },
     ];
     BenchFixture::dedup(
         id,
