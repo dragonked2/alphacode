@@ -11,7 +11,7 @@ const DEFAULT_RETRIES: u64 = 3;
 
 pub struct SqlmapTool;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct SqlmapInput {
     /// Target URL (must contain a parameter)
     url: String,
@@ -201,7 +201,47 @@ impl SqlmapTool {
     }
 }
 
+/// Keys that hand sqlmap host-command execution or bulk exfiltration
+/// switches which the tool's `parameters_schema` does not advertise
+/// (`os_shell`/`os_cmd` are absent from the schema; `dump` *is* in the
+/// schema and stays allowed). Accepting them anyway let a caller reach
+/// `--os-shell`/`--os-cmd`/`--dump-all` through a tool whose declared
+/// contract never mentioned them, so they are rejected outright rather
+/// than silently honoured.
+const FORBIDDEN_SQLMAP_KEYS: &[&str] = &[
+    "os_shell", "os-shell", "osShell", "os_cmd", "os-cmd", "osCmd", "dump_all", "dump-all",
+    "dumpAll",
+];
+
+fn reject_forbidden_sqlmap_keys(input: &Value) -> Result<()> {
+    let Some(obj) = input.as_object() else {
+        return Ok(());
+    };
+    for key in FORBIDDEN_SQLMAP_KEYS {
+        let Some(value) = obj.get(*key) else {
+            continue;
+        };
+        // An explicit `false`/`null`/empty value requests nothing; only
+        // an enabling value is a (rejected) attempt to use the key.
+        let enabling = match value {
+            Value::Bool(enabled) => *enabled,
+            Value::Null => false,
+            Value::String(text) => !text.trim().is_empty(),
+            _ => true,
+        };
+        if enabling {
+            return Err(anyhow::anyhow!(
+                "sqlmap input `{key}` is not in the sqlmap tool schema and is not permitted \
+                 through this tool (it maps to a host-command / bulk-dump sqlmap switch); \
+                 remove `{key}` and use only the inputs declared in the tool schema"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn normalize_sqlmap_input(input: &Value) -> Result<SqlmapInput> {
+    reject_forbidden_sqlmap_keys(input)?;
     if let Ok(params) = serde_json::from_value::<SqlmapInput>(input.clone()) {
         return Ok(params);
     }
@@ -224,12 +264,31 @@ fn normalize_sqlmap_input(input: &Value) -> Result<SqlmapInput> {
             .and_then(|v| v.as_str())
             .map(String::from),
         dbms: obj.get("dbms").and_then(|v| v.as_str()).map(String::from),
-        risk: obj.get("risk").and_then(|v| v.as_u64()).map(|n| n as u8),
-        level: obj.get("level").and_then(|v| v.as_u64()).map(|n| n as u8),
+        risk: obj
+            .get("risk")
+            .and_then(|v| v.as_u64())
+            .map(|n| {
+                u8::try_from(n)
+                    .map_err(|_| anyhow::anyhow!("sqlmap `risk` value {n} is out of range for u8"))
+            })
+            .transpose()?,
+        level: obj
+            .get("level")
+            .and_then(|v| v.as_u64())
+            .map(|n| {
+                u8::try_from(n)
+                    .map_err(|_| anyhow::anyhow!("sqlmap `level` value {n} is out of range for u8"))
+            })
+            .transpose()?,
         threads: obj
             .get("threads")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize),
+            .map(|n| {
+                usize::try_from(n).map_err(|_| {
+                    anyhow::anyhow!("sqlmap `threads` value {n} is out of range for usize")
+                })
+            })
+            .transpose()?,
         timeout: obj.get("timeout").and_then(|v| v.as_u64()),
         retries: obj.get("retries").and_then(|v| v.as_u64()),
         batch: obj.get("batch").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -330,12 +389,22 @@ fn build_args(params: &SqlmapInput) -> Result<Vec<String>> {
     if params.columns {
         args.push("--columns".to_string());
     }
+    // Defence in depth for callers that build `SqlmapInput` without
+    // going through `normalize_sqlmap_input`: the OS-command switches
+    // are not in this tool's schema and are never emitted.
     if params.os_shell {
-        args.push("--os-shell".to_string());
+        return Err(anyhow::anyhow!(
+            "sqlmap `os_shell` is not in the sqlmap tool schema and is not permitted \
+             through this tool; remove it and use only the inputs declared in the tool schema"
+        ));
     }
-    if let Some(ref cmd) = params.os_cmd {
-        args.push("--os-cmd".to_string());
-        args.push(cmd.clone());
+    if let Some(ref cmd) = params.os_cmd
+        && !cmd.trim().is_empty()
+    {
+        return Err(anyhow::anyhow!(
+            "sqlmap `os_cmd` is not in the sqlmap tool schema and is not permitted \
+             through this tool; remove it and use only the inputs declared in the tool schema"
+        ));
     }
     if let Some(ref tamper) = params.tamper {
         args.push("--tamper".to_string());
@@ -369,5 +438,62 @@ mod tests {
             let params = normalize_sqlmap_input(&payload).expect("normalize");
             assert_eq!(params.url, "https://example.com?id=1");
         }
+    }
+
+    #[test]
+    fn test_normalize_rejects_os_command_inputs_not_in_schema() {
+        for payload in [
+            serde_json::json!({"url": "https://example.com?id=1", "os_shell": true}),
+            serde_json::json!({"url": "https://example.com?id=1", "os_cmd": "id"}),
+            serde_json::json!({"url": "https://example.com?id=1", "os-shell": true}),
+            serde_json::json!({"url": "https://example.com?id=1", "os-cmd": "id"}),
+            serde_json::json!({"url": "https://example.com?id=1", "dump_all": true}),
+        ] {
+            let err = normalize_sqlmap_input(&payload)
+                .expect_err("non-schema OS-command / bulk-dump keys must be rejected");
+            assert!(
+                err.to_string().contains("not in the sqlmap tool schema"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_allows_schema_inputs_including_dump() {
+        // `dump` and `dbs` are declared in `parameters_schema`, so they
+        // remain accepted; only the non-schema keys above are gated.
+        let params = normalize_sqlmap_input(&serde_json::json!({
+            "url": "https://example.com?id=1",
+            "dump": true,
+            "dbs": true
+        }))
+        .expect("normalize");
+        assert!(params.dump);
+        assert!(params.dbs);
+        let args = build_args(&params).expect("args");
+        assert!(args.contains(&"--dump".to_string()));
+        assert!(!args.contains(&"--os-shell".to_string()));
+        assert!(!args.contains(&"--os-cmd".to_string()));
+    }
+
+    #[test]
+    fn test_normalize_rejects_out_of_range_risk_and_level() {
+        // 300 as u8 used to wrap to 44; checked conversion must error.
+        for payload in [
+            serde_json::json!({"target": "https://example.com?id=1", "risk": 300}),
+            serde_json::json!({"target": "https://example.com?id=1", "level": 256}),
+        ] {
+            let err = normalize_sqlmap_input(&payload)
+                .expect_err("out-of-range risk/level must be rejected, not wrapped");
+            assert!(err.to_string().contains("out of range"), "{err}");
+        }
+        let params = normalize_sqlmap_input(&serde_json::json!({
+            "target": "https://example.com?id=1",
+            "risk": 3,
+            "level": 5
+        }))
+        .expect("normalize");
+        assert_eq!(params.risk, Some(3));
+        assert_eq!(params.level, Some(5));
     }
 }

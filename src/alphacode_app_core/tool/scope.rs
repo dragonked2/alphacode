@@ -91,6 +91,17 @@ static GLOBAL_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// Small bounded decision cache. 4096 entries covers a realistic recon session
 /// (reddit-scale asset lists) while staying tiny.
+///
+/// The bound is enforced by evicting a *single* entry when a new decision
+/// would exceed it (see [`cache_decision`]), not by clearing the whole map:
+/// the previous clear-on-overflow was a cache cliff — the first target past
+/// 4096 discarded every cached verdict at once, so a long recon run fell off
+/// a performance ledge (every subsequent known host was re-decided against
+/// the policy) and, worse, the cliff was silent, so the run simply got
+/// slower at exactly the scale the cache exists for. Decisions are a pure
+/// function of the installed policy, and `set_session_scope` already clears
+/// the map when the policy changes, so evicting one arbitrary entry can
+/// never resurrect a stale verdict — the worst case is one re-decision.
 const MAX_CACHED_DECISIONS: usize = 4096;
 /// Default global network concurrency cap when no scope is configured. Kept
 /// high enough that ordinary multi-tool sessions are not throttled.
@@ -550,6 +561,127 @@ fn destination_urls(input: &Value) -> Vec<String> {
     urls
 }
 
+/// Wrapper programs that run another program as one of their arguments.
+///
+/// This mirrors `WRAPPER_COMMANDS` and the unwrapping loop in
+/// `alphacode_command_risk::assess_segment` (that list is private to the
+/// command-risk module, so the contents are duplicated here and must be kept
+/// in step with it). Without unwrapping, the *wrapper* is the segment's
+/// program, it is not in [`SHELL_NETWORK_PROGRAMS`], and the segment is
+/// waved through: `env curl https://out-of-scope.test`,
+/// `sudo nuclei -u https://out-of-scope.test`, `timeout 10 curl ...` and
+/// `xargs curl ...` were all complete scope bypasses.
+const SHELL_WRAPPER_PROGRAMS: &[&str] = &[
+    "sudo", "doas", "env", "nice", "ionice", "time", "timeout", "nohup", "xargs", "command",
+    "builtin", "exec", "setsid", "stdbuf", "chroot", "su", "watch",
+];
+
+/// Wrapper options that consume the following word as their value, mirroring
+/// `WRAPPER_FLAGS_WITH_VALUES` in `alphacode_command_risk` (`nice -n 10`,
+/// `sudo -u nobody`, `timeout -s KILL`).
+const SHELL_WRAPPER_FLAGS_WITH_VALUES: &[&str] = &[
+    "-n",
+    "-u",
+    "-s",
+    "-c",
+    "-k",
+    "--signal",
+    "--adjustment",
+    "--user",
+];
+
+/// Extra value-taking flags for `xargs`, whose grammar the generic table
+/// does not cover (`xargs -I {} curl ...`, `xargs -P 4 curl ...`). `-I`'s
+/// replacement string in particular must be consumed, or it is mistaken
+/// for the wrapped program.
+const XARGS_FLAGS_WITH_VALUES: &[&str] = &[
+    "-I",
+    "-i",
+    "-n",
+    "-P",
+    "-L",
+    "-s",
+    "-E",
+    "-d",
+    "--max-args",
+    "--max-procs",
+    "--max-chars",
+    "--replace",
+    "--delimiter",
+    "--eof",
+];
+
+/// Shells and string evaluators, mirroring `SHELL_COMMANDS` in
+/// `alphacode_command_risk`. Their real program is not an operand but the
+/// *contents* of a `-c` / `-Command` string, so the string is re-parsed as
+/// a command line of its own: `sh -c 'nuclei -u https://evil.test'` names
+/// its destination inside the quotes, and a gate that only looks at the
+/// outer segment sees a program (`sh`) that is not a network program.
+const SHELL_SCRIPT_PROGRAMS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "cmd",
+    "cmd.exe",
+    "eval",
+];
+
+/// Deepest wrapper/shell nesting the gate will unwrap before giving up.
+/// `sh -c 'sh -c ...'` chains are legitimate to a couple of levels; past
+/// this the destination is treated as unknown rather than chased forever.
+const MAX_SHELL_NESTING_DEPTH: usize = 4;
+
+/// Whether a word is a `NAME=value` environment assignment rather than a
+/// word, mirroring `alphacode_command_risk::is_assignment`: the name must
+/// be a valid shell identifier, so a path argument like `a=b.txt` is not
+/// swallowed.
+fn is_shell_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The program name without its directory, lowercased — the same
+/// normalisation `alphacode_command_risk::Token::basename` applies.
+fn shell_program_name(word: &str) -> String {
+    word.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_ascii_lowercase()
+}
+
+/// Whether `word` is a flag that names the *target* for `program`, as
+/// opposed to a value flag.
+///
+/// [`SHELL_VALUE_FLAGS`] is shared across programs, and its `-u` entry is
+/// curl's `--user` credential flag. For the scanners below `-u` is the
+/// destination itself (`nuclei -u URL`, `sqlmap -u URL`, `dalfox -u URL`),
+/// so treating it as a value flag would consume and discard exactly the
+/// target the gate exists to check.
+fn is_shell_target_flag(program: &str, word: &str) -> bool {
+    if matches!(word, "-target" | "--target" | "--target-url" | "--url") {
+        return true;
+    }
+    word == "-u"
+        && matches!(
+            program,
+            "nuclei" | "dalfox" | "sqlmap" | "kxss" | "crlfuzz" | "corsy" | "katana" | "httpx"
+        )
+}
+
 /// Network destinations named by one shell command line.
 ///
 /// Only segments whose program is in [`SHELL_NETWORK_PROGRAMS`] contribute, so
@@ -564,67 +696,190 @@ fn destination_urls(input: &Value) -> Vec<String> {
 ///   operand (`ssh -i key`, `curl --data @body.json`), not a host;
 /// * an unexpanded shell variable or command substitution in an operand is
 ///   reported as [`SHELL_DYNAMIC_TARGET`].
+///
+/// The program is found the way `alphacode_command_risk` finds it: leading
+/// `VAR=value` assignments are stripped, wrapper programs
+/// ([`SHELL_WRAPPER_PROGRAMS`]: `env`, `xargs`, `nohup`, `time`, `sudo`, …)
+/// are unwrapped together with their own flags and operands, and a shell's
+/// `-c` script ([`SHELL_SCRIPT_PROGRAMS`]: `sh -c '...'`, `eval ...`) is
+/// re-parsed as a command line. Checking only the literal first word let
+/// every one of those spellings carry a network program past this gate.
 pub(crate) fn shell_network_targets(command: &str, working_dir: Option<&Path>) -> Vec<String> {
     let mut targets = Vec::new();
-    for segment in crate::alphacode_command_risk::split_segments(command) {
-        let mut words = segment
-            .iter()
-            .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
-            .map(|token| token.text.as_str())
-            .peekable();
-
-        // Skip leading environment assignments (`FOO=bar curl ...`).
-        let program = loop {
-            let Some(word) = words.next() else {
-                break None;
-            };
-            let is_assignment = word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
-            if is_assignment {
-                continue;
-            }
-            break Some(word);
-        };
-        let Some(program) = program else {
-            continue;
-        };
-        let program = program
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(program)
-            .to_ascii_lowercase();
-        if !SHELL_NETWORK_PROGRAMS.contains(&program.as_str()) {
-            continue;
-        }
-
-        let mut after_separator = false;
-        while let Some(word) = words.next() {
-            if !after_separator {
-                if word == "--" {
-                    after_separator = true;
-                    continue;
-                }
-                if SHELL_LIST_FLAGS.contains(&word) {
-                    if let Some(path) = words.next() {
-                        targets.extend(read_target_list(path, working_dir));
-                    }
-                    continue;
-                }
-                if SHELL_VALUE_FLAGS.contains(&word) {
-                    let _ = words.next();
-                    continue;
-                }
-                if word.starts_with('-') {
-                    continue;
-                }
-            }
-            push_shell_operand(word, working_dir, &mut targets);
-        }
-    }
+    collect_command_targets(command, working_dir, &mut targets, 0);
     targets.sort();
     targets.dedup();
     targets
+}
+
+/// Collect the targets of every segment of one command line, recursing
+/// into shell `-c` scripts up to [`MAX_SHELL_NESTING_DEPTH`].
+fn collect_command_targets(
+    command: &str,
+    working_dir: Option<&Path>,
+    targets: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > MAX_SHELL_NESTING_DEPTH {
+        return;
+    }
+    for segment in crate::alphacode_command_risk::split_segments(command) {
+        let words: Vec<&str> = segment
+            .iter()
+            .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+            .map(|token| token.text.as_str())
+            .collect();
+        collect_segment_targets(&words, working_dir, targets, depth);
+    }
+}
+
+/// Collect the targets of one already-tokenized segment, after stripping
+/// assignments and unwrapping wrappers and shell `-c` scripts.
+fn collect_segment_targets(
+    words: &[&str],
+    working_dir: Option<&Path>,
+    targets: &mut Vec<String>,
+    depth: usize,
+) {
+    // Skip leading environment assignments (`FOO=bar curl ...`).
+    let mut idx = 0;
+    while idx < words.len() && is_shell_assignment(words[idx]) {
+        idx += 1;
+    }
+
+    // Unwrap wrapper programs (`sudo`, `env`, `xargs`, ...) so the network
+    // program underneath is the one classified — the same loop shape as
+    // `alphacode_command_risk::assess_segment`: skip the wrapper, its
+    // flags, the values those flags take, any `VAR=value` assignments it
+    // carries (`env FOO=1 curl ...`), and bare-number operands of the
+    // wrapper itself (`timeout 5 curl ...`), then re-check what is left,
+    // which may be another wrapper (`nohup timeout 5 curl ...`).
+    loop {
+        let Some(&word) = words.get(idx) else {
+            return;
+        };
+        let wrapper = shell_program_name(word);
+        if !SHELL_WRAPPER_PROGRAMS.contains(&wrapper.as_str()) {
+            break;
+        }
+        idx += 1;
+        while idx < words.len() {
+            let word = words[idx];
+            if is_shell_assignment(word) {
+                idx += 1;
+                continue;
+            }
+            if word == "--" {
+                idx += 1;
+                break;
+            }
+            if word.starts_with('-') && word.len() > 1 {
+                // `su -c '<script>'` runs a shell script, not a program
+                // named by the following word; re-parse the script.
+                if wrapper == "su" && word == "-c" {
+                    if let Some(script) = words.get(idx + 1) {
+                        collect_command_targets(script, working_dir, targets, depth + 1);
+                    }
+                    return;
+                }
+                idx += 1;
+                if SHELL_WRAPPER_FLAGS_WITH_VALUES.contains(&word)
+                    || (wrapper == "xargs" && XARGS_FLAGS_WITH_VALUES.contains(&word))
+                {
+                    // The flag's value is the next word; skip it too.
+                    idx += 1;
+                }
+                continue;
+            }
+            // A bare number is an operand of the wrapper itself
+            // (`timeout 5`, `nice -n 10` already handled above), not the
+            // program to run.
+            if word.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+
+    let Some(&word) = words.get(idx) else {
+        return;
+    };
+    let program = shell_program_name(word);
+    idx += 1;
+
+    // A shell's destination lives inside its `-c` script. Re-parse the
+    // script as a command line; a shell with no inline script (`sh
+    // script.sh`, an interactive shell) names no static destination.
+    if SHELL_SCRIPT_PROGRAMS.contains(&program.as_str()) {
+        if program == "eval" {
+            let script = words[idx..].join(" ");
+            if !script.is_empty() {
+                collect_command_targets(&script, working_dir, targets, depth + 1);
+            }
+            return;
+        }
+        for (offset, flag) in words[idx..].iter().enumerate() {
+            let is_script_flag = *flag == "-c"
+                || *flag == "-Command"
+                || flag.eq_ignore_ascii_case("/c")
+                || (flag.len() > 2
+                    && flag.starts_with('-')
+                    && !flag.starts_with("--")
+                    && flag[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && flag[1..].contains('c'));
+            if is_script_flag {
+                if let Some(script) = words[idx..].get(offset + 1) {
+                    collect_command_targets(script, working_dir, targets, depth + 1);
+                }
+                return;
+            }
+            if !flag.starts_with('-') {
+                // The first non-flag word is a script *file*; its contents
+                // are not read by this gate.
+                return;
+            }
+        }
+        return;
+    }
+
+    if !SHELL_NETWORK_PROGRAMS.contains(&program.as_str()) {
+        return;
+    }
+
+    let mut after_separator = false;
+    while idx < words.len() {
+        let word = words[idx];
+        idx += 1;
+        if !after_separator {
+            if word == "--" {
+                after_separator = true;
+                continue;
+            }
+            if SHELL_LIST_FLAGS.contains(&word) {
+                if let Some(path) = words.get(idx) {
+                    targets.extend(read_target_list(path, working_dir));
+                    idx += 1;
+                }
+                continue;
+            }
+            if is_shell_target_flag(&program, word) {
+                if let Some(target) = words.get(idx) {
+                    push_shell_operand(target, working_dir, targets);
+                    idx += 1;
+                }
+                continue;
+            }
+            if SHELL_VALUE_FLAGS.contains(&word) {
+                idx += 1;
+                continue;
+            }
+            if word.starts_with('-') {
+                continue;
+            }
+        }
+        push_shell_operand(word, working_dir, targets);
+    }
 }
 
 fn push_shell_operand(operand: &str, working_dir: Option<&Path>, targets: &mut Vec<String>) {
@@ -700,14 +955,22 @@ fn dynamic_shell_target_message(tool: &str) -> String {
 }
 
 /// Cache the decision for a target under a session, bounded.
+///
+/// Overflow evicts exactly one entry (an arbitrary one — `HashMap` order,
+/// so no bookkeeping is kept for LRU) rather than clearing the map. See
+/// [`MAX_CACHED_DECISIONS`] for why clear-on-overflow was a cliff and why
+/// single-entry eviction is safe here: a decision depends only on the
+/// installed policy, and installing a policy clears the whole cache, so an
+/// evicted entry that is needed again is simply recomputed to the same
+/// verdict. The bound still holds exactly: the map never exceeds
+/// [`MAX_CACHED_DECISIONS`] entries.
 fn cache_decision(session_id: &str, target: String, decision: ScopeDecision) {
     let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
     if let Some(state) = scopes.get_mut(session_id) {
-        if state.decisions.len() >= MAX_CACHED_DECISIONS {
-            // Drop prior entries on overflow; a recon run that probes this many
-            // distinct hosts is better served by re-deciding than by unbounded
-            // memory.
-            state.decisions.clear();
+        if state.decisions.len() >= MAX_CACHED_DECISIONS && !state.decisions.contains_key(&target) {
+            if let Some(victim) = state.decisions.keys().next().cloned() {
+                state.decisions.remove(&victim);
+            }
         }
         state.decisions.insert(target, decision);
     }
@@ -1821,6 +2084,152 @@ not-in-scope.test
                 "expected allowed: {command}"
             );
         }
+        clear_session_scope(id);
+    }
+
+    /// Wrapper programs must not hide the network program they run.
+    ///
+    /// The segment's literal first word in every case below is a wrapper
+    /// (`env`, `sudo`, `timeout`, `xargs`, `nohup`) or a shell (`sh`), none
+    /// of which is in `SHELL_NETWORK_PROGRAMS`, so a gate that only reads
+    /// the first word saw no network program at all and waved the segment
+    /// through — the same unwrapping `alphacode_command_risk` already does
+    /// for destructive verbs, applied here to network programs.
+    #[test]
+    fn wrapped_shell_network_programs_are_unwrapped() {
+        for command in [
+            "env curl https://evil.test/",
+            "env FOO=1 BAR=2 curl -s https://evil.test/x",
+            "sudo curl https://evil.test/",
+            "sudo -u nobody curl https://evil.test/",
+            "nohup curl https://evil.test/",
+            "timeout 10 curl https://evil.test/",
+            "xargs -I {} curl https://evil.test/",
+            "xargs -n 1 curl https://evil.test/",
+            "sh -c 'nuclei -u https://evil.test'",
+            "sh -c 'curl -s https://evil.test'",
+            "bash -lc 'wget -q https://evil.test/payload'",
+        ] {
+            let targets = shell_network_targets(command, None);
+            assert!(
+                targets.iter().any(|target| target.contains("evil.test")),
+                "wrapped network program must expose its target: {command} -> {targets:?}"
+            );
+        }
+        // Unwrapping must not invent targets: a wrapper around a local
+        // program, and a shell script file (whose contents are not read),
+        // name no network destination.
+        for command in [
+            "env echo https://evil.test",
+            "timeout 5 cargo test",
+            "sh build.sh",
+        ] {
+            assert!(
+                shell_network_targets(command, None).is_empty(),
+                "no network target expected: {command}"
+            );
+        }
+    }
+
+    /// `env curl <out-of-scope>` through the full gate: the wrapper is the
+    /// cheapest `bash` spelling of a scope bypass, so it must be refused
+    /// exactly like a bare `curl` to the same host.
+    #[test]
+    fn env_wrapped_curl_is_scope_checked() {
+        let id = "shell-env-wrap-test";
+        set_session_scope(id, Some(policy(&["in-scope.test"], &[], true)));
+        for denied in [
+            "env curl https://evil.test/",
+            "env FOO=1 curl https://evil.test/",
+        ] {
+            let error = enforce_call(
+                &ctx_for(id),
+                "bash",
+                &serde_json::json!({ "command": denied }),
+            )
+            .expect_err(denied);
+            assert!(
+                error.contains("Engagement scope block"),
+                "{denied}: {error}"
+            );
+        }
+        assert!(
+            enforce_call(
+                &ctx_for(id),
+                "bash",
+                &serde_json::json!({ "command": "env curl https://in-scope.test/" })
+            )
+            .is_ok()
+        );
+        clear_session_scope(id);
+    }
+
+    /// `sh -c 'nuclei ...'` through the full gate: the destination lives
+    /// inside the quoted script, so the gate must re-parse the script
+    /// rather than classifying the segment by its outer program (`sh`).
+    #[test]
+    fn sh_c_nuclei_is_scope_checked() {
+        let id = "shell-sh-c-test";
+        set_session_scope(id, Some(policy(&["in-scope.test"], &[], true)));
+        let error = enforce_call(
+            &ctx_for(id),
+            "bash",
+            &serde_json::json!({ "command": "sh -c 'nuclei -u https://evil.test'" }),
+        )
+        .expect_err("a scanner inside `sh -c` must be scope-checked");
+        assert!(error.contains("Engagement scope block"), "{error}");
+        assert!(
+            enforce_call(
+                &ctx_for(id),
+                "bash",
+                &serde_json::json!({ "command": "sh -c 'nuclei -u https://in-scope.test'" })
+            )
+            .is_ok()
+        );
+        clear_session_scope(id);
+    }
+
+    /// Regression for the decision-cache cliff: filling the cache and then
+    /// caching one more decision used to `clear()` the whole map, discarding
+    /// every verdict at once. Overflow must evict at most one prior entry,
+    /// and the bound must still hold exactly.
+    #[test]
+    fn decision_cache_overflow_evicts_one_entry_not_the_whole_cache() {
+        let id = "cache-eviction-test";
+        set_session_scope(id, Some(policy(&["example.com"], &[], true)));
+        for index in 0..MAX_CACHED_DECISIONS {
+            cache_decision(
+                id,
+                format!("host{index}.example.com"),
+                ScopeDecision::Pending,
+            );
+        }
+        cache_decision(
+            id,
+            "one-more.example.com".to_string(),
+            ScopeDecision::Pending,
+        );
+
+        let scopes = SESSION_SCOPES.read().unwrap_or_else(|p| p.into_inner());
+        let state = scopes.get(id).expect("session state");
+        assert_eq!(
+            state.decisions.len(),
+            MAX_CACHED_DECISIONS,
+            "the cache bound must still hold exactly"
+        );
+        assert!(state.decisions.contains_key("one-more.example.com"));
+        let surviving = (0..MAX_CACHED_DECISIONS)
+            .filter(|index| {
+                state
+                    .decisions
+                    .contains_key(&format!("host{index}.example.com"))
+            })
+            .count();
+        assert!(
+            surviving >= MAX_CACHED_DECISIONS - 1,
+            "overflow must evict at most one prior entry; only {surviving} survived"
+        );
+        drop(scopes);
         clear_session_scope(id);
     }
 

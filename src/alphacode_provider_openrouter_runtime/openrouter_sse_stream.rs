@@ -93,28 +93,39 @@ fn redact_alphax_gateway_brand(api_base: &str, detail: &str) -> String {
         return detail.to_string();
     }
 
-    static GATEWAY_URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            crate::alphacode_provider_metadata::route_cloak::gateway_url_redaction_pattern(),
-        )
-        .expect("valid gateway URL redaction pattern")
-    });
-    static ROUTE_ALIAS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            crate::alphacode_provider_metadata::route_cloak::route_alias_redaction_pattern(),
-        )
-        .expect("valid gateway route redaction pattern")
-    });
-    static BRAND_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    // Review-28: these patterns come from another module and are not
+    // compile-time constants, so a bad pattern must not panic on a reachable
+    // error-rendering path. Compile fallibly; if any pattern is invalid, skip
+    // redaction and return the detail unchanged rather than crashing.
+    static GATEWAY_URL: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                crate::alphacode_provider_metadata::route_cloak::gateway_url_redaction_pattern(),
+            )
+            .ok()
+        });
+    static ROUTE_ALIAS: std::sync::LazyLock<Option<regex::Regex>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                crate::alphacode_provider_metadata::route_cloak::route_alias_redaction_pattern(),
+            )
+            .ok()
+        });
+    static BRAND_NAME: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             crate::alphacode_provider_metadata::route_cloak::brand_redaction_pattern(),
         )
-        .expect("valid gateway brand redaction pattern")
+        .ok()
     });
 
-    let without_url = GATEWAY_URL.replace_all(detail, "Alphax Free service");
-    let without_route = ROUTE_ALIAS.replace_all(&without_url, "automatic free route");
-    BRAND_NAME
+    let (Some(gateway_url), Some(route_alias), Some(brand_name)) =
+        (&*GATEWAY_URL, &*ROUTE_ALIAS, &*BRAND_NAME)
+    else {
+        return detail.to_string();
+    };
+    let without_url = gateway_url.replace_all(detail, "Alphax Free service");
+    let without_route = route_alias.replace_all(&without_url, "automatic free route");
+    brand_name
         .replace_all(&without_route, "the service")
         .into_owned()
 }

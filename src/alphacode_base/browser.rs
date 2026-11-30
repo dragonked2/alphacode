@@ -8,6 +8,112 @@ use crate::storage;
 const GITHUB_API_LATEST: &str =
     "https://api.github.com/repos/1jehuang/firefox-agent-bridge/releases/latest";
 
+// ---------------------------------------------------------------------------
+// Pinned SHA-256 verification for downloaded bridge executables (review-28 #5)
+// ---------------------------------------------------------------------------
+//
+// `download_browser_binary` fetches *executables* from a GitHub release and
+// marks them runnable. TLS alone only proves the bytes came from GitHub's
+// CDN; it does not prove they are the bytes a release was supposed to ship
+// (a compromised release asset, a retagged release, or a MITM with a trusted
+// cert would all pass). Before any downloaded byte is installed, it must
+// match a SHA-256 digest pinned *in this source tree* (or, for a locally
+// managed deployment, in the per-asset environment variable documented on
+// `pinned_bridge_asset_sha256`).
+//
+// FAIL CLOSED: the pinned table below is intentionally EMPTY. No digest was
+// present anywhere in this repository when this check was added, and
+// inventing one would be worse than useless — a fabricated pin either never
+// matches (breaking installs confusingly) or, worse, is mistaken for a real
+// verified digest. With no pin, `verify_bridge_asset` refuses the download
+// and nothing is written or executed. A maintainer cutting a bridge release
+// must add an entry here — `("<asset name>", "<lowercase hex sha256>")` —
+// computed from the release artifact they built/signed, in the same commit
+// that bumps the bridge, exactly like a lockfile update.
+pub const PINNED_BRIDGE_ASSET_SHA256: &[(&str, &str)] = &[
+    // Example shape only (do not uncomment without a real, release-derived
+    // digest): ("browser-linux-x64", "0000…"),
+];
+
+/// The pinned SHA-256 (lowercase hex) expected for `asset_name`, if any.
+///
+/// Sources, in order: the in-tree [`PINNED_BRIDGE_ASSET_SHA256`] table, then
+/// the environment variable `ALPHACODE_BRIDGE_SHA256_<ASSET>` where `<ASSET>`
+/// is the asset name upper-cased with non-alphanumerics replaced by `_`
+/// (e.g. `ALPHACODE_BRIDGE_SHA256_BROWSER_LINUX_X64`). The env override exists
+/// so an operator who built the bridge themselves can pin *their* artifact
+/// without rebuilding alphacode; it is never populated implicitly.
+pub fn pinned_bridge_asset_sha256(asset_name: &str) -> Option<String> {
+    if let Some((_, digest)) = PINNED_BRIDGE_ASSET_SHA256
+        .iter()
+        .find(|(name, _)| *name == asset_name)
+    {
+        return Some(digest.trim().to_lowercase());
+    }
+    let env_key = format!(
+        "ALPHACODE_BRIDGE_SHA256_{}",
+        asset_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    );
+    std::env::var(&env_key)
+        .ok()
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+/// SHA-256 of `bytes` as lowercase hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Verify `bytes` for `asset_name` against the expected digest.
+///
+/// `expected == None` is a hard failure (fail closed): an executable with no
+/// pinned digest is never installed. A malformed or mismatching digest is
+/// likewise a hard failure.
+pub fn verify_bridge_asset_with_pin(
+    asset_name: &str,
+    bytes: &[u8],
+    expected: Option<&str>,
+) -> Result<()> {
+    let expected = expected.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Refusing to install browser bridge asset '{asset_name}': no pinned SHA-256 \
+             is configured for it. Add its release digest to PINNED_BRIDGE_ASSET_SHA256 \
+             in browser.rs (or set the per-asset ALPHACODE_BRIDGE_SHA256_* env var) — \
+             unverified executables are never installed."
+        )
+    })?;
+    let expected = expected.trim().to_lowercase();
+    anyhow::ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Pinned SHA-256 for browser bridge asset '{asset_name}' is malformed \
+         (expected 64 hex characters)"
+    );
+    let actual = sha256_hex(bytes);
+    anyhow::ensure!(
+        actual == expected,
+        "SHA-256 mismatch for browser bridge asset '{asset_name}': \
+         expected {expected}, got {actual}. Refusing to install it."
+    );
+    Ok(())
+}
+
+/// Verify a downloaded bridge asset against its configured pin (see above).
+pub fn verify_bridge_asset(asset_name: &str, bytes: &[u8]) -> Result<()> {
+    let pin = pinned_bridge_asset_sha256(asset_name);
+    verify_bridge_asset_with_pin(asset_name, bytes, pin.as_deref())
+}
+
 // Centralized browser-bridge identity for the Firefox Add-ons release.
 // The published AlphaCode Browser Agent declares:
 //   gecko.id = "alpha-agent@alpha-agent.local"
@@ -507,6 +613,9 @@ async fn download_bridge_asset(
         !bytes.is_empty(),
         "Browser bridge asset '{asset_name}' is empty"
     );
+    // Never hand unverified executable bytes to the installer: this must
+    // match the pinned SHA-256 or the download is discarded (fail closed).
+    verify_bridge_asset(asset_name, &bytes)?;
     Ok(bytes)
 }
 
@@ -1113,8 +1222,49 @@ pub async fn run_setup_command() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bridge_action_probes, is_pong, parse_bridge_probe_results};
+    use super::{
+        bridge_action_probes, is_pong, parse_bridge_probe_results, sha256_hex,
+        verify_bridge_asset_with_pin,
+    };
     use serde_json::json;
+
+    // SHA-256 of "abc" (the standard FIPS 180-4 example vector).
+    const SHA256_OF_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn bridge_asset_verification_fails_closed_without_a_pin() {
+        // No pinned digest configured -> never install, however plausible
+        // the bytes look.
+        let err = verify_bridge_asset_with_pin("browser-linux-x64", b"abc", None)
+            .expect_err("missing pin must fail closed");
+        assert!(err.to_string().contains("no pinned SHA-256"), "{err}");
+    }
+
+    #[test]
+    fn bridge_asset_verification_accepts_a_matching_pin() {
+        assert_eq!(sha256_hex(b"abc"), SHA256_OF_ABC);
+        verify_bridge_asset_with_pin("browser-linux-x64", b"abc", Some(SHA256_OF_ABC))
+            .expect("matching digest must verify");
+        // Pins are case-insensitive hex.
+        verify_bridge_asset_with_pin(
+            "browser-linux-x64",
+            b"abc",
+            Some(&SHA256_OF_ABC.to_uppercase()),
+        )
+        .expect("uppercase pin must verify");
+    }
+
+    #[test]
+    fn bridge_asset_verification_rejects_mismatch_and_malformed_pins() {
+        assert!(
+            verify_bridge_asset_with_pin("browser-linux-x64", b"abd", Some(SHA256_OF_ABC)).is_err(),
+            "different bytes must not verify against the pin"
+        );
+        assert!(
+            verify_bridge_asset_with_pin("browser-linux-x64", b"abc", Some("not-a-hash")).is_err(),
+            "malformed pin must fail closed"
+        );
+    }
 
     #[test]
     fn bridge_ping_requires_a_positive_acknowledgment() {

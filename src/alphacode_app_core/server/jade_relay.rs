@@ -32,12 +32,52 @@ struct RelayApiConfig {
     device_id: String,
 }
 
+/// The relay base carries a bearer token on every request, so it must be
+/// `https` — plaintext `http` is allowed only for a loopback host, where
+/// the token never leaves the machine (local development relays).
+fn api_base_is_allowed(api_base: &str) -> bool {
+    let Some((scheme, rest)) = api_base.trim().split_once("://") else {
+        return false;
+    };
+    // Authority ends at the first path/query/fragment delimiter; userinfo
+    // (`user@host`) is not part of the host.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        // Bracketed IPv6 literal, e.g. `[::1]:8787`.
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    scheme.eq_ignore_ascii_case("http")
+        && (host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "::1"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|addr| addr.is_loopback()))
+}
+
 impl RelayApiConfig {
     fn from_safety(safety: &SafetyConfig) -> Option<Self> {
         if !safety.jade_relay_enabled {
             return None;
         }
         let api_base = non_empty(safety.jade_relay_api_base.as_deref())?;
+        if !api_base_is_allowed(api_base) {
+            crate::logging::warn(&format!(
+                "Ignoring Jade relay config: api base must use https (http is only allowed for loopback hosts): {}",
+                api_base
+            ));
+            return None;
+        }
         let token = non_empty(safety.jade_relay_token.as_deref())?;
         Some(Self {
             api_base: normalize_api_base(api_base),
@@ -1317,6 +1357,53 @@ fn urlencoding_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_api_base_requires_https_except_for_loopback_http() {
+        for allowed in [
+            "https://example.com/api",
+            "https://relay.example.com:8443",
+            "http://localhost:8787/api",
+            "http://127.0.0.1:8787",
+            "http://[::1]:8787/api",
+            "HTTPS://EXAMPLE.COM/api",
+        ] {
+            assert!(api_base_is_allowed(allowed), "should allow {allowed}");
+        }
+        for rejected in [
+            "http://example.com/api",
+            "http://192.168.1.10:8787",
+            "http://localhost.evil.example/",
+            "http://evil.example@localhost.evil.example/",
+            "http://user@example.com/",
+            "ftp://example.com/",
+            "example.com/api",
+            "https://",
+            "http://",
+            "",
+        ] {
+            assert!(!api_base_is_allowed(rejected), "should reject {rejected}");
+        }
+    }
+
+    #[test]
+    fn relay_config_rejects_plaintext_remote_api_base() {
+        let cfg = SafetyConfig {
+            jade_relay_enabled: true,
+            jade_relay_reply_enabled: true,
+            jade_relay_api_base: Some("http://example.com/api".to_string()),
+            jade_relay_token: Some("tok".to_string()),
+            jade_relay_session_id: Some("sess-1".to_string()),
+            ..SafetyConfig::default()
+        };
+        assert!(RelayListenerConfig::from_safety(&cfg).is_none());
+
+        let cfg = SafetyConfig {
+            jade_relay_api_base: Some("http://127.0.0.1:8787/api".to_string()),
+            ..cfg
+        };
+        assert!(RelayListenerConfig::from_safety(&cfg).is_some());
+    }
 
     #[test]
     fn relay_listener_config_is_opt_in_and_requires_credentials() {

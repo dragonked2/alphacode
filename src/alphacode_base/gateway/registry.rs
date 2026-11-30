@@ -133,3 +133,142 @@ impl DeviceRegistry {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pairing attempt limiter (review-28 #6)
+// ---------------------------------------------------------------------------
+
+/// Maximum consecutive failed pairing attempts from one peer before lockout.
+pub const MAX_PAIRING_FAILURES: u32 = 5;
+/// How long a peer stays locked out after too many failed pairing attempts.
+pub const PAIRING_LOCKOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// In-memory brute-force guard for the pairing endpoint.
+///
+/// A pairing code is only six digits and was previously attemptable without
+/// limit for its whole 5-minute life: an attacker who could reach the
+/// gateway could simply enumerate it. This limiter counts *consecutive*
+/// failures per peer; reaching [`MAX_PAIRING_FAILURES`] locks that peer out
+/// for [`PAIRING_LOCKOUT`], and a successful pairing clears the counter.
+/// It is deliberately kept out of the persisted [`DeviceRegistry`] struct:
+/// lockouts are ephemeral rate-limit state, not device data, and adding
+/// fields to the persisted struct would break its on-disk/constructors'
+/// shape for a purely runtime concern.
+#[derive(Debug, Clone)]
+pub struct PairingAttemptLimiter {
+    max_failures: u32,
+    lockout: std::time::Duration,
+    consecutive_failures: u32,
+    locked_until: Option<std::time::Instant>,
+}
+
+impl Default for PairingAttemptLimiter {
+    fn default() -> Self {
+        Self::with_limits(MAX_PAIRING_FAILURES, PAIRING_LOCKOUT)
+    }
+}
+
+impl PairingAttemptLimiter {
+    pub fn with_limits(max_failures: u32, lockout: std::time::Duration) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            lockout,
+            consecutive_failures: 0,
+            locked_until: None,
+        }
+    }
+
+    /// True while `now` is inside an active lockout window. An expired
+    /// lockout clears itself (and the failure counter) on observation.
+    pub fn is_locked_out(&mut self, now: std::time::Instant) -> bool {
+        match self.locked_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.locked_until = None;
+                self.consecutive_failures = 0;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Record a failed attempt. Returns true if this failure engaged (or
+    /// extended an already active) lockout.
+    pub fn record_failure(&mut self, now: std::time::Instant) -> bool {
+        if self.is_locked_out(now) {
+            return true;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= self.max_failures {
+            self.locked_until = Some(now + self.lockout);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A successful pairing clears the counter and any lockout.
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.locked_until = None;
+    }
+
+    /// Diagnostic/test accessor; production code only needs the lockout state.
+    #[allow(dead_code)]
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pairing_limiter_locks_out_after_max_consecutive_failures() {
+        let mut limiter = PairingAttemptLimiter::with_limits(3, Duration::from_secs(60));
+        let now = Instant::now();
+        assert!(!limiter.is_locked_out(now));
+        assert!(!limiter.record_failure(now));
+        assert!(!limiter.record_failure(now));
+        assert!(limiter.record_failure(now), "third failure must lock out");
+        assert!(limiter.is_locked_out(now));
+        assert_eq!(limiter.consecutive_failures(), 3);
+    }
+
+    #[test]
+    fn pairing_limiter_success_clears_counter_and_lockout() {
+        let mut limiter = PairingAttemptLimiter::with_limits(2, Duration::from_secs(60));
+        let now = Instant::now();
+        assert!(!limiter.record_failure(now));
+        limiter.record_success();
+        // Counter was cleared: one more failure must not lock out.
+        assert!(!limiter.record_failure(now));
+        assert!(limiter.record_failure(now));
+        assert!(limiter.is_locked_out(now));
+        limiter.record_success();
+        assert!(!limiter.is_locked_out(now));
+    }
+
+    #[test]
+    fn pairing_limiter_lockout_expires() {
+        // A zero-length lockout is already expired when next observed.
+        let mut limiter = PairingAttemptLimiter::with_limits(1, Duration::ZERO);
+        let now = Instant::now();
+        assert!(limiter.record_failure(now));
+        assert!(!limiter.is_locked_out(now));
+        assert_eq!(limiter.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn pairing_limiter_default_limits_are_the_documented_constants() {
+        let limiter = PairingAttemptLimiter::default();
+        assert_eq!(limiter.max_failures, MAX_PAIRING_FAILURES);
+        assert_eq!(limiter.lockout, PAIRING_LOCKOUT);
+        assert!(
+            MAX_PAIRING_FAILURES >= 3,
+            "lockout must not be trivially far away"
+        );
+    }
+}

@@ -336,6 +336,45 @@ fn output_preview(output: &str, tail: Option<usize>) -> (String, bool) {
     }
 }
 
+/// Disarm a task's completion wake before a blocking wait, returning the
+/// delivery settings to restore if the wait does *not* rendezvous with a
+/// terminal result.
+///
+/// Blocking on `wait` *is* the rendezvous with the result. If the task also
+/// carries `wake`, its completion injects a background-task turn while this
+/// call is still running, so the agent gets the same result twice and the
+/// injected turn races the wait's own return (the regression PR #84
+/// reintroduced by removing this disarm). Clearing the flag the moment we
+/// are committed to waiting makes the completion publish with `wake=false`;
+/// [`restore_wake_after_unfinished_wait`] re-arms it when the wait returns
+/// without a terminal result (timeout/progress), so a task that outlives
+/// the wait still wakes the session when it eventually completes. The
+/// caller can also re-arm explicitly with `action="delivery"`.
+async fn disarm_wake_for_blocking_wait(
+    manager: &background::BackgroundTaskManager,
+    task_id: &str,
+) -> Option<(bool, bool)> {
+    let prior = manager.status(task_id).await?;
+    if prior.wake {
+        let _ = manager.update_delivery(task_id, prior.notify, false).await;
+    }
+    Some((prior.notify, prior.wake))
+}
+
+/// Re-arm the wake [`disarm_wake_for_blocking_wait`] cleared, for a task
+/// that is still running after the wait returned.
+async fn restore_wake_after_unfinished_wait(
+    manager: &background::BackgroundTaskManager,
+    task_id: &str,
+    prior: Option<(bool, bool)>,
+) {
+    if let Some((notify, wake)) = prior
+        && wake
+    {
+        let _ = manager.update_delivery(task_id, notify, wake).await;
+    }
+}
+
 fn format_wait_timeout(seconds: u64, task_id: &str, wake: bool) -> String {
     let delivery = if wake {
         "Completion is configured to wake this session."
@@ -772,6 +811,14 @@ impl Tool for BgTool {
                 let wait_duration = Duration::from_secs(capped_wait);
 
                 if task_ids.len() > 1 {
+                    // See `disarm_wake_for_blocking_wait`: a blocking wait is
+                    // the rendezvous, so no waited-on task may also wake the
+                    // session for the same completion.
+                    let mut prior_delivery = Vec::with_capacity(task_ids.len());
+                    for id in &task_ids {
+                        let prior = disarm_wake_for_blocking_wait(manager, id).await;
+                        prior_delivery.push((id.clone(), prior));
+                    }
                     let mode = params.wait_mode.as_deref().unwrap_or("any");
                     let mode = if matches!(mode, "all" | "first_failure") {
                         mode
@@ -788,6 +835,17 @@ impl Tool for BgTool {
                         mode,
                     )
                     .await?;
+                    // Tasks this wait did not rendezvous with are still
+                    // running: give them their wake back.
+                    for (id, prior) in &prior_delivery {
+                        let still_running = tasks
+                            .iter()
+                            .find(|task| &task.task_id == id)
+                            .is_none_or(|task| !is_terminal(&task.status));
+                        if still_running {
+                            restore_wake_after_unfinished_wait(manager, id, *prior).await;
+                        }
+                    }
                     let mut output =
                         format!("Multi-task wait returned: {}\nMode: {}\n\n", reason, mode);
                     for task in &tasks {
@@ -815,6 +873,9 @@ impl Tool for BgTool {
                         "Missing task_id; provide a task_id or use latest=true"
                     ));
                 };
+                // See `disarm_wake_for_blocking_wait`: blocking here is the
+                // rendezvous, so the completion must not also wake the agent.
+                let prior_delivery = disarm_wake_for_blocking_wait(manager, &task_id).await;
                 match manager
                     .wait(
                         &task_id,
@@ -828,6 +889,18 @@ impl Tool for BgTool {
                     Some(wait_result) => {
                         let task = wait_result.task;
                         let reason = wait_result.reason;
+                        // A wait that returns without a terminal result
+                        // (timeout/progress/checkpoint) did not rendezvous:
+                        // restore the wake so the eventual completion still
+                        // wakes the session, and report the restored setting.
+                        let mut task = task;
+                        if !is_terminal(&task.status) {
+                            restore_wake_after_unfinished_wait(manager, &task_id, prior_delivery)
+                                .await;
+                            if let Some((_, prior_wake)) = prior_delivery {
+                                task.wake = prior_wake;
+                            }
+                        }
                         let reason_str = wait_reason_label(reason);
                         let mut output = match reason {
                             background::BackgroundTaskWaitReason::AlreadyFinished => {
@@ -970,6 +1043,62 @@ mod tests {
             };
             assert!(output.output.contains(expected));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocking_wait_that_rendezvous_disarms_completion_wake() -> Result<()> {
+        // Regression for the PR #84 removal: a wait that blocks until the
+        // task finishes is the rendezvous, so the completion must not also
+        // wake the session (double report). The wake flag the completion
+        // publishes is read from the delivery flags at finalize time, which
+        // the wait's pre-disarm controls.
+        let manager = background::global();
+        let session_id = "test-bg-wait-disarm";
+        let tool = BgTool::new();
+        let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+        let task = manager
+            .spawn_with_notify("bash", None, session_id, true, true, |_| async move {
+                blocked.await?;
+                Ok(background::TaskResult::completed(Some(0)))
+            })
+            .await;
+        let context = ToolContext {
+            session_id: session_id.to_string(),
+            message_id: "test".into(),
+            tool_call_id: "wait".into(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: crate::alphacode_tool_core::ToolExecutionMode::AgentTurn,
+        };
+        let task_id = task.task_id.clone();
+        let wait = tokio::spawn(async move {
+            tool.execute(
+                json!({
+                    "action": "wait",
+                    "task_id": task_id,
+                    "max_wait_seconds": 10,
+                    "return_on_progress": false,
+                }),
+                context,
+            )
+            .await
+        });
+        // Let the wait commit (and disarm) before releasing the task.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        release.send(()).unwrap();
+        let output = wait.await??;
+        assert_eq!(
+            output.metadata.as_ref().map(|meta| &meta["wait_reason"]),
+            Some(&json!("finished"))
+        );
+        let finished = manager.status(&task.task_id).await.unwrap();
+        assert_eq!(finished.status, BackgroundTaskStatus::Completed);
+        assert!(
+            !finished.wake,
+            "a rendezvoused completion must not also wake the session"
+        );
         Ok(())
     }
 

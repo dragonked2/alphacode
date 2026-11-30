@@ -186,26 +186,32 @@ fn is_private_ip(host: &str) -> bool {
 /// Resolve a hostname to every address the system would connect to.
 ///
 /// Returns `None` when resolution fails, so the caller can proceed rather
-/// than treating a transient DNS error as a security verdict. Runs on
-/// `tokio::spawn_blocking` because the resolver is blocking.
+/// than treating a transient DNS error as a security verdict. The async
+/// caller runs this on `tokio::spawn_blocking` because the resolver blocks.
+fn resolve_all_sync(host: &str) -> Option<Vec<std::net::IpAddr>> {
+    use std::net::ToSocketAddrs;
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    match (host, 0u16).to_socket_addrs() {
+        Ok(iter) => {
+            let addrs: Vec<std::net::IpAddr> = iter.map(|a| a.ip()).collect();
+            (!addrs.is_empty()).then_some(addrs)
+        }
+        Err(_) => None,
+    }
+}
+
 async fn resolve_all(host: &str) -> Option<Vec<std::net::IpAddr>> {
     let host = host.trim().to_string();
     if host.is_empty() {
         return None;
     }
-    tokio::task::spawn_blocking(move || {
-        use std::net::ToSocketAddrs;
-        match (host.as_str(), 0u16).to_socket_addrs() {
-            Ok(iter) => {
-                let addrs: Vec<std::net::IpAddr> = iter.map(|a| a.ip()).collect();
-                (!addrs.is_empty()).then_some(addrs)
-            }
-            Err(_) => None,
-        }
-    })
-    .await
-    .ok()
-    .flatten()
+    tokio::task::spawn_blocking(move || resolve_all_sync(&host))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Markers that identify a specific vendor's anti-bot interstitial.
@@ -332,9 +338,10 @@ fn normalize_target_url(raw: &str) -> Result<String> {
     ))
 }
 
-/// Refuse a target that points at loopback, RFC 1918 space, link-local, or a
-/// cloud metadata endpoint — as a literal *or* as whatever the name resolves to.
-async fn guard_target(raw_url: &str) -> Result<String> {
+/// Parse `raw_url` and apply every SSRF check that does not need DNS:
+/// scheme, localhost/internal names, cloud metadata names, and IP literals
+/// in any spelling. Returns the lower-cased host on success.
+fn checked_url_host(raw_url: &str) -> Result<String> {
     let parsed = url::Url::parse(raw_url).map_err(|e| {
         anyhow::anyhow!(
             "could not parse URL `{raw_url}`: {e}. Send a full URL including the scheme."
@@ -378,6 +385,25 @@ async fn guard_target(raw_url: &str) -> Result<String> {
             "Blocked: URL targets private network address ({host}). Refusing SSRF request."
         ));
     }
+    Ok(host)
+}
+
+fn check_resolved_addrs(host: &str, addrs: &[std::net::IpAddr]) -> Result<()> {
+    for addr in addrs {
+        if is_non_public_addr(*addr) {
+            return Err(anyhow::anyhow!(
+                "Blocked: `{host}` resolves to {addr}, an internal/private address. \
+                 Refusing SSRF request."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a target that points at loopback, RFC 1918 space, link-local, or a
+/// cloud metadata endpoint — as a literal *or* as whatever the name resolves to.
+async fn guard_target(raw_url: &str) -> Result<String> {
+    let host = checked_url_host(raw_url)?;
 
     // Resolve the name and check every address it maps to. The literal check
     // above cannot see `internal.corp.example` or `127.0.0.1.nip.io`, both of
@@ -385,14 +411,21 @@ async fn guard_target(raw_url: &str) -> Result<String> {
     // without complaint. Checking the *string* only was the gap that made the
     // guard decorative.
     if let Some(addrs) = resolve_all(&host).await {
-        for addr in &addrs {
-            if is_non_public_addr(*addr) {
-                return Err(anyhow::anyhow!(
-                    "Blocked: `{host}` resolves to {addr}, an internal/private address. \
-                     Refusing SSRF request."
-                ));
-            }
-        }
+        check_resolved_addrs(&host, &addrs)?;
+    }
+    Ok(raw_url.to_string())
+}
+
+/// Synchronous form of [`guard_target`] for callers that are not on an async
+/// runtime (the TUI's curl-based image download). Resolution runs inline;
+/// those callers already block on a subprocess, so the extra resolver call
+/// does not change their blocking profile. A name that fails to resolve is
+/// allowed through, exactly as in the async guard — the fetch itself will
+/// fail on its own.
+pub(crate) fn guard_target_blocking(raw_url: &str) -> Result<String> {
+    let host = checked_url_host(raw_url)?;
+    if let Some(addrs) = resolve_all_sync(&host) {
+        check_resolved_addrs(&host, &addrs)?;
     }
     Ok(raw_url.to_string())
 }
@@ -1823,6 +1856,31 @@ mod tests {
                 "expected a Blocked verdict for {bad}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn blocking_ssrf_guard_rejects_internal_targets_and_bad_schemes() {
+        // The blocking form shares `checked_url_host` with the async guard;
+        // every case here fails before (or without) DNS, so no network is
+        // needed. Literal/resolved public checks live in the async tests.
+        for bad in [
+            "http://localhost/admin",
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+            "http://10.0.0.5/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://foo.internal/",
+            "ftp://example.com/file",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(
+                guard_target_blocking(bad).is_err(),
+                "blocking guard should reject {bad}"
+            );
+        }
+        // A literal public IP needs no DNS and must pass.
+        assert!(guard_target_blocking("http://93.184.216.34/image.png").is_ok());
     }
 
     #[test]

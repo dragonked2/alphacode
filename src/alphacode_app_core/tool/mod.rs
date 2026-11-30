@@ -86,7 +86,7 @@ mod todo;
 pub mod tool_help;
 mod unfurl;
 mod waybackurls;
-mod webfetch;
+pub(crate) mod webfetch;
 mod websearch;
 mod write;
 

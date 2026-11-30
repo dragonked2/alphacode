@@ -46,7 +46,18 @@
 set -euo pipefail
 
 REPO="${ALPHACODE_REPO:-dragonked2/alphacode}"
+# Review-28 (supply-chain pinning): the default remains the floating
+# "latest" tag because this script is fetched from the moving `main` branch
+# and must install the newest release. For a reproducible install, PIN a
+# version explicitly, e.g. `ALPHACODE_VERSION=v1.1.26` (the version in
+# Cargo.toml at the time of the review-28 pass) or `--version v1.1.26`.
+# A checksum cannot be pinned in this script: the digest differs per
+# release and per platform asset, so it is fetched from the SAME release
+# (SHA256SUMS / <asset>.sha256) and verified in verify_checksum() below.
+# Set ALPHACODE_REQUIRE_CHECKSUM=1 to make a missing checksum (or a missing
+# local SHA-256 tool) a hard failure instead of a warning.
 VERSION="${ALPHACODE_VERSION:-latest}"
+REQUIRE_CHECKSUM="${ALPHACODE_REQUIRE_CHECKSUM:-}"
 PREFIX="${ALPHACODE_PREFIX:-}"
 BIN_DIR="${ALPHACODE_BIN_DIR:-}"
 # If set to 1, never fall back to building from source (force release-only).
@@ -133,7 +144,10 @@ Flags that take a value also accept --flag=value.
 
 Environment:
   ALPHACODE_REPO=<owner>/<repo>    Default: dragonked2/alphacode
-  ALPHACODE_VERSION=<v>            Default: latest
+  ALPHACODE_VERSION=<v>            Default: latest (pin e.g. v1.1.26 for a
+                                   reproducible install; see header note)
+  ALPHACODE_REQUIRE_CHECKSUM=1     Fail if no published checksum can be
+                                   verified (default: warn and continue)
   ALPHACODE_PREFIX=<dir>           Default: ~/.local (/usr/local as root)
   ALPHACODE_BIN_DIR=<dir>          Default: <prefix>/bin
   ALPHACODE_LINK_DIR=<dir>         Default: /usr/local/bin (used by --link)
@@ -441,6 +455,9 @@ verify_checksum() {
   info "Verifying checksum ..."
   local actual expected=""
   if ! actual="$(sha256_of "$WORK/$ASSET")"; then
+    if [ -n "$REQUIRE_CHECKSUM" ]; then
+      die 3 "no SHA-256 tool found (sha256sum, shasum, openssl) and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverifiable download"
+    fi
     warn "no SHA-256 tool found (sha256sum, shasum, openssl); skipping verification"
     return 0
   fi
@@ -457,6 +474,9 @@ verify_checksum() {
   fi
 
   if [ -z "$expected" ]; then
+    if [ -n "$REQUIRE_CHECKSUM" ]; then
+      die 3 "no published checksum for $ASSET and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverified download"
+    fi
     warn "no published checksum for $ASSET; this download is unverified"
     return 0
   fi

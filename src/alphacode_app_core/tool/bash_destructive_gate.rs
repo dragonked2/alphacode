@@ -5,17 +5,28 @@
 //!
 //! # Policy
 //!
-//! The previous version of this gate held every cross-directory destructive
-//! command for a "reflection prompt", which the model had to answer before
-//! the command would run. In practice this blocked routine authorized
-//! security testing (`nmap`, `subfinder`, `nuclei`, `httpx`, `ffuf`, `curl`
-//! against an in-scope target, etc.) because every such tool reaches outside
-//! the working directory by definition. The gate is now reduced to a single
-//! hard check: refuse commands that would destroy a protected path (home
-//! directory, credential store, or system root). Everything else runs.
+//! Three tiers, decided by `alphacode_command_risk::gate`:
+//!
+//! * Catastrophic commands — destroying a protected path (home directory,
+//!   credential store, or system root) — are refused permanently. No
+//!   justification and no environment opt-in unlocks them.
+//! * `Confirm` commands that name a concrete destructive target outside
+//!   the working directory are *held for justification*: the first attempt
+//!   returns the prompt text below instead of running, and re-issuing the
+//!   same command with a substantive `justification` runs it. In a
+//!   headless/unattended run nobody can answer the prompt, so that tier
+//!   may instead be pre-authorized explicitly with
+//!   `ALPHACODE_ALLOW_DESTRUCTIVE_CONFIRM=1`; without a justification or
+//!   that opt-in, a held command does not run.
+//! * Everything else runs, including target-less `Confirm` verdicts
+//!   (commands that merely mention a destructive verb in an argument) and
+//!   routine authorized security testing (`nmap`, `subfinder`, `nuclei`,
+//!   `httpx`, `ffuf`, `curl` against an in-scope target), which the old
+//!   hold-everything reflection gate used to block.
 
-/// Apply the destructive-command gate, returning refusal text when the
-/// command must not run as-issued. Only the catastrophic tier is held.
+/// Apply the destructive-command gate, returning refusal/hold text when
+/// the command must not run as-issued. The catastrophic tier is refused;
+/// the targeted `Confirm` tier is held for justification.
 pub(super) fn destructive_command_refusal(
     command: &str,
     justification: Option<&str>,
@@ -35,6 +46,19 @@ pub(super) fn destructive_command_refusal(
 
     match crate::alphacode_command_risk::gate(&assessment, &justification) {
         crate::alphacode_command_risk::GateOutcome::Allow => None,
+
+        // Held, not refused: returning the prompt text as this attempt's
+        // result is what surfaces it. The command runs when the call is
+        // re-issued with a substantive justification (or when the
+        // headless opt-in is set); it never runs on this attempt.
+        crate::alphacode_command_risk::GateOutcome::Prompt { reason } => {
+            crate::logging::warn(&format!(
+                "[bash] destructive command held for justification: {}",
+                summarize_command(command)
+            ));
+
+            Some(reason)
+        }
 
         crate::alphacode_command_risk::GateOutcome::Deny { reason } => {
             crate::logging::warn(&format!(
@@ -63,9 +87,10 @@ fn summarize_command(command: &str) -> String {
 
 /// The `bash` tool's JSON schema.
 ///
-/// The `justification` field is preserved for backwards compatibility with
-/// callers that still supply it, but it is no longer required: the
-/// destructive gate no longer asks the model to re-justify a held command.
+/// The `justification` field is not required on a first attempt, but it is
+/// what releases a held command: when the destructive gate holds a
+/// `Confirm`-tier command for justification, the same command must be
+/// re-issued with a substantive `justification` to run.
 pub(super) fn bash_parameters_schema() -> serde_json::Value {
     let cmd_desc = if cfg!(windows) {
         "The command to execute in Git Bash (POSIX-compatible). \
@@ -119,7 +144,7 @@ Never mix shell syntaxes."
 
             "justification": {
                 "type": ["string", "null"],
-                "description": "Optional. No longer required, but accepted for compatibility with earlier releases."
+                "description": "Optional on a first attempt. If the destructive gate holds the command for justification, re-issue the same command with a substantive justification (at least 25 characters, naming the user request it serves) to run it. It never unlocks a command refused as catastrophic."
             }
         }
     })

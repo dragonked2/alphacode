@@ -27,6 +27,9 @@
 //! serializes installs so parallel tool calls cannot race while bootstrapping
 //! Go or writing into the same Go bin directory.
 
+/// Review item 21: Go tool modules below are pinned to concrete versions
+/// (verified against proxy.golang.org at pin time), never `@latest` — a
+/// floating install is a supply-chain risk. Bump pins deliberately.
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -144,51 +147,51 @@ struct GoTool {
 const GO_TOOLS: &[GoTool] = &[
     GoTool {
         binary: "subfinder",
-        module: "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+        module: "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0",
     },
     GoTool {
         binary: "httpx",
-        module: "github.com/projectdiscovery/httpx/cmd/httpx@latest",
+        module: "github.com/projectdiscovery/httpx/cmd/httpx@v1.12.0",
     },
     GoTool {
         binary: "nuclei",
-        module: "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+        module: "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1",
     },
     GoTool {
         binary: "katana",
-        module: "github.com/projectdiscovery/katana/cmd/katana@latest",
+        module: "github.com/projectdiscovery/katana/cmd/katana@v1.8.0",
     },
     GoTool {
         binary: "naabu",
-        module: "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+        module: "github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.7.0",
     },
     GoTool {
         binary: "dnsx",
-        module: "github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
+        module: "github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1",
     },
     GoTool {
         binary: "gau",
-        module: "github.com/lc/gau/v2/cmd/gau@latest",
+        module: "github.com/lc/gau/v2/cmd/gau@v2.2.4",
     },
     GoTool {
         binary: "waybackurls",
-        module: "github.com/tomnomnom/waybackurls@latest",
+        module: "github.com/tomnomnom/waybackurls@v0.1.0",
     },
     GoTool {
         binary: "assetfinder",
-        module: "github.com/tomnomnom/assetfinder@latest",
+        module: "github.com/tomnomnom/assetfinder@v0.1.1",
     },
     GoTool {
         binary: "anew",
-        module: "github.com/tomnomnom/anew@latest",
+        module: "github.com/tomnomnom/anew@v0.1.1",
     },
     GoTool {
         binary: "ffuf",
-        module: "github.com/ffuf/ffuf/v2@latest",
+        module: "github.com/ffuf/ffuf/v2@v2.3.0",
     },
     GoTool {
         binary: "gobuster",
-        module: "github.com/OJ/gobuster/v3@latest",
+        module: "github.com/OJ/gobuster/v3@v3.8.2",
     },
     GoTool {
         binary: "amass",
@@ -196,55 +199,55 @@ const GO_TOOLS: &[GoTool] = &[
     },
     GoTool {
         binary: "unfurl",
-        module: "github.com/tomnomnom/unfurl@latest",
+        module: "github.com/tomnomnom/unfurl@v0.4.3",
     },
     GoTool {
         binary: "meg",
-        module: "github.com/tomnomnom/meg@latest",
+        module: "github.com/tomnomnom/meg@v0.3.0",
     },
     GoTool {
         binary: "gf",
-        module: "github.com/tomnomnom/gf@latest",
+        module: "github.com/tomnomnom/gf@v0.0.0-20200618134122-dcd4c361f9f5",
     },
     GoTool {
         binary: "feroxbuster",
-        module: "github.com/epi052/feroxbuster@latest",
+        module: "github.com/epi052/feroxbuster@v2.13.1+incompatible",
     },
     GoTool {
         binary: "hakrawler",
-        module: "github.com/hakluke/hakrawler@latest",
+        module: "github.com/hakluke/hakrawler@v0.0.0-20260805040537-52a16fe61bd1",
     },
     GoTool {
         binary: "gospider",
-        module: "github.com/jaeles-project/gospider@latest",
+        module: "github.com/jaeles-project/gospider@v1.1.6",
     },
     GoTool {
         binary: "dalfox",
-        module: "github.com/hahwul/dalfox/v2@latest",
+        module: "github.com/hahwul/dalfox/v2@v2.13.1",
     },
     GoTool {
         binary: "kxss",
-        module: "github.com/Emoe/kxss@latest",
+        module: "github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840",
     },
     GoTool {
         binary: "corsy",
-        module: "github.com/s0md3v/Corsy@latest",
+        module: "github.com/s0md3v/Corsy@v0.0.0-20211120050549-2985ae24da52",
     },
     GoTool {
         binary: "crlfuzz",
-        module: "github.com/dwisiswant0/crlfuzz/cmd/crlfuzz@latest",
+        module: "github.com/dwisiswant0/crlfuzz/cmd/crlfuzz@v1.4.1",
     },
     GoTool {
         binary: "cariddi",
-        module: "github.com/edoardottt/cariddi/cmd/cariddi@latest",
+        module: "github.com/edoardottt/cariddi/cmd/cariddi@v1.4.6",
     },
     GoTool {
         binary: "httprobe",
-        module: "github.com/tomnomnom/httprobe@latest",
+        module: "github.com/tomnomnom/httprobe@v0.1.2",
     },
     GoTool {
         binary: "qsreplace",
-        module: "github.com/tomnomnom/qsreplace@latest",
+        module: "github.com/tomnomnom/qsreplace@v0.0.3",
     },
 ];
 
@@ -821,7 +824,10 @@ mod tests {
         assert_eq!(step.family, InstallFamily::Go);
         assert_eq!(step.program, "go");
         assert_eq!(step.args[0], "install");
-        assert!(step.args[1].ends_with("@latest"), "not pinned to latest");
+        assert!(
+            !step.args[1].ends_with("@latest") && step.args[1].contains("@v"),
+            "go installs must be pinned to a concrete version, not @latest"
+        );
     }
 
     #[test]
