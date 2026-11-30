@@ -104,6 +104,7 @@ impl MultiProvider {
             LoginProviderTarget::Copilot => Some("copilot"),
             LoginProviderTarget::Gemini => Some("gemini"),
             LoginProviderTarget::Antigravity => Some("antigravity"),
+            LoginProviderTarget::Muse => Some("muse"),
             LoginProviderTarget::AutoImport
             | LoginProviderTarget::Alphacode
             | LoginProviderTarget::Azure
@@ -247,7 +248,8 @@ impl MultiProvider {
                     return Some(route.session_provider_key().to_string());
                 }
                 match prefix {
-                    "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter" => {
+                    "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter"
+                    | "muse" => {
                         return Some(prefix.to_string());
                     }
                     _ => {
@@ -323,6 +325,7 @@ impl MultiProvider {
             "gemini" | "google" => "gemini",
             "antigravity" => "antigravity",
             "bedrock" | "aws bedrock" => "bedrock",
+            "muse" | "muse.ai" => "muse",
             "" => return None,
             _ => return None,
         };
@@ -418,7 +421,7 @@ impl MultiProvider {
         let provider_key = Self::canonical_session_provider_key(provider_key);
 
         match provider_key {
-            "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter" => {
+            "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter" | "muse" => {
                 format!("{provider_key}:{model}")
             }
             _ => {

@@ -42,6 +42,8 @@ pub enum ProviderChoice {
     Openrouter,
     #[value(alias = "aws-bedrock", alias = "aws_bedrock")]
     Bedrock,
+    #[value(alias = "muse.ai", alias = "muse-ai")]
+    Muse,
     #[value(alias = "azure-openai", alias = "aoai")]
     Azure,
     #[value(alias = "opencode-zen", alias = "zen")]
@@ -171,6 +173,7 @@ impl ProviderChoice {
             Self::OpenaiApi => "openai-api",
             Self::Openrouter => "openrouter",
             Self::Bedrock => "bedrock",
+            Self::Muse => "muse",
             Self::Azure => "azure",
             Self::Opencode => "opencode",
             Self::OpencodeGo => "opencode-go",
@@ -255,6 +258,10 @@ const PROVIDER_CHOICE_LOGIN_PROVIDERS: &[(ProviderChoice, LoginProviderDescripto
     (
         ProviderChoice::Openrouter,
         crate::provider_catalog::OPENROUTER_LOGIN_PROVIDER,
+    ),
+    (
+        ProviderChoice::Muse,
+        crate::provider_catalog::MUSE_LOGIN_PROVIDER,
     ),
     (
         ProviderChoice::Bedrock,
@@ -677,6 +684,7 @@ impl AutoProviderAvailability {
             || self.has_openrouter
             || self.has_tokenrouter
             || self.has_alphax_free
+            || self.auth_status.muse == auth::AuthState::Available
     }
 }
 
@@ -1444,6 +1452,11 @@ pub async fn login_and_bootstrap_provider(
             crate::alphacode_core::env::set_var("ALPHACODE_ACTIVE_PROVIDER", "antigravity");
             Arc::new(crate::alphacode_provider_antigravity_runtime::AntigravityProvider::new())
         }
+        LoginProviderTarget::Muse => {
+            disable_subscription_runtime_mode();
+            select_initial_model_provider("muse");
+            Arc::new(provider::MultiProvider::new_fast())
+        }
         LoginProviderTarget::Google => {
             anyhow::bail!("Google login cannot be used as a model provider bootstrap");
         }
@@ -1608,6 +1621,14 @@ async fn init_provider_with_options(
             ensure_external_api_key_auth_allowed_for_explicit_choice("OPENROUTER_API_KEY")?;
             init_notice("Using OpenRouter as the initial provider (use /model to switch)");
             select_initial_model_provider("openrouter");
+            Arc::new(provider::MultiProvider::new_fast())
+        }
+        ProviderChoice::Muse => {
+            if !crate::alphacode_muse::login::has_stored_session() {
+                anyhow::bail!("Muse.ai is not connected. Run alphacode login --provider muse.");
+            }
+            disable_subscription_runtime_mode();
+            select_initial_model_provider("muse");
             Arc::new(provider::MultiProvider::new_fast())
         }
         ProviderChoice::Bedrock => {

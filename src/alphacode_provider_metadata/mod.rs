@@ -6,6 +6,7 @@ pub enum LoginProviderAuthKind {
     Cli,
     Hybrid,
     Local,
+    AccountSession,
 }
 
 impl LoginProviderAuthKind {
@@ -17,6 +18,7 @@ impl LoginProviderAuthKind {
             Self::Cli => "CLI",
             Self::Hybrid => "API key / CLI",
             Self::Local => "local endpoint",
+            Self::AccountSession => "account session",
         }
     }
 }
@@ -43,6 +45,7 @@ pub enum LoginProviderTarget {
     Gemini,
     Antigravity,
     Google,
+    Muse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +62,7 @@ pub enum LoginProviderAuthStateKey {
     Antigravity,
     Cursor,
     Google,
+    Muse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

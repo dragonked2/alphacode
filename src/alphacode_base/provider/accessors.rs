@@ -57,6 +57,13 @@ impl MultiProvider {
             .clone()
     }
 
+    pub(super) fn muse_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.muse
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     pub(super) fn openrouter_provider(&self) -> Option<Arc<dyn Provider>> {
         ProviderRegistry::new(self).real_openrouter()
     }
@@ -82,6 +89,7 @@ impl MultiProvider {
             ActiveProvider::Gemini => self.gemini_provider().is_some(),
             ActiveProvider::Cursor => self.cursor_provider().is_some(),
             ActiveProvider::Bedrock => self.bedrock_provider().is_some(),
+            ActiveProvider::Muse => self.muse_provider().is_some(),
             // The OpenRouter slot executes through the *active* runtime: a
             // direct OpenAI-compatible profile when one is active, else real
             // OpenRouter. Checking only the real slot here made dispatch treat

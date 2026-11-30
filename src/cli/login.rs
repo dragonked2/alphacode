@@ -334,6 +334,9 @@ pub async fn run_login_provider(
             LoginProviderTarget::Antigravity => login_antigravity_flow(options.no_browser)
                 .await
                 .map(|_| LoginFlowOutcome::Completed),
+            LoginProviderTarget::Muse => {
+                login_muse_flow().await.map(|_| LoginFlowOutcome::Completed)
+            }
             LoginProviderTarget::Google => {
                 login_google_flow(options.no_browser, options.google_access_tier)
                     .await
@@ -1164,6 +1167,24 @@ fn save_named_env_vars(env_file: &str, vars: &[(&str, String)]) -> Result<()> {
         crate::alphacode_core::env::set_var(key, value);
     }
 
+    Ok(())
+}
+
+/// Import a Muse session from a file explicitly selected by the user.
+async fn login_muse_flow() -> Result<()> {
+    eprintln!("Enter the path to your Muse.ai session export, or press Enter to cancel:");
+    let path = tokio::task::spawn_blocking(|| -> io::Result<String> {
+        let mut path = String::new();
+        io::stdin().read_line(&mut path)?;
+        Ok(path)
+    })
+    .await??;
+    let path = path.trim();
+    if path.is_empty() {
+        anyhow::bail!("Muse session import cancelled.");
+    }
+    crate::alphacode_muse::login::import_session(std::path::Path::new(path)).await?;
+    eprintln!("Muse.ai connected.");
     Ok(())
 }
 

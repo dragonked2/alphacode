@@ -11,6 +11,7 @@ pub enum ActiveProvider {
     Cursor,
     Bedrock,
     OpenRouter,
+    Muse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -23,6 +24,7 @@ pub struct ProviderAvailability {
     pub cursor: bool,
     pub bedrock: bool,
     pub openrouter: bool,
+    pub muse: bool,
     pub copilot_premium_zero: bool,
 }
 
@@ -37,6 +39,7 @@ impl ProviderAvailability {
             ActiveProvider::Cursor => self.cursor,
             ActiveProvider::Bedrock => self.bedrock,
             ActiveProvider::OpenRouter => self.openrouter,
+            ActiveProvider::Muse => self.muse,
         }
     }
 }
@@ -60,6 +63,8 @@ pub fn auto_default_provider(availability: ProviderAvailability) -> ActiveProvid
         ActiveProvider::Bedrock
     } else if availability.openrouter {
         ActiveProvider::OpenRouter
+    } else if availability.muse {
+        ActiveProvider::Muse
     } else {
         ActiveProvider::Claude
     }
@@ -75,6 +80,7 @@ pub fn parse_provider_hint(value: &str) -> Option<ActiveProvider> {
         "cursor" => Some(ActiveProvider::Cursor),
         "bedrock" | "aws-bedrock" | "aws_bedrock" => Some(ActiveProvider::Bedrock),
         "openrouter" => Some(ActiveProvider::OpenRouter),
+        "muse" | "muse.ai" | "muse-ai" => Some(ActiveProvider::Muse),
         _ => None,
     }
 }
@@ -89,6 +95,7 @@ pub fn provider_label(provider: ActiveProvider) -> &'static str {
         ActiveProvider::Cursor => "Cursor",
         ActiveProvider::Bedrock => "AWS Bedrock",
         ActiveProvider::OpenRouter => "OpenRouter",
+        ActiveProvider::Muse => "Muse.ai",
     }
 }
 
@@ -102,6 +109,7 @@ pub fn provider_key(provider: ActiveProvider) -> &'static str {
         ActiveProvider::Cursor => "cursor",
         ActiveProvider::Bedrock => "bedrock",
         ActiveProvider::OpenRouter => "openrouter",
+        ActiveProvider::Muse => "muse",
     }
 }
 
@@ -115,6 +123,7 @@ pub fn provider_from_model_key(key: &str) -> Option<ActiveProvider> {
         "cursor" => Some(ActiveProvider::Cursor),
         "bedrock" => Some(ActiveProvider::Bedrock),
         "openrouter" => Some(ActiveProvider::OpenRouter),
+        "muse" => Some(ActiveProvider::Muse),
         _ => None,
     }
 }
@@ -369,6 +378,7 @@ pub fn cli_provider_arg_for_session_key(key: &str) -> Option<&'static str> {
         "gemini" => Some("gemini"),
         "cursor" => Some("cursor"),
         "bedrock" => Some("bedrock"),
+        "muse" => Some("muse"),
         "antigravity" => Some("antigravity"),
         "code-assist-oauth" | "google" => Some("google"),
         // openai-compatible / custom profiles, remote-catalog, current, and any
@@ -403,6 +413,8 @@ pub fn explicit_model_provider_prefix(model: &str) -> Option<(ActiveProvider, &'
         Some((ActiveProvider::Cursor, "cursor:", rest))
     } else if let Some(rest) = model.strip_prefix("bedrock:") {
         Some((ActiveProvider::Bedrock, "bedrock:", rest))
+    } else if let Some(rest) = model.strip_prefix("muse:") {
+        Some((ActiveProvider::Muse, "muse:", rest))
     } else if let Some(rest) = model.strip_prefix("openrouter:") {
         Some((ActiveProvider::OpenRouter, "openrouter:", rest))
     } else {
@@ -580,6 +592,7 @@ pub fn fallback_sequence(active: ActiveProvider) -> Vec<ActiveProvider> {
             ActiveProvider::Bedrock,
             ActiveProvider::OpenRouter,
         ],
+        ActiveProvider::Muse => vec![ActiveProvider::Muse],
         ActiveProvider::Bedrock => vec![
             ActiveProvider::Bedrock,
             ActiveProvider::Claude,

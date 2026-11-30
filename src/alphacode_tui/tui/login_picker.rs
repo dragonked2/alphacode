@@ -881,6 +881,9 @@ fn account_detail_lines(provider: LoginProviderDescriptor) -> Vec<Line<'static>>
         crate::provider_catalog::LoginProviderTarget::Google => {
             single_oauth_account_lines("google", "Not signed in to Google/Gmail OAuth yet.")
         }
+        crate::provider_catalog::LoginProviderTarget::Muse => {
+            vec![Line::from("Import a saved Muse.ai account session.")]
+        }
         crate::provider_catalog::LoginProviderTarget::Cursor => {
             single_oauth_account_lines("cursor", "No Cursor session detected yet.")
         }
@@ -1360,6 +1363,10 @@ mod tests {
                         "login picker missing {expected:?} for provider={} state={auth_state:?}; rendered:\n{text}",
                         provider.id
                     );
+                }
+
+                if provider.target == crate::provider_catalog::LoginProviderTarget::Muse {
+                    assert!(text.contains("Import a saved Muse.ai account session."));
                 }
 
                 match picker
