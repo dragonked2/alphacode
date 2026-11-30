@@ -1146,17 +1146,16 @@ export default function App() {
                 onBookmarkChat={handleBookmarkChat}
                 onRunSessionCommand={handleRunSessionCommand}
               />
-              {(hasWorkspace || (activeChat?.messages.length ?? 0) > 0) && (
-                <Composer
-                  isStreaming={isStreaming}
-                  isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
-                  hasWorkspace={hasWorkspace}
-                  activeWorkspacePath={activeWorkspacePath}
-                  onOpenWorkspace={handleSwitchWorkspace}
-                  onSend={handleSend}
-                  onStop={handleStop}
-                />
-              )}
+              <Composer
+                isStreaming={isStreaming}
+                isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
+                hasWorkspace={hasWorkspace}
+                showWorkspacePrompt={(activeChat?.messages.length ?? 0) > 0}
+                activeWorkspacePath={activeWorkspacePath}
+                onOpenWorkspace={handleSwitchWorkspace}
+                onSend={handleSend}
+                onStop={handleStop}
+              />
             </div>
           )}
 

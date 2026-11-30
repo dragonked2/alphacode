@@ -29,6 +29,7 @@ interface ComposerProps {
   isStreaming: boolean;
   isLoadingChat?: boolean;
   hasWorkspace: boolean;
+  showWorkspacePrompt?: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace?: (path: string) => void;
   onSend: (content: string, model: string, effort: string) => void;
@@ -39,6 +40,7 @@ export function Composer({
   isStreaming,
   isLoadingChat = false,
   hasWorkspace,
+  showWorkspacePrompt = true,
   activeWorkspacePath,
   onOpenWorkspace,
   onSend,
@@ -453,7 +455,7 @@ export function Composer({
       )}
 
       {/* Main Composer Box */}
-      {!hasWorkspace && (
+      {!hasWorkspace && showWorkspacePrompt && (
         <div
           className="mb-2.5 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border"
           style={{
