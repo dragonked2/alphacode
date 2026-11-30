@@ -4,6 +4,18 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Streaming sessions no longer end silently when a response announces its
+  next step in text ("Let me run …") but emits no tool call. The
+  announced-tool-call recovery already existed in the non-streaming turn
+  loop; the streaming (MPSC) loop — the one interactive sessions actually
+  use — now applies the same recovery, asking for the described call
+  instead of ending the turn on a promise. A regression test pins the
+  mid-task status-report shape that previously ended a live session.
+
 ## [1.1.26]
 
 
