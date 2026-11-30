@@ -103,6 +103,59 @@ Pollution alone is a primitive; the gadget decides severity.
 
 Method: fingerprint the stack (headers, error pages, package names in source maps), list the libraries, then check each library's known PP gadgets and its option-object reads. Change ONE property at a time and observe behavior change — random spraying corrupts state and muddies evidence.
 
+## FIXTURES AND CONTROLS
+
+Pollution claims fail triage when the "proof" is the attacker's own object
+echoed back. Build the control set first:
+
+- **Canary key discipline.** Pick a key that (a) no legitimate code sets,
+  (b) is observable on an unrelated object, and (c) is harmless if it
+  persists: `ppcanary` with value `pp-<random>` works. Keep a second,
+  behaviour-bearing key (`isAdmin`, a feature flag the app actually reads)
+  in reserve for the impact step, used only after the canary confirms the
+  primitive.
+- **Baseline capture.** Before any payload, record a fresh object's
+  serialised shape from the target (a newly created resource, a `/me`
+  response, a default config dump). The after-state is only meaningful
+  against this before-state.
+- **Untouched-object control.** The verification request must target an
+  object created *before* the payload and never referenced by it. If the
+  app offers no such read, create two fixtures: pollute through fixture 1's
+  endpoint, verify on fixture 2.
+- **Second-session control.** Repeat the verification from a clean session
+  (ideally a second account). This separates server-side prototype state
+  from anything your own client, cookies, or browser storage carried over.
+- **Reversibility note.** Record whether a restart, a settings reset, or a
+  known cleanup endpoint clears the key. If none exists, say so in the
+  report and stop after the canary — do not keep stacking properties on a
+  shared prototype you cannot clean.
+
+## WORKED EXAMPLE — FROM CANARY TO CONFIRMED SERVER-SIDE PP
+
+```text
+1. Baseline: POST /api/widgets {name:"w1"} → GET /api/widgets/w1
+   → {"name":"w1","theme":"default"}            (no ppcanary anywhere)
+2. Payload: PATCH /api/profile/settings
+   {"__proto__":{"ppcanary":"pp-4815"}}
+   → 200 (response shows only the profile's own fields — proves nothing)
+3. Verify on the untouched object: GET /api/widgets/w1
+   → {"name":"w1","theme":"default","ppcanary":"pp-4815"}   ← prototype hit
+4. Second session, fresh login: GET /api/widgets/w1 → ppcanary present.
+   Server-side, cross-user, persists in-process.
+5. Impact step (one property, observed): the app reads a default
+   `{"__proto__":{"ppcanary":...}}` sibling key it honours — e.g. settings
+   merge also feeds the object the auth layer reads for `isAdmin`.
+   Demonstrate ONLY if a real gadget read is observed; otherwise the
+   report is "server-side prototype pollution, gadget not identified",
+   which is still a valid, honestly-scoped finding.
+6. Report immediately with the canary key/value and step 3's exchange;
+   note that a restart clears it and the triager should reproduce first.
+```
+
+The discipline that matters: step 2's response was *not* treated as
+evidence, the claim rests on steps 3–4, and step 5's escalation is claimed
+only as far as it was observed.
+
 ## FALSE-POSITIVE TRAPS
 
 - **Reflection**: value echoed from your own object. Always verify on an untouched object.

@@ -324,9 +324,23 @@ impl CoverageTracker {
     /// skipped and merely planned work must remain eligible for investigation.
     pub fn has_tested(&self, endpoint: &str, method: &str, vuln_class: &str) -> bool {
         let key = Self::key_for(endpoint, method, vuln_class, None);
-        self.test_results
+        if self
+            .test_results
             .get(&key)
             .is_some_and(|r| r.result.is_completed())
+        {
+            return true;
+        }
+        // Actor-scoped records live under an `:actor:<name>` key suffix,
+        // so the actor-less probe missed every per-actor test — the
+        // Doctrine-A12 records the orchestrator writes reported as
+        // "not tested". A test completed as any actor tested the cell.
+        self.test_results.values().any(|r| {
+            r.endpoint == endpoint
+                && r.method == method
+                && r.vuln_class.eq_ignore_ascii_case(vuln_class)
+                && r.result.is_completed()
+        })
     }
 
     /// Whether a specific named actor completed this test. Authorization
@@ -534,8 +548,15 @@ impl CoverageDashboard {
     /// at least one completed test. This is *attempt* coverage, not proof that
     /// the surface is secure.
     pub fn endpoint_coverage_pct(&self) -> f64 {
-        let total = self.stats.total_endpoints_discovered.max(1);
-        (self.stats.endpoints_tested as f64 / total as f64) * 100.0
+        // The denominator must cover the numerator: with more tested
+        // than discovered (tests recorded before discovery caught up)
+        // this reported percentages above 100.
+        let total = self
+            .stats
+            .total_endpoints_discovered
+            .max(self.stats.endpoints_tested)
+            .max(1);
+        ((self.stats.endpoints_tested as f64 / total as f64) * 100.0).min(100.0)
     }
 
     /// True when every discovered endpoint has been tested and no test is

@@ -255,6 +255,20 @@ fn workflow_scope(target: &str) -> crate::alphacode_security_core::ScopePolicy {
     )
 }
 
+/// Fail-closed scope check for one hydrated candidate (URL or host).
+///
+/// Discovery is not authorization: tool output and accumulators can name
+/// hosts the program never granted (redirect targets, third-party assets,
+/// lookalike domains). Every seed list is filtered through the session
+/// policy before it can become a scanner input, and anything the policy
+/// does not explicitly allow is dropped.
+fn scope_allows(policy: &crate::alphacode_security_core::ScopePolicy, candidate: &str) -> bool {
+    matches!(
+        crate::alphacode_security_core::decide(policy, candidate),
+        crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+    )
+}
+
 fn workflow_context_fingerprint(target: &str) -> Result<String> {
     use sha2::{Digest, Sha256};
 
@@ -507,6 +521,14 @@ async fn collect_seeds(orchestrator: &BugBountyOrchestrator) -> Seeds {
             }
         }
     }
+    // Fail closed on scope before any of this becomes a scanner input.
+    // Seeds are harvested from tool output and shared accumulators, which
+    // can contain out-of-scope hosts; only the dnsx branch filtered them
+    // before, leaving nuclei/sqlmap/dalfox/ffuf hydration unfiltered.
+    let policy = workflow_scope(&orchestrator.target);
+    live.retain(|url| scope_allows(&policy, url));
+    with_params.retain(|url| scope_allows(&policy, url));
+    all_urls.retain(|url| scope_allows(&policy, url));
     if all_urls.is_empty() {
         all_urls.push(target_root(&orchestrator.target));
     }
@@ -641,7 +663,21 @@ async fn build_tool_inputs(
             }
             Ok(vec![params])
         }
-        ("httpx", "matrix_auth_states") => {
+        ("httpx", _)
+            if task
+                .params
+                .get("auth_matrix")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false) =>
+        {
+            // Any task that declares an auth matrix gets the matrix
+            // hydration, not only the built-in `matrix_auth_states`: the
+            // cross-actor follow-up generated from an IDOR finding also
+            // declares `auth_matrix: true` (with a peer actor), and it used
+            // to fall into the generic httpx branch — a plain probe with
+            // no matrix semantics at all. The attempt's coverage record
+            // carries the task's declared actor, so the dashboard can
+            // complete the cross-actor cell this pass exists to test.
             // Endpoints first (where auth differentials matter), live hosts
             // second. The credential side of the matrix needs configured
             // credentials — none exist here — so this call records the
@@ -963,9 +999,12 @@ fn collect_all_urls(seeds: &Seeds) -> Vec<String> {
         .collect()
 }
 
-/// Deterministic fallback seed selection; discovery does not establish scope.
+/// Deterministic fallback seed selection. Discovery does not establish
+/// scope, so every discovered subdomain is checked against the session
+/// policy before it may become a target.
 async fn substrate_subdomains(orchestrator: &BugBountyOrchestrator) -> Vec<String> {
     let root = target_root(&orchestrator.target);
+    let policy = workflow_scope(&orchestrator.target);
     let mut out = vec![root.clone()];
     let mut seen = HashSet::from([root]);
     let mut subs: Vec<_> = orchestrator
@@ -980,7 +1019,7 @@ async fn substrate_subdomains(orchestrator: &BugBountyOrchestrator) -> Vec<Strin
         if out.len() >= HTTPX_TARGET_CAP {
             break;
         }
-        if !sub.is_empty() {
+        if !sub.is_empty() && scope_allows(&policy, &sub) {
             let url = format!("https://{sub}");
             if seen.insert(url.clone()) {
                 out.push(url);
@@ -997,6 +1036,10 @@ async fn substrate_subdomains(orchestrator: &BugBountyOrchestrator) -> Vec<Strin
 pub struct TaskOutcome {
     pub task_id: String,
     pub ok: bool,
+    /// The task produced output but its coverage is incomplete (failed or
+    /// deferred inputs). Distinct from `ok == false`: the run learned from
+    /// it, but no one should treat the surface as fully tested.
+    pub partial: bool,
     pub note: String,
 }
 
@@ -1007,6 +1050,33 @@ fn truncate_utf8_bytes(text: &mut String, max_bytes: usize) {
             end -= 1;
         }
         text.truncate(end);
+    }
+}
+
+/// The concrete endpoints one hydrated tool call will touch, extracted
+/// from its parameter shape (`url`, `targets`, `domain`, or a bare string
+/// input). Anchors the attempt's coverage records to real endpoints
+/// instead of the aggregate hunt target.
+fn input_endpoints(input: &Value) -> Vec<String> {
+    match input {
+        Value::String(s) => vec![s.clone()],
+        Value::Object(obj) => {
+            if let Some(url) = obj.get("url").and_then(Value::as_str) {
+                return vec![url.to_string()];
+            }
+            if let Some(targets) = obj.get("targets").and_then(Value::as_array) {
+                return targets
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+            }
+            if let Some(domain) = obj.get("domain").and_then(Value::as_str) {
+                return vec![domain.to_string()];
+            }
+            Vec::new()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1129,6 +1199,8 @@ async fn execute_task(
             .get("actor")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
+        input_endpoints: inputs.iter().map(input_endpoints).collect(),
+        finished_at: None,
     };
     // The audit exists before the first external call, so an interrupted run
     // leaves an explicit unresolved attempt rather than silently losing it.
@@ -1153,10 +1225,26 @@ async fn execute_task(
             graceful_shutdown_signal: None,
             execution_mode: ToolExecutionMode::Direct,
         };
-        let (output, failed) = match run_task_tool(&tool, input.clone(), call_ctx).await {
-            Ok(out) => (out.output, false),
-            Err(err) => (format!("[error] {err}"), true),
-        };
+        // Every call is bounded by an executor-side watchdog, not only by
+        // the timeout some branches seed into the tool's own parameters:
+        // a tool that ignores its timeout must not stall the whole wave.
+        // The per-call budget is the task's estimated duration, clamped
+        // to a sane envelope.
+        let call_budget = std::time::Duration::from_secs(task.estimated_duration.clamp(30, 900));
+        let (output, failed) =
+            match tokio::time::timeout(call_budget, run_task_tool(&tool, input.clone(), call_ctx))
+                .await
+            {
+                Ok(Ok(out)) => (out.output, false),
+                Ok(Err(err)) => (format!("[error] {err}"), true),
+                Err(_) => (
+                    format!(
+                        "[error] tool call exceeded the per-call budget of {}s and was abandoned",
+                        call_budget.as_secs()
+                    ),
+                    true,
+                ),
+            };
         // Preserve the returned transcript separately before creating a bounded
         // aggregate. Tool-internal output limits still apply.
         let artifact = format!("coverage/{prefix}-{i}.txt");
@@ -1213,6 +1301,7 @@ async fn execute_task(
         }
     }
     coverage.stop_reason = stop_reason;
+    coverage.finished_at = Some(chrono::Utc::now().to_rfc3339());
     atomic_write(&audit_path, &serde_json::to_vec_pretty(&coverage)?)?;
     let partial = coverage.is_partial();
     let successes = coverage.successful_calls;
@@ -1231,7 +1320,8 @@ async fn execute_task(
     let ingest_text = lines.join("\n");
     let notice = if partial {
         format!(
-            "\n[coverage] PARTIAL: {successes} calls succeeded, {failures} failed, {deferred} deferred; audit: {}",
+            "\n{}: {successes} calls succeeded, {failures} failed, {deferred} deferred; audit: {}",
+            crate::alphacode_app_core::bugbounty_orchestrator::PARTIAL_COVERAGE_MARKER,
             audit_path.display()
         )
     } else {
@@ -1349,7 +1439,18 @@ async fn execute_workflow(
             .execute_phase_tasks(phase, |task: &BountyTask| {
                 let task = task.clone();
                 let ctx = base_ctx.clone();
-                async move { execute_task(&task, orchestrator, &ctx, dir).await }
+                async move {
+                    let result = execute_task(&task, orchestrator, &ctx, dir).await;
+                    if result.is_ok() {
+                        // Checkpoint per task, not only per phase: state
+                        // was previously saved only at phase boundaries,
+                        // so a crash mid-phase lost every completion the
+                        // phase had already banked. This save captures
+                        // all waves completed before the current one.
+                        let _ = save_state(orchestrator, dir).await;
+                    }
+                    result
+                }
             })
             .await;
 
@@ -1361,15 +1462,20 @@ async fn execute_workflow(
                         .rfind(|l| !l.trim().is_empty())
                         .unwrap_or("")
                         .to_string();
+                    let partial = note.contains(
+                        crate::alphacode_app_core::bugbounty_orchestrator::PARTIAL_COVERAGE_MARKER,
+                    );
                     outcomes.push(TaskOutcome {
                         task_id: id,
                         ok: true,
+                        partial,
                         note,
                     });
                 }
                 Err(err) => outcomes.push(TaskOutcome {
                     task_id: id,
                     ok: false,
+                    partial: false,
                     note: err.to_string(),
                 }),
             }
@@ -1396,6 +1502,11 @@ async fn execute_workflow(
             &serde_json::to_vec_pretty(&state.summary())?,
         )?;
     }
+    // The Reporting phase *is* the report generation above; a finished
+    // run advances past it so its snapshot reads Complete. Before this,
+    // a fully successful run was snapshotted as Reporting forever, and
+    // the summary, snapshot and CLI disagreed about whether it finished.
+    orchestrator.advance_phase().await?;
     save_state(orchestrator, dir).await?;
     Ok(outcomes)
 }
@@ -1591,6 +1702,34 @@ mod tests {
         assert_eq!(text, "é");
         truncate_utf8_bytes(&mut text, 1);
         assert!(text.is_empty());
+    }
+
+    #[test]
+    fn scope_allows_only_target_domain_and_subdomains() {
+        let policy = workflow_scope("example.com");
+        assert!(scope_allows(&policy, "https://example.com/a?b=1"));
+        assert!(scope_allows(&policy, "https://api.example.com/x"));
+        assert!(scope_allows(&policy, "api.example.com"));
+        assert!(!scope_allows(&policy, "https://example.com.evil.com/"));
+        assert!(!scope_allows(&policy, "https://notexample.com/"));
+        assert!(!scope_allows(&policy, "https://other.org/"));
+    }
+
+    #[test]
+    fn input_endpoints_extracts_real_targets() {
+        assert_eq!(
+            input_endpoints(&json!({"url": "https://a.example/x"})),
+            vec!["https://a.example/x".to_string()]
+        );
+        assert_eq!(
+            input_endpoints(&json!({"targets": ["https://a.example", "https://b.example"]})).len(),
+            2
+        );
+        assert_eq!(
+            input_endpoints(&json!("https://a.example")),
+            vec!["https://a.example".to_string()]
+        );
+        assert!(input_endpoints(&json!({"timeout": 30})).is_empty());
     }
 
     async fn hydrate(

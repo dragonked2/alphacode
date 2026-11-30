@@ -135,3 +135,135 @@ Endpoint | Auth | State-Changing | Priority | Source
 
 `Source` must be `bundle` or `fingerprint` for at least the top
 entries — if every row says `wordlist`, redo sections 1 and recon-js.
+
+---
+
+## 6. READING THE OUTPUT — WHAT THE SIGNALS ACTUALLY MEAN
+
+Raw tool output is not inventory. Interpret before ranking:
+
+**Subdomain sources**
+- The same name from three passive sources is corroboration, not
+  three assets. Deduplicate first; count *resolved, distinct* hosts.
+- A name that resolves to the wildcard address for every random
+  string is wildcard DNS — probe one nonsense name (`zzz-nope.TARGET`)
+  to establish the wildcard answer, and treat matching names as
+  unproven until a vhost-aware probe differentiates them.
+- Names pointing at third-party SaaS (helpdesk, status, marketing)
+  are usually out of scope or untestable; tag them, do not queue them.
+
+**httpx fields**
+- `cdn` true means your requests hit an edge, not the origin: status
+  codes and tech detection describe the CDN's behaviour. Note it;
+  origin discovery is a separate, scope-checked question.
+- Identical title + identical content length across dozens of hosts
+  usually means one app behind many names (or a parking/SPA shell),
+  not dozens of surfaces. Cluster by (status, title, length, tech)
+  and test one representative per cluster first.
+- A 403 from the CDN/WAF with a branded error body is a *live,
+  protected* host — more interesting than a bare 200 marketing page.
+
+**Tech detection**
+- `tech-detect` matches signatures, not truth: a `Server` header is
+  trivially spoofed and frameworks hide behind proxies. Treat each
+  detection as a hypothesis the fingerprint step confirms or drops,
+  and record which evidence confirmed it.
+- Version strings, when real, prioritise: an end-of-life framework
+  version moves the host up the queue for its known seams (per the
+  matching `hunt-*` skill), not for generic scanning.
+
+**ffuf / directory results**
+- Calibrate first: request a known-nonexistent path and record the
+  baseline (status, size, words). On SPA and catch-all hosts every
+  word "hits" with the baseline signature — filter by deviation
+  from baseline, not by status code. Use ffuf's auto-calibration
+  (`-ac`) and size filters, and re-check any hit by hand.
+- A 401/403 on `/admin`, `/api/internal`, backup or config paths is
+  a positive signal (the path exists and is guarded); a 200 on the
+  same paths with the baseline body is noise.
+
+**katana / JS-derived endpoints**
+- Endpoints harvested from bundles include dead routes, feature-flagged
+  paths and other tenants' templates. An endpoint is inventory when a
+  live request returns a non-baseline response; until then it is a
+  candidate. Keep the two lists separate in the inventory (`Source`
+  plus a `Verified` marker).
+- Parameters are the payload of JS recon: an endpoint with object IDs,
+  role flags or redirect targets in its parameters outranks ten
+  parameterless GETs.
+
+## 7. PRIORITISATION — SCORING THE INVENTORY
+
+Rank every verified row with the same rubric so the hunt order is
+defensible and resumable:
+
+| Signal | Points |
+| --- | --- |
+| Authenticated surface with object identifiers (IDOR/BOLA shape) | +3 |
+| State-changing (POST/PUT/DELETE, uploads, payments, invites) | +3 |
+| Handles money, credentials, PII, files or admin functions | +3 |
+| Confirmed framework with known test seams (GraphQL, OAuth, JWT) | +2 |
+| Multiple consumers/versions of the same object (export, mobile, v1) | +2 |
+| Unauthenticated state-changing or reset/verify flows | +2 |
+| Static content, marketing, third-party SaaS | 0 |
+
+P1 = 6+, P2 = 3–5, P3 = below. Ties break toward *authenticated,
+state-changing, object-bearing* — that is where bounty-grade findings
+concentrate. Record the score in the inventory; when a P1 row is
+exhausted, its tested-negative result is written back before moving
+on, so a resumed session never re-buys the same recon.
+
+## 8. HANDOFF CRITERIA — WHEN RECON IS DONE
+
+Recon ends per-surface, not per-clock. A surface is handed off when:
+
+```
+[ ] Host/endpoint verified live (non-baseline response), scope-checked
+[ ] Auth requirement and actor types recorded
+[ ] State-changing behaviour and object identifiers noted
+[ ] Framework/seams confirmed from evidence, not just signatures
+[ ] Priority scored; owning hunt skill named (below)
+[ ] Candidates that failed verification stay listed as unverified
+```
+
+Route by seam: object IDs and actor boundaries → `hunt-idor`;
+API shape, mass assignment, rate limits → `hunt-api`; GraphQL →
+`hunt-graphql`; login, reset, session, MFA → `hunt-auth-bypass` and
+`hunt-account-recovery`; tokens → `hunt-jwt` / `hunt-oauth`; uploads
+→ `hunt-upload`; anything injection-shaped → `hunt-sqli` /
+`hunt-nosql` / `hunt-ssti` by engine evidence; URL-fetching features
+→ `hunt-ssrf`. A surface with no owning skill named is not handed
+off — it is a recon gap.
+
+**Re-recon triggers:** a new subdomain source lands, a JS bundle
+changes (new build ID), a hunt skill reports an undocumented sibling
+surface, or scope changes. Recon is a loop back, not a phase that
+closes forever.
+
+## False-positive traps
+
+- **Wildcard everything:** DNS wildcard + SPA shell + CDN catch-all
+  can manufacture hundreds of "assets" from zero real surface. The
+  baseline comparisons in sections 3 and 6 exist to kill these.
+- **Scope bleed via redirect/CDN:** an in-scope name CNAMEs to a
+  third-party platform; the platform is not in scope just because
+  the name is. Test the name's first-party behaviour only.
+- **Counting signatures as coverage:** a tech-detect hit is not a
+  tested framework, and a wordlist run is not directory coverage.
+  The inventory distinguishes observed, verified and tested.
+- **Stale passive data:** CT logs and search caches hold dead hosts
+  and previous tenants. Unresolved or third-party-answered names are
+  recorded as unknown with their source and date, never as assets.
+
+## Reporting checklist
+
+```
+[ ] Scope exclusions applied before any probing; filters recorded
+[ ] Sources, query times and errors logged per enumeration pass
+[ ] Wildcard/baseline behaviour established for DNS, HTTP and fuzzing
+[ ] Inventory rows verified live, clustered, scored and routed to
+    an owning hunt skill
+[ ] Top rows sourced from bundle/fingerprint, not wordlist alone
+[ ] Unverified candidates and unresponsive hosts listed as unknowns
+[ ] No claim of complete coverage beyond what sources support
+```

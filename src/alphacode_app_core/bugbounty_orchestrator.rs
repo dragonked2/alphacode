@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 use crate::alphacode_security_core::coverage::{self, CoverageDashboard, CoverageTracker};
 use crate::alphacode_security_core::proof::{HttpExchange, ProofObject, ProofVerdict};
 use crate::alphacode_security_core::{
+    EvidenceType, Hypothesis, HypothesisEvidence, HypothesisSet, VulnerabilityClass,
     control_ledger::{CanaryGate, CanaryVerdict, ControlLedger, ControlOutcome, ControlRecord},
     effort_planner::{self, EffortPlan, EvidencedHypothesis},
     gap_audit::{AuditCell, CellState, Gap, GapAudit},
@@ -129,6 +130,17 @@ pub struct TaskCoverage {
     /// never satisfies a cross-actor authorization cell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// The concrete endpoints each hydrated call touched, grouped by call
+    /// index (one entry per call, matching `inputs_attempted` indexing).
+    /// The coverage dashboard builds per-endpoint records from these;
+    /// before this field existed it could only see the aggregate target
+    /// and had to fabricate endpoint/method/class from task bookkeeping.
+    #[serde(default)]
+    pub input_endpoints: Vec<Vec<String>>,
+    /// RFC 3339 instant the attempt finished, when it finished. Attempts
+    /// recorded before this field existed deserialize with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
 }
 
 impl TaskCoverage {
@@ -140,6 +152,116 @@ impl TaskCoverage {
             || self.omitted_observation_lines > 0
             || self.aggregate_output_truncated
     }
+}
+
+/// Marker the executor appends to a task result whose coverage is
+/// incomplete (failed or deferred inputs). The orchestrator keys on it to
+/// keep such tasks *uncompleted*: their output is ingested, but they do
+/// not satisfy dependents and are re-run on resume, instead of a partial
+/// fan-out silently counting as done.
+pub const PARTIAL_COVERAGE_MARKER: &str = "[coverage] PARTIAL";
+
+/// Map a task id to the vulnerability class it tests, when it tests one.
+///
+/// Task ids are bookkeeping (`scan_sqli_all`, `followup_xss_deep_…`), not
+/// classes; the coverage dashboard used to report them *as* classes, so
+/// its untested-class list was task names and real classes never
+/// appeared. Returns `None` for tasks that test no single class (recon,
+/// surface mapping, reporting): their attempts still record, under their
+/// task id, but they do not enter the planned class universe.
+///
+/// When an id names two classes, the one it mentions *first* wins: ids
+/// are generated origin-first (`followup_authz_…_idor_…` is the authz
+/// retest of an IDOR-shaped endpoint), so the earliest keyword is the
+/// class the task was created to test and later ones name the target's
+/// shape. List order breaks position ties.
+fn vuln_class_for_task(task_id: &str) -> Option<String> {
+    let id = task_id.to_lowercase();
+    const CLASS_KEYWORDS: &[(&str, &str)] = &[
+        ("idor", "idor"),
+        ("bola", "idor"),
+        ("authz", "authorization"),
+        ("matrix_auth", "authorization"),
+        ("xss", "xss"),
+        ("sqli", "sqli"),
+        ("sqlmap", "sqli"),
+        ("ssrf", "ssrf"),
+        ("csrf", "csrf"),
+        ("ssti", "ssti"),
+        ("xxe", "xxe"),
+        ("jwt", "jwt"),
+        ("cors", "cors"),
+        ("redirect", "open-redirect"),
+        ("traversal", "path-traversal"),
+        ("lfi", "path-traversal"),
+        ("nosql", "nosql"),
+        ("graphql", "graphql"),
+        ("upload", "file-upload"),
+        ("desync", "request-smuggling"),
+        ("cache", "cache-poisoning"),
+        ("prototype", "prototype-pollution"),
+        ("race", "race-condition"),
+        ("oauth", "oauth"),
+        ("otp", "otp"),
+        ("mfa", "mfa"),
+        ("saml", "saml-sso"),
+        ("sso", "saml-sso"),
+        ("passkey", "passkeys"),
+        ("webauthn", "passkeys"),
+        ("business", "business-logic"),
+        ("deserial", "deserialization"),
+        ("crlf", "crlf"),
+        ("takeover", "subdomain-takeover"),
+        ("apikey", "apikey-leak"),
+        ("api_key", "apikey-leak"),
+        ("header", "security-headers"),
+    ];
+    CLASS_KEYWORDS
+        .iter()
+        .enumerate()
+        .filter_map(|(order, (needle, class))| id.find(needle).map(|pos| (pos, order, *class)))
+        .min_by_key(|(pos, order, _)| (*pos, *order))
+        .map(|(_, _, class)| class.to_string())
+}
+
+/// Map a canonical class slug (the strings [`vuln_class_for_task`] and
+/// the gap audit use) to the lifecycle type's vulnerability class.
+/// Slugs with no honest counterpart return `None` and are simply not
+/// mirrored into the hypothesis lifecycle, rather than being filed
+/// under a class they are not.
+fn vulnerability_class_for_slug(slug: &str) -> Option<VulnerabilityClass> {
+    Some(match slug {
+        "idor" => VulnerabilityClass::IdorBola,
+        "authorization" => VulnerabilityClass::MissingAuthorization,
+        "xss" => VulnerabilityClass::Xss,
+        "sqli" => VulnerabilityClass::SqlInjection,
+        "ssrf" => VulnerabilityClass::Ssrf,
+        "csrf" => VulnerabilityClass::Csrf,
+        "ssti" => VulnerabilityClass::Ssti,
+        "xxe" => VulnerabilityClass::Xxe,
+        "jwt" => VulnerabilityClass::JwtAttack,
+        "cors" => VulnerabilityClass::CorsMisconfiguration,
+        "open-redirect" => VulnerabilityClass::OpenRedirect,
+        "path-traversal" => VulnerabilityClass::PathTraversal,
+        "nosql" => VulnerabilityClass::NoSqlInjection,
+        "graphql" => VulnerabilityClass::GraphQlInjection,
+        "file-upload" => VulnerabilityClass::FileUpload,
+        "request-smuggling" => VulnerabilityClass::HttpRequestSmuggling,
+        "cache-poisoning" => VulnerabilityClass::CachePoisoning,
+        "prototype-pollution" => VulnerabilityClass::PrototypePollution,
+        "race-condition" => VulnerabilityClass::RaceCondition,
+        "oauth" => VulnerabilityClass::OAuthMisconfiguration,
+        "otp" | "mfa" => VulnerabilityClass::MfaBypass,
+        "saml-sso" => VulnerabilityClass::SamlInjection,
+        "passkeys" => VulnerabilityClass::AuthenticationBypass,
+        "business-logic" => VulnerabilityClass::BusinessLogicFlaw,
+        "deserialization" => VulnerabilityClass::InsecureDeserialization,
+        "crlf" => VulnerabilityClass::HttpResponseSplitting,
+        "subdomain-takeover" => VulnerabilityClass::SubdomainTakeover,
+        "apikey-leak" => VulnerabilityClass::HardcodedCredentials,
+        "security-headers" => VulnerabilityClass::Misconfiguration,
+        _ => return None,
+    })
 }
 
 /// A plausible DNS hostname: labels of alphanumerics/hyphens/underscores,
@@ -384,6 +506,13 @@ pub struct BugBountyOrchestrator {
     /// candidate becomes a finding only by passing through
     /// [`BugBountyOrchestrator::record_verified_finding`].
     pub vulnerabilities: Arc<RwLock<HashMap<String, String>>>,
+    /// Persistent hypothesis lifecycle, mirrored from the effort
+    /// planner's per-wave hypotheses: inserted when a gap is planned,
+    /// fed evidence as task outcomes land, marked insufficient when a
+    /// measurement proves invalid, and consulted for promotion before
+    /// follow-up tasks are generated. The planner's own hypotheses stay
+    /// ephemeral; this set is the memory across waves.
+    pub hypothesis_set: Arc<RwLock<HypothesisSet>>,
     /// Findings whose structured proof verified against observed exchanges.
     pub verified_findings: Arc<RwLock<HashMap<String, VerifiedFinding>>>,
     /// HTTP exchanges actually observed, used to cross-check proofs.
@@ -422,6 +551,13 @@ pub struct BugBountyOrchestrator {
     task_pool: Arc<crate::alphacode_security_core::probe_runtime::ProbePool>,
 }
 
+/// Lifecycle mirror rows for the hypothesis set: (class, surface, blocker)
+/// for every planned gap, consumed by `HypothesisSet::mirror`.
+type HypothesisMirrorRows = Vec<(String, String, Option<String>)>;
+
+/// Classes whose latest measurement came back Invalid: (class, blocker).
+type InvalidHypothesisRows = Vec<(String, Option<String>)>;
+
 impl BugBountyOrchestrator {
     /// Create a new orchestrator for the given target.
     pub fn new(target: impl Into<String>) -> Self {
@@ -433,6 +569,7 @@ impl BugBountyOrchestrator {
             subdomains: Arc::new(RwLock::new(HashSet::new())),
             urls: Arc::new(RwLock::new(HashSet::new())),
             vulnerabilities: Arc::new(RwLock::new(HashMap::new())),
+            hypothesis_set: Arc::new(RwLock::new(HypothesisSet::new())),
             verified_findings: Arc::new(RwLock::new(HashMap::new())),
             observed_exchanges: Arc::new(RwLock::new(Vec::new())),
             ports: Arc::new(RwLock::new(HashSet::new())),
@@ -481,10 +618,19 @@ impl BugBountyOrchestrator {
             ControlOutcome::Observation => CellState::Inspected,
         };
         if let Some(cell) = audit.get_mut(&surface, &control_class) {
-            if cell.state != CellState::TestedFails {
+            // The transition rules `GapAudit::insert` enforces, applied
+            // at this caller because `get_mut` hands out the raw cell:
+            // an observed failure is sticky, and a non-test verdict
+            // (invalid / observation) can never downgrade a cell that
+            // was actually exercised, in either direction.
+            let erases_failure =
+                cell.state == CellState::TestedFails && state != CellState::TestedFails;
+            let downgrades_coverage =
+                cell.state.counts_as_coverage() && !state.counts_as_coverage();
+            if !erases_failure && !downgrades_coverage {
                 cell.state = state;
+                cell.evidence = record.reason.clone();
             }
-            cell.evidence = record.reason.clone();
         }
         record
     }
@@ -511,6 +657,140 @@ impl BugBountyOrchestrator {
     /// before cheap stateless work that teaches nothing.
     pub fn plan_effort(&self, hypotheses: Vec<EvidencedHypothesis>) -> EffortPlan {
         effort_planner::plan(hypotheses)
+    }
+
+    /// Rank the live gap audit with the effort planner and pull pending
+    /// tasks that test the highest-value classes earlier in their phase.
+    ///
+    /// `plan_effort` existed since the planner was written but had no
+    /// production caller: the task graph ran on hand-set priorities and
+    /// the hypothesis layer never influenced scheduling. The gap audit is
+    /// the orchestrator's hypothesis source — every unclosed cell becomes
+    /// an evidenced hypothesis carrying its impact, depth and oracle (one
+    /// per class, keeping the strongest surface) — so the plan is
+    /// recomputed from live state. Boosts are applied relative to
+    /// `base_priorities`, exactly like `adapt_pending_priorities`, so the
+    /// two adjustments cannot compound across waves; this pass only ever
+    /// pulls a task earlier, never pushes one later.
+    pub async fn replan_from_gaps(&self) -> EffortPlan {
+        let (hypotheses, mirror, invalid): (
+            Vec<EvidencedHypothesis>,
+            HypothesisMirrorRows,
+            InvalidHypothesisRows,
+        ) = {
+            let audit = self.gap_audit.read().await;
+            let mut best_by_class: HashMap<String, AuditCell> = HashMap::new();
+            for cell in audit
+                .planned_cells()
+                .into_iter()
+                .filter(|cell| cell.state.is_gap())
+            {
+                let score = cell.impact.base() * cell.oracle.factor().max(0.0);
+                let dominated = best_by_class.get(&cell.class).is_some_and(|existing| {
+                    existing.impact.base() * existing.oracle.factor().max(0.0) >= score
+                });
+                if !dominated {
+                    best_by_class.insert(cell.class.clone(), cell);
+                }
+            }
+            // Lifecycle mirror data: (class, surface, blocker) for every
+            // planned gap, plus the classes whose measurement came back
+            // Invalid in this audit.
+            let mirror: HypothesisMirrorRows = best_by_class
+                .values()
+                .map(|cell| {
+                    (
+                        cell.class.clone(),
+                        cell.surface.clone(),
+                        cell.blocker.clone(),
+                    )
+                })
+                .collect();
+            let invalid: InvalidHypothesisRows = audit
+                .planned_cells()
+                .into_iter()
+                .filter(|cell| cell.state == CellState::Invalid)
+                .map(|cell| (cell.class.clone(), cell.blocker.clone()))
+                .collect();
+            let hypotheses = best_by_class
+                .into_values()
+                .map(|cell| {
+                    let mut hypothesis = EvidencedHypothesis::new(
+                        cell.class.clone(),
+                        format!("Test {} on {}", cell.class, cell.surface),
+                        cell.impact,
+                        cell.depth,
+                        cell.oracle,
+                    );
+                    hypothesis.blocker = cell.blocker.clone();
+                    hypothesis
+                })
+                .collect();
+            (hypotheses, mirror, invalid)
+        };
+        // Drive the persistent hypothesis lifecycle from the same audit:
+        // new gaps enter the set (existing entries keep their accumulated
+        // evidence), and classes whose measurement proved Invalid are
+        // marked insufficient with the blocker as the missing piece.
+        {
+            let mut set = self.hypothesis_set.write().await;
+            for (class, surface, blocker) in &mirror {
+                if set.get(class).is_none()
+                    && let Some(vuln_class) = vulnerability_class_for_slug(class)
+                {
+                    let mut hypothesis = Hypothesis::new(
+                        class.clone(),
+                        format!("Test {class} on {surface}"),
+                        vuln_class,
+                        surface.clone(),
+                        "gap audit: class is an open coverage gap on this surface".to_string(),
+                    );
+                    hypothesis.blocker = blocker.clone();
+                    set.insert(hypothesis);
+                }
+            }
+            for (class, blocker) in &invalid {
+                set.mark_insufficient(
+                    class,
+                    vec![
+                        blocker
+                            .clone()
+                            .unwrap_or_else(|| "measurement invalid".to_string()),
+                    ],
+                );
+            }
+        }
+        let plan = self.plan_effort(hypotheses);
+        if plan.ordered.is_empty() {
+            return plan;
+        }
+        // Rank of each class in the plan, best first. A pending task
+        // testing a top-10 class is pulled earlier by up to 10 bands,
+        // scaled by rank.
+        let mut ranks: HashMap<String, i64> = HashMap::new();
+        for (rank, planned) in plan.ordered.iter().enumerate() {
+            ranks.entry(planned.id.clone()).or_insert(rank as i64);
+        }
+        let mut bases = self.base_priorities.write().await;
+        let mut tasks = self.tasks.write().await;
+        for task in tasks.values_mut() {
+            if task.completed {
+                continue;
+            }
+            let Some(class) = vuln_class_for_task(&task.id) else {
+                continue;
+            };
+            let Some(rank) = ranks.get(&class) else {
+                continue;
+            };
+            if *rank >= 10 {
+                continue;
+            }
+            let base = *bases.entry(task.id.clone()).or_insert(task.priority);
+            let boost = 10 - rank;
+            task.priority = (i64::from(base) - boost).clamp(0, i64::from(base)) as u32;
+        }
+        plan
     }
 
     /// Run a probe block under a canary.
@@ -1417,6 +1697,31 @@ impl BugBountyOrchestrator {
         Ok(())
     }
 
+    /// Record the output of a task whose coverage is *incomplete*.
+    ///
+    /// The observations are ingested exactly like a completion (dependents
+    /// and later phases still learn from the calls that did run), but the
+    /// task is deliberately NOT marked completed: it must not satisfy
+    /// dependencies, and a resumed run re-executes it so the deferred and
+    /// failed inputs are actually attempted. Before this existed, a task
+    /// with any successful call completed unconditionally, so a fan-out
+    /// that tested 3 of 40 inputs unlocked its dependents and was skipped
+    /// forever on resume.
+    pub async fn record_partial_task(&self, task_id: &str, result: String) -> Result<()> {
+        let tool = {
+            let mut tasks = self.tasks.write().await;
+            let task = tasks.get_mut(task_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown task `{task_id}`: it was never registered or has been removed"
+                )
+            })?;
+            task.result = Some(result.clone());
+            task.tool.clone()
+        };
+        self.ingest_tool_output(&tool, &result).await;
+        Ok(())
+    }
+
     /// Get the current phase.
     pub async fn get_current_phase(&self) -> BountyPhase {
         *self.current_phase.read().await
@@ -1610,12 +1915,38 @@ impl BugBountyOrchestrator {
             ),
         ];
         let vulns = self.vulnerabilities.read().await;
-        if vulns.is_empty() {
+        // Follow-up sources: recorded findings, plus hypotheses the
+        // lifecycle has promoted (supported, confirmed, verification
+        // complete) whose class no finding covers yet — a promoted
+        // hypothesis earns the same deep-pass follow-ups a finding
+        // would, with its lineage pointing at the hypothesis.
+        let promoted: Vec<(String, String)> = {
+            let set = self.hypothesis_set.read().await;
+            set.promotion_candidates()
+                .iter()
+                .map(|h| (format!("hypothesis_{}", h.id), h.description.clone()))
+                .collect()
+        };
+        let mut sources: Vec<(String, String)> = vulns
+            .iter()
+            .map(|(id, detail)| (id.clone(), detail.clone()))
+            .collect();
+        for (id, detail) in promoted {
+            let class = id.trim_start_matches("hypothesis_").to_lowercase();
+            if !sources
+                .iter()
+                .any(|(existing, _)| existing.to_lowercase().contains(&class))
+            {
+                sources.push((id, detail));
+            }
+        }
+        if sources.is_empty() {
             return Vec::new();
         }
+        drop(vulns);
         let mut tasks = self.tasks.write().await;
         let mut created = Vec::new();
-        for (vuln_id, detail) in vulns.iter() {
+        for (vuln_id, detail) in sources.iter() {
             let haystack = format!("{vuln_id} {detail}").to_lowercase();
             for (keywords, rule_id, tool, rationale) in RULES {
                 if !keywords.iter().any(|k| haystack.contains(k)) {
@@ -1636,10 +1967,24 @@ impl BugBountyOrchestrator {
                             && keywords.iter().any(|k| existing.to_lowercase().contains(k))
                     })
                     .cloned();
+                // Structured lineage: every generated task names the
+                // finding and rule that spawned it, so the exploration
+                // graph can be walked backwards from any follow-up to
+                // the evidence that justified it.
                 let params = if *rule_id == "authz_cross_actor" {
-                    serde_json::json!({"url": [], "auth_matrix": true, "actor": "peer"})
+                    serde_json::json!({
+                        "url": [],
+                        "auth_matrix": true,
+                        "actor": "peer",
+                        "derived_from": vuln_id,
+                        "rule_id": rule_id,
+                    })
                 } else {
-                    serde_json::json!({"url": []})
+                    serde_json::json!({
+                        "url": [],
+                        "derived_from": vuln_id,
+                        "rule_id": rule_id,
+                    })
                 };
                 let task = BountyTask {
                     id: id.clone(),
@@ -1678,6 +2023,7 @@ impl BugBountyOrchestrator {
         let tasks = self.tasks.read().await;
         let coverage = self.execution_coverage.read().await;
         let mut outcomes = self.tool_outcomes.write().await;
+        let mut hypothesis_updates: Vec<(String, bool, String)> = Vec::new();
         for (id, result) in results {
             let Some(task) = tasks.get(id) else { continue };
             let audited = coverage.iter().rev().find(|a| &a.task_id == id);
@@ -1691,6 +2037,39 @@ impl BugBountyOrchestrator {
                 task.estimated_duration,
                 if useful_evidence { 1.0 } else { 0.1 },
             );
+            if let Some(class) = vuln_class_for_task(id) {
+                hypothesis_updates.push((class, useful_evidence, task.tool.clone()));
+            }
+        }
+        drop(outcomes);
+        drop(coverage);
+        drop(tasks);
+        // Feed the same outcomes into the hypothesis lifecycle: useful
+        // evidence supports the class hypothesis; an outcome without it
+        // is a recorded negative on the tool's dimension, so repeated
+        // empty passes accumulate toward the hypothesis's own kill and
+        // insufficiency rules instead of evaporating with the wave.
+        if !hypothesis_updates.is_empty() {
+            let mut set = self.hypothesis_set.write().await;
+            for (class, useful_evidence, tool) in hypothesis_updates {
+                let Some(hypothesis) = set.get_mut(&class) else {
+                    continue;
+                };
+                if useful_evidence {
+                    hypothesis.add_evidence(HypothesisEvidence {
+                        id: format!("{class}-evidence-{}", hypothesis.evidence.len()),
+                        description: format!("Task outcome produced useful evidence via {tool}"),
+                        evidence_type: EvidenceType::ToolOutput,
+                        data: String::new(),
+                        supports_hypothesis: Some(true),
+                        collected_by: Some(tool),
+                        timestamp: chrono::Utc::now().to_rfc3339(),
+                    });
+                } else {
+                    let _ =
+                        hypothesis.record_negative("task completed without useful evidence", &tool);
+                }
+            }
         }
     }
 
@@ -1763,38 +2142,82 @@ impl BugBountyOrchestrator {
         let mut tracker = CoverageTracker::new();
         tracker.set_discovered_endpoints(subdomains.len() + urls.len());
 
-        // Each executor attempt is one "test" of the surface it was given.
-        // A failed or partial attempt stays incomplete so the dashboard can
-        // surface it rather than quietly counting it as done. Only a *method*
-        // and *class* pair that finished is recorded as a completed test, so a
-        // partial attempt is reported as a gap instead of a refutation.
+        // One record per (call, endpoint) the attempt actually made. This
+        // loop used to emit a single record per attempt with the hunt
+        // target as the "endpoint", the tool name as the "method", and
+        // the task id as the "vuln class" — bookkeeping wearing the
+        // clothes of coverage, so per-endpoint and per-class questions
+        // were unanswerable. Attempts now carry their hydrated endpoints
+        // (`input_endpoints`), the class is mapped from the task, the
+        // timestamp is the attempt's real finish time, and confidence is
+        // per call: a failed call proves nothing (0.0), a call inside a
+        // partial attempt is weaker than a clean full pass.
         for attempt in attempts.iter() {
-            let result = if attempt.is_partial() {
-                coverage::TestResult::Error
-            } else {
-                coverage::TestResult::NoVulnerability
-            };
-            tracker.record_test(coverage::TestRecord {
-                endpoint: attempt.target.clone(),
-                method: attempt.tool.clone(),
-                vuln_class: attempt.task_id.clone(),
-                result,
-                confidence: if attempt.is_partial() { 0.0 } else { 0.8 },
-                agent: None,
-                actor: attempt.actor.clone(),
-                skill_used: Some(attempt.tool.clone()),
-                timestamp: String::new(),
-                notes: if attempt.is_partial() {
-                    Some(format!(
-                        "stop_reason={}; deferred={}; failed={}",
-                        attempt.stop_reason,
-                        attempt.deferred_input_indices.len(),
-                        attempt.failed_input_indices.len()
-                    ))
-                } else {
-                    None
-                },
+            let vuln_class =
+                vuln_class_for_task(&attempt.task_id).unwrap_or_else(|| attempt.task_id.clone());
+            let skill_used = tasks
+                .get(&attempt.task_id)
+                .and_then(|t| t.params.get("skill"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let notes = attempt.is_partial().then(|| {
+                format!(
+                    "stop_reason={}; deferred={}; failed={}",
+                    attempt.stop_reason,
+                    attempt.deferred_input_indices.len(),
+                    attempt.failed_input_indices.len()
+                )
             });
+            // Legacy attempts (recorded before endpoints were journaled)
+            // still produce one record against the aggregate target.
+            let calls: Vec<Vec<String>> = if attempt.input_endpoints.is_empty() {
+                vec![vec![attempt.target.clone()]]
+            } else {
+                attempt.input_endpoints.clone()
+            };
+            for (call_idx, endpoints) in calls.iter().enumerate() {
+                if call_idx >= attempt.inputs_attempted {
+                    break;
+                }
+                let failed = attempt.failed_input_indices.contains(&call_idx)
+                    || attempt.in_flight_input_index == Some(call_idx);
+                let result = if failed {
+                    coverage::TestResult::Error
+                } else {
+                    coverage::TestResult::NoVulnerability
+                };
+                let confidence = if failed {
+                    0.0
+                } else if attempt.is_partial() {
+                    0.4
+                } else {
+                    0.8
+                };
+                for endpoint in endpoints {
+                    let method =
+                        if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+                            if attempt.tool == "sqlmap" {
+                                "GET/POST"
+                            } else {
+                                "GET"
+                            }
+                        } else {
+                            "n/a"
+                        };
+                    tracker.record_test(coverage::TestRecord {
+                        endpoint: endpoint.clone(),
+                        method: method.to_string(),
+                        vuln_class: vuln_class.clone(),
+                        result: result.clone(),
+                        confidence,
+                        agent: None,
+                        actor: attempt.actor.clone(),
+                        skill_used: skill_used.clone(),
+                        timestamp: attempt.finished_at.clone().unwrap_or_default(),
+                        notes: notes.clone(),
+                    });
+                }
+            }
         }
 
         // Technology coverage: for each discovered service, the classes
@@ -1803,21 +2226,31 @@ impl BugBountyOrchestrator {
         // had no writer before this; it is derived only from attempts
         // that really ran, never from the plan alone.
         {
-            let planned: Vec<String> = tasks.keys().cloned().collect();
+            let planned: Vec<String> = tasks
+                .values()
+                .filter_map(|t| vuln_class_for_task(&t.id))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
             for (host, service) in services.iter() {
                 for attempt in attempts.iter() {
                     if attempt.target.contains(host.as_str()) {
-                        tracker.record_tech_attempt(service, &attempt.task_id, &planned);
+                        let class = vuln_class_for_task(&attempt.task_id)
+                            .unwrap_or_else(|| attempt.task_id.clone());
+                        tracker.record_tech_attempt(service, &class, &planned);
                     }
                 }
             }
         }
 
-        // The planned universe. `BTreeSet` keeps the dashboard deterministic so
-        // two runs over the same task graph report gaps in the same order.
+        // The planned universe is the set of vulnerability *classes* the
+        // task graph tests, mapped from task ids — not the raw task ids
+        // themselves, which made "untested classes" a list of bookkeeping
+        // names. `BTreeSet` keeps the dashboard deterministic so two runs
+        // over the same task graph report gaps in the same order.
         let all_classes: Vec<String> = tasks
-            .keys()
-            .cloned()
+            .values()
+            .filter_map(|t| vuln_class_for_task(&t.id))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -1924,6 +2357,10 @@ impl BugBountyOrchestrator {
         // `get_tasks_for_phase` returns completed tasks too, which would make
         // every wave empty on a resumed run and report already-finished work
         // as blocked. Seed only what is still outstanding.
+        // Seed this phase's order from the effort plan before the first
+        // wave is selected: hypothesis evidence, not only the hand-set
+        // template priorities, decides what runs first.
+        self.replan_from_gaps().await;
         let mut remaining: Vec<String> = self
             .get_tasks_for_phase(phase)
             .await
@@ -1976,11 +2413,23 @@ impl BugBountyOrchestrator {
                 .collect()
                 .await;
 
-            for (id, result) in &wave {
-                if result.is_ok() {
-                    let _ = self
-                        .complete_task(id, result.as_ref().unwrap().clone())
-                        .await;
+            // Record every successful execution. Two honesty rules live
+            // here: a result carrying the partial-coverage marker is
+            // ingested but NOT completed (see `record_partial_task`), and
+            // a recording failure replaces the wave's Ok with an Err
+            // instead of being discarded with `let _ =` while the wave
+            // reports success for work that was never registered.
+            let mut wave = wave;
+            for (id, result) in &mut wave {
+                let Ok(text) = result else { continue };
+                let text = text.clone();
+                let recording = if text.contains(PARTIAL_COVERAGE_MARKER) {
+                    self.record_partial_task(id, text).await
+                } else {
+                    self.complete_task(id, text).await
+                };
+                if let Err(err) = recording {
+                    *result = Err(anyhow::anyhow!("task result could not be recorded: {err}"));
                 }
             }
 
@@ -1998,6 +2447,9 @@ impl BugBountyOrchestrator {
             // priorities recomputed before the next wave is selected.
             self.record_task_outcomes(&wave).await;
             self.adapt_pending_priorities().await;
+            // The wave's evidence also feeds the effort plan: new gaps
+            // and closed cells re-rank what the next wave should chase.
+            self.replan_from_gaps().await;
             let retry_ids = self.note_failed_attempts(&wave).await;
             // A task stays queued only while an attempt remains; everything
             // else is finished (succeeded, or out of retries).
@@ -2006,11 +2458,14 @@ impl BugBountyOrchestrator {
             all_results.extend(wave);
         }
 
-        // Findings from discovery change the graph itself: sibling-class
-        // follow-ups are planned before the phase is reported complete.
-        if phase == BountyPhase::VulnerabilityDiscovery {
-            self.plan_followup_tasks().await;
-        }
+        // Findings change the graph itself: sibling-class follow-ups are
+        // planned before the phase is reported complete. This used to run
+        // only after VulnerabilityDiscovery, so a scanner signal produced
+        // during Exploitation never spawned its deep-pass sibling.
+        // Follow-ups are Exploitation-phase tasks and deduplicate by id,
+        // so calling this after every phase is cheap; follow-ups created
+        // by the Exploitation phase itself run on resume.
+        self.plan_followup_tasks().await;
 
         all_results
     }
@@ -2259,6 +2714,103 @@ mod tests {
     fn fallback_prefers_the_requested_tool_when_present() {
         let resolved = resolve_tool_with_availability("nuclei", |_| true);
         assert_eq!(resolved, "nuclei");
+    }
+
+    #[test]
+    fn vuln_class_mapping_uses_classes_not_task_ids() {
+        assert_eq!(
+            vuln_class_for_task("scan_sqli_all").as_deref(),
+            Some("sqli")
+        );
+        assert_eq!(
+            vuln_class_for_task("followup_authz_cross_actor_idor_1").as_deref(),
+            Some("authorization")
+        );
+        assert_eq!(
+            vuln_class_for_task("followup_xss_deep_x").as_deref(),
+            Some("xss")
+        );
+        assert_eq!(
+            vuln_class_for_task("matrix_auth_states").as_deref(),
+            Some("authorization")
+        );
+        // Recon and bookkeeping tasks test no single class.
+        assert_eq!(vuln_class_for_task("recon_subfinder"), None);
+        assert_eq!(vuln_class_for_task("surface_dns_watch"), None);
+    }
+
+    #[tokio::test]
+    async fn partial_task_is_ingested_but_not_completed() {
+        let orch = BugBountyOrchestrator::new("owned.example");
+        orch.initialize().await.unwrap();
+        orch.record_partial_task("recon_subfinder", "https://owned.example/a".to_string())
+            .await
+            .unwrap();
+        {
+            let tasks = orch.tasks.read().await;
+            let task = tasks.get("recon_subfinder").unwrap();
+            assert!(!task.completed, "partial coverage must not complete a task");
+            assert!(task.result.is_some(), "partial output is still ingested");
+        }
+        orch.complete_task("recon_amass", "done".to_string())
+            .await
+            .unwrap();
+        let tasks = orch.tasks.read().await;
+        assert!(tasks.get("recon_amass").unwrap().completed);
+    }
+
+    #[tokio::test]
+    async fn replan_from_gaps_pulls_matching_task_earlier() {
+        use crate::alphacode_security_core::effort_planner::{
+            ImpactTier, OracleStrength, StateDepth,
+        };
+        let orch = BugBountyOrchestrator::new("owned.example");
+        orch.initialize().await.unwrap();
+        orch.gap_audit.write().await.insert(AuditCell::new(
+            "owned.example",
+            "sqli",
+            CellState::Unreached,
+            ImpactTier::Severe,
+            StateDepth::Stateless,
+            OracleStrength::Direct,
+        ));
+        {
+            let mut tasks = orch.tasks.write().await;
+            tasks.insert(
+                "scan_sqli_deep".to_string(),
+                BountyTask {
+                    id: "scan_sqli_deep".to_string(),
+                    name: "Deep SQLi pass".to_string(),
+                    description: String::new(),
+                    tool: "sqlmap".to_string(),
+                    params: serde_json::json!({}),
+                    phase: BountyPhase::VulnerabilityDiscovery,
+                    completed: false,
+                    result: None,
+                    dependencies: vec![],
+                    priority: 90,
+                    estimated_duration: 120,
+                    retry_count: 0,
+                    max_retries: 1,
+                },
+            );
+        }
+        let plan = orch.replan_from_gaps().await;
+        assert!(
+            plan.ordered.iter().any(|p| p.id == "sqli"),
+            "effort plan must rank the open sqli gap"
+        );
+        let after = orch
+            .tasks
+            .read()
+            .await
+            .get("scan_sqli_deep")
+            .unwrap()
+            .priority;
+        assert!(
+            after < 90,
+            "effort plan must pull the sqli task earlier, got priority {after}"
+        );
     }
 
     #[test]
@@ -2912,6 +3464,8 @@ mod tests {
                 input_manifest: String::new(),
                 raw_artifacts: Vec::new(),
                 actor: None,
+                input_endpoints: Vec::new(),
+                finished_at: None,
             });
         orchestrator
             .execution_coverage
@@ -2933,6 +3487,8 @@ mod tests {
                 input_manifest: String::new(),
                 raw_artifacts: Vec::new(),
                 actor: None,
+                input_endpoints: Vec::new(),
+                finished_at: None,
             });
 
         let dashboard = orchestrator.coverage_dashboard().await;
@@ -3077,6 +3633,8 @@ mod tests {
             input_manifest: String::new(),
             raw_artifacts: Vec::new(),
             actor: None,
+            input_endpoints: Vec::new(),
+            finished_at: None,
         };
 
         orchestrator.record_attempt(attempt(1, true)).await;
@@ -3128,6 +3686,8 @@ mod tests {
             input_manifest: String::new(),
             raw_artifacts: Vec::new(),
             actor: None,
+            input_endpoints: Vec::new(),
+            finished_at: None,
         };
         orchestrator
             .record_attempt(attempt("recon_subfinder"))

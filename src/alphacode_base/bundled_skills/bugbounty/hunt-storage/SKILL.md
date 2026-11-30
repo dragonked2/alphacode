@@ -144,3 +144,86 @@ Use `severity-engine`, and be strict about the difference between *accepted* and
 *reachable*. A `.php` upload stored in a bucket that is never executed by a web
 server is a Medium, not a Critical — overstating it is the most common way
 upload reports get closed.
+
+---
+
+## FIXTURES AND CONTROLS
+
+Storage findings are dismissed when the reviewer cannot tell a policy
+failure from normal sharing. Set the fixtures up first:
+
+- **Two accounts, one file each.** Account A uploads `a-canary.txt`
+  containing a unique synthetic string; account B uploads its own. Every
+  authorization claim is "B (or anonymous) retrieved A's canary bytes" —
+  never "B got a 200."
+- **Entitled control.** A downloads its own file through the normal
+  endpoint and the canary matches. This proves the fixture, the endpoint,
+  and the expected path all work.
+- **Negative control.** B requests a file on a route that *does* check
+  ownership (most apps have one — a signed-URL-only route, a settings
+  export) and is denied. The contrast is what makes the unchecked route a
+  finding rather than a design question.
+- **Public-baseline control.** If the product has intentionally public
+  uploads (avatars, public attachments), capture one behaving publicly.
+  Your claim must be about the *private* class; the baseline proves you
+  know the difference.
+- **Cleanup fixture discipline.** Every uploaded test file is listed in
+  your notes with its URL and deleted at the end where a delete path
+  exists. A leftover `proof.txt` is litter; a leftover executable test
+  file is an incident.
+
+## WORKED EXAMPLE — PRESIGNED URL THAT OUTLIVES ITS PURPOSE
+
+```text
+1. A uploads a-canary.txt (private). App returns a presigned GET URL,
+   Expires = +7 days, signature covers the object key only.
+2. Control: B, unauthenticated, requests the object's plain bucket URL
+   → 403. The bucket itself is private; the URL is the only path.
+3. Test 1 (lifetime): the URL still works after A deletes the file and
+   re-uploads a different one under the same key → the "deleted" canary
+   content is served from cache/signature validity, not from a live ACL.
+4. Test 2 (binding): appending &response-content-disposition=attachment
+   and changing the filename parameter both succeed → the signature does
+   not bind response headers, so the URL can be re-presented as a
+   download of arbitrary name.
+5. Test 3 (revocation): A disables its account in settings; the URL still
+   returns 200. Nothing in the object's lifecycle revokes it.
+Finding: presigned URLs are 7-day bearer credentials with no content or
+header binding and no revocation on delete/disable. Demonstrated entirely
+on A's own fixture; no other user's object was touched.
+```
+
+## FALSE-POSITIVE TRAPS
+
+- **The file was public by design.** Avatars and public attachments are
+  *supposed* to be anonymously reachable. Check the product's own sharing
+  model (and the fixture's privacy setting at upload time) before claiming
+  an ACL failure.
+- **Your own file, your own session.** A "cross-account" download tested
+  in a browser where A's session was still active proves nothing. Use
+  isolated sessions or raw HTTP with explicit tokens per actor.
+- **CDN cache, not ACL.** A deleted file still served may be edge cache
+  TTL, not a storage policy failure. Re-test after the TTL, with a
+  cache-busting variant, and state which layer served the bytes.
+- **Accepted ≠ stored ≠ reachable.** An upload endpoint returning success
+  for a blocked extension may have quarantined or renamed the file.
+  Retrieve it (as the owner) and confirm the stored name, type, and
+  serving path before claiming a bypass.
+- **Presigned URL "never expires"** that actually carries an expiry you
+  did not decode. Parse the signature parameters (`Expires`, `X-Amz-Date`
+  + `X-Amz-Expires`) and quote the computed validity window in the report.
+
+## REPORTING CHECKLIST
+
+```
+[ ] Fixtures: A's and B's canary files, upload receipts, stored URLs
+[ ] Entitled control, negative control, and public-baseline captured
+[ ] Claim matched on canary bytes, with the actor/session for each request
+[ ] For ACL findings: the policy is stated (who can do what), not a
+    content listing; no other users' objects enumerated or downloaded
+[ ] For presigned findings: decoded expiry window, binding tests
+    (key/header/disposition), revocation tests (delete, disable)
+[ ] Accepted vs stored vs reachable distinguished for every bypass claim
+[ ] All test files deleted or their URLs handed to the program in the
+    report; nothing executable left behind
+```

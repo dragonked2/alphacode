@@ -222,7 +222,11 @@ impl StatusClass {
     /// [`StatusClass::SensitiveSuccess`] before any caller sees it — so there
     /// is nothing for a caller to pass in here.
     pub fn is_informative(&self) -> bool {
-        !matches!(self, Self::RoutineSuccess)
+        // `Other` (1xx, miscellaneous 4xx, and out-of-range codes a
+        // deserializer invented) is not evidence either: it used to pass
+        // this gate by default, so a 404 could count as an informative
+        // response. Only classes with a defined meaning are informative.
+        !matches!(self, Self::RoutineSuccess | Self::Other)
     }
 
     /// Classify a status code observed on `path`.
@@ -276,11 +280,33 @@ const SENSITIVE_PATH_MARKERS: &[&str] = &[
 ];
 
 /// Does this path look like one that should not be publicly readable?
+///
+/// Markers match whole path segments or delimiter-bounded tokens inside
+/// a segment — never raw substrings of the whole URL. Substring matching
+/// promoted a bare `200` on `/author-bio` ("auth"), `/user-stories`
+/// ("user"), any URL whose *query* mentioned `/admin`, and any
+/// `auth.*` host to `SensitiveSuccess`, defeating the rule that a bare
+/// 200 is not evidence.
 pub fn is_sensitive_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    SENSITIVE_PATH_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
+    // Only the path portion counts: strip query and fragment, then any
+    // scheme + authority.
+    let no_query = lower.split(['?', '#']).next().unwrap_or(&lower);
+    let path_only = match no_query.split_once("://") {
+        Some((_, after_authority)) => match after_authority.find('/') {
+            Some(idx) => &after_authority[idx..],
+            None => "",
+        },
+        None => no_query,
+    };
+    path_only
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| {
+            SENSITIVE_PATH_MARKERS
+                .iter()
+                .any(|marker| seg == *marker || seg.split(['-', '_']).any(|token| token == *marker))
+        })
 }
 
 /// How the treatment exchange differed from the baseline.

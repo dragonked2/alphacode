@@ -71,3 +71,145 @@ Separate:
 Report exact affected fixtures and tested breadth. One instance does not prove
 all tenants, routes or records are affected. A failed higher-impact edge does
 not invalidate an independently proven lower-impact finding.
+
+---
+
+## Edge-type taxonomy
+
+Classify every edge before connecting it. The type determines what
+compatibility means and what evidence closes the edge.
+
+| Edge type | Capability it carries | Compatibility requirement | Closing evidence |
+| --- | --- | --- | --- |
+| Information | Knowledge: a secret value, internal name, version, schema | The information must be *usable* — right audience, not expired, not a decoy/honeypot value | The value is consumed successfully by the next edge, on your own fixture |
+| Identity | A session, token, credential or role the attacker now acts as | Token scope, audience and lifetime must cover the next operation; principal must not change mid-chain | An authenticated action performed as that identity on a controlled object |
+| Network | Reachability: SSRF, open proxy, internal DNS, port access | The reachable service must be the one the next edge needs, from the fetching principal's network position | A response from the target service itself, not a callback to an attacker listener |
+| State | A stored value or object another principal will later consume | The consumer must actually read that object, in that state, within its lifetime | The downstream effect observed on the consumer side (canary fires, state changes) |
+| Execution | Code or command execution in some context | The execution context's privileges and network position bound everything after it | A controlled, reversible action (canary file, DNS lookup, marker row) — never a destructive one |
+| Authorisation | A check that is missing or misapplied on a specific operation | The missing check must be on the operation the chain needs, for the chain's actor | The operation succeeding on a disposable owned fixture with a negative control beside it |
+| Economic | A value invariant broken: price, balance, quota, race window | The settled state must persist after reconciliation, not just display | Post-settlement read of the controlled account/object showing the durable effect |
+| Time | A window: token lifetime, race interval, cache TTL, job schedule | Downstream edges must execute inside the window, including their setup time | The full sequence completed inside one measured window, repeated once |
+
+An edge whose type is misread is the usual chain failure: an
+*information* edge (a callback fired) reported as a *network* edge
+(internal service read), or an *identity* edge (a token string)
+reported without ever performing the authenticated action that closes
+it.
+
+## Worked end-to-end example chain
+
+Scenario (all steps inside program scope, on controlled fixtures):
+an in-scope web app lets users register a webhook URL that the server
+fetches when an order changes.
+
+**Edge 1 — Network (SSRF reachability).**
+State: tested-supported.
+Fixture: webhook URL pointing at an authorised internal test service
+the program lists in scope. Observation: the order-change event
+produced a server-side fetch whose response timing and the test
+service's log show a real HTTP GET from the app server — not merely a
+DNS resolution to an attacker listener. Output: confirmed server-side
+fetch with attacker-chosen path. Prerequisite for next edge: the fetch
+can reach the link-local metadata address from the server's position.
+
+**Edge 2 — Information (metadata credential material).**
+State: tested-supported.
+The webhook URL is set to the metadata path that returns temporary
+instance credentials. Observation: the response body, delivered to the
+webhook event log the user can read, contains an access key ID,
+secret and session token with a six-hour expiry. Compatibility check:
+audience is the cloud API, lifetime six hours — long enough for
+edge 3, and the clock starts now. Output: a live credential set.
+(The chain stops being hypothetical here only because the body was
+actually returned; a 200 with an empty body would leave this edge
+proposed.)
+
+**Edge 3 — Identity (credential use against own resources).**
+State: tested-supported.
+Using the credentials, list the storage buckets visible to the role
+and read **one object: a canary file placed beforehand in a bucket
+the test account owns**. Observation: the canary contents return
+intact. Deliberately not done: enumerating other buckets' contents
+or reading any object not created for this test. Output: demonstrated
+read primitive over the role's storage scope.
+
+**Edge 4 — Impact statement.**
+Demonstrated end effect: an unauthenticated-in-spirit feature (any
+user who can register a webhook) yields cloud credentials able to
+read every object the instance role can read. Severity is assigned
+from that demonstrated read scope and the role's known permissions —
+Critical if the role's policy is broad, and the report states the
+policy evidence rather than asserting it.
+
+**Refuted branch, kept honest:** an earlier hypothesis — the same
+fetch reaching the internal admin service on port 8080 — was tested
+and refuted (connection refused from the fetch service's network
+segment). It appears in the report as a refuted edge, not silently
+dropped: a failed higher edge does not invalidate edges 1–3, and the
+demonstrated path stands on its own.
+
+## Prioritisation and validation discipline
+
+- **Cheapest discriminating edge first.** When several edges are
+  proposed, test the one whose refutation kills the most of the graph
+  for the least budget — usually the compatibility-critical middle
+  edge, not the glamorous final one.
+- **One state change per edge.** If two edges flip in a single
+  experiment, neither is proven; rerun with fixtures that isolate
+  them.
+- **Repeat the closing edge.** The final effect is reproduced once
+  independently before reporting; intermediate edges need their
+  controls, not repetitions.
+- **Budget stop conditions per edge**, written before testing: max
+  requests, max elapsed time, and the observation that refutes it.
+  An edge that cannot state its refutation condition is not ready
+  to test.
+
+## False-positive traps
+
+- **Hypothetical stitching:** two real findings joined by an edge
+  nobody tested ("the leaked key *could* be used to…"). The join is
+  the claim; test it on your own fixture or label the path
+  conditional and exclude it from severity.
+- **Principal drift:** edge 1 proven as an admin, edge 2 as a regular
+  user, reported as one attacker. Restate the actor on every edge;
+  a chain that needs two principals is two findings.
+- **Expired-window chains:** each edge works, but never inside the
+  shared lifetime (token expires before the queued job runs).
+  Measure the sequence end to end once.
+- **Version/config drift:** edges proven against different deployments
+  (web vs mobile API, v1 vs v2) whose configurations differ. Pin the
+  version on every edge.
+- **Canary self-deception:** the "downstream effect" was your own
+  request returning, a cached response, or an unrelated periodic job.
+  Correlate with timestamps and unique per-edge markers.
+
+## Reporting checklist
+
+```
+[ ] Every edge lists actor, tenant, session, origin, version/config
+[ ] Each edge classified by type; closing evidence matches the type
+[ ] Compatibility checked across edges: principal, scope, lifetime,
+    read/write authority, network position
+[ ] Demonstrated path and conditional path reported separately;
+    severity drawn from the demonstrated path only
+[ ] Refuted edges recorded with their refuting observation
+[ ] Closing effect reproduced once independently
+[ ] All proof on controlled fixtures; no real-user data at any edge
+[ ] Remediation names the earliest enforceable boundary, plus any
+    independent controls that must also be fixed
+[ ] Per-edge budget/stop conditions stated; untested edges listed
+    as gaps, not implied
+```
+
+## Chain handoffs
+
+- Single-edge findings that stand alone → their owning `hunt-*` skill
+  for the deep write-up; the chain adds reachability, not a rewrite
+- Clue continuity across a long investigation →
+  `investigation-control`
+- Final severity, eligibility and proof review → `finding-validation`
+  and `real-world-validation`
+- New surface discovered mid-chain (an internal service, a new
+  consumer) → back to `recon` for that surface before its edges are
+  proposed

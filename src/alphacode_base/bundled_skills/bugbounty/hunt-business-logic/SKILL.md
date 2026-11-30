@@ -156,3 +156,158 @@ Score with `severity-engine`. Business logic findings need an explicit
 **precondition** in the report — "requires a registered account, no special
 role" or "requires two accounts the attacker controls" — because the reviewer
 needs to know what the attacker must already have.
+
+---
+
+## FIXTURES AND THE DIFFERENTIAL METHOD
+
+Business-logic claims die in triage when the "before" state is asserted
+instead of shown. Work like this:
+
+1. **Two controlled accounts** (A = actor, B = control), each with its
+   own cart, order, balance and coupon state, created through the UI.
+2. **Baseline capture:** run the legitimate flow once per account and
+   record the persisted end state from a *fresh session* (order total,
+   balance, coupon status, entitlement list). The response body of the
+   action request is not evidence; the re-read state is.
+3. **One variable per test:** change exactly one thing (price, quantity,
+   order of steps, timing) and re-read state. If two things changed,
+   you cannot name the broken invariant.
+4. **Control account untouched:** B's state proves the platform behaves
+   normally for the same flow in the same window — it rules out "the
+   promotion was just on" and "the price changed for everyone".
+
+## INVARIANT TABLES — WRITE THE RULE AS A TABLE BEFORE TESTING
+
+### Price invariant (worked)
+
+| # | Invariant | Test | Pass condition |
+| --- | --- | --- | --- |
+| P1 | Total = Σ(server price × qty) | Submit client price ≠ server price | Charged total uses server price |
+| P2 | Currency is bound to the cart/account | Swap `currency` after cart creation | Rejected, or totals recomputed in new currency |
+| P3 | Discount ≤ subtotal | Discount > subtotal; negative discount | Total floors at 0, never negative-credit |
+| P4 | Quantity ∈ [1, stock] | qty 0, −1, 0.5, 10⁹ | Rejected or clamped server-side |
+| P5 | Confirmation total = charged total | Compare checkout response, payment record, invoice | All three agree to the cent |
+
+### Coupon invariant (worked)
+
+| # | Invariant | Test | Pass condition |
+| --- | --- | --- | --- |
+| C1 | One redemption per customer | Apply twice (sequential) | Second apply rejected |
+| C2 | One redemption per customer under concurrency | Apply twice in one parallel burst | Exactly one succeeds (see race section) |
+| C3 | Redemption dies with the order | Refund/cancel, then re-apply | Coupon stays consumed |
+| C4 | Stacking follows the stated rule | Apply coupon₂ after coupon₁ | Rejected if rule says non-stackable |
+| C5 | Value bound to eligible SKUs | Apply cart-wide code to ineligible-only cart | Discount = 0 |
+| C6 | Redemption bound to the account | A redeems, B applies same code instance | B rejected for single-use codes |
+
+### State-machine invariant (worked) — order lifecycle
+
+| From → To | Allowed for | Test the skip |
+| --- | --- | --- |
+| CART → PAID | buyer, after payment clears | Call confirm/fulfil endpoint before paying |
+| PAID → SHIPPED | merchant/system | Buyer calls ship/deliver transition |
+| PAID → REFUNDED | merchant, or buyer within window | Refund twice; refund after SHIPPED |
+| SHIPPED → DELIVERED | carrier/system | Buyer marks own order delivered to trigger payout/release |
+| TRIAL → ACTIVE | system, on payment | Client posts `status: ACTIVE` directly |
+| PENDING_KYC → VERIFIED | compliance | Client skips document step, calls verify-complete |
+
+Every cell you can drive out of order is a finding candidate; the
+*transition endpoint* usually checks "is this a valid state?" but not
+"is this actor allowed to move it from *this* state?".
+
+## WORKED EXAMPLE 1 — CLIENT-SUPPLIED PRICE, PROVEN IN PERSISTED STATE
+
+```http
+POST /api/checkout HTTP/1.1
+Authorization: Bearer <ACCOUNT-A>
+Content-Type: application/json
+
+{"sku":"PRO-ANNUAL","quantity":1,"price":1.00,"currency":"USD"}
+```
+```http
+HTTP/1.1 200 OK
+{"order_id":"ord_88123","total":1.00,"status":"PAID"}
+```
+Proof is the re-read, from a fresh session:
+```http
+GET /api/orders/ord_88123   →  {"total":1.00,"status":"PAID","plan":"PRO-ANNUAL"}
+GET /api/me/entitlements    →  {"plan":"pro","expires":"2027-11-29"}
+```
+Server list price was $290. P1 failed, the failure persisted, and the
+entitlement posted. Stop here: do not buy a second item, do not test
+`price:0` "to be thorough" once `1.00` has already proven the invariant
+dead — one proven price is the finding; the price list is not.
+
+## WORKED EXAMPLE 2 — COUPON ROUND-TRIP THROUGH A REFUND
+
+```
+1. A applies WELCOME10 to cart ($100 → $90)          C1 holds
+2. A checks out; order PAID at $90
+3. A refunds the order in full                      order REFUNDED, $90 returned
+4. A applies WELCOME10 to a new cart                → ACCEPTED ($100 → $90)
+```
+C3 failed: the refund restored the coupon along with the money, so the
+discount is infinitely reusable — each cycle is $10 of merchant loss
+with zero net spend. The invariant table names the cell, the sequence
+proves it, and the loss-per-cycle arithmetic (not a loop you ran 50
+times) sizes the impact.
+
+## WORKED EXAMPLE 3 — STATE-MACHINE SKIP (UNPAID ORDER, PAID BENEFITS)
+
+```
+1. A creates order, reaches CART state, never pays
+2. POST /api/orders/ord_88124/confirm  {"status":"PAID"}     → 200
+   (variant: call the fulfilment/download endpoint directly)
+3. GET /api/orders/ord_88124 → {"status":"PAID"}; download link active
+```
+The transition endpoint validated the *destination* state, not the
+*path*. Report it as a state-machine failure with the transition table
+attached — and check the sibling transitions (refund, ship, verify) on
+the same controller before filing, because they usually share the flaw
+and belong in one report as one root cause.
+
+## MORE SURFACES THE MODEL EXPOSES
+
+- **Rounding and unit confusion:** per-unit rounding down across many
+  line items, satoshi/cent unit mismatches between cart and charge,
+  tax computed on the pre-discount total while the discount applies
+  post-tax — small per order, systemic in aggregate; show the math on
+  one order.
+- **Quota reset boundaries:** usage counters keyed to calendar month in
+  the *client's* timezone parameter, plan downgrade→upgrade cycles that
+  reset counters, free-tier limits enforced per-workspace while
+  workspaces are free to create.
+- **Referral direction abuse:** self-referral through a second account
+  is usually against program terms rather than a security flaw — the
+  finding is when the *referee-side control* (payment clears, unique
+  person, minimum spend) is never checked server-side.
+- **Gift-card / stored-value splits:** pay part by card, part by
+  balance; refund routes the full amount to the refundable instrument,
+  converting non-refundable credit into cash-equivalent. One cycle,
+  own funds, stop.
+
+## FALSE-POSITIVE TRAPS
+
+- The "manipulation" was an advertised promotion, loyalty pricing, or a
+  regional price — B's control account shows the same total.
+- The response shows the manipulated total but the *charge* (payment
+  record, invoice) is correct: a display bug, not a payment bug. Always
+  re-read the money state.
+- A pending/async state photographed mid-flight: payment "PAID" in the
+  response, reversed seconds later by the processor webhook. Re-read
+  after settlement delay before claiming.
+- Sandbox/test-mode payment keys on a production-looking host — check
+  the payment record's mode before claiming real-money impact.
+- Negative quantity rejected by the *gateway* but accepted into the
+  cart: the invariant that matters is the charged total, not the cart
+  echo.
+
+## REPORTING CHECKLIST
+
+- [ ] Invariant stated as a rule, with the table cell that failed
+- [ ] Baseline (legitimate flow) and test flow both captured, state re-read fresh
+- [ ] Control account shows normal behaviour in the same window
+- [ ] Loss sized by arithmetic per cycle/order, not by repeated exploitation
+- [ ] Preconditions stated (accounts, roles, payment state required)
+- [ ] Sibling transitions/endpoints on the same controller checked, one root cause per report
+- [ ] Testing stopped at first persisted proof; no real double-spend or drained inventory

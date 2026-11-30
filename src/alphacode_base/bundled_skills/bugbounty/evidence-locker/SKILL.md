@@ -260,3 +260,82 @@ DON'T:
 # Generate evidence manifest
 /evidence manifest
 ```
+
+---
+
+## 9. FIXTURES AND CONTROLS — EVIDENCE MUST INCLUDE THE NEGATIVE
+
+A single exploit response is half an evidence set. Triagers close reports
+whose proof cannot distinguish "the control failed" from "the control was
+never there." For every finding, the locker should hold a matched set:
+
+| Artifact | Why it belongs in the locker |
+| --- | --- |
+| Fixture record | How the test objects were created: which controlled account owns them, what synthetic canary value they contain, creation timestamps |
+| Entitled control | The owner performing the same operation successfully — proves the fixture and the operation are real |
+| Non-entitled test | The second account (or anonymous session) performing the identical operation |
+| Negative control | The same operation correctly denied on a comparable protected object — proves a control exists and this path bypasses it |
+| Repeat | A second, independent capture of the test, ideally minutes later — proves the result is not a cache artifact or a one-off race |
+| Session-validity proof | Each account reaching its own expected resource at capture time — rules out "your session was expired/stale" triage |
+
+Label every artifact with the actor, the fixture, and the exchange ID at
+capture time. An unlabeled response body is not evidence; it is a claim.
+Store the canary value itself (synthetic, disposable) rather than a
+description of it, so the reviewer can match bytes exactly.
+
+## 10. WORKED EXAMPLE — A COMPLETE EVIDENCE SET
+
+Finding: cross-account read of a private invoice (BOLA).
+
+```
+EVD-101  fixture.json        Account A (owner) creates invoice INV-TEST-01
+                             containing canary string CANARY-A-7741
+EVD-102  control-owner.http  A GETs /api/invoices/INV-TEST-01 → 200, canary present
+EVD-103  test-peer.http      B GETs /api/invoices/INV-TEST-01 → 200, canary present  ← the bug
+EVD-104  control-deny.http   B GETs /api/invoices/INV-TEST-02 (a second A-owned
+                             invoice behind a correctly-checked route) → 403
+EVD-105  repeat.http         B repeats EVD-103 after 10 minutes → 200, canary present
+EVD-106  sessions.http       A and B each GET /api/me → both sessions valid, distinct IDs
+```
+
+Six small artifacts, and the report writes itself: the policy, the fixture,
+the control, the bypass, the denial that proves the control exists
+elsewhere, and the repeat. Compare with the common failure mode — one
+screenshot of a 200 response — which forces the triager to guess at every
+row above and usually earns a request for information instead of a bounty.
+
+## 11. FALSE-POSITIVE TRAPS IN EVIDENCE
+
+- **Screenshots as sole proof.** A screenshot shows a rendering, not a
+  request. It hides the actor, the URL, and whether the data came from
+  cache. Pair every screenshot with the raw exchange that produced it.
+- **Redacted-then-claimed.** Masking the canary or the protected field in
+  the only capture destroys the proof. Redact real user data; never redact
+  your own synthetic canary — it exists precisely to be shown.
+- **Token leakage in artifacts.** Raw captures contain your own session
+  tokens and sometimes third-party data swept into a response. Scrub
+  credentials before submission, note the scrub in the manifest, and keep
+  the unscrubbed original hashed in the locker.
+- **Timestamps that disagree.** Client clock, server `Date` header, and
+  tool logs in different zones make a clean reproduction look fabricated.
+  Record UTC everywhere and note the server offset once in the manifest.
+- **Edited PoCs.** A PoC "cleaned up" after the run may no longer match
+  the captured traffic. Hash the PoC as-run; edit a copy for readability
+  and submit both.
+- **Evidence of a different bug.** Scanner output proving a header issue
+  attached to an authorization finding dilutes both. One finding, one
+  chain of artifacts, one invariant.
+
+## 12. REPORTING CHECKLIST
+
+```
+[ ] Every finding links at least: fixture record, entitled control,
+    non-entitled test, negative control, independent repeat
+[ ] Each artifact labeled with actor, fixture ID, UTC timestamp, hash
+[ ] Canary values synthetic, disposable, and visible in the captures
+[ ] Real user data minimized; own credentials scrubbed, scrub noted
+[ ] Manifest lists all artifacts, including evidence for rejected
+    candidates (kept, marked rejected — never deleted)
+[ ] PoC as-run preserved byte-for-byte alongside any readable version
+[ ] Evidence chain in the report maps each artifact to the claim it proves
+```

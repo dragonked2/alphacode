@@ -179,7 +179,7 @@ fn urgency_score(h: &Hypothesis) -> i32 {
     let supporting = h
         .evidence
         .iter()
-        .filter(|e| e.supports_hypothesis != Some(false))
+        .filter(|e| e.supports_hypothesis == Some(true))
         .count();
     status_w + conf_w + (supporting.min(10) as i32)
 }

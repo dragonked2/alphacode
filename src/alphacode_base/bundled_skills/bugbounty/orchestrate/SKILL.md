@@ -119,3 +119,79 @@ Load `investigation-control` when resuming or reconciling discovered inventory
 against manual tests and remaining clues. The static scanner task graph cannot
 replace that coverage map; reuse already-loaded guidance instead of reloading it
 every phase.
+
+## Fixtures and controls the graph cannot supply
+
+The static graph schedules tools; it cannot manufacture the prerequisites that
+make tool output interpretable. Before treating any scanner stage as coverage,
+confirm the run has:
+
+- **Two controlled identities** with recorded roles and tenants, plus an
+  anonymous baseline. Scanner stages run unauthenticated by default; an
+  authenticated surface tested only anonymously is untested, not clean.
+- **Owned fixtures with canaries** on the target (disposable objects whose
+  protected content is a synthetic string). Without a canary, a cross-account
+  response cannot be attributed to a boundary failure.
+- **A session-validity control** per identity at run start and after any long
+  stage. A stage that "found nothing" while its session was expired produced
+  no coverage; the audit must say so.
+- **A known-positive control** where the program permits one (a deliberately
+  weak test object or a documented test endpoint). If every stage returns
+  zero signal, the control distinguishes a hard target from a broken harness.
+
+Record missing fixtures as blocked prerequisites in the coverage artifacts,
+naming exactly which task families they gate. Do not silently downgrade the
+run to anonymous-only and report it as a full assessment.
+
+## Worked example — reading a finished run honestly
+
+A run completes all scheduled tasks. `coverage.json` shows the SQLi scanner
+task `completed`, the IDOR task family `blocked: no second account`, and two
+httpx inputs `deferred` after an interruption. The honest summary is:
+
+- Recon and unauthenticated surface: **tested**.
+- Injection scanning: **ran, no signal** — a discovery result, not a proof of
+  absence; no query surface was confirmed reachable, so weight it as low.
+- Authorization testing: **not performed** — blocked on a fixture, with the
+  unblocking condition (a second controlled account) stated.
+- The two deferred inputs: **unknown coverage**, listed by name, not folded
+  into the completion percentage.
+
+The dishonest summary — "graph complete, no findings" — is the failure mode
+this skill exists to prevent. Completion of the graph is a statement about
+the scheduler, never about the target.
+
+## False-positive traps in orchestration
+
+- **Tool success ≠ test success.** A scanner exiting 0 with an empty result
+  file may have been fed zero hydrated inputs. Check the input manifest
+  count before crediting the stage.
+- **Stage ordering illusions.** A crawl stage that ran before authentication
+  was configured harvested only public URLs; later stages inherit that
+  shallow inventory and look thorough.
+- **Duplicate candidates, one root cause.** Ten nuclei hits on sibling
+  endpoints behind one missing control are one candidate. Deduplicate by
+  failed invariant before spending proof budget (see `evidence-locker`).
+- **Resume amnesia.** A resumed run that re-credits pre-interruption results
+  without checking deployment or fixture drift reports stale coverage as
+  current. Reconcile first, per the resume rules above.
+- **Rate-limit silence.** A stage throttled to near-zero requests completes
+  "successfully" with almost no traffic. Compare request counts against the
+  stage's intended budget before accepting its negatives.
+
+## Phase-exit reporting checklist
+
+```
+[ ] Every planned task has an outcome: tested / not applicable (with
+    evidence) / inconclusive / blocked (with the exact prerequisite)
+[ ] Authenticated coverage states which identities and fixtures were used;
+    anonymous-only runs are labeled as such
+[ ] Scanner negatives are weighted by confirmed reachable surface, not
+    reported as absence of the vulnerability class
+[ ] Deferred, failed, and in-flight inputs are listed by name, excluded
+    from completion claims
+[ ] Candidates are deduplicated by root cause before proof work begins
+[ ] Blockers name the smallest unblocking condition and what work
+    continued despite them
+[ ] The summary never equates graph completion with a clean target
+```
