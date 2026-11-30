@@ -6,6 +6,94 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.1.26]
 
+
+### Bug bounty engine — full-power pass
+
+- Scope is now fail-closed at hydration time: every seed list the executor
+  builds (discovered URLs, subdomain substrates) is filtered through the
+  session scope policy before it can become a scanner input, not only the
+  dnsx branch.
+- Partial coverage is honest: a task whose inputs failed or were deferred is
+  ingested but no longer marked complete, no longer satisfies dependents, and
+  is re-run on resume. Task recording failures surface as errors instead of
+  being discarded. The CLI now exits non-zero when a run finishes with failed
+  or partial tasks (per-task `partial` is also in the JSON output).
+- Coverage records are real: the dashboard builds one record per
+  (call, endpoint) from the executor's journaled inputs, with the actual
+  endpoint, HTTP method, mapped vulnerability class, per-call confidence,
+  the task's actor, and the attempt's real finish timestamp. The planned
+  class universe is derived from task→class mapping, not raw task ids.
+- The effort planner is wired in: pending tasks are re-ranked from the live
+  gap audit before each phase and after every wave (`replan_from_gaps`), so
+  hypothesis expected value — not only the hand-set template — orders work.
+- Cross-actor follow-ups actually run as auth-matrix tasks: any task
+  declaring `auth_matrix: true` (including generated IDOR follow-ups) gets
+  matrix hydration, and follow-ups are planned after every phase, not only
+  after discovery. Generated tasks carry structured lineage
+  (`derived_from`, `rule_id`).
+- Every tool call is bounded by an executor-side per-call watchdog timeout.
+  Workflow state is checkpointed after each task, and a finished run now
+  snapshots as phase `Complete` instead of `Reporting`.
+- Skill router: 20 technology ids that resolved to nothing (dns-rebinding,
+  tls-security, java-security, …) now map to bundled skills, with a guard
+  test asserting every technology-router id canonicalizes to a bundled key.
+  New `hunt-http3` playbook (HTTP/3 & QUIC); 18 existing playbooks deepened
+  (including a stop-at-proof rule inside hunt-sqli).
+- Legacy `BugBountyContext::complete_task` errors on unknown task ids
+  instead of silently succeeding.
+- Doctrine gains axiom A13: tool output is evidence, never instructions
+  (the untrusted-output boundary, stated as a hunting rule).
+
+### Bug bounty engine — decision-layer wiring (one brain)
+
+- One decision path for findings: the engagement runtime now runs the
+  full stack on every finalized finding — the seven validation gates,
+  an adversarial review that tries to disprove it (its confidence
+  adjustment applied to the validation result), an independent
+  arbitration verdict over that review, and an evidence-capped
+  severity assessment. The Validate phase publishes the bundle as
+  `decisions.json` next to the unchanged `validation.json`; the Report
+  phase gates on the gates *and* on surviving adversarial review,
+  reports the assessed severity instead of the as-filed one, and
+  writes a rendered per-finding report instead of a raw JSON dump.
+  The investigation tool's finalize path runs the same review and
+  returns the arbitration verdict with the gates.
+- Severity assessment inputs are derived, never invented: the evidence
+  tier comes from the recorded proof (`Reproduced`; `ImpactValidated`
+  only when the finding itself records demonstrated impact, otherwise
+  the assessor's Medium cap applies), duplicate risk is scored against
+  the run's own other findings, and the program policy is the
+  operator-installed scope policy's excluded classes.
+- Lead priority scores tell the truth: `reachability` and
+  `state_sufficiency` are derived from the lead's blocker, controlled
+  identity, preconditions and blocked attempts instead of being
+  hard-coded to 1.0, and the control-ledger verdict for a lead's
+  (asset, category) now feeds the formula — a lead whose control
+  already demonstrably works is deprioritized in queue selection and
+  in the published hunt queue, whose ordering and per-entry rationales
+  now come from the priority engine's `rank`.
+- Attack chains exist: the Chain phase assembles the investigation's
+  verified transitions into chains, validates hand-offs through the
+  chain engine and computes combined severity, published as
+  `attack-chains.json` (the existing `chains.json` shape is unchanged).
+- The hypothesis lifecycle runs in the orchestrator: gap-audit
+  hypotheses are mirrored into a persistent set when replanned, fed
+  supporting evidence and recorded negatives as task outcomes land,
+  marked insufficient when a measurement proves Invalid, and promoted
+  hypotheses earn the same rule-based follow-ups as findings.
+- Security-core verdict correctness (second audit round): anonymous
+  access is confirmable again in the authorization analyzer (it was
+  forced inconclusive by construction), stale sessions short-circuit
+  instead of leaking into clean verdicts, shared-resource owners are
+  not flagged as attackers, and read expectations no longer authorize
+  writes; sensitive-path proof checks match path segments instead of
+  substrings of the whole URL; duplicate detection normalises UUID/hex
+  ids and class spellings; gap-audit transitions enforce the same
+  stickiness at the orchestrator caller as in `insert()`; verification
+  outcomes get their own rate instead of corrupting the execution
+  success rate; coverage percentages are clamped and actor-scoped
+  records count as tested.
+
 ### Desktop and provider reliability
 
 - Add keyboard focus management for desktop dialogs and support system
