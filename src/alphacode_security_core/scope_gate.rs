@@ -674,7 +674,7 @@ mod tests {
             policy.pacing_profile_for("other.example.com"),
             HostPacingProfile::new(10, 1).unwrap()
         );
-        let unrated = ScopePolicy::from_lists(&["example.com"], &[], true, &[], 0, 5);
+        let unrated = ScopePolicy::from_lists(&["example.com".to_string()], &[], true, &[], 0, 5);
         assert_eq!(
             unrated.pacing_profile_for("other.example.com"),
             HostPacingProfile::default()
