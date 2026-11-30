@@ -427,6 +427,11 @@ class BridgeService {
 
   private messageHandlers = new Set<MessageHandler>();
   private statusHandlers = new Set<StatusHandler>();
+  private workflowRequested = false;
+  private workflowSnapshot = '';
+  private modelSnapshot = '';
+  private sessionsSnapshot = '';
+  private storedSessionsSnapshot = '';
   private workflowHandlers = new Set<WorkflowHandler>();
   private sessionsHandlers = new Set<SessionsHandler>();
   private activityHandlers = new Set<ActivityHandler>();
@@ -503,6 +508,9 @@ class BridgeService {
       this.ws = new WebSocket(url);
 
       this.ws.onopen = () => {
+        this.sessionsSnapshot = '';
+        this.storedSessionsSnapshot = '';
+        this.modelSnapshot = '';
         this.setStatus('connected');
         if (this.reconnectTimer) {
           clearTimeout(this.reconnectTimer);
@@ -590,7 +598,9 @@ class BridgeService {
   }
 
   private setStatus(s: ConnectionStatus) {
+    if (s === this.status) return;
     this.status = s;
+    if (s === 'disconnected' && this.workflowRequested) this.resetWorkflow();
     this.statusHandlers.forEach(h => h(s));
   }
 
@@ -633,6 +643,7 @@ class BridgeService {
   setActiveSessionId(sessionId: string) {
     if (this.activeSessionId !== sessionId) {
       this.activeSessionId = sessionId;
+      this.resetWorkflow();
       this.activeAssistantMsgId = null;
       this.lastAssistantSignature = '';
       this.lastAssistantStreaming = false;
@@ -640,6 +651,18 @@ class BridgeService {
       this.pollStatus();
       this.fetchCapabilities(sessionId);
     }
+  }
+
+  private resetWorkflow() {
+    this.workflowSnapshot = '';
+    this.workflowHandlers.forEach(h => h({ todos: [], agents: [], plan: '' }));
+  }
+
+  setWorkflowRequested(requested: boolean) {
+    if (requested === this.workflowRequested) return;
+    this.workflowRequested = requested;
+    this.resetWorkflow();
+    if (requested) this.pollStatus();
   }
 
   private pollStatus() {
@@ -654,7 +677,7 @@ class BridgeService {
         action: 'status',
         request_id: statusReqId,
         session_id: this.activeSessionId,
-        include_workflow: true,
+        include_workflow: this.workflowRequested,
       }),
     );
   }
@@ -757,7 +780,11 @@ class BridgeService {
           ? (data.model_options as Array<{ id: string; name?: string; provider?: string }>)
           : this.modelInfo.modelOptions,
       };
-      this.modelInfoHandlers.forEach(h => h(this.modelInfo));
+      const snapshot = JSON.stringify(this.modelInfo);
+      if (snapshot !== this.modelSnapshot) {
+        this.modelSnapshot = snapshot;
+        this.modelInfoHandlers.forEach(h => h(this.modelInfo));
+      }
     }
 
     // Sessions & working_dir
@@ -785,7 +812,11 @@ class BridgeService {
         saved: Boolean(s.saved),
       }));
 
-      this.sessionsHandlers.forEach(h => h(sessionsWithDir));
+      const snapshot = JSON.stringify(sessionsWithDir);
+      if (snapshot !== this.sessionsSnapshot) {
+        this.sessionsSnapshot = snapshot;
+        this.sessionsHandlers.forEach(h => h(sessionsWithDir));
+      }
     }
 
     if (typeof data.owned_session_id === 'string' && data.owned_session_id.trim()) {
@@ -826,7 +857,11 @@ class BridgeService {
             source: s.source ? String(s.source) : undefined,
           };
         });
-        this.storedSessionsHandlers.forEach(h => h(this.storedSessionsList));
+        const snapshot = JSON.stringify(this.storedSessionsList);
+        if (snapshot !== this.storedSessionsSnapshot) {
+          this.storedSessionsSnapshot = snapshot;
+          this.storedSessionsHandlers.forEach(h => h(this.storedSessionsList));
+        }
       }
     }
 
@@ -971,53 +1006,59 @@ class BridgeService {
     }
 
     // Workflow state
-    if (data.workflow && typeof data.workflow === 'object') {
+    if (this.workflowRequested && data.workflow && typeof data.workflow === 'object') {
       const wf = data.workflow as Record<string, unknown>;
-      const rawTodos = Array.isArray(wf.todos) ? wf.todos : [];
-      const rawSwarm = Array.isArray(wf.swarm) ? wf.swarm : [];
-      const rawMessages = Array.isArray(wf.messages) ? wf.messages : [];
-      const planStr =
-        typeof wf.intention === 'string'
-          ? wf.intention
-          : wf.swarm_plan && typeof wf.swarm_plan === 'object'
-            ? JSON.stringify(wf.swarm_plan, null, 2)
-            : '';
+      const snapshot = JSON.stringify(wf);
+      if (snapshot !== this.workflowSnapshot) {
+        this.workflowSnapshot = snapshot;
+        const rawTodos = Array.isArray(wf.todos) ? wf.todos : [];
+        const rawSwarm = Array.isArray(wf.swarm) ? wf.swarm : [];
+        const rawMessages = Array.isArray(wf.messages) ? wf.messages : [];
+        const plan = wf.swarm_plan as { items?: Array<{ content?: string; status?: string }> } | null;
+        const planItems = Array.isArray(plan?.items)
+          ? plan.items.flatMap(item => typeof item?.content === 'string'
+            ? [`• ${item.content}${item.status ? ` (${item.status})` : ''}`]
+            : [])
+          : [];
+        const intention = typeof wf.intention === 'string' ? wf.intention.trim() : '';
+        const planStr = [intention, planItems.join('\n')].filter(Boolean).join('\n\n');
 
-      const workflowState: WorkflowState = {
-        available: typeof wf.available === 'boolean' ? wf.available : undefined,
-        detail: typeof wf.detail === 'string' ? wf.detail : undefined,
-        todos: rawTodos.map((item: Record<string, unknown>) => ({
-          id: String(item.id || crypto.randomUUID()),
-          title: String(item.content || item.title || ''),
-          done: item.status === 'completed' || item.done === true,
-        })),
-        agents: rawSwarm.map((member: Record<string, unknown>) => ({
-          id: String(member.session_id || member.id || ''),
-          name: String(member.friendly_name || member.name || member.session_id || 'Agent'),
-          status:
-            member.status === 'working' || member.status === 'running'
-              ? 'working'
-              : member.status === 'completed' || member.status === 'done'
-                ? 'done'
-                : member.status === 'error' || member.status === 'failed'
-                  ? 'error'
-                  : 'idle',
-          model: member.model ? String(member.model) : member.role ? String(member.role) : undefined,
-          role: member.role ? String(member.role) : undefined,
-          detail: member.detail ? String(member.detail) : undefined,
-          brief: member.brief ? String(member.brief) : undefined,
-        })),
-        plan: planStr,
-        swarmMessages: rawMessages.map((m: Record<string, unknown>, idx: number) => ({
-          seq: Number(m.seq ?? idx + 1),
-          agent: String(m.agent || 'agent'),
-          text: String(m.text || ''),
-          timestamp: typeof m.timestamp === 'number' ? m.timestamp : Date.now(),
-          kind: m.kind as SwarmMessageItem['kind'],
-        })),
-      };
+        const workflowState: WorkflowState = {
+          available: wf.available !== false,
+          detail: typeof wf.detail === 'string' ? wf.detail : undefined,
+          todos: rawTodos.map((item: Record<string, unknown>, index: number) => ({
+            id: String(item.id ?? index),
+            title: String(item.content || item.title || ''),
+            done: item.status === 'completed' || item.done === true,
+          })),
+          agents: rawSwarm.map((member: Record<string, unknown>) => ({
+            id: String(member.session_id || member.id || ''),
+            name: String(member.friendly_name || member.name || member.session_id || 'Agent'),
+            status:
+              member.status === 'working' || member.status === 'running'
+                ? 'working'
+                : member.status === 'completed' || member.status === 'done'
+                  ? 'done'
+                  : member.status === 'error' || member.status === 'failed'
+                    ? 'error'
+                    : 'idle',
+            model: member.model ? String(member.model) : member.role ? String(member.role) : undefined,
+            role: member.role ? String(member.role) : undefined,
+            detail: member.detail ? String(member.detail) : undefined,
+            brief: member.brief ? String(member.brief) : undefined,
+          })),
+          plan: planStr,
+          swarmMessages: rawMessages.map((m: Record<string, unknown>, idx: number) => ({
+            seq: Number(m.seq ?? idx + 1),
+            agent: String(m.agent || 'agent'),
+            text: String(m.text || ''),
+            timestamp: typeof m.timestamp === 'number' ? m.timestamp : Date.now(),
+            kind: m.kind as SwarmMessageItem['kind'],
+          })),
+        };
 
-      this.workflowHandlers.forEach(h => h(workflowState));
+        this.workflowHandlers.forEach(h => h(workflowState));
+      }
     }
 
     // Live transcript + structured live_thinking + live_tools + generated_images
@@ -1292,6 +1333,7 @@ class BridgeService {
       this.activeWorkingDir = normalizedDir;
     }
     this.activeSessionId = '__companion__';
+    this.resetWorkflow();
     this.currentOwnedSessionId = '';
     this.activeAssistantMsgId = null;
     this.lastAssistantSignature = '';
@@ -1368,6 +1410,7 @@ class BridgeService {
     this.lastAssistantStreaming = false;
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = false;
+    if (this.activeSessionId !== sessionId) this.resetWorkflow();
     this.activeSessionId = sessionId;
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {

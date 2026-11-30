@@ -452,28 +452,30 @@ impl CopilotApiProvider {
         let max_tokens: u32 = 32_768;
         let initiator = if is_user_initiated { "user" } else { "agent" };
 
-        const MAX_RETRIES: u32 = 3;
         const RETRY_BASE_DELAY_MS: u64 = 1000;
         let mut last_error: Option<anyhow::Error> = None;
         let mut attempted_auth_refresh = false;
+        let mut next_retry_delay = None;
 
-        for attempt in 0..MAX_RETRIES {
+        let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
+        for attempt in 0..max_attempts {
             if attempt > 0 {
-                let delay = crate::alphacode_provider_core::attempt_tracker::retry_backoff_delay(
+                let delay = crate::alphacode_provider_core::retry_after::retry_delay(
                     attempt,
                     RETRY_BASE_DELAY_MS,
+                    next_retry_delay.take(),
                 );
                 crate::alphacode_base::logging::info(&format!(
                     "Retrying Copilot API request (attempt {}/{}) after {}ms",
                     attempt + 1,
-                    MAX_RETRIES,
+                    max_attempts,
                     delay.as_millis()
                 ));
                 let _ = tx
                     .send(Ok(StreamEvent::ConnectionPhase {
                         phase: ConnectionPhase::Retrying {
                             attempt: attempt + 1,
-                            max: MAX_RETRIES,
+                            max: max_attempts,
                         },
                     }))
                     .await;
@@ -540,11 +542,7 @@ impl CopilotApiProvider {
                 .header("Vscode-Machineid", &self.machine_id)
                 .json(&body);
             let resp =
-                crate::alphacode_provider_core::transport::send_with_initial_response_timeout(
-                    request,
-                    std::time::Duration::from_secs(30),
-                )
-                .await;
+                crate::alphacode_provider_core::transport::send_stream_request(request).await;
 
             let resp = match resp {
                 Ok(r) => r,
@@ -553,7 +551,7 @@ impl CopilotApiProvider {
                     // transport cause (e.g. TLS BadRecordMac) is visible to the
                     // retry classifier.
                     let error_str = format!("{e:#}").to_lowercase();
-                    if is_retryable_error(&error_str) && attempt + 1 < MAX_RETRIES {
+                    if is_retryable_error(&error_str) && attempt + 1 < max_attempts {
                         crate::alphacode_base::logging::info(&format!(
                             "Transient Copilot error, will retry: {}",
                             e
@@ -580,29 +578,31 @@ impl CopilotApiProvider {
             }
 
             if !status.is_success() {
-                let body_text =
-                    crate::alphacode_base::util::http_error_body(resp, "HTTP error").await;
-                let error_str =
-                    format!("Copilot API error (HTTP {}): {}", status, body_text).to_lowercase();
-                if is_retryable_error(&error_str) && attempt + 1 < MAX_RETRIES {
-                    crate::alphacode_base::logging::info(&format!(
-                        "Retryable Copilot HTTP error: {}",
-                        error_str
-                    ));
-                    last_error = Some(anyhow::anyhow!(
-                        "Copilot API error (HTTP {}): {}",
-                        status,
-                        body_text
-                    ));
+                use crate::alphacode_provider_core::retry_after::{
+                    error_with_retry_after, requires_manual_retry, retry_after,
+                    retry_after_from_error,
+                };
+                let hint = retry_after(resp.headers());
+                let body = crate::alphacode_base::util::http_error_body(resp, "HTTP error").await;
+                let error = error_with_retry_after(
+                    format!("Copilot API error (HTTP {status}): {body}"),
+                    hint,
+                );
+                let retryable = status.as_u16() != 429 && is_retryable_error(&format!("{error:#}"));
+                if retryable && attempt + 1 < max_attempts && !requires_manual_retry(&error) {
+                    next_retry_delay = retry_after_from_error(&error);
+                    last_error = Some(error);
                     continue;
                 }
-                let _ = tx
-                    .send(Err(anyhow::anyhow!(
-                        "Copilot API error (HTTP {}): {}",
-                        status,
-                        body_text
-                    )))
-                    .await;
+                let error = if retryable && attempt + 1 == max_attempts {
+                    crate::alphacode_provider_core::retry::stream_retry_limit_reached(
+                        error,
+                        max_attempts,
+                    )
+                } else {
+                    error
+                };
+                let _ = tx.send(Err(error)).await;
                 return;
             }
 
@@ -613,9 +613,7 @@ impl CopilotApiProvider {
                 }))
                 .await;
 
-            // Track whether this attempt streams replay-visible output so a
-            // mid-stream transport fault can roll the partial output back on
-            // the consumer before the retry replays the response from the top.
+            // Keep streamed output available for turn-level continuation.
             let (attempt_tx, attempt_guard) =
                 crate::alphacode_provider_core::attempt_tracker::track_attempt_output(tx.clone());
 
@@ -627,35 +625,22 @@ impl CopilotApiProvider {
                 }
                 Err(e) => {
                     let saw_output = attempt_guard.finish().await;
+                    // An interrupted generation belongs to the turn recovery path.
+                    if saw_output {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
                     // Full anyhow chain ({:#}) so a `.context(...)`-wrapped
                     // transport cause (e.g. TLS BadRecordMac) is visible to the
                     // retry classifier.
                     let error_str = format!("{e:#}").to_lowercase();
-                    if is_retryable_error(&error_str) && attempt + 1 < MAX_RETRIES {
-                        if saw_output {
-                            // Partial output already reached the consumer; tell
-                            // it to discard the partial attempt so the retried
-                            // response replays cleanly instead of duplicating.
-                            crate::alphacode_base::logging::warn(&format!(
-                                "Copilot stream failed after partial output (attempt {}/{}); rolling back partial attempt and retrying: {}",
-                                attempt + 1,
-                                MAX_RETRIES,
-                                e
-                            ));
-                            let _ = tx
-                                .send(Ok(StreamEvent::RetryRollback {
-                                    attempt: attempt + 2,
-                                    max: MAX_RETRIES,
-                                }))
-                                .await;
-                        } else {
-                            crate::alphacode_base::logging::info(&format!(
-                                "Copilot stream failed (attempt {}/{}), will retry: {}",
-                                attempt + 1,
-                                MAX_RETRIES,
-                                e
-                            ));
-                        }
+                    if is_retryable_error(&error_str) && attempt + 1 < max_attempts {
+                        crate::alphacode_base::logging::info(&format!(
+                            "Copilot stream failed (attempt {}/{}), will retry: {}",
+                            attempt + 1,
+                            max_attempts,
+                            e
+                        ));
                         last_error = Some(e);
                         continue;
                     }
@@ -670,7 +655,7 @@ impl CopilotApiProvider {
             let _ = tx
                 .send(Err(anyhow::anyhow!(
                     "Copilot: failed after {} retries: {}",
-                    MAX_RETRIES,
+                    max_attempts,
                     e
                 )))
                 .await;
@@ -899,10 +884,7 @@ impl CopilotToolCall {
 /// Copilot-specific stream-read-timeout match because it surfaces only on the
 /// streaming transport path.
 fn is_retryable_error(error_str: &str) -> bool {
-    let lower = error_str.to_ascii_lowercase();
-    crate::alphacode_provider_core::retry::is_retryable_message(&lower)
-        || lower.contains("stream error")
-        || lower.contains("stream read timeout")
+    crate::alphacode_provider_core::retry::is_retryable_message(error_str)
 }
 
 #[async_trait]
@@ -987,7 +969,8 @@ impl Provider for CopilotApiProvider {
             created_at: self.created_at,
         };
 
-        crate::alphacode_provider_core::request_audit::spawn(async move {
+        let cancelled = tx.clone();
+        crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
             provider
                 .stream_request(built_messages, built_tools, is_user_initiated, tx)
                 .await;

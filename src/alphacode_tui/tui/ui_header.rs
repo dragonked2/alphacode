@@ -1431,10 +1431,49 @@ pub(super) fn build_updates_box_lines(width: u16, max_lines: usize) -> Vec<Line<
 // Combined entry point
 // ---------------------------------------------------------------------------
 
-/// Reserve a stable workspace strip across idle, streaming, and completed turns.
+/// The largest wordmark tier that fits `width` within a budget of
+/// `height` rows, if any. Shared by the band sizing below and by
+/// `draw_workspace_header`, so the rows reserved are always the rows the
+/// band actually draws.
+fn banner_wordmark(width: u16, height: u16) -> Option<&'static [&'static str]> {
+    let fit_width = usize::from(width.saturating_sub(4));
+    crate::alphacode_brand::WORDMARK_LADDER
+        .iter()
+        .copied()
+        .find(|tier| {
+            tier.len() <= usize::from(height)
+                && tier
+                    .iter()
+                    .all(|row| unicode_width::UnicodeWidthStr::width(*row) <= fit_width)
+        })
+}
+
+/// Reserve the pinned band above the transcript: the wordmark art over
+/// the two identity rows and a divider when the terminal has the spare
+/// rows, shrinking to the identity-only strip on short terminals.
+///
+/// The transcript side always drains the wordmark rows out of the
+/// scrollable header (`prepare_header_cached`) on the assumption this
+/// band draws them. A checkpoint commit (1124109, first shipped in
+/// v1.1.23) capped this band at 3 identity-only rows while leaving the
+/// drain in place, so the art was built every frame and discarded — the
+/// banner silently disappeared for every returning user. Sizing and
+/// drawing must stay consistent: whatever this function reserves for
+/// art, `draw_workspace_header` renders.
 pub(super) fn workspace_header_height(width: u16, height: u16, available_rows: u16) -> u16 {
     if width < 12 || height < 6 || available_rows == 0 {
         return 0;
+    }
+    if height < 12 || available_rows == 1 {
+        return available_rows.min(1);
+    }
+    // Leave fourteen working rows at normal heights. The large wordmark
+    // sits above the same two identity rows and a separator.
+    let art_rows = available_rows
+        .min(height.saturating_sub(14))
+        .saturating_sub(3);
+    if let Some(art) = banner_wordmark(width, art_rows).filter(|art| art.len() > 1) {
+        return available_rows.min(art.len() as u16 + 3);
     }
     available_rows.min(if height >= 18 {
         3
@@ -1449,7 +1488,10 @@ fn model_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     use unicode_width::UnicodeWidthStr;
 
     let provider = app.provider_name();
-    let model = header_model_display_name(&app.provider_model(), &provider);
+    let model = crate::alphacode_tui_render::single_line_text(&header_model_display_name(
+        &app.provider_model(),
+        &provider,
+    ));
     let route_prefix = format!("{}: ", provider.trim());
     let model = model.strip_prefix(&route_prefix).unwrap_or(&model);
     let model = if model.is_empty() {
@@ -1468,11 +1510,19 @@ fn model_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     } else {
         crate::alphacode_brand::MARK
     };
-    let mut spans = vec![
-        Span::styled(brand, Style::default().fg(BrandTheme::accent()).bold()),
-        Span::styled(separator, Style::default().fg(dim_color())),
-    ];
-    let mut used = brand.width() + separator.width();
+    let mut spans = Vec::with_capacity(7);
+    if width >= 42 {
+        spans.push(Span::styled(
+            format!("{} ", crate::alphacode_brand::MARK),
+            Style::default().fg(BrandTheme::accent()),
+        ));
+    }
+    spans.push(Span::styled(
+        brand,
+        Style::default().fg(BrandTheme::accent()).bold(),
+    ));
+    spans.push(Span::styled(separator, Style::default().fg(dim_color())));
+    let mut used = spans.iter().map(Span::width).sum::<usize>();
     let model_budget = width.saturating_sub(used);
     let provider_width = if provider.is_empty() || model.eq_ignore_ascii_case(&provider) {
         0
@@ -1538,8 +1588,10 @@ fn workspace_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
     let muted = Style::default().fg(muted_text_color());
     let separator = " · ";
     let folder_label = if width >= 42 { "Workspace " } else { "" };
-    let session =
-        session.map(|name| truncate_header_text(&format!("Session {name}"), width.min(32)));
+    let session = session.map(|name| {
+        let name = crate::alphacode_tui_render::single_line_text(&name);
+        truncate_header_text(&format!("Session {name}"), width.min(32))
+    });
     let session = session.filter(|text| {
         dir.is_none()
             || width.saturating_sub(text.width() + separator.width() + folder_label.width()) >= 16
@@ -1604,6 +1656,30 @@ pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area:
     if area.is_empty() {
         return;
     }
+    // When the band was sized for the wordmark (see
+    // `workspace_header_height`), draw the art the transcript drained,
+    // with the identity rows beneath it. Short bands keep the
+    // identity-only strip.
+    let area = if area.height > 3 {
+        match banner_wordmark(area.width, area.height.saturating_sub(3)).filter(|art| art.len() > 1)
+        {
+            Some(art) if area.height >= art.len() as u16 + 2 => {
+                let art_rows = art.len() as u16;
+                frame.render_widget(
+                    Paragraph::new(BrandTheme::wordmark_lines(art)),
+                    Rect::new(area.x, area.y, area.width, art_rows),
+                );
+                Rect {
+                    y: area.y + art_rows,
+                    height: area.height - art_rows,
+                    ..area
+                }
+            }
+            _ => area,
+        }
+    } else {
+        area
+    };
     let pad = u16::from(area.width >= 36);
     let width = usize::from(area.width - pad * 2);
     let paused = app.auto_scroll_paused() && !app.swarm_panel_full_page();
@@ -1710,14 +1786,37 @@ mod tests {
 
     #[test]
     fn workspace_header_keeps_three_rows_or_yields_to_short_terminals() {
-        assert_eq!(workspace_header_height(100, 48, 40), 3);
-        assert_eq!(workspace_header_height(100, 24, 16), 3);
+        // Short and narrow terminals keep the identity-only strip.
         assert_eq!(workspace_header_height(100, 8, 2), 1);
         assert_eq!(workspace_header_height(40, 12, 2), 2);
         assert_eq!(workspace_header_height(40, 24, 1), 1);
         assert_eq!(workspace_header_height(40, 24, 0), 0);
         assert_eq!(workspace_header_height(100, 5, 1), 0);
         assert_eq!(workspace_header_height(6, 40, 30), 0);
+    }
+
+    /// Regression for the banner that vanished in v1.1.23 (checkpoint
+    /// 1124109): the transcript drains the wordmark rows on the promise
+    /// the pinned band draws them, so on any terminal with spare rows
+    /// the band must reserve the full art plus identity and divider —
+    /// and the tier it reserves must be the tier the draw path selects
+    /// for the same band height.
+    #[test]
+    fn workspace_header_reserves_the_wordmark_it_draws() {
+        for (width, height, available) in [(100, 48, 40), (100, 24, 16), (120, 30, 20)] {
+            let band = workspace_header_height(width, height, available);
+            let art = banner_wordmark(width, band.saturating_sub(3))
+                .expect("a band sized for art must select a wordmark tier");
+            assert!(art.len() > 1, "multi-row art at {width}x{height}");
+            assert_eq!(
+                band,
+                art.len() as u16 + 3,
+                "band = art + identity + divider at {width}x{height}"
+            );
+        }
+        // The full block wordmark is what a normal terminal gets.
+        let art = banner_wordmark(100, 6).unwrap();
+        assert_eq!(art, crate::alphacode_brand::WORDMARK_BLOCK);
     }
 
     #[test]

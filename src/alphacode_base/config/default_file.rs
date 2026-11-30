@@ -409,13 +409,17 @@ cross_provider_failover = "countdown"
 # model_picker_providers = ["myprofile", "openrouter"]
 # Max seconds to wait for streaming data before timing out a request with no
 # data received. Raise this for slow reasoning models (e.g. DeepSeek) that think
-# silently for minutes before emitting tokens. Default: 180.
+# silently for minutes before emitting tokens. Default: 300.
 # Applies to every streaming provider path (OpenAI native, Anthropic, Copilot,
 # OpenRouter/OpenAI-compatible). The TUI's client-side stall guard also extends
 # to match this value. Also overridable per-launch via ALPHACODE_STREAM_IDLE_TIMEOUT_SECS.
 # This is the base budget: high reasoning efforts scale it up automatically
 # (high 2x, xhigh 3x, max/swarm 4x) since they think silently for much longer.
 # stream_idle_timeout_secs = 600
+# Seconds to wait for HTTP streaming response headers. Default: 600.
+# stream_response_header_timeout_secs = 600
+# Attempts before any stream output, including the initial attempt. Default: 3.
+# stream_max_attempts = 3
 
 [agents]
 # Defaults for spawned helper agents (swarm workers, subagents, sidecars).

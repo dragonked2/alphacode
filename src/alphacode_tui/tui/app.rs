@@ -1963,26 +1963,20 @@ impl Provider for InertRuntimeProvider {
 impl App {
     const AUTO_RETRY_BASE_DELAY_SECS: u64 = 2;
     const AUTO_RETRY_MAX_ATTEMPTS: u8 = 3;
-    /// In-turn retries when the provider reports itself busy/overloaded.
-    /// Four attempts spans roughly a minute of backoff, which covers the
-    /// saturation windows free and shared routes actually have; past that the
-    /// condition is not a blip and the user should choose a route.
-    const PROVIDER_BUSY_MAX_RETRIES: u8 = 4;
-    /// Exponential backoff for a busy provider, honoring a `retry-after`
-    /// hint when the provider supplied one. The cap keeps an upstream that
-    /// reports an hour-long cooldown from parking the turn silently.
     pub(super) fn provider_busy_backoff(
-        attempt: u8,
+        attempt: u32,
         retry_after_secs: Option<u64>,
-    ) -> std::time::Duration {
-        const MAX_WAIT_SECS: u64 = 60;
-        let secs = match retry_after_secs.filter(|secs| *secs > 0) {
-            Some(hint) => hint,
-            None => 2u64
-                .saturating_pow(u32::from(attempt.saturating_sub(1)))
-                .max(1),
-        };
-        std::time::Duration::from_secs(secs.min(MAX_WAIT_SECS))
+    ) -> Option<Duration> {
+        use crate::alphacode_provider_core::retry::{RetryReason, backoff_for};
+        use crate::alphacode_provider_core::retry_after::MAX_AUTOMATIC_WAIT;
+
+        let hint = retry_after_secs
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs);
+        if hint.is_some_and(|delay| delay > MAX_AUTOMATIC_WAIT) {
+            return None;
+        }
+        Some(backoff_for(RetryReason::RateLimited, attempt, hint))
     }
     /// Budget for completion-confidence gate nudges per auto-poke cycle.
     /// Observed live: a session that stopped updating its todos was re-nudged

@@ -389,7 +389,8 @@ impl Provider for OpenRouterProvider {
         let model_for_stream = model.clone();
         let provider_pin = Arc::clone(&self.provider_pin);
 
-        crate::alphacode_provider_core::request_audit::spawn(async move {
+        let cancelled = tx.clone();
+        crate::alphacode_provider_core::request_audit::spawn_stream(cancelled, async move {
             if tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https/sse".to_string(),

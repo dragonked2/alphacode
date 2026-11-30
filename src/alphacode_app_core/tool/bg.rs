@@ -25,7 +25,13 @@ fn default_wait_return_on_progress() -> bool {
     true
 }
 
-const DEFAULT_WAIT_SECONDS: u64 = 60;
+/// Default `wait` block. Sixty seconds manufactured a polling loop:
+/// the builds this tool waits on run 10–12 minutes, so a model that
+/// followed the default literally re-issued wait/status/output ~10
+/// times per build. Five minutes halves the churn; the timeout return
+/// text carries the rest (the session is woken on completion — end the
+/// turn instead of polling).
+const DEFAULT_WAIT_SECONDS: u64 = 300;
 const MAX_WAIT_SECONDS: u64 = 60 * 60;
 const DEFAULT_TAIL_LINES: usize = 80;
 const DEFAULT_WAIT_PREVIEW_LINES: usize = 40;
@@ -466,7 +472,10 @@ impl Tool for BgTool {
     }
 
     fn description(&self) -> &str {
-        "Manage background tasks. Prefer action='wait' over polling or sleeping."
+        "Manage background tasks. Prefer action='wait' over polling or sleeping. \
+         action='output'/'tail' return the output produced so far while a task runs and the full \
+         output after it completes. A task adopted from the agent wakes the session when it \
+         completes, so after starting long work you can end your turn instead of polling."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -495,7 +504,7 @@ impl Tool for BgTool {
                 "dry_run": { "type": "boolean", "description": "For cleanup, report what would be removed without deleting." },
                 "notify": { "type": "boolean", "description": "When using delivery/watch/subscribe, whether to notify on completion. Defaults to true." },
                 "wake": { "type": "boolean", "description": "When using delivery/watch/subscribe, whether to wake on completion. Defaults to true." },
-                "max_wait_seconds": { "type": "integer", "description": "For wait: max seconds to block. Default 60, cap 3600, 0 = immediate check." },
+                "max_wait_seconds": { "type": "integer", "description": "For wait: max seconds to block. Default 300, cap 3600, 0 = immediate check." },
                 "return_on_progress": { "type": "boolean", "description": "For wait: return on the first progress/checkpoint event too. Defaults to true." },
                 "wait_mode": { "type": "string", "enum": ["any", "all", "first_failure"], "description": "For multi-task wait, return on any completion, all completions, or first failure. Defaults to any." },
                 "tail_lines": { "type": "integer", "description": "Return only the last N output lines for output/tail/wait preview." },
@@ -607,12 +616,12 @@ impl Tool for BgTool {
                 let output = match manager.output(&task_id).await {
                     Some(text) => text,
                     None => {
-                        // The on-disk output file is missing. Distinguish the
+                        // No output is available. Distinguish the
                         // common cases so the agent can recover without
                         // blocking on the user:
-                        //   - Task is still running in this process: tell the
-                        //     model to use `bg wait` first; the file only
-                        //     exists once the task finishes.
+                        //   - Task is still running in this process: its
+                        //     live mirror is empty, i.e. it has produced
+                        //     no output yet; tell the model to wait.
                         //   - Task status is known (started/finished) but the
                         //     on-disk file was cleaned up: tell the model
                         //     what the task's final status was, so it can
@@ -622,10 +631,11 @@ impl Tool for BgTool {
                         //     "task may not exist" message.
                         if manager.is_live_task_confirmed(&task_id).await {
                             return Err(anyhow::anyhow!(
-                                "Output for task {task_id} is not yet on disk: the \
-                                 task is still running in this process. Use \
-                                 `bg action=wait task_id={task_id}` to block on \
-                                 completion, then re-issue `bg action=output`."
+                                "Task {task_id} is still running and has produced \
+                                 no output yet. Output appears here as the task \
+                                 produces it; use `bg action=wait \
+                                 task_id={task_id}` to block on completion or the \
+                                 next progress event instead of re-checking."
                             ));
                         }
                         match manager.status(&task_id).await {
@@ -835,7 +845,9 @@ impl Tool for BgTool {
                                 "Background task emitted a checkpoint event.\n\n".to_string()
                             }
                             background::BackgroundTaskWaitReason::Timeout => format!(
-                                "No terminal event before max wait of {}s. Check again with `bg action=\"wait\" task_id=\"{}\"` or inspect status/output.\n\n",
+                                "No terminal event before max wait of {}s; the task is still running. \
+                                 It will wake this session when it completes — end your turn and do \
+                                 other work instead of polling wait/status/output. Task: {}\n\n",
                                 capped_wait, task_id
                             ),
                         };
@@ -900,7 +912,7 @@ impl Tool for BgTool {
             }
 
             _ => Err(anyhow::anyhow!(
-                "Unknown action: {}. Valid actions: list, status, output, tail, cancel (alias: kill), cleanup, watch, delivery, subscribe, wait",
+                "Unknown action: {}. Valid actions: list, status, output, tail, cancel (alias: kill), cleanup, watch, delivery, subscribe, wait. Example: {{\"action\": \"wait\", \"task_id\": \"...\"}}",
                 action
             )),
         }

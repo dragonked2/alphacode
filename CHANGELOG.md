@@ -4,7 +4,8 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.26]
+
 
 ### Bug bounty engine — full-power pass
 
@@ -92,6 +93,56 @@ adheres to [Semantic Versioning](https://semver.org/).
   outcomes get their own rate instead of corrupting the execution
   success rate; coverage percentages are clamped and actor-scoped
   records count as tested.
+
+### Desktop and provider reliability
+
+- Add keyboard focus management for desktop dialogs and support system
+  contrast settings and reduced motion.
+- Keep the desktop header and conversation usable in narrow windows. Refresh
+  model availability on reconnect and request workflow status when needed.
+- Improve provider stream timeout handling, retry tracking, and diagnostics.
+  Show the reason a TUI turn ended when the provider sends no reply.
+- Require a trusted Authenticode signature for both Windows binaries when
+  production signing is configured.
+- Update the grouped Cargo dependencies and GitHub Actions.
+
+### TUI / tool-loop fix pass
+
+- The ASCII wordmark banner is back in the TUI. A checkpoint commit
+  (1124109, first shipped in v1.1.23) capped the pinned header band at
+  three identity-only rows while the transcript kept draining the
+  wordmark rows on the assumption the band draws them — the art was
+  built every frame and discarded. The band again reserves and renders
+  the wordmark above the identity rows whenever the terminal has spare
+  rows (identity-only on short terminals), with sizing and drawing
+  sharing one tier selection so they cannot drift apart again.
+- Mouse drags no longer freeze typing: the input reader coalesces
+  drag events to the newest position instead of queueing every one
+  into the bounded input queue behind `blocking_send` (plain moves
+  were already dropped; drags slipped through the adjacent kind).
+  Text selection, which consumes drags, keeps working.
+- Failure diagnostics stop evaporating: a provider error's full text
+  now lives in a diagnostics toast that stays until dismissed (the
+  transcript still shows the one-line summary), and `/support`
+  diagnostics read the full stream error instead of the truncated
+  transcript summary.
+- Background tasks report live output: an adopted bash command's
+  captured output is mirrored as it is produced, so `bg output`/`tail`
+  show progress while the task runs instead of erroring "not yet on
+  disk" until it finishes. `bg wait` defaults to 300 s (was 60 s
+  against 10–12 minute builds), its timeout message now tells the
+  agent the session will be woken on completion instead of inviting
+  another poll, and the bash auto-detach window is 90 s (was 30 s,
+  which detached quiet-but-healthy `git clone`/cold builds on
+  non-TTY children). The `bash` and `bg` tool descriptions now state
+  the detach/output/wake semantics up front.
+- Tool-call preflight validates and repairs enum arguments: a value
+  that is an unambiguous corruption of a declared member (trailing
+  markup junk like `status">`, case difference, stray quotes) is
+  repaired before dispatch; anything else is rejected pre-dispatch
+  with the received value and the valid set, instead of failing
+  inside the tool as an opaque "unknown action". `bg` errors also
+  carry a corrective hint with a copyable example call.
 
 ## [1.1.25]
 

@@ -452,7 +452,7 @@ export function FileExplorer({ className, initialSelectedFile, onAskAgent }: Fil
       </div>
 
       {/* Right Column: Code Viewer & Editor */}
-      <div className="flex-1 flex flex-col bg-[#0A0D14] overflow-hidden">
+      <div className="flex-1 flex flex-col bg-[var(--ac-bg-window)] overflow-hidden">
         {selectedFile ? (
           <>
             {/* File Editor Header */}
@@ -486,12 +486,12 @@ export function FileExplorer({ className, initialSelectedFile, onAskAgent }: Fil
 
               <div className="flex items-center gap-1.5 shrink-0">
                 {/* View / Edit toggle */}
-                <div className="flex items-center bg-[#181D29] p-0.5 rounded-lg border border-white/10">
+                <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-white/10">
                   <button
                     onClick={() => setIsEditMode(false)}
                     className={cn(
                       'flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all cursor-pointer',
-                      !isEditMode ? 'bg-[#252C3D] text-[#F1C86A]' : 'text-zinc-400 hover:text-zinc-200',
+                      !isEditMode ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A]' : 'text-zinc-400 hover:text-zinc-200',
                     )}
                   >
                     <Eye size={12} />
@@ -501,7 +501,7 @@ export function FileExplorer({ className, initialSelectedFile, onAskAgent }: Fil
                     onClick={() => setIsEditMode(true)}
                     className={cn(
                       'flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all cursor-pointer',
-                      isEditMode ? 'bg-[#252C3D] text-[#F1C86A]' : 'text-zinc-400 hover:text-zinc-200',
+                      isEditMode ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A]' : 'text-zinc-400 hover:text-zinc-200',
                     )}
                   >
                     <Edit3 size={12} />
@@ -580,7 +580,7 @@ export function FileExplorer({ className, initialSelectedFile, onAskAgent }: Fil
                   onChange={e => setEditorContent(e.target.value)}
                   spellCheck={false}
                   dir="ltr"
-                  className="w-full h-full p-4 bg-[#0A0D14] text-zinc-100 font-mono text-xs leading-relaxed outline-none resize-none selection:bg-[#F1C86A]/30"
+                  className="w-full h-full p-4 bg-[var(--ac-bg-window)] text-zinc-100 font-mono text-xs leading-relaxed outline-none resize-none selection:bg-[#F1C86A]/30"
                   style={{ fontFamily: 'var(--ac-font-code)', tabSize: 2 }}
                 />
               ) : (

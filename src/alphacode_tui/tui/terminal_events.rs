@@ -69,12 +69,27 @@ pub(super) struct QueuedInput {
 /// can emit dozens of moves per second; enqueueing them fills the bounded
 /// input queue, blocks the reader on `blocking_send`, and makes ordinary
 /// typing wait behind work that paints nothing — the freeze/lag users report.
+///
+/// Drag records are the same flood through the adjacent event kind, but they
+/// cannot be dropped outright: text selection consumes them. The reader
+/// coalesces them instead (see `is_mouse_drag`), so a drag costs one queue slot
+/// at its newest position instead of hundreds at stale ones.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn should_enqueue_terminal_event(event: &io::Result<Event>) -> bool {
     !matches!(
         event,
         Ok(Event::Mouse(mouse))
             if matches!(mouse.kind, crossterm::event::MouseEventKind::Moved)
+    )
+}
+
+/// Whether this record is a button-held drag.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn is_mouse_drag(event: &io::Result<Event>) -> bool {
+    matches!(
+        event,
+        Ok(Event::Mouse(mouse))
+            if matches!(mouse.kind, crossterm::event::MouseEventKind::Drag(_))
     )
 }
 
@@ -99,6 +114,9 @@ impl QueuedInput {
             Duration::from_millis(100)
         };
         let reader = std::thread::spawn(move || {
+            // The newest unsent drag, held back so a flood of drags
+            // coalesces into one queued event (see `is_mouse_drag`).
+            let mut pending_drag: Option<ReadEvent> = None;
             while !sender.is_closed() {
                 match event::poll(poll_timeout) {
                     Ok(false) => continue,
@@ -122,17 +140,28 @@ impl QueuedInput {
                     if sender.is_closed() {
                         return;
                     }
-                    let event = event::read();
-                    let failed = event.is_err();
+                    let event = ReadEvent::from(event::read());
+                    let failed = event.event.is_err();
                     if failed && terminal_liveness::terminal_abandoned() {
                         // Drop the sender after queued inputs are delivered. It
                         // reports EOF once instead of waking the UI with retries.
                         return;
                     }
-                    if should_enqueue_terminal_event(&event)
-                        && sender.blocking_send(ReadEvent::from(event)).is_err()
-                    {
-                        return;
+                    if is_mouse_drag(&event.event) {
+                        // Supersede any unsent drag: only the newest
+                        // position can change the selection.
+                        pending_drag = Some(event);
+                    } else if should_enqueue_terminal_event(&event.event) {
+                        // Preserve order: a held drag precedes whatever
+                        // follows it (release, key, resize, ...).
+                        if let Some(drag) = pending_drag.take()
+                            && sender.blocking_send(drag).is_err()
+                        {
+                            return;
+                        }
+                        if sender.blocking_send(event).is_err() {
+                            return;
+                        }
                     }
                     if failed {
                         std::thread::sleep(Duration::from_millis(25));
@@ -140,7 +169,17 @@ impl QueuedInput {
                     }
                     match event::poll(Duration::ZERO) {
                         Ok(true) => continue,
-                        _ => break,
+                        _ => {
+                            // Batch drained: deliver the trailing drag so
+                            // the selection lands on its final position
+                            // without waiting for the next batch.
+                            if let Some(drag) = pending_drag.take()
+                                && sender.blocking_send(drag).is_err()
+                            {
+                                return;
+                            }
+                            break;
+                        }
                     }
                 }
             }

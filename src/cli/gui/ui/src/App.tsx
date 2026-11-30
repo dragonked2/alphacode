@@ -678,7 +678,8 @@ export default function App() {
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'P') {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
         e.preventDefault();
         setCommandPaletteOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'p') {
@@ -696,8 +697,14 @@ export default function App() {
     return () => window.removeEventListener('keydown', handler);
   }, [setCommandPaletteOpen, setToolsCatalogOpen, toolsCatalogOpen, setActiveTab, activeTab]);
 
+  useEffect(() => {
+    bridge.setWorkflowRequested(workflowOpen || activeTab === 'swarm');
+  }, [workflowOpen, activeTab]);
+
   const handleNewChat = useCallback(
     (targetWorkspaceDir?: string) => {
+      setActiveTab('chat');
+      if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       userInteractedRef.current = true;
       setLoadingChatId(null);
       const explicitDir = targetWorkspaceDir?.trim() || undefined;
@@ -722,11 +729,14 @@ export default function App() {
       activeChatIdRef.current = '__companion__';
       bridge.newChat(dirToUse).catch(() => {});
     },
-    [createChat, workingDir, savedWorkspaces],
+    [createChat, workingDir, savedWorkspaces, setActiveTab, setSidebarOpen],
   );
 
   const handleSelectChat = useCallback(
     async (id: string) => {
+      setActiveTab('chat');
+      if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
+      if (id === activeChatIdRef.current) return;
       userInteractedRef.current = true;
       setIsStreaming(false);
       streamingMsgIdRef.current = null;
@@ -806,7 +816,7 @@ export default function App() {
         bridge.setActiveSessionId(id);
       }
     },
-    [chats, workingDir],
+    [chats, workingDir, setActiveTab, setSidebarOpen],
   );
 
   const handleSelectWorkspace = useCallback((wsPath: string) => {
@@ -1104,28 +1114,36 @@ export default function App() {
 
       <div className="flex flex-1 overflow-hidden relative">
         {sidebarOpen && (
-          <Sidebar
-            chats={chats}
-            activeChatId={activeChatId}
-            workingDir={workingDir}
-            savedWorkspaces={savedWorkspaces}
-            pinnedWorkspaces={pinnedWorkspaces}
-            collapsedWorkspaces={collapsedWorkspaces}
-            onToggleCollapseWorkspace={handleToggleCollapseWorkspace}
-            onPinWorkspace={handlePinWorkspace}
-            onRemoveWorkspace={handleRemoveWorkspace}
-            onSelectWorkspace={handleSelectWorkspace}
-            onSelectChat={handleSelectChat}
-            onNewChat={handleNewChat}
-            onDeleteChat={handleDeleteChat}
-            onRenameChat={handleRenameChat}
-            onPinChat={handlePinChat}
-            onSwitchWorkspace={handleSwitchWorkspace}
-            onBookmarkChat={handleBookmarkChat}
-          />
+          <>
+            <button
+              type="button"
+              className="ac-sidebar-backdrop"
+              aria-label={dir === 'rtl' ? 'إغلاق الشريط الجانبي' : 'Close sidebar'}
+              onClick={() => setSidebarOpen(false)}
+            />
+            <Sidebar
+              chats={chats}
+              activeChatId={activeChatId}
+              workingDir={workingDir}
+              savedWorkspaces={savedWorkspaces}
+              pinnedWorkspaces={pinnedWorkspaces}
+              collapsedWorkspaces={collapsedWorkspaces}
+              onToggleCollapseWorkspace={handleToggleCollapseWorkspace}
+              onPinWorkspace={handlePinWorkspace}
+              onRemoveWorkspace={handleRemoveWorkspace}
+              onSelectWorkspace={handleSelectWorkspace}
+              onSelectChat={handleSelectChat}
+              onNewChat={handleNewChat}
+              onDeleteChat={handleDeleteChat}
+              onRenameChat={handleRenameChat}
+              onPinChat={handlePinChat}
+              onSwitchWorkspace={handleSwitchWorkspace}
+              onBookmarkChat={handleBookmarkChat}
+            />
+          </>
         )}
 
-        <main className="flex flex-col flex-1 overflow-hidden relative">
+        <main className="flex flex-col flex-1 min-w-0 overflow-hidden relative">
           {activeTab === 'chat' && (
             <div className="flex flex-col flex-1 overflow-hidden">
               {chatError?.id === activeChatId && (
@@ -1193,6 +1211,7 @@ export default function App() {
               <SwarmVisualizer
                 className="h-full"
                 workflow={workflow}
+                connected={connectionStatus === 'connected'}
                 onPostMessage={text => handleSend(text, modelInfo.model, modelInfo.effort)}
                 onLaunchSwarm={task => handleSend(`/swarm ${task}`, modelInfo.model, modelInfo.effort)}
               />

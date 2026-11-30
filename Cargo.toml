@@ -1,6 +1,6 @@
 [package]
 name = "alphacode"
-version = "1.1.25"
+version = "1.1.26"
 rust-version = "1.94.1"
 authors = ["Ali Essam <tlbbeg313@gmail.com>"]
 description = "Terminal-native coding agent with multi-model orchestration, swarm coordination, and 40+ tools — built to make the smallest change that solves the problem."
@@ -63,7 +63,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 toml = "0.8"
 serde_yaml = "0.9"
 pulldown-cmark = "0.12"
-scraper = "0.22"
+scraper = "0.29"
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -174,7 +174,7 @@ azure_core = { version = "1", optional = true }
 qrcode = "0.14"
 
 # Local SQLite database for GUI state, workspaces, and chat metadata
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 httpdate = "1"
 azure_identity = { version = "1", default-features = false, features = ["tokio"], optional = true }
