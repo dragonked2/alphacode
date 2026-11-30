@@ -193,3 +193,30 @@ test('transcript errors reach the chat instead of looking like empty history', a
   });
   await assert.rejects(transcript, /Session storage unavailable/);
 });
+
+test('a status timeout removes the cached running worker until a fresh update', async t => {
+  const bridge = await loadBridge('workflow-timeout');
+  t.after(() => bridge.stopPolling());
+  const requests = [];
+  const workflow = [];
+  bridge.ws = {
+    readyState: WebSocket.OPEN,
+    send: wire => requests.push(JSON.parse(wire)),
+  };
+  bridge.onWorkflow(state => workflow.push(state));
+  bridge.setWorkflowRequested(true);
+  bridge.handleBackendResponse({
+    action: 'status',
+    request_id: requests[0].request_id,
+    workflow: { swarm: [{ session_id: 'worker-1', status: 'running' }] },
+  });
+  assert.equal(workflow.at(-1).agents[0].status, 'working');
+
+  bridge.pollStatus();
+  bridge.activeStatusRequest.deadline = 0;
+  bridge.pollStatus();
+  assert.equal(requests.length, 3);
+  assert.equal(workflow.at(-1).available, false);
+  assert.deepEqual(workflow.at(-1).agents, []);
+  assert.match(workflow.at(-1).detail, /timed out/);
+});

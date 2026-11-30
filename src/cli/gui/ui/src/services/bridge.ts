@@ -653,9 +653,15 @@ class BridgeService {
     }
   }
 
-  private resetWorkflow() {
+  private resetWorkflow(detail?: string) {
     this.workflowSnapshot = '';
-    this.workflowHandlers.forEach(h => h({ todos: [], agents: [], plan: '' }));
+    const state: WorkflowState = {
+      todos: [],
+      agents: [],
+      plan: '',
+      ...(detail ? { available: false, detail } : {}),
+    };
+    this.workflowHandlers.forEach(handler => handler(state));
   }
 
   setWorkflowRequested(requested: boolean) {
@@ -670,7 +676,12 @@ class BridgeService {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
     const now = Date.now();
-    if (this.activeStatusRequest && this.activeStatusRequest.deadline > now) return;
+    if (this.activeStatusRequest) {
+      if (this.activeStatusRequest.deadline > now) return;
+      if (this.workflowRequested) {
+        this.resetWorkflow('Live workflow updates timed out. Retrying the current chat.');
+      }
+    }
     const statusReqId = `status-${++this.statusSeq}`;
     this.activeStatusRequest = { id: statusReqId, deadline: now + 10000 };
     this.ws.send(
