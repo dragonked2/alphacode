@@ -105,7 +105,8 @@ export function HeaderBar({
   };
 
   const handleHeaderMouseDown = (e: React.MouseEvent) => {
-    const target = e.target as HTMLElement | null;
+    if (!nativeWindow || e.button !== 0) return;
+    const target = e.target as Element | null;
     if (
       target?.closest('button') ||
       target?.closest('input') ||
@@ -118,7 +119,8 @@ export function HeaderBar({
   };
 
   const handleHeaderDoubleClick = (e: React.MouseEvent) => {
-    const target = e.target as HTMLElement | null;
+    if (!nativeWindow || e.button !== 0) return;
+    const target = e.target as Element | null;
     if (
       target?.closest('button') ||
       target?.closest('input') ||
@@ -182,7 +184,7 @@ export function HeaderBar({
       {/* View Switcher Tabs */}
       <nav
         aria-label={isAr ? 'أدوات مساحة العمل' : 'Workspace views'}
-        className="ac-header-nav flex items-center gap-1 min-w-0 overflow-x-auto"
+        className="ac-header-nav flex items-center gap-1 min-w-0"
         style={{
           ...noDrag,
         } as CSSProperties}
@@ -195,15 +197,17 @@ export function HeaderBar({
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
               aria-current={isActive ? 'page' : undefined}
+              aria-label={tab.label}
+              title={tab.label}
               className={cn(
-                'flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors shrink-0 cursor-pointer',
+                'ac-view-tab flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer',
                 isActive
                   ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-semibold'
                   : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]',
               )}
             >
-              <Icon size={13} />
-              <span>{tab.label}</span>
+              <Icon size={15} aria-hidden="true" />
+              <span className="ac-view-tab-label">{tab.label}</span>
             </button>
           );
         })}
@@ -248,6 +252,8 @@ export function HeaderBar({
             color: workflowOpen ? 'var(--ac-gold)' : 'var(--ac-text-muted)',
           }}
           className="flex items-center gap-1.5 px-2 py-1 rounded-xl text-xs font-medium transition-all border shrink-0 cursor-pointer hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
+          aria-expanded={workflowOpen}
+          aria-controls={workflowOpen ? 'workflow-panel' : undefined}
           title={t('workflowPanel')}
         >
           <LayoutList size={14} />
@@ -280,6 +286,7 @@ export function HeaderBar({
               type="button"
               onClick={() => setSettingsOpen(true)}
               title={pillTooltip}
+              aria-label={pillLabel}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold min-w-0 ac-header-connection max-w-[165px] xl:max-w-[220px] shrink hover:brightness-110 transition cursor-pointer"
               style={{
                 background: statusConfig.pillBg,
@@ -299,7 +306,7 @@ export function HeaderBar({
                   }}
                 />
               )}
-              <span className="truncate">{pillLabel}</span>
+              <span className="ac-connection-label truncate">{pillLabel}</span>
             </button>
           );
         })()}
@@ -312,7 +319,7 @@ export function HeaderBar({
           {/* Prominent Light / Dark Theme Switcher Pill */}
           <button
             onClick={toggleTheme}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold border transition-all cursor-pointer hover:brightness-110"
+            className="ac-optional-header-control flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold border transition-all cursor-pointer hover:brightness-110"
             style={{
               background: 'var(--ac-bg-elevated)',
               borderColor: 'var(--ac-border)',
@@ -328,7 +335,7 @@ export function HeaderBar({
 
           <button
             onClick={() => setCommandPaletteOpen(true)}
-            className="p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
+            className="ac-optional-header-control p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
             title={`${t('commandPalette')} (Ctrl+Shift+P)`}
           >
             <Command size={15} />
@@ -336,7 +343,7 @@ export function HeaderBar({
 
           <button
             onClick={toggleLang}
-            className="p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
+            className="ac-optional-header-control p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
             title={t('langToggle')}
           >
             <Globe size={15} />

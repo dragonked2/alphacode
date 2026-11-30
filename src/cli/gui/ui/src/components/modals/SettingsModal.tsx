@@ -46,12 +46,14 @@ import { cn } from '../../utils/helpers';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 
 interface SettingsModalProps {
+  onSelectWorkspace: (path: string) => Promise<boolean>;
+  workspaceError: string;
   onClose: () => void;
   initialSection?: SettingsSection;
 }
 
-export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
-  const { lang, dir } = useTranslation();
+export function SettingsModal({ onClose, initialSection, onSelectWorkspace, workspaceError }: SettingsModalProps) {
+  const { lang, dir, setLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
   const { theme, toggleTheme, fontSize, setFontSize, settingsSection, setSettingsSection } = useApp();
@@ -60,8 +62,12 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   const setSection = (s: SettingsSection) => setSettingsSection(s);
 
   // Provider & Multi-Account Auth State
-  const [providers, setProviders] = useState<ProviderDescriptor[]>([]);
+  const [providers, setProviders] = useState<ProviderDescriptor[]>(() => bridge.getProviders());
   const [accounts, setAccounts] = useState<AccountDescriptor[]>([]);
+  const [providersStatus, setProvidersStatus] = useState<'loading' | 'ready' | 'error'>(
+    () => bridge.getProviders().length > 0 ? 'ready' : 'loading',
+  );
+  const [accountsStatus, setAccountsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selectedProviderId, setSelectedProviderId] = useState<string>('');
   const [authMethod, setAuthMethod] = useState<'api_key' | 'oauth' | 'local'>('api_key');
   const [apiKey, setApiKey] = useState('');
@@ -100,12 +106,19 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   const [customWorkspace, setCustomWorkspace] = useState('');
 
   const loadAccounts = useCallback(async () => {
+    setAccountsStatus('loading');
     try {
       const res = await bridge.listAccounts();
       setAccounts(Array.isArray(res.accounts) ? res.accounts : []);
+      setAccountsStatus('ready');
     } catch {
-      // Optional depending on provider configuration
+      setAccountsStatus('error');
     }
+  }, []);
+
+  const loadProviders = useCallback(async () => {
+    setProvidersStatus('loading');
+    setProvidersStatus(await bridge.fetchProviders() ? 'ready' : 'error');
   }, []);
 
   const loadConfig = useCallback(async () => {
@@ -143,17 +156,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   }, []);
 
   useEffect(() => {
-    bridge.fetchProviders();
-    bridge.fetchCapabilities();
-    loadAccounts();
-    loadConfig();
-
-    const offProviders = bridge.onProviders(list => {
-      setProviders(list);
-      if (list.length > 0 && !selectedProviderId) {
-        setSelectedProviderId(list[0].id);
-      }
-    });
+    const offProviders = bridge.onProviders(setProviders);
 
     const offConn = bridge.onProviderConnection(status => {
       setConnectionStatus(status);
@@ -178,27 +181,36 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
       offModel();
       offWorkingDir();
     };
-  }, [selectedProviderId, loadAccounts, loadConfig]);
+  }, [loadAccounts]);
 
   useEffect(() => {
     if (section === 'doctor') loadDiagnosticsAndUsage();
     if (section === 'memory') loadMemoryAndSchedule();
     if (section === 'config' || section === 'models') loadConfig();
-    if (section === 'providers') loadAccounts();
-  }, [section, loadDiagnosticsAndUsage, loadMemoryAndSchedule, loadConfig, loadAccounts]);
+    if (section !== 'providers') return;
+    const load = () => { loadProviders(); loadAccounts(); };
+    if (bridge.getStatus() === 'connected') load();
+    else {
+      setProvidersStatus('error');
+      setAccountsStatus('error');
+    }
+    return bridge.onStatus(status => { if (status === 'connected') load(); });
+  }, [section, loadDiagnosticsAndUsage, loadMemoryAndSchedule, loadConfig, loadAccounts, loadProviders]);
 
   const selectedProvider = providers.find(p => p.id === selectedProviderId) || providers[0];
 
+  const providerId = selectedProvider?.id;
+  const defaultAuthMethod = selectedProvider?.api_key ? 'api_key'
+    : selectedProvider?.oauth ? 'oauth' : 'local';
+  const defaultApiBase = selectedProvider?.local ? 'http://localhost:11434' : '';
+
   useEffect(() => {
-    if (selectedProvider) {
-      if (selectedProvider.api_key) setAuthMethod('api_key');
-      else if (selectedProvider.oauth) setAuthMethod('oauth');
-      else if (selectedProvider.local) setAuthMethod('local');
-      setApiKey('');
-      setApiBase(selectedProvider.local ? 'http://localhost:11434' : '');
-      setSetupValue('');
-    }
-  }, [selectedProviderId, selectedProvider]);
+    if (!providerId) return;
+    setAuthMethod(defaultAuthMethod);
+    setApiKey('');
+    setApiBase(defaultApiBase);
+    setSetupValue('');
+  }, [providerId, defaultAuthMethod, defaultApiBase]);
 
   const handleConnectProvider = useCallback(() => {
     if (!selectedProvider) return;
@@ -305,24 +317,27 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
     setIsSubmitting(false);
   }, []);
 
-  const handleApplyWorkspace = useCallback(() => {
-    if (!customWorkspace.trim()) return;
-    bridge.switchWorkspace(customWorkspace.trim());
-    setWorkspaceDir(customWorkspace.trim());
-    setCustomWorkspace('');
-  }, [customWorkspace]);
+  const [folderPickerError, setFolderPickerError] = useState('');
+  const [pickingFolder, setPickingFolder] = useState(false);
 
-  const handlePickNativeFolder = useCallback(async () => {
+  const handleApplyWorkspace = async () => {
+    if (!customWorkspace.trim()) return;
+    setFolderPickerError('');
+    if (await onSelectWorkspace(customWorkspace)) setCustomWorkspace('');
+  };
+
+  const handlePickNativeFolder = async () => {
+    setFolderPickerError('');
+    setPickingFolder(true);
     try {
       const picked = await bridge.pickFolder();
-      if (picked) {
-        bridge.switchWorkspace(picked);
-        setWorkspaceDir(picked);
-      }
-    } catch (err) {
-      console.warn('Native folder picker failed:', err);
+      if (picked) await onSelectWorkspace(picked);
+    } catch {
+      setFolderPickerError(isAr ? 'تعذر فتح نافذة المجلد. أدخل المسار أدناه.' : 'The folder picker could not open. Enter the path below.');
+    } finally {
+      setPickingFolder(false);
     }
-  }, []);
+  };
 
   const sections: { id: SettingsSection; labelEn: string; labelAr: string; icon: React.ReactNode }[] = [
     { id: 'providers', labelEn: 'Providers & Accounts', labelAr: 'المزودات والحسابات', icon: <Key size={15} /> },
@@ -348,7 +363,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6"
-      style={{ background: 'rgba(0,0,0,0.7)', backdropFilter: 'blur(6px)' }}
+      style={{ background: 'rgba(0,0,0,0.55)' }}
       dir={dir}
       onClick={e => e.target === e.currentTarget && onClose()}
     >
@@ -362,7 +377,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
         style={{
           background: 'var(--ac-bg-window)',
           borderColor: 'var(--ac-border)',
-          boxShadow: '0 25px 60px rgba(0,0,0,0.7), 0 0 40px rgba(241, 200, 106, 0.08)',
+          boxShadow: '0 20px 60px var(--ac-shadow)',
         }}
       >
         {/* Header */}
@@ -374,34 +389,31 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
             <div className="w-8 h-8 rounded-xl bg-[var(--ac-gold-soft)] border border-[rgba(241,200,106,0.25)] flex items-center justify-center">
               <Sparkles size={16} style={{ color: 'var(--ac-gold)' }} />
             </div>
-            <div>
-              <h2 className="text-base font-bold tracking-wide" style={{ color: 'var(--ac-text)' }}>
-                {isAr ? 'مركز إعدادات وتشخيص AlphaCode' : 'AlphaCode Settings, CLI & Workbench Console'}
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-[var(--ac-text)]">
+                {isAr ? 'الإعدادات' : 'Settings'}
               </h2>
-              <p className="text-xs text-zinc-400">
-                {configState.config_path ? (
-                  <span className="font-mono">{configState.config_path}</span>
-                ) : (
-                  isAr
-                    ? 'إدارة المزودات، الحسابات، أدوار الوكلاء، التشكيل العربي، التشخيص، والاستهلاك الحقيقي'
-                    : 'Providers, multi-account auth, agent role mapping, Arabic shaping, diagnostics & real usage'
-                )}
-              </p>
+              {configState.config_path && (
+                <p className="truncate font-mono text-xs text-[var(--ac-text-muted)]" title={configState.config_path}>
+                  {configState.config_path}
+                </p>
+              )}
             </div>
           </div>
           <button
             onClick={onClose}
             aria-label={lang === 'ar' ? 'إغلاق' : 'Close'}
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-zinc-100 hover:bg-white/10 transition-colors cursor-pointer"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
           >
             <X size={16} />
           </button>
         </div>
 
         {/* Body */}
-        <div className="flex flex-1 overflow-hidden">
+        <div className="ac-settings-body flex min-h-0 flex-1 overflow-hidden">
           <nav
-            className="w-56 shrink-0 py-3 px-2 space-y-1 border-r overflow-y-auto"
+            aria-label={isAr ? 'أقسام الإعدادات' : 'Settings sections'}
+            className="ac-settings-nav w-52 shrink-0 py-3 px-2 border-e overflow-y-auto"
             style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-sidebar)' }}
           >
             {sections.map(s => {
@@ -410,11 +422,12 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                 <button
                   key={s.id}
                   onClick={() => setSection(s.id)}
+                  aria-current={active ? 'page' : undefined}
                   className={cn(
                     'w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all text-start cursor-pointer',
                     active
                       ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)] shadow-sm'
-                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5 border border-transparent',
+                      : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control)] border border-transparent',
                   )}
                 >
                   <span style={{ color: active ? 'var(--ac-gold)' : 'inherit' }}>{s.icon}</span>
@@ -425,22 +438,22 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
           </nav>
 
           {/* Section Content */}
-          <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-[var(--ac-bg-canvas)]">
+          <div className="min-w-0 flex-1 overflow-auto p-4 sm:p-6 space-y-6 bg-[var(--ac-bg-canvas)]">
             {/* ── Section: Providers & Multi-Account Auth ── */}
             {section === 'providers' && (
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-bold text-zinc-100">
+                    <h3 className="text-sm font-bold text-[var(--ac-text)]">
                       {isAr ? 'مزودات الذكاء الاصطناعي والحسابات' : 'AI Providers & Multi-Account Auth'}
                     </h3>
-                    <p className="text-xs text-zinc-400 mt-0.5">
+                    <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
                       {isAr ? 'ربط المزودات وتبديل الحسابات المسجلة' : 'Configure API keys, OAuth, local endpoints, and switch active accounts'}
                     </p>
                   </div>
                   <button
-                    onClick={() => { bridge.fetchProviders(); loadAccounts(); }}
-                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/10 transition-colors cursor-pointer"
+                    onClick={() => { loadProviders(); loadAccounts(); }}
+                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
                   >
                     <RefreshCw size={13} />
                     <span>{isAr ? 'تحديث' : 'Refresh'}</span>
@@ -449,16 +462,25 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                 <div className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-bold text-zinc-200">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[var(--ac-text)]">
                       <UserCheck size={14} className="text-[var(--ac-gold)]" />
                       <span>{isAr ? 'حسابات OAuth المتصلة حالياً' : 'Signed-In OAuth Accounts'}</span>
                     </div>
-                    <span className="text-[11px] font-mono text-zinc-400">
+                    <span className="text-[11px] font-mono text-[var(--ac-text-muted)]">
                       {accounts.length} {isAr ? 'حساب' : accounts.length === 1 ? 'account' : 'accounts'}
                     </span>
                   </div>
-                  {accounts.length === 0 ? (
-                    <div className="text-xs text-zinc-400 py-1">
+                  {accountsStatus === 'loading' && accounts.length === 0 ? (
+                    <p className="px-4 py-3 text-sm text-[var(--ac-text-muted)]" role="status">
+                      {isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}
+                    </p>
+                  ) : accountsStatus === 'error' ? (
+                    <div className="ac-inline-error">
+                      <span role="alert">{isAr ? 'تعذر تحميل الحسابات' : 'Could not load accounts.'}</span>
+                      <button type="button" onClick={loadAccounts}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
+                    </div>
+                  ) : accounts.length === 0 ? (
+                    <div className="text-xs text-[var(--ac-text-muted)] py-1">
                       {isAr
                         ? 'لا توجد حسابات OAuth مسجلة حالياً. اختر أي مزود بالأسفل وسجل الدخول بالمتصفح ليظهر إيميلك وحالته هنا.'
                         : 'No OAuth accounts signed in yet. Select a provider below to connect and see your exact email/account here.'}
@@ -486,13 +508,13 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                             className={cn(
                               'flex items-center justify-between p-2.5 rounded-lg border text-xs gap-2',
                               acc.active
-                                ? 'bg-[var(--ac-gold-soft)] border-[var(--ac-gold)]/50 text-zinc-100'
-                                : 'bg-[var(--ac-bg-canvas)] border-white/5 text-zinc-300',
+                                ? 'bg-[var(--ac-gold-soft)] border-[var(--ac-gold)]/50 text-[var(--ac-text)]'
+                                : 'bg-[var(--ac-bg-canvas)] border-[var(--ac-border-subtle)] text-[var(--ac-text)]',
                             )}
                           >
                             <div className="min-w-0">
                               <div className="font-semibold truncate">{primaryIdentity}</div>
-                              <div className="text-[10px] font-mono text-zinc-400 truncate mt-0.5">
+                              <div className="text-[10px] font-mono text-[var(--ac-text-muted)] truncate mt-0.5">
                                 {subMeta}
                               </div>
                             </div>
@@ -510,12 +532,12 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                                 <button
                                   type="button"
                                   onClick={() => handleSwitchAccount(acc)}
-                                  className="px-2 py-1 rounded-md text-[11px] font-semibold bg-white/5 hover:bg-white/15 text-[var(--ac-gold)] cursor-pointer"
+                                  className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[var(--ac-control)] hover:bg-white/15 text-[var(--ac-gold)] cursor-pointer"
                                 >
                                   {isAr ? 'تبديل' : 'Switch'}
                                 </button>
                               ) : (
-                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/5 text-zinc-400 border border-white/10">
+                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
                                   {isAr ? 'محفوظ' : 'Saved'}
                                 </span>
                               )}
@@ -541,7 +563,18 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-48 overflow-y-auto pr-1">
+                {providersStatus === 'loading' && providers.length === 0 && (
+                  <p role="status" className="text-sm text-[var(--ac-text-muted)]">
+                    {isAr ? 'جاري تحميل المزودات…' : 'Loading providers…'}
+                  </p>
+                )}
+                {providersStatus === 'error' && (
+                  <div className="ac-inline-error">
+                    <span role="alert">{isAr ? 'تعذر تحميل المزودات' : 'Could not refresh providers.'}</span>
+                    <button type="button" onClick={loadProviders}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pe-1">
                   {providers.map(p => {
                     const isSelected = selectedProvider?.id === p.id;
                     return (
@@ -556,8 +589,8 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                         )}
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="font-semibold text-xs text-zinc-200 truncate">{p.name}</div>
-                          <div className="text-[11px] text-zinc-400 truncate mt-0.5">
+                          <div className="font-semibold text-xs text-[var(--ac-text)] truncate">{p.name}</div>
+                          <div className="text-[11px] text-[var(--ac-text-muted)] truncate mt-0.5">
                             {p.account ? `${p.account} · ${p.detail}` : p.detail}
                           </div>
                         </div>
@@ -570,7 +603,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                             <span className="truncate">{p.account || (isAr ? 'مفعل' : 'Configured')}</span>
                           </div>
                         ) : (
-                          <div className="text-[11px] font-medium text-zinc-500 shrink-0">
+                          <div className="text-[11px] font-medium text-[var(--ac-text-dim)] shrink-0">
                             {isAr ? 'غير مفعل' : 'Not setup'}
                           </div>
                         )}
@@ -581,10 +614,10 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                 {selectedProvider && (
                   <div className="p-4 rounded-xl border space-y-4" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
-                    <div className="flex items-center justify-between border-b pb-3 border-white/5">
+                    <div className="flex items-center justify-between border-b pb-3 border-[var(--ac-border-subtle)]">
                       <div className="flex items-center gap-2">
                         <Key size={15} style={{ color: 'var(--ac-gold)' }} />
-                        <span className="font-bold text-xs text-zinc-100">{selectedProvider.name}</span>
+                        <span className="font-bold text-xs text-[var(--ac-text)]">{selectedProvider.name}</span>
                       </div>
                       <div className="flex items-center gap-1 text-xs">
                         {selectedProvider.api_key && (
@@ -592,7 +625,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                             onClick={() => setAuthMethod('api_key')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'api_key' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-zinc-400 hover:text-zinc-200',
+                              authMethod === 'api_key' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             API Key
@@ -603,7 +636,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                             onClick={() => setAuthMethod('oauth')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'oauth' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-zinc-400 hover:text-zinc-200',
+                              authMethod === 'oauth' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             OAuth / Browser
@@ -614,7 +647,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                             onClick={() => setAuthMethod('local')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'local' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-zinc-400 hover:text-zinc-200',
+                              authMethod === 'local' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             Local Endpoint
@@ -625,7 +658,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                     {authMethod === 'api_key' && (
                       <div>
-                        <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                        <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                           {isAr ? 'مفتاح الـ API' : 'API Key'}
                         </label>
                         <div className="relative">
@@ -640,7 +673,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                           <button
                             type="button"
                             onClick={() => setShowApiKey(!showApiKey)}
-                            className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200"
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
                           >
                             {showApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
                           </button>
@@ -657,7 +690,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                             <span className="font-mono text-white">{selectedProvider.account}</span>
                           </div>
                         )}
-                        <p className="text-[11px] text-zinc-400">
+                        <p className="text-[11px] text-[var(--ac-text-muted)]">
                           {isAr ? 'سيفتح المحرك تدفق المصادقة الرسمي في المتصفح.' : 'Clicking Connect initiates the OAuth authorization flow.'}
                         </p>
                       </div>
@@ -665,7 +698,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                     {(selectedProvider.endpoint || authMethod === 'local') && (
                       <div>
-                        <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                        <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                           {isAr ? 'نقطة النهاية' : 'API Endpoint URL'}
                         </label>
                         <input
@@ -681,7 +714,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                     {selectedProvider.setup_label && (
                       <div>
-                        <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                        <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                           {selectedProvider.setup_label}
                         </label>
                         <input
@@ -704,7 +737,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                             connectionStatus.detail || '',
                           ));
                       return (
-                        <div className="p-3 rounded-xl border border-white/10 bg-black/20 text-xs space-y-2">
+                        <div className="p-3 rounded-xl border border-[var(--ac-border)] bg-black/20 text-xs space-y-2">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-semibold capitalize">{connectionStatus.phase}</span>
                             <div className="flex items-center gap-2">
@@ -712,20 +745,20 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                                 <button
                                   type="button"
                                   onClick={() => window.open(authUrl, '_blank', 'noopener')}
-                                  className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 text-[11px] text-[var(--ac-gold)] cursor-pointer"
+                                  className="px-2 py-0.5 rounded bg-[var(--ac-control-hover)] hover:bg-white/15 text-[11px] text-[var(--ac-gold)] cursor-pointer"
                                 >
                                   {isAr ? 'فتح رابط الدخول' : 'Open Login URL'}
                                 </button>
                               )}
                               {connectionStatus.phase === 'connecting' && (
-                                <button onClick={handleCancelProvider} className="text-xs text-zinc-400 hover:text-zinc-200 underline cursor-pointer">
+                                <button onClick={handleCancelProvider} className="text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] underline cursor-pointer">
                                   {isAr ? 'إلغاء' : 'Cancel'}
                                 </button>
                               )}
                             </div>
                           </div>
                           {connectionStatus.detail && (
-                            <div className="text-[11px] font-mono text-zinc-300 whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
+                            <div className="text-[11px] font-mono text-[var(--ac-text)] whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
                               {connectionStatus.detail}
                             </div>
                           )}
@@ -737,7 +770,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                                 onChange={e => setInteractiveInput(e.target.value)}
                                 onKeyDown={e => e.key === 'Enter' && handleSendInteractiveInput()}
                                 placeholder={isAr ? 'أدخل الرمز أو رابط الاستجابة…' : 'Paste callback URL or verification code...'}
-                                className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-black/40 border border-purple-500/30 text-zinc-100 outline-none"
+                                className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-[var(--ac-bg-code)] border border-purple-500/30 text-[var(--ac-text)] outline-none"
                               />
                               <button onClick={handleSendInteractiveInput} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 text-white cursor-pointer">
                                 <Send size={13} />
@@ -785,10 +818,10 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-bold text-zinc-100">
+                    <h3 className="text-sm font-bold text-[var(--ac-text)]">
                       {isAr ? 'النموذج النشط وتعيين نماذج أدوار الوكلاء (/agents)' : 'Active Model & Agent Role Mapping (/agents)'}
                     </h3>
-                    <p className="text-xs text-zinc-400 mt-0.5">
+                    <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
                       {isAr ? 'اختر النموذج الأساسي ومستوى التفكير ونماذج الأدوار المتخصصة' : 'Configure primary model, reasoning effort, and per-role models'}
                     </p>
                   </div>
@@ -801,7 +834,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                 <div className="p-4 rounded-xl border space-y-4" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
                   <div>
-                    <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                    <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                       {isAr ? 'النموذج الحالي' : 'Current Model'}
                     </label>
                     <select
@@ -821,7 +854,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-zinc-400 mb-2 uppercase tracking-wider">
+                    <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-2 uppercase tracking-wider">
                       {isAr ? 'مستوى التفكير (Effort)' : 'Reasoning Effort'}
                     </label>
                     <div className="grid grid-cols-4 gap-2">
@@ -835,7 +868,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                               'py-2 px-3 rounded-xl text-xs font-bold capitalize transition-all border text-center cursor-pointer',
                               active
                                 ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border-[var(--ac-gold)]'
-                                : 'bg-[var(--ac-bg-canvas)] text-zinc-400 border-[var(--ac-border)] hover:border-zinc-600',
+                                : 'bg-[var(--ac-bg-canvas)] text-[var(--ac-text-muted)] border-[var(--ac-border)] hover:border-zinc-600',
                             )}
                           >
                             {eff}
@@ -848,7 +881,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                 {/* /agents Role Model Mapping */}
                 <div className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
-                  <div className="flex items-center gap-2 text-xs font-bold text-zinc-100">
+                  <div className="flex items-center gap-2 text-xs font-bold text-[var(--ac-text)]">
                     <Users size={14} className="text-[var(--ac-gold)]" />
                     <span>{isAr ? 'نماذج أدوار الوكلاء (/agents)' : 'Agent Role Model Mapping (/agents)'}</span>
                   </div>
@@ -856,7 +889,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   <div className="space-y-2.5">
                     {agentRoleFields.map(role => (
                       <div key={role.key} className="flex items-center justify-between gap-3">
-                        <span className="text-xs font-mono text-zinc-300 w-48 truncate">{role.label}</span>
+                        <span className="text-xs font-mono text-[var(--ac-text)] w-48 truncate">{role.label}</span>
                         <select
                           value={role.value}
                           disabled={configSaving}
@@ -873,9 +906,9 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                     ))}
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-white/5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--ac-border-subtle)]">
                     <label className="flex items-center justify-between px-3 py-2 rounded-lg border cursor-pointer text-xs" style={{ background: 'var(--ac-bg-canvas)', borderColor: 'var(--ac-border)' }}>
-                      <span className="text-zinc-300">Auto-Review</span>
+                      <span className="text-[var(--ac-text)]">Auto-Review</span>
                       <input
                         type="checkbox"
                         checked={Boolean(agentsCfg.autoreview_enabled)}
@@ -884,7 +917,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       />
                     </label>
                     <label className="flex items-center justify-between px-3 py-2 rounded-lg border cursor-pointer text-xs" style={{ background: 'var(--ac-bg-canvas)', borderColor: 'var(--ac-border)' }}>
-                      <span className="text-zinc-300">Auto-Judge</span>
+                      <span className="text-[var(--ac-text)]">Auto-Judge</span>
                       <input
                         type="checkbox"
                         checked={Boolean(agentsCfg.autojudge_enabled)}
@@ -902,10 +935,10 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
               <div className="space-y-5">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-bold text-zinc-100">
+                    <h3 className="text-sm font-bold text-[var(--ac-text)]">
                       {isAr ? 'إعدادات المحرك وتشكيل العربية (/config)' : 'Engine Configuration & Arabic Shaping (/config)'}
                     </h3>
-                    <p className="text-xs text-zinc-400 mt-0.5">
+                    <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
                       {isAr ? 'حفظ التفضيلات مباشرة في ملف إعدادات AlphaCode' : 'Inspect and persist live CLI/Engine preferences'}
                     </p>
                   </div>
@@ -920,11 +953,11 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   {/* Arabic Shaping Mode */}
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
-                      <label className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
+                      <label className="text-xs font-semibold text-[var(--ac-text-muted)] uppercase tracking-wider">
                         {isAr ? 'وضع تشكيل الحروف العربية في الطرفية' : 'Arabic Terminal Shaping Mode'}
                       </label>
                       {typeof displayCfg.native_shaping_supported === 'boolean' && (
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/5 text-zinc-300">
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text)]">
                           Native shaping: {displayCfg.native_shaping_supported ? 'Supported' : 'Fallback'}
                         </span>
                       )}
@@ -946,7 +979,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   {/* Output Alignment */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                      <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                         {isAr ? 'محاذاة النص (Alignment)' : 'Text Alignment'}
                       </label>
                       <select
@@ -963,7 +996,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                      <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                         {isAr ? 'وضع الفروقات (Diff Mode)' : 'Diff Display Mode'}
                       </label>
                       <select
@@ -982,7 +1015,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   {/* Transport & Fast Mode */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                      <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                         {isAr ? 'بروتوكول النقل (Transport)' : 'Transport'}
                       </label>
                       <select
@@ -1003,7 +1036,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                         className="flex items-center justify-between w-full px-3.5 py-2 rounded-xl border cursor-pointer"
                         style={{ background: 'var(--ac-bg-canvas)', borderColor: 'var(--ac-border)' }}
                       >
-                        <span className="text-xs font-semibold text-zinc-200">
+                        <span className="text-xs font-semibold text-[var(--ac-text)]">
                           {isAr ? 'الوضع السريع (Fast Mode)' : 'Fast Mode'}
                         </span>
                         <input
@@ -1017,9 +1050,9 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   </div>
 
                   {/* Display Toggles */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-white/5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[var(--ac-border-subtle)]">
                     <label className="flex items-center justify-between px-3 py-2 rounded-lg border cursor-pointer text-xs" style={{ background: 'var(--ac-bg-canvas)', borderColor: 'var(--ac-border)' }}>
-                      <span className="text-zinc-300">Show Tool Call Details</span>
+                      <span className="text-[var(--ac-text)]">Show Tool Call Details</span>
                       <input
                         type="checkbox"
                         checked={Boolean(displayCfg.tool_call_details ?? true)}
@@ -1028,7 +1061,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       />
                     </label>
                     <label className="flex items-center justify-between px-3 py-2 rounded-lg border cursor-pointer text-xs" style={{ background: 'var(--ac-bg-canvas)', borderColor: 'var(--ac-border)' }}>
-                      <span className="text-zinc-300">Account Failover</span>
+                      <span className="text-[var(--ac-text)]">Account Failover</span>
                       <input
                         type="checkbox"
                         checked={Boolean(providerCfg.same_provider_account_failover)}
@@ -1046,17 +1079,17 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
               <div className="space-y-5">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-bold text-zinc-100">
+                    <h3 className="text-sm font-bold text-[var(--ac-text)]">
                       {isAr ? 'تشخيص النظام والاستهلاك الحقيقي (/doctor & /usage)' : 'Doctor Diagnostics & Real Usage (/doctor, /usage, /info)'}
                     </h3>
-                    <p className="text-xs text-zinc-400 mt-0.5">
+                    <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
                       {isAr ? 'فحص البيئة والأدوات وسجل التكلفة والرموز الفعلي' : 'Real environment diagnostics, recon binary status, and token/cost ledger'}
                     </p>
                   </div>
                   <button
                     onClick={loadDiagnosticsAndUsage}
                     disabled={loadingDiag}
-                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-zinc-300 bg-white/5 hover:bg-white/10 cursor-pointer"
+                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text)] bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
                     <RefreshCw size={13} className={cn(loadingDiag && 'animate-spin text-[var(--ac-gold)]')} />
                     <span>{isAr ? 'إعادة الفحص' : 'Run Check'}</span>
@@ -1073,28 +1106,28 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   {usageData ? (
                     <div className="space-y-3">
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
-                          <div className="text-[10px] text-zinc-500">SESSION TOKENS</div>
-                          <div className="text-sm font-bold text-zinc-100 mt-0.5">
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)]">
+                          <div className="text-[10px] text-[var(--ac-text-dim)]">SESSION TOKENS</div>
+                          <div className="text-sm font-bold text-[var(--ac-text)] mt-0.5">
                             {usageData.session.total_tokens.toLocaleString()}
                           </div>
                         </div>
-                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
-                          <div className="text-[10px] text-zinc-500">SESSION COST</div>
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)]">
+                          <div className="text-[10px] text-[var(--ac-text-dim)]">SESSION COST</div>
                           <div className="text-sm font-bold text-emerald-400 mt-0.5">
                             {typeof usageData.session.estimated_cost_usd === 'number'
                               ? `$${usageData.session.estimated_cost_usd.toFixed(4)}`
                               : '—'}
                           </div>
                         </div>
-                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
-                          <div className="text-[10px] text-zinc-500">LIFETIME TOKENS</div>
-                          <div className="text-sm font-bold text-zinc-100 mt-0.5">
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)]">
+                          <div className="text-[10px] text-[var(--ac-text-dim)]">LIFETIME TOKENS</div>
+                          <div className="text-sm font-bold text-[var(--ac-text)] mt-0.5">
                             {usageData.lifetime.total_tokens.toLocaleString()}
                           </div>
                         </div>
-                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5">
-                          <div className="text-[10px] text-zinc-500">LIFETIME COST</div>
+                        <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)]">
+                          <div className="text-[10px] text-[var(--ac-text-dim)]">LIFETIME COST</div>
                           <div className="text-sm font-bold text-emerald-400 mt-0.5">
                             {typeof usageData.lifetime.estimated_cost_usd === 'number'
                               ? `$${usageData.lifetime.estimated_cost_usd.toFixed(4)}`
@@ -1106,9 +1139,9 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       {usageData.providers.length > 0 && (
                         <div className="space-y-2">
                           {usageData.providers.map((p, idx) => (
-                            <div key={idx} className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs space-y-1.5">
+                            <div key={idx} className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs space-y-1.5">
                               <div className="flex items-center justify-between font-semibold">
-                                <span className="text-zinc-200">{p.provider_name}</span>
+                                <span className="text-[var(--ac-text)]">{p.provider_name}</span>
                                 {p.hard_limit_reached && (
                                   <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">Limit Reached</span>
                                 )}
@@ -1116,11 +1149,11 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                               {p.error && <div className="text-[11px] text-rose-400">{p.error}</div>}
                               {p.limits.map((lim, li) => (
                                 <div key={li} className="space-y-1">
-                                  <div className="flex justify-between text-[11px] font-mono text-zinc-400">
+                                  <div className="flex justify-between text-[11px] font-mono text-[var(--ac-text-muted)]">
                                     <span>{lim.name}</span>
                                     <span>{lim.usage_percent.toFixed(1)}%</span>
                                   </div>
-                                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                                  <div className="w-full h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden">
                                     <div
                                       className="h-full bg-[#F1C86A]"
                                       style={{ width: `${Math.min(100, Math.max(0, lim.usage_percent))}%` }}
@@ -1134,7 +1167,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       )}
                     </div>
                   ) : (
-                    <div className="text-xs text-zinc-500 font-mono">
+                    <div className="text-xs text-[var(--ac-text-dim)] font-mono">
                       {loadingDiag ? 'Loading usage…' : 'No usage data returned yet.'}
                     </div>
                   )}
@@ -1148,7 +1181,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       <span>{isAr ? 'نتائج فحص /doctor' : 'Doctor Checks & Recon Binaries'}</span>
                     </div>
                     {doctorData?.version && (
-                      <span className="text-[11px] font-mono text-zinc-400">{doctorData.version}</span>
+                      <span className="text-[11px] font-mono text-[var(--ac-text-muted)]">{doctorData.version}</span>
                     )}
                   </div>
 
@@ -1156,10 +1189,10 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                     <div className="space-y-3">
                       <div className="space-y-1.5">
                         {doctorData.checks.map((c, idx) => (
-                          <div key={idx} className="flex items-start justify-between gap-3 p-2 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs">
-                            <span className="font-semibold text-zinc-200">{c.label}</span>
+                          <div key={idx} className="flex items-start justify-between gap-3 p-2 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs">
+                            <span className="font-semibold text-[var(--ac-text)]">{c.label}</span>
                             <div className="flex items-center gap-2 text-right">
-                              <span className="font-mono text-zinc-400 text-[11px]">{c.detail}</span>
+                              <span className="font-mono text-[var(--ac-text-muted)] text-[11px]">{c.detail}</span>
                               <span
                                 className={cn(
                                   'px-1.5 py-0.5 rounded text-[10px] font-mono uppercase font-bold',
@@ -1185,7 +1218,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                               'p-2 rounded-lg border text-[11px] font-mono',
                               rt.present
                                 ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
-                                : 'bg-zinc-900 border-white/5 text-zinc-500',
+                                : 'bg-zinc-900 border-[var(--ac-border-subtle)] text-[var(--ac-text-dim)]',
                             )}
                             title={rt.path || rt.install_hint}
                           >
@@ -1199,7 +1232,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       </div>
                     </div>
                   ) : (
-                    <div className="text-xs text-zinc-500 font-mono">
+                    <div className="text-xs text-[var(--ac-text-dim)] font-mono">
                       {loadingDiag ? 'Running diagnostics…' : 'No doctor output returned yet.'}
                     </div>
                   )}
@@ -1212,17 +1245,17 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
               <div className="space-y-5">
                 <div className="flex items-center justify-between">
                   <div>
-                    <h3 className="text-sm font-bold text-zinc-100">
+                    <h3 className="text-sm font-bold text-[var(--ac-text)]">
                       {isAr ? 'ذاكرة المشروع والمهام المجدولة (/memory & /schedule)' : 'Project Memory Store & Scheduled Jobs'}
                     </h3>
-                    <p className="text-xs text-zinc-400 mt-0.5">
+                    <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
                       {isAr ? 'عرض وحفظ وحذف ذكريات المشروع ومتابعة المهام المجدولة' : 'Inspect, add, and remove persistent memories and scheduled jobs'}
                     </p>
                   </div>
                   <button
                     onClick={loadMemoryAndSchedule}
                     disabled={loadingMem}
-                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-zinc-300 bg-white/5 hover:bg-white/10 cursor-pointer"
+                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text)] bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
                     <RefreshCw size={13} className={cn(loadingMem && 'animate-spin text-[var(--ac-gold)]')} />
                     <span>{isAr ? 'تحديث' : 'Refresh'}</span>
@@ -1281,24 +1314,24 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
 
                   <div className="space-y-2 max-h-48 overflow-y-auto pt-1">
                     {memories.length === 0 ? (
-                      <p className="text-xs text-zinc-500 italic">{isAr ? 'لا توجد ذكريات محفوظة.' : 'No memory entries stored.'}</p>
+                      <p className="text-xs text-[var(--ac-text-dim)] italic">{isAr ? 'لا توجد ذكريات محفوظة.' : 'No memory entries stored.'}</p>
                     ) : (
                       memories.map(m => (
-                        <div key={m.id} className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs">
+                        <div key={m.id} className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs">
                           <div className="min-w-0">
                             <div className="flex items-center gap-2">
                               <span className="font-mono font-bold text-[#F1C86A]">{m.category}</span>
                               {m.tags?.map(tag => (
-                                <span key={tag} className="text-[10px] px-1.5 py-0.2 rounded bg-white/5 text-zinc-400 font-mono">
+                                <span key={tag} className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] font-mono">
                                   #{tag}
                                 </span>
                               ))}
                             </div>
-                            <div className="text-zinc-300 mt-1 break-words">{m.content}</div>
+                            <div className="text-[var(--ac-text)] mt-1 break-words">{m.content}</div>
                           </div>
                           <button
                             onClick={() => handleDeleteMemory(m.id)}
-                            className="p-1 rounded text-zinc-500 hover:text-rose-400 cursor-pointer shrink-0"
+                            className="p-1 rounded text-[var(--ac-text-dim)] hover:text-rose-400 cursor-pointer shrink-0"
                             title={isAr ? 'حذف' : 'Delete'}
                           >
                             <Trash2 size={13} />
@@ -1317,14 +1350,14 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       <span>{isAr ? 'المهام المجدولة (/schedule)' : 'Scheduled Jobs & Timers (/schedule)'}</span>
                     </div>
                     {scheduleData?.state && (
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/5 text-zinc-300">
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text)]">
                         {scheduleData.state}
                       </span>
                     )}
                   </div>
 
                   {!scheduleData || scheduleData.items.length === 0 ? (
-                    <p className="text-xs text-zinc-500 italic">
+                    <p className="text-xs text-[var(--ac-text-dim)] italic">
                       {loadingMem ? 'Loading schedules…' : 'No active scheduled jobs.'}
                     </p>
                   ) : (
@@ -1333,22 +1366,22 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                         const jobId = String(item.id || idx);
                         const paused = Boolean(item.paused);
                         return (
-                          <div key={jobId} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-white/5 text-xs">
+                          <div key={jobId} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs">
                             <div className="min-w-0 font-mono">
-                              <div className="text-zinc-200 font-semibold truncate">{String(item.prompt || item.name || jobId)}</div>
-                              <div className="text-[10px] text-zinc-400">{String(item.cron || item.schedule || '')}</div>
+                              <div className="text-[var(--ac-text)] font-semibold truncate">{String(item.prompt || item.name || jobId)}</div>
+                              <div className="text-[10px] text-[var(--ac-text-muted)]">{String(item.cron || item.schedule || '')}</div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 onClick={() => handleScheduleOp(paused ? 'resume' : 'pause', jobId)}
-                                className="p-1 rounded hover:bg-white/10 text-zinc-300"
+                                className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)]"
                                 title={paused ? 'Resume' : 'Pause'}
                               >
                                 {paused ? <Play size={12} /> : <Pause size={12} />}
                               </button>
                               <button
                                 onClick={() => handleScheduleOp('cancel', jobId)}
-                                className="p-1 rounded hover:bg-white/10 text-rose-400"
+                                className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-rose-400"
                                 title="Cancel"
                               >
                                 <Trash2 size={12} />
@@ -1367,30 +1400,33 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
             {section === 'workspace' && (
               <div className="space-y-6">
                 <div>
-                  <h3 className="text-sm font-bold text-zinc-100">
+                  <h3 className="text-sm font-bold text-[var(--ac-text)]">
                     {isAr ? 'بيئة العمل والمجلد النشط' : 'Workspace Directory'}
                   </h3>
-                  <p className="text-xs text-zinc-400 mt-0.5">
+                  <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
                     {isAr ? 'المسار الذي تعمل فيه أدوات الفحص والتعديل' : 'Target repository path used by tools and editor'}
                   </p>
                 </div>
 
                 <div className="p-4 rounded-xl border space-y-4" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
                   <div>
-                    <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                    <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                       {isAr ? 'مجلد العمل الحالي' : 'Active Working Directory'}
                     </label>
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
                         readOnly
-                        value={workspaceDir || 'Loading workspace...'}
-                        className="flex-1 px-3.5 py-2.5 rounded-xl text-xs font-mono outline-none text-zinc-300"
+                        aria-label={isAr ? 'مجلد العمل الحالي' : 'Active working directory'}
+                        value={workspaceDir}
+                        placeholder={isAr ? 'لم يتم اختيار مجلد' : 'No folder selected'}
+                        className="min-w-0 flex-1 px-3.5 py-2.5 rounded-xl text-xs font-mono outline-none text-[var(--ac-text)]"
                         style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)' }}
                       />
                       <button
                         onClick={handlePickNativeFolder}
-                        className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 hover:border-[var(--ac-gold)]/40 transition-all cursor-pointer shrink-0"
+                        disabled={pickingFolder}
+                        className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border)] hover:border-[var(--ac-gold)]/40 transition-all cursor-pointer shrink-0"
                       >
                         <FolderOpen size={14} className="text-[var(--ac-gold)]" />
                         <span>{isAr ? 'استعراض…' : 'Browse…'}</span>
@@ -1399,17 +1435,18 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-zinc-400 mb-1.5 uppercase tracking-wider">
+                    <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                       {isAr ? 'تبديل المسار يدوياً' : 'Switch to New Path'}
                     </label>
                     <div className="flex gap-2">
                       <input
                         type="text"
+                        aria-label={isAr ? 'مسار المجلد الجديد' : 'New workspace path'}
                         value={customWorkspace}
                         onChange={e => setCustomWorkspace(e.target.value)}
                         onKeyDown={e => e.key === 'Enter' && handleApplyWorkspace()}
                         placeholder="e.g. C:\Projects\repo"
-                        className="flex-1 px-3.5 py-2 rounded-xl text-xs font-mono outline-none"
+                        className="min-w-0 flex-1 px-3.5 py-2 rounded-xl text-xs font-mono outline-none"
                         style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
                       />
                       <button
@@ -1421,6 +1458,11 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                       </button>
                     </div>
                   </div>
+                  {(folderPickerError || workspaceError) && (
+                    <p role="alert" className="text-sm text-[var(--ac-danger)] break-words">
+                      {folderPickerError || workspaceError}
+                    </p>
+                  )}
                 </div>
               </div>
             )}
@@ -1429,15 +1471,15 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
             {section === 'appearance' && (
               <div className="space-y-6">
                 <div>
-                  <h3 className="text-sm font-bold text-zinc-100">{isAr ? 'المظهر وتنسيق العرض' : 'Appearance & Typography'}</h3>
-                  <p className="text-xs text-zinc-400 mt-0.5">
+                  <h3 className="text-sm font-bold text-[var(--ac-text)]">{isAr ? 'المظهر وتنسيق العرض' : 'Appearance & Typography'}</h3>
+                  <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
                     {isAr ? 'تخصيص السمة المرئية وحجم الخط' : 'Customize visual theme and editor font size'}
                   </p>
                 </div>
 
                 <div className="p-4 rounded-xl border space-y-5" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
                   <div>
-                    <label className="block text-xs font-semibold text-zinc-400 mb-2 uppercase tracking-wider">
+                    <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-2 uppercase tracking-wider">
                       {isAr ? 'سمة الواجهة' : 'Visual Theme'}
                     </label>
                     <div className="grid grid-cols-2 gap-3">
@@ -1447,15 +1489,16 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                           <button
                             key={th}
                             onClick={() => theme !== th && toggleTheme()}
+                            aria-pressed={active}
                             className={cn(
                               'flex items-center justify-center gap-2.5 py-3 rounded-xl text-xs font-bold transition-all border cursor-pointer',
                               active
                                 ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border-[var(--ac-gold)]'
-                                : 'bg-[var(--ac-bg-canvas)] text-zinc-400 border-[var(--ac-border)]',
+                                : 'bg-[var(--ac-bg-canvas)] text-[var(--ac-text-muted)] border-[var(--ac-border)]',
                             )}
                           >
                             {th === 'dark' ? <Moon size={15} /> : <Sun size={15} />}
-                            <span>{th === 'dark' ? (isAr ? 'الوضع الداكن' : 'Obsidian Dark') : (isAr ? 'الوضع الفاتح' : 'Modern Light')}</span>
+                            <span>{th === 'dark' ? (isAr ? 'الوضع الداكن' : 'Dark') : (isAr ? 'الوضع الفاتح' : 'Light')}</span>
                           </button>
                         );
                       })}
@@ -1463,16 +1506,27 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
                   </div>
 
                   <div>
+                    <label className="block text-xs font-semibold mb-2" htmlFor="settings-language">
+                      {isAr ? 'اللغة' : 'Interface language'}
+                    </label>
+                    <select id="settings-language" value={lang} onChange={event => setLang(event.target.value === 'ar' ? 'ar' : 'en')}
+                      className="rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-canvas)] p-2 text-sm">
+                      <option value="en" lang="en">English</option>
+                      <option value="ar" lang="ar">العربية</option>
+                    </select>
+                  </div>
+                  <div>
                     <div className="flex items-center justify-between mb-2">
-                      <label className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">
+                      <label className="text-xs font-semibold text-[var(--ac-text-muted)] uppercase tracking-wider">
                         {isAr ? 'حجم الخط' : 'UI & Code Font Size'}
                       </label>
                       <span className="text-xs font-mono font-bold text-[var(--ac-gold)]">{fontSize}px</span>
                     </div>
                     <input
+                      aria-label={isAr ? 'حجم الخط' : 'Font size'}
                       type="range"
-                      min={12}
-                      max={20}
+                      min={10}
+                      max={24}
                       step={1}
                       value={fontSize}
                       onChange={e => setFontSize(Number(e.target.value))}
@@ -1491,7 +1545,7 @@ export function SettingsModal({ onClose, initialSection }: SettingsModalProps) {
           className="flex items-center justify-between px-6 py-3 border-t shrink-0"
           style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-surface)' }}
         >
-          <div className="flex items-center gap-2 text-xs text-zinc-400">
+          <div className="flex items-center gap-2 text-xs text-[var(--ac-text-muted)]">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
             <span>
               {isAr

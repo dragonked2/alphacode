@@ -1,5 +1,4 @@
 import { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
-import type { PermissionRequestProps } from '../components/workbench';
 import { bridge } from '../services/bridge';
 
 export type Theme = 'dark' | 'light';
@@ -19,6 +18,7 @@ interface AppCtx {
   toggleTheme: () => void;
   sidebarOpen: boolean;
   setSidebarOpen: (v: boolean) => void;
+  restoreSidebarPreference: (v: boolean) => void;
   workflowOpen: boolean;
   setWorkflowOpen: (v: boolean) => void;
   commandPaletteOpen: boolean;
@@ -32,8 +32,6 @@ interface AppCtx {
   setToolsCatalogOpen: (v: boolean) => void;
   activeTab: MainViewTab;
   setActiveTab: (tab: MainViewTab) => void;
-  pendingPermission: PermissionRequestProps | null;
-  setPendingPermission: (req: PermissionRequestProps | null) => void;
   fontSize: number;
   setFontSize: (n: number) => void;
 }
@@ -64,14 +62,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return 'dark';
     }
   });
-  const [sidebarOpen, setSidebarOpenState] = useState(() => readBool(STORAGE_KEYS.sidebarOpen, true));
+  const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 740px)').matches);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(() => readBool(STORAGE_KEYS.sidebarOpen, true));
+  const [compactSidebarOpen, setCompactSidebarOpen] = useState(false);
+  const sidebarOpen = compact ? compactSidebarOpen : desktopSidebarOpen;
+
+  useEffect(() => {
+    const viewport = window.matchMedia('(max-width: 740px)');
+    const sync = () => {
+      setCompact(viewport.matches);
+      if (!viewport.matches) setCompactSidebarOpen(false);
+    };
+    viewport.addEventListener('change', sync);
+    return () => viewport.removeEventListener('change', sync);
+  }, []);
   const [workflowOpen, setWorkflowOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('providers');
   const [toolsCatalogOpen, setToolsCatalogOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<MainViewTab>('chat');
-  const [pendingPermission, setPendingPermission] = useState<PermissionRequestProps | null>(null);
   const [fontSize, setFontSizeState] = useState(() => {
     try {
       const n = Number(localStorage.getItem(STORAGE_KEYS.fontSize));
@@ -90,6 +100,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [theme]);
 
+  useEffect(() => {
+    document.documentElement.style.fontSize = String(fontSize / 14 * 100) + '%';
+  }, [fontSize]);
+
   const setTheme = useCallback((next: Theme) => {
     setThemeState(next);
     bridge.saveGuiState({ theme: next }).catch(() => {});
@@ -104,7 +118,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setSidebarOpen = useCallback((v: boolean) => {
-    setSidebarOpenState(v);
+    if (window.matchMedia('(max-width: 740px)').matches) {
+      setCompactSidebarOpen(v);
+      return;
+    }
+    setDesktopSidebarOpen(v);
     try {
       localStorage.setItem(STORAGE_KEYS.sidebarOpen, String(v));
     } catch {
@@ -137,6 +155,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         toggleTheme,
         sidebarOpen,
         setSidebarOpen,
+        restoreSidebarPreference: setDesktopSidebarOpen,
         workflowOpen,
         setWorkflowOpen,
         commandPaletteOpen,
@@ -150,8 +169,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setToolsCatalogOpen,
         activeTab,
         setActiveTab,
-        pendingPermission,
-        setPendingPermission,
         fontSize,
         setFontSize,
       }}

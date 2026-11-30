@@ -19,7 +19,7 @@ import {
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, isRTLText } from '../../utils/helpers';
-import { SlashCommandsMenu, SlashCommand } from '../workbench';
+import { SlashCommandsMenu, type SlashCommand } from '../workbench/SlashCommandsMenu';
 import { bridge, type ModelInfo } from '../../services/bridge';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
@@ -27,16 +27,20 @@ type Effort = (typeof EFFORTS)[number];
 
 interface ComposerProps {
   isStreaming: boolean;
+  isLoadingChat?: boolean;
   hasWorkspace: boolean;
+  showWorkspacePrompt?: boolean;
   activeWorkspacePath?: string;
-  onOpenWorkspace?: (path: string) => void;
+  onOpenWorkspace: (path: string) => Promise<boolean>;
   onSend: (content: string, model: string, effort: string) => void;
   onStop: () => void;
 }
 
 export function Composer({
   isStreaming,
+  isLoadingChat = false,
   hasWorkspace,
+  showWorkspacePrompt = true,
   activeWorkspacePath,
   onOpenWorkspace,
   onSend,
@@ -44,7 +48,7 @@ export function Composer({
 }: ComposerProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
-  const { setToolsCatalogOpen } = useApp();
+  const { setToolsCatalogOpen, openSettingsSection } = useApp();
 
   const [connection, setConnection] = useState(() => bridge.getStatus());
   const [text, setText] = useState('');
@@ -152,7 +156,7 @@ export function Composer({
 
       // Query bridge files
       bridge
-        .fetchFiles(q)
+        .fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir())
         .then((files: string[]) => {
           if (current && Array.isArray(files)) {
             setMatchingFiles(files.slice(0, 15));
@@ -166,7 +170,7 @@ export function Composer({
       setFileMenuOpen(false);
       setMatchingFiles([]);
     }
-  }, [text]);
+  }, [text, activeWorkspacePath]);
 
   const handleSelectSlashCommand = useCallback((cmd: SlashCommand) => {
     if (cmd.command.toLowerCase() === '/model') {
@@ -213,20 +217,16 @@ export function Composer({
     try {
       const picked = await bridge.pickFolder();
       if (picked) {
-        if (onOpenWorkspace) {
-          onOpenWorkspace(picked);
-        } else {
-          bridge.switchWorkspace(picked);
-        }
+        await onOpenWorkspace(picked);
       }
-    } catch (err) {
-      console.warn('Folder picker failed:', err);
+    } catch {
+      openSettingsSection('workspace');
     }
-  }, [onOpenWorkspace]);
+  }, [onOpenWorkspace, openSettingsSection]);
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
-    if (!hasWorkspace || !trimmed || isStreaming || isTooLarge) return;
+    if (!hasWorkspace || !trimmed || isStreaming || isLoadingChat || isTooLarge) return;
 
     // Record into prompt history
     setPromptHistory(prev => {
@@ -263,7 +263,7 @@ export function Composer({
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [hasWorkspace, text, isStreaming, onSend, model, effort, modelList, isTooLarge]);
+  }, [hasWorkspace, text, isStreaming, isLoadingChat, onSend, model, effort, modelList, isTooLarge]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -369,7 +369,7 @@ export function Composer({
 
   return (
     <div
-      className="shrink-0 px-4 pb-4 pt-2.5 relative"
+      className="ac-composer shrink-0 px-4 pb-4 pt-2.5 relative"
       style={{ background: 'var(--ac-bg-canvas)', borderTop: '1px solid var(--ac-border)' }}
     >
       {/* Floating Slash Commands Suggestion Menu */}
@@ -451,7 +451,7 @@ export function Composer({
       )}
 
       {/* Main Composer Box */}
-      {!hasWorkspace && (
+      {!hasWorkspace && showWorkspacePrompt && (
         <div
           className="mb-2.5 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border"
           style={{
@@ -705,7 +705,9 @@ export function Composer({
           style={{ borderTop: '1px solid var(--ac-border-subtle)' }}
         >
           <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
-            {activeWorkspacePath
+            {isLoadingChat
+              ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
+              : activeWorkspacePath
               ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for newline')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
@@ -727,10 +729,10 @@ export function Composer({
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!hasWorkspace || !text.trim() || isTooLarge}
+                disabled={!hasWorkspace || isLoadingChat || !text.trim() || isTooLarge}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
-                  hasWorkspace && text.trim() && !isTooLarge
+                  hasWorkspace && !isLoadingChat && text.trim() && !isTooLarge
                     ? {
                         background: 'var(--ac-gold)',
                         color: 'var(--ac-gold-text)',

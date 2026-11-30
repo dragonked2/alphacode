@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{OnceCell, mpsc, oneshot};
+use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 
 use crate::alphacode_app_core::server::{connect_socket, socket_path};
 use crate::alphacode_app_core::transport::{ReadHalf, WriteHalf};
@@ -38,6 +39,8 @@ pub mod web;
 
 #[path = "gui/desktop.rs"]
 pub mod desktop;
+
+static OWNED_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const OWN_CHAT: &str = "__companion__";
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -95,6 +98,8 @@ struct OwnedChat {
     busy: bool,
     prompt_pre_recorded: bool,
     turn_seq: u64,
+    client_prompt_id: Option<String>,
+    live_notify: Option<Arc<Notify>>,
     error: Option<String>,
     detail: String,
     reply: String,
@@ -116,6 +121,30 @@ struct OwnedChat {
     session_output_tokens: u64,
     session_cache_read_tokens: u64,
     session_cache_creation_tokens: u64,
+}
+
+impl OwnedChat {
+    fn notify_live_change(&self) {
+        if let Some(notify) = &self.live_notify {
+            notify.notify_one();
+        }
+    }
+
+    fn live_update(&self) -> Value {
+        json!({
+            "action": "live_status",
+            "owned_snapshot_seq": OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
+            "client_prompt_id": self.client_prompt_id,
+            "owned_session_id": self.session_id,
+            "owned_busy": self.busy,
+            "owned_error": self.error,
+            "input_request": self.input_request,
+            "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
+            "live_thinking": self.live_thinking,
+            "live_tools": self.live_tools,
+            "generated_images": self.generated_images,
+        })
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -140,6 +169,8 @@ struct BridgeRequest {
     setup_value: Option<String>,
     #[serde(default)]
     request_id: Option<String>,
+    #[serde(default)]
+    input_request_id: Option<String>,
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -171,6 +202,9 @@ struct BridgeRequest {
     /// File contents for `write_file` / `create_file`.
     #[serde(default)]
     content: Option<String>,
+    /// Contents the desktop editor opened before editing an existing file.
+    #[serde(default)]
+    expected_content: Option<String>,
     /// Git operation for `git_action`: "stage" | "unstage" | "discard" | "commit".
     #[serde(default)]
     git_op: Option<String>,
@@ -237,6 +271,12 @@ struct BridgeRequest {
 }
 
 struct DesktopInput {
+    content: String,
+    accepted: oneshot::Sender<Result<(), String>>,
+}
+
+struct DesktopCommandAnswer {
+    request_id: String,
     content: String,
     accepted: oneshot::Sender<Result<(), String>>,
 }
@@ -600,7 +640,9 @@ struct Bridge {
     connections: provider_connections::ProviderConnections,
     last_auth_epoch: u64,
     owned: Arc<Mutex<OwnedChat>>,
+    owned_watch: Option<watch::Sender<Arc<Mutex<OwnedChat>>>>,
     prompt_tx: Option<mpsc::Sender<DesktopInput>>,
+    input_tx: Option<mpsc::Sender<DesktopCommandAnswer>>,
     cancel_tx: Option<mpsc::Sender<()>>,
     control_tx: Option<mpsc::Sender<OwnedControl>>,
     sessions: BTreeMap<String, CompanionSession>,
@@ -613,6 +655,8 @@ struct Bridge {
     effort: String,
     runtime_for: Option<String>,
     runtime_available: bool,
+    last_runtime_probe: Option<(Instant, u64)>,
+    git_branch_cache: Option<(PathBuf, Instant, String)>,
     last_reconnect_attempt: Option<Instant>,
     workflow_requested: bool,
     gui_state: GuiPersistentState,
@@ -811,16 +855,23 @@ impl Bridge {
                     .is_none_or(|prev| !db::workspace_paths_equal(prev, &clean));
                 owned.working_dir = Some(clean.clone());
                 if changed && owned.transcript.is_empty() && owned.reply.is_empty() {
-                    owned.session_id = None;
                     reset_idle_connection = true;
                 }
             }
         }
         if reset_idle_connection {
+            self.replace_owned_chat(OwnedChat {
+                working_dir: Some(clean.clone()),
+                ..OwnedChat::default()
+            });
             self.prompt_tx = None;
+            self.input_tx = None;
             self.cancel_tx = None;
             self.control_tx = None;
             self.runtime_for = None;
+            if self.owned_watch.is_some() {
+                self.ensure_owned_chat();
+            }
         }
         json!({
             "ok": true,
@@ -1127,91 +1178,103 @@ impl Bridge {
 
     async fn delete_stored_chat(&mut self, id: &str) -> Result<Value> {
         let id = id.trim();
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-        {
-            bail!("Invalid session identifier");
+        anyhow::ensure!(is_safe_session_id(id), "Invalid session identifier");
+        let (owned_id, busy) = {
+            let owned = self.owned.lock().unwrap_or_else(|error| error.into_inner());
+            (owned.session_id.clone(), owned.busy)
+        };
+        let targets_owned = id == OWN_CHAT || owned_id.as_deref() == Some(id);
+        if targets_owned {
+            anyhow::ensure!(!busy, "Stop the current turn before deleting this chat");
+        } else {
+            anyhow::ensure!(
+                self.sessions
+                    .get(id)
+                    .is_none_or(|session| session.state == "offline")
+                    && !crate::session::user_session_presence()
+                        .iter()
+                        .any(|presence| presence.session_id == id),
+                "Close this chat in its other AlphaCode window before deleting it"
+            );
         }
-        let owned_id = self
-            .owned
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .session_id
-            .clone();
-        if id == OWN_CHAT || owned_id.as_deref() == Some(id) {
-            let _ = self.submit_new_chat(None).await;
-            if let Some(real_id) = owned_id.as_deref().filter(|sid| *sid != OWN_CHAT) {
-                let real_owned = real_id.to_string();
-                let removed = tokio::task::spawn_blocking(move || -> Result<bool> {
-                    let mut deleted = false;
-                    let s_path = crate::session::session_path(&real_owned)?;
-                    if s_path.exists() {
-                        std::fs::remove_file(&s_path)?;
-                        deleted = true;
-                    }
-                    let j_path = crate::session::session_journal_path(&real_owned)?;
-                    if j_path.exists() {
-                        let _ = std::fs::remove_file(&j_path);
-                    }
-                    if let Ok(db) = db::GuiDb::open_default() {
-                        let _ = db.delete_chat(&real_owned);
-                    }
-                    Ok(deleted)
-                })
-                .await??;
-                self.stored_ids.remove(real_id);
-                self.gui_state.pinned_chats.retain(|c| c != real_id);
-                if self.gui_state.last_session_id.as_deref() == Some(real_id) {
-                    self.gui_state.last_session_id = None;
+
+        // Rotating the daemon session closes and persists the old conversation
+        // before it acknowledges the new ID. Deleting a still-connected
+        // session would let normal disconnect cleanup write it back to disk.
+        let rotated = targets_owned
+            && owned_id.is_some()
+            && self
+                .control_tx
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed());
+        if rotated {
+            self.send_owned_control(OwnedControl::Clear).await?;
+        } else if targets_owned && let Some(owned_id) = owned_id.as_deref() {
+            anyhow::ensure!(
+                !crate::session::user_session_presence()
+                    .iter()
+                    .any(|presence| presence.session_id == owned_id),
+                "The chat connection is still closing. Try again once it closes"
+            );
+        }
+
+        let stored_id = if targets_owned {
+            owned_id.as_deref()
+        } else {
+            Some(id)
+        };
+        let mut removed = false;
+        if let Some(stored_id) = stored_id.filter(|id| *id != OWN_CHAT) {
+            let stored = stored_id.to_owned();
+            removed = tokio::task::spawn_blocking(move || -> Result<bool> {
+                let snapshot = crate::session::session_path(&stored)?;
+                let journal = crate::session::session_journal_path(&stored)?;
+                let remove = |path: &Path| match std::fs::remove_file(path) {
+                    Ok(()) => Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error),
+                };
+                let deleted_journal =
+                    remove(&journal).context("Could not delete the chat journal")?;
+                let deleted_snapshot =
+                    remove(&snapshot).context("Could not delete the chat history")?;
+                if let Ok(db) = db::GuiDb::open_default() {
+                    let _ = db.delete_chat(&stored);
                 }
-                let _ = save_gui_state(&self.gui_state);
-                crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
-                return Ok(json!({
-                    "ok": true,
-                    "action": "delete_chat",
-                    "session_id": id,
-                    "deleted": removed,
-                }));
+                Ok(deleted_snapshot || deleted_journal)
+            })
+            .await??;
+            self.stored_ids.remove(stored_id);
+            self.gui_state
+                .pinned_chats
+                .retain(|pinned| pinned != stored_id);
+            if self.gui_state.last_session_id.as_deref() == Some(stored_id) {
+                self.gui_state.last_session_id = None;
             }
-            return Ok(json!({
-                "ok": true,
-                "action": "delete_chat",
-                "session_id": id,
-                "deleted": true,
-            }));
+            let _ = save_gui_state(&self.gui_state);
+            crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
         }
-        let id_owned = id.to_string();
-        let removed = tokio::task::spawn_blocking(move || -> Result<bool> {
-            let mut deleted = false;
-            let s_path = crate::session::session_path(&id_owned)?;
-            if s_path.exists() {
-                std::fs::remove_file(&s_path)?;
-                deleted = true;
-            }
-            let j_path = crate::session::session_journal_path(&id_owned)?;
-            if j_path.exists() {
-                let _ = std::fs::remove_file(&j_path);
-            }
-            if let Ok(db) = db::GuiDb::open_default() {
-                let _ = db.delete_chat(&id_owned);
-            }
-            Ok(deleted)
-        })
-        .await??;
-        self.stored_ids.remove(id);
-        self.gui_state.pinned_chats.retain(|c| c != id);
-        if self.gui_state.last_session_id.as_deref() == Some(id) {
-            self.gui_state.last_session_id = None;
-        }
-        let _ = save_gui_state(&self.gui_state);
-        crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
+
+        let replacement_dir = if rotated {
+            self.owned
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .working_dir
+                .clone()
+        } else if targets_owned {
+            self.submit_new_chat(None).await?["working_dir"]
+                .as_str()
+                .map(str::to_owned)
+        } else {
+            None
+        };
         Ok(json!({
             "ok": true,
             "action": "delete_chat",
             "session_id": id,
-            "deleted": removed,
+            "deleted": removed || targets_owned,
+            "reset_owned": targets_owned,
+            "working_dir": replacement_dir,
         }))
     }
 
@@ -1542,34 +1605,92 @@ fn resolve_target_in_workspace(workspace: &Path, requested: &str) -> Result<(Pat
     Ok((canonical_dir, resolved))
 }
 
-fn write_file_in_workspace(workspace: &Path, requested: &str, content: &str) -> Result<Value> {
-    if content.len() > MAX_FILE_WRITE_BYTES {
-        bail!(
-            "File content exceeds maximum allowed size of {} bytes",
-            MAX_FILE_WRITE_BYTES
-        );
+fn write_file_in_workspace(
+    workspace: &Path,
+    requested: &str,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<Value> {
+    let limit = if expected.is_some() {
+        MAX_FILE_READ_BYTES
+    } else {
+        MAX_FILE_WRITE_BYTES
+    };
+    if content.len() > limit || expected.is_some_and(|text| text.len() > limit) {
+        bail!("File content exceeds maximum allowed size of {limit} bytes");
     }
     let (canonical_dir, target) = resolve_target_in_workspace(workspace, requested)?;
     if target == canonical_dir || target.is_dir() {
         bail!("Target path is a directory, not a file");
     }
-    if let Some(parent) = target.parent()
-        && !parent.exists()
-    {
-        if !parent.starts_with(&canonical_dir) {
-            bail!("Access denied: parent directory is outside the active workspace");
+    if let Some(expected) = expected {
+        save_workspace_edit(&target, expected.as_bytes(), content.as_bytes())?;
+    } else {
+        if let Some(parent) = target.parent()
+            && !parent.exists()
+        {
+            if !parent.starts_with(&canonical_dir) {
+                bail!("Access denied: parent directory is outside the active workspace");
+            }
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create parent directory: {}", parent.display())
+            })?;
         }
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
+        std::fs::write(&target, content.as_bytes())
+            .with_context(|| format!("Failed to write file: {}", target.display()))?;
     }
-    std::fs::write(&target, content.as_bytes())
-        .with_context(|| format!("Failed to write file: {}", target.display()))?;
     Ok(json!({
         "ok": true,
         "action": "write_file",
         "path": requested.trim(),
         "bytes_written": content.len(),
     }))
+}
+
+/// Compare against the reviewed version on the bridge and publish a complete
+/// replacement. A failed write leaves the existing file in place.
+fn save_workspace_edit(target: &Path, expected: &[u8], content: &[u8]) -> Result<()> {
+    use std::io::{Read, Write};
+
+    const CONFLICT: &str =
+        "This file changed on disk. Copy your edits and reopen the file before saving.";
+    let parent = target.parent().context("File has no parent directory")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Could not prepare a save in {}", parent.display()))?;
+    temporary.write_all(content)?;
+    temporary.as_file().sync_all()?;
+
+    let current = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(CONFLICT)
+            } else {
+                anyhow::Error::new(error).context("Could not open the file for saving")
+            }
+        })?;
+    let metadata = current.metadata()?;
+    let cap = expected.len().max(content.len());
+    if !metadata.is_file() || metadata.len() > cap as u64 {
+        bail!(CONFLICT);
+    }
+    let mut bytes = Vec::new();
+    current.take((cap + 1) as u64).read_to_end(&mut bytes)?;
+    // A response lost after a successful save can be retried safely.
+    if bytes.as_slice() == content {
+        return Ok(());
+    }
+    if bytes.as_slice() != expected {
+        bail!(CONFLICT);
+    }
+    std::fs::set_permissions(temporary.path(), metadata.permissions())?;
+    temporary
+        .persist(target)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Could not replace {}", target.display()))?;
+    Ok(())
 }
 
 fn create_file_in_workspace(workspace: &Path, requested: &str, content: &str) -> Result<Value> {
@@ -1994,6 +2115,19 @@ impl Bridge {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     }
 
+    fn replace_owned_chat(&mut self, mut chat: OwnedChat) {
+        chat.live_notify = self
+            .owned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .live_notify
+            .clone();
+        self.owned = Arc::new(Mutex::new(chat));
+        if let Some(sender) = &self.owned_watch {
+            sender.send_replace(Arc::clone(&self.owned));
+        }
+    }
+
     fn has_valid_owned_workspace(&self) -> bool {
         self.owned
             .lock()
@@ -2024,15 +2158,24 @@ impl Bridge {
 
     fn start_owned_chat(&mut self, client: Option<BridgeSocketClient>) {
         let (tx, rx) = mpsc::channel(1);
+        let (input_tx, input_rx) = mpsc::channel(1);
         let (cancel_tx, cancel_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(8);
         self.prompt_tx = Some(tx);
+        self.input_tx = Some(input_tx);
         self.cancel_tx = Some(cancel_tx);
         self.control_tx = Some(control_tx);
         let state = Arc::clone(&self.owned);
         tokio::spawn(async move {
-            if let Err(error) =
-                run_owned_chat(Arc::clone(&state), rx, cancel_rx, control_rx, client).await
+            if let Err(error) = run_owned_chat(
+                Arc::clone(&state),
+                rx,
+                input_rx,
+                cancel_rx,
+                control_rx,
+                client,
+            )
+            .await
             {
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                 state.finish_turn("Connection interrupted", Some(format!("{error:#}")));
@@ -2136,6 +2279,7 @@ impl Bridge {
             self.effort.clear();
             self.runtime_available = false;
             self.runtime_for = Some(selected.to_string());
+            self.last_runtime_probe = None;
         }
         let auth_epoch = provider_connections::auth_completed_epoch();
         // The daemon holds the agent lock during generation. Keep the last
@@ -2147,9 +2291,12 @@ impl Bridge {
         {
             return;
         }
-        self.models.clear();
-        self.model_options.clear();
-        self.runtime_available = false;
+        if self.last_runtime_probe.is_some_and(|(last, epoch)| {
+            epoch == auth_epoch && last.elapsed() < Duration::from_secs(3)
+        }) {
+            return;
+        }
+        self.last_runtime_probe = Some((Instant::now(), auth_epoch));
         let action = if auth_epoch != self.last_auth_epoch {
             "refresh_auth"
         } else {
@@ -2246,6 +2393,7 @@ impl Bridge {
             selected
         };
         let result = self.desktop_output("model", target, Some(model)).await?;
+        self.last_runtime_probe = None;
         // The server answers with the resolved model id, which for a free-pool
         // selection is the raw internal name. Re-apply the display mapping so a
         // successful switch does not flip the picker back to that name.
@@ -2273,6 +2421,7 @@ impl Bridge {
             selected
         };
         let result = self.desktop_output("effort", target, Some(&effort)).await?;
+        self.last_runtime_probe = None;
         self.effort = result
             .get("effort")
             .and_then(Value::as_str)
@@ -2546,6 +2695,7 @@ impl Bridge {
         // Dropping the senders releases the old connection. Give the new worker
         // its own state so a late disconnect cannot overwrite the new chat.
         self.prompt_tx = None;
+        self.input_tx = None;
         self.cancel_tx = None;
         self.control_tx = None;
         let explicit_dir = working_dir
@@ -2572,11 +2722,15 @@ impl Bridge {
                 .and_then(|d| normalize_existing_dir(&d))
                 .filter(|d| !user_home_dir_or_install(Path::new(d)))
         };
-        self.owned = Arc::new(Mutex::new(OwnedChat {
+        self.replace_owned_chat(OwnedChat {
             detail: "New chat ready. Send a prompt to begin.".to_string(),
             working_dir: normalized_dir.clone(),
             ..OwnedChat::default()
-        }));
+        });
+        // Warm the session while a connected desktop user composes.
+        if self.owned_watch.is_some() {
+            self.ensure_owned_chat();
+        }
         self.runtime_for = None;
         Ok(json!({
             "ok": true,
@@ -2645,15 +2799,10 @@ impl Bridge {
 
         // Keep the previous conversation available until the daemon confirms
         // that the new connection is attached to the requested session.
-        self.owned = Arc::new(Mutex::new(restored));
+        self.replace_owned_chat(restored);
         self.runtime_for = None;
         self.start_owned_chat(Some(client));
-        let snapshot = self.snapshot(Some(OWN_CHAT)).await;
-        Ok(json!({
-            "ok": true,
-            "snapshot": snapshot,
-            "transcript": transcript_json,
-        }))
+        Ok(json!({"ok": true, "transcript": transcript_json}))
     }
 
     /// Tools/skills/MCP servers available to the selected chat, so the desktop
@@ -2885,39 +3034,54 @@ impl Bridge {
         json!({"ok": true, "session_id": id, "transcript": result})
     }
 
-    async fn diff(&self, selected: Option<&str>) -> Value {
-        let directory = self.resolve_workspace_dir(None, selected);
-
-        let diff_out = tokio::process::Command::new("git")
-            .args(["diff", "HEAD"])
-            .current_dir(&directory)
-            .output()
-            .await;
-
-        let status_out = tokio::process::Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&directory)
-            .output()
-            .await;
-
-        let diff_text = diff_out
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-
-        let status_text = status_out
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
+    async fn diff(&self, custom_dir: Option<&str>, selected: Option<&str>) -> Value {
+        let directory = self.resolve_workspace_dir(custom_dir, selected);
+        let git = |args: &[&str]| {
+            let mut command = tokio::process::Command::new("git");
+            command
+                .args(["-c", "core.quotepath=false"])
+                .args(args)
+                .current_dir(&directory);
+            command
+        };
+        let (diff_out, status_out) = tokio::join!(
+            git(&["diff", "--no-ext-diff", "HEAD"]).output(),
+            git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output()
+        );
+        let status = match status_out {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                return json!({"ok": false, "action": "diff", "error": error.trim()});
+            }
+            Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
+        };
+        let diff_out = match diff_out {
+            Ok(output) if output.status.success() => Ok(output),
+            Ok(output) => match git(&["rev-parse", "--verify", "HEAD"]).output().await {
+                Ok(head) if !head.status.success() => {
+                    git(&["diff", "--no-ext-diff", "--cached"]).output().await
+                }
+                _ => Ok(output),
+            },
+            Err(error) => Err(error),
+        };
+        let diff = match diff_out {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                return json!({"ok": false, "action": "diff", "error": error.trim()});
+            }
+            Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
+        };
 
         let git_branch = git_current_branch(&directory).await;
-
         json!({
             "ok": true,
             "action": "diff",
             "working_dir": directory.display().to_string(),
-            "diff": diff_text,
-            "status": status_text,
+            "diff": String::from_utf8_lossy(&diff),
+            "status": String::from_utf8_lossy(&status),
             "git_branch": git_branch,
         })
     }
@@ -2935,9 +3099,11 @@ impl Bridge {
         }
 
         let dir_clone = directory.clone();
-        let files = tokio::task::spawn_blocking(move || {
-            let mut list = Vec::new();
+        let entries = tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            let mut folders = Vec::new();
             let walker = walkdir::WalkDir::new(&dir_clone)
+                .sort_by_file_name()
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|entry| {
@@ -2953,31 +3119,50 @@ impl Bridge {
                             || file_name == ".system_generated"))
                 });
 
-            for entry in walker.flatten() {
-                if entry.file_type().is_file()
-                    && let Ok(rel) = entry.path().strip_prefix(&dir_clone)
-                {
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    list.push(rel_str);
-                    if list.len() >= 1000 {
-                        break;
-                    }
+            for entry in walker.into_iter().skip(1) {
+                let entry = entry?;
+                let Ok(relative) = entry.path().strip_prefix(&dir_clone) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                if entry.file_type().is_file() {
+                    files.push(relative);
+                } else if entry.file_type().is_dir() {
+                    folders.push(relative);
+                }
+                if files.len() + folders.len() >= 1000 {
+                    return Ok::<_, walkdir::Error>((files, folders, true));
                 }
             }
-            list
+            Ok((files, folders, false))
         })
-        .await
-        .unwrap_or_default();
+        .await;
+        let (files, folders, limited) = match entries {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(error)) => {
+                return json!({"ok": false, "action": "files", "error": error.to_string()});
+            }
+            Err(error) => {
+                return json!({"ok": false, "action": "files", "error": error.to_string()});
+            }
+        };
 
         json!({
             "ok": true,
             "action": "files",
             "working_dir": directory.display().to_string(),
             "files": files,
+            "folders": folders,
+            "limited": limited,
         })
     }
 
-    async fn read_file(&self, path: Option<&str>, selected: Option<&str>) -> Value {
+    async fn read_file(
+        &self,
+        path: Option<&str>,
+        custom_dir: Option<&str>,
+        selected: Option<&str>,
+    ) -> Value {
         let requested = match path.map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => p,
             None => {
@@ -2989,7 +3174,7 @@ impl Bridge {
             }
         };
 
-        let directory = self.resolve_workspace_dir(None, selected);
+        let directory = self.resolve_workspace_dir(custom_dir, selected);
         let canonical_target = match resolve_existing_in_workspace(&directory, requested) {
             Ok(path) => path,
             Err(err) => {
@@ -3011,35 +3196,32 @@ impl Bridge {
             });
         }
 
-        match tokio::fs::File::open(&canonical_target).await {
-            Ok(mut file) => {
-                use tokio::io::AsyncReadExt;
-                let mut buffer = vec![0u8; MAX_FILE_READ_BYTES];
-                match file.read(&mut buffer).await {
-                    Ok(bytes_read) => {
-                        buffer.truncate(bytes_read);
-                        let content = String::from_utf8_lossy(&buffer).to_string();
-                        json!({
-                            "ok": true,
-                            "action": "read_file",
-                            "path": requested,
-                            "content": content
-                        })
-                    }
-                    Err(err) => json!({
-                        "ok": false,
-                        "action": "read_file",
-                        "path": requested,
-                        "error": format!("Failed to read file: {err:#}")
-                    }),
-                }
+        let read = async {
+            use tokio::io::AsyncReadExt;
+            let file = tokio::fs::File::open(&canonical_target).await?;
+            let mut bytes = Vec::new();
+            file.take((MAX_FILE_READ_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await?;
+            anyhow::ensure!(
+                bytes.len() <= MAX_FILE_READ_BYTES,
+                "File exceeds the desktop editor's {} KiB limit",
+                MAX_FILE_READ_BYTES / 1024
+            );
+            anyhow::ensure!(
+                !bytes.contains(&0),
+                "The desktop editor only opens UTF-8 text files"
+            );
+            String::from_utf8(bytes).context("The desktop editor only opens UTF-8 text files")
+        }
+        .await;
+        match read {
+            Ok(content) => {
+                json!({"ok": true, "action": "read_file", "path": requested, "content": content})
             }
-            Err(err) => json!({
-                "ok": false,
-                "action": "read_file",
-                "path": requested,
-                "error": format!("Cannot open file: {err:#}")
-            }),
+            Err(error) => {
+                json!({"ok": false, "action": "read_file", "path": requested, "error": error.to_string()})
+            }
         }
     }
 
@@ -3050,8 +3232,9 @@ impl Bridge {
         );
         let path = request.path.clone().unwrap_or_default();
         let content = request.content.clone().unwrap_or_default();
+        let expected = request.expected_content.clone();
         match tokio::task::spawn_blocking(move || {
-            write_file_in_workspace(&workspace, &path, &content)
+            write_file_in_workspace(&workspace, &path, &content, expected.as_deref())
         })
         .await
         {
@@ -4255,6 +4438,17 @@ impl Bridge {
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
         let rest = parts.next().unwrap_or("").trim();
 
+        if matches!(cmd.as_str(), "/compact" | "/clear" | "/cls" | "/rewind")
+            && !self.is_owned_selected(request.session_id.as_deref())
+        {
+            return json!({
+                "ok": false,
+                "action": "slash_command",
+                "command": cmd,
+                "error": "This action is available only for a conversation opened by this desktop window"
+            });
+        }
+
         match cmd.as_str() {
             "/compact" => match self.send_owned_control(OwnedControl::Compact).await {
                 Ok(res) => {
@@ -4315,19 +4509,26 @@ impl Bridge {
                             let msgs = crate::session::render_messages(&session);
                             Ok::<_, anyhow::Error>(
                                 msgs.into_iter()
+                                    .filter(|message| matches!(message.role.as_str(), "user" | "assistant") && message.stored_index.is_some())
                                     .enumerate()
                                     .map(|(i, m)| json!({"index": i + 1, "role": m.role, "preview": display_text(&m.content, 200)}))
                                     .collect::<Vec<_>>(),
                             )
                         })
                         .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .unwrap_or_default()
+                        .context("Could not read rewind points")
+                        .and_then(|result| result)
                     } else {
-                        Vec::new()
+                        Ok(Vec::new())
                     };
-                    json!({"ok": true, "action": "slash_command", "command": cmd, "kind": "rewind_list", "data": {"messages": messages}})
+                    match messages {
+                        Ok(messages) => {
+                            json!({"ok": true, "action": "slash_command", "command": cmd, "kind": "rewind_list", "data": {"messages": messages}})
+                        }
+                        Err(error) => {
+                            json!({"ok": false, "action": "slash_command", "command": cmd, "error": format!("{error:#}")})
+                        }
+                    }
                 }
             }
             "/copy" => {
@@ -4468,7 +4669,12 @@ impl Bridge {
                 json!({"ok": res["ok"], "action": "slash_command", "command": cmd, "kind": "config", "data": res})
             }
             "/git" => {
-                let res = self.diff(request.session_id.as_deref()).await;
+                let res = self
+                    .diff(
+                        request.working_dir.as_deref(),
+                        request.session_id.as_deref(),
+                    )
+                    .await;
                 json!({"ok": res["ok"], "action": "slash_command", "command": cmd, "kind": "git", "data": res})
             }
             "/agents" => {
@@ -4644,7 +4850,7 @@ impl Bridge {
                     _ => unreachable!(),
                 };
                 let target_session = request.session_id.as_deref().unwrap_or(OWN_CHAT);
-                match self.submit(target_session, &prompt).await {
+                match self.submit(target_session, &prompt, None).await {
                     Ok(()) => json!({
                         "ok": true,
                         "action": "slash_command",
@@ -4687,13 +4893,14 @@ impl Bridge {
         sockets.sort();
         sockets.dedup();
         // A stale daemon must not hold up status from healthy ones.
-        let results =
+        let sessions =
             futures::future::join_all(sockets.into_iter().take(16).map(|(debug, socket)| {
                 tokio::time::timeout(Duration::from_millis(1200), server_sessions(debug, socket))
-            }))
-            .await;
-        let selected_reply = self.selected_reply(selected).await;
-        let workflow = if self.workflow_requested {
+            }));
+        let workflow = async {
+            if !self.workflow_requested {
+                return Value::Null;
+            }
             match tokio::time::timeout(
                 Duration::from_millis(1200),
                 self.desktop_output("workflow", selected, None),
@@ -4705,9 +4912,9 @@ impl Bridge {
                     json!({"available": false, "todos": [], "swarm": [], "swarm_plan": null, "detail": "Work data is unavailable for this chat. It may be saved, disconnected, or still starting."})
                 }
             }
-        } else {
-            Value::Null
         };
+        let (results, selected_reply, workflow) =
+            tokio::join!(sessions, self.selected_reply(selected), workflow);
         let previous = std::mem::take(&mut self.sessions);
         let mut connected = 0;
         let unavailable = results
@@ -4724,6 +4931,8 @@ impl Bridge {
             conversation,
             live_reply,
             owned_turn_seq,
+            owned_snapshot_seq,
+            client_prompt_id,
             last_context_tokens,
             tokens_per_sec,
             session_input_tokens,
@@ -4807,6 +5016,8 @@ impl Bridge {
                 conversation,
                 live_reply,
                 turn_seq,
+                OWNED_SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed),
+                owned.client_prompt_id.clone(),
                 owned.last_context_tokens,
                 owned.tokens_per_sec,
                 owned.session_input_tokens,
@@ -4836,7 +5047,19 @@ impl Bridge {
             .count();
         let dictation_available = !crate::config::config().dictation.command.trim().is_empty();
         let git_branch = match active_dir.as_deref() {
-            Some(dir) if dir.is_dir() => git_current_branch(dir).await,
+            Some(dir) if dir.is_dir() => {
+                if let Some((path, updated, branch)) = &self.git_branch_cache
+                    && path == dir
+                    && updated.elapsed() < Duration::from_secs(3)
+                {
+                    branch.clone()
+                } else {
+                    let branch = git_current_branch(dir).await;
+                    self.git_branch_cache =
+                        Some((dir.to_path_buf(), Instant::now(), branch.clone()));
+                    branch
+                }
+            }
             _ => String::new(),
         };
 
@@ -4868,6 +5091,8 @@ impl Bridge {
             "reply": display_text_tail(&conversation, MAX_REPLY_BYTES),
             "live_reply": display_text_tail(&live_reply, MAX_REPLY_BYTES),
             "owned_turn_seq": owned_turn_seq,
+            "owned_snapshot_seq": owned_snapshot_seq,
+            "client_prompt_id": client_prompt_id,
             "owned_busy": owned_busy,
             "owned_error": owned_error,
             "owned_session_id": owned_session_id,
@@ -4911,6 +5136,11 @@ impl Bridge {
         if input.len() > MAX_PROMPT_BYTES {
             bail!("Command input is too long");
         }
+        let sender = self
+            .input_tx
+            .as_ref()
+            .filter(|sender| !sender.is_closed())
+            .context("Command connection closed; your input was not sent")?;
         {
             let mut state = self.owned.lock().unwrap_or_else(|error| error.into_inner());
             if state
@@ -4925,14 +5155,10 @@ impl Bridge {
             state.input_request = None;
             state.detail = "Sending command input…".to_string();
         }
-        let sender = self
-            .prompt_tx
-            .as_ref()
-            .filter(|sender| !sender.is_closed())
-            .context("Command connection closed; your input was not sent")?;
         let (accepted, confirmation) = oneshot::channel();
         sender
-            .send(DesktopInput {
+            .send(DesktopCommandAnswer {
+                request_id: request_id.to_owned(),
                 content: input.to_string(),
                 accepted,
             })
@@ -4945,7 +5171,12 @@ impl Bridge {
         Ok(())
     }
 
-    async fn submit(&mut self, session_id: &str, prompt: &str) -> Result<()> {
+    async fn submit(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        client_prompt_id: Option<&str>,
+    ) -> Result<()> {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Enter a prompt between 1 and 65,536 bytes");
         }
@@ -4989,6 +5220,7 @@ impl Bridge {
                 );
                 state.prompt_pre_recorded = true;
                 state.turn_seq = state.turn_seq.saturating_add(1);
+                state.client_prompt_id = client_prompt_id.map(str::to_owned);
                 state.busy = true;
                 state.error = None;
                 state.live_thinking = LiveThinking::default();
@@ -4998,6 +5230,7 @@ impl Bridge {
                 state.turn_started_at = Some(Instant::now());
                 state.api_call_started_at = Some(Instant::now());
                 state.detail = "Connecting to AlphaCode…".to_string();
+                state.notify_live_change();
             }
             self.ensure_owned_chat();
             let (accepted, confirmation) = oneshot::channel();
@@ -5112,6 +5345,22 @@ fn apply_owned_server_event(
     event: ServerEvent,
 ) -> Option<ServerEvent> {
     let mut guard = state.lock().unwrap_or_else(|error| error.into_inner());
+    if guard.busy
+        && matches!(
+            &event,
+            ServerEvent::TextDelta { .. }
+                | ServerEvent::TextReplace { .. }
+                | ServerEvent::ReasoningDelta { .. }
+                | ServerEvent::ReasoningDone { .. }
+                | ServerEvent::ToolStart { .. }
+                | ServerEvent::ToolInput { .. }
+                | ServerEvent::ToolExec { .. }
+                | ServerEvent::ToolDone { .. }
+                | ServerEvent::GeneratedImage { .. }
+        )
+    {
+        guard.notify_live_change();
+    }
     match event {
         ServerEvent::TextDelta { text } => {
             if guard.api_call_started_at.is_none() {
@@ -5338,6 +5587,9 @@ async fn handle_idle_control(
                         ServerEvent::SessionId { session_id } => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             s.session_id = Some(session_id.clone());
+                            s.title = None;
+                            s.saved = false;
+                            s.client_prompt_id = None;
                             s.reply.clear();
                             s.transcript.clear();
                             s.live_thinking = LiveThinking::default();
@@ -5436,6 +5688,10 @@ async fn handle_idle_control(
                         ServerEvent::History { id: hid, messages, .. } if hid == id => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             s.reply.clear();
+                            s.live_thinking = LiveThinking::default();
+                            s.live_tools.clear();
+                            s.generated_images.clear();
+                            s.side_pane_images.clear();
                             s.transcript = rebuild_transcript_from_history(&messages);
                             s.detail = format!("Rewound to message {message_index}");
                             return Ok::<_, anyhow::Error>(json!({"rewound": true, "message_index": message_index, "message_count": messages.len()}));
@@ -5474,6 +5730,10 @@ async fn handle_idle_control(
                         } if hid == id => {
                             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                             s.reply.clear();
+                            s.live_thinking = LiveThinking::default();
+                            s.live_tools.clear();
+                            s.generated_images.clear();
+                            s.side_pane_images.clear();
                             s.transcript = rebuild_transcript_from_history(&messages);
                             s.detail = "Restored rewound messages".to_string();
                             return Ok::<_, anyhow::Error>(
@@ -5736,6 +5996,7 @@ async fn handle_idle_control(
 async fn run_owned_chat(
     state: Arc<Mutex<OwnedChat>>,
     mut prompts: mpsc::Receiver<DesktopInput>,
+    mut command_answers: mpsc::Receiver<DesktopCommandAnswer>,
     mut cancels: mpsc::Receiver<()>,
     mut controls: mpsc::Receiver<OwnedControl>,
     client: Option<BridgeSocketClient>,
@@ -5763,6 +6024,10 @@ async fn run_owned_chat(
                 Some(p) => p,
                 None => break,
             },
+            Some(answer) = command_answers.recv() => {
+                let _ = answer.accepted.send(Err("The command no longer needs input".to_owned()));
+                continue;
+            }
             Some(control) = controls.recv() => {
                 handle_idle_control(&mut client, &state, control).await?;
                 continue;
@@ -5849,11 +6114,34 @@ async fn run_owned_chat(
             }
         }
         let _ = prompt.accepted.send(Ok(()));
+        let mut command_request_id: Option<String> = None;
         loop {
             let event = tokio::select! {
                 event = client.read_event() => event?,
                 Some(()) = cancels.recv() => {
+                    if command_request_id.take().is_some() {
+                        let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+                        owned.input_request = None;
+                        owned.notify_live_change();
+                    }
                     client.cancel().await?;
+                    continue;
+                }
+                Some(answer) = command_answers.recv() => {
+                    if command_request_id.as_deref() != Some(answer.request_id.as_str()) {
+                        let _ = answer.accepted.send(Err("The command no longer needs input".to_owned()));
+                        continue;
+                    }
+                    command_request_id = None;
+                    if let Err(error) = client.send_stdin_response(&answer.request_id, &answer.content).await {
+                        let _ = answer.accepted.send(Err("Could not deliver command input".to_owned()));
+                        return Err(error);
+                    }
+                    let _ = answer.accepted.send(Ok(()));
+                    let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+                    owned.input_request = None;
+                    owned.detail = "Continuing the command…".to_owned();
+                    owned.notify_live_change();
                     continue;
                 }
                 Some(control) = controls.recv() => {
@@ -5887,35 +6175,15 @@ async fn run_owned_chat(
                 ..
             } = event
             {
-                {
-                    let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-                    state.detail = display_text(&prompt, 240);
-                    state.input_request = Some(CommandInput {
-                        request_id: request_id.clone(),
-                        prompt: display_text(&prompt, 240),
-                        is_password,
-                    });
-                }
-                let input = tokio::select! {
-                    input = prompts.recv() => input.context("AlphaCode GUI closed while command awaited input")?,
-                    Some(()) = cancels.recv() => {
-                        client.cancel().await?;
-                        continue;
-                    }
-                };
-                if let Err(error) = client
-                    .send_stdin_response(&request_id, &input.content)
-                    .await
-                {
-                    let _ = input
-                        .accepted
-                        .send(Err("Could not deliver command input".to_string()));
-                    return Err(error);
-                }
-                let _ = input.accepted.send(Ok(()));
-                let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-                state.input_request = None;
-                state.detail = "Continuing the command…".to_string();
+                command_request_id = Some(request_id.clone());
+                let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+                owned.detail = display_text(&prompt, 240);
+                owned.input_request = Some(CommandInput {
+                    request_id,
+                    prompt: display_text(&prompt, 240),
+                    is_password,
+                });
+                owned.notify_live_change();
                 continue;
             }
             if let Some(remaining) = apply_owned_server_event(&state, event) {
@@ -6071,7 +6339,11 @@ impl Bridge {
             "input" => {
                 match self
                     .submit_input(
-                        request.request_id.as_deref().unwrap_or(""),
+                        request
+                            .input_request_id
+                            .as_deref()
+                            .or(request.request_id.as_deref())
+                            .unwrap_or(""),
                         request.prompt.as_deref().unwrap_or(""),
                     )
                     .await
@@ -6087,12 +6359,15 @@ impl Bridge {
                     .submit(
                         request.session_id.as_deref().unwrap_or(OWN_CHAT),
                         request.prompt.as_deref().unwrap_or(""),
+                        request.request_id.as_deref(),
                     )
                     .await
                 {
-                    Ok(()) => json!({"ok": true, "action": "prompt", "sent": true}),
+                    Ok(()) => {
+                        json!({"ok": true, "action": "prompt", "sent": true, "session_id": request.session_id})
+                    }
                     Err(error) => {
-                        json!({"ok": false, "action": "prompt", "error": format!("{error:#}")})
+                        json!({"ok": false, "action": "prompt", "session_id": request.session_id, "error": format!("{error:#}")})
                     }
                 }
             }
@@ -6173,13 +6448,7 @@ impl Bridge {
                 }
             }
             "new_chat" => match self.submit_new_chat(request.working_dir.as_deref()).await {
-                Ok(mut value) => {
-                    if self.has_valid_owned_workspace() {
-                        self.ensure_owned_chat();
-                    }
-                    value["snapshot"] = self.snapshot(Some(OWN_CHAT)).await;
-                    value
-                }
+                Ok(value) => value,
                 Err(error) => {
                     json!({"ok": false, "action": "new_chat", "error": format!("{error:#}")})
                 }
@@ -6233,7 +6502,13 @@ impl Bridge {
                     .await
             }
             "transcript" => self.transcript(request.session_id.as_deref()).await,
-            "diff" => self.diff(request.session_id.as_deref()).await,
+            "diff" => {
+                self.diff(
+                    request.working_dir.as_deref(),
+                    request.session_id.as_deref(),
+                )
+                .await
+            }
             "files" => {
                 self.list_files(
                     request.working_dir.as_deref(),
@@ -6243,15 +6518,22 @@ impl Bridge {
             }
             "pick_folder" => pick_folder().await,
             "read_file" => {
-                self.read_file(request.path.as_deref(), request.session_id.as_deref())
-                    .await
+                self.read_file(
+                    request.path.as_deref(),
+                    request.working_dir.as_deref(),
+                    request.session_id.as_deref(),
+                )
+                .await
             }
             "write_file" => self.write_file(&request).await,
             "create_file" => self.create_file(&request).await,
             "create_dir" => self.create_dir(&request).await,
             "delete_path" => self.delete_path(&request).await,
             "rename_path" => self.rename_path(&request).await,
-            "git_action" => self.git_action(&request).await,
+            "git_action" => {
+                self.git_branch_cache = None;
+                self.git_action(&request).await
+            }
             "shell_exec" => self.shell_exec(&request).await,
             "slash_commands" => self.slash_commands_list(),
             "slash_command" => self.execute_slash_command(&request).await,
@@ -6275,9 +6557,35 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
         return Ok(());
     }
     let mut state = Bridge::with_saved_state();
+    let notify = Arc::new(Notify::new());
+    state
+        .owned
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .live_notify = Some(Arc::clone(&notify));
+    let (owned_tx, owned_rx) = watch::channel(Arc::clone(&state.owned));
+    state.owned_watch = Some(owned_tx);
     state.ensure_owned_chat();
-    let live_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let live_sessions = Arc::new(Mutex::new(BTreeMap::<String, CompanionSession>::new()));
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let capability_owned = owned_rx.clone();
+    let live_tx = out_tx.clone();
+    let live_handle = tokio::spawn(async move {
+        loop {
+            notify.notified().await;
+            // Batch small token deltas. This only wakes during active turns and
+            // never waits for status, file, or workflow requests.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let snapshot = owned_rx
+                .borrow()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .live_update();
+            if live_tx.send(snapshot).is_err() {
+                break;
+            }
+        }
+    });
     let writer_handle = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(response) = out_rx.recv().await {
@@ -6293,17 +6601,51 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
         }
     });
 
+    // Catalog discovery touches the daemon and disk. Keep it off the prompt
+    // queue so opening the GUI or switching workspaces cannot delay a send.
+    let (capability_tx, mut capability_rx) =
+        watch::channel::<Option<(Option<String>, Option<String>)>>(None);
+    let capability_output = out_tx.clone();
+    let capability_sessions = Arc::clone(&live_sessions);
+    let capability_handle = tokio::spawn(async move {
+        while capability_rx.changed().await.is_ok() {
+            let Some((session_id, request_id)) = capability_rx.borrow_and_update().clone() else {
+                continue;
+            };
+            let context = Bridge {
+                owned: Arc::clone(&*capability_owned.borrow()),
+                sessions: capability_sessions
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone(),
+                ..Bridge::default()
+            };
+            let mut response = context.runtime_capabilities(session_id.as_deref()).await;
+            response["selected_session_id"] = json!(session_id);
+            if let Some(id) = request_id {
+                response["request_id"] = json!(id);
+            }
+            if capability_output.send(response).is_err() {
+                break;
+            }
+        }
+    });
+
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<(BridgeRequest, Option<String>)>();
     let out_tx_worker = out_tx.clone();
     let live_sessions_worker = Arc::clone(&live_sessions);
     let worker_handle = tokio::spawn(async move {
         while let Some((request, req_id_echo)) = work_rx.recv().await {
+            let refresh_sessions = matches!(
+                request.action.as_str(),
+                "status" | "resume_chat" | "reconnect"
+            );
             let mut response = state.handle_bridge_request(request).await;
-            {
+            if refresh_sessions {
                 let mut live = live_sessions_worker
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                *live = state.sessions.keys().cloned().collect();
+                live.clone_from(&state.sessions);
             }
             if let Some(req_id) = req_id_echo
                 && response.is_object()
@@ -6326,6 +6668,9 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             .and_then(|r| r.request_id.clone())
             .filter(|id| !id.trim().is_empty());
         match parsed {
+            Ok(request) if request.action == "capabilities" => {
+                capability_tx.send_replace(Some((request.session_id, req_id_echo)));
+            }
             Ok(request)
                 if request.action == "transcript"
                     && request
@@ -6338,7 +6683,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                                 && !live_sessions
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .contains(id)
+                                    .contains_key(id)
                                 && crate::session::session_exists(id)
                         }) =>
             {
@@ -6381,6 +6726,10 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     }
     drop(work_tx);
     let _ = worker_handle.await;
+    live_handle.abort();
+    capability_handle.abort();
+    let _ = live_handle.await;
+    let _ = capability_handle.await;
     drop(out_tx);
     let _ = writer_handle.await;
     Ok(())
@@ -6709,14 +7058,19 @@ mod tests {
     #[tokio::test]
     async fn gui_rejects_empty_oversized_and_unknown_targets_without_connecting() {
         let mut bridge = Bridge::default();
-        assert!(bridge.submit(OWN_CHAT, " ").await.is_err());
+        assert!(bridge.submit(OWN_CHAT, " ", None).await.is_err());
         assert!(
             bridge
-                .submit(OWN_CHAT, &"x".repeat(MAX_PROMPT_BYTES + 1))
+                .submit(OWN_CHAT, &"x".repeat(MAX_PROMPT_BYTES + 1), None)
                 .await
                 .is_err()
         );
-        assert!(bridge.submit("missing-session", "hello").await.is_err());
+        assert!(
+            bridge
+                .submit("missing-session", "hello", None)
+                .await
+                .is_err()
+        );
         assert!(!bridge.owned.lock().unwrap().busy);
     }
 
@@ -6724,7 +7078,7 @@ mod tests {
     async fn command_input_accepts_empty_line_without_replacing_chat_draft_or_reply() {
         let mut bridge = Bridge::default();
         let (tx, mut rx) = mpsc::channel(1);
-        bridge.prompt_tx = Some(tx);
+        bridge.input_tx = Some(tx);
         {
             let mut state = bridge.owned.lock().unwrap();
             state.busy = true;
@@ -6742,7 +7096,8 @@ mod tests {
                 .is_err()
         );
         let receiver = tokio::spawn(async move {
-            let input: DesktopInput = rx.recv().await.unwrap();
+            let input: DesktopCommandAnswer = rx.recv().await.unwrap();
+            assert_eq!(input.request_id, "input-1");
             assert_eq!(input.content, "");
             let _ = input.accepted.send(Ok(()));
             assert!(rx.try_recv().is_err());
@@ -6761,7 +7116,7 @@ mod tests {
     #[tokio::test]
     async fn gui_reports_missing_external_sessions() {
         let mut bridge = Bridge::default();
-        assert!(bridge.submit("other-session", "hello").await.is_err());
+        assert!(bridge.submit("other-session", "hello", None).await.is_err());
     }
 
     #[test]
@@ -6775,10 +7130,15 @@ mod tests {
         std::fs::write(&secret, "top secret").unwrap();
 
         // Direct parent traversal & nested non-existent ancestor traversal
-        assert!(write_file_in_workspace(&workspace, "../outside/secret.txt", "pwn").is_err());
+        assert!(write_file_in_workspace(&workspace, "../outside/secret.txt", "pwn", None).is_err());
         assert!(
-            write_file_in_workspace(&workspace, "sub/missing/../../../outside/pwn.txt", "pwn")
-                .is_err()
+            write_file_in_workspace(
+                &workspace,
+                "sub/missing/../../../outside/pwn.txt",
+                "pwn",
+                None
+            )
+            .is_err()
         );
         assert!(create_file_in_workspace(&workspace, "../outside/new.txt", "pwn").is_err());
         assert!(create_dir_in_workspace(&workspace, "../outside/evil_dir").is_err());
@@ -6800,7 +7160,7 @@ mod tests {
         assert!(workspace.join("src/main.rs").is_file());
         // Valid write, rename, create_dir, and delete
         let written =
-            write_file_in_workspace(&workspace, "src/main.rs", "fn main() { 1; }\n").unwrap();
+            write_file_in_workspace(&workspace, "src/main.rs", "fn main() { 1; }\n", None).unwrap();
         assert_eq!(written["ok"], true);
         let dir_res = create_dir_in_workspace(&workspace, "nested/dir").unwrap();
         assert_eq!(dir_res["ok"], true);
@@ -6816,10 +7176,33 @@ mod tests {
 
         // Absolute outside path & NUL byte are blocked
         assert!(
-            write_file_in_workspace(&workspace, &secret.to_string_lossy(), "overwrite").is_err()
+            write_file_in_workspace(&workspace, &secret.to_string_lossy(), "overwrite", None)
+                .is_err()
         );
-        assert!(write_file_in_workspace(&workspace, "bad\0name.txt", "x").is_err());
+        assert!(write_file_in_workspace(&workspace, "bad\0name.txt", "x", None).is_err());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "top secret");
+    }
+
+    #[test]
+    fn editor_save_checks_the_reviewed_contents_and_accepts_a_retry() {
+        let workspace = tempfile::tempdir().unwrap();
+        let file = workspace.path().join("note.txt");
+        std::fs::write(&file, "on disk").unwrap();
+        let conflict =
+            write_file_in_workspace(workspace.path(), "note.txt", "my changes", Some("old text"));
+        assert!(
+            conflict
+                .unwrap_err()
+                .to_string()
+                .contains("changed on disk")
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "on disk");
+
+        for _ in 0..2 {
+            write_file_in_workspace(workspace.path(), "note.txt", "my changes", Some("on disk"))
+                .unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "my changes");
     }
 
     #[tokio::test]
@@ -7165,7 +7548,7 @@ mod tests {
         });
 
         bridge
-            .submit("resumed-session-uuid", "Second prompt")
+            .submit("resumed-session-uuid", "Second prompt", None)
             .await
             .unwrap();
         responder.await.unwrap();
@@ -7343,7 +7726,7 @@ mod tests {
             let _ = p2.accepted.send(Ok(()));
         });
 
-        bridge.submit(OWN_CHAT, "Turn 1").await.unwrap();
+        bridge.submit(OWN_CHAT, "Turn 1", None).await.unwrap();
         tokio::task::yield_now().await;
         while bridge.owned.lock().unwrap().busy {
             tokio::task::yield_now().await;
@@ -7351,7 +7734,7 @@ mod tests {
         let snap1 = bridge.snapshot(Some(OWN_CHAT)).await;
         assert_eq!(snap1["live_reply"], "Answer 1");
 
-        bridge.submit(OWN_CHAT, "Turn 2").await.unwrap();
+        bridge.submit(OWN_CHAT, "Turn 2", None).await.unwrap();
         let snap2 = bridge.snapshot(Some(OWN_CHAT)).await;
         // live_reply must be current turn only (empty before Turn 2 streams), never "Answer 1"
         assert_eq!(snap2["live_reply"], "");
@@ -7374,7 +7757,7 @@ mod tests {
         assert!(bridge.owned.lock().unwrap().working_dir.is_none());
 
         // submit without open workspace fails with exact message
-        let err_none = bridge.submit(OWN_CHAT, "Fix bug").await.unwrap_err();
+        let err_none = bridge.submit(OWN_CHAT, "Fix bug", None).await.unwrap_err();
         assert!(
             err_none
                 .to_string()
@@ -7384,7 +7767,7 @@ mod tests {
 
         // Non-existent directory also rejected
         bridge.owned.lock().unwrap().working_dir = Some("Z:/does_not_exist_12345".into());
-        let err_missing = bridge.submit(OWN_CHAT, "Fix bug").await.unwrap_err();
+        let err_missing = bridge.submit(OWN_CHAT, "Fix bug", None).await.unwrap_err();
         assert!(
             err_missing
                 .to_string()

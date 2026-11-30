@@ -7,11 +7,12 @@ import { bridge } from '../../services/bridge';
 
 interface QuickOpenModalProps {
   isOpen: boolean;
+  workingDir: string;
   onClose: () => void;
   onOpenFile: (filePath: string) => void;
 }
 
-export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalProps) {
+export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: QuickOpenModalProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
   const dialogRef = useDialogA11y(onClose);
@@ -21,13 +22,34 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
   const [selectedIndex, setSelectedIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
 
+  const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [loadError, setLoadError] = useState('');
+  const [limited, setLimited] = useState(false);
+
   useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setSelectedIndex(0);
-      bridge.fetchFiles().then(setFiles);
+    if (!isOpen) return;
+    let current = true;
+    setQuery('');
+    setSelectedIndex(0);
+    setFiles([]);
+    setLimited(false);
+    if (!workingDir) {
+      setLoadState('idle');
+      return;
     }
-  }, [isOpen]);
+    setLoadState('loading');
+    bridge.listWorkspaceEntries(workingDir).then(entries => {
+      if (!current) return;
+      setFiles(entries.files);
+      setLimited(entries.limited);
+      setLoadState('ready');
+    }).catch(error => {
+      if (!current) return;
+      setLoadError(error instanceof Error ? error.message : String(error));
+      setLoadState('error');
+    });
+    return () => { current = false; };
+  }, [isOpen, workingDir]);
 
   const filtered = useMemo(() => {
     if (!query.trim()) return files.slice(0, 50);
@@ -50,6 +72,7 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
   }, [selectedIndex]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIndex(prev => (filtered.length > 0 ? (prev + 1) % filtered.length : 0));
@@ -59,8 +82,8 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (filtered[selectedIndex]) {
-        onOpenFile(filtered[selectedIndex]);
         onClose();
+        onOpenFile(filtered[selectedIndex]);
       }
     }
   };
@@ -81,30 +104,36 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
           <input
             type="text"
+            aria-label={isAr ? 'البحث عن ملف' : 'Search for a file'}
             value={query}
             onChange={e => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={isAr ? 'البحث عن ملف بالاسم أو المسار… (Ctrl+P)' : 'Type file name to open… (Ctrl+P)'}
-            className="flex-1 bg-transparent text-sm text-[var(--ac-text)] outline-none placeholder:text-zinc-500 font-mono"
+            className="min-w-0 flex-1 bg-transparent text-sm text-[var(--ac-text)] outline-none placeholder:text-[var(--ac-text-dim)] font-mono"
           />
           {query && (
             <button
+              type="button"
+              aria-label={isAr ? 'مسح البحث' : 'Clear file search'}
               onClick={() => setQuery('')}
-              className="p-1 rounded text-zinc-500 hover:text-zinc-300"
+              className="p-1 rounded text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]"
             >
               <X size={14} />
             </button>
           )}
-          <span className="text-[10px] font-mono text-zinc-500 px-2 py-0.5 rounded bg-white/5 border border-white/5">
-            {filtered.length} {isAr ? 'نتائج' : 'results'}
-          </span>
+          <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={onClose} className="p-1 rounded hover:bg-[var(--ac-control-hover)]">
+            <X size={16} />
+          </button>
         </div>
 
         {/* Results List */}
         <div ref={listRef} className="max-h-[380px] overflow-y-auto p-2 space-y-1">
           {filtered.length === 0 ? (
-            <div className="p-8 text-center text-xs text-zinc-500 font-mono italic">
-              {isAr ? 'لا توجد ملفات مطابقة' : 'No matching files found'}
+            <div className="p-8 text-center text-xs text-[var(--ac-text-dim)] font-mono italic">
+              {!workingDir ? (isAr ? 'افتح مساحة عمل أولًا.' : 'Open a workspace to search its files.')
+                : loadState === 'loading' ? <span role="status">{isAr ? 'جاري تحميل الملفات…' : 'Loading files…'}</span>
+                : loadState === 'error' ? <span role="alert">{loadError}</span>
+                : (isAr ? 'لا توجد ملفات مطابقة' : 'No matching files found')}
             </div>
           ) : (
             filtered.map((filePath, idx) => {
@@ -115,27 +144,28 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
               const dirPath = parts.join('/');
 
               return (
-                <div
+                <button
+                  type="button"
                   key={filePath}
                   onClick={() => {
-                    onOpenFile(filePath);
                     onClose();
+                    onOpenFile(filePath);
                   }}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   className={cn(
-                    'flex items-center justify-between px-3 py-2 rounded-xl text-xs font-mono cursor-pointer transition-all',
+                    'flex w-full text-start items-center justify-between px-3 py-2 rounded-xl text-xs font-mono cursor-pointer transition-all',
                     isSelected
                       ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[rgba(241,200,106,0.3)] shadow-sm'
-                      : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200 border border-transparent'
+                      : 'text-[var(--ac-text-muted)] hover:bg-white/5 hover:text-[var(--ac-text)] border border-transparent'
                   )}
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
                     {getFileIcon(fileName)}
-                    <span className={cn('text-xs truncate', isSelected ? 'text-[var(--ac-gold)]' : 'text-zinc-200')}>
+                    <span className={cn('text-xs truncate', isSelected ? 'text-[var(--ac-gold)]' : 'text-[var(--ac-text)]')}>
                       {fileName}
                     </span>
                     {dirPath && (
-                      <span className="text-[11px] text-zinc-500 truncate font-sans">
+                      <span className="text-[11px] text-[var(--ac-text-dim)] truncate font-sans">
                         {dirPath}
                       </span>
                     )}
@@ -147,14 +177,14 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
                       <CornerDownLeft size={12} />
                     </div>
                   )}
-                </div>
+                </button>
               );
             })
           )}
         </div>
 
         {/* Modal Footer Key Hints */}
-        <div className="px-4 py-2 border-t border-[var(--ac-border)] bg-[#0C0F17] flex items-center justify-between text-[11px] text-zinc-500 select-none">
+        <div className="px-4 py-2 border-t border-[var(--ac-border)] bg-[var(--ac-bg-code)] flex items-center justify-between text-[11px] text-[var(--ac-text-dim)] select-none">
           <div className="flex items-center gap-4">
             <span className="flex items-center gap-1">
               <kbd className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px]">↑</kbd>
@@ -171,7 +201,7 @@ export function QuickOpenModal({ isOpen, onClose, onOpenFile }: QuickOpenModalPr
             </span>
           </div>
 
-          <span className="font-mono text-zinc-600">AlphaCode Quick Open</span>
+          {limited && <span className="text-[var(--ac-text-dim)]">{isAr ? 'قائمة محدودة' : 'Listing limited'}</span>}
         </div>
       </div>
     </div>
@@ -195,5 +225,5 @@ function getFileIcon(filename: string) {
   if (lower.endsWith('.css') || lower.endsWith('.scss')) {
     return <FileType size={14} className="text-pink-400 shrink-0" />;
   }
-  return <File size={14} className="text-zinc-400 shrink-0" />;
+  return <File size={14} className="text-[var(--ac-text-muted)] shrink-0" />;
 }

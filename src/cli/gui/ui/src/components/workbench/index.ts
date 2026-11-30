@@ -23,6 +23,3 @@ export { TelemetryBar } from './TelemetryBar';
 
 export { SlashCommandsMenu, SLASH_COMMANDS } from './SlashCommandsMenu';
 export type { SlashCommand } from './SlashCommandsMenu';
-
-export { PermissionRequestCard } from './PermissionRequestCard';
-export type { RiskLevel, PermissionRequestProps } from './PermissionRequestCard';

@@ -8,11 +8,13 @@ The desktop opens in the directory you launched it from. If that directory is yo
 
 Type a message in **Chat** and press Enter to send it. Shift+Enter adds a line. The model picker shows the models available to the connected providers. If the list is empty, open **Settings** to connect a provider. When AlphaCode can't load the catalog or complete a response, the chat shows an error.
 
-Select a conversation in the sidebar to open its history. Use the star to save it. Search within a conversation with **Search** or Ctrl+F.
+When a provider streams reasoning, the **Thinking Process** card updates during generation. Use the card header to collapse it while the response continues.
+
+Select a conversation in the sidebar to open its history. Use the star to save it. Search within a conversation with **Search** or Ctrl+F. **Rewind** lets you choose the last message to keep. **New chat** starts a separate conversation. Deleting a saved conversation requires confirmation. Close the conversation in another AlphaCode window before deleting it here.
 
 ## Terminal and workspace
 
-The **Terminal** tab runs shell commands in the selected workspace. Try `git status` or `/help`. Use **Open Chat** to return to the chat composer. **Diffs** and **Files** let you inspect the workspace.
+The **Terminal** tab runs shell commands in the selected workspace. If a command started by a desktop chat requests input, AlphaCode opens a separate dialog. Password input is masked. Try `git status` or `/help`. Use **Open Chat** to return to the chat composer. **Diffs** shows changes in the active Git workspace. **Files** lets you browse and edit UTF-8 text files up to 512 KiB. If a file changes on disk before a save, AlphaCode keeps your edit in the editor and asks you to reopen the file. Use Ctrl+P (Cmd+P on macOS) to find a file quickly. Unsaved file edits and terminal output stay available when you switch tabs.
 
 ## Other launch options
 

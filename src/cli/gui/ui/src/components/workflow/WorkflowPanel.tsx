@@ -1,16 +1,17 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, CheckSquare, Square, Bot, Cpu } from 'lucide-react';
+import { ChevronDown, ChevronRight, CheckSquare, Square, Bot, Cpu, X } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
 
 interface WorkflowPanelProps {
   workflow: WorkflowState;
+  onClose: () => void;
 }
 
 type Tab = 'todos' | 'plan' | 'agents';
 
-export function WorkflowPanel({ workflow }: WorkflowPanelProps) {
+export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
   const { t } = useTranslation();
   const [tab, setTab] = useState<Tab>('todos');
   const [collapsed, setCollapsed] = useState(false);
@@ -19,19 +20,12 @@ export function WorkflowPanel({ workflow }: WorkflowPanelProps) {
   const totalTodos = workflow.todos.length;
 
   return (
-    <div
-      className="shrink-0 flex flex-col"
-      style={{
-        width: '280px',
-        background: 'var(--ac-bg-sidebar)',
-        borderLeft: '1px solid var(--ac-border)',
-      }}
-    >
-      {/* Header */}
+    <aside id="workflow-panel" className="ac-workflow-panel shrink-0 flex flex-col" aria-label={t('workflowPanel')}>
+      <div className="flex shrink-0 items-center border-b border-[var(--ac-border)]">
       <button
+        aria-expanded={!collapsed}
         onClick={() => setCollapsed(v => !v)}
         className="flex items-center gap-2 px-3 py-2.5 w-full"
-        style={{ borderBottom: '1px solid var(--ac-border)' }}
       >
         {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
         <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--ac-text-dim)' }}>
@@ -46,6 +40,10 @@ export function WorkflowPanel({ workflow }: WorkflowPanelProps) {
           </span>
         )}
       </button>
+      <button type="button" onClick={onClose} aria-label={t('close')} className="p-2 me-1 rounded hover:bg-[var(--ac-control-hover)]">
+        <X size={15} />
+      </button>
+      </div>
 
       {!collapsed && (
         <>
@@ -79,7 +77,7 @@ export function WorkflowPanel({ workflow }: WorkflowPanelProps) {
           </div>
         </>
       )}
-    </div>
+    </aside>
   );
 }
 
