@@ -642,7 +642,7 @@ ${detail.prompt}` : detail.prompt;
       )}
 
       <div
-        className="rounded-2xl overflow-visible gold-focus transition-all"
+        className="ac-composer-editor rounded-2xl overflow-visible transition-colors"
         style={{
           background: 'var(--ac-bg-surface)',
           border: '1px solid var(--ac-border)',
@@ -770,8 +770,9 @@ ${detail.prompt}` : detail.prompt;
             )}
           </div>
 
-          {/* Effort pills */}
           <div
+            role="group"
+            aria-label={isAr ? 'جهد الاستدلال' : 'Reasoning effort'}
             className="flex items-center gap-0.5 rounded-lg p-0.5"
             style={{ background: 'var(--ac-bg-elevated)', border: '1px solid var(--ac-border)' }}
           >

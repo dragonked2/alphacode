@@ -13,25 +13,25 @@
   --ac-gold-text:       #1E1605;
 
   /* -- Backgrounds (dark graphite) -- */
-  --ac-bg-window:       #13161C;
-  --ac-bg-sidebar:      #171B23;
-  --ac-bg-canvas:       #11141A;
-  --ac-bg-surface:      #1C2029;
+  --ac-bg-window:       #16191F;
+  --ac-bg-sidebar:      #191D25;
+  --ac-bg-canvas:       #12151B;
+  --ac-bg-surface:      #20252F;
   --ac-bg-elevated:     #242A35;
   --ac-bg-code:         #141820;
   --ac-bg-user-msg:     #272A32;
 
   /* -- Text -- */
   --ac-text:            #F3F3ED;
-  --ac-text-muted:      #C6C7BC;
-  --ac-text-dim:        #A1A497;
+  --ac-text-muted:      #C5CAD4;
+  --ac-text-dim:        #A4ADBD;
 
   /* -- Borders & Glows -- */
   --ac-border:          rgba(255, 255, 255, 0.10);
   --ac-border-subtle:   rgba(255, 255, 255, 0.06);
   --ac-border-glow:     rgba(245, 196, 81, 0.34);
   --ac-surface-sheen:   none;
-  --ac-composer-glow:   0 8px 30px rgba(8, 12, 24, 0.42), 0 0 0 1px rgba(245, 196, 81, 0.14);
+  --ac-composer-glow:   0 8px 22px rgba(8, 12, 24, 0.27);
 
   /* -- Status -- */
   --ac-success:         #5CE0A8;
@@ -79,7 +79,7 @@ body.light {
   --ac-border-subtle:   rgba(15, 23, 42, 0.06);
   --ac-border-glow:     rgba(200, 138, 18, 0.36);
   --ac-surface-sheen:   none;
-  --ac-composer-glow:   0 6px 24px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(200, 138, 18, 0.16);
+  --ac-composer-glow:   0 6px 18px rgba(15, 23, 42, 0.09);
 
   --ac-success:         #15803D;
   --ac-warning:         #B45309;
@@ -224,18 +224,28 @@ body.light {
   max-inline-size: 100%;
   padding: 3px;
   border: 1px solid var(--ac-border-subtle);
-  border-radius: 9px;
-  background: var(--ac-bg-code);
+  border-radius: 11px;
+  background: var(--ac-bg-canvas);
 }
 .ac-view-tab {
   min-inline-size: 0;
-  min-block-size: 32px;
-  padding-inline: .55rem;
-  border-radius: 6px;
+  min-block-size: 34px;
+  padding-inline: .65rem;
+  border-radius: 8px;
   white-space: nowrap;
 }
 .ac-view-tab svg { flex: none; }
-.ac-view-tab[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--ac-gold); }
+.ac-view-tab[aria-current="page"] {
+  box-shadow: inset 0 0 0 1px var(--ac-border-glow);
+}
+.ac-header-actions button { min-block-size: 30px; }
+.ac-sidebar { inline-size: clamp(15rem, 23vw, 18rem); }
+.ac-file-preview :is(button, a), .ac-settings-nav > button { min-block-size: 32px; }
+.ac-transcript { scrollbar-gutter: stable; }
+.ac-composer-editor:focus-within { border-color: var(--ac-border-glow) !important; }
+.ac-composer-editor :disabled { cursor: not-allowed; }
+.ac-settings-dialog { min-block-size: min(42rem, 88dvh); }
+.ac-settings-content { scrollbar-gutter: stable; }
 .ac-sidebar-backdrop, .ac-workflow-backdrop { display: none; }
 .ac-workbench-main { container-type: inline-size; }
 .ac-workbench-pane {
@@ -265,8 +275,12 @@ body.light {
 }
 .ac-chat-welcome {
   display: grid;
-  gap: 1.1rem;
+  gap: 1.25rem;
   inline-size: min(100%, 36rem);
+  padding: clamp(1rem, 3.5cqi, 2rem);
+  border: 1px solid var(--ac-border);
+  border-radius: 18px;
+  background: var(--ac-bg-surface);
 }
 .ac-chat-welcome-title {
   font-size: clamp(1.3rem, 4.5cqi, 2.1rem);

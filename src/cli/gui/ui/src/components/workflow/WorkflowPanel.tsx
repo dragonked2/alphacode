@@ -50,7 +50,7 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
         <>
           {/* Tabs */}
           <div
-            className="flex px-2 pt-2 gap-0.5"
+            className="grid grid-cols-3 px-2 pt-2 gap-0.5"
             style={{ borderBottom: '1px solid var(--ac-border)' }}
           >
             {(['todos', 'plan', 'agents'] as Tab[]).map(tabId => (
@@ -64,7 +64,7 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
                     ? 'text-[var(--ac-text)]'
                     : 'text-[var(--ac-text-dim)] hover:text-[var(--ac-text-muted)]',
                 )}
-                style={tab === tabId ? { background: 'var(--ac-bg-canvas)' } : undefined}
+                style={tab === tabId ? { background: 'var(--ac-gold-soft)' } : undefined}
               >
                 {t(tabId as 'todos' | 'plan' | 'agents')}
               </button>

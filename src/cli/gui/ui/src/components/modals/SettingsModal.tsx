@@ -450,7 +450,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         aria-modal="true"
         aria-label={lang === 'ar' ? 'الإعدادات' : 'Settings'}
         tabIndex={-1}
-        className="rounded-2xl w-full max-w-4xl max-h-[88vh] overflow-hidden flex flex-col shadow-2xl animate-scaleIn border"
+        className="ac-settings-dialog rounded-2xl w-full max-w-4xl max-h-[88dvh] overflow-hidden flex flex-col shadow-2xl animate-scaleIn border"
         style={{
           background: 'var(--ac-bg-window)',
           borderColor: 'var(--ac-border)',
@@ -515,7 +515,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
           </nav>
 
           {/* Section Content */}
-          <div ref={sectionContent} className="min-w-0 flex-1 overflow-auto p-4 sm:p-6 space-y-6 bg-[var(--ac-bg-canvas)]">
+          <div ref={sectionContent} className="ac-settings-content min-w-0 flex-1 overflow-auto p-4 sm:p-6 space-y-6 bg-[var(--ac-bg-canvas)]">
             {/* ── Section: Providers & Multi-Account Auth ── */}
             {section === 'providers' && (
               <div className="space-y-6">
