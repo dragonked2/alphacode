@@ -74,6 +74,26 @@ async fn handle_clear_session_replaces_runtime_handles_and_updates_shutdown_regi
     let (swarm_event_tx, _swarm_event_rx) = broadcast::channel::<SwarmEvent>(8);
     let (client_event_tx, mut client_event_rx) = mpsc::unbounded_channel::<ServerEvent>();
 
+    // Seed persisted todo state for the old session: a clear must wipe it so
+    // resuming the old id cannot resurrect the leftover plan.
+    crate::todo::save_todos(
+        old_session_id,
+        &[crate::alphacode_task_types::TodoItem {
+            content: "leftover work".to_string(),
+            status: "pending".to_string(),
+            priority: "medium".to_string(),
+            id: "leftover".to_string(),
+            ..crate::alphacode_task_types::TodoItem::default()
+        }],
+    )?;
+    crate::todo::save_plan(
+        old_session_id,
+        &crate::alphacode_task_types::TodoPlan {
+            user_intention: Some("leftover intention".to_string()),
+            ..crate::alphacode_task_types::TodoPlan::default()
+        },
+    )?;
+
     let mut client_session_id = old_session_id.to_string();
     handle_clear_session(
         7,
@@ -101,6 +121,16 @@ async fn handle_clear_session_replaces_runtime_handles_and_updates_shutdown_regi
     .await;
 
     assert_ne!(client_session_id, old_session_id);
+
+    assert!(
+        crate::todo::load_todos(old_session_id)?.is_empty(),
+        "clear must remove the old session's persisted todos"
+    );
+    assert_eq!(
+        crate::todo::load_plan(old_session_id)?,
+        crate::alphacode_task_types::TodoPlan::default(),
+        "clear must remove the old session's persisted plan"
+    );
 
     old_queue
         .lock()

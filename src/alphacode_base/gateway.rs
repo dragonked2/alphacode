@@ -36,6 +36,7 @@ pub use control::{
     parse_remote_command, revoke_device, set_gateway_enabled,
 };
 pub use registry::DeviceRegistry;
+use registry::PairingAttemptLimiter;
 
 /// Default gateway port ("jc" on phone keypad = 52, but we use 7643)
 pub const DEFAULT_PORT: u16 = 7643;
@@ -60,6 +61,47 @@ impl Default for GatewayConfig {
             enabled: false,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bind safety (review-28 #6)
+// ---------------------------------------------------------------------------
+
+/// True when `bind_addr` names only this machine: a loopback IP (the whole
+/// 127.0.0.0/8 range or ::1) or the `localhost` name. Anything else —
+/// wildcards, LAN addresses, other hostnames, and unparseable values — is
+/// treated as non-loopback (fail closed).
+pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    let addr = bind_addr.trim().trim_matches(|c| c == '[' || c == ']');
+    if addr.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    addr.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Validate a gateway bind before any socket is opened.
+///
+/// The gateway listener in this file is plain TCP/WebSocket: there is no
+/// TLS termination in the gateway today, so there is no `tls_enabled`
+/// configuration that could make a non-loopback bind safe. Until a TLS
+/// listener exists, `tls_enabled` must be passed as `false` (as
+/// `run_gateway` does) and every non-loopback bind is rejected at startup
+/// rather than silently exposing device tokens and session traffic in
+/// cleartext to the LAN. The parameter is kept explicit so that when TLS
+/// support lands, the call site flips one argument instead of rediscovering
+/// this check.
+pub fn validate_gateway_bind(bind_addr: &str, tls_enabled: bool) -> Result<()> {
+    if is_loopback_bind(bind_addr) || tls_enabled {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Refusing to start gateway on non-loopback bind '{bind_addr}' without TLS: \
+         the gateway has no TLS listener, so remote binds would expose pairing and \
+         session traffic in cleartext. Bind 127.0.0.1 (e.g. behind a Tailscale/SSH \
+         tunnel or a TLS-terminating proxy) instead."
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +183,13 @@ pub async fn run_gateway(
     if !config.enabled {
         set_gateway_state(GatewayRuntimeState::Disabled);
         return Ok(());
+    }
+
+    // Fail closed before binding: no TLS listener exists for the gateway
+    // today, so only loopback binds are permitted (see validate_gateway_bind).
+    if let Err(error) = validate_gateway_bind(&config.bind_addr, false) {
+        set_gateway_state(GatewayRuntimeState::Disabled);
+        return Err(error);
     }
 
     let registry = Arc::new(tokio::sync::RwLock::new(DeviceRegistry::load()));
@@ -284,7 +333,11 @@ async fn handle_ws_connection(
     client_tx: tokio::sync::mpsc::UnboundedSender<GatewayClient>,
 ) -> Result<()> {
     // Perform WebSocket handshake with a callback to inspect headers.
-    // Prefer Authorization headers, but continue accepting ?token= for browser clients.
+    // Only the Authorization header is accepted. Query-string tokens
+    // (?token=…) are rejected outright (review-28 #6): URLs are written to
+    // proxy/server logs, browser history, and referrer headers, so a device
+    // token in a query string is effectively a published token. Browser
+    // clients must send `Authorization: Bearer <token>` during the upgrade.
     // Token validation happens HERE, before the handshake completes, so
     // revoked/unknown tokens receive a proper 401 instead of a silent
     // accept-then-drop (which clients cannot distinguish from network flakes).
@@ -310,6 +363,13 @@ async fn handle_ws_connection(
                 }
 
                 let ws_auth = extract_ws_auth(request)?;
+                if ws_auth.source == WsAuthSource::Query {
+                    return Err(ws_error_response(
+                        401,
+                        "Unauthorized",
+                        "Query-string tokens are not accepted; use the Authorization: Bearer header",
+                    ));
+                }
                 // Reload from disk to pick up newly paired or revoked devices.
                 let device = authorize_ws_device(&DeviceRegistry::load(), &ws_auth.token)?;
                 let mut guard = auth_cb
@@ -331,11 +391,13 @@ async fn handle_ws_connection(
     let token = auth.token;
     let (device_name, device_id) = (device.name, device.id);
 
+    // Defense in depth: the handshake callback already rejects query-string
+    // tokens, but never let one reach a session even if that check regresses.
     if auth.source == WsAuthSource::Query {
-        logging::info(&format!(
-            "Gateway: {} connected with deprecated query token auth",
-            peer_addr
-        ));
+        anyhow::bail!(
+            "Gateway: refusing query-string token auth from {peer_addr}; \
+             use the Authorization: Bearer header"
+        );
     }
 
     {
@@ -570,7 +632,7 @@ async fn handle_http(
         ("POST", "/pair") => {
             // Extract JSON body (after \r\n\r\n)
             let body_str = request.split("\r\n\r\n").nth(1).unwrap_or("");
-            handle_pair_request(body_str, &registry).await
+            handle_pair_request(body_str, &registry, peer_addr).await
         }
 
         ("OPTIONS", _) => {
@@ -588,6 +650,46 @@ async fn handle_http(
     tcp_stream.write_all(&response).await?;
     tcp_stream.shutdown().await?;
     Ok(())
+}
+
+// Per-peer pairing attempt limiters, keyed by source IP (review-28 #6).
+/// Ports are not part of the key: an attacker rotating ephemeral ports must
+/// not reset their budget. Entries are tiny and bounded by distinct source
+/// IPs seen by this process; lockout state is intentionally not persisted.
+static PAIRING_LIMITERS: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, PairingAttemptLimiter>>,
+> = OnceLock::new();
+
+fn pairing_limiters()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, PairingAttemptLimiter>> {
+    PAIRING_LIMITERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn pairing_is_locked_out(peer: std::net::IpAddr) -> bool {
+    let mut limiters = pairing_limiters()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    limiters
+        .entry(peer)
+        .or_default()
+        .is_locked_out(std::time::Instant::now())
+}
+
+fn pairing_record_failure(peer: std::net::IpAddr) -> bool {
+    let mut limiters = pairing_limiters()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    limiters
+        .entry(peer)
+        .or_default()
+        .record_failure(std::time::Instant::now())
+}
+
+fn pairing_record_success(peer: std::net::IpAddr) {
+    let mut limiters = pairing_limiters()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    limiters.entry(peer).or_default().record_success();
 }
 
 /// Handle POST /pair request.
@@ -613,6 +715,7 @@ async fn handle_http(
 async fn handle_pair_request(
     body: &str,
     registry: &Arc<tokio::sync::RwLock<DeviceRegistry>>,
+    peer_addr: SocketAddr,
 ) -> Vec<u8> {
     #[derive(serde::Deserialize)]
     struct PairRequest {
@@ -620,6 +723,16 @@ async fn handle_pair_request(
         device_id: String,
         device_name: String,
         apns_token: Option<String>,
+    }
+
+    // Brute-force guard first: a locked-out peer gets 429 without its code
+    // being checked at all (checking it would consume a valid code and leak
+    // validity through timing/behaviour differences).
+    if pairing_is_locked_out(peer_addr.ip()) {
+        let body = serde_json::json!({
+            "error": "Too many failed pairing attempts; try again later"
+        });
+        return http_response(429, "Too Many Requests", &body.to_string());
     }
 
     let req: PairRequest = match serde_json::from_str(body) {
@@ -636,9 +749,17 @@ async fn handle_pair_request(
     *reg = DeviceRegistry::load();
 
     if !reg.validate_code(&req.code) {
+        let locked = pairing_record_failure(peer_addr.ip());
+        if locked {
+            logging::error(&format!(
+                "Gateway: pairing lockout engaged for {} after repeated invalid codes",
+                peer_addr.ip()
+            ));
+        }
         let body = serde_json::json!({"error": "Invalid or expired pairing code"});
         return http_response(401, "Unauthorized", &body.to_string());
     }
+    pairing_record_success(peer_addr.ip());
 
     let token = reg.pair_device(
         req.device_id.clone(),
@@ -760,6 +881,49 @@ fn system_hostname() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateway_bind_validation_allows_loopback_without_tls() {
+        for addr in ["127.0.0.1", "127.0.0.53", "::1", "[::1]", "localhost"] {
+            assert!(
+                validate_gateway_bind(addr, false).is_ok(),
+                "loopback bind {addr} must be allowed"
+            );
+            assert!(is_loopback_bind(addr), "{addr}");
+        }
+    }
+
+    #[test]
+    fn gateway_bind_validation_rejects_non_loopback_without_tls() {
+        for addr in [
+            "0.0.0.0",
+            "::",
+            "192.168.1.10",
+            "100.64.1.5",
+            "example.com",
+            "",
+        ] {
+            assert!(
+                validate_gateway_bind(addr, false).is_err(),
+                "non-loopback bind {addr:?} without TLS must fail closed"
+            );
+            assert!(!is_loopback_bind(addr), "{addr:?}");
+        }
+    }
+
+    #[test]
+    fn gateway_bind_validation_allows_non_loopback_only_with_tls() {
+        // The parameter exists for a future TLS listener; today run_gateway
+        // always passes false, so this arm is unreachable in production.
+        assert!(validate_gateway_bind("0.0.0.0", true).is_ok());
+    }
+
+    #[test]
+    fn gateway_default_config_binds_loopback_only() {
+        let config = GatewayConfig::default();
+        assert_eq!(config.bind_addr, "127.0.0.1");
+        assert!(validate_gateway_bind(&config.bind_addr, false).is_ok());
+    }
 
     #[test]
     fn gateway_retry_delay_is_bounded_exponential_backoff() {

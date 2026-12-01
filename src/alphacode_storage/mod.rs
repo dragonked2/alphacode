@@ -158,13 +158,36 @@ fn sanitize_discriminator(raw: &str) -> String {
 }
 
 fn ensure_private_runtime_dir(path: &Path) {
-    if let Err(e) = std::fs::create_dir_all(path) {
-        tracing::warn!("Failed to create runtime dir {}: {}", path.display(), e);
-    }
     #[cfg(unix)]
     {
+        use std::os::unix::fs::DirBuilderExt;
+        // Create with mode 0700 in the same syscall that creates the
+        // directory, so a fallback runtime dir under a shared temp dir is
+        // never briefly world-traversable (create_dir_all + chmod left that
+        // window and silently raced another local user planting files).
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                tracing::warn!("Failed to create runtime dir {}: {}", path.display(), e);
+                return;
+            }
+        }
+        // Pre-existing directory: tighten a legacy permissive mode. A chmod
+        // failure is logged, not swallowed — a runtime dir we cannot make
+        // private holds sockets other local users could connect to.
         if let Err(e) = crate::alphacode_core::fs::set_directory_permissions_owner_only(path) {
-            tracing::warn!("Failed to set permissions on {}: {}", path.display(), e);
+            tracing::warn!(
+                "Failed to restrict runtime dir {} to owner-only: {}",
+                path.display(),
+                e
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(e) = std::fs::create_dir_all(path) {
+            tracing::warn!("Failed to create runtime dir {}: {}", path.display(), e);
         }
     }
 }

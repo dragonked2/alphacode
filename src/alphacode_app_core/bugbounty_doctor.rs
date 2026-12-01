@@ -39,32 +39,32 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         binary: "subfinder",
         purpose: "Passive subdomain enumeration",
-        install: "go: go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest",
+        install: "go: go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0",
     },
     ToolSpec {
         binary: "httpx",
         purpose: "HTTP probe + tech fingerprint",
-        install: "go: go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest",
+        install: "go: go install -v github.com/projectdiscovery/httpx/cmd/httpx@v1.12.0",
     },
     ToolSpec {
         binary: "nuclei",
         purpose: "Template-driven vuln scanner",
-        install: "go: go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+        install: "go: go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1",
     },
     ToolSpec {
         binary: "katana",
         purpose: "Next-gen web crawler",
-        install: "go: go install -v github.com/projectdiscovery/katana/cmd/katana@latest",
+        install: "go: go install -v github.com/projectdiscovery/katana/cmd/katana@v1.8.0",
     },
     ToolSpec {
         binary: "naabu",
         purpose: "Fast port scanner",
-        install: "go: go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest",
+        install: "go: go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.7.0",
     },
     ToolSpec {
         binary: "dnsx",
         purpose: "DNS toolkit",
-        install: "go: go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest",
+        install: "go: go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1",
     },
     // Alternative recon sources
     ToolSpec {
@@ -75,23 +75,23 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         binary: "assetfinder",
         purpose: "Find related domains",
-        install: "go: go install -v github.com/tomnomnom/assetfinder@latest",
+        install: "go: go install -v github.com/tomnomnom/assetfinder@v0.1.1",
     },
     ToolSpec {
         binary: "gau",
         purpose: "Get All URLs (Wayback, Common Crawl, OTX)",
-        install: "go: go install -v github.com/lc/gau/v2/cmd/gau@latest",
+        install: "go: go install -v github.com/lc/gau/v2/cmd/gau@v2.2.4",
     },
     ToolSpec {
         binary: "waybackurls",
         purpose: "Pull URLs from Wayback Machine",
-        install: "go: go install -v github.com/tomnomnom/waybackurls@latest",
+        install: "go: go install -v github.com/tomnomnom/waybackurls@v0.1.0",
     },
     // Pipeline plumbing
     ToolSpec {
         binary: "anew",
         purpose: "Append-only deduplication",
-        install: "go: go install -v github.com/tomnomnom/anew@latest",
+        install: "go: go install -v github.com/tomnomnom/anew@v0.1.1",
     },
     ToolSpec {
         binary: "jq",
@@ -102,7 +102,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         binary: "ffuf",
         purpose: "Fast web fuzzer",
-        install: "go: go install -v github.com/ffuf/ffuf/v2@latest",
+        install: "go: go install -v github.com/ffuf/ffuf/v2@v2.3.0",
     },
     ToolSpec {
         binary: "dirb",
@@ -112,7 +112,7 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         binary: "gobuster",
         purpose: "Directory/DNS/VHost brute-forcer",
-        install: "go: go install -v github.com/OJ/gobuster/v3@latest",
+        install: "go: go install -v github.com/OJ/gobuster/v3@v3.8.2",
     },
     ToolSpec {
         binary: "sqlmap",
@@ -149,67 +149,67 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         binary: "unfurl",
         purpose: "URL parsing and normalization",
-        install: "go: go install -v github.com/tomnomnom/unfurl@latest",
+        install: "go: go install -v github.com/tomnomnom/unfurl@v0.4.3",
     },
     ToolSpec {
         binary: "meg",
         purpose: "URL extraction at scale",
-        install: "go: go install -v github.com/tomnomnom/meg@latest",
+        install: "go: go install -v github.com/tomnomnom/meg@v0.3.0",
     },
     ToolSpec {
         binary: "gf",
         purpose: "Grep patterns for vulnerability discovery",
-        install: "go: go install -v github.com/tomnomnom/gf@latest",
+        install: "go: go install -v github.com/tomnomnom/gf@v0.0.0-20200618134122-dcd4c361f9f5",
     },
     ToolSpec {
         binary: "feroxbuster",
         purpose: "Fast content discovery",
-        install: "go: go install -v github.com/epi052/feroxbuster@latest",
+        install: "go: go install -v github.com/epi052/feroxbuster@v2.13.1+incompatible",
     },
     ToolSpec {
         binary: "hakrawler",
         purpose: "Web crawler with JavaScript parsing",
-        install: "go: go install -v github.com/hakluke/hakrawler@latest",
+        install: "go: go install -v github.com/hakluke/hakrawler@v0.0.0-20260805040537-52a16fe61bd1",
     },
     ToolSpec {
         binary: "gospider",
         purpose: "Fast web spider",
-        install: "go: go install -v github.com/jaeles-project/gospider@latest",
+        install: "go: go install -v github.com/jaeles-project/gospider@v1.1.6",
     },
     ToolSpec {
         binary: "dalfox",
         purpose: "XSS scanner and payload generator",
-        install: "go: go install -v github.com/hahwul/dalfox/v2@latest",
+        install: "go: go install -v github.com/hahwul/dalfox/v2@v2.13.1",
     },
     ToolSpec {
         binary: "kxss",
         purpose: "XSS reflection finder",
-        install: "go: go install -v github.com/Emoe/kxss@latest",
+        install: "go: go install -v github.com/Emoe/kxss@v0.0.0-20260531193025-acb2dc76e840",
     },
     ToolSpec {
         binary: "corsy",
         purpose: "CORS misconfiguration scanner",
-        install: "go: go install -v github.com/s0md3v/Corsy@latest",
+        install: "go: go install -v github.com/s0md3v/Corsy@v0.0.0-20211120050549-2985ae24da52",
     },
     ToolSpec {
         binary: "crlfuzz",
         purpose: "CRLF injection scanner",
-        install: "go: go install -v github.com/dwisiswant0/crlfuzz/cmd/crlfuzz@latest",
+        install: "go: go install -v github.com/dwisiswant0/crlfuzz/cmd/crlfuzz@v1.4.1",
     },
     ToolSpec {
         binary: "cariddi",
         purpose: "Web crawler and scanner",
-        install: "go: go install -v github.com/edoardottt/cariddi/cmd/cariddi@latest",
+        install: "go: go install -v github.com/edoardottt/cariddi/cmd/cariddi@v1.4.6",
     },
     ToolSpec {
         binary: "httprobe",
         purpose: "Probe live hosts",
-        install: "go: go install -v github.com/tomnomnom/httprobe@latest",
+        install: "go: go install -v github.com/tomnomnom/httprobe@v0.1.2",
     },
     ToolSpec {
         binary: "qsreplace",
         purpose: "Query string parameter replacer",
-        install: "go: go install -v github.com/tomnomnom/qsreplace@latest",
+        install: "go: go install -v github.com/tomnomnom/qsreplace@v0.0.3",
     },
 ];
 

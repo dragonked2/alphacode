@@ -340,7 +340,9 @@ impl BuildRequest {
     fn status_path(&self) -> Option<PathBuf> {
         self.status_file.as_ref().map(PathBuf::from).or_else(|| {
             self.background_task_id.as_ref().map(|task_id| {
-                std::env::temp_dir()
+                // Private runtime dir (0700), matching background::task_dir —
+                // not the predictable shared temp dir (review item 16).
+                crate::storage::runtime_dir()
                     .join("alphacode-bg-tasks")
                     .join(format!("{}.status.json", task_id))
             })

@@ -24,11 +24,52 @@ pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("TMPDIR") {
         return PathBuf::from(dir);
     }
-    fallback_runtime_dir()
+    let dir = fallback_runtime_dir();
+    ensure_private_runtime_dir(&dir);
+    dir
 }
 
 fn fallback_runtime_dir() -> PathBuf {
     std::env::temp_dir().join(format!("alphacode-{}", runtime_user_discriminator()))
+}
+
+/// Mirror of `alphacode_storage::ensure_private_runtime_dir`: the fallback
+/// dir lives under a shared temp dir, so create it 0700 atomically (mode on
+/// the creating syscall, not a later chmod) and tighten a pre-existing dir.
+/// This module stays dependency-light, so failures are reported on stderr
+/// rather than through the crate logger — but they are never swallowed:
+/// sockets in a dir we cannot make private are connectable by other users.
+fn ensure_private_runtime_dir(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                eprintln!(
+                    "alphacode: failed to create runtime dir {}: {error}",
+                    path.display()
+                );
+                return;
+            }
+        }
+        if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+            eprintln!(
+                "alphacode: failed to restrict runtime dir {} to owner-only: {error}",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = std::fs::create_dir_all(path) {
+            eprintln!(
+                "alphacode: failed to create runtime dir {}: {error}",
+                path.display()
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -123,6 +164,22 @@ mod tests {
                 .unwrap(),
             "alphacode-api.sock"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_runtime_dir_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("alphacode-test-runtime");
+        ensure_private_runtime_dir(&dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // A pre-existing permissive dir is tightened, not left as found.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_runtime_dir(&dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 
     #[test]

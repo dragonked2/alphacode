@@ -7,9 +7,60 @@ use std::time::Instant;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-/// Directory for background task output files
+/// Directory for background task output files.
+///
+/// This used to be a predictable, world-traversable
+/// `$TMPDIR/alphacode-bg-tasks` shared by every local user: anyone could
+/// pre-create it, watch task ids appear, or read other users' task output.
+/// It now lives under the private runtime dir (the per-user
+/// `$XDG_RUNTIME_DIR`, or the 0700 fallback `alphacode-<uid>` dir — see
+/// `alphacode_storage::runtime_dir`), and [`ensure_task_dir`] narrows the
+/// directory itself to 0700 on Unix.
 pub(super) fn task_dir() -> PathBuf {
-    std::env::temp_dir().join("alphacode-bg-tasks")
+    crate::storage::runtime_dir().join("alphacode-bg-tasks")
+}
+
+/// Create the background-task directory (0700 on Unix) if needed.
+///
+/// The mode is set at creation time via `DirBuilder::mode`, so the
+/// directory is never briefly world-readable, and re-asserted afterwards
+/// so a legacy pre-created 0755 directory is tightened. Errors are logged,
+/// not swallowed: a directory we cannot make private should be loud,
+/// because task output may contain command output with secrets.
+pub(super) fn ensure_task_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Err(error) = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+        {
+            tracing::warn!(
+                "Failed to create background task dir {}: {}",
+                dir.display(),
+                error
+            );
+            return;
+        }
+        if let Err(error) = crate::alphacode_core::fs::set_directory_permissions_owner_only(dir) {
+            tracing::warn!(
+                "Failed to restrict background task dir {} to owner-only: {}",
+                dir.display(),
+                error
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            tracing::warn!(
+                "Failed to create background task dir {}: {}",
+                dir.display(),
+                error
+            );
+        }
+    }
 }
 
 pub(super) const EXIT_MARKER_PREFIX: &str = "--- Command finished with exit code: ";
@@ -297,5 +348,37 @@ impl TaskResult {
             error: Some(detail.into()),
             status: Some(BackgroundTaskStatus::Superseded),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_dir_uses_the_platform_runtime_dir() {
+        let dir = task_dir();
+        // On macOS, temp_dir() and runtime_dir() can both return the
+        // OS-provided per-user TMPDIR. The Unix mode is tested below.
+        assert_eq!(
+            dir,
+            crate::storage::runtime_dir().join("alphacode-bg-tasks")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_task_dir_creates_owner_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("bg-tasks");
+        ensure_task_dir(&dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        // Re-running on a loosened legacy directory tightens it again.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_task_dir(&dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

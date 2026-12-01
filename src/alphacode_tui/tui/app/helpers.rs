@@ -934,11 +934,35 @@ pub(super) fn extract_image_url(text: &str) -> Option<String> {
 
 /// Download an image from a URL and return (media_type, base64_data).
 /// Uses curl for simplicity (available on all platforms).
+///
+/// The URL is pasted/user-supplied, so it goes through the same SSRF guard
+/// as `webfetch` before curl ever sees it: loopback, private, link-local,
+/// and cloud-metadata targets (by name, literal, or resolved address) are
+/// refused. Redirects are *not* followed (no `-L`): a redirect target would
+/// bypass the guard, and re-validating each hop by hand is what `webfetch`
+/// already does with its own transport. The trade-off is that image hosts
+/// which answer with a redirect no longer resolve here; the caller falls
+/// back to treating the paste as text. `--proto` pins curl itself to
+/// http/https as defence in depth behind the guard's scheme check.
 pub(super) fn download_image_url(url: &str) -> Option<(String, String)> {
     use base64::Engine;
 
+    if crate::tool::webfetch::guard_target_blocking(url).is_err() {
+        return None;
+    }
+
     let output = std::process::Command::new("curl")
-        .args(["-sL", "--max-time", "10", "--max-filesize", "10000000", url])
+        .args([
+            "-s",
+            "--proto",
+            "=http,https",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "10000000",
+            "--",
+            url,
+        ])
         .output()
         .ok()?;
 
@@ -1433,8 +1457,23 @@ pub(crate) fn clear_ambient_info_cache_for_tests() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ctrl_bracket_fallback_to_esc, parse_git_info};
+    use super::{ctrl_bracket_fallback_to_esc, download_image_url, parse_git_info};
     use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn image_download_refuses_ssrf_targets_before_any_fetch() {
+        // Every case is rejected by the shared webfetch guard, so the test
+        // never touches the network or curl.
+        for url in [
+            "http://127.0.0.1:8080/secret.png",
+            "http://localhost/admin.png",
+            "http://169.254.169.254/latest/meta-data.png",
+            "http://10.0.0.5/internal.png",
+            "file:///etc/passwd",
+        ] {
+            assert!(download_image_url(url).is_none(), "should refuse {url}");
+        }
+    }
 
     #[test]
     fn git_status_refresh_reads_branch_tracking_and_changes_together() {

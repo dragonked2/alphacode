@@ -4,7 +4,21 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.27]
+
+### Added
+
+- **Muse.ai provider (stateful remote agent).** Muse can now be selected like any
+  other provider: `alphacode login --provider muse` captures the signed-in
+  browser session (session-export import is the fallback), then `/provider muse`
+  (or `--provider muse`) selects it. Implemented
+  natively in Rust - session auth over HTTPS, a Noise-XX
+  (`Noise_XX_25519_AESGCM_SHA256`) WebSocket gateway client and hand-written
+  protobuf envelopes - so no `muse-cli`, Python, Node or browser automation is
+  needed at run time. Each Alphacode conversation gets its own remote side chat.
+  Muse exposes no token streaming, native tool calling, system-prompt override or
+  model catalog, and the integration reports those limitations rather than
+  faking them. See `docs/muse-provider.md`.
 
 ### Added
 
@@ -48,6 +62,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   (continuation budget exhausted) instead of ending silently, and returns
   the same plain-language provider error explanations as the streaming
   loop.
+- The on-disk model-catalog cache could lose a provider's whole catalog:
+  cache files were replaced with a truncating write, so a load racing a
+  background refresh could read half-written JSON and treat the catalog as
+  absent — and the loader memoized that miss, pinning it as the current
+  state. Cache files are now replaced atomically (unique temp file +
+  rename), and a load is only memoized when the file did not change while
+  it was being read. A regression test hammers concurrent saves and loads
+  and asserts every load observes a complete catalog.
+
+## [Unreleased]
 
 ## [Unreleased]
 

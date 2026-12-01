@@ -171,6 +171,11 @@ struct LocalRewindUndoSnapshot {
     provider_session_id: Option<String>,
     session_provider_session_id: Option<String>,
     visible_message_count: usize,
+    /// Todo state captured at the rewind point, restored by `/rewind undo`
+    /// alongside the messages. Forward rewind rollback of todo state lives
+    /// in the agent's per-turn snapshot history (server/remote path); the
+    /// local path has no per-turn history, so it captures at rewind time.
+    todo_state: Option<crate::todo::SessionTodoState>,
 }
 
 #[derive(Debug, Clone)]

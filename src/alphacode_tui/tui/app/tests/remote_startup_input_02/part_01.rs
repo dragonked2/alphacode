@@ -1250,7 +1250,10 @@ fn test_ctrl_tab_is_inert_after_queue_mode_removal() {
 fn auto_poke_starts_enabled_by_default() {
     with_temp_alphacode_home(|| {
         let app = create_test_app();
-        assert!(app.auto_poke_incomplete_todos);
+        assert!(
+            app.auto_poke_incomplete_todos,
+            "auto-poke is on by default; features.auto_poke = false or /poke off disables it"
+        );
     });
 }
 
@@ -1335,6 +1338,27 @@ fn test_create_transfer_session_from_parent_copies_todos_and_uses_compacted_cont
             }],
         )
         .expect("save todos");
+        crate::todo::save_goals(
+            &app.session.id,
+            &[crate::todo::TodoGoal {
+                group: None,
+                closed_feedback_loop: Some(75),
+                closed_feedback_loop_history: Vec::new(),
+                feedback_loop: None,
+                end_to_end_ownership: None,
+                end_to_end_ownership_history: Vec::new(),
+            }],
+        )
+        .expect("save goals");
+        crate::todo::save_plan(
+            &app.session.id,
+            &crate::todo::TodoPlan {
+                user_intention: Some("carry the plan forward".to_string()),
+                understands_user_intent: None,
+                understands_user_intent_history: Vec::new(),
+            },
+        )
+        .expect("save plan");
 
         let (child_id, _) = commands::create_transfer_session_from_parent(
             &app.session.id,
@@ -1353,6 +1377,16 @@ fn test_create_transfer_session_from_parent_copies_todos_and_uses_compacted_cont
         assert_eq!(child.working_dir.as_deref(), Some("/tmp"));
         assert_eq!(child_todos.len(), 1);
         assert_eq!(child_todos[0].content, "Carry this forward");
+        // The fork copy must carry the full todo state, not just the list:
+        // goals and plan ride along via the shared lifecycle helper.
+        let child_goals = crate::todo::load_goals(&child_id).expect("load child goals");
+        assert_eq!(child_goals.len(), 1);
+        assert_eq!(child_goals[0].closed_feedback_loop, Some(75));
+        let child_plan = crate::todo::load_plan(&child_id).expect("load child plan");
+        assert_eq!(
+            child_plan.user_intention.as_deref(),
+            Some("carry the plan forward")
+        );
     });
 }
 

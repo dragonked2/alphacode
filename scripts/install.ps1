@@ -21,6 +21,14 @@
 #     $env:ALPHACODE_VERSION = 'v1.0.0'; irm <url> | iex
 #
 #   Variables: ALPHACODE_VERSION, ALPHACODE_REPO, ALPHACODE_PREFIX,
+#   Review-28 (supply-chain pinning): ALPHACODE_VERSION defaults to the
+#   floating 'latest' tag because this script is fetched from the moving
+#   main branch. Pin a version for a reproducible install, e.g.
+#   $env:ALPHACODE_VERSION = 'v1.1.26' (Cargo.toml version at review-28).
+#   A checksum cannot be pinned in-script (it differs per release/asset);
+#   it is fetched from the same release (SHA256SUMS) and verified below.
+#   Set $env:ALPHACODE_REQUIRE_CHECKSUM = '1' to make a missing checksum a
+#   hard failure instead of a warning.
 #   ALPHACODE_BIN_DIR, ALPHACODE_SCOPE (User|Machine), ALPHACODE_SOURCE_REF,
 #   ALPHACODE_ARCH (x86_64|arm64, forces the architecture).
 #
@@ -792,6 +800,9 @@ function Get-AlphacodeReleaseStage {
       if ($name -eq $Asset) { $expectedHash = $parts[0].ToLowerInvariant(); break }
     }
   } catch {
+    if ($env:ALPHACODE_REQUIRE_CHECKSUM) {
+      Stop-AlphacodeInstall 'Could not fetch SHA256SUMS and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverifiable download.'
+    }
     Write-AlphacodeWarn 'Could not fetch SHA256SUMS (offline or proxy?); continuing unverified.'
   }
 
@@ -804,6 +815,9 @@ function Get-AlphacodeReleaseStage {
     }
     Write-AlphacodeOk 'Checksum verified.'
   } else {
+    if ($env:ALPHACODE_REQUIRE_CHECKSUM) {
+      Stop-AlphacodeInstall "No published checksum found for $Asset and ALPHACODE_REQUIRE_CHECKSUM is set; refusing to install an unverified download."
+    }
     Write-AlphacodeWarn "No published checksum found for $Asset; this download is unverified."
   }
 

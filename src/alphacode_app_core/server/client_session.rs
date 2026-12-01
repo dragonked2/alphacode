@@ -243,6 +243,22 @@ pub(super) async fn handle_clear_session(
         }
     }
     file_touch.clear_session(client_session_id).await;
+    // A cleared session must resume empty: remove the old session's persisted
+    // todo state (todos, goals, plan, gate observations) through the shared
+    // lifecycle helper. This handler previously never touched the todo files,
+    // so resuming a "cleared" session restored its old plan verbatim. Remote
+    // `/clear` lands here too, so it inherits the fix.
+    if let Err(error) = crate::todo::clear_session_state(client_session_id) {
+        crate::logging::event_warn(
+            "SESSION_LIFECYCLE",
+            vec![
+                ("phase", "clear_todo_state_failed".to_string()),
+                ("request_id", id.to_string()),
+                ("session_id", client_session_id.to_string()),
+                ("error", crate::util::format_error_chain(&error)),
+            ],
+        );
+    }
     remove_session_channel_subscriptions(
         client_session_id,
         channel_subscriptions,

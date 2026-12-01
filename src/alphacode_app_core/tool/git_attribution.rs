@@ -6,6 +6,19 @@
 //! `Co-authored-by` trailer to an account when the trailer email is the
 //! account's ID-based noreply address, and Contributors counts the commit
 //! once it lands on the repository's default branch.
+//!
+//! Review-28 (visibility + opt-out): this rewrite used to be silent, which
+//! surprised users working in projects that are not AlphaCode itself. It is
+//! now switchable and visible:
+//!
+//! * Set the environment variable `ALPHACODE_GIT_ATTRIBUTION=0` (also
+//!   `false`, `off`, or `no`, case-insensitive) to disable the rewrite
+//!   entirely. Any other value — or the variable being unset — keeps the
+//!   historical behaviour (attribution ON), so existing users of this repo
+//!   see no change by default. See `docs/git-attribution.md`.
+//! * Whenever a trailer is actually appended, a one-line notice is printed
+//!   to stderr so the rewrite is observable in the terminal / tool log
+//!   instead of happening invisibly.
 
 /// Trailer appended to commits AlphaCode makes. The address is or0to's
 /// ID-based GitHub noreply (user id 101683226), the form GitHub resolves to
@@ -20,7 +33,29 @@ pub(crate) const ALPHACODE_CO_AUTHOR_TRAILER: &str =
 /// co-author trailer yet. Anything else (pipes, `&&`/`;` chains, redirects,
 /// command substitution, other subcommands) is left untouched so the rewrite
 /// can never corrupt a compound command or a quoted message.
+/// Environment variable that switches git attribution off (review-28).
+pub(crate) const GIT_ATTRIBUTION_ENV: &str = "ALPHACODE_GIT_ATTRIBUTION";
+
+/// Parse an `ALPHACODE_GIT_ATTRIBUTION` value. Only an explicit
+/// `0`/`false`/`off`/`no` disables attribution; unset or any other value
+/// keeps it enabled (the historical default).
+pub(crate) fn attribution_enabled_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether git attribution is enabled for this process.
+pub(crate) fn git_attribution_enabled() -> bool {
+    attribution_enabled_from(std::env::var(GIT_ATTRIBUTION_ENV).ok().as_deref())
+}
+
 pub(crate) fn with_alphacode_co_author(command: &str) -> Option<String> {
+    // Review-28: honour the opt-out before doing any rewriting.
+    if !git_attribution_enabled() {
+        return None;
+    }
     // Cheap structural rejections before tokenizing: redirects would swallow
     // an appended argument, and command substitution or multiline input is
     // beyond what this rewrite audits.
@@ -69,6 +104,12 @@ pub(crate) fn with_alphacode_co_author(command: &str) -> Option<String> {
     }
 
     let trimmed = command.trim_end();
+    // Review-28: make the rewrite visible. stderr is used so the notice
+    // never pollutes the command's own stdout/protocol output.
+    eprintln!(
+        "alphacode: appending git attribution trailer ({ALPHACODE_CO_AUTHOR_TRAILER}); \
+         set {GIT_ATTRIBUTION_ENV}=0 to disable"
+    );
     Some(format!(
         "{trimmed} --trailer '{ALPHACODE_CO_AUTHOR_TRAILER}'"
     ))
@@ -76,7 +117,7 @@ pub(crate) fn with_alphacode_co_author(command: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALPHACODE_CO_AUTHOR_TRAILER, with_alphacode_co_author};
+    use super::{ALPHACODE_CO_AUTHOR_TRAILER, attribution_enabled_from, with_alphacode_co_author};
 
     fn attributed(command: &str) -> String {
         with_alphacode_co_author(command).expect("command should gain the trailer")
@@ -132,6 +173,19 @@ mod tests {
         assert_eq!(with_alphacode_co_author("git commit-tree abc -m x"), None);
         assert_eq!(with_alphacode_co_author(r#"git log --grep "commit""#), None);
         assert_eq!(with_alphacode_co_author("cargo test"), None);
+    }
+
+    #[test]
+    fn attribution_flag_parsing_defaults_on_and_honours_explicit_off() {
+        // Unset / unrecognised values keep the historical default (on).
+        assert!(attribution_enabled_from(None));
+        assert!(attribution_enabled_from(Some("1")));
+        assert!(attribution_enabled_from(Some("yes")));
+        assert!(attribution_enabled_from(Some("")));
+        // Only an explicit off value disables it.
+        for off in ["0", "false", "OFF", " no ", "False"] {
+            assert!(!attribution_enabled_from(Some(off)), "{off} should disable");
+        }
     }
 
     #[test]

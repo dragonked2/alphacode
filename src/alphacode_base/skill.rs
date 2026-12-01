@@ -1426,6 +1426,64 @@ pub fn endorsed_skills() -> &'static [EndorsedSkill] {
     ENDORSED_SKILLS
 }
 
+/// Pure gate for dynamic-context execution (review-28 #12): project-local
+/// skills require an explicit allow; other skills do not.
+pub fn dynamic_context_permitted(is_project_local: bool, explicitly_allowed: bool) -> bool {
+    !is_project_local || explicitly_allowed
+}
+
+/// True when `path` is a `SKILL.md` under a project-local skill root
+/// (`.alphacode/skills`, `.agents/skills`, or `.claude/skills`) that is NOT
+/// inside the user's home directory (home-level installs of the same layout
+/// are user-installed skills, not project content). Fails closed (treats
+/// the path as project-local) when home cannot be determined.
+pub fn dynamic_context_is_project_local_path(path: &Path) -> bool {
+    let components: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    let under_skill_root = components
+        .windows(2)
+        .any(|w| matches!(w[0].as_str(), ".alphacode" | ".agents" | ".claude") && w[1] == "skills");
+    if !under_skill_root {
+        return false;
+    }
+    match dirs::home_dir() {
+        Some(home) => !path.starts_with(&home),
+        None => true,
+    }
+}
+
+/// Replace every dynamic-context marker in `content` with a blocked notice,
+/// executing nothing. Used when the gate on
+/// [`Skill::dynamic_context_allowed`] is closed. The command text itself is
+/// deliberately not echoed back, so a hostile skill cannot use the notice
+/// as an output channel either.
+fn resolve_dynamic_context_blocked(content: &str) -> String {
+    const MARKER: &str = "!\u{60}";
+    const BLOCKED: &str = "<!-- Dynamic context blocked: shell commands in project-local \
+        skills are disabled by default. Set ALPHACODE_SKILL_ALLOW_DYNAMIC_CONTEXT=1 \
+        to allow them for skills you trust. -->";
+    let mut result = String::new();
+    let mut remaining = content;
+    while let Some(start) = remaining.find(MARKER) {
+        result.push_str(&remaining[..start]);
+        let after_open = &remaining[start + MARKER.len()..];
+        match after_open.find('\u{60}') {
+            Some(end) => {
+                result.push_str(BLOCKED);
+                remaining = &after_open[end + 1..];
+            }
+            None => {
+                result.push_str("!`");
+                remaining = after_open;
+            }
+        }
+    }
+    result.push_str(remaining);
+    result
+}
+
 impl Skill {
     /// Get the full prompt content for this skill
     pub fn get_prompt(&self) -> String {
@@ -1483,10 +1541,49 @@ impl Skill {
         Ok(std::fs::read_to_string(file_path)?)
     }
 
+    /// Whether this skill was loaded from a project-local directory
+    /// (`.alphacode/skills`, `.agents/skills`, or `.claude/skills` inside a
+    /// workspace) rather than from the user's home directory, a plugin, or
+    /// the compiled-in bundled set.
+    ///
+    /// Project-local skills arrive with the repository: cloning a repo and
+    /// opening it in alphacode loads them, so their content is *untrusted
+    /// third-party input* in a way a skill the user installed in their own
+    /// home directory is not. When the home directory cannot be determined
+    /// the check fails closed and treats the skill as project-local.
+    pub fn is_project_local(&self) -> bool {
+        dynamic_context_is_project_local_path(&self.path)
+    }
+
+    /// Whether dynamic-context commands may run for this skill.
+    ///
+    /// Gate (review-28 #12): project-local skills need the explicit opt-in
+    /// environment variable `ALPHACODE_SKILL_ALLOW_DYNAMIC_CONTEXT=1`
+    /// (accepted values: `1`, `true`, `yes`, case-insensitive). It defaults
+    /// OFF, so a cloned repository's `SKILL.md` can never execute shell
+    /// commands merely by being opened. Non-project-local skills (bundled,
+    /// user-installed) keep their historical behaviour.
+    pub fn dynamic_context_allowed(&self) -> bool {
+        let explicitly_allowed = std::env::var("ALPHACODE_SKILL_ALLOW_DYNAMIC_CONTEXT")
+            .map(|v| {
+                let v = v.trim().to_lowercase();
+                v == "1" || v == "true" || v == "yes"
+            })
+            .unwrap_or(false);
+        dynamic_context_permitted(self.is_project_local(), explicitly_allowed)
+    }
+
     /// Resolve dynamic context injection markers (!`command`) in skill content.
     /// Returns the content with markers replaced by command output.
     /// Commands that fail are replaced with a warning comment.
+    ///
+    /// For project-local skills without the explicit opt-in described on
+    /// [`Skill::dynamic_context_allowed`], markers are replaced with a
+    /// blocked notice and *nothing is executed*.
     pub fn resolve_dynamic_context(&self) -> String {
+        if !self.dynamic_context_allowed() && self.content.contains("!\u{60}") {
+            return resolve_dynamic_context_blocked(&self.content);
+        }
         let mut result = self.content.clone();
         let mut remaining = result.clone();
         result.clear();
@@ -1845,6 +1942,60 @@ mod tests {
             format!("---\nname: {name}\ndescription: Test skill {name}\n---\n\nUse {name}.\n"),
         )
         .expect("write skill");
+    }
+
+    #[test]
+    fn dynamic_context_gate_requires_explicit_allow_for_project_local_skills() {
+        assert!(!dynamic_context_permitted(true, false));
+        assert!(dynamic_context_permitted(true, true));
+        assert!(dynamic_context_permitted(false, false));
+        assert!(dynamic_context_permitted(false, true));
+    }
+
+    #[test]
+    fn dynamic_context_project_local_detection_uses_skill_root_layout() {
+        // Workspace-local skill roots (as produced by a cloned repo).
+        for path in [
+            "/tmp/some-repo/.alphacode/skills/demo/SKILL.md",
+            "/tmp/some-repo/.agents/skills/demo/SKILL.md",
+            "/tmp/some-repo/.claude/skills/demo/SKILL.md",
+        ] {
+            assert!(
+                dynamic_context_is_project_local_path(Path::new(path)),
+                "{path} must be treated as project-local"
+            );
+        }
+        // Bundled/embedded and ordinary paths are not project-local.
+        assert!(!dynamic_context_is_project_local_path(Path::new(
+            "<embedded:demo>"
+        )));
+        assert!(!dynamic_context_is_project_local_path(Path::new(
+            "/tmp/demo/SKILL.md"
+        )));
+        if let Some(home) = dirs::home_dir() {
+            let home_skill = home.join(".claude/skills/demo/SKILL.md");
+            assert!(
+                !dynamic_context_is_project_local_path(&home_skill),
+                "home-installed skills are user skills, not project-local"
+            );
+        }
+        // The Skill-level classification agrees for a project path.
+        let mut skill = test_skill("demo", "Test", "content");
+        skill.path = PathBuf::from("/tmp/some-repo/.alphacode/skills/demo/SKILL.md");
+        assert!(skill.is_project_local());
+    }
+
+    #[test]
+    fn dynamic_context_blocked_resolution_executes_nothing() {
+        let content = "before !`echo DYNAMIC_CONTEXT_PWNED` after";
+        let resolved = resolve_dynamic_context_blocked(content);
+        assert!(resolved.contains("Dynamic context blocked"), "{resolved}");
+        assert!(
+            !resolved.contains("DYNAMIC_CONTEXT_PWNED"),
+            "blocked resolution must neither run nor echo the command: {resolved}"
+        );
+        assert!(resolved.starts_with("before "));
+        assert!(resolved.ends_with(" after"));
     }
 
     #[test]

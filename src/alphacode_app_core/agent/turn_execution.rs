@@ -4,6 +4,11 @@ use crate::{terminal_eprintln as eprintln, terminal_println as println};
 const LOCAL_ADAPTIVE_CONTEXT_LIMIT: usize = 32_768;
 const HOSTED_ADAPTIVE_CONTEXT_LIMIT: usize = 8_192;
 
+/// Cap on the per-turn todo-state snapshots kept for rewind rollback. One
+/// entry is recorded per turn, so this bounds the history to the last 256
+/// turns of the session.
+const MAX_TODO_STATE_HISTORY: usize = 256;
+
 fn strip_schema_annotations(schema: &mut serde_json::Value) {
     match schema {
         serde_json::Value::Object(object) => {
@@ -286,8 +291,30 @@ impl Agent {
         self.provider.context_window() <= limit
     }
 
+    /// Record the persisted todo state at the start of a turn, keyed by the
+    /// visible message count, so a later rewind can roll the plan back to
+    /// the same point as the transcript.
+    fn record_todo_state_snapshot(&mut self) {
+        let Ok(state) = crate::todo::load_session_state(&self.session.id) else {
+            return;
+        };
+        let count = self.session.rewind_target_count();
+        if let Some(last) = self.todo_state_history.last_mut()
+            && last.0 == count
+        {
+            last.1 = state;
+            return;
+        }
+        self.todo_state_history.push((count, state));
+        if self.todo_state_history.len() > MAX_TODO_STATE_HISTORY {
+            let excess = self.todo_state_history.len() - MAX_TODO_STATE_HISTORY;
+            self.todo_state_history.drain(..excess);
+        }
+    }
+
     /// Run a single turn with the given user message
     pub async fn run_once(&mut self, user_message: &str) -> Result<()> {
+        self.record_todo_state_snapshot();
         self.add_message(
             Role::User,
             vec![ContentBlock::Text {
@@ -304,6 +331,7 @@ impl Agent {
     }
 
     pub async fn run_once_capture(&mut self, user_message: &str) -> Result<String> {
+        self.record_todo_state_snapshot();
         self.add_message(
             Role::User,
             vec![ContentBlock::Text {
@@ -326,6 +354,7 @@ impl Agent {
         system_reminder: Option<String>,
         event_tx: mpsc::UnboundedSender<ServerEvent>,
     ) -> Result<()> {
+        self.record_todo_state_snapshot();
         // Inject any pending notifications before the user message
         let alerts = self.take_alerts();
         if !alerts.is_empty() {
@@ -515,6 +544,15 @@ impl Agent {
         // `Agent::mark_closed` is bypassed here, so drop the closed session's
         // hook client env ourselves.
         crate::hooks::clear_session_client_env(&self.session.id);
+        // The replacement session starts empty; remove the closed session's
+        // persisted todo state through the shared lifecycle helper so
+        // resuming the old id cannot resurrect its plan.
+        if let Err(error) = crate::todo::clear_session_state(&self.session.id) {
+            logging::warn(&format!(
+                "Failed to clear todo state for closed session {}: {error:#}",
+                self.session.id
+            ));
+        }
 
         let mut new_session = Session::create(None, None);
         new_session.mark_active();
@@ -563,12 +601,41 @@ impl Agent {
         let stored_len = targets[message_index - 1] + 1;
 
         let removed = message_count - message_index;
+        // Capture the pre-rewind todo state for undo, then roll the persisted
+        // plan back to the snapshot recorded when the transcript held
+        // `message_index` visible messages. Without this, todos created or
+        // completed by the rewound-away turns survive and auto-poke
+        // resurrects work the transcript no longer contains.
+        let current_todo_state =
+            crate::todo::load_session_state(&self.session.id).unwrap_or_default();
+        let rollback_state = self
+            .todo_state_history
+            .iter()
+            .rev()
+            .find(|(count, _)| *count <= message_index)
+            .or_else(|| self.todo_state_history.first())
+            .map(|(_, state)| state.clone());
         self.rewind_undo_snapshot = Some(RewindUndoSnapshot {
             messages: self.session.messages.clone(),
             provider_session_id: self.provider_session_id.clone(),
             session_provider_session_id: self.session.provider_session_id.clone(),
             visible_message_count: message_count,
+            todo_state: current_todo_state,
+            todo_state_history: self.todo_state_history.clone(),
         });
+        if let Some(state) = rollback_state {
+            if let Err(error) = crate::todo::restore_session_state(&self.session.id, &state) {
+                logging::warn(&format!(
+                    "Failed to roll back todo state on rewind for session {}: {error:#}",
+                    self.session.id
+                ));
+            }
+            // The abandoned timeline's snapshots are unreachable now; keep
+            // the restored point as the newest baseline.
+            self.todo_state_history
+                .retain(|(count, _)| *count <= message_index);
+            self.todo_state_history.push((message_index, state));
+        }
         self.session.truncate_messages(stored_len);
         self.session.updated_at = chrono::Utc::now();
         self.provider_session_id = None;
@@ -588,6 +655,18 @@ impl Agent {
         let current_count = self.session.rewind_target_count();
         let restored = snapshot.visible_message_count.saturating_sub(current_count);
         self.session.replace_messages(snapshot.messages);
+        // Restore the todo state and its rollback history alongside the
+        // transcript, so undo returns the plan to exactly its pre-rewind
+        // contents.
+        if let Err(error) =
+            crate::todo::restore_session_state(&self.session.id, &snapshot.todo_state)
+        {
+            logging::warn(&format!(
+                "Failed to restore todo state on rewind undo for session {}: {error:#}",
+                self.session.id
+            ));
+        }
+        self.todo_state_history = snapshot.todo_state_history;
         self.provider_session_id = snapshot.provider_session_id;
         self.session.provider_session_id = snapshot.session_provider_session_id;
         self.session.updated_at = chrono::Utc::now();

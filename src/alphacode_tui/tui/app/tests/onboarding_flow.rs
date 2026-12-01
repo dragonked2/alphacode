@@ -1899,7 +1899,7 @@ fn telemetry_pill_opens_settings_page_and_commits_choice() {
 }
 
 #[test]
-fn telemetry_page_send_nothing_disables_telemetry_and_esc_goes_back() {
+fn telemetry_page_send_nothing_disables_telemetry_and_esc_turns_telemetry_off() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
 
@@ -1916,15 +1916,19 @@ fn telemetry_page_send_nothing_disables_telemetry_and_esc_goes_back() {
             };
         }
 
-        // t is the direct shortcut onto the telemetry page; Esc returns without
-        // changing anything and keeps onboarding active.
+        // t is the direct shortcut onto the telemetry page. Review-28: Esc
+        // on a consent page means OFF — it commits "Send nothing" (usage and
+        // content sharing both disabled) and returns to the summary with
+        // onboarding still active, instead of silently keeping the default.
         assert!(app.handle_onboarding_continue_prompt_key(KeyCode::Char('t')));
         assert!(app.handle_onboarding_continue_prompt_key(KeyCode::Esc));
         assert!(matches!(
             app.onboarding_phase(),
             Some(OnboardingPhase::Login { import: Some(_) })
         ));
-        assert!(crate::telemetry::is_enabled());
+        assert!(!crate::telemetry::is_enabled());
+        assert!(!crate::telemetry::content_sharing_enabled());
+        assert!(app.onboarding_telemetry_choice_made);
 
         // Reopen, walk down to "Send nothing", commit.
         assert!(app.handle_onboarding_continue_prompt_key(KeyCode::Char('t')));

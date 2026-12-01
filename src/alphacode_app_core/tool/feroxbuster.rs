@@ -319,10 +319,14 @@ fn build_args(params: &FeroxbusterInput) -> Result<Vec<String>> {
         args.push(codes.clone());
     }
     if params.follow_redirects {
+        // `-r` is feroxbuster's `--redirects` flag.
         args.push("-r".to_string());
     }
     if params.recursive {
-        args.push("-r".to_string());
+        // Recursion is `--recursive`, NOT `-r`: `-r` is `--redirects`,
+        // so mapping `recursive` to `-r` silently followed redirects
+        // instead of recursing (and duplicated the flag above).
+        args.push("--recursive".to_string());
     }
     if let Some(depth) = params.depth {
         args.push("-d".to_string());
@@ -380,5 +384,41 @@ mod tests {
             let params = normalize_feroxbuster_input(&payload).expect("normalize");
             assert_eq!(params.url, "https://example.com");
         }
+    }
+
+    #[test]
+    fn test_build_args_recursive_uses_recursive_flag_not_redirects() {
+        let params = normalize_feroxbuster_input(&serde_json::json!({
+            "url": "https://example.com",
+            "recursive": true
+        }))
+        .expect("normalize");
+        let args = build_args(&params).expect("args");
+        assert!(
+            args.contains(&"--recursive".to_string()),
+            "recursive must map to --recursive: {args:?}"
+        );
+        assert!(
+            !args.contains(&"-r".to_string()),
+            "-r is --redirects and must not appear for recursion alone: {args:?}"
+        );
+    }
+
+    #[test]
+    fn test_build_args_follow_redirects_keeps_redirects_flag() {
+        let params = normalize_feroxbuster_input(&serde_json::json!({
+            "url": "https://example.com",
+            "follow_redirects": true
+        }))
+        .expect("normalize");
+        let args = build_args(&params).expect("args");
+        assert!(
+            args.contains(&"-r".to_string()),
+            "follow_redirects must map to -r/--redirects: {args:?}"
+        );
+        assert!(
+            !args.contains(&"--recursive".to_string()),
+            "follow_redirects must not enable recursion: {args:?}"
+        );
     }
 }

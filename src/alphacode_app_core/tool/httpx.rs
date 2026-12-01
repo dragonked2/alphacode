@@ -169,7 +169,7 @@ impl Tool for HttpxTool {
                 "httpx failed: the `httpx` on PATH is the Python HTTP client, not \
                  ProjectDiscovery's httpx, and no ProjectDiscovery build was found in \
                  {}. Install the right binary with \
-                 `go install github.com/projectdiscovery/httpx/cmd/httpx@latest`, then \
+                 `go install github.com/projectdiscovery/httpx/cmd/httpx@v1.12.0`, then \
                  either make sure it precedes the Python one on PATH (`where httpx` on \
                  Windows, `which -a httpx` elsewhere) or point GOBIN at the directory \
                  holding it.",

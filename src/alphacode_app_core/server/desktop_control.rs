@@ -311,7 +311,11 @@ pub(super) async fn execute(
                     Ok(json!({"effort": effort}))
                 }
                 "rename" => {
-                    let title = value.map(str::trim).filter(|title| !title.is_empty());
+                    let title = value.map(super::client_actions::sanitize_session_title);
+                    let title = title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty());
                     if title.is_some_and(|title| title.chars().count() > 120) {
                         bail!("Chat titles must be 120 characters or fewer")
                     }

@@ -25,6 +25,25 @@ type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<S
 
 const INPUT_SHELL_MAX_OUTPUT_LEN: usize = 30_000;
 
+/// Strip every control character from a client-supplied session title.
+///
+/// The title is stored, fanned out in `SessionRenamed`, and rendered into
+/// the terminal window title via crossterm's `SetTitle` (an OSC 0/2 escape
+/// sequence). An embedded ESC — or any C0/C1 control or DEL — would let a
+/// rename inject arbitrary terminal escape sequences into every attached
+/// client's terminal. Removing the characters (rather than escaping them)
+/// keeps the visible title text intact for legitimate names.
+pub(super) fn sanitize_session_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|ch| {
+            let code = *ch as u32;
+            // C0 controls, DEL, and C1 controls.
+            !(code < 0x20 || code == 0x7f || (0x80..=0x9f).contains(&code))
+        })
+        .collect()
+}
+
 fn derive_subagent_description(prompt: &str) -> String {
     let words: Vec<&str> = prompt.split_whitespace().take(4).collect();
     if words.is_empty() {
@@ -568,11 +587,13 @@ pub(super) async fn handle_rename_session(
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
     let started = Instant::now();
+    // Sanitize before anything else consumes the title: it is persisted,
+    // fanned out to other clients, and used as the terminal window title.
     let normalized_title = title
         .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .map(ToOwned::to_owned);
+        .map(sanitize_session_title)
+        .map(|title| title.trim().to_string())
+        .filter(|title| !title.is_empty());
     crate::logging::event_info(
         "SESSION_LIFECYCLE",
         vec![
@@ -686,6 +707,11 @@ fn clone_split_session(parent_session_id: &str) -> anyhow::Result<(String, Strin
     // continuing (and duplicating) the parent's current turn.
     child.append_fork_notice(parent_session_id, parent.display_name());
     child.save()?;
+    // Forks inherit the parent's full todo state (todos, goals, plan, gate
+    // observations) via the shared lifecycle helper — the same semantics as
+    // transfer and overnight forks. Split forks previously copied nothing,
+    // so the child started with an empty list mid-task.
+    crate::todo::copy_session_state(parent_session_id, &child.id)?;
 
     let name = child.display_name().to_string();
     Ok((child.id.clone(), name))
@@ -708,7 +734,6 @@ fn create_transfer_child_session(
     parent: &Session,
     compaction: Option<crate::session::StoredCompactionState>,
 ) -> anyhow::Result<(String, String)> {
-    let todos = crate::todo::load_todos(parent_session_id).unwrap_or_default();
     let mut child = Session::create(Some(parent_session_id.to_string()), None);
     child.messages.clear();
     child.compaction = compaction;
@@ -725,7 +750,11 @@ fn create_transfer_child_session(
     child.provider_session_id = None;
     child.status = crate::session::SessionStatus::Closed;
     child.save()?;
-    crate::todo::save_todos(&child.id, &todos)?;
+    // Transfer inherits the parent's full todo state (todos, goals, plan,
+    // gate observations) via the shared lifecycle helper — previously only
+    // the bare todo list was copied, losing the gate assessments and the
+    // plan's user intention (and with them the derived session title).
+    crate::todo::copy_session_state(parent_session_id, &child.id)?;
     Ok((child.id.clone(), child.display_name().to_string()))
 }
 
@@ -1166,5 +1195,33 @@ pub(super) async fn handle_agent_task(
                 retry_after_secs,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod sanitize_session_title_tests {
+    use super::sanitize_session_title;
+
+    #[test]
+    fn strips_escape_and_terminal_control_sequences() {
+        // A full OSC title injection attempt: ESC ] 0 ; payload BEL, plus a
+        // bare ESC starting a CSI sequence. Only printable text may survive.
+        let dirty = "nice\u{1b}]0;pwned\u{7} title\u{1b}[31m";
+        assert_eq!(sanitize_session_title(dirty), "nice]0;pwned title[31m");
+    }
+
+    #[test]
+    fn strips_c0_c1_and_del_but_keeps_unicode_text() {
+        let dirty = "a\u{0}b\u{1f}c\u{7f}d\u{80}e\u{9f}f\tg\nh café ☕";
+        assert_eq!(sanitize_session_title(dirty), "abcdefgh café ☕");
+    }
+
+    #[test]
+    fn ordinary_titles_are_unchanged() {
+        assert_eq!(
+            sanitize_session_title("Fix the parser (v2)"),
+            "Fix the parser (v2)"
+        );
+        assert_eq!(sanitize_session_title(""), "");
     }
 }
