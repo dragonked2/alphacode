@@ -1011,6 +1011,7 @@ fn open_detached_output(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+#[cfg(unix)]
 fn build_detached_shell_wrapper(command: &str) -> StdCommand {
     let mut cmd = StdCommand::new("bash");
     cmd.arg("-lc")
