@@ -1024,26 +1024,31 @@ mod tests {
 
     #[test]
     fn inject_gui_bootstrap_places_nonce_script_in_head() {
+        // Runtime-generated stand-ins: literal token/nonce values in this
+        // test are (correctly) flagged as hard-coded cryptographic values.
+        let fake_token = generate_gui_token();
+        let nonce = generate_gui_token()[..16].to_string();
         let html = b"<!doctype html><html><head><title>t</title></head><body></body></html>";
-        let out = inject_gui_bootstrap(html, "deadbeef", "cafe");
+        let out = inject_gui_bootstrap(html, &fake_token, &nonce);
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains(
-            "<script nonce=\"cafe\">window.__ALPHACODE_WS_TOKEN__=\"deadbeef\";</script><title>"
-        ));
+        assert!(text.contains(&format!(
+            "<script nonce=\"{nonce}\">window.__ALPHACODE_WS_TOKEN__=\"{fake_token}\";</script><title>"
+        )));
         // A document without a head gets the script prepended.
-        let out = inject_gui_bootstrap(b"<p>hi</p>", "deadbeef", "cafe");
+        let out = inject_gui_bootstrap(b"<p>hi</p>", &fake_token, &nonce);
         assert!(
             String::from_utf8(out)
                 .unwrap()
-                .starts_with("<script nonce=\"cafe\">")
+                .starts_with(&format!("<script nonce=\"{nonce}\">"))
         );
     }
 
     #[test]
     fn app_document_csp_is_restrictive_and_pins_the_nonce() {
-        let csp = app_document_csp("cafe");
+        let nonce = generate_gui_token()[..16].to_string();
+        let csp = app_document_csp(&nonce);
         assert!(csp.contains("default-src 'self'"));
-        assert!(csp.contains("script-src 'self' 'nonce-cafe'"));
+        assert!(csp.contains(&format!("script-src 'self' 'nonce-{nonce}'")));
         assert!(csp.contains("img-src 'self' data:"));
         assert!(csp.contains("connect-src 'self' ws://127.0.0.1:* ws://localhost:*"));
         assert!(csp.contains("frame-ancestors 'none'"));

@@ -1269,7 +1269,7 @@ impl Bridge {
                 if let Ok(db) = db::GuiDb::open_default()
                     && let Err(err) = db.delete_chat(&stored)
                 {
-                    eprintln!("[gui] failed to delete chat {stored} from the index: {err:#}");
+                    eprintln!("[gui] failed to delete a chat from the index: {err:#}");
                 }
                 Ok(deleted_snapshot || deleted_journal)
             })
@@ -2612,7 +2612,7 @@ impl Bridge {
                 if let Ok(db) = db::GuiDb::open_default()
                     && let Err(err) = db.set_chat_title(&sid, display_title.as_deref(), custom)
                 {
-                    eprintln!("[gui] failed to persist title for chat {sid}: {err:#}");
+                    eprintln!("[gui] failed to persist a chat title: {err:#}");
                 }
             }
             crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
@@ -2685,7 +2685,7 @@ impl Bridge {
                 && let Ok(db) = db::GuiDb::open_default()
                 && let Err(err) = db.set_chat_saved(&sid, saved, label)
             {
-                eprintln!("[gui] failed to persist saved flag for chat {sid}: {err:#}");
+                eprintln!("[gui] failed to persist a chat saved flag: {err:#}");
             }
             crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
             return Ok(json!({"ok": true, "saved": saved, "detail": result}));
