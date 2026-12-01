@@ -4,6 +4,31 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.29]
+
+### Added
+
+- Desktop chat attachments for text files and images, plus workspace previews
+  for images, videos, PDFs, HTML, and code.
+
+### Changed
+
+- The desktop workbench has clearer first-run guidance, more consistent controls,
+  and improved layouts at narrow widths. Drafts stay with their chat during
+  navigation and startup. Model catalogs appear independently of session discovery.
+- Recon results stay available across tabs and can be added to the chat draft.
+  Desktop chats show response completion and interruption, and new chats opt out
+  of automatic workspace swarm sharing.
+
+### Fixed
+
+- Memory and Schedule renders scheduler status safely. Model selection waits for
+  backend confirmation and shows errors in context.
+- Webfetch distinguishes HTTP responses from transport failures and applies its
+  existing destination checks to each redirect.
+- Muse sends only new conversation content on subsequent turns and splits larger
+  requests across Noise transport frames.
+
 ## [1.1.28]
 
 ### Added
