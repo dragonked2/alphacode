@@ -566,6 +566,7 @@ AlphaCode is model-agnostic. Pick the path that fits you:
 | Azure                      | Azure AD or API key                          | Build with `--features azure-auth`                                          |
 | OpenRouter                 | API key                                      | Access to a wide range of models, including DeepSeek                        |
 | OrcaRouter                 | API key or browser login (OAuth 2.0 + PKCE)  | Model list is read from `GET /v1/models`; non-chat models are filtered out  |
+| Muse.ai                    | Existing account session (no OAuth)          | Stateful remote agent: no token streaming, tool calling or model list. See [docs/muse-provider.md](docs/muse-provider.md) |
 | Ollama and LM Studio       | None (local server)                          | See [Local models](#local-models-ollama-lm-studio-and-other-servers)        |
 | OpenAI-compatible endpoint | Endpoint-specific key or configuration       | Add with `alphacode provider add <name>`                                    |
 

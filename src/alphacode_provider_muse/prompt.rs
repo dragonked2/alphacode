@@ -1,0 +1,195 @@
+//! Prompt construction and tool-request parsing for the Muse provider.
+//!
+//! Muse is a prose agent: it has no native function calling, so Alphacode asks
+//! for a tool request in one explicit, marked JSON block. Only that block is
+//! interpreted — a JSON object appearing in ordinary prose is never executed —
+//! and the requested tool name is still validated against Alphacode's own
+//! registry and run under its own permissions.
+
+use crate::alphacode_message_types::{ContentBlock, Message, Role, ToolDefinition};
+
+/// Begin marker for the structured tool request.
+pub const TOOL_MARKER_OPEN: &str = "ALPHACODE_TOOL";
+/// End marker for the structured tool request.
+pub const TOOL_MARKER_CLOSE: &str = "END_ALPHACODE_TOOL";
+
+/// Build the message Muse receives for this turn.
+///
+/// Carries the system prompt, the tool contract, the conversation so far, and
+/// any tool results Alphacode produced for an earlier request.
+pub fn build_prompt(messages: &[Message], tools: &[ToolDefinition], system: &str) -> String {
+    let mut prompt = String::new();
+    if !system.trim().is_empty() {
+        prompt.push_str(system.trim());
+        prompt.push_str("\n\n");
+    }
+
+    if !tools.is_empty() {
+        let catalog = tools
+            .iter()
+            .map(|tool| {
+                format!(
+                    "- {}: {}",
+                    tool.name,
+                    tool.description.replace('\n', " ").trim()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        prompt.push_str(
+            "You are running inside Alphacode, which executes tools on the user's own \
+             machine. To run one of these tools, reply with ONLY this block and nothing \
+             else:\n\n",
+        );
+        prompt.push_str(TOOL_MARKER_OPEN);
+        prompt.push_str("\n{\"name\": \"<tool name>\", \"input\": {}}\n");
+        prompt.push_str(TOOL_MARKER_CLOSE);
+        prompt.push_str(
+            "\n\nAlphacode runs that tool locally under its own permissions and sends you \
+             the result as the next message. Otherwise answer normally, in prose.\n\n\
+             Available tools:\n",
+        );
+        prompt.push_str(&catalog);
+        prompt.push_str("\n\n");
+    }
+
+    for message in messages {
+        let label = match message.role {
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+        };
+        for block in &message.content {
+            match block {
+                ContentBlock::Text { text, .. } => {
+                    if !text.trim().is_empty() {
+                        prompt.push_str(&format!("{label}: {}\n", text.trim()));
+                    }
+                }
+                ContentBlock::ToolUse { name, input, .. } => {
+                    prompt.push_str(&format!("{label} requested tool {name} with {input}\n"));
+                }
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    let status = if is_error.unwrap_or(false) {
+                        "failed"
+                    } else {
+                        "succeeded"
+                    };
+                    prompt.push_str(&format!("Tool {status}: {content}\n"));
+                }
+                _ => {}
+            }
+        }
+    }
+    prompt.trim().to_string()
+}
+
+/// Extract a structured tool request from a Muse reply, if it made one.
+///
+/// Only the explicit marker block is accepted; everything outside it is ignored.
+pub fn parse_tool_request(reply: &str) -> Option<(String, serde_json::Value)> {
+    let start = reply.find(TOOL_MARKER_OPEN)? + TOOL_MARKER_OPEN.len();
+    let rest = &reply[start..];
+    let end = rest.find(TOOL_MARKER_CLOSE)?;
+    let raw = rest[..end].trim();
+    let raw = raw
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let name = value.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let input = value
+        .get("input")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    Some((name, input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user_message(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn prompt_includes_system_tool_contract_and_conversation() {
+        let tools = vec![ToolDefinition {
+            name: "bash".to_string(),
+            description: "Run a shell command".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }];
+        let prompt = build_prompt(&[user_message("list files")], &tools, "Be brief.");
+        assert!(prompt.contains("Be brief."));
+        assert!(prompt.contains("bash"));
+        assert!(prompt.contains(TOOL_MARKER_OPEN));
+        assert!(prompt.contains("User: list files"));
+    }
+
+    #[test]
+    fn prompt_omits_tool_contract_when_no_tools() {
+        let prompt = build_prompt(&[user_message("hi")], &[], "");
+        assert!(!prompt.contains(TOOL_MARKER_OPEN));
+        assert_eq!(prompt, "User: hi");
+    }
+
+    #[test]
+    fn marked_tool_request_is_parsed() {
+        let reply = format!(
+            "sure\n{TOOL_MARKER_OPEN}\n{{\"name\":\"bash\",\"input\":{{\"command\":\"ls\"}}}}\n{TOOL_MARKER_CLOSE}"
+        );
+        let (name, input) = parse_tool_request(&reply).expect("request parsed");
+        assert_eq!(name, "bash");
+        assert_eq!(input["command"], "ls");
+    }
+
+    #[test]
+    fn fenced_marked_request_is_parsed() {
+        let reply = format!(
+            "{TOOL_MARKER_OPEN}\n```json\n{{\"name\":\"read\",\"input\":{{\"path\":\"a\"}}}}\n```\n{TOOL_MARKER_CLOSE}"
+        );
+        let (name, input) = parse_tool_request(&reply).expect("request parsed");
+        assert_eq!(name, "read");
+        assert_eq!(input["path"], "a");
+    }
+
+    #[test]
+    fn prose_json_without_markers_is_never_executed() {
+        // A bare JSON object in prose must not be treated as a command.
+        let reply = "You could run {\"name\":\"bash\",\"input\":{\"command\":\"rm -rf /\"}}";
+        assert!(parse_tool_request(reply).is_none());
+    }
+
+    #[test]
+    fn malformed_or_empty_requests_are_rejected() {
+        assert!(parse_tool_request("").is_none());
+        assert!(parse_tool_request(&format!("{TOOL_MARKER_OPEN}\nnot json\n{TOOL_MARKER_CLOSE}")).is_none());
+        assert!(
+            parse_tool_request(&format!("{TOOL_MARKER_OPEN}\n{{\"name\":\"\"}}\n{TOOL_MARKER_CLOSE}"))
+                .is_none()
+        );
+        assert!(parse_tool_request(TOOL_MARKER_OPEN).is_none());
+    }
+
+    #[test]
+    fn missing_input_defaults_to_empty_object() {
+        let reply = format!("{TOOL_MARKER_OPEN}\n{{\"name\":\"todo\"}}\n{TOOL_MARKER_CLOSE}");
+        let (name, input) = parse_tool_request(&reply).expect("request parsed");
+        assert_eq!(name, "todo");
+        assert!(input.as_object().is_some_and(|object| object.is_empty()));
+    }
+}

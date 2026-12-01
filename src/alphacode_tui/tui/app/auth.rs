@@ -587,10 +587,47 @@ impl App {
                 self.start_antigravity_login()
             }
             crate::provider_catalog::LoginProviderTarget::Muse => {
+                // Try the signed-in browser session first; a session export can
+                // still be imported from the CLI when the bridge sees no login.
+                crate::telemetry::record_auth_started("muse", "account_session");
                 self.push_display_message(DisplayMessage::system(
-                    "Enter the path to your Muse.ai session export.".to_string(),
+                    "Muse.ai — looking for a signed-in https://muse.ai/ session in your browser. "
+                        .to_string()
+                        + "If none is found, run `alphacode login --provider muse` to import a session export.",
                 ));
-                self.begin_pending_login(PendingLogin::MuseSessionFile);
+                self.set_status_notice("Login: connecting Muse.ai...");
+                let task = async move {
+                    let captured =
+                        crate::alphacode_muse::login::capture_from_browser("muse-login").await;
+                    let (success, message) = match captured {
+                        Ok(true) => (
+                            true,
+                            "Muse.ai connected from your browser session.".to_string(),
+                        ),
+                        Ok(false) => (
+                            false,
+                            "No signed-in muse.ai session was found in the browser. Sign in at https://muse.ai/ and retry, or run `alphacode login --provider muse` to import a session export.".to_string(),
+                        ),
+                        Err(error) => (false, format!("Muse login failed: {error:#}")),
+                    };
+                    Bus::global().publish(BusEvent::LoginCompleted(LoginCompleted {
+                        provider: "muse".to_string(),
+                        success,
+                        message,
+                    }));
+                };
+                // Reachable from a synchronous key handler; a bare `tokio::spawn`
+                // panics when no runtime is entered.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(task);
+                } else if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    std::thread::spawn(move || {
+                        let _ = runtime.block_on(task);
+                    });
+                }
             }
             crate::provider_catalog::LoginProviderTarget::Google => {
                 crate::telemetry::record_auth_surface_blocked(
@@ -2431,23 +2468,6 @@ impl App {
                 self.push_display_message(DisplayMessage::system(
                     "Exchanging Antigravity callback for tokens...".to_string(),
                 ));
-            }
-            PendingLogin::MuseSessionFile => {
-                self.set_status_notice("Login: validating Muse session...");
-                tokio::spawn(async move {
-                    let result =
-                        crate::alphacode_muse::login::import_session(std::path::Path::new(&input))
-                            .await;
-                    let (success, message) = match result {
-                        Ok(()) => (true, "Muse.ai connected.".to_string()),
-                        Err(error) => (false, format!("Muse login failed: {error:#}")),
-                    };
-                    Bus::global().publish(BusEvent::LoginCompleted(LoginCompleted {
-                        provider: "muse".to_string(),
-                        success,
-                        message,
-                    }));
-                });
             }
             PendingLogin::OrcaRouterOAuth {
                 attempt,

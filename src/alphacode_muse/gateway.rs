@@ -345,7 +345,25 @@ impl MuseGateway {
         if raw.is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        serde_json::from_slice(&raw).context("Muse gateway returned a non-JSON response")
+        let value: serde_json::Value = serde_json::from_slice(&raw)
+            .context("Muse gateway returned a non-JSON response")?;
+        // The gateway wraps successful payloads as {"ok": true, "result": {...}}.
+        // Unwrap `result` so callers see the documented shape (e.g.
+        // `session.start` -> {session_id}), and surface `ok: false` as an error
+        // instead of returning a body with no `result`.
+        if let serde_json::Value::Object(map) = &value {
+            if map.get("ok").and_then(|ok| ok.as_bool()) == Some(false) {
+                let detail = map
+                    .get("error")
+                    .map(|error| error.to_string())
+                    .unwrap_or_else(|| "unspecified gateway error".to_string());
+                anyhow::bail!("Muse gateway rejected the request: {detail}");
+            }
+            if let Some(result) = map.get("result") {
+                return Ok(result.clone());
+            }
+        }
+        Ok(value)
     }
 
     /// Existing chat history (GET `/chat/history`).

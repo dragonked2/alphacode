@@ -14,14 +14,28 @@
 //!   whole reply is delivered once it completes. The UI shows a waiting state.
 //! * **No model list.** There is exactly one agent; no invented model ids.
 
-use crate::alphacode_message_types::{ContentBlock, Message, Role, StreamEvent, ToolDefinition};
+mod prompt;
+
+pub use prompt::{TOOL_MARKER_CLOSE, TOOL_MARKER_OPEN};
+
+use crate::alphacode_message_types::{Message, StreamEvent, ToolDefinition};
+use prompt::{build_prompt, parse_tool_request};
 use crate::alphacode_muse::{MAX_REPLY_WAIT, gateway::MuseGateway};
 use crate::alphacode_provider_core::{EventStream, ModelRoute, Provider};
 use anyhow::Result;
 use async_trait::async_trait;
-use futures::StreamExt;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
+
+/// The one user-facing model name Muse exposes.
+///
+/// Muse is a single stateful agent, so there is exactly one selectable model.
+/// It is named for what it is rather than inventing a model id the API does not
+/// publish.
+pub const MODEL_ID: &str = "Muse Assistant";
+
+/// Stable, machine-facing transport key used inside model specs (`muse:`).
+pub const TRANSPORT_KEY: &str = "muse";
 
 /// Muse.ai provider bound to one Alphacode conversation.
 pub struct MuseProvider {
@@ -40,6 +54,11 @@ impl MuseProvider {
         }
     }
 
+    /// The remote Muse side-chat id, once one has been created.
+    pub fn remote_session_id(&self) -> Option<String> {
+        self.session_id.try_lock().ok()?.clone()
+    }
+
     /// Name the remote side chat that will be created on first use.
     pub fn with_title(self, title: impl Into<String>) -> Self {
         *self.title.lock().unwrap_or_else(|p| p.into_inner()) = Some(title.into());
@@ -53,39 +72,16 @@ impl Default for MuseProvider {
     }
 }
 
-/// Concatenate the text blocks of a message (images and tool output are not
-/// forwarded: Muse cannot receive them through this path).
-fn message_text(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[async_trait]
 impl Provider for MuseProvider {
     async fn complete(
         &self,
         messages: &[Message],
-        _tools: &[ToolDefinition],
-        _system: &str,
+        tools: &[ToolDefinition],
+        system: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        let user_text = messages
-            .iter()
-            .rev()
-            .find(|message| message.role == Role::User)
-            .map(message_text)
-            .unwrap_or_default();
-
-        if user_text.trim().is_empty() {
-            anyhow::bail!("Muse needs a non-empty user message to answer.");
-        }
+        let prompt = build_prompt(messages, tools, system);
 
         let session = crate::alphacode_muse::auth::load().ok_or_else(|| {
             anyhow::anyhow!(
@@ -108,15 +104,43 @@ impl Provider for MuseProvider {
         };
         *saved_id = Some(session_id.clone());
 
-        let id_event = Ok(StreamEvent::SessionId(session_id.clone()));
-        let reply = futures::stream::once(async move {
-            let result = gateway
-                .send_and_wait(&user_text, Some(&session_id), MAX_REPLY_WAIT)
-                .await;
-            drop(saved_id);
-            result.map(StreamEvent::TextDelta)
-        });
-        Ok(Box::pin(futures::stream::iter([id_event]).chain(reply)))
+        let reply = gateway
+            .send_and_wait(&prompt, Some(&session_id), MAX_REPLY_WAIT)
+            .await;
+        drop(saved_id);
+        let reply = reply?;
+
+        // Turn the agent's structured tool request into the local tool-call
+        // events Alphacode's agent loop already understands. Alphacode then runs
+        // the tool itself, under its own permission and validation rules, and
+        // feeds the result back on the next turn.
+        let mut events: Vec<Result<StreamEvent>> =
+            vec![Ok(StreamEvent::SessionId(session_id.clone()))];
+        match parse_tool_request(&reply) {
+            Some((name, input)) => {
+                events.push(Ok(StreamEvent::ToolUseStart {
+                    id: format!("muse-{}", uuid::Uuid::new_v4()),
+                    name,
+                }));
+                events.push(Ok(StreamEvent::ToolInputDelta(input.to_string())));
+                events.push(Ok(StreamEvent::ToolUseEnd));
+            }
+            None => {
+                events.push(Ok(StreamEvent::TextDelta(reply)));
+            }
+        }
+        // Every provider stream must end with an explicit completion marker, or
+        // the agent loop treats the turn as truncated ("Unexpected EOF").
+        let stop_reason = if matches!(events.last(), Some(Ok(StreamEvent::ToolUseEnd))) {
+            // A tool request continues the turn after Alphacode runs the tool.
+            "tool_use"
+        } else {
+            "end_turn"
+        };
+        events.push(Ok(StreamEvent::MessageEnd {
+            stop_reason: Some(stop_reason.to_string()),
+        }));
+        Ok(Box::pin(futures::stream::iter(events)))
     }
 
     fn name(&self) -> &str {
@@ -128,26 +152,36 @@ impl Provider for MuseProvider {
     }
 
     fn model(&self) -> String {
-        // One agent, not a model catalog. This is the honest identifier.
-        "muse".to_string()
+        MODEL_ID.to_string()
     }
 
     fn model_routes(&self) -> Vec<ModelRoute> {
         vec![ModelRoute {
-            model: self.model(),
+            model: MODEL_ID.to_string(),
             provider: self.display_name(),
-            api_method: self.name().to_string(),
+            // Marked `muse` so routing keeps the `muse:` transport prefix
+            // instead of falling back to a bare model name (OpenRouter).
+            api_method: TRANSPORT_KEY.to_string(),
             available: true,
-            detail: "Personal agent".to_string(),
+            detail: "Stateful personal agent on your Muse VM".to_string(),
             cheapness: None,
         }]
     }
 
     fn set_model(&self, model: &str) -> Result<()> {
-        if model != "muse" {
-            anyhow::bail!("Muse.ai exposes one agent. Select the muse model.");
+        // Accept the display name, the transport key, and the routed spec form
+        // (`muse:Muse Assistant`) that the picker emits.
+        let bare = model.trim();
+        let bare = bare.strip_prefix("muse:").unwrap_or(bare).trim();
+        let matches = bare.eq_ignore_ascii_case(MODEL_ID)
+            || bare.eq_ignore_ascii_case(TRANSPORT_KEY)
+            || bare.eq_ignore_ascii_case("muse assistant");
+        if matches {
+            return Ok(());
         }
-        Ok(())
+        anyhow::bail!(
+            "Muse.ai exposes one agent, '{MODEL_ID}'. Select it from /model."
+        )
     }
 
     fn fork(&self) -> std::sync::Arc<dyn Provider> {
@@ -156,6 +190,12 @@ impl Provider for MuseProvider {
 
     fn fork_for_decisions(&self) -> Option<std::sync::Arc<dyn Provider>> {
         Some(self.fork())
+    }
+
+    /// Muse never executes Alphacode's tools itself: Alphacode receives a
+    /// structured request and runs the tool locally.
+    fn handles_tools_internally(&self) -> bool {
+        false
     }
 
     fn fork_for_new_session(&self) -> std::sync::Arc<dyn Provider> {
@@ -168,31 +208,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn message_text_joins_text_blocks_only() {
-        let message = Message {
-            role: Role::User,
-            content: vec![
-                ContentBlock::Text {
-                    text: "hello".to_string(),
-                    cache_control: None,
-                },
-                ContentBlock::Text {
-                    text: "world".to_string(),
-                    cache_control: None,
-                },
-            ],
-            timestamp: None,
-            tool_duration_ms: None,
-        };
-        assert_eq!(message_text(&message), "hello\nworld");
-    }
-
-    #[test]
     fn provider_identity_is_stable() {
         let provider = MuseProvider::new();
         assert_eq!(provider.name(), "muse");
         assert_eq!(provider.display_name(), "Muse.ai");
-        assert_eq!(provider.model(), "muse");
-        assert_eq!(provider.model_routes()[0].routable_id(), "muse:muse");
+        assert_eq!(provider.model(), MODEL_ID);
+        assert_eq!(provider.model(), "Muse Assistant");
+        assert!(provider.remote_session_id().is_none());
+    }
+
+    #[test]
+    fn model_routes_advertise_one_agent_on_the_muse_transport() {
+        let provider = MuseProvider::new();
+        let routes = provider.model_routes();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].model, "Muse Assistant");
+        // The transport key must survive so routing keeps the `muse:` prefix
+        // instead of a bare name that resolves to OpenRouter.
+        assert_eq!(routes[0].api_method, "muse");
+        assert!(routes[0].available);
+    }
+
+    #[test]
+    fn set_model_accepts_the_name_the_key_and_the_routed_spec() {
+        let provider = MuseProvider::new();
+        for accepted in ["Muse Assistant", "muse assistant", "muse", "muse:Muse Assistant"] {
+            assert!(
+                provider.set_model(accepted).is_ok(),
+                "{accepted:?} should be accepted"
+            );
+        }
+        assert!(provider.set_model("gpt-5").is_err());
+    }
+
+    #[test]
+    fn muse_never_handles_tools_internally() {
+        // Alphacode must own tool execution so permissions and validation apply.
+        assert!(!MuseProvider::new().handles_tools_internally());
     }
 }

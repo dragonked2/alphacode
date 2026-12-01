@@ -1290,6 +1290,30 @@ fn maybe_enable_cursor_auth_for_auto(has_other_provider: bool) -> Result<bool> {
     Ok(false)
 }
 
+/// Expand a CLI `--model` value into the full provider-scoped model spec.
+///
+/// A provider key (`muse`) or a provider's single display-name model
+/// (`Muse Assistant`) both mean "the Muse agent". The transport needs the
+/// scoped spec, otherwise the bare name reaches OpenRouter and is rejected as an
+/// invalid model id.
+fn normalize_model_for_choice(choice: &ProviderChoice, model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.contains(':') {
+        return trimmed.to_string();
+    }
+    let is_muse = matches!(
+        login_provider_for_choice(choice).map(|descriptor| descriptor.target),
+        Some(crate::provider_catalog::LoginProviderTarget::Muse)
+    );
+    if is_muse
+        && (trimmed.eq_ignore_ascii_case("muse")
+            || trimmed.eq_ignore_ascii_case(crate::alphacode_provider_muse::MODEL_ID))
+    {
+        return format!("muse:{}", crate::alphacode_provider_muse::MODEL_ID);
+    }
+    trimmed.to_string()
+}
+
 pub fn select_initial_model_provider(provider_key: &str) {
     crate::provider::activation::select_initial_runtime_provider_key(provider_key);
 }
@@ -2001,7 +2025,13 @@ async fn init_provider_with_options(
     }
 
     if let Some(model_name) = model {
-        if let Err(e) = provider.set_model(model_name) {
+        // A bare provider key (`-m muse`) or a display name (`-m "Muse
+        // Assistant"`) names the provider, not a transport model id. Route it
+        // through the provider-specific mapping so it becomes the full spec
+        // (`muse:Muse Assistant`) instead of a bare name that OpenRouter would
+        // reject as an invalid model.
+        let model_name = normalize_model_for_choice(choice, model_name);
+        if let Err(e) = provider.set_model(&model_name) {
             // If the model looks like an OpenRouter-style ID (contains '/'),
             // the MultiProvider already tried routing through OpenRouter.
             // Give a more helpful error message.
