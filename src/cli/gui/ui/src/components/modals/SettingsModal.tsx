@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X,
   Sun,
@@ -62,6 +62,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const { theme, toggleTheme, fontSize, setFontSize, settingsSection, setSettingsSection } = useApp();
 
   const section = initialSection ?? settingsSection;
+  const sectionContent = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (sectionContent.current) sectionContent.current.scrollTop = 0;
+  }, [section]);
   const setSection = (s: SettingsSection) => setSettingsSection(s);
 
   // Provider & Multi-Account Auth State
@@ -511,7 +515,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
           </nav>
 
           {/* Section Content */}
-          <div className="min-w-0 flex-1 overflow-auto p-4 sm:p-6 space-y-6 bg-[var(--ac-bg-canvas)]">
+          <div ref={sectionContent} className="min-w-0 flex-1 overflow-auto p-4 sm:p-6 space-y-6 bg-[var(--ac-bg-canvas)]">
             {/* ── Section: Providers & Multi-Account Auth ── */}
             {section === 'providers' && (
               <div className="space-y-6">

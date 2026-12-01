@@ -347,11 +347,7 @@ impl BridgeSocketClient {
         Ok(())
     }
 
-    async fn send_message(
-        &mut self,
-        content: &str,
-        images: Vec<(String, String)>,
-    ) -> Result<u64> {
+    async fn send_message(&mut self, content: &str, images: Vec<(String, String)>) -> Result<u64> {
         let id = self.alloc_id();
         self.send_request(&Request::Message {
             id,
@@ -3274,6 +3270,49 @@ impl Bridge {
         }
     }
 
+    async fn preview_media(&self, request: &BridgeRequest) -> Value {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio::io::AsyncReadExt;
+
+        const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+        let result = async {
+            let requested = request.path.as_deref().context("File path is required")?;
+            let workspace = self.resolve_workspace_dir(
+                request.working_dir.as_deref(),
+                request.session_id.as_deref(),
+            );
+            let path = resolve_existing_in_workspace(&workspace, requested)?;
+            anyhow::ensure!(path.is_file(), "Choose a regular file to preview");
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            let mime = match extension.to_ascii_lowercase().as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                "avif" => "image/avif",
+                "mp4" | "m4v" => "video/mp4",
+                "webm" => "video/webm",
+                "ogv" => "video/ogg",
+                "pdf" => "application/pdf",
+                _ => bail!("This file format does not have a media preview"),
+            };
+            let file = tokio::fs::File::open(path).await?;
+            anyhow::ensure!(
+                file.metadata().await?.len() <= MAX_MEDIA_BYTES as u64,
+                "This file exceeds the 16 MiB preview limit"
+            );
+            let mut bytes = Vec::new();
+            file.take((MAX_MEDIA_BYTES + 1) as u64).read_to_end(&mut bytes).await?;
+            anyhow::ensure!(bytes.len() <= MAX_MEDIA_BYTES, "This file exceeds the 16 MiB preview limit");
+            anyhow::ensure!(!bytes.is_empty(), "This file is empty");
+            anyhow::ensure!(mime != "application/pdf" || bytes.starts_with(b"%PDF-"), "This file does not contain a PDF");
+            Ok::<_, anyhow::Error>(json!({"ok": true, "action": "preview_media", "mime": mime, "data": STANDARD.encode(bytes)}))
+        }.await;
+        result.unwrap_or_else(
+            |error| json!({"ok": false, "action": "preview_media", "error": format!("{error:#}")}),
+        )
+    }
+
     async fn write_file(&self, request: &BridgeRequest) -> Value {
         let workspace = self.resolve_workspace_dir(
             request.working_dir.as_deref(),
@@ -5357,7 +5396,9 @@ impl Bridge {
             return Ok(());
         }
         if !images.is_empty() {
-            bail!("Image attachments are available in desktop chats. Open a new GUI chat to attach images.");
+            bail!(
+                "Image attachments are available in desktop chats. Open a new GUI chat to attach images."
+            );
         }
         tokio::time::timeout(
             Duration::from_secs(8),
@@ -5413,7 +5454,11 @@ async fn connect_owned_chat(
             loop {
                 match client.read_event().await? {
                     ServerEvent::Done { id: reply_id } if reply_id == id => return Ok(()),
-                    ServerEvent::Error { id: reply_id, message, .. } if reply_id == id => {
+                    ServerEvent::Error {
+                        id: reply_id,
+                        message,
+                        ..
+                    } if reply_id == id => {
                         bail!("{message}")
                     }
                     _ => {}
@@ -6639,6 +6684,7 @@ impl Bridge {
                 )
                 .await
             }
+            "preview_media" => self.preview_media(&request).await,
             "write_file" => self.write_file(&request).await,
             "create_file" => self.create_file(&request).await,
             "create_dir" => self.create_dir(&request).await,
@@ -6750,6 +6796,27 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     let live_sessions_worker = Arc::clone(&live_sessions);
     let worker_handle = tokio::spawn(async move {
         while let Some((request, req_id_echo)) = work_rx.recv().await {
+            if request.action == "status" {
+                state
+                    .refresh_runtime_context(request.session_id.as_deref())
+                    .await;
+                if out_tx_worker
+                    .send(json!({
+                        "action": "model_catalog",
+                        "status_request_id": req_id_echo,
+                        "selected_session_id": request.session_id,
+                        "model": state.model,
+                        "provider": state.provider,
+                        "effort": state.effort,
+                        "models": state.models,
+                        "model_options": state.model_options,
+                        "model_catalog_available": state.runtime_available,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
             let refresh_sessions = matches!(
                 request.action.as_str(),
                 "status" | "resume_chat" | "reconnect"

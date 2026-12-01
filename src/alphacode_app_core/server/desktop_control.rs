@@ -166,20 +166,25 @@ pub(super) async fn execute(
         let (swarm_id, swarm) = {
             let members = members.read().await;
             let swarm_id = members.get(id).and_then(|member| member.swarm_id.clone());
-            let mut rows: Vec<_> = members.values()
+            let mut rows: Vec<_> = members
+                .values()
                 .filter(|member| {
                     member.session_id == id
                         || member.report_back_to_session_id.as_deref() == Some(id)
-                        || swarm_id.as_ref().is_some_and(|swarm| member.swarm_id.as_ref() == Some(swarm))
+                        || swarm_id
+                            .as_ref()
+                            .is_some_and(|swarm| member.swarm_id.as_ref() == Some(swarm))
                 })
-                .map(|member| json!({
-                    "session_id": member.session_id,
-                    "name": member.friendly_name.as_deref().unwrap_or(&member.session_id),
-                    "status": member.status,
-                    "role": member.role,
-                    "detail": member.detail,
-                    "brief": member.task_label,
-                }))
+                .map(|member| {
+                    json!({
+                        "session_id": member.session_id,
+                        "name": member.friendly_name.as_deref().unwrap_or(&member.session_id),
+                        "status": member.status,
+                        "role": member.role,
+                        "detail": member.detail,
+                        "brief": member.task_label,
+                    })
+                })
                 .collect();
             rows.sort_by(|a, b| a["session_id"].as_str().cmp(&b["session_id"].as_str()));
             rows.truncate(200);

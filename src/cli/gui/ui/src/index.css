@@ -469,3 +469,8 @@ body.light {
   }
   .ac-settings-nav > button + button { margin-block-start: 0; }
 }
+
+@media (max-width: 420px) {
+  .ac-header-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ac-view-tab { flex-direction: row; gap: .3rem; padding-inline: .2rem; }
+}

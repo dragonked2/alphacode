@@ -40,6 +40,7 @@ const SwarmVisualizer = lazy(() => import('./components/workbench/SwarmVisualize
 
 interface Chat {
   id: string;
+  draftKey?: string;
   title: string;
   preview: string;
   timestamp: number;
@@ -266,6 +267,7 @@ export default function App() {
 
   const createChat = useCallback((live = true, id?: string, title?: string, dirPath?: string, saved?: boolean): Chat => ({
     id: id || crypto.randomUUID(),
+    draftKey: id === '__companion__' ? crypto.randomUUID() : undefined,
     title: title || 'New Conversation',
     preview: 'Start a new conversation…',
     timestamp: Date.now(),
@@ -565,6 +567,7 @@ export default function App() {
           const existingReal = prev[existingRealIdx];
           const merged: Chat = {
             ...existingReal,
+            draftKey: placeholder.draftKey ?? existingReal.draftKey,
             messages: placeholder.messages.length >= existingReal.messages.length ? placeholder.messages : existingReal.messages,
             title: resolveReadableChatTitle({
               backendTitle: existingReal.title,
@@ -1053,6 +1056,15 @@ export default function App() {
         providers={providers}
       />
 
+      {connectionStatus === 'disconnected' && (
+        <div className="ac-inline-error">
+          <span role="status">{isAr ? 'انقطع الاتصال بالمحرك. يمكنك متابعة كتابة المسودة.' : 'The engine disconnected. Your draft stays available while it reconnects.'}</span>
+          <button type="button" onClick={() => bridge.connect()}>
+            {isAr ? 'إعادة الاتصال' : 'Reconnect'}
+          </button>
+        </div>
+      )}
+
       {newChatError && (
         <div className="ac-inline-error">
           <span role="alert">{newChatError}</span>
@@ -1201,7 +1213,7 @@ export default function App() {
                 sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
               />
               <Composer
-                chatId={activeChatId}
+                chatId={activeChat?.draftKey || activeChat?.id || activeChatId}
                 canAttachImages={!activeChat || activeChat.id === '__companion__' || activeChat.id === ownedSessionIdRef.current}
                 isStreaming={isStreaming}
                 isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}

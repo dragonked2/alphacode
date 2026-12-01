@@ -564,9 +564,9 @@ class BridgeService {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
         }
+        this.pollStatus();
         this.fetchStoredSessions();
         this.fetchProviders();
-        this.pollStatus();
         this.fetchCapabilities();
         this.scheduleNextPoll();
       };
@@ -801,6 +801,14 @@ class BridgeService {
       return;
     }
 
+    if (data.action === 'model_catalog') {
+      if (typeof data.status_request_id !== 'string'
+        || data.status_request_id !== this.activeStatusRequest?.id
+        || this.statusSeq <= this.minValidStatusSeq) return;
+      this.applyBroadcastFields(data);
+      return;
+    }
+
     if (data.action === 'live_status') {
       if (!this.acceptOwnedTurnSnapshot(data)) return;
       this.updateOwnedSessionId(data.owned_session_id);
@@ -891,7 +899,7 @@ class BridgeService {
   }
 
   private applyBroadcastFields(data: Record<string, unknown>) {
-    if ((data.action === 'capabilities' || data.action === 'model' || data.action === 'effort') &&
+    if ((data.action === 'capabilities' || data.action === 'model_catalog' || data.action === 'model' || data.action === 'effort') &&
         typeof data.selected_session_id === 'string' &&
         data.selected_session_id !== this.activeSessionId &&
         !(data.selected_session_id === '__companion__' && this.activeSessionId === this.currentOwnedSessionId)) {
@@ -1379,6 +1387,7 @@ class BridgeService {
       role: 'user',
       content,
       timestamp: Date.now(),
+      images: images?.map(([mime, data]) => `data:${mime};base64,${data}`),
     };
 
     this.messageHandlers.forEach(h => h(userMsg));
@@ -1717,6 +1726,21 @@ class BridgeService {
     if (result.cancelled) return null;
     if (result.path) return result.path;
     throw new Error('The folder picker did not return a path.');
+  }
+
+  async previewMedia(path: string, workingDir: string): Promise<Blob> {
+    const result = await this.request<{ mime: string; data: string }>({
+      action: 'preview_media',
+      path: path.replace(/\\/g, '/'),
+      working_dir: workingDir,
+      session_id: this.activeSessionId,
+    });
+    const binary = atob(result.data);
+    const bytes = new Uint8Array(binary.length);
+    for (let offset = 0; offset < bytes.length; offset++) {
+      bytes[offset] = binary.charCodeAt(offset);
+    }
+    return new Blob([bytes], { type: result.mime });
   }
 
   async readFile(path: string, workingDir = this.activeWorkingDir): Promise<string> {

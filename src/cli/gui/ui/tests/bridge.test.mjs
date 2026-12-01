@@ -422,3 +422,38 @@ test('desktop prompts carry image attachments separately from message text', asy
   assert.equal(sent[0].prompt, message.content);
   assert.deepEqual(sent[0].images, images);
 });
+
+test('model choices arrive before session discovery and reject a stale status request', async t => {
+  const bridge = await loadBridge('early-models');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.pollStatus();
+  const id = sent[0].request_id;
+  bridge.handleBackendResponse({
+    action: 'model_catalog', status_request_id: id, selected_session_id: '__companion__',
+    model: 'ready-model', models: ['ready-model'], model_catalog_available: true,
+  });
+  assert.equal(bridge.getModelInfo().model, 'ready-model');
+  bridge.handleBackendResponse({ action: 'status', request_id: id, ok: true });
+  bridge.handleBackendResponse({
+    action: 'model_catalog', status_request_id: id, selected_session_id: '__companion__', model: 'stale',
+  });
+  assert.equal(bridge.getModelInfo().model, 'ready-model');
+});
+
+test('workspace media requests carry workspace context and decode a typed blob', async t => {
+  const bridge = await loadBridge('workspace-media');
+  t.after(() => bridge.stopPolling());
+  let wire;
+  bridge.ws = { readyState: WebSocket.OPEN, send: payload => { wire = JSON.parse(payload); } };
+  const result = bridge.previewMedia('docs\\sample.pdf', 'C:/workspace');
+  assert.equal(wire.path, 'docs/sample.pdf');
+  assert.equal(wire.working_dir, 'C:/workspace');
+  bridge.handleBackendResponse({
+    request_id: wire.request_id, ok: true, mime: 'application/pdf', data: 'JVBERi0=',
+  });
+  const blob = await result;
+  assert.equal(blob.type, 'application/pdf');
+  assert.equal(await blob.text(), '%PDF-');
+});

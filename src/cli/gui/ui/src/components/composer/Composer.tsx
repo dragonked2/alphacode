@@ -2,6 +2,7 @@ import {
   useRef,
   useState,
   useCallback,
+  useMemo,
   useEffect,
   KeyboardEvent,
 } from 'react';
@@ -85,7 +86,20 @@ export function Composer({
   const { setToolsCatalogOpen, openSettingsSection } = useApp();
 
   const [connection, setConnection] = useState(() => bridge.getStatus());
-  const [text, setText] = useState('');
+  const draftKey = JSON.stringify([activeWorkspacePath, chatId]);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const text = drafts[draftKey] || '';
+  const setText = useCallback((value: string) => {
+    setDrafts(previous => {
+      if ((previous[draftKey] || '') === value) return previous;
+      const next = { ...previous };
+      delete next[draftKey];
+      if (value) next[draftKey] = value;
+      const keys = Object.keys(next);
+      if (keys.length > 50) delete next[keys[0]];
+      return next;
+    });
+  }, [draftKey]);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
   const { model } = modelInfo;
   const effort = EFFORTS.find(value => value.toLowerCase() === modelInfo.effort.toLowerCase()) ?? 'Auto';
@@ -108,27 +122,30 @@ export function Composer({
 
   const draftBeforeHistory = useRef('');
   const modelToggleRef = useRef<HTMLButtonElement>(null);
+  const modelPickerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
   const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
   const [readingFiles, setReadingFiles] = useState(false);
-  const attachmentScope = JSON.stringify([activeWorkspacePath, chatId]);
+  const attachmentScope = draftKey;
   const scopeRef = useRef({ key: attachmentScope });
   if (scopeRef.current.key !== attachmentScope) scopeRef.current = { key: attachmentScope };
   useEffect(() => {
     setAttachments([]);
     setReadingFiles(false);
+    setHistoryIndex(null);
+    setComposerError('');
   }, [attachmentScope]);
 
   const hasDraft = Boolean(text.trim() || attachments.length);
-  const attachmentText = attachments.map(file => {
+  const attachmentText = useMemo(() => attachments.map(file => {
     const name = JSON.stringify(file.name);
     return 'text' in file ? `Attachment ${name}\n${file.text}` : `Image attachment ${name}`;
-  }).join('\n\n');
+  }).join('\n\n'), [attachments]);
   const prompt = [text.trim(), attachmentText].filter(Boolean).join('\n\n');
   const isTooLarge = new TextEncoder().encode(prompt).length > PROMPT_BYTE_LIMIT;
-  const canSend = hasWorkspace && !isLoadingChat && !modelPending && hasDraft && !isTooLarge
-    && !readingFiles && (!attachments.length || connection === 'connected');
+  const canSend = hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
+    && hasDraft && !isTooLarge && !readingFiles;
   const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
   // Sync real models & capabilities from AlphaCode engine
@@ -178,15 +195,24 @@ ${detail.prompt}` : detail.prompt;
       window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
       window.removeEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     };
-  }, [isAr]);
+  }, [isAr, setText]);
 
-  const modelList = (modelInfo.modelOptions && modelInfo.modelOptions.length > 0)
+  useEffect(() => {
+    if (!modelOpen) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !modelPickerRef.current?.contains(event.target)) setModelOpen(false);
+    };
+    window.addEventListener('pointerdown', dismiss);
+    return () => window.removeEventListener('pointerdown', dismiss);
+  }, [modelOpen]);
+
+  const modelList = useMemo(() => (modelInfo.modelOptions && modelInfo.modelOptions.length > 0)
     ? modelInfo.modelOptions.map(opt => ({
         id: opt.id,
         label: opt.name || opt.id,
         provider: opt.provider || '',
       }))
-    : (modelInfo.models || []).map(m => ({ id: m, label: m, provider: '' }));
+    : (modelInfo.models || []).map(m => ({ id: m, label: m, provider: '' })), [modelInfo]);
 
   const textDir = isRTLText(text) ? 'rtl' : 'ltr';
 
@@ -215,8 +241,8 @@ ${detail.prompt}` : detail.prompt;
       setSelectedFileIdx(0);
 
       // Query bridge files
-      bridge
-        .fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir())
+      const timer = window.setTimeout(() => {
+        void bridge.fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir())
         .then((files: string[]) => {
           if (current && Array.isArray(files)) {
             setMatchingFiles(files.slice(0, 15));
@@ -225,7 +251,8 @@ ${detail.prompt}` : detail.prompt;
         .catch(() => {
           if (current) setMatchingFiles([]);
         });
-      return () => { current = false; };
+      }, 120);
+      return () => { current = false; window.clearTimeout(timer); };
     } else {
       setFileMenuOpen(false);
       setMatchingFiles([]);
@@ -243,7 +270,7 @@ ${detail.prompt}` : detail.prompt;
     setText(cmd.command + ' ');
     setSlashMenuOpen(false);
     textareaRef.current?.focus();
-  }, []);
+  }, [setText]);
 
   const handleSelectFile = useCallback((filePath: string) => {
     const ta = textareaRef.current;
@@ -263,14 +290,17 @@ ${detail.prompt}` : detail.prompt;
         textareaRef.current.setSelectionRange(nextPos, nextPos);
       }
     }, 20);
-  }, [text]);
+  }, [text, setText]);
 
   // Auto-resize textarea
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 200) + 'px';
+    const frame = window.requestAnimationFrame(() => {
+      ta.style.height = 'auto';
+      ta.style.height = Math.min(ta.scrollHeight, 200) + 'px';
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [text]);
 
   const handleOpenFolder = useCallback(async () => {
@@ -381,7 +411,7 @@ ${detail.prompt}` : detail.prompt;
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, prompt]);
+  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, prompt, setText]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -457,13 +487,16 @@ ${detail.prompt}` : detail.prompt;
       promptHistory,
       historyIndex,
       handleSend,
+      setText,
     ]
   );
 
   const selectedModel =
     modelList.find(m => m.id === model) || (model ? { id: model, label: model, provider: modelInfo.provider || '' } : null);
-  const modelStatus = connection !== 'connected'
-    ? (isAr ? 'جارٍ الاتصال بـ AlphaCode' : 'Connecting to AlphaCode')
+  const modelStatus = connection === 'disconnected'
+    ? (isAr ? 'غير متصل بالمحرك' : 'Engine disconnected')
+    : connection === 'connecting'
+      ? (isAr ? 'جارٍ الاتصال بـ AlphaCode' : 'Connecting to AlphaCode…')
     : modelInfo.catalogAvailable === undefined
       ? (isAr ? 'جاري تحميل النماذج…' : 'Loading models…')
       : !modelInfo.catalogAvailable
@@ -484,6 +517,8 @@ ${detail.prompt}` : detail.prompt;
     Medium: t('effortMed'),
     High: t('effortHigh'),
   };
+
+  if (!hasWorkspace && !showWorkspacePrompt) return null;
 
   return (
     <div
@@ -618,7 +653,11 @@ ${detail.prompt}` : detail.prompt;
         <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 flex-wrap">
           {/* Model chooser */}
           <div
-            className="relative"
+            ref={modelPickerRef}
+            className="relative min-w-0"
+            onBlur={event => {
+              if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setModelOpen(false);
+            }}
             onKeyDown={event => {
               if (!modelOpen || event.key !== 'Escape' || event.nativeEvent.isComposing) return;
               event.preventDefault();
@@ -657,7 +696,7 @@ ${detail.prompt}` : detail.prompt;
 
             {modelOpen && (
               <div
-                className="absolute bottom-full mb-1.5 start-0 w-76 rounded-xl shadow-2xl z-50 overflow-hidden slide-down"
+                className="absolute bottom-full mb-1.5 start-0 w-[min(19rem,calc(100vw-3rem))] rounded-xl shadow-2xl z-50 overflow-hidden slide-down"
                 style={{
                   background: 'var(--ac-bg-elevated)',
                   border: '1px solid var(--ac-border-glow)',
@@ -674,17 +713,26 @@ ${detail.prompt}` : detail.prompt;
                     type="text"
                     value={modelSearch}
                     onChange={e => setModelSearch(e.target.value)}
+                    aria-label={t('modelSearch')}
                     placeholder={t('modelSearch')}
                     className="flex-1 bg-transparent text-xs outline-none"
                     style={{ color: 'var(--ac-text)' }}
                   />
                 </div>
-                <div className="max-h-64 overflow-y-auto p-1 space-y-0.5">
+                <div className="max-h-[min(16rem,35dvh)] overflow-y-auto p-1 space-y-0.5">
                   {filteredModels.length === 0 ? (
                     <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
                       {modelList.length === 0
                         ? modelStatus
                         : (isAr ? 'لا توجد نماذج مطابقة' : 'No matching models')}
+                      {modelInfo.catalogAvailable && modelList.length === 0 && connection === 'connected' && (
+                        <button type="button" onClick={() => {
+                          setModelOpen(false);
+                          openSettingsSection('providers');
+                        }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]">
+                          {isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings'}
+                        </button>
+                      )}
                     </div>
                   ) : (
                     filteredModels.map(m => (
@@ -877,6 +925,8 @@ ${detail.prompt}` : detail.prompt;
           <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
             {isLoadingChat
               ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
+              : connection !== 'connected'
+              ? (isAr ? 'يمكنك متابعة كتابة المسودة أثناء إعادة الاتصال.' : 'You can keep writing while the engine reconnects.')
               : activeWorkspacePath
               ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for newline')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}

@@ -918,23 +918,24 @@ impl WebFetchTool {
                 client.execute(request).await.map_err(|e| e.into())
             };
 
-            let response = match response {
-                Ok(r) => r,
-                Err(e) => {
-                    let status = e.downcast_ref::<reqwest::StatusCode>().copied().or_else(|| {
+            let response =
+                match response {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let status = e.downcast_ref::<reqwest::StatusCode>().copied().or_else(|| {
                         e.downcast_ref::<crate::alphacode_provider_core::retry::RetryExhausted>()
                             .and_then(|error| error.last_status)
                             .and_then(|status| reqwest::StatusCode::from_u16(status).ok())
                     });
-                    if let Some(status) = status {
-                        return Err(e.context(format!("webfetch received HTTP {status}")));
+                        if let Some(status) = status {
+                            return Err(e.context(format!("webfetch received HTTP {status}")));
+                        }
+                        // Changing User-Agent cannot repair a failed TLS handshake,
+                        // DNS lookup, or proxy connection. The transport retry
+                        // policy above already handled eligible transient errors.
+                        return Err(transport_error(e));
                     }
-                    // Changing User-Agent cannot repair a failed TLS handshake,
-                    // DNS lookup, or proxy connection. The transport retry
-                    // policy above already handled eligible transient errors.
-                    return Err(transport_error(e));
-                }
-            };
+                };
 
             let status = response.status();
             if is_redirect_status(status)
