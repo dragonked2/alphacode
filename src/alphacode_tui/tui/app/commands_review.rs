@@ -315,8 +315,8 @@ pub(super) fn reset_current_session(app: &mut App) {
     // Use the checked shared lifecycle helper (not the legacy error-swallowing
     // clear) so a failed wipe is surfaced instead of silently leaving the old
     // session's plan behind to be resurrected on resume.
-    if let Err(error) = crate::todo::clear_session_state(&old_session_id) {
-        eprintln!("AlphaCode: failed to clear todo state for {old_session_id}: {error:#}");
+    if crate::todo::clear_session_state(&old_session_id).is_err() {
+        eprintln!("AlphaCode: failed to clear todo state for the previous session.");
     }
     app.clear_provider_messages();
     app.clear_display_messages();
