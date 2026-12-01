@@ -2469,6 +2469,23 @@ impl App {
                     "Exchanging Antigravity callback for tokens...".to_string(),
                 ));
             }
+            PendingLogin::MuseSessionFile => {
+                self.set_status_notice("Login: validating Muse session...");
+                tokio::spawn(async move {
+                    let result =
+                        crate::alphacode_muse::login::import_session(std::path::Path::new(&input))
+                            .await;
+                    let (success, message) = match result {
+                        Ok(()) => (true, "Muse.ai connected.".to_string()),
+                        Err(error) => (false, format!("Muse login failed: {error:#}")),
+                    };
+                    Bus::global().publish(BusEvent::LoginCompleted(LoginCompleted {
+                        provider: "muse".to_string(),
+                        success,
+                        message,
+                    }));
+                });
+            }
             PendingLogin::OrcaRouterOAuth {
                 attempt,
                 redirect_uri,
