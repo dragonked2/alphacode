@@ -14,6 +14,7 @@ import { useTranslation } from './i18n/useTranslation';
 import { bridge } from './services/bridge';
 import type {
   ChatMessage,
+  PromptImage,
   WorkflowState,
   ConnectionStatus,
   BackendSession,
@@ -889,8 +890,8 @@ export default function App() {
   }, [allowWorkspaceChange]);
 
   const handleSend = useCallback(
-    (content: string, model: string, effort: string) => {
-      if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return;
+    (content: string, model: string, effort: string, images?: PromptImage[]) => {
+      if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return false;
       const modelCmdMatch = content.trim().match(/^\/model(?:\s+(.+))?$/i);
       if (modelCmdMatch) {
         const requested = modelCmdMatch[1]?.trim();
@@ -899,14 +900,12 @@ export default function App() {
         } else {
           window.dispatchEvent(new CustomEvent('alphacode:open-model-picker'));
         }
-        return;
+        return true;
       }
 
       const currentChat = chats.find(c => c.id === activeChatIdRef.current);
       const effectiveWorkspace = (currentChat?.workingDir || workingDir || '').trim();
-      if (!effectiveWorkspace) {
-        return;
-      }
+      if (!effectiveWorkspace) return false;
 
       userInteractedRef.current = true;
       let targetId = activeChatIdRef.current;
@@ -921,7 +920,8 @@ export default function App() {
         bridge.setActiveSessionId(targetId);
       }
       setIsStreaming(true);
-      bridge.sendMessage(content, model, effort);
+      bridge.sendMessage(content, model, effort, images);
+      return true;
     },
     [chats, createChat, workingDir],
   );
@@ -1201,6 +1201,8 @@ export default function App() {
                 sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
               />
               <Composer
+                chatId={activeChatId}
+                canAttachImages={!activeChat || activeChat.id === '__companion__' || activeChat.id === ownedSessionIdRef.current}
                 isStreaming={isStreaming}
                 isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
                 hasWorkspace={hasWorkspace}

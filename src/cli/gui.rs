@@ -177,6 +177,8 @@ struct BridgeRequest {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
+    images: Vec<(String, String)>,
+    #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     effort: Option<String>,
@@ -273,6 +275,7 @@ struct BridgeRequest {
 
 struct DesktopInput {
     content: String,
+    images: Vec<(String, String)>,
     accepted: oneshot::Sender<Result<(), String>>,
 }
 
@@ -344,12 +347,16 @@ impl BridgeSocketClient {
         Ok(())
     }
 
-    async fn send_message(&mut self, content: &str) -> Result<u64> {
+    async fn send_message(
+        &mut self,
+        content: &str,
+        images: Vec<(String, String)>,
+    ) -> Result<u64> {
         let id = self.alloc_id();
         self.send_request(&Request::Message {
             id,
             content: content.to_string(),
-            images: vec![],
+            images,
             system_reminder: None,
         })
         .await?;
@@ -5222,8 +5229,32 @@ impl Bridge {
         prompt: &str,
         client_prompt_id: Option<&str>,
     ) -> Result<()> {
+        self.submit_with_images(session_id, prompt, client_prompt_id, Vec::new())
+            .await
+    }
+
+    async fn submit_with_images(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        client_prompt_id: Option<&str>,
+        images: Vec<(String, String)>,
+    ) -> Result<()> {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Enter a prompt between 1 and 65,536 bytes");
+        }
+        const MAX_ENCODED_IMAGE_BYTES: usize = (4 * 1024 * 1024 + 2) / 3 * 4 + 24;
+        if images.len() > 6
+            || images.iter().any(|(mime, data)| {
+                !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
+                    || data.is_empty()
+                    || !data.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                    })
+            })
+            || images.iter().map(|(_, data)| data.len()).sum::<usize>() > MAX_ENCODED_IMAGE_BYTES
+        {
+            bail!("Attach up to six PNG, JPEG, or WebP images totaling at most 4 MiB");
         }
         let target_id = session_id.trim();
         if !self.is_owned_selected(Some(target_id))
@@ -5292,6 +5323,7 @@ impl Bridge {
             if sender
                 .send(DesktopInput {
                     content: prompt.to_string(),
+                    images,
                     accepted,
                 })
                 .await
@@ -5323,6 +5355,9 @@ impl Bridge {
                 }
             }
             return Ok(());
+        }
+        if !images.is_empty() {
+            bail!("Image attachments are available in desktop chats. Open a new GUI chat to attach images.");
         }
         tokio::time::timeout(
             Duration::from_secs(8),
@@ -6111,7 +6146,7 @@ async fn run_owned_chat(
             }
         };
 
-        let request_id = match client.send_message(&prompt.content).await {
+        let request_id = match client.send_message(&prompt.content, prompt.images).await {
             Ok(id) => id,
             Err(error) => {
                 let _ = prompt
@@ -6431,10 +6466,11 @@ impl Bridge {
             }
             "prompt" => {
                 match self
-                    .submit(
+                    .submit_with_images(
                         request.session_id.as_deref().unwrap_or(OWN_CHAT),
                         request.prompt.as_deref().unwrap_or(""),
                         request.request_id.as_deref(),
+                        request.images,
                     )
                     .await
                 {

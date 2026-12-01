@@ -407,3 +407,18 @@ test('model and effort switches publish only acknowledged changes in the selecte
   await other;
   assert.equal(bridge.getModelInfo().model, 'shared-model');
 });
+
+test('desktop prompts carry image attachments separately from message text', async t => {
+  const bridge = await loadBridge('image-attachments');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  const images = [['image/png', 'aW1hZ2U=']];
+
+  const message = bridge.sendMessage('Review the screenshot.', '', '', images);
+
+  assert.equal(message.content, 'Review the screenshot.');
+  assert.equal(sent[0].action, 'prompt');
+  assert.equal(sent[0].prompt, message.content);
+  assert.deepEqual(sent[0].images, images);
+});

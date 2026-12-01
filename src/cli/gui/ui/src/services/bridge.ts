@@ -2,6 +2,8 @@
 // Connects directly to the real AlphaCode backend engine via WebSocket JSON-line protocol.
 // Zero mock data: live streaming responses, live tools execution, live sessions, live models.
 
+export type PromptImage = [mime: string, data: string];
+
 export interface ChatMessage {
   id: string;
   sessionId?: string;
@@ -1353,7 +1355,7 @@ class BridgeService {
     this.messageHandlers.forEach(h => h(assistantMsg));
   }
 
-  sendMessage(content: string, model: string, effort: string): ChatMessage {
+  sendMessage(content: string, model: string, effort: string, images?: PromptImage[]): ChatMessage {
     const targetSessionId = this.activeSessionId || '__companion__';
     const trimmed = content.trim();
     const modelCmdMatch = trimmed.match(/^\/model(?:\s+(.+))?$/i);
@@ -1410,7 +1412,7 @@ class BridgeService {
       if (chosenEffort && chosenEffort !== 'auto' && chosenEffort !== currentEffort) {
         this.ws.send(JSON.stringify({ action: 'effort', session_id: targetSessionId, effort: chosenEffort }));
       }
-      this.ws.send(JSON.stringify({ action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content }));
+      this.ws.send(JSON.stringify({ action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content, images }));
       if (!this.liveUpdatesSupported) this.scheduleNextPoll(60);
     } else {
       this.failStreamingTurn('AlphaCode is disconnected. Wait for it to reconnect before retrying.');

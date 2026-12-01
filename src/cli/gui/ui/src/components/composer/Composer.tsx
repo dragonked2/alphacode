@@ -15,28 +15,62 @@ import {
   FileCode,
   AtSign,
   FolderOpen,
+  Paperclip,
+  X,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, isRTLText } from '../../utils/helpers';
 import { SlashCommandsMenu, type SlashCommand } from '../workbench/SlashCommandsMenu';
-import { bridge, type ModelInfo } from '../../services/bridge';
+import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
 
+const PROMPT_BYTE_LIMIT = 64 * 1024;
+const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
+const ATTACHMENT_LIMIT = 6;
+const TEXT_EXTENSIONS = [
+  'txt', 'md', 'csv', 'tsv', 'json', 'jsonl', 'log', 'yaml', 'yml', 'xml',
+  'toml', 'ini', 'rs', 'py', 'js', 'jsx', 'ts', 'tsx', 'css', 'html', 'sql',
+  'java', 'cs', 'c', 'cpp', 'h', 'go', 'sh', 'ps1', 'diff', 'patch',
+];
+const TEXT_FILE_TYPES = ['text/*', ...TEXT_EXTENSIONS.map(ext => `.${ext}`)].join(',');
+const IMAGE_FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+type DraftAttachment =
+  | { id: string; name: string; bytes: number; text: string }
+  | { id: string; name: string; bytes: number; image: PromptImage };
+
+function readImage(file: File): Promise<PromptImage> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      const data = typeof dataUrl === 'string' ? dataUrl.split(',')[1] : '';
+      if (data) resolve([file.type, data]);
+      else reject(new Error('Invalid image data'));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 interface ComposerProps {
+  chatId: string | null;
+  canAttachImages: boolean;
   isStreaming: boolean;
   isLoadingChat?: boolean;
   hasWorkspace: boolean;
   showWorkspacePrompt?: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace: (path: string) => Promise<boolean>;
-  onSend: (content: string, model: string, effort: string) => void;
+  onSend: (content: string, model: string, effort: string, images?: PromptImage[]) => boolean;
   onStop: () => void;
 }
 
 export function Composer({
+  chatId,
+  canAttachImages,
   isStreaming,
   isLoadingChat = false,
   hasWorkspace,
@@ -75,9 +109,27 @@ export function Composer({
   const draftBeforeHistory = useRef('');
   const modelToggleRef = useRef<HTMLButtonElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const promptByteLimit = 64 * 1024;
-  const promptBytes = new TextEncoder().encode(text.trim()).length;
-  const isTooLarge = promptBytes > promptByteLimit;
+  const attachmentInput = useRef<HTMLInputElement>(null);
+  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const [readingFiles, setReadingFiles] = useState(false);
+  const attachmentScope = JSON.stringify([activeWorkspacePath, chatId]);
+  const scopeRef = useRef({ key: attachmentScope });
+  if (scopeRef.current.key !== attachmentScope) scopeRef.current = { key: attachmentScope };
+  useEffect(() => {
+    setAttachments([]);
+    setReadingFiles(false);
+  }, [attachmentScope]);
+
+  const hasDraft = Boolean(text.trim() || attachments.length);
+  const attachmentText = attachments.map(file => {
+    const name = JSON.stringify(file.name);
+    return 'text' in file ? `Attachment ${name}\n${file.text}` : `Image attachment ${name}`;
+  }).join('\n\n');
+  const prompt = [text.trim(), attachmentText].filter(Boolean).join('\n\n');
+  const isTooLarge = new TextEncoder().encode(prompt).length > PROMPT_BYTE_LIMIT;
+  const canSend = hasWorkspace && !isLoadingChat && !modelPending && hasDraft && !isTooLarge
+    && !readingFiles && (!attachments.length || connection === 'connected');
+  const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
   // Sync real models & capabilities from AlphaCode engine
   useEffect(() => {
@@ -97,7 +149,7 @@ export function Composer({
       const next = detail.append && draft.trim() ? `${draft}
 
 ${detail.prompt}` : detail.prompt;
-      if (detail.append && new TextEncoder().encode(next.trim()).length > promptByteLimit) {
+      if (detail.append && new TextEncoder().encode(next.trim()).length > PROMPT_BYTE_LIMIT) {
         setComposerError(isAr
           ? 'تتجاوز المخرجات والمسودة الحد الأقصى للرسالة. اختصر المسودة ثم أضف المخرجات مجددًا.'
           : 'The output and your draft exceed the message limit. Shorten the draft and add the output again.');
@@ -244,19 +296,64 @@ ${detail.prompt}` : detail.prompt;
     }
   }, []);
 
+  const addAttachments = async (files: File[]) => {
+    if (!files.length) return;
+    const scope = scopeRef.current;
+    const imageBytes = attachments.reduce((bytes, file) => bytes + ('image' in file ? file.bytes : 0), 0);
+    const chosenImageBytes = files.reduce((bytes, file) => bytes + (IMAGE_FILE_TYPES.includes(file.type) ? file.size : 0), 0);
+    if (files.length + attachments.length > ATTACHMENT_LIMIT || imageBytes + chosenImageBytes > IMAGE_BYTE_LIMIT) {
+      setComposerError(isAr
+        ? 'يمكن إرفاق ستة ملفات كحد أقصى، بحجم إجمالي للصور لا يزيد على ٤ ميبيبايت.'
+        : 'Attach up to six files. Images can total up to 4 MiB.');
+      return;
+    }
+
+    setReadingFiles(true);
+    setComposerError('');
+    try {
+      const selected = await Promise.all(files.map(async file => {
+        const details = { id: crypto.randomUUID(), name: file.name, bytes: file.size };
+        if (canAttachImages && IMAGE_FILE_TYPES.includes(file.type) && file.size > 0) {
+          return { ...details, image: await readImage(file) };
+        }
+        const extension = file.name.split('.').pop()?.toLowerCase() ?? '';
+        const isText = file.type.startsWith('text/') || TEXT_EXTENSIONS.includes(extension);
+        if (isText && file.size <= PROMPT_BYTE_LIMIT) {
+          const textData = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+          if (!textData.includes('\u0000')) return { ...details, text: textData };
+        }
+        throw new Error(file.name);
+      }));
+      if (scopeRef.current === scope) setAttachments(previous => [...previous, ...selected]);
+    } catch (error) {
+      if (scopeRef.current === scope) {
+        const detail = error instanceof Error ? ` ${error.message}` : '';
+        setComposerError((isAr
+          ? 'تعذر قراءة المرفق. اختر ملف نص UTF-8 صغيرًا أو صورة مدعومة.'
+          : 'Could not read the attachment. Choose a small UTF-8 text file or a supported image.') + detail);
+      }
+    } finally {
+      if (scopeRef.current === scope) setReadingFiles(false);
+    }
+  };
+
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
-    if (!hasWorkspace || !trimmed || isStreaming || isLoadingChat || modelPending || isTooLarge) return;
+    if (!canSend || isStreaming) return;
 
     // Record into prompt history
     setPromptHistory(prev => {
       const filtered = prev.filter(p => p !== trimmed);
-      return [...filtered, trimmed];
+      return trimmed ? [...filtered, trimmed] : prev;
     });
     setHistoryIndex(null);
 
     const modelCmdMatch = trimmed.match(/^\/model(?:\s+(.+))?$/i);
     if (modelCmdMatch) {
+      if (attachments.length) {
+        setComposerError(isAr ? 'أزل المرفقات قبل استخدام أمر /model.' : 'Remove attachments before using /model.');
+        return;
+      }
       setText('');
       setSlashMenuOpen(false);
       setFileMenuOpen(false);
@@ -278,11 +375,13 @@ ${detail.prompt}` : detail.prompt;
       return;
     }
 
-    onSend(trimmed, '', '');
+    const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
+    if (!onSend(prompt, '', '', images.length ? images : undefined)) return;
+    setAttachments([]);
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [hasWorkspace, text, isStreaming, isLoadingChat, modelPending, onSend, modelList, isTooLarge, updateModelSettings]);
+  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, prompt]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -680,10 +779,29 @@ ${detail.prompt}` : detail.prompt;
 
           {isTooLarge && (
             <span id="prompt-limit" role="status" className="text-xs" style={{ color: 'var(--ac-danger)' }}>
-              {isAr ? 'الرسالة أكبر من 64 كيلوبايت. اختصرها قبل الإرسال.' : 'This message exceeds 64 KB. Shorten it before sending.'}
+              {isAr ? 'تتجاوز الرسالة والمرفقات النصية ٦٤ كيبيبايت. اختصر الرسالة أو أزل ملفًا.' : 'The message and text attachments exceed 64 KiB. Shorten the message or remove a file.'}
             </span>
           )}
         </div>
+
+        {attachments.length > 0 && (
+          <ul aria-label={isAr ? 'المرفقات' : 'Attachments'} className="flex flex-wrap gap-2 px-3.5 pb-2">
+            {attachments.map(file => (
+              <li key={file.id} className="flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-control)] ps-2 text-xs text-[var(--ac-text)]">
+                <Paperclip size={12} className="shrink-0" aria-hidden="true" />
+                <span className="truncate" title={file.name}>{file.name}</span>
+                <button
+                  type="button"
+                  aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
+                  onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}
+                  className="shrink-0 rounded-md p-1.5 hover:bg-[var(--ac-control-hover)]"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
 
         {/* Textarea */}
         <div className="px-3.5 pb-2">
@@ -728,6 +846,34 @@ ${detail.prompt}` : detail.prompt;
           className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1.5"
           style={{ borderTop: '1px solid var(--ac-border-subtle)' }}
         >
+          <input
+            ref={attachmentInput}
+            type="file"
+            multiple
+            hidden
+            accept={canAttachImages ? [TEXT_FILE_TYPES, ...IMAGE_FILE_TYPES].join(',') : TEXT_FILE_TYPES}
+            onChange={event => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = '';
+              void addAttachments(files);
+            }}
+          />
+          <button
+            type="button"
+            aria-label={attachmentLabel}
+            title={attachmentLabel}
+            disabled={!hasWorkspace || isLoadingChat || isStreaming || readingFiles || attachments.length >= ATTACHMENT_LIMIT}
+            onClick={() => attachmentInput.current?.click()}
+            className="flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:opacity-45"
+          >
+            <Paperclip size={16} aria-hidden="true" />
+            <span className="hidden sm:inline">{attachmentLabel}</span>
+          </button>
+          {readingFiles && (
+            <span role="status" className="text-xs text-[var(--ac-text-muted)]">
+              {isAr ? 'جارٍ قراءة الملفات…' : 'Reading files…'}
+            </span>
+          )}
           <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
             {isLoadingChat
               ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
@@ -753,10 +899,10 @@ ${detail.prompt}` : detail.prompt;
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!hasWorkspace || isLoadingChat || modelPending || !text.trim() || isTooLarge}
+                disabled={!canSend}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
-                  hasWorkspace && !isLoadingChat && text.trim() && !isTooLarge
+                  canSend
                     ? {
                         background: 'var(--ac-gold)',
                         color: 'var(--ac-gold-text)',
