@@ -53,6 +53,7 @@ pub(crate) enum PendingLogin {
     /// Waiting for user to paste a Cursor API key.
     CursorApiKey,
     /// Waiting for the path to a Muse session export.
+    MuseSessionFile,
     /// GitHub Copilot device flow in progress (polling in background)
     Copilot,
     /// Waiting for the user to choose which external auth sources to import.
@@ -96,6 +97,7 @@ impl PendingLogin {
                     },
                 ))
             }
+            Self::MuseSessionFile => Some(("muse".to_string(), "account session".to_string())),
             Self::CursorApiKey => Some(("cursor".to_string(), "api_key".to_string())),
             Self::Copilot => Some(("copilot".to_string(), "device_code".to_string())),
             Self::AutoImportSelection { .. } => None,
