@@ -2190,6 +2190,53 @@ not-in-scope.test
         clear_session_scope(id);
     }
 
+    /// The remaining wrapper spellings through the full gate: `sudo`,
+    /// `xargs`, `nohup`, `timeout`, `time` and `eval` must expose the wrapped
+    /// network program's target exactly like `env` and `sh -c` do. The
+    /// target-extraction unit test covers the spelling list; this covers
+    /// the admission decision for each wrapper family.
+    #[test]
+    fn remaining_wrappers_are_scope_checked() {
+        let id = "shell-remaining-wrappers-test";
+        set_session_scope(id, Some(policy(&["in-scope.test"], &[], true)));
+        for denied in [
+            "sudo curl https://evil.test/",
+            "sudo -u nobody curl https://evil.test/",
+            "xargs -n 1 curl https://evil.test/",
+            "nohup curl https://evil.test/",
+            "timeout 10 curl https://evil.test/",
+            "time curl https://evil.test/",
+            "eval 'curl https://evil.test/'",
+            "eval curl https://evil.test/",
+        ] {
+            let error = enforce_call(
+                &ctx_for(id),
+                "bash",
+                &serde_json::json!({ "command": denied }),
+            )
+            .expect_err(denied);
+            assert!(
+                error.contains("Engagement scope block"),
+                "{denied}: {error}"
+            );
+        }
+        for allowed in [
+            "sudo curl https://in-scope.test/",
+            "eval 'curl https://in-scope.test/'",
+        ] {
+            assert!(
+                enforce_call(
+                    &ctx_for(id),
+                    "bash",
+                    &serde_json::json!({ "command": allowed }),
+                )
+                .is_ok(),
+                "{allowed} must be admitted"
+            );
+        }
+        clear_session_scope(id);
+    }
+
     /// Regression for the decision-cache cliff: filling the cache and then
     /// caching one more decision used to `clear()` the whole map, discarding
     /// every verdict at once. Overflow must evict at most one prior entry,
