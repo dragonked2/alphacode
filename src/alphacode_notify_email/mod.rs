@@ -65,9 +65,59 @@ pub async fn send_email(request: SendEmailRequest<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Extract the bare email address from a `From` value, accepting either a
+/// plain address (`owner@example.com`) or a display-name form
+/// (`Owner <owner@example.com>`). Returns the lower-cased address.
+pub fn extract_email_address(from_value: &str) -> Option<String> {
+    let trimmed = from_value.trim();
+    let inner = match (trimmed.find('<'), trimmed.find('>')) {
+        (Some(start), Some(end)) if end > start => &trimmed[start + 1..end],
+        _ => trimmed,
+    };
+    let address = inner.trim().trim_matches('"').trim().to_lowercase();
+    // A plausible single address: one '@', non-empty sides, no whitespace.
+    let mut parts = address.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None)
+            if !local.is_empty()
+                && !domain.is_empty()
+                && !address.chars().any(char::is_whitespace) =>
+        {
+            Some(address)
+        }
+        _ => None,
+    }
+}
+
+/// True only when the message's sender *is* the configured address.
+///
+/// Permission replies act with the user's authority (they approve/deny tool
+/// calls), so a reply from anyone else must be ignored — previously any
+/// sender who could guess/see a request id could approve it. `configured`
+/// is the address passed as `user` to [`poll_imap_once`], which the caller
+/// sets from the configured `email_from`. Comparison is exact (after the
+/// normalisation in [`extract_email_address`]), never substring.
+pub fn sender_matches_configured(from_value: &str, configured: &str) -> bool {
+    match (
+        extract_email_address(from_value),
+        extract_email_address(configured),
+    ) {
+        (Some(sender), Some(expected)) => sender == expected,
+        _ => false,
+    }
+}
+
 #[cfg(feature = "email")]
 pub fn poll_imap_once(host: &str, port: u16, user: &str, pass: &str) -> Result<Vec<ReplyAction>> {
-    let client = imap::ClientBuilder::new(host, port).connect()?;
+    // Never plain TCP (review-28 #8): `ConnectionMode::AutoTls` uses
+    // implicit TLS on port 993 and requires STARTTLS on other ports,
+    // failing the connection when neither is available — the IMAP analogue
+    // of the STARTTLS requirement the SMTP path above already uses. The
+    // crate's default mode silently falls back to plaintext, which would
+    // send the mailbox password and permission replies in the clear.
+    let client = imap::ClientBuilder::new(host, port)
+        .mode(imap::ConnectionMode::AutoTls)
+        .connect()?;
     let mut session = client
         .login(user, pass)
         .map_err(|(e, _)| anyhow::anyhow!("IMAP login failed: {}", e))?;
@@ -98,6 +148,20 @@ pub fn poll_imap_once(host: &str, port: u16, user: &str, pass: &str) -> Result<V
         if let Some(body) = message.body()
             && let Some(parsed) = mail_parser::MessageParser::default().parse(body)
         {
+            // Sender gate (review-28 #9): only replies From the configured
+            // address may become directives or permission decisions. Any
+            // other sender is skipped entirely — the message is still
+            // marked Seen below with the rest of the batch, so a forged
+            // reply cannot be replayed on a later poll either.
+            let sender = parsed
+                .from()
+                .and_then(|address| address.first())
+                .and_then(|addr| addr.address.as_deref())
+                .unwrap_or("");
+            if !sender_matches_configured(sender, user) {
+                continue;
+            }
+
             let in_reply_to = parsed.in_reply_to().as_text().unwrap_or("").to_string();
             let subject = parsed.subject().unwrap_or("");
 
@@ -163,13 +227,24 @@ pub fn parse_permission_reply(text: &str) -> (bool, Option<String>) {
     let lower = text.to_lowercase();
     let first_line = lower.lines().next().unwrap_or("").trim();
 
-    let approve_words = [
-        "approve", "approved", "yes", "lgtm", "go ahead", "ok", "sure",
-    ];
+    // Whole-word / exact-token matching only (review-28 #9). The previous
+    // substring test approved any first line *containing* "ok" — so
+    // "booking confirmed", "look into it", or "token expired" all counted
+    // as an approval of a permission request. Tokenise on non-alphanumeric
+    // boundaries and compare whole tokens; the one multi-word phrase,
+    // "go ahead", must appear as consecutive tokens.
+    let tokens: Vec<&str> = first_line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let approve_words = ["approve", "approved", "yes", "lgtm", "ok", "okay", "sure"];
     let deny_words = ["deny", "denied", "no", "reject", "rejected", "stop", "nope"];
 
-    let has_approve = approve_words.iter().any(|w| first_line.contains(w));
-    let has_deny = deny_words.iter().any(|w| first_line.contains(w));
+    let has_approve = tokens.iter().any(|t| approve_words.contains(t))
+        || tokens.windows(2).any(|w| w == ["go", "ahead"]);
+    let has_deny = tokens.iter().any(|t| deny_words.contains(t));
+    // Any deny token wins, and no token at all defaults to deny.
     let approved = has_approve && !has_deny;
 
     let message = if text.trim().len() > 20 {
@@ -502,6 +577,60 @@ mod tests {
         assert!(!approved);
         let (approved, _) = parse_permission_reply("");
         assert!(!approved);
+    }
+
+    #[test]
+    fn test_parse_permission_reply_substrings_do_not_approve() {
+        // Each of these contains "ok" (or another approve word) only as a
+        // substring of a longer word; none is an approval.
+        for text in [
+            "booking confirmed for tomorrow",
+            "look into it when you can",
+            "the token expired yesterday",
+            "this is broken, investigate",
+            "yesterday's report is attached",
+        ] {
+            let (approved, _) = parse_permission_reply(text);
+            assert!(!approved, "substring trap must not approve: {text:?}");
+        }
+        // Whole words still work when they stand alone.
+        let (approved, _) = parse_permission_reply("ok, go ahead");
+        assert!(approved);
+        let (approved, _) = parse_permission_reply("go ahead please");
+        assert!(approved);
+        // A deny token anywhere wins over an approve token.
+        let (approved, _) = parse_permission_reply("ok but no, stop");
+        assert!(!approved);
+    }
+
+    #[test]
+    fn test_sender_matches_configured() {
+        assert!(sender_matches_configured(
+            "owner@example.com",
+            "owner@example.com"
+        ));
+        assert!(sender_matches_configured(
+            "Owner <Owner@Example.COM>",
+            "owner@example.com"
+        ));
+        assert!(!sender_matches_configured(
+            "attacker@example.com",
+            "owner@example.com"
+        ));
+        // Substring / suffix lookalikes must not match.
+        assert!(!sender_matches_configured(
+            "owner@example.com.evil.test",
+            "owner@example.com"
+        ));
+        assert!(!sender_matches_configured(
+            "notowner@example.com",
+            "owner@example.com"
+        ));
+        assert!(!sender_matches_configured("", "owner@example.com"));
+        assert!(!sender_matches_configured(
+            "owner@example.com",
+            "not an address"
+        ));
     }
 
     #[test]

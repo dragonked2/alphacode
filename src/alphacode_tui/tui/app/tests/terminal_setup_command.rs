@@ -15,24 +15,19 @@
 // Together they mean: if terminal setup makes the terminal emit this sequence,
 // Shift+Enter genuinely works.
 
-/// Decode raw terminal bytes into key events using crossterm's own parser.
-///
-/// crossterm reads from `/dev/tty`, so hand it a PTY whose controller side we
-/// have pre-loaded with the bytes under test. `libc::login_tty` makes the PTY the
-/// process's controlling terminal for the duration of the child, which is what
-/// lets `crossterm::event::read` see our bytes.
-///
-/// Runs in a forked child because installing a controlling terminal is
-/// process-global and must not leak into the rest of the test binary.
+/// Decode terminal bytes with crossterm in a fresh process with its own PTY.
 #[cfg(unix)]
 fn decode_key_event_via_pty(bytes: &[u8]) -> Option<(crossterm::event::KeyCode, u8)> {
-    use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
-    let mut controller: libc::c_int = -1;
-    let mut device: libc::c_int = -1;
-    // Safety: openpty writes two valid fds on success; name/termios are unused.
-    let rc = unsafe {
+    let mut controller = -1;
+    let mut device = -1;
+    // SAFETY: openpty initializes both descriptors on success.
+    let result = unsafe {
         libc::openpty(
             &mut controller,
             &mut device,
@@ -41,78 +36,94 @@ fn decode_key_event_via_pty(bytes: &[u8]) -> Option<(crossterm::event::KeyCode, 
             std::ptr::null_mut(),
         )
     };
-    assert_eq!(rc, 0, "failed to allocate a pty");
-
-    // A pipe carries the decoded result back from the child.
-    let mut result_pipe: [libc::c_int; 2] = [-1, -1];
-    // Safety: pipe writes two valid fds on success.
-    assert_eq!(unsafe { libc::pipe(result_pipe.as_mut_ptr()) }, 0);
-
-    // Safety: fork in a test binary; the child only writes to the pipe and execs
-    // no code that assumes a single-threaded parent beyond crossterm's read.
-    let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "fork failed");
-
-    if pid == 0 {
-        // Child: adopt the PTY as the controlling terminal, then let crossterm
-        // read and decode. Report `code_tag,modifier_bits` over the pipe.
-        // Safety: single-threaded child; fds are valid.
-        unsafe {
-            libc::close(controller);
-            libc::close(result_pipe[0]);
-            if libc::login_tty(device) != 0 {
-                libc::_exit(2);
-            }
-        }
-        let payload = match crossterm::terminal::enable_raw_mode() {
-            Ok(()) => match crossterm::event::read() {
-                Ok(crossterm::event::Event::Key(key)) => {
-                    let tag = match key.code {
-                        crossterm::event::KeyCode::Enter => 1u8,
-                        _ => 0u8,
-                    };
-                    format!("{tag},{}", key.modifiers.bits())
-                }
-                _ => "0,0".to_string(),
-            },
-            Err(_) => "0,0".to_string(),
-        };
-        // Safety: writing to a valid pipe fd, then exiting immediately.
-        unsafe {
-            let mut out = std::fs::File::from_raw_fd(result_pipe[1]);
-            let _ = out.write_all(payload.as_bytes());
-            let _ = out.flush();
-            libc::_exit(0);
-        }
+    if result != 0 {
+        return None;
     }
 
-    // Parent: feed the bytes, then collect the child's verdict.
-    // Safety: fds are valid and owned here.
-    unsafe {
-        libc::close(device);
-        libc::close(result_pipe[1]);
-    }
-    // Safety: controller is a valid fd owned by this scope.
-    let mut write_end = unsafe { std::fs::File::from_raw_fd(controller) };
-    write_end.write_all(bytes).expect("write pty bytes");
-    write_end.flush().expect("flush pty bytes");
-
-    // Safety: read end is a valid fd owned by this scope.
-    let mut read_end = unsafe { std::fs::File::from_raw_fd(result_pipe[0]) };
-    let mut payload = String::new();
-    let _ = read_end.read_to_string(&mut payload);
-    // Safety: reaping the child we just forked.
-    unsafe {
-        let mut status: libc::c_int = 0;
-        libc::waitpid(pid, &mut status, 0);
-    }
-
-    let (tag, bits) = payload.split_once(',')?;
-    let code = match tag.trim() {
-        "1" => crossterm::event::KeyCode::Enter,
-        _ => return None,
+    // SAFETY: openpty returned two owned, valid descriptors.
+    let (mut controller, device) = unsafe {
+        (
+            std::fs::File::from_raw_fd(controller),
+            std::fs::File::from_raw_fd(device),
+        )
     };
-    Some((code, bits.trim().parse().ok()?))
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: device is an open PTY and settings points at writable memory.
+    let result = unsafe { libc::tcgetattr(device.as_raw_fd(), settings.as_mut_ptr()) };
+    assert_eq!(result, 0, "read PTY settings");
+    // SAFETY: successful tcgetattr initialized settings.
+    let mut settings = unsafe { settings.assume_init() };
+    // SAFETY: settings is initialized and the PTY is open.
+    unsafe {
+        libc::cfmakeraw(&mut settings);
+        assert_eq!(
+            libc::tcsetattr(device.as_raw_fd(), libc::TCSANOW, &settings),
+            0,
+            "set PTY raw mode before sending input"
+        );
+    }
+
+    let module = module_path!().split_once("::").unwrap().1;
+    let probe = format!("{module}::decode_pty_key_in_subprocess");
+    let mut command = Command::new(std::env::current_exe().expect("locate test executable"));
+    command
+        .args(["--ignored", "--exact", &probe, "--nocapture"])
+        .stdin(device)
+        .stdout(Stdio::piped());
+    // SAFETY: the pre-exec hook only makes the async-signal-safe Unix calls
+    // needed to give the child a controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            #[cfg(target_vendor = "apple")]
+            let request = libc::c_ulong::from(libc::TIOCSCTTY);
+            #[cfg(not(target_vendor = "apple"))]
+            let request = libc::TIOCSCTTY;
+            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, request, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("start PTY decoder subprocess");
+    drop(command);
+    if let Err(error) = controller.write_all(bytes) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("write test bytes to PTY: {error}");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().expect("poll PTY decoder subprocess").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("PTY decoder subprocess timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().expect("collect PTY decoder result");
+    assert!(output.status.success(), "PTY decoder subprocess failed");
+    let stdout = String::from_utf8(output.stdout).expect("read PTY decoder result");
+    let bits = stdout
+        .lines()
+        .find_map(|line| line.split_once("PTY_ENTER_MODIFIERS=").map(|(_, bits)| bits))
+        .expect("PTY decoder did not report an Enter event")
+        .parse()
+        .expect("parse PTY decoder modifiers");
+    Some((crossterm::event::KeyCode::Enter, bits))
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "invoked by the PTY tests with an isolated controlling terminal"]
+fn decode_pty_key_in_subprocess() {
+    use crossterm::event::{Event, KeyCode, read};
+
+    let Event::Key(key) = read().expect("read PTY key event") else {
+        panic!("expected a key event");
+    };
+    assert_eq!(key.code, KeyCode::Enter);
+    println!("PTY_ENTER_MODIFIERS={}", key.modifiers.bits());
 }
 
 #[test]

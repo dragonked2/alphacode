@@ -442,6 +442,30 @@ fn retry_is_safe(error: &str) -> bool {
     TRANSIENT.iter().any(|marker| lower.contains(marker))
 }
 
+/// Collapse per-attempt results to one entry per task, keeping only the
+/// last attempt for each id.
+///
+/// A task that fails transiently, is retried and then succeeds produces
+/// two entries in wave order — the first `Err` and the final `Ok`.
+/// Counting both makes a phase that ultimately succeeded report a
+/// failure, so callers that tally outcomes (notably
+/// `run_parallel_workflow`) must see only the final result per task.
+/// The position of the first entry is kept; only its value is replaced.
+fn final_results_by_task(results: Vec<(String, Result<String>)>) -> Vec<(String, Result<String>)> {
+    let mut final_results: Vec<(String, Result<String>)> = Vec::new();
+    for (id, result) in results {
+        if let Some(existing) = final_results
+            .iter_mut()
+            .find(|(existing_id, _)| *existing_id == id)
+        {
+            existing.1 = result;
+        } else {
+            final_results.push((id, result));
+        }
+    }
+    final_results
+}
+
 /// Why the orchestrator stopped working.
 ///
 /// The whole point of this enum is that "it stopped" is never an acceptable
@@ -2617,7 +2641,10 @@ impl BugBountyOrchestrator {
         // by the Exploitation phase itself run on resume.
         self.plan_followup_tasks().await;
 
-        all_results
+        // Only the final attempt per task is reported: an earlier `Err`
+        // from an attempt that was retried and later succeeded must not
+        // survive alongside the success (see `final_results_by_task`).
+        final_results_by_task(all_results)
     }
 
     /// Record one failed attempt per retryable task and return the ids that
@@ -2698,7 +2725,11 @@ impl BugBountyOrchestrator {
 
         for phase in &phases {
             tracing::info!("Starting phase: {:?}", phase);
-            let results = self.execute_phase_tasks(*phase, &executor).await;
+            // `execute_phase_tasks` already collapses to the final result
+            // per task; apply the same collapse here so the tally can
+            // never count a superseded first `Err` from a task that
+            // retried and succeeded.
+            let results = final_results_by_task(self.execute_phase_tasks(*phase, &executor).await);
             let success = results.iter().filter(|(_, r)| r.is_ok()).count();
             let failed = results.len() - success;
             tracing::info!(
@@ -3294,6 +3325,115 @@ mod tests {
         );
     }
 
+    #[test]
+    fn final_results_by_task_keeps_only_the_last_attempt() {
+        let collapsed = final_results_by_task(vec![
+            (
+                "flaky".to_string(),
+                Err(anyhow::anyhow!("connection reset")),
+            ),
+            ("other".to_string(), Ok("done".to_string())),
+            ("flaky".to_string(), Ok("recovered".to_string())),
+        ]);
+        assert_eq!(collapsed.len(), 2, "one entry per task: {collapsed:?}");
+        let flaky = collapsed
+            .iter()
+            .find(|(id, _)| id == "flaky")
+            .expect("flaky task");
+        assert!(
+            matches!(&flaky.1, Ok(text) if text == "recovered"),
+            "the final (successful) attempt must supersede the first Err: {flaky:?}"
+        );
+    }
+
+    /// Regression: a task that fails, retries and succeeds used to keep
+    /// its first `Err` in the phase results, so `run_parallel_workflow`
+    /// counted it as failed and aborted the workflow.
+    #[tokio::test]
+    async fn a_task_that_retries_and_succeeds_reports_only_its_final_success() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            let mut flaky = task("flaky", BountyPhase::Reconnaissance, &[]);
+            // Only replay-safe tools are retried; subfinder is one.
+            flaky.tool = "subfinder".to_string();
+            flaky.max_retries = 2;
+            tasks.insert("flaky".into(), flaky);
+        }
+
+        let attempts = Arc::new(AtomicU32::new(0));
+        let results = orchestrator
+            .execute_phase_tasks(BountyPhase::Reconnaissance, {
+                let attempts = Arc::clone(&attempts);
+                move |_task: &BountyTask| {
+                    let attempts = Arc::clone(&attempts);
+                    async move {
+                        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(anyhow::anyhow!("connection reset by peer"))
+                        } else {
+                            Ok("recovered".to_string())
+                        }
+                    }
+                }
+            })
+            .await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "one retry must run");
+        assert_eq!(
+            results.len(),
+            1,
+            "only the final result per task counts: {results:?}"
+        );
+        assert!(
+            results[0].1.is_ok(),
+            "the surviving result must be the successful retry: {results:?}"
+        );
+    }
+
+    /// Same regression at the workflow level: the phase tally in
+    /// `run_parallel_workflow` must not abort on the superseded `Err`.
+    #[tokio::test]
+    async fn workflow_succeeds_when_a_task_retries_and_succeeds() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let orchestrator = BugBountyOrchestrator::new("example.com");
+        {
+            let mut tasks = orchestrator.tasks.write().await;
+            let mut flaky = task("flaky", BountyPhase::Reconnaissance, &[]);
+            flaky.tool = "subfinder".to_string();
+            flaky.max_retries = 2;
+            tasks.insert("flaky".into(), flaky);
+        }
+
+        let attempts = Arc::new(AtomicU32::new(0));
+        let result = orchestrator
+            .run_parallel_workflow({
+                let attempts = Arc::clone(&attempts);
+                move |task: &BountyTask| {
+                    let attempts = Arc::clone(&attempts);
+                    let id = task.id.clone();
+                    async move {
+                        if id == "flaky" && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(anyhow::anyhow!("connection reset by peer"))
+                        } else {
+                            Ok(format!("ran {id}"))
+                        }
+                    }
+                }
+            })
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "a task that retried and succeeded must not fail the workflow: {result:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2, "one retry must run");
+    }
+
     /// `get_summary` read five accumulators that nothing ever wrote, so every
     /// summary reported zeros regardless of what recon found.
     #[tokio::test]
@@ -3886,7 +4026,8 @@ mod tests {
             .await;
         // Four recon tasks, each given one initial attempt plus two retries.
         assert_eq!(attempts.load(Ordering::SeqCst), 12);
-        assert_eq!(results.len(), 12);
+        // Only the final result per task is reported, not one per attempt.
+        assert_eq!(results.len(), 4);
         assert!(results.iter().all(|(_, r)| r.is_err()));
         // Only the phase that ran has consumed its attempts; every other phase
         // is untouched, so scope the assertion to the executed phase.

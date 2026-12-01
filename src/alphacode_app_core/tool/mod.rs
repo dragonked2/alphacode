@@ -11,6 +11,17 @@ mod bg;
 pub mod bounty_bridge;
 mod browser;
 pub(crate) use browser::normalize_action as normalize_browser_action;
+
+/// Read the browser's cookies for `url` (HttpOnly included).
+///
+/// Provider login flows that authenticate with an existing browser session
+/// (Muse.ai) call this; the `browser` module itself stays private.
+pub async fn read_browser_cookies(
+    url: &str,
+    session_id: &str,
+) -> anyhow::Result<serde_json::Value> {
+    browser::read_cookies_for_url(url, session_id).await
+}
 pub(crate) mod capabilities;
 mod cariddi;
 mod clipboard;
@@ -86,7 +97,7 @@ mod todo;
 pub mod tool_help;
 mod unfurl;
 mod waybackurls;
-mod webfetch;
+pub(crate) mod webfetch;
 mod websearch;
 mod write;
 

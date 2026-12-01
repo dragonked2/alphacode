@@ -894,6 +894,7 @@ fn normalized_login_provider_id(provider_id: &str) -> Option<&'static str> {
         "copilot" => Some("copilot"),
         "gemini" => Some("gemini"),
         "antigravity" => Some("antigravity"),
+        "muse" => Some("muse"),
         _ => None,
     }
 }
@@ -1146,6 +1147,7 @@ fn direct_provider_activation(provider_id: &str) -> Option<ProviderActivation> {
         "openrouter" => (RuntimeProviderId::OpenRouter, ActiveProvider::OpenRouter),
         "alphacode" => (RuntimeProviderId::Alphacode, ActiveProvider::OpenRouter),
         "bedrock" => (RuntimeProviderId::Bedrock, ActiveProvider::Bedrock),
+        "muse" => (RuntimeProviderId::Muse, ActiveProvider::Muse),
         "cursor" => (RuntimeProviderId::Cursor, ActiveProvider::Cursor),
         "copilot" => (RuntimeProviderId::Copilot, ActiveProvider::Copilot),
         "gemini" => (RuntimeProviderId::Gemini, ActiveProvider::Gemini),
@@ -1177,6 +1179,7 @@ pub fn model_switch_request_for_provider_id(
         Some("openrouter") => format!("openrouter:{}", model),
         Some("alphacode") => model.to_string(),
         Some("bedrock") => format!("bedrock:{}", model),
+        Some("muse") => format!("muse:{model}"),
         Some("cursor") => format!("cursor:{}", model),
         Some("copilot") => format!("copilot:{}", model),
         Some("gemini") => format!("gemini:{}", model),
@@ -1522,6 +1525,9 @@ mod tests {
                 crate::provider_catalog::LoginProviderTarget::Antigravity => {
                     Some(("antigravity", "antigravity", "antigravity", "antigravity"))
                 }
+                crate::provider_catalog::LoginProviderTarget::Muse => {
+                    Some(("muse", "muse", "muse", "muse"))
+                }
                 _ => None,
             }) else {
                 continue;
@@ -1600,6 +1606,7 @@ mod tests {
             "copilot",
             "gemini",
             "antigravity",
+            "muse",
         ] {
             assert!(
                 covered.contains(&expected),

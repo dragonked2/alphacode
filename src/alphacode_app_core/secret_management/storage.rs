@@ -146,6 +146,40 @@ impl std::ops::Deref for ZeroizingString {
     }
 }
 
+/// Write `data` to `path`, creating/truncating it with owner-only
+/// permissions (0600) on Unix. On other platforms this is a plain write —
+/// there is no portable std-only equivalent of a mode bit, and the ACL
+/// story there is left to the storage directory.
+fn write_owner_only_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // `mode` only applies when the file is created; an existing tmp file
+    // left by an older, wider-permission write must be tightened too.
+    set_owner_only_permissions(path)?;
+    file.write_all(data)
+}
+
+/// Set 0600 (owner read/write only) on `path` on Unix; a no-op elsewhere.
+fn set_owner_only_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// Secure secret store with encryption and access control
 pub struct SecretStore {
     config: StorageConfig,
@@ -303,8 +337,15 @@ impl SecretStore {
             }
         }
 
-        // Persist updated session
-        self.persist_session(&session_id)?;
+        // Persist the updated session ONLY when persistence is enabled
+        // (review-28 #11). Previously delete() called persist_session
+        // unconditionally, so a store configured with
+        // `persist_to_disk = false` still wrote the *remaining* secrets to
+        // disk in plaintext JSON on every delete — silently defeating the
+        // caller's explicit no-persistence decision.
+        if self.config.persist_to_disk {
+            self.persist_session(&session_id)?;
+        }
 
         Ok(())
     }
@@ -340,10 +381,17 @@ impl SecretStore {
             let path = self.session_path(session_id);
             let data = serde_json::to_vec(&session.secrets)?;
 
-            // Write atomically
+            // Write atomically, owner-only (review-28 #11): the file holds
+            // secret material in JSON, so it must never land with the
+            // process-default (typically world-readable 0644) permissions.
             let tmp_path = path.with_extension("tmp");
-            std::fs::write(&tmp_path, data)?;
-            std::fs::rename(tmp_path, path)?;
+            write_owner_only_file(&tmp_path, &data)?;
+            std::fs::rename(&tmp_path, &path)?;
+            // The rename carries the tmp file's 0600 mode over a fresh
+            // destination, but if a wider-permission file somehow remains
+            // (e.g. a platform where rename kept the old inode), tighten
+            // the final path explicitly as well.
+            set_owner_only_permissions(&path)?;
         }
         Ok(())
     }
@@ -476,6 +524,70 @@ mod tests {
 
         let result = store.retrieve(&handle);
         assert!(result.is_err());
+    }
+
+    fn entry_for(session: &str, value: &str) -> SecretEntry {
+        SecretEntry {
+            handle: SecretHandle::new(session),
+            session_id: session.to_string(),
+            secret_type: SecretType::GenericApiKey,
+            value: value.into(),
+            metadata: HashMap::new(),
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            expires_at_ms: None,
+            access_count: 0,
+            last_accessed_ms: None,
+        }
+    }
+
+    #[test]
+    fn test_delete_does_not_write_plaintext_when_not_persisting() {
+        // Regression (review-28 #11): with persist_to_disk = false, neither
+        // store() nor delete() may create the session file.
+        let temp_dir = TempDir::new().unwrap();
+        let config = StorageConfig {
+            root_dir: temp_dir.path().to_path_buf(),
+            persist_to_disk: false,
+            ..Default::default()
+        };
+        let store = SecretStore::with_config(config);
+        let path = store.session_path("no_persist_delete");
+        let handle = store
+            .store(entry_for("no_persist_delete", "secret"))
+            .unwrap();
+        // Keep a second secret in the session: the old bug wrote the
+        // *remaining* secrets to disk when the first was deleted.
+        let _other = store
+            .store(entry_for("no_persist_delete", "other_secret"))
+            .unwrap();
+        assert!(!path.exists(), "store must not persist when disabled");
+        store.delete(&handle).unwrap();
+        assert!(
+            !path.exists(),
+            "delete must not write plaintext secrets when persist_to_disk is false"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_persisted_session_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = TempDir::new().unwrap();
+        let config = StorageConfig {
+            root_dir: temp_dir.path().to_path_buf(),
+            persist_to_disk: true,
+            ..Default::default()
+        };
+        let store = SecretStore::with_config(config);
+        let handle = store.store(entry_for("perm_test", "secret")).unwrap();
+        let path = store.session_path("perm_test");
+        assert!(path.exists());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "session file must be owner-only, got {mode:o}");
+        // Deleting (which re-persists when enabled) keeps the tight mode.
+        store.delete(&handle).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

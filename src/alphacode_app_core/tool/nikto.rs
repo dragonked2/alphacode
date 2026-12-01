@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 pub struct NiktoTool;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct NiktoInput {
     /// Target URL
     url: String,
@@ -163,7 +163,14 @@ fn normalize_nikto_input(input: &Value) -> Result<NiktoInput> {
     let obj = input.as_object().cloned().unwrap_or_default();
     Ok(NiktoInput {
         url: url.to_string(),
-        port: obj.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
+        port: obj
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .map(|n| {
+                u16::try_from(n)
+                    .map_err(|_| anyhow::anyhow!("nikto `port` value {n} is out of range for u16"))
+            })
+            .transpose()?,
         ssl: obj.get("ssl").and_then(|v| v.as_bool()).unwrap_or(false),
         tuning: obj.get("tuning").and_then(|v| v.as_str()).map(String::from),
         timeout: obj.get("timeout").and_then(|v| v.as_u64()),
@@ -259,5 +266,27 @@ mod tests {
             let params = normalize_nikto_input(&payload).expect("normalize");
             assert_eq!(params.url, "https://example.com");
         }
+    }
+
+    #[test]
+    fn test_normalize_rejects_out_of_range_port() {
+        // 70000 as u16 used to wrap to 4464, silently scanning the
+        // wrong port; checked conversion must error instead.
+        let err = normalize_nikto_input(&serde_json::json!({
+            "target": "https://example.com",
+            "port": 70000
+        }))
+        .expect_err("out-of-range port must be rejected, not wrapped");
+        assert!(err.to_string().contains("out of range"), "{err}");
+
+        let params = normalize_nikto_input(&serde_json::json!({
+            "target": "https://example.com",
+            "port": 8443
+        }))
+        .expect("normalize");
+        assert_eq!(params.port, Some(8443));
+        let args = build_args(&params).expect("args");
+        let at = args.iter().position(|a| a == "-port").expect("-port flag");
+        assert_eq!(args[at + 1], "8443");
     }
 }

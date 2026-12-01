@@ -236,7 +236,10 @@ fn build_args(params: &NucleiInput) -> Result<Vec<String>> {
     }
 
     if let Some(ref tags) = params.tags {
-        args.push("-t".to_string());
+        // `-t` is nuclei's template selector; tags are selected with
+        // `-tags`. Passing tags to `-t` made nuclei look for template
+        // files/directories named e.g. "cve,exposure" and run nothing.
+        args.push("-tags".to_string());
         args.push(tags.clone());
     }
     if let Some(ref templates) = params.templates {
@@ -313,5 +316,40 @@ mod tests {
         let args = build_args(&input).expect("args");
         assert!(args.contains(&"-u".to_string()));
         assert!(args.contains(&"https://example.com".to_string()));
+    }
+
+    #[test]
+    fn test_build_args_tags_use_tags_flag_not_template_flag() {
+        let input = NucleiInput {
+            target: vec!["https://example.com".to_string()],
+            list: None,
+            tags: Some("cve,exposure".to_string()),
+            templates: Some("my-template.yaml".to_string()),
+            severity: None,
+            exclude: None,
+            follow_redirects: false,
+            timeout: None,
+            rate_limit: None,
+            threads: None,
+            json: false,
+            silent: false,
+            headers: Vec::new(),
+        };
+        let args = build_args(&input).expect("args");
+        let tags_at = args
+            .iter()
+            .position(|a| a == "-tags")
+            .expect("tags must be passed with -tags");
+        assert_eq!(args[tags_at + 1], "cve,exposure");
+        let template_at = args
+            .iter()
+            .position(|a| a == "-t")
+            .expect("templates must be passed with -t");
+        assert_eq!(args[template_at + 1], "my-template.yaml");
+        assert_eq!(
+            args.iter().filter(|a| *a == "-t").count(),
+            1,
+            "only the template selector may use -t: {args:?}"
+        );
     }
 }

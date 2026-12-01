@@ -130,6 +130,9 @@ impl MultiProvider {
             .is_available();
         let has_bedrock_creds = bedrock::BedrockProvider::has_credentials();
         let has_openrouter_creds = openrouter::has_credentials();
+        // Muse.ai is "available" when Alphacode holds a captured account
+        // session. The check is a local file read: no network, no subprocess.
+        let has_muse_creds = crate::alphacode_muse::login::has_stored_session();
 
         let use_claude_cli = std::env::var("ALPHACODE_USE_CLAUDE_CLI")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -203,6 +206,11 @@ impl MultiProvider {
         } else {
             None
         };
+        let muse_provider: Option<Arc<dyn Provider>> = if has_muse_creds {
+            Some(Arc::new(crate::alphacode_provider_muse::MuseProvider::new()))
+        } else {
+            None
+        };
 
         let openrouter = if has_openrouter_creds {
             let named_profile = std::env::var("ALPHACODE_NAMED_PROVIDER_PROFILE")
@@ -243,6 +251,7 @@ impl MultiProvider {
             cursor: cursor_provider.is_some(),
             bedrock: bedrock_provider.is_some(),
             openrouter: openrouter.is_some(),
+            muse: muse_provider.is_some(),
             copilot_premium_zero,
         };
         let mut active = Self::auto_default_provider(availability);
@@ -357,6 +366,7 @@ impl MultiProvider {
             cursor: RwLock::new(cursor_provider),
             bedrock: RwLock::new(bedrock_provider),
             openrouter: RwLock::new(openrouter),
+            muse: RwLock::new(muse_provider),
             openai_compatible_profiles: RwLock::new(HashMap::new()),
             active_openai_compatible_profile: RwLock::new(None),
             active: RwLock::new(active),

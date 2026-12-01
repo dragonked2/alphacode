@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::fs::{self, File};
+use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
@@ -28,7 +28,7 @@ pub use model::{
     format_progress_summary, render_progress_bar,
 };
 use model::{
-    EXIT_MARKER_PREFIX, RunningTask, normalize_delivery, progress_equivalent,
+    EXIT_MARKER_PREFIX, RunningTask, ensure_task_dir, normalize_delivery, progress_equivalent,
     progress_event_record, progress_wait_reason, push_task_event, task_dir, terminal_event_record,
 };
 
@@ -43,7 +43,7 @@ impl BackgroundTaskManager {
     ///
     /// Primarily for tests; production code should use [`global`].
     pub fn with_output_dir(output_dir: PathBuf) -> Self {
-        std::fs::create_dir_all(&output_dir).ok();
+        ensure_task_dir(&output_dir);
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             output_dir,
@@ -776,8 +776,27 @@ impl BackgroundTaskManager {
                 ),
             };
 
-            if let Ok(mut file) = File::create(&output_path_clone).await {
+            // Task output can contain secrets from the command that produced
+            // it: create the file owner-only (0600) instead of the default
+            // umask-driven 0644, and tighten a pre-existing file's mode too
+            // (mode only applies at creation).
+            let mut output_options = tokio::fs::OpenOptions::new();
+            output_options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            output_options.mode(0o600);
+            if let Ok(mut file) = output_options.open(&output_path_clone).await {
                 let _ = file.write_all(output_text.as_bytes()).await;
+                drop(file);
+                #[cfg(unix)]
+                if let Err(error) =
+                    crate::alphacode_core::fs::set_permissions_owner_only(&output_path_clone)
+                {
+                    tracing::warn!(
+                        "Failed to restrict background output file {} to owner-only: {}",
+                        output_path_clone.display(),
+                        error
+                    );
+                }
             }
 
             let (notify_flag, wake_flag) = *delivery_flags_rx.borrow();
@@ -1621,6 +1640,18 @@ fn persist_status_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
+    // Status files carry session ids, command metadata, and error text:
+    // keep them owner-only (0600) like the task output files. NamedTempFile
+    // already creates 0600 on Unix; assert the mode on the final path so a
+    // future temp-file change cannot silently widen it.
+    #[cfg(unix)]
+    if let Err(error) = crate::alphacode_core::fs::set_permissions_owner_only(path) {
+        tracing::warn!(
+            "Failed to restrict background status file {} to owner-only: {}",
+            path.display(),
+            error
+        );
+    }
     Ok(())
 }
 

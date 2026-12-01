@@ -1545,7 +1545,9 @@ fn run_telemetry_status(json: bool) -> Result<()> {
             }
         );
         if opt_out_forced_by_env() {
-            println!("  forced off via env : ALPHACODE_TELEMETRY=0");
+            // Review-28: name the variables `opt_out_forced_by_env`
+            // actually checks; the old label cited a variable nothing reads.
+            println!("  forced off via env : ALPHACODE_NO_TELEMETRY / DO_NOT_TRACK");
         }
     }
     Ok(())

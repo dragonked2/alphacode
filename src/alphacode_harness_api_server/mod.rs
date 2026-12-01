@@ -36,14 +36,35 @@ const MAX_CONNECT_RETRIES: u32 = 3;
 /// Delay between connection retry attempts.
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
+/// Restrict a freshly bound Unix socket to owner-only (0600).
+///
+/// A socket created under a permissive umask in a shared directory is
+/// connectable by every local user, and the harness API carries full
+/// session control. A chmod failure is a hard error, not a warning: serving
+/// on a socket we could not make private would silently widen the API to
+/// the whole machine.
+#[cfg(unix)]
+fn restrict_socket_owner_only(socket: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("restrict API socket {} to owner-only", socket.display()))
+}
+
+#[cfg(not(unix))]
+fn restrict_socket_owner_only(_socket: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
 /// Run the bridge accept loop forever.
 pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<()> {
     let _ = std::fs::remove_file(&api_socket);
     if let Some(parent) = api_socket.parent() {
-        std::fs::create_dir_all(parent).ok();
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create API socket dir {}", parent.display()))?;
     }
     let listener = UnixListener::bind(&api_socket)
         .with_context(|| format!("bind API socket {}", api_socket.display()))?;
+    restrict_socket_owner_only(&api_socket)?;
     eprintln!(
         "harness API bridge: listening on {} -> {}",
         api_socket.display(),

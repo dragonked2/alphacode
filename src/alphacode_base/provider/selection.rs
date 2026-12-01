@@ -104,6 +104,7 @@ impl MultiProvider {
             LoginProviderTarget::Copilot => Some("copilot"),
             LoginProviderTarget::Gemini => Some("gemini"),
             LoginProviderTarget::Antigravity => Some("antigravity"),
+            LoginProviderTarget::Muse => Some("muse"),
             LoginProviderTarget::AutoImport
             | LoginProviderTarget::Alphacode
             | LoginProviderTarget::Azure
@@ -160,6 +161,12 @@ impl MultiProvider {
             ModelRouteApiMethod::Bedrock => format!("bedrock:{}", bare_name),
             ModelRouteApiMethod::OpenAIApiKey => format!("openai-api:{}", bare_name),
             ModelRouteApiMethod::OpenAIOAuth => format!("openai-oauth:{}", bare_name),
+            // Muse is a single remote agent reached through its own transport.
+            // Without the `muse:` prefix the bare name "muse" falls through to
+            // OpenRouter routing and is rejected as an invalid model id.
+            ModelRouteApiMethod::Other(method) if method == "muse" => {
+                format!("muse:{}", bare_name)
+            }
             _ if provider_display == "Antigravity" => format!("antigravity:{}", bare_name),
             ModelRouteApiMethod::OpenAiCompatible { .. } => bare_name.to_string(),
             ModelRouteApiMethod::OpenRouter if provider_display != "auto" => {
@@ -197,6 +204,7 @@ impl MultiProvider {
             {
                 Some("antigravity".to_string())
             }
+            ModelRouteApiMethod::Other(method) if method == "muse" => Some("muse".to_string()),
             ModelRouteApiMethod::OpenRouter => Some("openrouter".to_string()),
             ModelRouteApiMethod::OpenAiCompatible { .. } => profile_id.clone(),
             _ => profile_id.clone(),
@@ -247,7 +255,8 @@ impl MultiProvider {
                     return Some(route.session_provider_key().to_string());
                 }
                 match prefix {
-                    "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter" => {
+                    "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter"
+                    | "muse" => {
                         return Some(prefix.to_string());
                     }
                     _ => {
@@ -323,6 +332,7 @@ impl MultiProvider {
             "gemini" | "google" => "gemini",
             "antigravity" => "antigravity",
             "bedrock" | "aws bedrock" => "bedrock",
+            "muse" | "muse.ai" => "muse",
             "" => return None,
             _ => return None,
         };
@@ -418,7 +428,7 @@ impl MultiProvider {
         let provider_key = Self::canonical_session_provider_key(provider_key);
 
         match provider_key {
-            "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter" => {
+            "copilot" | "antigravity" | "gemini" | "cursor" | "bedrock" | "openrouter" | "muse" => {
                 format!("{provider_key}:{model}")
             }
             _ => {
@@ -509,6 +519,33 @@ impl MultiProvider {
 
 #[cfg(test)]
 mod tests {
+    /// Regression: a Muse route must keep its `muse:` prefix on the way to the
+    /// runtime. The bare model name "muse" previously fell through to
+    /// OpenRouter routing and was rejected with "muse is not a valid model ID".
+    #[test]
+    fn muse_route_selection_keeps_its_transport_prefix() {
+        let route = crate::alphacode_provider_core::ModelRoute {
+            model: "muse".to_string(),
+            provider: "Muse.ai".to_string(),
+            api_method: "muse".to_string(),
+            available: true,
+            detail: "Personal agent".to_string(),
+            cheapness: None,
+        };
+
+        let selection = crate::alphacode_provider_core::RouteSelection::from_model_route(&route);
+        assert_eq!(selection.routed_model_spec(), "muse:muse");
+        assert_eq!(selection.runtime_key.stable_id(), "muse");
+
+        let derived = MultiProvider::default_model_selection_from_route(
+            &route.model,
+            &route.api_method,
+            &route.provider,
+        );
+        assert_eq!(derived.model_spec, "muse:muse");
+        assert_eq!(derived.provider_key.as_deref(), Some("muse"));
+    }
+
     use super::*;
 
     #[test]

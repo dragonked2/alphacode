@@ -255,6 +255,9 @@ pub(super) fn multiprovider_model_routes(provider: &MultiProvider) -> Vec<ModelR
     append_antigravity_routes(provider, &mut routes);
     append_cursor_routes(provider, &mut routes);
     append_bedrock_routes(provider, &mut routes);
+    if let Some(muse) = provider.muse_provider() {
+        routes.extend(muse.model_routes());
+    }
 
     let has_openrouter = provider.openrouter_provider().is_some();
     let has_openrouter_provider_features = provider

@@ -204,14 +204,19 @@ pub fn socket_dir() -> Result<PathBuf> {
 pub fn server_socket_path(name: &str) -> PathBuf {
     socket_dir()
         .map(|d| d.join(format!("{}.sock", name)))
-        .unwrap_or_else(|_| std::env::temp_dir().join(format!("alphacode-{}.sock", name)))
+        // Never fall back to a predictable name directly in the shared temp
+        // dir (another local user could pre-bind or connect to it); the
+        // runtime dir is private (XDG_RUNTIME_DIR or the 0700 fallback).
+        .unwrap_or_else(|_| crate::storage::runtime_dir().join(format!("alphacode-{}.sock", name)))
 }
 
 /// Get the debug socket path for a named server
 pub fn server_debug_socket_path(name: &str) -> PathBuf {
     socket_dir()
         .map(|d| d.join(format!("{}-debug.sock", name)))
-        .unwrap_or_else(|_| std::env::temp_dir().join(format!("alphacode-{}-debug.sock", name)))
+        .unwrap_or_else(|_| {
+            crate::storage::runtime_dir().join(format!("alphacode-{}-debug.sock", name))
+        })
 }
 
 /// Check if a process is still running

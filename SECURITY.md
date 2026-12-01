@@ -39,9 +39,20 @@ We are interested in real vulnerabilities. Please do **not** report:
 
 Alphacode ships with several layers designed to limit blast radius:
 
-- **Destructive-command gate** (`bash_destructive_gate.rs`): refuses
-  catastrophic targets (`/`, `$HOME`, credential stores, device nodes) and
-  asks for human justification on ambiguous commands.
+- **Destructive-command gate** (`bash_destructive_gate.rs`, deciding in
+  `alphacode_command_risk::gate`): refuses catastrophic targets (`/`,
+  `$HOME`, credential stores, device nodes) permanently — no justification
+  and no setting unlocks them. A destructive command that names a concrete
+  target outside the working directory (including a glob or
+  runtime-computed target, or a write into an outside path) is held on its
+  first attempt and runs only when the same command is re-issued with a
+  substantive justification (at least 25 characters, naming the user
+  request it serves; a bare "yes"/"ok" does not count), or when a
+  headless/unattended run has explicitly opted in in advance with
+  `ALPHACODE_ALLOW_DESTRUCTIVE_CONFIRM=1`. Destructive commands inside the
+  working directory, and commands whose risk verdict names no concrete
+  target (for example a destructive verb merely mentioned in an argument),
+  run without a prompt.
 - **Risk assessment** (`alphacode_command_risk`): tokenizes shell commands to
   classify risk before they execute.
 - **Permission prompts**: interactive tool approvals follow the configured permission policy.

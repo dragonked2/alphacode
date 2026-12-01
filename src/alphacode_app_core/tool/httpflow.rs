@@ -51,10 +51,16 @@ impl HttpFlowTool {
                 crate::logging::warn(&format!(
                     "httpflow client setup failed: {error}; retrying without optional settings"
                 ));
-                reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .expect("httpflow requires a client with automatic redirects disabled")
+                // Review-28: do not panic if even the minimal client fails
+                // to build. `Client::new()` is the last-resort fallback; log
+                // loudly because its default redirect policy differs from
+                // the `Policy::none()` this tool requires, so callers can
+                // see the degraded setup instead of the process dying here.
+                crate::logging::warn(
+                    "httpflow: minimal client build also failed; falling back to Client::new() \
+                     (default redirect policy, not Policy::none())",
+                );
+                reqwest::Client::new()
             });
 
         Self {
@@ -333,7 +339,11 @@ fn normalize_httpflow_input(input: Value) -> Value {
                         continue;
                     }
                     Ok(Value::Array(arr)) if arr.len() == 1 => {
-                        return normalize_httpflow_input(arr.into_iter().next().expect("len 1"));
+                        // Guarded by `arr.len() == 1`; `unwrap_or` keeps this
+                        // panic-free even if the guard ever changes.
+                        return normalize_httpflow_input(
+                            arr.into_iter().next().unwrap_or(Value::Null),
+                        );
                     }
                     Ok(_) => break,
                     Err(_) => break,

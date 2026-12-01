@@ -651,8 +651,11 @@ work_branch_prefix = "ambient/"
 enabled = false
 # TCP port for gateway listener
 port = 7643
-# Bind address (0.0.0.0 for LAN/Tailscale reachability)
-bind_addr = "0.0.0.0"
+# Bind address. Default is loopback only: the gateway has no TLS listener,
+# so a non-loopback bind is rejected at startup (review-28 #6). Reach a
+# loopback gateway from another machine through a Tailscale/SSH tunnel or a
+# TLS-terminating proxy rather than binding 0.0.0.0 in cleartext.
+bind_addr = "127.0.0.1"
 
 [power]
 # Prevent automatic system sleep while any alphacode session is actively working.

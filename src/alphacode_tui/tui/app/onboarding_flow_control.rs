@@ -6,7 +6,7 @@
 
 use super::onboarding_flow::{
     ExternalCli, ImportReview, OnboardingFlow, OnboardingPendingValidation, OnboardingPhase,
-    SummaryPill,
+    SummaryPill, TelemetryLevel,
 };
 use super::{App, DisplayMessage, SessionPickerMode};
 use crate::alphacode_tui::import::repo_ranking::{self, SessionLocation};
@@ -259,8 +259,8 @@ impl App {
         // overlay (picker / sign-in) is open we let Esc close that first.
         if code == KeyCode::Esc
             && self.inline_interactive_state.is_none()
-            // The telemetry settings sub-page owns Esc (it means "go back to the
-            // import screen"), so the global bail-out does not apply there.
+            // The telemetry settings sub-page owns Esc (review-28: it means
+            // "telemetry OFF" there), so the global bail-out does not apply there.
             && !self.onboarding_telemetry_page_open()
             && self.session_picker_overlay.is_none()
             && self.login_picker_overlay.is_none()
@@ -429,8 +429,12 @@ impl App {
             };
             if let Some(level) = review.telemetry {
                 // Telemetry settings sub-page: three stacked options, most
-                // sharing first. Up/Down move, Enter commits and returns,
-                // Esc returns without changing anything.
+                // sharing first. Up/Down move, Enter commits and returns.
+                // Review-28: Esc means OFF here — escaping a consent prompt
+                // must never be read as consent, and "go back unchanged"
+                // silently kept the default-on state. Esc now commits the
+                // `Nothing` level (persisted below like any other choice).
+                // Left/h still just goes back without changing anything.
                 match code {
                     KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
                         review.telemetry_step(false)
@@ -438,7 +442,11 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
                         review.telemetry_step(true)
                     }
-                    KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => review.close_telemetry(),
+                    KeyCode::Esc => {
+                        telemetry_choice = Some(TelemetryLevel::Nothing);
+                        review.close_telemetry();
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => review.close_telemetry(),
                     KeyCode::Enter | KeyCode::Char(' ') => {
                         telemetry_choice = Some(level);
                         review.close_telemetry();
@@ -639,7 +647,8 @@ impl App {
             let secs = review.seconds_remaining();
             let notice = if !review.choosing {
                 if review.telemetry.is_some() {
-                    "Telemetry settings - arrows move, Enter chooses, Esc goes back".to_string()
+                    "Telemetry settings - arrows move, Enter chooses, Esc turns telemetry OFF"
+                        .to_string()
                 } else {
                     format!(
                         "Found {total} login{} - Enter imports all (review expires in {secs}s), or pick \"Import less\"",

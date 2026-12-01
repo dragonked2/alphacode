@@ -9,7 +9,7 @@ const DEFAULT_TIMING: &str = "T4";
 
 pub struct NmapTool;
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct NmapInput {
     /// Target host(s) or IP(s)
     target: String,
@@ -213,7 +213,12 @@ fn normalize_nmap_input(input: &Value) -> Result<NmapInput> {
         top_ports: obj
             .get("top_ports")
             .and_then(|v| v.as_u64())
-            .map(|n| n as u32),
+            .map(|n| {
+                u32::try_from(n).map_err(|_| {
+                    anyhow::anyhow!("nmap `top_ports` value {n} is out of range for u32")
+                })
+            })
+            .transpose()?,
         all_ports: obj
             .get("all_ports")
             .and_then(|v| v.as_bool())
@@ -241,11 +246,21 @@ fn normalize_nmap_input(input: &Value) -> Result<NmapInput> {
         source_port: obj
             .get("source_port")
             .and_then(|v| v.as_u64())
-            .map(|n| n as u16),
+            .map(|n| {
+                u16::try_from(n).map_err(|_| {
+                    anyhow::anyhow!("nmap `source_port` value {n} is out of range for u16")
+                })
+            })
+            .transpose()?,
         max_retries: obj
             .get("max_retries")
             .and_then(|v| v.as_u64())
-            .map(|n| n as u8),
+            .map(|n| {
+                u8::try_from(n).map_err(|_| {
+                    anyhow::anyhow!("nmap `max_retries` value {n} is out of range for u8")
+                })
+            })
+            .transpose()?,
         host_timeout: obj
             .get("host_timeout")
             .and_then(|v| v.as_str())
@@ -253,12 +268,55 @@ fn normalize_nmap_input(input: &Value) -> Result<NmapInput> {
         min_rate: obj
             .get("min_rate")
             .and_then(|v| v.as_u64())
-            .map(|n| n as u32),
+            .map(|n| {
+                u32::try_from(n).map_err(|_| {
+                    anyhow::anyhow!("nmap `min_rate` value {n} is out of range for u32")
+                })
+            })
+            .transpose()?,
         max_rate: obj
             .get("max_rate")
             .and_then(|v| v.as_u64())
-            .map(|n| n as u32),
+            .map(|n| {
+                u32::try_from(n).map_err(|_| {
+                    anyhow::anyhow!("nmap `max_rate` value {n} is out of range for u32")
+                })
+            })
+            .transpose()?,
     })
+}
+
+/// Validate an NSE `--script` selector.
+///
+/// Only bare script / category names are accepted: a comma-separated
+/// list of names made of ASCII alphanumerics, `-`, `_` and `*`
+/// (wildcards such as `http-*`). Anything that looks like a path —
+/// `/`, `\`, `..`, a leading `.` or an absolute/drive path — or that
+/// smuggles in NSE expression syntax (whitespace, `=`, quotes,
+/// parentheses, `;`) is rejected, because `--script` otherwise loads
+/// arbitrary `.nse` files from disk (e.g. `--script /tmp/evil.nse` or
+/// `--script ../../evil`).
+fn validate_script_selector(script: &str) -> Result<String> {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow::anyhow!("nmap `script` must not be empty"));
+    }
+    for name in trimmed.split(',') {
+        let name = name.trim();
+        if name.is_empty()
+            || name.contains("..")
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '*'))
+        {
+            return Err(anyhow::anyhow!(
+                "nmap `script` value {script:?} is not a bare NSE script or category name: \
+                 use comma-separated bare names (e.g. 'vuln', 'safe', 'http-title'); \
+                 paths, '..', and NSE expressions are not permitted"
+            ));
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 fn build_args(params: &NmapInput) -> Result<Vec<String>> {
@@ -282,7 +340,7 @@ fn build_args(params: &NmapInput) -> Result<Vec<String>> {
     }
     if let Some(ref script) = params.script {
         args.push("--script".to_string());
-        args.push(script.clone());
+        args.push(validate_script_selector(script)?);
     }
     if let Some(ref timing) = params.timing {
         args.push(format!("-{timing}"));
@@ -345,5 +403,76 @@ mod tests {
             let params = normalize_nmap_input(&payload).expect("normalize");
             assert_eq!(params.target, "example.com");
         }
+    }
+
+    #[test]
+    fn test_build_args_accepts_bare_script_names() {
+        for script in ["vuln", "safe", "vuln,safe", "http-title", "http-*"] {
+            let params = normalize_nmap_input(&serde_json::json!({
+                "target": "example.com",
+                "script": script
+            }))
+            .expect("normalize");
+            let args = build_args(&params).expect("args");
+            let at = args
+                .iter()
+                .position(|a| a == "--script")
+                .expect("--script flag");
+            assert_eq!(args[at + 1], script);
+        }
+    }
+
+    #[test]
+    fn test_build_args_rejects_script_paths_and_expressions() {
+        for script in [
+            "/tmp/evil.nse",
+            "../../evil",
+            "..\\evil",
+            "scripts/vuln",
+            "/absolute/path",
+            "default and safe",
+            "vuln;id",
+            "script-args=foo",
+            "",
+        ] {
+            let params = normalize_nmap_input(&serde_json::json!({
+                "target": "example.com",
+                "script": script
+            }))
+            .expect("normalize");
+            let err = build_args(&params)
+                .expect_err("path / expression script selectors must be rejected");
+            assert!(
+                err.to_string().contains("bare NSE script") || err.to_string().contains("empty"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_rejects_out_of_range_numeric_fields() {
+        // These used to wrap via `as u16` / `as u8` / `as u32`
+        // (e.g. source_port 70000 became 4464).
+        for payload in [
+            serde_json::json!({"host": "example.com", "source_port": 70000}),
+            serde_json::json!({"host": "example.com", "max_retries": 300}),
+            serde_json::json!({"host": "example.com", "top_ports": 4_294_967_296u64}),
+            serde_json::json!({"host": "example.com", "min_rate": 4_294_967_296u64}),
+            serde_json::json!({"host": "example.com", "max_rate": 4_294_967_296u64}),
+        ] {
+            let err = normalize_nmap_input(&payload)
+                .expect_err("out-of-range numeric fields must be rejected, not wrapped");
+            assert!(err.to_string().contains("out of range"), "{err}");
+        }
+        let params = normalize_nmap_input(&serde_json::json!({
+            "host": "example.com",
+            "source_port": 443,
+            "max_retries": 3,
+            "top_ports": 100
+        }))
+        .expect("normalize");
+        assert_eq!(params.source_port, Some(443));
+        assert_eq!(params.max_retries, Some(3));
+        assert_eq!(params.top_ports, Some(100));
     }
 }

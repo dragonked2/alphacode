@@ -168,7 +168,8 @@ fn import_summary_pills_line(
 
 /// The telemetry settings sub-page: three stacked pills, most sharing first,
 /// each with a dim one-line consequence caption. Reached from the "Telemetry
-/// settings" pill on the import summary; Esc returns without changing anything.
+/// settings" pill on the import summary; Esc turns telemetry OFF (review-28:
+/// escaping a consent prompt is never consent).
 fn telemetry_settings_lines(
     highlighted: crate::alphacode_tui::tui::TelemetryChoice,
     env_forced_off: bool,
@@ -222,7 +223,7 @@ fn telemetry_settings_lines(
     }
     lines.push(
         Line::from(Span::styled(
-            "Esc goes back. Change this later with /telemetry.",
+            "Esc turns telemetry off. Change this later with /telemetry.",
             dim,
         ))
         .alignment(align),

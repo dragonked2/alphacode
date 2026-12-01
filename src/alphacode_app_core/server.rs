@@ -128,6 +128,69 @@ pub(super) async fn remove_session_entry<T>(
     removed
 }
 
+#[cfg(unix)]
+/// Per-session lock budget while flushing on SIGTERM. An agent in the
+/// middle of a turn holds its mutex; the graceful-shutdown signal below
+/// asks it to checkpoint, and this bounds how long shutdown waits for it
+/// before giving up on that one session (and logging the loss) instead of
+/// hanging the whole daemon shutdown.
+const SIGTERM_FLUSH_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Flush every live session to disk ahead of a SIGTERM process exit.
+///
+/// `Agent::mark_closed` is the session store's flush path: it persists the
+/// soft-interrupt snapshot and saves the session (the same call the
+/// disconnect-cleanup path uses with the `Closed` disposition). Sessions
+/// are flushed in place — the entries stay in the map because the process
+/// is about to exit and no client will attach again.
+///
+/// A session whose lock cannot be taken within
+/// [`SIGTERM_FLUSH_LOCK_TIMEOUT`] is skipped with a warning: its in-flight
+/// turn owns unsaved state we cannot reach without the lock, and blocking
+/// forever would turn a graceful shutdown into a SIGKILL-by-supervisor.
+#[cfg(unix)]
+async fn flush_sessions_for_shutdown(
+    sessions: &SessionAgents,
+    shutdown_signals: &Arc<RwLock<HashMap<String, InterruptSignal>>>,
+) {
+    // Ask in-flight turns to checkpoint first so agents release their locks
+    // promptly instead of every flush racing a full generation.
+    {
+        let signals = shutdown_signals.read().await;
+        for signal in signals.values() {
+            signal.fire();
+        }
+    }
+
+    let agents: Vec<(String, Arc<Mutex<Agent>>)> = {
+        let guard = sessions.read().await;
+        guard
+            .iter()
+            .map(|(id, agent)| (id.clone(), Arc::clone(agent)))
+            .collect()
+    };
+    let total = agents.len();
+    let mut flushed = 0usize;
+    for (session_id, agent) in agents {
+        match tokio::time::timeout(SIGTERM_FLUSH_LOCK_TIMEOUT, agent.lock()).await {
+            Ok(mut agent_guard) => {
+                agent_guard.mark_closed();
+                flushed += 1;
+            }
+            Err(_) => {
+                crate::logging::warn(&format!(
+                    "SIGTERM flush: session {} still busy after {:?}; its latest state could not be saved",
+                    session_id, SIGTERM_FLUSH_LOCK_TIMEOUT
+                ));
+            }
+        }
+    }
+    crate::logging::info(&format!(
+        "SIGTERM flush: saved {}/{} session(s) before exit",
+        flushed, total
+    ));
+}
+
 const SERVER_NAME_ENV: &str = "ALPHACODE_SERVER_NAME";
 const SERVER_DISPLAY_NAME_ENV: &str = "ALPHACODE_SERVER_DISPLAY_NAME";
 const MAX_CONFIGURED_SERVER_NAME_LEN: usize = 64;
@@ -1288,11 +1351,18 @@ impl Server {
         #[cfg(unix)]
         {
             let sigterm_server_name = self.identity.name.clone();
+            let sigterm_sessions = Arc::clone(&self.sessions);
+            let sigterm_shutdown_signals = Arc::clone(&self.shutdown_signals);
             tokio::spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
                     sigterm.recv().await;
                     crate::logging::info("Server received SIGTERM, shutting down gracefully");
+                    // Flush every session before exiting: `exit(0)` runs no
+                    // destructors, so a session whose agent was never closed
+                    // through the normal paths would lose everything since
+                    // its last incidental save.
+                    flush_sessions_for_shutdown(&sigterm_sessions, &sigterm_shutdown_signals).await;
                     let _ = crate::registry::unregister_server(&sigterm_server_name).await;
                     std::process::exit(0);
                 }
@@ -2300,8 +2370,17 @@ impl Server {
         }
 
         // Restrict socket files to owner-only so other local users cannot connect.
-        let _ = crate::platform::set_permissions_owner_only(&self.socket_path);
-        let _ = crate::platform::set_permissions_owner_only(&self.debug_socket_path);
+        // A chmod failure must not be swallowed: the daemon would otherwise
+        // serve on a socket other local users can connect to, with no trace.
+        for socket in [&self.socket_path, &self.debug_socket_path] {
+            if let Err(error) = crate::platform::set_permissions_owner_only(socket) {
+                crate::logging::warn(&format!(
+                    "Failed to restrict server socket {} to owner-only: {}",
+                    socket.display(),
+                    error
+                ));
+            }
+        }
 
         // Set logging context for this server
         crate::logging::set_server(&self.identity.name);

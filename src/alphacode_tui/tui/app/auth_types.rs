@@ -52,6 +52,7 @@ pub(crate) enum PendingLogin {
     },
     /// Waiting for user to paste a Cursor API key.
     CursorApiKey,
+    /// Waiting for the path to a Muse session export.
     /// GitHub Copilot device flow in progress (polling in background)
     Copilot,
     /// Waiting for the user to choose which external auth sources to import.
