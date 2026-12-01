@@ -830,6 +830,10 @@ pub enum RuntimeKey {
     Cursor,
     Bedrock,
     Antigravity,
+    /// Muse.ai stateful remote agent. Its own runtime key (not `Other`) so the
+    /// picker routes through the Muse transport instead of falling back to a
+    /// bare model name, which resolves to OpenRouter and is rejected.
+    Muse,
     CodeAssistOAuth,
     RemoteCatalog,
     Current,
@@ -853,6 +857,7 @@ impl RuntimeKey {
             ModelRouteApiMethod::Bedrock => Self::Bedrock,
             ModelRouteApiMethod::CodeAssistOAuth => Self::CodeAssistOAuth,
             ModelRouteApiMethod::AntigravityHttps => Self::Antigravity,
+            ModelRouteApiMethod::Other(method) if method == "muse" => Self::Muse,
             ModelRouteApiMethod::RemoteCatalog => Self::RemoteCatalog,
             ModelRouteApiMethod::Current => Self::Current,
             ModelRouteApiMethod::Other(method) => Self::Other(method.clone()),
@@ -876,6 +881,7 @@ impl RuntimeKey {
             Self::Cursor => "cursor".to_string(),
             Self::Bedrock => "bedrock".to_string(),
             Self::Antigravity => "antigravity".to_string(),
+            Self::Muse => "muse".to_string(),
             Self::CodeAssistOAuth => "code-assist-oauth".to_string(),
             Self::RemoteCatalog => "remote-catalog".to_string(),
             Self::Current => "current".to_string(),
@@ -948,6 +954,7 @@ impl RouteSelection {
             RuntimeKey::Cursor => format!("cursor:{model}"),
             RuntimeKey::Bedrock => format!("bedrock:{model}"),
             RuntimeKey::Antigravity => format!("antigravity:{model}"),
+            RuntimeKey::Muse => format!("muse:{model}"),
             RuntimeKey::Gemini
             | RuntimeKey::CodeAssistOAuth
             | RuntimeKey::RemoteCatalog

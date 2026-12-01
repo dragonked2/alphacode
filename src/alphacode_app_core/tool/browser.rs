@@ -2981,6 +2981,25 @@ async fn run_firefox_upload(params: Value, ctx: &ToolContext) -> Result<Value> {
 /// load plus `waitForStable` legitimately takes a while, but bounded.
 const BRIDGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Read the browser's cookies for `url` (HttpOnly included).
+///
+/// Used by provider login flows that authenticate with an existing browser
+/// session instead of an OAuth redirect - notably Muse.ai. Reuses the same
+/// bridge invocation as the `browser` tool, so it inherits the install checks,
+/// timeout and error messages.
+pub async fn read_cookies_for_url(url: &str, session_id: &str) -> Result<Value> {
+    let ctx = crate::alphacode_tool_core::ToolContext {
+        session_id: session_id.to_string(),
+        message_id: String::new(),
+        tool_call_id: String::new(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: crate::alphacode_tool_core::ToolExecutionMode::Direct,
+    };
+    firefox_run_bridge_command("listCookies", serde_json::json!({ "url": url }), &ctx).await
+}
+
 pub(super) async fn firefox_run_bridge_command(
     action: &str,
     params: Value,

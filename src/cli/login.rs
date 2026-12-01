@@ -1170,8 +1170,35 @@ fn save_named_env_vars(env_file: &str, vars: &[(&str, String)]) -> Result<()> {
     Ok(())
 }
 
-/// Import a Muse session from a file explicitly selected by the user.
+/// Connect Muse.ai by importing the existing browser account session.
+///
+/// Muse has no OAuth: the web app authenticates with a cookie. If the Alphacode
+/// browser bridge can see a signed-in muse.ai tab, the session is captured and
+/// validated with no typing at all. Otherwise a session export file is accepted.
 async fn login_muse_flow() -> Result<()> {
+    eprintln!("Muse.ai uses your existing account session (no OAuth).");
+    eprintln!("Looking for a signed-in https://muse.ai/ session in your browser...");
+
+    match crate::alphacode_muse::login::capture_from_browser("muse-login").await {
+        Ok(true) => {
+            eprintln!("Muse.ai connected from your browser session.");
+            crate::telemetry::record_auth_success("muse", "account_session");
+            return Ok(());
+        }
+        Ok(false) => {
+            eprintln!();
+            eprintln!("No signed-in muse.ai session was found in the browser.");
+            eprintln!("Sign in at https://muse.ai/, then run this command again -");
+            eprintln!("or paste a session export path below to import it.");
+        }
+        Err(error) => {
+            eprintln!();
+            eprintln!("Could not read browser cookies ({error}).");
+            eprintln!("Paste a session export path below to import it instead.");
+        }
+    }
+
+    eprintln!();
     eprintln!("Enter the path to your Muse.ai session export, or press Enter to cancel:");
     let path = tokio::task::spawn_blocking(|| -> io::Result<String> {
         let mut path = String::new();
@@ -1185,6 +1212,7 @@ async fn login_muse_flow() -> Result<()> {
     }
     crate::alphacode_muse::login::import_session(std::path::Path::new(path)).await?;
     eprintln!("Muse.ai connected.");
+    crate::telemetry::record_auth_success("muse", "session_export");
     Ok(())
 }
 
