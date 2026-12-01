@@ -6919,8 +6919,8 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
 /// Replace free-pool model ids with the product display name.
 ///
 /// The Alphax Free gateway is an internal implementation detail. A user picked
-/// "Alphax Free"; which upstream concrete id happened to serve the turn â€” or
-/// appears in the picker â€” is ours to hide, not theirs to reason about. The TUI
+/// "Alphax Free"; which upstream concrete id happened to serve the turn — or
+/// appears in the picker — is ours to hide, not theirs to reason about. The TUI
 /// applies the same mapping through `free_pool_display_name`; this keeps the
 /// desktop snapshot consistent so no internal gateway name reaches the GUI.
 fn hidden_pool_models_to_display_names(models: Vec<String>) -> Vec<String> {
@@ -6947,7 +6947,7 @@ mod tests {
     /// That name also appears in `build.rs` (what gets compiled and staged) and
     /// in `scripts/install.ps1` (what gets copied). If the three drift apart,
     /// `alphacode gui` reports "host not found" for every packaged user while
-    /// the build stays green â€” so this test reads the other two files and fails
+    /// the build stays green — so this test reads the other two files and fails
     /// on divergence instead of restating the constant.
     #[cfg(windows)]
     #[test]
@@ -7109,8 +7109,8 @@ mod tests {
         let label = selected.first().cloned().expect("one label");
         assert_ne!(label, alias, "the raw pool id must not be the shown label");
 
-        // Feeding the shown label back â€” which is what the picker does on a
-        // selection â€” must resolve to a routable id, not to the label itself.
+        // Feeding the shown label back — which is what the picker does on a
+        // selection — must resolve to a routable id, not to the label itself.
         let resolved = resolve_free_pool_model_selection(&label)
             .expect("the product label must resolve back to a model id");
         assert_eq!(resolved, alias.as_str());

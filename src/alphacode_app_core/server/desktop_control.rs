@@ -51,7 +51,7 @@ fn desktop_model_choices(
                     .unwrap_or("Connected provider")
                     .to_string()
             } else {
-                providers.into_iter().collect::<Vec<_>>().join(" Â· ")
+                providers.into_iter().collect::<Vec<_>>().join(" · ")
             };
             let mut seen = HashSet::new();
             let routes: Vec<_> = catalog
