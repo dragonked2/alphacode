@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
+import { HtmlPreview, WorkspaceMedia, isHtmlFile, isMediaFile } from './WorkspacePreview';
 import { bridge, type ConnectionStatus } from '../../services/bridge';
 
 interface FileExplorerProps {
@@ -74,6 +75,10 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   const [listError, setListError] = useState('');
   const [readError, setReadError] = useState('');
   const [showPreview, setShowPreview] = useState(false);
+  const [renderHtml, setRenderHtml] = useState(true);
+  const [wrapSource, setWrapSource] = useState(false);
+  const mediaSelected = Boolean(selectedFile && isMediaFile(selectedFile));
+  const htmlSelected = Boolean(selectedFile && isHtmlFile(selectedFile));
   const listRequest = useRef(0);
   const readRequest = useRef(0);
   const savePending = useRef(false);
@@ -134,12 +139,15 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
     const request = ++readRequest.current;
     setSelectedFile(normalized);
     setShowPreview(true);
-    setIsEditMode(edit);
+    const media = isMediaFile(normalized);
+    setIsEditMode(edit && !media);
+    setRenderHtml(true);
     setOriginalContent(null);
     setEditorContent('');
-    setLoadingContent(true);
+    setLoadingContent(!media);
     setReadError('');
     setSaveFeedback(null);
+    if (media) return;
     try {
       const content = await bridge.readFile(normalized, workingDir);
       if (readRequest.current !== request) return;
@@ -553,9 +561,10 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {/* View / Edit toggle */}
+                {!mediaSelected && (
                 <div className="flex items-center bg-[var(--ac-bg-surface)] p-0.5 rounded-lg border border-white/10">
                   <button
+                    aria-pressed={!isEditMode}
                     onClick={() => setIsEditMode(false)}
                     className={cn(
                       'flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all cursor-pointer',
@@ -566,6 +575,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     <span>{isAr ? 'عرض' : 'View'}</span>
                   </button>
                   <button
+                    aria-pressed={isEditMode}
                     disabled={originalContent === null || isSaving}
                     onClick={() => setIsEditMode(true)}
                     className={cn(
@@ -577,6 +587,27 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     <span>{isAr ? 'تحرير' : 'Edit'}</span>
                   </button>
                 </div>
+
+                )}
+                {!isEditMode && htmlSelected && originalContent !== null && (
+                  <button
+                    type="button"
+                    onClick={() => setRenderHtml(value => !value)}
+                    className="rounded-md px-2 py-1 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
+                  >
+                    {renderHtml ? (isAr ? 'عرض المصدر' : 'Show source') : (isAr ? 'معاينة HTML' : 'Preview HTML')}
+                  </button>
+                )}
+                {!isEditMode && !mediaSelected && !(htmlSelected && renderHtml) && originalContent !== null && (
+                  <button
+                    type="button"
+                    aria-pressed={wrapSource}
+                    onClick={() => setWrapSource(value => !value)}
+                    className="rounded-md px-2 py-1 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] aria-pressed:bg-[var(--ac-control)]"
+                  >
+                    {isAr ? 'التفاف السطور' : 'Wrap lines'}
+                  </button>
+                )}
 
                 {/* Save & Revert when in Edit mode */}
                 {isEditMode && (
@@ -615,13 +646,17 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 </button>
 
                 {/* Copy code button */}
+                {!mediaSelected && (
                 <button
+                  disabled={originalContent === null}
                   onClick={handleCopy}
                   className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/5 hover:bg-white/10 text-[var(--ac-text)] border border-white/5 hover:border-[var(--ac-gold)]/30 transition-all cursor-pointer"
                   title={isAr ? 'نسخ المحتوى' : 'Copy Content'}
                 >
                   {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
                 </button>
+
+                )}
 
                 {/* Close preview */}
                 <button
@@ -637,7 +672,9 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
             {/* Code Content / Editor Body */}
             <div className="flex-1 overflow-auto font-mono text-xs leading-relaxed relative">
-              {loadingContent ? (
+              {mediaSelected ? (
+                <WorkspaceMedia key={selectedFile} path={selectedFile} workingDir={workingDir} />
+              ) : loadingContent ? (
                 <div className="flex items-center justify-center h-full gap-2 text-[var(--ac-text-dim)]">
                   <RefreshCw size={16} className="animate-spin text-[var(--ac-gold)]" />
                   <span>{isAr ? 'جاري قراءة محتوى الملف…' : 'Reading file contents…'}</span>
@@ -655,10 +692,12 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   className="w-full h-full p-4 bg-[var(--ac-bg-window)] text-[var(--ac-text)] font-mono text-xs leading-relaxed outline-none resize-none selection:bg-[#F1C86A]/30"
                   style={{ fontFamily: 'var(--ac-font-code)', tabSize: 2 }}
                 />
+              ) : htmlSelected && renderHtml && originalContent !== null ? (
+                <HtmlPreview source={editorContent} title={selectedFile} />
               ) : (
                 <div className="flex gap-4 p-4 select-text" dir="ltr">
-                  <pre aria-hidden="true" className="shrink-0 text-end select-none text-[var(--ac-text-dim)]">{lineNumbers}</pre>
-                  <pre className="text-[var(--ac-text)]">{editorContent}{'\n'}</pre>
+                  {!wrapSource && <pre aria-hidden="true" className="shrink-0 text-end select-none text-[var(--ac-text-dim)]">{lineNumbers}</pre>}
+                  <pre className={cn('min-w-0 text-[var(--ac-text)]', wrapSource && 'whitespace-pre-wrap break-words')}>{editorContent}{'\n'}</pre>
                 </div>
               )}
             </div>

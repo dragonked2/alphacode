@@ -137,6 +137,7 @@ impl OwnedChat {
             "client_prompt_id": self.client_prompt_id,
             "owned_session_id": self.session_id,
             "owned_busy": self.busy,
+            "owned_completed": !self.busy && self.detail == turn_state::RESPONSE_READY,
             "owned_error": self.error,
             "input_request": self.input_request,
             "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
@@ -175,6 +176,8 @@ struct BridgeRequest {
     session_id: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default)]
+    images: Vec<(String, String)>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -272,6 +275,7 @@ struct BridgeRequest {
 
 struct DesktopInput {
     content: String,
+    images: Vec<(String, String)>,
     accepted: oneshot::Sender<Result<(), String>>,
 }
 
@@ -343,12 +347,12 @@ impl BridgeSocketClient {
         Ok(())
     }
 
-    async fn send_message(&mut self, content: &str) -> Result<u64> {
+    async fn send_message(&mut self, content: &str, images: Vec<(String, String)>) -> Result<u64> {
         let id = self.alloc_id();
         self.send_request(&Request::Message {
             id,
             content: content.to_string(),
-            images: vec![],
+            images,
             system_reminder: None,
         })
         .await?;
@@ -2346,17 +2350,38 @@ impl Bridge {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.model_options = value.get("model_options").and_then(Value::as_array)
-                .map(|choices| choices.iter().filter_map(|choice| {
-                    let id = choice.get("id")?.as_str()?;
-                    if !self.models.iter().any(|model| model == id) { return None; }
-                    let id = hidden_pool_models_to_display_names(vec![id.into()]).into_iter().next()?;
-                    Some(json!({"id": id, "provider": choice.get("provider").and_then(Value::as_str).unwrap_or(&self.provider)}))
-                }).collect()).unwrap_or_else(|| {
+            self.model_options = value
+                .get("model_options")
+                .and_then(Value::as_array)
+                .map(|choices| {
+                    choices
+                        .iter()
+                        .filter_map(|choice| {
+                            let id = choice.get("id")?.as_str()?;
+                            if !self.models.iter().any(|model| model == id) {
+                                return None;
+                            }
+                            let label = hidden_pool_models_to_display_names(vec![id.into()])
+                                .into_iter()
+                                .next()?;
+                            let mut choice = choice.clone();
+                            choice["id"] = json!(label);
+                            if label != id {
+                                choice.as_object_mut()?.remove("routes");
+                            }
+                            Some(choice)
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| {
                     // An older daemon supplies no connection provenance for
                     // its full catalog. Offer only its active provider/model.
-                    self.models.retain(|model| model == &self.model && !self.provider.is_empty());
-                    self.models.iter().map(|id| json!({"id": id, "provider": self.provider})).collect()
+                    self.models
+                        .retain(|model| model == &self.model && !self.provider.is_empty());
+                    self.models
+                        .iter()
+                        .map(|id| json!({"id": id, "provider": self.provider}))
+                        .collect()
                 });
         }
         // The list and the *selected* model must use the same mapping. Mapping
@@ -2377,6 +2402,15 @@ impl Bridge {
     }
 
     async fn submit_model(&mut self, selected: Option<&str>, model: &str) -> Result<()> {
+        self.submit_model_selection(selected, model, None).await
+    }
+
+    async fn submit_model_selection(
+        &mut self,
+        selected: Option<&str>,
+        model: &str,
+        route: Option<&Value>,
+    ) -> Result<()> {
         let model = model.trim();
         if model.is_empty() || model.len() > 256 {
             bail!("Model name is invalid");
@@ -2392,8 +2426,19 @@ impl Bridge {
         } else {
             selected
         };
-        let result = self.desktop_output("model", target, Some(model)).await?;
+        let result = if let Some(route) = route {
+            let (provider, method): (String, String) =
+                serde_json::from_value(route.clone()).context("Invalid model route")?;
+            let selection = serde_json::to_string(&(model, provider, method))?;
+            self.desktop_output("model_route", target, Some(&selection))
+                .await?
+        } else {
+            self.desktop_output("model", target, Some(model)).await?
+        };
         self.last_runtime_probe = None;
+        if let Some(provider) = result.get("provider").and_then(Value::as_str) {
+            self.provider = provider.to_string();
+        }
         // The server answers with the resolved model id, which for a free-pool
         // selection is the raw internal name. Re-apply the display mapping so a
         // successful switch does not flip the picker back to that name.
@@ -3223,6 +3268,49 @@ impl Bridge {
                 json!({"ok": false, "action": "read_file", "path": requested, "error": error.to_string()})
             }
         }
+    }
+
+    async fn preview_media(&self, request: &BridgeRequest) -> Value {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio::io::AsyncReadExt;
+
+        const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+        let result = async {
+            let requested = request.path.as_deref().context("File path is required")?;
+            let workspace = self.resolve_workspace_dir(
+                request.working_dir.as_deref(),
+                request.session_id.as_deref(),
+            );
+            let path = resolve_existing_in_workspace(&workspace, requested)?;
+            anyhow::ensure!(path.is_file(), "Choose a regular file to preview");
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            let mime = match extension.to_ascii_lowercase().as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                "avif" => "image/avif",
+                "mp4" | "m4v" => "video/mp4",
+                "webm" => "video/webm",
+                "ogv" => "video/ogg",
+                "pdf" => "application/pdf",
+                _ => bail!("This file format does not have a media preview"),
+            };
+            let file = tokio::fs::File::open(path).await?;
+            anyhow::ensure!(
+                file.metadata().await?.len() <= MAX_MEDIA_BYTES as u64,
+                "This file exceeds the 16 MiB preview limit"
+            );
+            let mut bytes = Vec::new();
+            file.take((MAX_MEDIA_BYTES + 1) as u64).read_to_end(&mut bytes).await?;
+            anyhow::ensure!(bytes.len() <= MAX_MEDIA_BYTES, "This file exceeds the 16 MiB preview limit");
+            anyhow::ensure!(!bytes.is_empty(), "This file is empty");
+            anyhow::ensure!(mime != "application/pdf" || bytes.starts_with(b"%PDF-"), "This file does not contain a PDF");
+            Ok::<_, anyhow::Error>(json!({"ok": true, "action": "preview_media", "mime": mime, "data": STANDARD.encode(bytes)}))
+        }.await;
+        result.unwrap_or_else(
+            |error| json!({"ok": false, "action": "preview_media", "error": format!("{error:#}")}),
+        )
     }
 
     async fn write_file(&self, request: &BridgeRequest) -> Value {
@@ -4925,6 +5013,7 @@ impl Bridge {
             own,
             active_dir,
             owned_busy,
+            owned_completed,
             owned_error,
             owned_session_id,
             input_request,
@@ -5010,6 +5099,7 @@ impl Bridge {
                 own,
                 active_dir,
                 owned.busy,
+                !owned.busy && owned.detail == turn_state::RESPONSE_READY,
                 owned.error.clone(),
                 owned.session_id.clone(),
                 owned.input_request.clone(),
@@ -5094,6 +5184,7 @@ impl Bridge {
             "owned_snapshot_seq": owned_snapshot_seq,
             "client_prompt_id": client_prompt_id,
             "owned_busy": owned_busy,
+            "owned_completed": owned_completed,
             "owned_error": owned_error,
             "owned_session_id": owned_session_id,
             "input_request": input_request,
@@ -5177,8 +5268,32 @@ impl Bridge {
         prompt: &str,
         client_prompt_id: Option<&str>,
     ) -> Result<()> {
+        self.submit_with_images(session_id, prompt, client_prompt_id, Vec::new())
+            .await
+    }
+
+    async fn submit_with_images(
+        &mut self,
+        session_id: &str,
+        prompt: &str,
+        client_prompt_id: Option<&str>,
+        images: Vec<(String, String)>,
+    ) -> Result<()> {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Enter a prompt between 1 and 65,536 bytes");
+        }
+        const MAX_ENCODED_IMAGE_BYTES: usize = (4usize * 1024 * 1024).div_ceil(3) * 4 + 24;
+        if images.len() > 6
+            || images.iter().any(|(mime, data)| {
+                !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
+                    || data.is_empty()
+                    || !data.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                    })
+            })
+            || images.iter().map(|(_, data)| data.len()).sum::<usize>() > MAX_ENCODED_IMAGE_BYTES
+        {
+            bail!("Attach up to six PNG, JPEG, or WebP images totaling at most 4 MiB");
         }
         let target_id = session_id.trim();
         if !self.is_owned_selected(Some(target_id))
@@ -5247,6 +5362,7 @@ impl Bridge {
             if sender
                 .send(DesktopInput {
                     content: prompt.to_string(),
+                    images,
                     accepted,
                 })
                 .await
@@ -5278,6 +5394,11 @@ impl Bridge {
                 }
             }
             return Ok(());
+        }
+        if !images.is_empty() {
+            bail!(
+                "Image attachments are available in desktop chats. Open a new GUI chat to attach images."
+            );
         }
         tokio::time::timeout(
             Duration::from_secs(8),
@@ -5317,6 +5438,36 @@ async fn connect_owned_chat(
     let mut client = BridgeSocketClient::connect()
         .await
         .context("Could not connect to AlphaCode")?;
+    // Fresh desktop chats start outside automatic workspace swarm sharing.
+    // Apply this before subscribing, so the initial workspace bind cannot
+    // advertise the chat to sibling sessions in the same workspace.
+    if resume.is_none() {
+        let id = client.alloc_id();
+        client
+            .send_request(&Request::SetFeature {
+                id,
+                feature: crate::protocol::FeatureToggle::Swarm,
+                enabled: false,
+            })
+            .await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match client.read_event().await? {
+                    ServerEvent::Done { id: reply_id } if reply_id == id => return Ok(()),
+                    ServerEvent::Error {
+                        id: reply_id,
+                        message,
+                        ..
+                    } if reply_id == id => {
+                        bail!("{message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .context("Could not confirm the chat's workspace sharing preference")??;
+    }
     let request_id = client
         .subscribe_with_info(working_dir, Some(false), resume.clone(), false, false)
         .await?;
@@ -6040,7 +6191,7 @@ async fn run_owned_chat(
             }
         };
 
-        let request_id = match client.send_message(&prompt.content).await {
+        let request_id = match client.send_message(&prompt.content, prompt.images).await {
             Ok(id) => id,
             Err(error) => {
                 let _ = prompt
@@ -6201,7 +6352,10 @@ async fn run_owned_chat(
                         break;
                     }
                     ServerEvent::Interrupted => {
-                        state.finish_turn("Interrupted", None);
+                        state.finish_turn(
+                            "Interrupted",
+                            Some("The response was interrupted before it finished.".into()),
+                        );
                         break;
                     }
                     ServerEvent::ProviderGuardrail { message, .. } => {
@@ -6215,6 +6369,7 @@ async fn run_owned_chat(
                     } => {
                         if retry_after_secs.is_some() {
                             state.detail = format!("Retrying: {message}");
+                            state.notify_live_change();
                         } else {
                             state.finish_turn("Response failed", Some(message));
                             break;
@@ -6356,10 +6511,11 @@ impl Bridge {
             }
             "prompt" => {
                 match self
-                    .submit(
+                    .submit_with_images(
                         request.session_id.as_deref().unwrap_or(OWN_CHAT),
                         request.prompt.as_deref().unwrap_or(""),
                         request.request_id.as_deref(),
+                        request.images,
                     )
                     .await
                 {
@@ -6373,14 +6529,15 @@ impl Bridge {
             }
             "model" => {
                 match self
-                    .submit_model(
+                    .submit_model_selection(
                         request.session_id.as_deref(),
                         request.model.as_deref().unwrap_or(""),
+                        request.value.as_ref(),
                     )
                     .await
                 {
                     Ok(()) => {
-                        json!({"ok": true, "action": "model", "model": self.model, "provider": self.provider})
+                        json!({"ok": true, "action": "model", "model": self.model, "provider": self.provider, "selected_session_id": request.session_id})
                     }
                     Err(error) => {
                         json!({"ok": false, "action": "model", "error": format!("{error:#}")})
@@ -6395,7 +6552,9 @@ impl Bridge {
                     )
                     .await
                 {
-                    Ok(()) => json!({"ok": true, "action": "effort", "effort": self.effort}),
+                    Ok(()) => {
+                        json!({"ok": true, "action": "effort", "effort": self.effort, "selected_session_id": request.session_id})
+                    }
                     Err(error) => {
                         json!({"ok": false, "action": "effort", "error": format!("{error:#}")})
                     }
@@ -6525,6 +6684,7 @@ impl Bridge {
                 )
                 .await
             }
+            "preview_media" => self.preview_media(&request).await,
             "write_file" => self.write_file(&request).await,
             "create_file" => self.create_file(&request).await,
             "create_dir" => self.create_dir(&request).await,
@@ -6636,6 +6796,27 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     let live_sessions_worker = Arc::clone(&live_sessions);
     let worker_handle = tokio::spawn(async move {
         while let Some((request, req_id_echo)) = work_rx.recv().await {
+            if request.action == "status" {
+                state
+                    .refresh_runtime_context(request.session_id.as_deref())
+                    .await;
+                if out_tx_worker
+                    .send(json!({
+                        "action": "model_catalog",
+                        "status_request_id": req_id_echo,
+                        "selected_session_id": request.session_id,
+                        "model": state.model,
+                        "provider": state.provider,
+                        "effort": state.effort,
+                        "models": state.models,
+                        "model_options": state.model_options,
+                        "model_catalog_available": state.runtime_available,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+            }
             let refresh_sessions = matches!(
                 request.action.as_str(),
                 "status" | "resume_chat" | "reconnect"
@@ -6738,8 +6919,8 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
 /// Replace free-pool model ids with the product display name.
 ///
 /// The Alphax Free gateway is an internal implementation detail. A user picked
-/// "Alphax Free"; which upstream concrete id happened to serve the turn â€” or
-/// appears in the picker â€” is ours to hide, not theirs to reason about. The TUI
+/// "Alphax Free"; which upstream concrete id happened to serve the turn — or
+/// appears in the picker — is ours to hide, not theirs to reason about. The TUI
 /// applies the same mapping through `free_pool_display_name`; this keeps the
 /// desktop snapshot consistent so no internal gateway name reaches the GUI.
 fn hidden_pool_models_to_display_names(models: Vec<String>) -> Vec<String> {
@@ -6766,7 +6947,7 @@ mod tests {
     /// That name also appears in `build.rs` (what gets compiled and staged) and
     /// in `scripts/install.ps1` (what gets copied). If the three drift apart,
     /// `alphacode gui` reports "host not found" for every packaged user while
-    /// the build stays green â€” so this test reads the other two files and fails
+    /// the build stays green — so this test reads the other two files and fails
     /// on divergence instead of restating the constant.
     #[cfg(windows)]
     #[test]
@@ -6928,8 +7109,8 @@ mod tests {
         let label = selected.first().cloned().expect("one label");
         assert_ne!(label, alias, "the raw pool id must not be the shown label");
 
-        // Feeding the shown label back â€” which is what the picker does on a
-        // selection â€” must resolve to a routable id, not to the label itself.
+        // Feeding the shown label back — which is what the picker does on a
+        // selection — must resolve to a routable id, not to the label itself.
         let resolved = resolve_free_pool_model_selection(&label)
             .expect("the product label must resolve back to a model id");
         assert_eq!(resolved, alias.as_str());

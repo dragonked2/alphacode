@@ -341,3 +341,119 @@ test('command replies carry a separate prompt ID and surface delivery failures',
   bridge.handleBackendResponse({ request_id: sent[0].request_id, ok: false, error: 'The command no longer needs input' });
   await assert.rejects(pending, /no longer needs input/);
 });
+
+test('scheduler normalizes daemon state and rejects an invalid list', async t => {
+  const bridge = await loadBridge('schedule-state');
+  t.after(() => bridge.stopPolling());
+  let request;
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => { request = JSON.parse(wire); } };
+
+  const list = bridge.scheduleAction();
+  const job = { id: 'job-1', task_description: 'Review notes', paused: true };
+  bridge.handleBackendResponse({
+    action: 'schedule',
+    request_id: request.request_id,
+    ok: true,
+    state: { status: { Paused: { reason: 'manual' } }, total_cycles: 1 },
+    items: [job, null, { task_description: 'Missing ID' }],
+  });
+  const result = await list;
+  assert.equal(result.status, 'Paused');
+  assert.deepEqual(result.items, [job]);
+
+  const malformed = bridge.scheduleAction();
+  bridge.handleBackendResponse({ action: 'schedule', request_id: request.request_id, ok: true });
+  await assert.rejects(malformed, /invalid job list/);
+});
+
+test('model and effort switches publish only acknowledged changes in the selected chat', async t => {
+  const bridge = await loadBridge('switch-settings');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  const route = { provider: 'Provider A', method: 'openai-oauth' };
+
+  const change = bridge.switchModel('shared-model', '__companion__', route);
+  assert.deepEqual(sent[0].value, ['Provider A', 'openai-oauth']);
+  assert.equal(bridge.getModelInfo().model, '');
+  bridge.handleBackendResponse({
+    action: 'model', request_id: sent[0].request_id, ok: true,
+    selected_session_id: '__companion__', model: 'shared-model', provider: 'Provider A',
+  });
+  await change;
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
+  assert.equal(bridge.getModelInfo().provider, 'Provider A');
+
+  const effort = bridge.switchEffort('high');
+  bridge.handleBackendResponse({
+    action: 'effort', request_id: sent.at(-1).request_id, ok: true,
+    selected_session_id: '__companion__', effort: 'high',
+  });
+  await effort;
+  assert.equal(bridge.getModelInfo().effort, 'high');
+
+  const rejected = bridge.switchModel('wrong-model');
+  bridge.handleBackendResponse({
+    action: 'model', request_id: sent.at(-1).request_id, ok: false, error: 'Route is unavailable',
+  });
+  await assert.rejects(rejected, /Route is unavailable/);
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
+
+  const other = bridge.switchModel('other-model', 'other-chat');
+  bridge.handleBackendResponse({
+    action: 'model', request_id: sent.at(-1).request_id, ok: true,
+    selected_session_id: 'other-chat', model: 'other-model',
+  });
+  await other;
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
+});
+
+test('desktop prompts carry image attachments separately from message text', async t => {
+  const bridge = await loadBridge('image-attachments');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  const images = [['image/png', 'aW1hZ2U=']];
+
+  const message = bridge.sendMessage('Review the screenshot.', '', '', images);
+
+  assert.equal(message.content, 'Review the screenshot.');
+  assert.equal(sent[0].action, 'prompt');
+  assert.equal(sent[0].prompt, message.content);
+  assert.deepEqual(sent[0].images, images);
+});
+
+test('model choices arrive before session discovery and reject a stale status request', async t => {
+  const bridge = await loadBridge('early-models');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.pollStatus();
+  const id = sent[0].request_id;
+  bridge.handleBackendResponse({
+    action: 'model_catalog', status_request_id: id, selected_session_id: '__companion__',
+    model: 'ready-model', models: ['ready-model'], model_catalog_available: true,
+  });
+  assert.equal(bridge.getModelInfo().model, 'ready-model');
+  bridge.handleBackendResponse({ action: 'status', request_id: id, ok: true });
+  bridge.handleBackendResponse({
+    action: 'model_catalog', status_request_id: id, selected_session_id: '__companion__', model: 'stale',
+  });
+  assert.equal(bridge.getModelInfo().model, 'ready-model');
+});
+
+test('workspace media requests carry workspace context and decode a typed blob', async t => {
+  const bridge = await loadBridge('workspace-media');
+  t.after(() => bridge.stopPolling());
+  let wire;
+  bridge.ws = { readyState: WebSocket.OPEN, send: payload => { wire = JSON.parse(payload); } };
+  const result = bridge.previewMedia('docs\\sample.pdf', 'C:/workspace');
+  assert.equal(wire.path, 'docs/sample.pdf');
+  assert.equal(wire.working_dir, 'C:/workspace');
+  bridge.handleBackendResponse({
+    request_id: wire.request_id, ok: true, mime: 'application/pdf', data: 'JVBERi0=',
+  });
+  const blob = await result;
+  assert.equal(blob.type, 'application/pdf');
+  assert.equal(await blob.text(), '%PDF-');
+});

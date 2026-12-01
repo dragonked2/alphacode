@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { PanelBoundary } from './components/layout/PanelBoundary';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
 import { ConversationView } from './components/views/ConversationView';
@@ -13,6 +14,7 @@ import { useTranslation } from './i18n/useTranslation';
 import { bridge } from './services/bridge';
 import type {
   ChatMessage,
+  PromptImage,
   WorkflowState,
   ConnectionStatus,
   BackendSession,
@@ -38,6 +40,7 @@ const SwarmVisualizer = lazy(() => import('./components/workbench/SwarmVisualize
 
 interface Chat {
   id: string;
+  draftKey?: string;
   title: string;
   preview: string;
   timestamp: number;
@@ -235,6 +238,7 @@ export default function App() {
   const [selectedExplorerFile, setSelectedExplorerFile] = useState<{ path: string; workingDir: string }>();
   const [terminalVisited, setTerminalVisited] = useState(false);
   const [filesVisited, setFilesVisited] = useState(false);
+  const [reconVisited, setReconVisited] = useState(false);
   const [commandInput, setCommandInput] = useState<InputRequest | null>(null);
   const [rewindSessionId, setRewindSessionId] = useState<string>();
   const [sessionActionError, setSessionActionError] = useState('');
@@ -252,6 +256,7 @@ export default function App() {
   useEffect(() => {
     if (activeTab === 'terminal') setTerminalVisited(true);
     if (activeTab === 'explorer') setFilesVisited(true);
+    if (activeTab === 'recon') setReconVisited(true);
   }, [activeTab]);
 
 
@@ -262,6 +267,7 @@ export default function App() {
 
   const createChat = useCallback((live = true, id?: string, title?: string, dirPath?: string, saved?: boolean): Chat => ({
     id: id || crypto.randomUUID(),
+    draftKey: id === '__companion__' ? crypto.randomUUID() : undefined,
     title: title || 'New Conversation',
     preview: 'Start a new conversation…',
     timestamp: Date.now(),
@@ -398,6 +404,7 @@ export default function App() {
             if (
               existing.content === msg.content &&
               existing.isStreaming === msg.isStreaming &&
+              existing.completed === msg.completed &&
               (msg.thinking ?? existing.thinking) === existing.thinking &&
               msg.thinkingActive === existing.thinkingActive &&
               sameTools &&
@@ -560,6 +567,7 @@ export default function App() {
           const existingReal = prev[existingRealIdx];
           const merged: Chat = {
             ...existingReal,
+            draftKey: placeholder.draftKey ?? existingReal.draftKey,
             messages: placeholder.messages.length >= existingReal.messages.length ? placeholder.messages : existingReal.messages,
             title: resolveReadableChatTitle({
               backendTitle: existingReal.title,
@@ -885,24 +893,22 @@ export default function App() {
   }, [allowWorkspaceChange]);
 
   const handleSend = useCallback(
-    (content: string, model: string, effort: string) => {
-      if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return;
+    (content: string, model: string, effort: string, images?: PromptImage[]) => {
+      if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return false;
       const modelCmdMatch = content.trim().match(/^\/model(?:\s+(.+))?$/i);
       if (modelCmdMatch) {
         const requested = modelCmdMatch[1]?.trim();
         if (requested) {
-          bridge.switchModel(requested);
+          void bridge.switchModel(requested).catch(error => setSessionActionError(String(error)));
         } else {
           window.dispatchEvent(new CustomEvent('alphacode:open-model-picker'));
         }
-        return;
+        return true;
       }
 
       const currentChat = chats.find(c => c.id === activeChatIdRef.current);
       const effectiveWorkspace = (currentChat?.workingDir || workingDir || '').trim();
-      if (!effectiveWorkspace) {
-        return;
-      }
+      if (!effectiveWorkspace) return false;
 
       userInteractedRef.current = true;
       let targetId = activeChatIdRef.current;
@@ -917,7 +923,8 @@ export default function App() {
         bridge.setActiveSessionId(targetId);
       }
       setIsStreaming(true);
-      bridge.sendMessage(content, model, effort);
+      bridge.sendMessage(content, model, effort, images);
+      return true;
     },
     [chats, createChat, workingDir],
   );
@@ -1048,6 +1055,15 @@ export default function App() {
         activeProvider={modelInfo.provider}
         providers={providers}
       />
+
+      {connectionStatus === 'disconnected' && (
+        <div className="ac-inline-error">
+          <span role="status">{isAr ? 'انقطع الاتصال بالمحرك. يمكنك متابعة كتابة المسودة.' : 'The engine disconnected. Your draft stays available while it reconnects.'}</span>
+          <button type="button" onClick={() => bridge.connect()}>
+            {isAr ? 'إعادة الاتصال' : 'Reconnect'}
+          </button>
+        </div>
+      )}
 
       {newChatError && (
         <div className="ac-inline-error">
@@ -1197,6 +1213,8 @@ export default function App() {
                 sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
               />
               <Composer
+                chatId={activeChat?.draftKey || activeChat?.id || activeChatId}
+                canAttachImages={!activeChat || activeChat.id === '__companion__' || activeChat.id === ownedSessionIdRef.current}
                 isStreaming={isStreaming}
                 isLoadingChat={Boolean(activeChatId && activeChatId === loadingChatId)}
                 hasWorkspace={hasWorkspace}
@@ -1241,9 +1259,20 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'recon' && (
-            <div className="ac-workbench-pane">
-              <ReconDashboard className="h-full" />
+          {(reconVisited || activeTab === 'recon') && (
+            <div hidden={activeTab !== 'recon'} className="ac-workbench-pane">
+              <PanelBoundary key={normalizeWsKey(activeWorkspacePath)} label={isAr ? 'الاستطلاع' : 'Recon'}>
+                <ReconDashboard
+                  className="h-full"
+                  active={activeTab === 'recon'}
+                  onAddToChat={prompt => {
+                    setActiveTab('chat');
+                    window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
+                      detail: { prompt, focus: true, append: true },
+                    }));
+                  }}
+                />
+              </PanelBoundary>
             </div>
           )}
 
@@ -1298,7 +1327,14 @@ export default function App() {
         <Suspense fallback={<div className="ac-dialog-loading" role="status">
           {isAr ? 'جاري فتح الإعدادات…' : 'Opening settings…'}
         </div>}>
-          <SettingsModal onClose={() => setSettingsOpen(false)} onSelectWorkspace={handleSelectWorkspace} workspaceError={workspaceError} />
+          <PanelBoundary label={isAr ? 'الإعدادات' : 'Settings'} onClose={() => setSettingsOpen(false)}>
+            <SettingsModal
+              onClose={() => setSettingsOpen(false)}
+              onSelectWorkspace={handleSelectWorkspace}
+              workspaceError={workspaceError}
+              chatBusy={isStreaming || Boolean(loadingChatId)}
+            />
+          </PanelBoundary>
         </Suspense>
       )}
       {commandPaletteOpen && (
@@ -1307,6 +1343,7 @@ export default function App() {
           onClose={() => setCommandPaletteOpen(false)}
           onNewChat={handleNewChat}
           onQuickOpen={() => setQuickOpen(true)}
+          onError={setSessionActionError}
           onSessionCommand={handleRunSessionCommand}
           onBookmarkChat={handleBookmarkChat}
           onRenameChat={handleRenameChat}

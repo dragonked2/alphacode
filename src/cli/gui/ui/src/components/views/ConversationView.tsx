@@ -30,6 +30,7 @@ import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, formatTime, copyTextToClipboard } from '../../utils/helpers';
 import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge';
+import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
 import { BrandMark } from '../layout/BrandMark';
 import { ToolCallsCard } from '../tools';
 
@@ -92,25 +93,33 @@ export function ConversationView({
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Live workspace, model & capabilities state for Welcome Screen
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [connection, setConnection] = useState(() => bridge.getStatus());
   const [workingDir, setWorkingDir] = useState<string>(() => bridge.getActiveWorkingDir() || '');
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
   useEffect(() => {
+    const offStatus = bridge.onStatus(setConnection);
     const offDir = bridge.onWorkingDir(nextDir => setWorkingDir(nextDir || ''));
     const offModel = bridge.onModelInfo(info => setModelInfo(info));
     return () => {
+      offStatus();
       offDir();
       offModel();
     };
   }, []);
 
   const handleOpenProjectFolder = useCallback(async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
     try {
       const picked = await bridge.pickFolder();
       if (picked) await onOpenWorkspace(picked);
     } catch {
       openSettingsSection('workspace');
+    } finally {
+      setPickingFolder(false);
     }
-  }, [onOpenWorkspace, openSettingsSection]);
+  }, [onOpenWorkspace, openSettingsSection, pickingFolder]);
 
   // Search in conversation state
   const [searchOpen, setSearchOpen] = useState(false);
@@ -301,8 +310,9 @@ export function ConversationView({
     : '';
 
   const activeModelOption = modelInfo.modelOptions?.find(o => o.id === modelInfo.model);
-  const displayModel = activeModelOption?.name || modelInfo.model || (isAr ? 'تلقائي' : 'Default Model');
-  const displayProvider = activeModelOption?.provider || modelInfo.provider || '';
+  const displayModel = activeModelOption?.name || modelInfo.model;
+  const displayProvider = modelInfo.provider || activeModelOption?.provider || '';
+  const needsProvider = connection === 'connected' && modelInfo.catalogAvailable === true && !displayModel && !modelInfo.models.length;
 
   const starterActions = [
     {
@@ -704,6 +714,7 @@ export function ConversationView({
                 {effectiveHasWorkspace && effectiveWorkingDir ? (
                   <button
                     type="button"
+                    disabled={pickingFolder || connection !== 'connected'}
                     onClick={handleOpenProjectFolder}
                     title={effectiveWorkingDir}
                     className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
@@ -732,8 +743,9 @@ export function ConversationView({
                 ) : (
                   <button
                     type="button"
+                    disabled={pickingFolder || connection !== 'connected'}
                     onClick={handleOpenProjectFolder}
-                    className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-all cursor-pointer hover:brightness-110"
+                    className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold disabled:opacity-50 border transition-all cursor-pointer hover:brightness-110"
                     style={{
                       background: 'var(--ac-gold-soft)',
                       borderColor: 'var(--ac-border-glow)',
@@ -741,13 +753,19 @@ export function ConversationView({
                     }}
                   >
                     <FolderOpen size={14} />
-                    <span>{isAr ? 'فتح مجلد مشروع للبدء' : 'Open a Project Folder'}</span>
+                    <span>{pickingFolder ? (isAr ? 'جارٍ فتح منتقي المجلدات…' : 'Opening folder picker…') : (isAr ? 'فتح مجلد مشروع' : 'Open project folder')}</span>
                   </button>
                 )}
 
+                {!effectiveHasWorkspace && (
+                  <button type="button" onClick={() => openSettingsSection('workspace')} className="rounded-lg px-3 py-2 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]">
+                    {isAr ? 'أدخل مسار المجلد' : 'Enter folder path'}
+                  </button>
+                )}
+                {effectiveHasWorkspace && (displayModel || needsProvider) && (
                 <button
                   type="button"
-                  onClick={dispatchOpenModelPicker}
+                  onClick={needsProvider ? () => openSettingsSection('providers') : dispatchOpenModelPicker}
                   className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
                   style={{
                     background: 'var(--ac-bg-surface)',
@@ -758,7 +776,7 @@ export function ConversationView({
                   title={isAr ? 'انقر لتغيير النموذج' : 'Click to switch model'}
                 >
                   <Cpu size={14} style={{ color: 'var(--ac-gold)' }} />
-                  <span className="font-semibold">{displayModel}</span>
+                  <span className="font-semibold">{needsProvider ? (isAr ? 'ربط مزوّد' : 'Connect a provider') : displayModel}</span>
                   {displayProvider && (
                     <span
                       className="px-1.5 py-0.5 rounded text-[10px] font-medium"
@@ -768,8 +786,10 @@ export function ConversationView({
                     </span>
                   )}
                 </button>
+                )}
               </div>
 
+              {effectiveHasWorkspace && (
               <div className="flex flex-wrap gap-2 border-t border-[var(--ac-border)] pt-4">
                 {starterActions.map(({ icon: Icon, title, onClick }) => (
                   <button
@@ -784,6 +804,7 @@ export function ConversationView({
                   </button>
                 ))}
               </div>
+              )}
             </div>
           </div>
         )}
@@ -793,6 +814,7 @@ export function ConversationView({
             <MessageBubble
               key={msg.id}
               message={msg}
+              workingDir={effectiveWorkingDir}
               retryPrompt={previousPrompts[idx]}
               onOpenProviderSettings={openProviderSettings}
               highlightQuery={searchOpen ? searchQuery : undefined}
@@ -1108,6 +1130,7 @@ function ErrorAlertCard({
 
 const MessageBubble = React.memo(function MessageBubble({
   message,
+  workingDir,
   retryPrompt,
   onOpenProviderSettings,
   highlightQuery,
@@ -1115,6 +1138,7 @@ const MessageBubble = React.memo(function MessageBubble({
   onContextMenu,
 }: {
   message: ChatMessage;
+  workingDir: string;
   retryPrompt?: string;
   onOpenProviderSettings: () => void;
   highlightQuery?: string;
@@ -1275,14 +1299,14 @@ const MessageBubble = React.memo(function MessageBubble({
         {/* Structured Generated Images / Side-Pane Visuals */}
         {images.length > 0 && (
           <div className="flex flex-wrap gap-2 mt-1">
-            {images.map((src, idx) => (
-              <img
-                key={idx}
-                src={src}
-                alt={`Generated output ${idx + 1}`}
-                className="max-w-sm rounded-xl border border-[var(--ac-border)] shadow-md"
-              />
-            ))}
+            {images.map((src, idx) => /^data:image\/(png|jpeg|webp|gif|avif);base64,/i.test(src) ? (
+              <img key={idx} src={src} alt={isAr ? `صورة ${idx + 1}` : `Image ${idx + 1}`} loading="lazy"
+                className="w-auto max-h-80 max-w-full rounded-xl border border-[var(--ac-border)] object-contain" />
+            ) : workingDir && isMediaFile(src) && !/^\w+:\/\//.test(src) ? (
+              <div key={idx} className="w-full overflow-hidden rounded-xl border border-[var(--ac-border)]">
+                <WorkspaceMedia path={src} workingDir={workingDir} />
+              </div>
+            ) : null)}
           </div>
         )}
 
@@ -1292,6 +1316,11 @@ const MessageBubble = React.memo(function MessageBubble({
             toolCalls={message.toolCalls}
             defaultExpanded={Boolean(message.isStreaming) || message.toolCalls.some(tc => tc.status === 'running' || tc.status === 'error')}
           />
+        )}
+        {message.completed && (
+          <div className="mt-2 text-xs text-[var(--ac-text-muted)]" role="status">
+            {isAr ? 'اكتمل الرد' : 'Response complete'}
+          </div>
         )}
       </div>
     </div>
@@ -1513,6 +1542,8 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   }, [code]);
 
   const lineCount = code.split('\n').length;
+  const [showHtml, setShowHtml] = useState(false);
+  const canPreviewHtml = /^(html|htm)$/i.test(lang);
 
   return (
     <div
@@ -1540,6 +1571,17 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           </span>
         </div>
 
+        <div className="flex flex-wrap items-center gap-1">
+        {canPreviewHtml && (
+          <button
+            type="button"
+            aria-pressed={showHtml}
+            onClick={() => setShowHtml(value => !value)}
+            className="rounded px-2 py-1 text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
+          >
+            {showHtml ? (isAr ? 'عرض المصدر' : 'Show source') : (isAr ? 'معاينة HTML' : 'Preview HTML')}
+          </button>
+        )}
         <button
           onClick={copy}
           className="flex items-center gap-1 px-2.5 py-1 rounded text-xs transition-all cursor-pointer hover:bg-[var(--ac-control-hover)]"
@@ -1551,13 +1593,16 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
           {copied ? <Check size={12} style={{ color: 'var(--ac-success)' }} /> : <Copy size={12} />}
           <span>{copied ? t('copied') : t('copyCode')}</span>
         </button>
+        </div>
       </div>
-      <pre
+      {canPreviewHtml && showHtml ? <HtmlPreview source={code} title={isAr ? 'معاينة HTML' : 'HTML preview'} /> : (
+      <pre dir="ltr" tabIndex={0}
         className="p-4 overflow-x-auto"
         style={{ fontFamily: 'var(--ac-font-code)', color: 'var(--ac-text)', lineHeight: 1.65 }}
       >
         <code>{code}</code>
       </pre>
+      )}
     </div>
   );
 }

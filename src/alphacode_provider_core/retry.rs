@@ -482,6 +482,24 @@ pub async fn send_with_retry(
     policy: &RetryPolicy,
     label: &str,
 ) -> Result<Response, Error> {
+    send_with_retry_impl(client, request, policy, label, false).await
+}
+
+pub(crate) async fn send_webfetch_with_retry(
+    client: &reqwest::Client,
+    request: Request,
+    policy: &RetryPolicy,
+) -> Result<Response, Error> {
+    send_with_retry_impl(client, request, policy, "webfetch", true).await
+}
+
+async fn send_with_retry_impl(
+    client: &reqwest::Client,
+    request: Request,
+    policy: &RetryPolicy,
+    label: &str,
+    preserve_http_response: bool,
+) -> Result<Response, Error> {
     let method = request.method().clone();
     let url = request.url().to_string();
     let idempotent = policy.is_idempotent(&method);
@@ -559,6 +577,12 @@ pub async fn send_with_retry(
                     None
                 };
 
+                // Webfetch handles guarded redirects and terminal HTTP statuses
+                // itself. Keep the original response for those cases.
+                if preserve_http_response && (reason.is_none() || !idempotent) {
+                    return Ok(response);
+                }
+
                 let body_text = response
                     .text()
                     .await
@@ -566,6 +590,11 @@ pub async fn send_with_retry(
                 let combined = format!("HTTP {status}: {body_text}");
                 let response_error = error_with_retry_after(combined.clone(), parsed_hint);
                 let next_delay = retry_after_from_error(&response_error);
+                let response_error = if preserve_http_response {
+                    response_error.context(status)
+                } else {
+                    response_error
+                };
 
                 if next_delay.is_some_and(|hint| hint > super::retry_after::MAX_AUTOMATIC_WAIT) {
                     return Err(response_error);

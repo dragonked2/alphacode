@@ -2,6 +2,7 @@ import {
   useRef,
   useState,
   useCallback,
+  useMemo,
   useEffect,
   KeyboardEvent,
 } from 'react';
@@ -15,28 +16,62 @@ import {
   FileCode,
   AtSign,
   FolderOpen,
+  Paperclip,
+  X,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, isRTLText } from '../../utils/helpers';
 import { SlashCommandsMenu, type SlashCommand } from '../workbench/SlashCommandsMenu';
-import { bridge, type ModelInfo } from '../../services/bridge';
+import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
 
+const PROMPT_BYTE_LIMIT = 64 * 1024;
+const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
+const ATTACHMENT_LIMIT = 6;
+const TEXT_EXTENSIONS = [
+  'txt', 'md', 'csv', 'tsv', 'json', 'jsonl', 'log', 'yaml', 'yml', 'xml',
+  'toml', 'ini', 'rs', 'py', 'js', 'jsx', 'ts', 'tsx', 'css', 'html', 'sql',
+  'java', 'cs', 'c', 'cpp', 'h', 'go', 'sh', 'ps1', 'diff', 'patch',
+];
+const TEXT_FILE_TYPES = ['text/*', ...TEXT_EXTENSIONS.map(ext => `.${ext}`)].join(',');
+const IMAGE_FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+type DraftAttachment =
+  | { id: string; name: string; bytes: number; text: string }
+  | { id: string; name: string; bytes: number; image: PromptImage };
+
+function readImage(file: File): Promise<PromptImage> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      const data = typeof dataUrl === 'string' ? dataUrl.split(',')[1] : '';
+      if (data) resolve([file.type, data]);
+      else reject(new Error('Invalid image data'));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 interface ComposerProps {
+  chatId: string | null;
+  canAttachImages: boolean;
   isStreaming: boolean;
   isLoadingChat?: boolean;
   hasWorkspace: boolean;
   showWorkspacePrompt?: boolean;
   activeWorkspacePath?: string;
   onOpenWorkspace: (path: string) => Promise<boolean>;
-  onSend: (content: string, model: string, effort: string) => void;
+  onSend: (content: string, model: string, effort: string, images?: PromptImage[]) => boolean;
   onStop: () => void;
 }
 
 export function Composer({
+  chatId,
+  canAttachImages,
   isStreaming,
   isLoadingChat = false,
   hasWorkspace,
@@ -51,10 +86,26 @@ export function Composer({
   const { setToolsCatalogOpen, openSettingsSection } = useApp();
 
   const [connection, setConnection] = useState(() => bridge.getStatus());
-  const [text, setText] = useState('');
+  const draftKey = JSON.stringify([activeWorkspacePath, chatId]);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const text = drafts[draftKey] || '';
+  const setText = useCallback((value: string) => {
+    setDrafts(previous => {
+      if ((previous[draftKey] || '') === value) return previous;
+      const next = { ...previous };
+      delete next[draftKey];
+      if (value) next[draftKey] = value;
+      const keys = Object.keys(next);
+      if (keys.length > 50) delete next[keys[0]];
+      return next;
+    });
+  }, [draftKey]);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
-  const [model, setModel] = useState(() => bridge.getModelInfo().model || '');
-  const [effort, setEffort] = useState<Effort>('Auto');
+  const { model } = modelInfo;
+  const effort = EFFORTS.find(value => value.toLowerCase() === modelInfo.effort.toLowerCase()) ?? 'Auto';
+  const [modelPending, setModelPending] = useState(false);
+  const [composerError, setComposerError] = useState('');
+  const modelControlsDisabled = modelPending || isStreaming || isLoadingChat || connection !== 'connected';
   const [modelOpen, setModelOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
   const [toolCount, setToolCount] = useState(() => bridge.getCapabilities().tools.length);
@@ -71,22 +122,36 @@ export function Composer({
 
   const draftBeforeHistory = useRef('');
   const modelToggleRef = useRef<HTMLButtonElement>(null);
+  const modelPickerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const promptByteLimit = 64 * 1024;
-  const promptBytes = new TextEncoder().encode(text.trim()).length;
-  const isTooLarge = promptBytes > promptByteLimit;
+  const attachmentInput = useRef<HTMLInputElement>(null);
+  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const [readingFiles, setReadingFiles] = useState(false);
+  const attachmentScope = draftKey;
+  const scopeRef = useRef({ key: attachmentScope });
+  if (scopeRef.current.key !== attachmentScope) scopeRef.current = { key: attachmentScope };
+  useEffect(() => {
+    setAttachments([]);
+    setReadingFiles(false);
+    setHistoryIndex(null);
+    setComposerError('');
+  }, [attachmentScope]);
+
+  const hasDraft = Boolean(text.trim() || attachments.length);
+  const attachmentText = useMemo(() => attachments.map(file => {
+    const name = JSON.stringify(file.name);
+    return 'text' in file ? `Attachment ${name}\n${file.text}` : `Image attachment ${name}`;
+  }).join('\n\n'), [attachments]);
+  const prompt = [text.trim(), attachmentText].filter(Boolean).join('\n\n');
+  const isTooLarge = new TextEncoder().encode(prompt).length > PROMPT_BYTE_LIMIT;
+  const canSend = hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
+    && hasDraft && !isTooLarge && !readingFiles;
+  const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
   // Sync real models & capabilities from AlphaCode engine
   useEffect(() => {
     const offStatus = bridge.onStatus(setConnection);
-    const offModel = bridge.onModelInfo((info: ModelInfo) => {
-      setModelInfo(info);
-      setModel(info.model);
-      if (info.effort) {
-        const matchedEffort = EFFORTS.find(e => e.toLowerCase() === info.effort.toLowerCase());
-        if (matchedEffort) setEffort(matchedEffort);
-      }
-    });
+    const offModel = bridge.onModelInfo(setModelInfo);
     const offCap = bridge.onCapabilities(caps => {
       setToolCount(caps.tools.length);
     });
@@ -95,9 +160,21 @@ export function Composer({
       setModelOpen(true);
     };
     const onPrefillPrompt = (event: Event) => {
-      const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean }>).detail;
+      const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean; append?: boolean }>).detail;
       if (!detail || typeof detail.prompt !== 'string') return;
-      setText(detail.prompt);
+      const draft = textareaRef.current?.value || '';
+      const next = detail.append && draft.trim() ? `${draft}
+
+${detail.prompt}` : detail.prompt;
+      if (detail.append && new TextEncoder().encode(next.trim()).length > PROMPT_BYTE_LIMIT) {
+        setComposerError(isAr
+          ? 'تتجاوز المخرجات والمسودة الحد الأقصى للرسالة. اختصر المسودة ثم أضف المخرجات مجددًا.'
+          : 'The output and your draft exceed the message limit. Shorten the draft and add the output again.');
+        return;
+      }
+      setComposerError('');
+      setHistoryIndex(null);
+      setText(next);
       if (detail.focus !== false) {
         window.setTimeout(() => {
           const ta = textareaRef.current;
@@ -118,15 +195,24 @@ export function Composer({
       window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
       window.removeEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     };
-  }, []);
+  }, [isAr, setText]);
 
-  const modelList = (modelInfo.modelOptions && modelInfo.modelOptions.length > 0)
+  useEffect(() => {
+    if (!modelOpen) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !modelPickerRef.current?.contains(event.target)) setModelOpen(false);
+    };
+    window.addEventListener('pointerdown', dismiss);
+    return () => window.removeEventListener('pointerdown', dismiss);
+  }, [modelOpen]);
+
+  const modelList = useMemo(() => (modelInfo.modelOptions && modelInfo.modelOptions.length > 0)
     ? modelInfo.modelOptions.map(opt => ({
         id: opt.id,
         label: opt.name || opt.id,
         provider: opt.provider || '',
       }))
-    : (modelInfo.models || []).map(m => ({ id: m, label: m, provider: '' }));
+    : (modelInfo.models || []).map(m => ({ id: m, label: m, provider: '' })), [modelInfo]);
 
   const textDir = isRTLText(text) ? 'rtl' : 'ltr';
 
@@ -155,8 +241,8 @@ export function Composer({
       setSelectedFileIdx(0);
 
       // Query bridge files
-      bridge
-        .fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir())
+      const timer = window.setTimeout(() => {
+        void bridge.fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir())
         .then((files: string[]) => {
           if (current && Array.isArray(files)) {
             setMatchingFiles(files.slice(0, 15));
@@ -165,7 +251,8 @@ export function Composer({
         .catch(() => {
           if (current) setMatchingFiles([]);
         });
-      return () => { current = false; };
+      }, 120);
+      return () => { current = false; window.clearTimeout(timer); };
     } else {
       setFileMenuOpen(false);
       setMatchingFiles([]);
@@ -183,7 +270,7 @@ export function Composer({
     setText(cmd.command + ' ');
     setSlashMenuOpen(false);
     textareaRef.current?.focus();
-  }, []);
+  }, [setText]);
 
   const handleSelectFile = useCallback((filePath: string) => {
     const ta = textareaRef.current;
@@ -203,14 +290,17 @@ export function Composer({
         textareaRef.current.setSelectionRange(nextPos, nextPos);
       }
     }, 20);
-  }, [text]);
+  }, [text, setText]);
 
   // Auto-resize textarea
   useEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 200) + 'px';
+    const frame = window.requestAnimationFrame(() => {
+      ta.style.height = 'auto';
+      ta.style.height = Math.min(ta.scrollHeight, 200) + 'px';
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [text]);
 
   const handleOpenFolder = useCallback(async () => {
@@ -224,19 +314,76 @@ export function Composer({
     }
   }, [onOpenWorkspace, openSettingsSection]);
 
+  const updateModelSettings = useCallback(async (update: () => Promise<unknown>) => {
+    setModelPending(true);
+    setComposerError('');
+    try {
+      await update();
+    } catch (error) {
+      setComposerError(String(error));
+    } finally {
+      setModelPending(false);
+    }
+  }, []);
+
+  const addAttachments = async (files: File[]) => {
+    if (!files.length) return;
+    const scope = scopeRef.current;
+    const imageBytes = attachments.reduce((bytes, file) => bytes + ('image' in file ? file.bytes : 0), 0);
+    const chosenImageBytes = files.reduce((bytes, file) => bytes + (IMAGE_FILE_TYPES.includes(file.type) ? file.size : 0), 0);
+    if (files.length + attachments.length > ATTACHMENT_LIMIT || imageBytes + chosenImageBytes > IMAGE_BYTE_LIMIT) {
+      setComposerError(isAr
+        ? 'يمكن إرفاق ستة ملفات كحد أقصى، بحجم إجمالي للصور لا يزيد على ٤ ميبيبايت.'
+        : 'Attach up to six files. Images can total up to 4 MiB.');
+      return;
+    }
+
+    setReadingFiles(true);
+    setComposerError('');
+    try {
+      const selected = await Promise.all(files.map(async file => {
+        const details = { id: crypto.randomUUID(), name: file.name, bytes: file.size };
+        if (canAttachImages && IMAGE_FILE_TYPES.includes(file.type) && file.size > 0) {
+          return { ...details, image: await readImage(file) };
+        }
+        const extension = file.name.split('.').pop()?.toLowerCase() ?? '';
+        const isText = file.type.startsWith('text/') || TEXT_EXTENSIONS.includes(extension);
+        if (isText && file.size <= PROMPT_BYTE_LIMIT) {
+          const textData = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
+          if (!textData.includes('\u0000')) return { ...details, text: textData };
+        }
+        throw new Error(file.name);
+      }));
+      if (scopeRef.current === scope) setAttachments(previous => [...previous, ...selected]);
+    } catch (error) {
+      if (scopeRef.current === scope) {
+        const detail = error instanceof Error ? ` ${error.message}` : '';
+        setComposerError((isAr
+          ? 'تعذر قراءة المرفق. اختر ملف نص UTF-8 صغيرًا أو صورة مدعومة.'
+          : 'Could not read the attachment. Choose a small UTF-8 text file or a supported image.') + detail);
+      }
+    } finally {
+      if (scopeRef.current === scope) setReadingFiles(false);
+    }
+  };
+
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
-    if (!hasWorkspace || !trimmed || isStreaming || isLoadingChat || isTooLarge) return;
+    if (!canSend || isStreaming) return;
 
     // Record into prompt history
     setPromptHistory(prev => {
       const filtered = prev.filter(p => p !== trimmed);
-      return [...filtered, trimmed];
+      return trimmed ? [...filtered, trimmed] : prev;
     });
     setHistoryIndex(null);
 
     const modelCmdMatch = trimmed.match(/^\/model(?:\s+(.+))?$/i);
     if (modelCmdMatch) {
+      if (attachments.length) {
+        setComposerError(isAr ? 'أزل المرفقات قبل استخدام أمر /model.' : 'Remove attachments before using /model.');
+        return;
+      }
       setText('');
       setSlashMenuOpen(false);
       setFileMenuOpen(false);
@@ -254,16 +401,17 @@ export function Composer({
         modelList.find(m => m.label.toLowerCase() === q) ??
         modelList.find(m => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q));
       const nextModel = resolved ? resolved.id : requested;
-      setModel(nextModel);
-      bridge.switchModel(nextModel);
+      void updateModelSettings(() => bridge.switchModel(nextModel));
       return;
     }
 
-    onSend(trimmed, model, effort);
+    const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
+    if (!onSend(prompt, '', '', images.length ? images : undefined)) return;
+    setAttachments([]);
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [hasWorkspace, text, isStreaming, isLoadingChat, onSend, model, effort, modelList, isTooLarge]);
+  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, prompt, setText]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -339,13 +487,16 @@ export function Composer({
       promptHistory,
       historyIndex,
       handleSend,
+      setText,
     ]
   );
 
   const selectedModel =
     modelList.find(m => m.id === model) || (model ? { id: model, label: model, provider: modelInfo.provider || '' } : null);
-  const modelStatus = connection !== 'connected'
-    ? (isAr ? 'جارٍ الاتصال بـ AlphaCode' : 'Connecting to AlphaCode')
+  const modelStatus = connection === 'disconnected'
+    ? (isAr ? 'غير متصل بالمحرك' : 'Engine disconnected')
+    : connection === 'connecting'
+      ? (isAr ? 'جارٍ الاتصال بـ AlphaCode' : 'Connecting to AlphaCode…')
     : modelInfo.catalogAvailable === undefined
       ? (isAr ? 'جاري تحميل النماذج…' : 'Loading models…')
       : !modelInfo.catalogAvailable
@@ -367,11 +518,19 @@ export function Composer({
     High: t('effortHigh'),
   };
 
+  if (!hasWorkspace && !showWorkspacePrompt) return null;
+
   return (
     <div
       className="ac-composer shrink-0 px-4 pb-4 pt-2.5 relative"
       style={{ background: 'var(--ac-bg-canvas)', borderTop: '1px solid var(--ac-border)' }}
     >
+      {composerError && (
+        <div className="ac-inline-error mb-2">
+          <span role="alert">{composerError}</span>
+          <button type="button" onClick={() => setComposerError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
+        </div>
+      )}
       {/* Floating Slash Commands Suggestion Menu */}
       {slashMenuOpen && (
         <div className="absolute bottom-full mb-2 start-4 z-50">
@@ -483,7 +642,7 @@ export function Composer({
       )}
 
       <div
-        className="rounded-2xl overflow-visible gold-focus transition-all"
+        className="ac-composer-editor rounded-2xl overflow-visible transition-colors"
         style={{
           background: 'var(--ac-bg-surface)',
           border: '1px solid var(--ac-border)',
@@ -494,7 +653,11 @@ export function Composer({
         <div className="flex items-center gap-2 px-3 pt-2.5 pb-1.5 flex-wrap">
           {/* Model chooser */}
           <div
-            className="relative"
+            ref={modelPickerRef}
+            className="relative min-w-0"
+            onBlur={event => {
+              if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setModelOpen(false);
+            }}
             onKeyDown={event => {
               if (!modelOpen || event.key !== 'Escape' || event.nativeEvent.isComposing) return;
               event.preventDefault();
@@ -533,7 +696,7 @@ export function Composer({
 
             {modelOpen && (
               <div
-                className="absolute bottom-full mb-1.5 start-0 w-76 rounded-xl shadow-2xl z-50 overflow-hidden slide-down"
+                className="absolute bottom-full mb-1.5 start-0 w-[min(19rem,calc(100vw-3rem))] rounded-xl shadow-2xl z-50 overflow-hidden slide-down"
                 style={{
                   background: 'var(--ac-bg-elevated)',
                   border: '1px solid var(--ac-border-glow)',
@@ -550,25 +713,34 @@ export function Composer({
                     type="text"
                     value={modelSearch}
                     onChange={e => setModelSearch(e.target.value)}
+                    aria-label={t('modelSearch')}
                     placeholder={t('modelSearch')}
                     className="flex-1 bg-transparent text-xs outline-none"
                     style={{ color: 'var(--ac-text)' }}
                   />
                 </div>
-                <div className="max-h-64 overflow-y-auto p-1 space-y-0.5">
+                <div className="max-h-[min(16rem,35dvh)] overflow-y-auto p-1 space-y-0.5">
                   {filteredModels.length === 0 ? (
                     <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
                       {modelList.length === 0
                         ? modelStatus
                         : (isAr ? 'لا توجد نماذج مطابقة' : 'No matching models')}
+                      {modelInfo.catalogAvailable && modelList.length === 0 && connection === 'connected' && (
+                        <button type="button" onClick={() => {
+                          setModelOpen(false);
+                          openSettingsSection('providers');
+                        }} className="mx-auto mt-2 block rounded-md px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]">
+                          {isAr ? 'فتح إعدادات المزوّدين' : 'Open provider settings'}
+                        </button>
+                      )}
                     </div>
                   ) : (
                     filteredModels.map(m => (
                       <button
                         key={m.id}
+                        disabled={modelControlsDisabled}
                         onClick={() => {
-                          setModel(m.id);
-                          bridge.switchModel(m.id);
+                          void updateModelSettings(() => bridge.switchModel(m.id));
                           setModelOpen(false);
                           setModelSearch('');
                         }}
@@ -598,8 +770,9 @@ export function Composer({
             )}
           </div>
 
-          {/* Effort pills */}
           <div
+            role="group"
+            aria-label={isAr ? 'جهد الاستدلال' : 'Reasoning effort'}
             className="flex items-center gap-0.5 rounded-lg p-0.5"
             style={{ background: 'var(--ac-bg-elevated)', border: '1px solid var(--ac-border)' }}
           >
@@ -608,10 +781,9 @@ export function Composer({
               return (
                 <button
                   key={e}
-                  onClick={() => {
-                    setEffort(e);
-                    bridge.switchEffort(e.toLowerCase());
-                  }}
+                  disabled={modelControlsDisabled}
+                  aria-pressed={isSelected}
+                  onClick={() => void updateModelSettings(() => bridge.switchEffort(e.toLowerCase()))}
                   className="px-2 py-0.5 rounded-md text-xs font-semibold transition-all cursor-pointer hover:text-[var(--ac-text)]"
                   style={
                     isSelected
@@ -656,10 +828,29 @@ export function Composer({
 
           {isTooLarge && (
             <span id="prompt-limit" role="status" className="text-xs" style={{ color: 'var(--ac-danger)' }}>
-              {isAr ? 'الرسالة أكبر من 64 كيلوبايت. اختصرها قبل الإرسال.' : 'This message exceeds 64 KB. Shorten it before sending.'}
+              {isAr ? 'تتجاوز الرسالة والمرفقات النصية ٦٤ كيبيبايت. اختصر الرسالة أو أزل ملفًا.' : 'The message and text attachments exceed 64 KiB. Shorten the message or remove a file.'}
             </span>
           )}
         </div>
+
+        {attachments.length > 0 && (
+          <ul aria-label={isAr ? 'المرفقات' : 'Attachments'} className="flex flex-wrap gap-2 px-3.5 pb-2">
+            {attachments.map(file => (
+              <li key={file.id} className="flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-control)] ps-2 text-xs text-[var(--ac-text)]">
+                <Paperclip size={12} className="shrink-0" aria-hidden="true" />
+                <span className="truncate" title={file.name}>{file.name}</span>
+                <button
+                  type="button"
+                  aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
+                  onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}
+                  className="shrink-0 rounded-md p-1.5 hover:bg-[var(--ac-control-hover)]"
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
 
         {/* Textarea */}
         <div className="px-3.5 pb-2">
@@ -704,9 +895,39 @@ export function Composer({
           className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1.5"
           style={{ borderTop: '1px solid var(--ac-border-subtle)' }}
         >
+          <input
+            ref={attachmentInput}
+            type="file"
+            multiple
+            hidden
+            accept={canAttachImages ? [TEXT_FILE_TYPES, ...IMAGE_FILE_TYPES].join(',') : TEXT_FILE_TYPES}
+            onChange={event => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = '';
+              void addAttachments(files);
+            }}
+          />
+          <button
+            type="button"
+            aria-label={attachmentLabel}
+            title={attachmentLabel}
+            disabled={!hasWorkspace || isLoadingChat || isStreaming || readingFiles || attachments.length >= ATTACHMENT_LIMIT}
+            onClick={() => attachmentInput.current?.click()}
+            className="flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:opacity-45"
+          >
+            <Paperclip size={16} aria-hidden="true" />
+            <span className="hidden sm:inline">{attachmentLabel}</span>
+          </button>
+          {readingFiles && (
+            <span role="status" className="text-xs text-[var(--ac-text-muted)]">
+              {isAr ? 'جارٍ قراءة الملفات…' : 'Reading files…'}
+            </span>
+          )}
           <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--ac-text-dim)' }}>
             {isLoadingChat
               ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
+              : connection !== 'connected'
+              ? (isAr ? 'يمكنك متابعة كتابة المسودة أثناء إعادة الاتصال.' : 'You can keep writing while the engine reconnects.')
               : activeWorkspacePath
               ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for newline')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
@@ -729,10 +950,10 @@ export function Composer({
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!hasWorkspace || isLoadingChat || !text.trim() || isTooLarge}
+                disabled={!canSend}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
-                  hasWorkspace && !isLoadingChat && text.trim() && !isTooLarge
+                  canSend
                     ? {
                         background: 'var(--ac-gold)',
                         color: 'var(--ac-gold-text)',

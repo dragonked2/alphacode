@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   Shield,
   Search,
+  MessageSquarePlus,
   Globe,
   Radio,
   Server,
@@ -63,8 +64,8 @@ export interface VulnerabilityItem {
 
 interface ReconDashboardProps {
   className?: string;
-  initialTarget?: string;
-  onLaunchScan?: (target: string) => void;
+  active?: boolean;
+  onAddToChat?: (text: string) => void;
 }
 
 const RECON_TOOLS = ['subfinder', 'httpx', 'waybackurls', 'gau', 'katana', 'ffuf', 'dnsx'] as const;
@@ -73,13 +74,13 @@ type ActiveTab = 'subdomains' | 'ports' | 'http' | 'vulns' | 'raw';
 
 export function ReconDashboard({
   className,
-  initialTarget = '',
-  onLaunchScan,
+  active = true,
+  onAddToChat,
 }: ReconDashboardProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
 
-  const [target, setTarget] = useState(initialTarget);
+  const [target, setTarget] = useState('');
   const [selectedTool, setSelectedTool] = useState<ReconToolName>('subfinder');
   const [extraArgs, setExtraArgs] = useState('');
   const [isScanning, setIsScanning] = useState(false);
@@ -136,6 +137,7 @@ export function ReconDashboard({
   useEffect(() => bridge.onStatus(setConnection), []);
 
   useEffect(() => {
+    if (!active) return;
     if (connection !== 'connected') {
       setBinaries([]);
       setDoctorError('');
@@ -144,7 +146,7 @@ export function ReconDashboard({
     }
     void refreshDoctorBinaries();
     return () => { doctorRequest.current += 1; };
-  }, [connection, refreshDoctorBinaries]);
+  }, [active, connection, refreshDoctorBinaries]);
 
   const counts = useMemo(() => {
     const critical = vulnerabilities.filter(v => v.severity === 'Critical').length;
@@ -258,7 +260,6 @@ export function ReconDashboard({
 
     setIsScanning(true);
     setScanError(null);
-    onLaunchScan?.(cleanTarget);
 
     try {
       let parsedArgs: Record<string, unknown> | undefined;
@@ -455,6 +456,7 @@ export function ReconDashboard({
             type="text"
             value={extraArgs}
             onChange={e => setExtraArgs(e.target.value)}
+            aria-label={isAr ? 'وسائط اختيارية' : 'Optional arguments'}
             placeholder={isAr ? 'وسائط JSON أو نصية' : 'Optional JSON/args...'}
             className="w-36 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-[#F1C86A]"
           />
@@ -483,7 +485,8 @@ export function ReconDashboard({
           <button
             onClick={() => void refreshDoctorBinaries()}
             disabled={loadingDoctor || connection !== 'connected'}
-            title={isAr ? 'تحديث حالة الأدوات (/doctor)' : 'Refresh installed recon binary availability'}
+            aria-label={isAr ? 'تحديث حالة الأدوات' : 'Refresh tool availability'}
+            title={isAr ? 'تحديث حالة الأدوات' : 'Refresh tool availability'}
             className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
           >
             <RefreshCw className={cn('w-4 h-4', loadingDoctor && 'animate-spin text-[#F1C86A]')} />
@@ -492,6 +495,7 @@ export function ReconDashboard({
           {hasAnyResults && (
             <button
               onClick={handleExport}
+              aria-label={isAr ? 'تصدير JSON' : 'Export JSON report'}
               title={isAr ? 'تصدير JSON' : 'Export JSON report'}
               className="p-1.5 rounded-lg bg-[var(--ac-bg-elevated)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] transition-colors cursor-pointer"
             >
@@ -634,7 +638,7 @@ export function ReconDashboard({
             )}
           >
             <Terminal className="w-3.5 h-3.5 text-[#F1C86A]" />
-            <span>{isAr ? 'المخرجات الحية' : 'Live Output'} ({rawOutputs.length})</span>
+            <span>{isAr ? 'المخرجات' : 'Output'} ({rawOutputs.length})</span>
           </button>
 
           <button
@@ -690,12 +694,14 @@ export function ReconDashboard({
                 type="text"
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                placeholder="Search findings..."
+                aria-label={isAr ? 'البحث في النتائج' : 'Search findings'}
+                placeholder={isAr ? 'البحث في النتائج…' : 'Search findings…'}
                 className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg pl-8 pr-3 py-1 text-xs text-white placeholder:text-[var(--ac-text-dim)] focus:outline-none"
               />
             </div>
             <select
               value={severityFilter}
+              aria-label={isAr ? 'خطورة النتيجة' : 'Finding severity'}
               onChange={e => setSeverityFilter(e.target.value)}
               className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1 text-xs text-[var(--ac-text)] focus:outline-none"
             >
@@ -710,7 +716,7 @@ export function ReconDashboard({
       </div>
 
       {/* Tab Panels */}
-      <div className="flex-1 overflow-auto p-4 min-h-[280px]">
+      <div className="flex-1 overflow-auto p-4 min-h-0">
         {!hasAnyResults ? (
           <div className="flex flex-col items-center justify-center h-full py-10 text-center">
             <div className="w-14 h-14 rounded-2xl bg-[#F1C86A]/10 border border-[#F1C86A]/20 flex items-center justify-center mb-3">
@@ -729,16 +735,38 @@ export function ReconDashboard({
           <div className="space-y-3" dir="ltr">
             {rawOutputs.map((run, idx) => (
               <div key={idx} className="rounded-xl border border-[var(--ac-border)] bg-[var(--ac-bg-canvas)] overflow-hidden">
-                <div className="flex items-center justify-between px-3.5 py-2 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border-subtle)] text-xs font-mono">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border-subtle)] text-xs">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 font-mono break-all">
                     <span className="text-[#F1C86A] font-bold">{run.tool}</span>
                     <span className="text-[var(--ac-text-muted)]">→</span>
                     <span className="text-[var(--ac-text)]">{run.target}</span>
                     {run.title && <span className="text-[var(--ac-text-dim)]">({run.title})</span>}
                   </div>
-                  {typeof run.durationMs === 'number' && (
-                    <span className="text-[11px] text-[var(--ac-text-muted)]">{run.durationMs}ms</span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {typeof run.durationMs === 'number' && (
+                      <span className="font-mono text-[11px] text-[var(--ac-text-muted)]">{run.durationMs} ms</span>
+                    )}
+                    {run.output && onAddToChat && (
+                      <button
+                        type="button"
+                        className="flex items-center gap-1.5 rounded-md bg-[var(--ac-control)] px-2 py-1.5 text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]"
+                        onClick={() => {
+                          const excerpt = run.output.slice(0, 12000);
+                          const body = excerpt.length < run.output.length
+                            ? `${excerpt}
+[${isAr ? 'تم اقتطاع المخرجات' : 'Output truncated'}]`
+                            : excerpt;
+                          const heading = isAr ? 'مخرجات الاستطلاع' : 'Recon output';
+                          onAddToChat(`${heading} (${run.tool}, ${run.target})
+
+${body}`);
+                        }}
+                      >
+                        <MessageSquarePlus size={14} aria-hidden="true" />
+                        {isAr ? 'إضافة إلى مسودة الدردشة' : 'Add to chat draft'}
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <pre className="p-3 text-xs font-mono text-[var(--ac-text)] whitespace-pre-wrap overflow-x-auto max-h-72">
                   {run.output || '(empty output)'}

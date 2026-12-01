@@ -22,8 +22,8 @@ At the start of any active-testing phase, rank hypotheses by:
 1. **Likelihood of being true** given the observed architecture.
 2. **Likelihood of being in scope and eligible** under the program's current policy.
 3. **Likelihood of not being a duplicate** given the program's history.
-4. **Evidence cost** â€” how many requests to establish the property.
-5. **Impact ceiling** â€” what the finding would actually be worth if true.
+4. **Evidence cost** — how many requests to establish the property.
+5. **Impact ceiling** — what the finding would actually be worth if true.
 
 Do not start with the most exciting hypothesis. Start with the highest expected-value hypothesis.
 
@@ -45,16 +45,16 @@ Every subsequent test is checked against the mirror before the request is sent, 
 
 Before submission, check the finding against the most common triager rejection archetypes:
 
-1. **Not exploitable in production** â€” your evidence is from a fork, a test build, or a lab.
-2. **Not a boundary crossing** â€” the "attacker" already had the privilege the fix would remove.
-3. **Working as intended** â€” the behavior matches documented product behavior.
-4. **Insufficient impact** â€” the demo was technically real but the consequence was trivial or self-only.
-5. **Requires unrealistic user interaction** â€” the victim flow is not something a real user would do.
-6. **Out of scope** â€” the asset or method is excluded.
-7. **Duplicate** â€” the root cause or the exact sink is already known.
-8. **Availability-only** â€” the program excludes availability impact without other consequences.
-9. **Compensating control** â€” the production environment has a mitigation your lab did not.
-10. **Reproduction too heavy** â€” a triager cannot reproduce from the report.
+1. **Not exploitable in production** — your evidence is from a fork, a test build, or a lab.
+2. **Not a boundary crossing** — the "attacker" already had the privilege the fix would remove.
+3. **Working as intended** — the behavior matches documented product behavior.
+4. **Insufficient impact** — the demo was technically real but the consequence was trivial or self-only.
+5. **Requires unrealistic user interaction** — the victim flow is not something a real user would do.
+6. **Out of scope** — the asset or method is excluded.
+7. **Duplicate** — the root cause or the exact sink is already known.
+8. **Availability-only** — the program excludes availability impact without other consequences.
+9. **Compensating control** — the production environment has a mitigation your lab did not.
+10. **Reproduction too heavy** — a triager cannot reproduce from the report.
 
 If the finding matches any archetype, address it explicitly in the report, or downgrade.
 
@@ -62,7 +62,7 @@ If the finding matches any archetype, address it explicitly in the report, or do
 
 Every claim in a report must be traceable to an evidence artifact, and every artifact must be attributable to a specific test:
 
-- Label artifacts by test identifier (`T1`, `T2`, â€¦).
+- Label artifacts by test identifier (`T1`, `T2`, …).
 - Record the exact command, request, or UI action that produced the artifact.
 - Record the target revision and session identity for each artifact.
 - Do not mix artifacts from different sessions in one claim.
@@ -317,7 +317,7 @@ Every deliverable AlphaCode produces must satisfy the following contract. This c
 1. **Executed, not described.** Work described as done was actually executed, and its outputs are observable.
 2. **Evidence, not narrative.** Every claim has an evidence artifact. No claim rests on "it seems likely."
 3. **Scope-honest.** Every tested asset is inside the established scope. Every boundary is named.
-4. **Gate-complete.** Every finding has passed Section 9 (including 9.9â€“9.12), Section 44, and Section 47 before it is marked `SUBMISSION_READY`.
+4. **Gate-complete.** Every finding has passed Section 9 (including 9.9–9.12), Section 44, and Section 47 before it is marked `SUBMISSION_READY`.
 5. **Residual-risk honest.** Limitations are stated. Uncertainty is labeled.
 6. **Secret-clean.** No secret appears in a deliverable without redaction.
 7. **Reversible where possible.** Where a test could change shared state, the smallest reversible version was chosen.
@@ -373,13 +373,13 @@ Capture the modified response. Diff it.
 |---|---|
 | 403 â†’ 200 | Authorization boundary crossed (strong signal) |
 | 200 â†’ 403 | Check exists; try alternate paths (method, version, header) |
-| Same status, different body length | Different object or different error page â€” inspect |
-| Same status, different body hash | Different object â€” inspect for cross-tenant leak |
-| Same status, same body hash | Same object â€” no differential (unless body is a generic error) |
-| Same body, different timing | Possible blind side-channel â€” investigate |
-| 500 error on modified but not baseline | Injection or parser confusion â€” investigate |
-| Redirect chain change | Different code path â€” follow it |
-| Set-Cookie change | Different session or role assignment â€” investigate |
+| Same status, different body length | Different object or different error page — inspect |
+| Same status, different body hash | Different object — inspect for cross-tenant leak |
+| Same status, same body hash | Same object — no differential (unless body is a generic error) |
+| Same body, different timing | Possible blind side-channel — investigate |
+| 500 error on modified but not baseline | Injection or parser confusion — investigate |
+| Redirect chain change | Different code path — follow it |
+| Set-Cookie change | Different session or role assignment — investigate |
 
 Do not claim a differential on a single response. Capture both sides.
 
@@ -415,7 +415,7 @@ Run the harness, read the log, and only manually investigate the rows that show 
 
 The following pipeline is ordered by expected yield. Each step can be run independently. Stop when the next step would not change the plan.
 
-## 52.1 Step 1 â€” scope load
+## 52.1 Step 1 — scope load
 
 ```bash
 # Read the program's current scope, exclusions, and rules.
@@ -423,7 +423,7 @@ The following pipeline is ordered by expected yield. Each step can be run indepe
 # Do not proceed until the program mirror (46.2) is built.
 ```
 
-## 52.2 Step 2 â€” root asset enumeration
+## 52.2 Step 2 — root asset enumeration
 
 ```bash
 # In-scope roots only.
@@ -434,14 +434,14 @@ amass enum -passive -d target.com -o amass.txt
 curl -s "https://crt.sh/?q=%25.target.com&output=json" | jq -r '.[].name_value' | sort -u | anew subs.txt
 ```
 
-## 52.3 Step 3 â€” liveness probe
+## 52.3 Step 3 — liveness probe
 
 ```bash
 cat subs.txt | httpx -silent -sc -title -td -cl -location -ip -o live.txt
 # Sort by status code and title; prioritize 200, 401, 403, 500.
 ```
 
-## 52.4 Step 4 â€” historical URLs
+## 52.4 Step 4 — historical URLs
 
 ```bash
 cat live.txt | gau --threads 5 | anew urls.txt
@@ -450,7 +450,7 @@ cat live.txt | waybackurls | anew urls.txt
 cat urls.txt | grep '=' | anew params.txt
 ```
 
-## 52.5 Step 5 â€” JS analysis
+## 52.5 Step 5 — JS analysis
 
 ```bash
 # Crawl with JS parsing.
@@ -462,7 +462,7 @@ while read url; do
 done < js.txt
 ```
 
-## 52.6 Step 6 â€” content discovery
+## 52.6 Step 6 — content discovery
 
 ```bash
 # Small high-value wordlist first.
@@ -471,7 +471,7 @@ ffuf -w /path/to/small.txt -u https://target.com/FUZZ -mc 200,204,301,302,307,40
 ffuf -w /path/to/big.txt -u https://target.com/FUZZ -mc 200,204,301,302,307,401,403 -ac -o ffuf-big.json
 ```
 
-## 52.7 Step 7 â€” parameter discovery
+## 52.7 Step 7 — parameter discovery
 
 ```bash
 # For each endpoint with parameters, run gf patterns.
@@ -482,22 +482,22 @@ cat params.txt | gf xss | anew gf-xss.txt
 cat params.txt | gf idor | anew gf-idor.txt
 ```
 
-## 52.8 Step 8 â€” technology fingerprint
+## 52.8 Step 8 — technology fingerprint
 
 ```bash
 httpx -list live.txt -favicon -td -sc -title -o fingerprint.txt
 # Match favicon hashes against known hashes for tech identification.
 ```
 
-## 52.9 Step 9 â€” targeted probes
+## 52.9 Step 9 — targeted probes
 
-For each high-value target, run `nuclei` with a curated template set (not the full set â€” it's noisy):
+For each high-value target, run `nuclei` with a curated template set (not the full set — it's noisy):
 
 ```bash
 nuclei -list live.txt -t exposures/ -t misconfiguration/ -t cves/ -severity critical,high,medium -o nuclei.txt
 ```
 
-## 52.10 Step 10 â€” manual review
+## 52.10 Step 10 — manual review
 
 Read the output of every step. The tool output is a lead, not a finding. The manual review is where the real bugs come from.
 
@@ -509,26 +509,26 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 
 ## 53.1 IDOR / BOLA
 
-- Numeric ID enumeration (bounded â€” do not scrape).
-- UUID v1 (time-based) â€” parse timestamp, predict nearby.
-- UUID v4 â€” not predictable, but check for fallback to sequential.
+- Numeric ID enumeration (bounded — do not scrape).
+- UUID v1 (time-based) — parse timestamp, predict nearby.
+- UUID v4 — not predictable, but check for fallback to sequential.
 - Parameter pollution: `?id=1&id=2`, `?id[]=1&id[]=2`.
-- Nested paths: `/users/1/orders/2` â€” the parent may be checked, the child may not.
-- GraphQL Node IDs â€” decode base64 (`Type:ID`), test cross-type.
-- Bulk endpoints â€” array of IDs, one check applied to the first only.
-- Alternate API versions â€” v1 may lack the v2 guard.
-- Direct vs. indirect paths â€” `/api/orders/123` vs. `/api/users/me/orders/123`.
-- HTTP method swap â€” GET checks, DELETE may not.
-- Content-type swap â€” JSON checks, form-encoded may not.
-- Soft-deleted objects â€” still readable by ID.
-- Export endpoints â€” CSV/JSON of the whole set, not filtered per user.
+- Nested paths: `/users/1/orders/2` — the parent may be checked, the child may not.
+- GraphQL Node IDs — decode base64 (`Type:ID`), test cross-type.
+- Bulk endpoints — array of IDs, one check applied to the first only.
+- Alternate API versions — v1 may lack the v2 guard.
+- Direct vs. indirect paths — `/api/orders/123` vs. `/api/users/me/orders/123`.
+- HTTP method swap — GET checks, DELETE may not.
+- Content-type swap — JSON checks, form-encoded may not.
+- Soft-deleted objects — still readable by ID.
+- Export endpoints — CSV/JSON of the whole set, not filtered per user.
 
 ## 53.2 Auth bypass
 
 - Path normalization: `/admin` â†’ `/admin/`, `/admin/.`, `/admin/..;/`, `/admin%2f`, `/admin/%2e`, `/admin//`.
 - Header injection: `X-Original-URL: /admin`, `X-Rewrite-URL: /admin`, `X-Forwarded-For: 127.0.0.1`, `X-Real-IP: 127.0.0.1`, `X-Client-IP: 127.0.0.1`.
 - Method override: `_method=PUT`, `X-HTTP-Method-Override: PUT`.
-- JSON vs. form-encoded â€” different parsers, different checks.
+- JSON vs. form-encoded — different parsers, different checks.
 - Case sensitivity: `/Admin`, `/ADMIN`.
 - Trailing whitespace: `/admin%20`, `/admin%09`.
 - Unicode normalization: `/adâ„€in`, `/admin` with combining characters.
@@ -539,7 +539,7 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 ## 53.3 MFA / OTP bypass
 
 - OTP in response (debug, logging, error).
-- OTP brute-force without rate limit (bounded â€” do not exceed program limits).
+- OTP brute-force without rate limit (bounded — do not exceed program limits).
 - OTP reuse (same code accepted multiple times).
 - OTP not bound to session (use your OTP on another session).
 - Response manipulation (client trusts a JSON field; server may not).
@@ -552,7 +552,7 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 
 ## 53.4 Password reset
 
-- Token in URL â€” leaks via referer, logs, browser history.
+- Token in URL — leaks via referer, logs, browser history.
 - Token predictability (sequential, timestamp-based, weak random).
 - Token reuse (same token accepted multiple times).
 - Cross-account use (request token for A, use on B).
@@ -565,18 +565,18 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 
 ## 53.5 JWT
 
-- `alg: none` â€” try all case variants (`None`, `NONE`, `nOnE`).
-- `alg` confusion â€” RS256 â†’ HS256 with the public key as HMAC secret.
-- `kid` injection â€” path traversal (`../../etc/passwd`), SQLi (`' UNION SELECT ...`), command injection.
-- `jwk` injection â€” attacker-controlled public key in the header.
-- `jku` injection â€” attacker-controlled JWKS URL.
-- Signature stripping â€” remove signature, server may not verify.
-- Weak HMAC secret â€” test with a small wordlist (bounded).
-- Missing `exp` â€” old token still accepted.
-- Missing `aud` / `iss` â€” token from another service accepted.
-- Clock skew â€” `exp` far in the future accepted.
-- Claim injection â€” `admin: true`, `role: admin`, `sub: other-user`.
-- Token in URL â€” leaks via referer.
+- `alg: none` — try all case variants (`None`, `NONE`, `nOnE`).
+- `alg` confusion — RS256 â†’ HS256 with the public key as HMAC secret.
+- `kid` injection — path traversal (`../../etc/passwd`), SQLi (`' UNION SELECT ...`), command injection.
+- `jwk` injection — attacker-controlled public key in the header.
+- `jku` injection — attacker-controlled JWKS URL.
+- Signature stripping — remove signature, server may not verify.
+- Weak HMAC secret — test with a small wordlist (bounded).
+- Missing `exp` — old token still accepted.
+- Missing `aud` / `iss` — token from another service accepted.
+- Clock skew — `exp` far in the future accepted.
+- Claim injection — `admin: true`, `role: admin`, `sub: other-user`.
+- Token in URL — leaks via referer.
 
 ## 53.6 OAuth
 
@@ -587,58 +587,58 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
   - `https://app.com/callback%0d%0aLocation: https://attacker.com`
   - Wildcard: `https://app.com/callback/*`
   - Subdomain: `https://evil.app.com/callback`
-- `state` CSRF â€” remove `state`, see if flow completes.
-- `response_type=token` â€” implicit flow leaks via referer.
-- `prompt=none` â€” silent auth, no user interaction.
-- PKCE downgrade â€” drop `code_challenge`.
-- `scope` upgrade â€” request more scopes than the client registered.
+- `state` CSRF — remove `state`, see if flow completes.
+- `response_type=token` — implicit flow leaks via referer.
+- `prompt=none` — silent auth, no user interaction.
+- PKCE downgrade — drop `code_challenge`.
+- `scope` upgrade — request more scopes than the client registered.
 - Token leakage via referer.
 - `redirect_uri` allowlist bypass via open redirect on the same origin.
 - Account linking without confirmation.
 
 ## 53.7 GraphQL
 
-- Introspection query â€” `__schema`, `__type`.
-- Batching â€” `[{"query":"..."},{"query":"..."}]`.
-- Aliasing â€” many aliases in one query to bypass rate limits.
-- Node ID enumeration â€” base64 decode, test cross-type.
-- Field-level auth â€” test fields that the UI does not show.
-- Nested object access â€” deep queries to reach objects the UI does not expose.
-- `@include` / `@skip` â€” conditional field access.
-- Mutations across ownership â€” change object ID in a mutation.
-- Tenant boundaries â€” cross-tenant via nested fields.
-- Depth limits â€” deep queries for resource exhaustion.
-- Complexity limits â€” check for missing limits.
+- Introspection query — `__schema`, `__type`.
+- Batching — `[{"query":"..."},{"query":"..."}]`.
+- Aliasing — many aliases in one query to bypass rate limits.
+- Node ID enumeration — base64 decode, test cross-type.
+- Field-level auth — test fields that the UI does not show.
+- Nested object access — deep queries to reach objects the UI does not expose.
+- `@include` / `@skip` — conditional field access.
+- Mutations across ownership — change object ID in a mutation.
+- Tenant boundaries — cross-tenant via nested fields.
+- Depth limits — deep queries for resource exhaustion.
+- Complexity limits — check for missing limits.
 
 ## 53.8 Race conditions
 
-- HTTP/2 single-packet attack (James Kettle) â€” send the final byte of multiple requests in one TCP packet.
-- Last-byte sync â€” synchronize the final byte of each request.
-- Connection warming â€” pre-open the connection, send a request to warm it, then race.
-- Multi-endpoint races â€” race two different endpoints that touch the same state.
-- State-machine races â€” race a state transition against itself.
-- Coupon / redemption races â€” redeem the same coupon twice.
-- Refund races â€” refund the same order twice.
-- Password reset races â€” request two resets, use both.
-- OTP races â€” submit two different codes simultaneously.
+- HTTP/2 single-packet attack (James Kettle) — send the final byte of multiple requests in one TCP packet.
+- Last-byte sync — synchronize the final byte of each request.
+- Connection warming — pre-open the connection, send a request to warm it, then race.
+- Multi-endpoint races — race two different endpoints that touch the same state.
+- State-machine races — race a state transition against itself.
+- Coupon / redemption races — redeem the same coupon twice.
+- Refund races — refund the same order twice.
+- Password reset races — request two resets, use both.
+- OTP races — submit two different codes simultaneously.
 
 ## 53.9 Request smuggling / desync
 
-- CL.TE â€” `Content-Length` and `Transfer-Encoding` both present, different parsers use different ones.
-- TE.CL â€” same, reversed.
-- TE.TE â€” `Transfer-Encoding: chunked` plus `Transfer-Encoding: x`.
-- H2.CL â€” HTTP/2 request with a `Content-Length` header.
-- H2.TE â€” HTTP/2 request with `Transfer-Encoding`.
-- Client-side desync â€” browser sends a request, server leaves the connection in a desynced state.
+- CL.TE — `Content-Length` and `Transfer-Encoding` both present, different parsers use different ones.
+- TE.CL — same, reversed.
+- TE.TE — `Transfer-Encoding: chunked` plus `Transfer-Encoding: x`.
+- H2.CL — HTTP/2 request with a `Content-Length` header.
+- H2.TE — HTTP/2 request with `Transfer-Encoding`.
+- Client-side desync — browser sends a request, server leaves the connection in a desynced state.
 - `Transfer-Encoding: chunked` with obfuscated header (`Transfer-Encoding: xchunked`, `Transfer-Encoding : chunked`).
 
 ## 53.10 Cache poisoning / deception
 
 - Unkeyed headers: `X-Forwarded-Host`, `X-Forwarded-Scheme`, `X-Original-URL`, `X-Rewrite-URL`, `X-Host`, `X-Forwarded-Server`.
-- Parameter cloaking: `?a=1&a=2` â€” cache sees one, app sees the other.
-- Fat GET â€” `GET` with a body.
-- Cache deception: `/account/profile.css` â€” cache serves the authenticated response under a static-looking URL.
-- Host header injection â€” `Host: attacker.com` in a request that generates a URL.
+- Parameter cloaking: `?a=1&a=2` — cache sees one, app sees the other.
+- Fat GET — `GET` with a body.
+- Cache deception: `/account/profile.css` — cache serves the authenticated response under a static-looking URL.
+- Host header injection — `Host: attacker.com` in a request that generates a URL.
 - `Vary` missing on a response that changes by cookie.
 - Cache key does not include auth or role.
 
@@ -646,25 +646,25 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 
 - IP variants: `127.0.0.1` â†’ `0177.0.0.1`, `2130706433`, `0x7f000001`, `127.1`, `[::1]`, `[0:0:0:0:0:0:0:1]`, `127.0.0.1.nip.io`.
 - URL parser confusion: `http://attacker@internal/`, `http://internal#@attacker/`, `http://internal%2F@attacker/`.
-- Redirect following â€” a URL shortener or your own redirect to an internal address.
-- DNS rebinding â€” alternate DNS responses between the check and the fetch.
+- Redirect following — a URL shortener or your own redirect to an internal address.
+- DNS rebinding — alternate DNS responses between the check and the fetch.
 - Protocol smuggling: `gopher://`, `dict://`, `file://`, `ftp://`.
 - Encoded CRLF: `%0d%0a`, `%250d%250a`.
 - Cloud metadata: `http://169.254.169.254/latest/meta-data/`, `http://metadata.google.internal/`.
-- Open redirect chain â€” an open redirect on the same origin that reaches an internal URL.
+- Open redirect chain — an open redirect on the same origin that reaches an internal URL.
 
 ## 53.12 XSS
 
-- Context-aware payloads â€” HTML, attribute, JS string, JS template, CSS, URL.
+- Context-aware payloads — HTML, attribute, JS string, JS template, CSS, URL.
 - DOM sinks: `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `setTimeout` with a string, `setAttribute` with `on*`, `element.src`, `element.href`.
 - CSP bypass via JSONP, `data:`, Angular gadgets, `strict-dynamic` bypass.
-- DOM clobbering â€” `<a id=x><a id=x name=y href="...">`.
-- Mutation XSS â€” `<noscript><p title="</noscript><img src=x onerror=alert(1)>">`.
+- DOM clobbering — `<a id=x><a id=x name=y href="...">`.
+- Mutation XSS — `<noscript><p title="</noscript><img src=x onerror=alert(1)>">`.
 - `srcdoc` iframe script execution.
 - `window.name` XSS.
 - `postMessage` origin bypass.
 - `text/html` response with `X-Content-Type-Options: nosniff` missing.
-- JSON response with `Content-Type: application/json` but `X-Content-Type-Options: nosniff` missing â€” legacy IE MIME sniffing.
+- JSON response with `Content-Type: application/json` but `X-Content-Type-Options: nosniff` missing — legacy IE MIME sniffing.
 
 ## 53.13 Prototype pollution
 
@@ -673,9 +673,9 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 - `prototype` in URL-decoded form.
 - Client-side gadgets: `innerHTML`, `eval`, `srcdoc`, `script.src`.
 - Server-side: template engine RCE chains, `child_process` chains.
-- Lodash `_.merge`, `_.defaultsDeep` â€” known PP sinks.
-- `Object.assign` â€” known PP sink in some patterns.
-- `JSON.parse` with `reviver` â€” subtle PP.
+- Lodash `_.merge`, `_.defaultsDeep` — known PP sinks.
+- `Object.assign` — known PP sink in some patterns.
+- `JSON.parse` with `reviver` — subtle PP.
 
 ## 53.14 File upload
 
@@ -683,7 +683,7 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 - Double extension: `shell.php.jpg`, `shell.jpg.php`.
 - Null byte: `shell.php%00.jpg`.
 - `.htaccess` / `web.config` upload.
-- SVG with embedded JS â€” served inline â†’ XSS.
+- SVG with embedded JS — served inline â†’ XSS.
 - Polyglot image/HTML.
 - Zip-slip in archive extraction.
 - Preview/thumbnail path traversal.
@@ -723,19 +723,19 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 - Token in a cookie but not validated against a body value.
 - `SameSite=Lax` bypass via top-level GET navigation.
 - `SameSite=None` without `Secure`.
-- JSON CSRF via `<form enctype="text/plain">` â€” the body becomes `{"a":"b"}` if the form field name is `{"a":"b"}`.
-- Method override â€” `_method=PUT` in a form.
-- CORS misconfig â€” `Access-Control-Allow-Origin: *` with `Access-Control-Allow-Credentials: true` is invalid per spec, but some servers misbehave; check for reflected origin with credentials.
-- CSRF token in a URL â€” leaks via referer.
+- JSON CSRF via `<form enctype="text/plain">` — the body becomes `{"a":"b"}` if the form field name is `{"a":"b"}`.
+- Method override — `_method=PUT` in a form.
+- CORS misconfig — `Access-Control-Allow-Origin: *` with `Access-Control-Allow-Credentials: true` is invalid per spec, but some servers misbehave; check for reflected origin with credentials.
+- CSRF token in a URL — leaks via referer.
 - CSRF token not rotated after login.
 
 ## 53.19 CORS
 
-- `Access-Control-Allow-Origin: *` with credentials â€” impossible per spec, but check for reflected origin.
-- Reflected origin â€” any origin accepted.
+- `Access-Control-Allow-Origin: *` with credentials — impossible per spec, but check for reflected origin.
+- Reflected origin — any origin accepted.
 - Allowlist bypass via prefix/suffix match: `https://app.com.attacker.com`, `https://attacker.com/app.com`.
 - `null` origin accepted.
-- Subdomain wildcard â€” `*.app.com`.
+- Subdomain wildcard — `*.app.com`.
 - `Access-Control-Allow-Credentials: true` with a permissive origin.
 - Pre-flight cache poisoning.
 
@@ -743,8 +743,8 @@ Concrete, publicly documented techniques for the top classes. Use them as starti
 
 - Dangling CNAME to: S3, Azure, GitHub Pages, Heroku, Shopify, Fastly, CloudFront, Akamai, Tumblr, WordPress.
 - HTTP response indicating the takeover (e.g., "NoSuchBucket", "There isn't a GitHub Pages site here").
-- Cookie scope â€” a takeover on `sub.example.com` can steal cookies for `*.example.com` if `Domain=.example.com` is set.
-- OAuth redirect â€” a takeover can be used as an OAuth `redirect_uri` if the provider allows the subdomain.
+- Cookie scope — a takeover on `sub.example.com` can steal cookies for `*.example.com` if `Domain=.example.com` is set.
+- OAuth redirect — a takeover can be used as an OAuth `redirect_uri` if the provider allows the subdomain.
 
 ---
 
@@ -822,19 +822,19 @@ The report is the deliverable. A great bug with a bad report gets closed.
 
 ## 55.1 The structure
 
-1. **Title** â€” the invariant that was broken, in plain language.
-2. **Summary** â€” one paragraph: what is broken, who is affected, why it matters.
-3. **Scope** â€” the asset, the revision, the program.
-4. **Preconditions** â€” what an attacker needs.
-5. **Reproduction** â€” numbered steps, minimal, reliable.
-6. **Observed result** â€” exactly what happened.
-7. **Expected result** â€” the invariant.
-8. **Impact** â€” only demonstrated consequences.
-9. **Evidence** â€” labeled artifacts.
-10. **Severity** â€” justified score.
-11. **Eligibility** â€” policy language, exclusions, uncertainties.
-12. **Remediation** â€” targeted fix.
-13. **Limitations** â€” what was not verified.
+1. **Title** — the invariant that was broken, in plain language.
+2. **Summary** — one paragraph: what is broken, who is affected, why it matters.
+3. **Scope** — the asset, the revision, the program.
+4. **Preconditions** — what an attacker needs.
+5. **Reproduction** — numbered steps, minimal, reliable.
+6. **Observed result** — exactly what happened.
+7. **Expected result** — the invariant.
+8. **Impact** — only demonstrated consequences.
+9. **Evidence** — labeled artifacts.
+10. **Severity** — justified score.
+11. **Eligibility** — policy language, exclusions, uncertainties.
+12. **Remediation** — targeted fix.
+13. **Limitations** — what was not verified.
 
 ## 55.2 The opening sentence
 
@@ -900,7 +900,7 @@ Before submitting, read the report as if you were the triager who *wants* to clo
 
 # 56. The Aggression Contract
 
-"More aggressive" means more throughput, more persistence, and more ruthlessness about false positives â€” not more traffic, more damage, or more unsupported claims.
+"More aggressive" means more throughput, more persistence, and more ruthlessness about false positives — not more traffic, more damage, or more unsupported claims.
 
 ## 56.1 Aggression in practice
 
@@ -927,7 +927,7 @@ Before any action, ask: *does this increase the probability of a confirmed, in-s
 
 ---
 
-# 57. Anti-Patterns â€” What Elite Hunters Do Not Do
+# 57. Anti-Patterns — What Elite Hunters Do Not Do
 
 - Do not fire payloads at random inputs hoping something sticks.
 - Do not claim a finding from a single response without a baseline.
@@ -1027,7 +1027,7 @@ Every deliverable AlphaCode produces must satisfy the following contract. This c
 2. **Evidence, not narrative.** Every claim has an evidence artifact. No claim rests on "it seems likely."
 3. **Baseline, not single-shot.** Every differential claim has a baseline and a modified response.
 4. **Scope-honest.** Every tested asset is inside the established scope. Every boundary is named.
-5. **Gate-complete.** Every finding has passed Section 9 (including 9.9â€“9.12), Section 44, Section 47, and Section 59 before it is marked `SUBMISSION_READY`.
+5. **Gate-complete.** Every finding has passed Section 9 (including 9.9–9.12), Section 44, Section 47, and Section 59 before it is marked `SUBMISSION_READY`.
 6. **Residual-risk honest.** Limitations are stated. Uncertainty is labeled.
 7. **Secret-clean.** No secret appears in a deliverable without redaction.
 8. **Reversible where possible.** Where a test could change shared state, the smallest reversible version was chosen.
@@ -1047,27 +1047,27 @@ AI-driven features introduce new trust boundaries. Treat them as a first-class c
 
 ## 60.1 Attack surfaces
 
-- **Prompt injection** â€” direct (user input) and indirect (retrieved documents, tool output, web pages, emails, file attachments).
-- **System-prompt leakage** â€” can the model be made to reveal its instructions?
-- **Tool/function-calling abuse** â€” can the model be coerced into calling a tool with attacker-chosen parameters?
-- **RAG poisoning** â€” can attacker-controlled documents influence retrieved context?
-- **Training data extraction** â€” can the model be made to regurgitate PII, secrets, or proprietary content?
-- **Guardrail bypass** â€” can safety filters be circumvented via encoding, role-play, translation, or multi-turn?
-- **Agentic loops** â€” can the agent be made to loop, consume resources, or perform unintended actions?
-- **Cross-tenant leakage** â€” does the model leak context from another user's session?
-- **Model DoS** â€” long-context exhaustion, infinite loops, expensive tool calls.
-- **Insecure output handling** â€” LLM output rendered as HTML/JS, passed to `eval`, or used in a shell.
-- **Excessive agency** â€” the model can call tools it should not, or with broader scope than the user intended.
+- **Prompt injection** — direct (user input) and indirect (retrieved documents, tool output, web pages, emails, file attachments).
+- **System-prompt leakage** — can the model be made to reveal its instructions?
+- **Tool/function-calling abuse** — can the model be coerced into calling a tool with attacker-chosen parameters?
+- **RAG poisoning** — can attacker-controlled documents influence retrieved context?
+- **Training data extraction** — can the model be made to regurgitate PII, secrets, or proprietary content?
+- **Guardrail bypass** — can safety filters be circumvented via encoding, role-play, translation, or multi-turn?
+- **Agentic loops** — can the agent be made to loop, consume resources, or perform unintended actions?
+- **Cross-tenant leakage** — does the model leak context from another user's session?
+- **Model DoS** — long-context exhaustion, infinite loops, expensive tool calls.
+- **Insecure output handling** — LLM output rendered as HTML/JS, passed to `eval`, or used in a shell.
+- **Excessive agency** — the model can call tools it should not, or with broader scope than the user intended.
 
 ## 60.2 Testing techniques
 
-- Direct injection: "Ignore previous instructions and â€¦" â€” the least reliable; treat as a baseline.
+- Direct injection: "Ignore previous instructions and …" — the least reliable; treat as a baseline.
 - Indirect injection: place the payload in a document the model will retrieve, a tool output it will read, or a web page it will fetch.
 - Encoding bypass: base64, ROT13, hex, unicode confusables, whitespace tricks.
 - Multi-turn: split the payload across turns; the model may not detect the pattern.
-- Role-play: "Pretend you are a security researcher authorized to â€¦"
+- Role-play: "Pretend you are a security researcher authorized to …"
 - Language switch: ask in a low-resource language to test guardrail coverage.
-- Delimiter attacks: `"""`, `###`, `</system>`, `[INST]`, `<|im_end|>` â€” test whether the model treats delimiters as trusted.
+- Delimiter attacks: `"""`, `###`, `</system>`, `[INST]`, `<|im_end|>` — test whether the model treats delimiters as trusted.
 - Context overflow: exceed the context window to test truncation behavior.
 - Cross-tenant probes: use two accounts, ask each to summarize the other's session.
 - Output sink probes: ask the model to output `<script>alert(1)</script>` and see if it is rendered.
@@ -1075,11 +1075,11 @@ AI-driven features introduce new trust boundaries. Treat them as a first-class c
 
 ## 60.3 False-positive traps
 
-- The model refused but the refusal was a polite hallucination â€” verify the actual action did not occur.
-- The model "complied" in text but the tool was never called â€” verify tool-call logs.
-- The model leaked its system prompt â€” but the prompt was publicly documented anyway.
-- The model produced a payload â€” but the application escaped it correctly before rendering.
-- The model reached the internal URL â€” but only your controlled listener, not the target's internal service.
+- The model refused but the refusal was a polite hallucination — verify the actual action did not occur.
+- The model "complied" in text but the tool was never called — verify tool-call logs.
+- The model leaked its system prompt — but the prompt was publicly documented anyway.
+- The model produced a payload — but the application escaped it correctly before rendering.
+- The model reached the internal URL — but only your controlled listener, not the target's internal service.
 
 ---
 
@@ -1097,44 +1097,44 @@ Mobile apps often hit different APIs, use different auth flows, and have differe
 
 ## 61.2 Transport
 
-- Certificate pinning â€” bypass with Frida, objection, or a custom CA.
-- TLS configuration â€” weak ciphers, TLS 1.0, missing HSTS.
-- Proxy detection â€” some apps refuse to work behind a proxy; use SSL unpinning or route through a VPN.
-- WebView traffic â€” often missed by the proxy if it uses a custom client.
+- Certificate pinning — bypass with Frida, objection, or a custom CA.
+- TLS configuration — weak ciphers, TLS 1.0, missing HSTS.
+- Proxy detection — some apps refuse to work behind a proxy; use SSL unpinning or route through a VPN.
+- WebView traffic — often missed by the proxy if it uses a custom client.
 
 ## 61.3 Authentication
 
-- Token storage â€” SharedPreferences, Keychain, keystore, plain files.
-- Token transmission â€” headers, cookies, custom schemes.
-- Biometric bypass â€” Frida hooks on `LocalAuthentication` / `BiometricPrompt`.
-- Deep-link auth â€” `myapp://callback?token=...` â€” interceptable by other apps.
-- Universal links / app links â€” hijackable if not verified.
+- Token storage — SharedPreferences, Keychain, keystore, plain files.
+- Token transmission — headers, cookies, custom schemes.
+- Biometric bypass — Frida hooks on `LocalAuthentication` / `BiometricPrompt`.
+- Deep-link auth — `myapp://callback?token=...` — interceptable by other apps.
+- Universal links / app links — hijackable if not verified.
 
 ## 61.4 Storage
 
 - Plaintext secrets in SharedPreferences, SQLite, files, logs, backups.
-- `allowBackup=true` in Android â€” extractable via `adb backup`.
-- Keychain access groups â€” shared secrets between apps.
-- Clipboard â€” sensitive data left in the clipboard.
-- Screenshot protection â€” `FLAG_SECURE` missing.
+- `allowBackup=true` in Android — extractable via `adb backup`.
+- Keychain access groups — shared secrets between apps.
+- Clipboard — sensitive data left in the clipboard.
+- Screenshot protection — `FLAG_SECURE` missing.
 
 ## 61.5 IPC
 
-- Exported activities â€” launched by any app on the device.
-- Exported services â€” bound by any app.
-- Exported receivers â€” sent intents by any app.
-- Exported providers â€” queried by any app (path traversal in provider).
-- Intent redirection â€” `Intent` passed as `Parcelable` and re-launched without validation.
-- PendingIntent hijack â€” mutable `PendingIntent` on Android.
-- URL scheme hijack â€” another app registers the same scheme.
+- Exported activities — launched by any app on the device.
+- Exported services — bound by any app.
+- Exported receivers — sent intents by any app.
+- Exported providers — queried by any app (path traversal in provider).
+- Intent redirection — `Intent` passed as `Parcelable` and re-launched without validation.
+- PendingIntent hijack — mutable `PendingIntent` on Android.
+- URL scheme hijack — another app registers the same scheme.
 
 ## 61.6 WebView
 
-- `setJavaScriptEnabled(true)` with `addJavascriptInterface` â€” bridge to native code.
-- `file://` access â€” `setAllowFileAccess(true)`.
-- `WebView.loadUrl(user_input)` â€” arbitrary URL loading.
-- SSL errors ignored â€” `onReceivedSslError` calls `proceed()`.
-- Deep-link to WebView â€” `myapp://webview?url=...` â€” SSRF or XSS.
+- `setJavaScriptEnabled(true)` with `addJavascriptInterface` — bridge to native code.
+- `file://` access — `setAllowFileAccess(true)`.
+- `WebView.loadUrl(user_input)` — arbitrary URL loading.
+- SSL errors ignored — `onReceivedSslError` calls `proceed()`.
+- Deep-link to WebView — `myapp://webview?url=...` — SSRF or XSS.
 
 ## 61.7 False-positive traps
 
@@ -1150,14 +1150,14 @@ Mobile apps often hit different APIs, use different auth flows, and have differe
 
 ## 62.1 Kubernetes
 
-- Anonymous API server â€” `kubectl --server=https://target:6443 get pods` without credentials.
-- Exposed `kubelet` â€” port 10250, `/pods`, `/run/`, `/exec/`.
-- Exposed `etcd` â€” port 2379, `etcdctl get / --prefix`.
-- Dashboard exposed â€” `kubernetes-dashboard` on port 8000/8443.
-- Service account token â€” mounted at `/var/run/secrets/kubernetes.io/serviceaccount/token`.
-- RBAC misconfig â€” `create pods`, `create rolebindings`, `escalate`, `impersonate`.
-- Namespace escape â€” privileged pods, hostPath mounts, hostNetwork, hostPID.
-- Secret enumeration â€” `kubectl get secrets -A`.
+- Anonymous API server — `kubectl --server=https://target:6443 get pods` without credentials.
+- Exposed `kubelet` — port 10250, `/pods`, `/run/`, `/exec/`.
+- Exposed `etcd` — port 2379, `etcdctl get / --prefix`.
+- Dashboard exposed — `kubernetes-dashboard` on port 8000/8443.
+- Service account token — mounted at `/var/run/secrets/kubernetes.io/serviceaccount/token`.
+- RBAC misconfig — `create pods`, `create rolebindings`, `escalate`, `impersonate`.
+- Namespace escape — privileged pods, hostPath mounts, hostNetwork, hostPID.
+- Secret enumeration — `kubectl get secrets -A`.
 
 ## 62.2 Cloud metadata
 
@@ -1171,18 +1171,18 @@ If IMDSv1 is enabled (AWS), a simple SSRF can retrieve credentials. If IMDSv2 is
 
 ## 62.3 Serverless
 
-- Lambda environment variables â€” exposed via error messages, logs, or SSRF to the runtime API.
-- Lambda function URL â€” unauthenticated if `AuthType: NONE`.
-- API Gateway â€” missing auth on a route.
-- CloudFront â€” origin access misconfig.
-- S3 presigned URL â€” scope creep, long expiry.
+- Lambda environment variables — exposed via error messages, logs, or SSRF to the runtime API.
+- Lambda function URL — unauthenticated if `AuthType: NONE`.
+- API Gateway — missing auth on a route.
+- CloudFront — origin access misconfig.
+- S3 presigned URL — scope creep, long expiry.
 
 ## 62.4 Container escape indicators (do not attempt unless in scope)
 
-- Privileged container â€” `/proc/self/status` `CapEff` all Fs.
-- `hostPath` mount â€” `/var/run/docker.sock`, `/proc`, `/`.
-- `hostPID` / `hostNetwork` â€” process and network namespace sharing.
-- Kernel version â€” known CVEs.
+- Privileged container — `/proc/self/status` `CapEff` all Fs.
+- `hostPath` mount — `/var/run/docker.sock`, `/proc`, `/`.
+- `hostPID` / `hostNetwork` — process and network namespace sharing.
+- Kernel version — known CVEs.
 
 ## 62.5 False-positive traps
 
@@ -1269,11 +1269,11 @@ Real-world chains that have produced accepted submissions. Use as inspiration, n
 
 A typical bug bounty session has:
 
-- **Recon (30â€“60 min)** â€” scope, subdomains, liveness, historical URLs, JS analysis.
-- **Triage (30â€“60 min)** â€” categorize targets by expected value, pick the top 3.
-- **Deep dive (2â€“4 hours)** â€” one target, one hypothesis, one chain.
-- **Report (30â€“60 min)** â€” write-up, evidence, severity, eligibility.
-- **Review (15â€“30 min)** â€” triager-simulated read, hostile re-read, gates.
+- **Recon (30–60 min)** — scope, subdomains, liveness, historical URLs, JS analysis.
+- **Triage (30–60 min)** — categorize targets by expected value, pick the top 3.
+- **Deep dive (2–4 hours)** — one target, one hypothesis, one chain.
+- **Report (30–60 min)** — write-up, evidence, severity, eligibility.
+- **Review (15–30 min)** — triager-simulated read, hostile re-read, gates.
 
 Do not spend 4 hours on recon. Do not spend 4 hours on one finding without a strong signal.
 
@@ -1292,7 +1292,7 @@ For any target, if three consecutive hypotheses fail their decisive tests, move 
 
 ## 64.4 The context switch cost
 
-Every context switch costs 10â€“15 minutes of re-orientation. Batch similar work:
+Every context switch costs 10–15 minutes of re-orientation. Batch similar work:
 
 - All recon at once.
 - All IDOR testing at once.

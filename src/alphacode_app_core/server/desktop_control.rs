@@ -53,7 +53,19 @@ fn desktop_model_choices(
             } else {
                 providers.into_iter().collect::<Vec<_>>().join(" · ")
             };
-            json!({"id": model, "provider": provider})
+            let mut seen = HashSet::new();
+            let routes: Vec<_> = catalog
+                .model_routes
+                .iter()
+                .filter(|route| {
+                    route.available
+                        && route.model == model
+                        && !matches!(route.api_method.as_str(), "" | "current" | "unknown")
+                        && seen.insert((route.provider.as_str(), route.api_method.as_str()))
+                })
+                .map(|route| json!({"provider": route.provider, "method": route.api_method}))
+                .collect();
+            json!({"id": model, "provider": provider, "routes": routes})
         })
         .collect()
 }
@@ -154,9 +166,25 @@ pub(super) async fn execute(
         let (swarm_id, swarm) = {
             let members = members.read().await;
             let swarm_id = members.get(id).and_then(|member| member.swarm_id.clone());
-            let mut rows: Vec<_> = members.values()
-                .filter(|member| member.session_id == id || swarm_id.as_ref().is_some_and(|swarm| member.swarm_id.as_ref() == Some(swarm)))
-                .map(|member| json!({"session_id": member.session_id, "name": member.friendly_name.as_deref().unwrap_or(&member.session_id), "status": member.status, "role": member.role, "detail": member.detail}))
+            let mut rows: Vec<_> = members
+                .values()
+                .filter(|member| {
+                    member.session_id == id
+                        || member.report_back_to_session_id.as_deref() == Some(id)
+                        || swarm_id
+                            .as_ref()
+                            .is_some_and(|swarm| member.swarm_id.as_ref() == Some(swarm))
+                })
+                .map(|member| {
+                    json!({
+                        "session_id": member.session_id,
+                        "name": member.friendly_name.as_deref().unwrap_or(&member.session_id),
+                        "status": member.status,
+                        "role": member.role,
+                        "detail": member.detail,
+                        "brief": member.task_label,
+                    })
+                })
                 .collect();
             rows.sort_by(|a, b| a["session_id"].as_str().cmp(&b["session_id"].as_str()));
             rows.truncate(200);
@@ -266,8 +294,8 @@ pub(super) async fn execute(
             }
             Ok(json!({"cancelled": true}))
         }
-        "history" | "state" | "refresh_auth" | "model" | "effort" | "rename" | "save"
-        | "unsave" | "tools" => {
+        "history" | "state" | "refresh_auth" | "model" | "model_route" | "effort" | "rename"
+        | "save" | "unsave" | "tools" => {
             let mut agent = agent
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Chat is working; try again when it is ready"))?;
@@ -301,6 +329,25 @@ pub(super) async fn execute(
                         .filter(|value| !value.trim().is_empty() && value.len() <= 256)
                         .context("Choose a model")?;
                     agent.set_model(model)?;
+                    Ok(json!({"model": agent.provider_model(), "provider": agent.provider_name()}))
+                }
+                "model_route" => {
+                    let (model, provider, method): (String, String, String) =
+                        serde_json::from_str(value.context("Choose a model route")?)?;
+                    let catalog = agent.model_catalog_snapshot();
+                    let route = catalog
+                        .model_routes
+                        .iter()
+                        .find(|route| {
+                            route.available
+                                && route.model == model
+                                && route.provider == provider
+                                && route.api_method == method
+                        })
+                        .context("This model route is no longer available")?;
+                    agent.set_route_selection(
+                        &crate::alphacode_provider_core::RouteSelection::from_model_route(route),
+                    )?;
                     Ok(json!({"model": agent.provider_model(), "provider": agent.provider_name()}))
                 }
                 "effort" => {
@@ -370,10 +417,15 @@ mod tests {
 
     #[test]
     fn desktop_models_require_an_available_route_without_hiding_shared_models() {
-        let route = |model: &str, available| ModelRoute {
+        let route = |model: &str, provider: &str, available| ModelRoute {
             model: model.into(),
-            provider: "test".into(),
-            api_method: "test".into(),
+            provider: provider.into(),
+            api_method: if provider == "test" {
+                "openai-api"
+            } else {
+                "openai-oauth"
+            }
+            .into(),
             available,
             detail: String::new(),
             cheapness: None,
@@ -393,16 +445,25 @@ mod tests {
             .map(str::to_string)
             .collect(),
             vec![
-                route("logged-out-model", false),
-                route("shared", false),
-                route("shared", true),
-                route("local-model", true),
+                route("logged-out-model", "test", false),
+                route("shared", "unavailable", false),
+                route("shared", "test", true),
+                route("shared", "alternate", true),
+                route("shared", "test", true),
+                route("local-model", "test", true),
             ],
         );
         let choices = desktop_model_choices(&catalog);
         assert_eq!(choices.len(), 2);
         assert_eq!(choices[0]["id"], "shared");
-        assert_eq!(choices[0]["provider"], "test");
+        assert_eq!(choices[0]["provider"], "alternate · test");
+        assert_eq!(
+            choices[0]["routes"],
+            serde_json::json!([
+                {"provider": "test", "method": "openai-api"},
+                {"provider": "alternate", "method": "openai-oauth"}
+            ])
+        );
         assert_eq!(desktop_model_options(catalog), ["shared", "local-model"]);
     }
 

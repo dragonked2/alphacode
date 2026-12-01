@@ -17,6 +17,12 @@ pub const TOOL_MARKER_CLOSE: &str = "END_ALPHACODE_TOOL";
 ///
 /// Carries the system prompt, the tool contract, the conversation so far, and
 /// any tool results Alphacode produced for an earlier request.
+///
+/// This is the **first** turn of a remote side chat. Later turns use
+/// [`build_followup_prompt`]: Muse keeps its own conversation state, so
+/// re-sending the system prompt and the whole transcript every turn would
+/// duplicate the persona and the tool contract, and would eventually overflow
+/// the gateway's single Noise message limit.
 pub fn build_prompt(messages: &[Message], tools: &[ToolDefinition], system: &str) -> String {
     let mut prompt = String::new();
     if !system.trim().is_empty() {
@@ -53,6 +59,36 @@ pub fn build_prompt(messages: &[Message], tools: &[ToolDefinition], system: &str
         prompt.push_str("\n\n");
     }
 
+    prompt.push_str(&render_turn(messages));
+    prompt.trim().to_string()
+}
+
+/// Messages that arrived after the last assistant turn.
+///
+/// Muse already knows everything up to and including its own previous reply, so
+/// a follow-up turn only needs the new user text and any tool results Alphacode
+/// produced since then.
+pub fn messages_since_last_assistant(messages: &[Message]) -> &[Message] {
+    match messages
+        .iter()
+        .rposition(|message| message.role == Role::Assistant)
+    {
+        Some(index) => &messages[index + 1..],
+        None => messages,
+    }
+}
+
+/// Build a follow-up turn for an existing side chat: new content only, with no
+/// system prompt and no tool contract (the chat already has both).
+pub fn build_followup_prompt(messages: &[Message]) -> String {
+    render_turn(messages_since_last_assistant(messages))
+        .trim()
+        .to_string()
+}
+
+/// Render conversation turns as labelled prose.
+fn render_turn(messages: &[Message]) -> String {
+    let mut prompt = String::new();
     for message in messages {
         let label = match message.role {
             Role::User => "User",
@@ -82,7 +118,7 @@ pub fn build_prompt(messages: &[Message], tools: &[ToolDefinition], system: &str
             }
         }
     }
-    prompt.trim().to_string()
+    prompt
 }
 
 /// Extract a structured tool request from a Muse reply, if it made one.
@@ -145,6 +181,80 @@ mod tests {
         let prompt = build_prompt(&[user_message("hi")], &[], "");
         assert!(!prompt.contains(TOOL_MARKER_OPEN));
         assert_eq!(prompt, "User: hi");
+    }
+
+    fn assistant_message(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    fn tool_result_message(content: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "muse-1".to_string(),
+                content: content.to_string(),
+                is_error: Some(false),
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn followup_prompt_omits_system_prompt_and_history() {
+        // Regression: every turn re-sent the entire system prompt and the whole
+        // transcript, duplicating the persona in the Muse chat and overflowing
+        // the single Noise message limit.
+        let tools = vec![ToolDefinition {
+            name: "bash".to_string(),
+            description: "Run a shell command".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }];
+        let history = vec![
+            user_message("first question"),
+            assistant_message("first answer"),
+            user_message("second question"),
+        ];
+        let prompt = build_followup_prompt(&history);
+        assert_eq!(prompt, "User: second question");
+        assert!(!prompt.contains(TOOL_MARKER_OPEN));
+        assert!(!prompt.contains("bash"));
+        // A first turn, by contrast, still carries the contract.
+        let first = build_prompt(&history, &tools, "Be brief.");
+        assert!(first.contains("Be brief."));
+        assert!(first.contains(TOOL_MARKER_OPEN));
+    }
+
+    #[test]
+    fn followup_prompt_keeps_tool_results_for_the_current_turn() {
+        let history = vec![
+            user_message("list files"),
+            assistant_message("running it"),
+            tool_result_message("a.txt\nb.txt"),
+        ];
+        let prompt = build_followup_prompt(&history);
+        assert!(prompt.contains("Tool succeeded: a.txt"));
+        assert!(!prompt.contains("User: list files"));
+    }
+
+    #[test]
+    fn messages_since_last_assistant_falls_back_to_all_when_no_assistant_turn() {
+        let history = vec![user_message("only"), user_message("turn")];
+        assert_eq!(messages_since_last_assistant(&history).len(), 2);
+    }
+
+    #[test]
+    fn followup_prompt_is_empty_when_nothing_new_arrived() {
+        let history = vec![user_message("q"), assistant_message("a")];
+        assert!(build_followup_prompt(&history).is_empty());
     }
 
     #[test]

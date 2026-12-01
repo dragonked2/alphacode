@@ -904,13 +904,12 @@ impl WebFetchTool {
 
             let response = if attempt == 0 {
                 // First attempt uses the standard retry policy (handles transient HTTP errors).
-                crate::alphacode_provider_core::retry::send_with_retry(
+                crate::alphacode_provider_core::retry::send_webfetch_with_retry(
                     &client,
                     request,
                     &crate::alphacode_provider_core::retry::policy_with_tui_toast(
                         crate::alphacode_provider_core::retry::RetryPolicy::for_http_tools(),
                     ),
-                    "webfetch",
                 )
                 .await
             } else {
@@ -919,15 +918,24 @@ impl WebFetchTool {
                 client.execute(request).await.map_err(|e| e.into())
             };
 
-            let response = match response {
-                Ok(r) => r,
-                Err(e) => {
-                    // Changing User-Agent cannot repair a failed TLS handshake,
-                    // DNS lookup, or proxy connection. The transport retry
-                    // policy above already handled eligible transient errors.
-                    return Err(transport_error(e));
-                }
-            };
+            let response =
+                match response {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let status = e.downcast_ref::<reqwest::StatusCode>().copied().or_else(|| {
+                        e.downcast_ref::<crate::alphacode_provider_core::retry::RetryExhausted>()
+                            .and_then(|error| error.last_status)
+                            .and_then(|status| reqwest::StatusCode::from_u16(status).ok())
+                    });
+                        if let Some(status) = status {
+                            return Err(e.context(format!("webfetch received HTTP {status}")));
+                        }
+                        // Changing User-Agent cannot repair a failed TLS handshake,
+                        // DNS lookup, or proxy connection. The transport retry
+                        // policy above already handled eligible transient errors.
+                        return Err(transport_error(e));
+                    }
+                };
 
             let status = response.status();
             if is_redirect_status(status)
@@ -941,18 +949,7 @@ impl WebFetchTool {
             }
 
             if !status.is_success() {
-                // Smart 404: don't waste UA retries on a missing page, and tell
-                // the agent to discover the URL instead of guessing variants.
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    return Err(anyhow::anyhow!(
-                        "HTTP error: 404 Not Found for {url}. URL does not exist — do NOT retry with \
-                         different User-Agents or guess similar deep URLs (e.g. /uniswap/ vs \
-                         /uniswap-v3/). Use websearch to discover the correct URL, try the site \
-                         index, or check trailing-slash variant once."
-                    ));
-                }
-                last_err = Some(anyhow::anyhow!("HTTP error: {} for {url}", status));
-                continue;
+                return Err(anyhow::anyhow!("webfetch received HTTP {status} for {url}"));
             }
 
             let headers = response.headers().clone();

@@ -2,6 +2,8 @@
 // Connects directly to the real AlphaCode backend engine via WebSocket JSON-line protocol.
 // Zero mock data: live streaming responses, live tools execution, live sessions, live models.
 
+export type PromptImage = [mime: string, data: string];
+
 export interface ChatMessage {
   id: string;
   sessionId?: string;
@@ -13,6 +15,7 @@ export interface ChatMessage {
   toolCalls?: ToolCall[];
   images?: string[];
   isStreaming?: boolean;
+  completed?: boolean;
 }
 
 export interface ToolCall {
@@ -82,12 +85,24 @@ export interface InputRequest {
   is_password?: boolean;
 }
 
+export interface ModelRouteOption {
+  provider: string;
+  method: string;
+}
+
+export interface ModelOption {
+  id: string;
+  name?: string;
+  provider?: string;
+  routes?: ModelRouteOption[];
+}
+
 export interface ModelInfo {
   model: string;
   provider: string;
   effort: string;
   models: string[];
-  modelOptions?: Array<{ id: string; name?: string; provider?: string }>;
+  modelOptions?: ModelOption[];
   catalogAvailable?: boolean;
 }
 
@@ -338,8 +353,16 @@ export interface ScheduleResult {
   ok: boolean;
   op?: string;
   enabled?: boolean;
-  state?: string;
-  items: Array<Record<string, unknown>>;
+  status?: string;
+  items: ScheduledJob[];
+}
+
+export interface ScheduledJob {
+  id: string;
+  task_description?: string;
+  scheduled_for?: string;
+  repeat_every_minutes?: number;
+  paused?: boolean;
 }
 
 export interface GuiStatePayload {
@@ -541,9 +564,9 @@ class BridgeService {
           clearTimeout(this.reconnectTimer);
           this.reconnectTimer = null;
         }
+        this.pollStatus();
         this.fetchStoredSessions();
         this.fetchProviders();
-        this.pollStatus();
         this.fetchCapabilities();
         this.scheduleNextPoll();
       };
@@ -708,6 +731,7 @@ class BridgeService {
     this.minValidStatusSeq = this.statusSeq;
     this.resetWorkflow();
     if (requested) this.pollStatus();
+    this.scheduleNextPoll();
   }
 
   private pollStatus() {
@@ -774,6 +798,14 @@ class BridgeService {
         this.failStreamingTurn(String(data.error || 'The prompt could not be sent.'));
         this.submittedPromptId = undefined;
       }
+      return;
+    }
+
+    if (data.action === 'model_catalog') {
+      if (typeof data.status_request_id !== 'string'
+        || data.status_request_id !== this.activeStatusRequest?.id
+        || this.statusSeq <= this.minValidStatusSeq) return;
+      this.applyBroadcastFields(data);
       return;
     }
 
@@ -867,7 +899,7 @@ class BridgeService {
   }
 
   private applyBroadcastFields(data: Record<string, unknown>) {
-    if (data.action === 'capabilities' &&
+    if ((data.action === 'capabilities' || data.action === 'model_catalog' || data.action === 'model' || data.action === 'effort') &&
         typeof data.selected_session_id === 'string' &&
         data.selected_session_id !== this.activeSessionId &&
         !(data.selected_session_id === '__companion__' && this.activeSessionId === this.currentOwnedSessionId)) {
@@ -878,7 +910,7 @@ class BridgeService {
     const currentOwnedTurn = ownedSelected && this.acceptOwnedTurnSnapshot(data);
 
     // Model info
-    if (data.model || data.models) {
+    if ('model' in data || 'effort' in data || Array.isArray(data.models)) {
       this.modelInfo = {
         model: typeof data.model === 'string' ? data.model : this.modelInfo.model,
         provider: typeof data.provider === 'string' ? data.provider : this.modelInfo.provider,
@@ -888,7 +920,7 @@ class BridgeService {
         effort: String(data.effort || this.modelInfo.effort),
         models: Array.isArray(data.models) ? (data.models as string[]) : this.modelInfo.models,
         modelOptions: Array.isArray(data.model_options)
-          ? (data.model_options as Array<{ id: string; name?: string; provider?: string }>)
+          ? (data.model_options as ModelOption[])
           : this.modelInfo.modelOptions,
       };
       const snapshot = JSON.stringify(this.modelInfo);
@@ -1247,6 +1279,7 @@ class BridgeService {
         ? activeBackendSession.detail.trim()
         : '';
     const turnError = !effectiveBusy ? ownedError || sessionDetailError : '';
+    const completed = isOwnedActive && !effectiveBusy && data.owned_completed === true;
 
     let displayContent = assistantText;
     if (turnError) {
@@ -1290,6 +1323,7 @@ class BridgeService {
       toolCalls,
       images,
       effectiveBusy,
+      completed,
     });
 
     if (
@@ -1323,19 +1357,20 @@ class BridgeService {
       toolCalls,
       images: images.length > 0 ? images : undefined,
       isStreaming: effectiveBusy,
+      completed,
     };
 
     this.messageHandlers.forEach(h => h(assistantMsg));
   }
 
-  sendMessage(content: string, model: string, effort: string): ChatMessage {
+  sendMessage(content: string, model: string, effort: string, images?: PromptImage[]): ChatMessage {
     const targetSessionId = this.activeSessionId || '__companion__';
     const trimmed = content.trim();
     const modelCmdMatch = trimmed.match(/^\/model(?:\s+(.+))?$/i);
     if (modelCmdMatch) {
       const requested = modelCmdMatch[1]?.trim();
       if (requested) {
-        this.switchModel(requested);
+        void this.switchModel(requested).catch(error => console.warn(error));
       }
       return {
         id: crypto.randomUUID(),
@@ -1352,6 +1387,7 @@ class BridgeService {
       role: 'user',
       content,
       timestamp: Date.now(),
+      images: images?.map(([mime, data]) => `data:${mime};base64,${data}`),
     };
 
     this.messageHandlers.forEach(h => h(userMsg));
@@ -1385,7 +1421,7 @@ class BridgeService {
       if (chosenEffort && chosenEffort !== 'auto' && chosenEffort !== currentEffort) {
         this.ws.send(JSON.stringify({ action: 'effort', session_id: targetSessionId, effort: chosenEffort }));
       }
-      this.ws.send(JSON.stringify({ action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content }));
+      this.ws.send(JSON.stringify({ action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content, images }));
       if (!this.liveUpdatesSupported) this.scheduleNextPoll(60);
     } else {
       this.failStreamingTurn('AlphaCode is disconnected. Wait for it to reconnect before retrying.');
@@ -1407,18 +1443,23 @@ class BridgeService {
     void this.cancelTurn(sessionId).catch(error => console.warn('Unable to stop response:', error.message));
   }
 
-  switchModel(model: string, sessionId?: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ action: 'model', session_id: sessionId || this.activeSessionId, model }));
-      this.pollStatus();
-    }
+  switchModel(model: string, sessionId = this.activeSessionId, route?: ModelRouteOption) {
+    return this.changeModelSettings({
+      action: 'model', session_id: sessionId, model,
+      value: route ? [route.provider, route.method] : undefined,
+    });
   }
 
-  switchEffort(effort: string, sessionId?: string) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ action: 'effort', session_id: sessionId || this.activeSessionId, effort }));
-      this.pollStatus();
-    }
+  switchEffort(effort: string, sessionId = this.activeSessionId) {
+    return this.changeModelSettings({ action: 'effort', session_id: sessionId, effort });
+  }
+
+  private async changeModelSettings(payload: Record<string, unknown>) {
+    const result = await this.request(payload);
+    // Refresh the catalog after a route change, superseding earlier polls.
+    this.minValidStatusSeq = this.statusSeq;
+    this.pollStatus();
+    return result;
   }
 
   async newChat(workingDir?: string) {
@@ -1687,6 +1728,21 @@ class BridgeService {
     throw new Error('The folder picker did not return a path.');
   }
 
+  async previewMedia(path: string, workingDir: string): Promise<Blob> {
+    const result = await this.request<{ mime: string; data: string }>({
+      action: 'preview_media',
+      path: path.replace(/\\/g, '/'),
+      working_dir: workingDir,
+      session_id: this.activeSessionId,
+    });
+    const binary = atob(result.data);
+    const bytes = new Uint8Array(binary.length);
+    for (let offset = 0; offset < bytes.length; offset++) {
+      bytes[offset] = binary.charCodeAt(offset);
+    }
+    return new Blob([bytes], { type: result.mime });
+  }
+
   async readFile(path: string, workingDir = this.activeWorkingDir): Promise<string> {
     const res = await this.request<{ content?: string }>({
       action: 'read_file',
@@ -1873,7 +1929,7 @@ class BridgeService {
   }
 
   async deleteMemory(id: string, scope: 'project' | 'global' = 'project'): Promise<void> {
-    await this.request({
+    const result = await this.request({
       action: 'memory',
       op: 'delete',
       scope,
@@ -1881,6 +1937,7 @@ class BridgeService {
       working_dir: this.activeWorkingDir || undefined,
       session_id: this.activeSessionId,
     });
+    if (result.deleted === false) throw new Error('This memory no longer exists. Refresh the list.');
   }
 
   async configGet(): Promise<ConfigPayload> {
@@ -1937,11 +1994,32 @@ class BridgeService {
   }
 
   async scheduleAction(op: 'list' | 'cancel' | 'pause' | 'resume' = 'list', id?: string): Promise<ScheduleResult> {
-    return this.request<ScheduleResult & Record<string, unknown>>({
+    const result = await this.request<ScheduleResult & Record<string, unknown>>({
       action: 'schedule',
       op,
       id,
     });
+    if (op === 'list' && !Array.isArray(result.items)) {
+      throw new Error('The scheduler returned an invalid job list.');
+    }
+    if (result.removed === false || result.updated === false) {
+      throw new Error('This scheduled job no longer exists. Refresh the list.');
+    }
+    // AmbientState wraps a serde enum. Unit variants are strings and
+    // variants with fields are encoded as single-key objects.
+    const state = result.state;
+    const status = state && typeof state === 'object' && 'status' in state ? state.status : state;
+    return {
+      ...result,
+      status: typeof status === 'string'
+        ? status
+        : status && typeof status === 'object' && !Array.isArray(status)
+          ? Object.keys(status)[0]
+          : undefined,
+      items: Array.isArray(result.items)
+        ? result.items.filter(job => job && typeof job.id === 'string' && job.id.trim())
+        : [],
+    };
   }
 
   listAccounts(): Promise<AccountListResult> {
