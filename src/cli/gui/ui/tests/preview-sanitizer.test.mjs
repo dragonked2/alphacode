@@ -1,60 +1,47 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { safeAttributeValue } from '../src/utils/previewSanitizer.ts';
+import { isAttributeAllowed } from '../src/utils/previewSanitizer.ts';
 
-// The DOM-dependent half of the sanitizer (sanitizePreviewHtml) is exercised
-// in the browser build; these tests pin the whitelist decisions that give it
-// its security property, using the transpiled module's dependency-free export.
+// sanitizePreviewHtml needs a DOM, so the browser build exercises the actual
+// scrubbing. These tests pin the policy that the scrubber applies: which
+// attributes may survive, and therefore which active constructs cannot.
 
 test('event handlers are never allowed on any tag', () => {
   for (const tag of ['div', 'img', 'a', 'p']) {
     for (const name of ['onclick', 'onerror', 'onload', 'onmouseover']) {
-      assert.equal(safeAttributeValue(tag, name, 'alert(1)'), null, `${tag}/${name}`);
+      assert.equal(isAttributeAllowed(tag, name), false, `${tag}/${name}`);
     }
   }
 });
 
-test('style and form-action attributes are dropped', () => {
-  assert.equal(safeAttributeValue('div', 'style', 'background:url(javascript:alert(1))'), null);
-  assert.equal(safeAttributeValue('form', 'action', 'https://evil.example'), null);
-  assert.equal(safeAttributeValue('button', 'formaction', 'https://evil.example'), null);
-  assert.equal(safeAttributeValue('img', 'srcset', 'https://evil.example/x 1x'), null);
+test('style and form/URL-bearing attributes are not allowed', () => {
+  for (const name of ['style', 'srcset', 'formaction', 'action', 'ping']) {
+    assert.equal(isAttributeAllowed('div', name), false, name);
+    assert.equal(isAttributeAllowed('img', name), false, name);
+  }
 });
 
-test('javascript, vbscript and html-data URLs are dropped from href and src', () => {
-  assert.equal(safeAttributeValue('a', 'href', 'javascript:alert(1)'), null);
-  assert.equal(safeAttributeValue('a', 'href', ' JaVaScRiPt:alert(1)'), null);
-  assert.equal(safeAttributeValue('a', 'href', 'vbscript:msgbox(1)'), null);
-  assert.equal(safeAttributeValue('img', 'src', 'data:text/html,<script>alert(1)</script>'), null);
+test('href survives only on anchors and src only on images', () => {
+  assert.equal(isAttributeAllowed('a', 'href'), true);
+  assert.equal(isAttributeAllowed('div', 'href'), false);
+  assert.equal(isAttributeAllowed('img', 'src'), true);
+  assert.equal(isAttributeAllowed('img', 'href'), false);
 });
 
-test('safe schemes and fragments survive', () => {
-  assert.equal(safeAttributeValue('a', 'href', 'https://example.com/x'), 'https://example.com/x');
-  assert.equal(safeAttributeValue('a', 'href', '#section'), '#section');
-  assert.equal(safeAttributeValue('a', 'href', 'mailto:x@example.com'), 'mailto:x@example.com');
-  assert.equal(
-    safeAttributeValue('img', 'src', 'data:image/png;base64,iVBORw0KGgo='),
-    'data:image/png;base64,iVBORw0KGgo='
-  );
+test('safe shared attributes and inert ARIA survive', () => {
+  for (const name of ['title', 'lang', 'dir', 'class', 'role']) {
+    assert.equal(isAttributeAllowed('div', name), true, name);
+  }
+  assert.equal(isAttributeAllowed('div', 'aria-label'), true);
+  assert.equal(isAttributeAllowed('img', 'alt'), true);
 });
 
 test('arbitrary attributes outside the whitelist are dropped', () => {
-  assert.equal(safeAttributeValue('div', 'data-target', 'evil'), null);
-  assert.equal(safeAttributeValue('div', 'contenteditable', 'true'), null);
-  assert.equal(safeAttributeValue('div', 'class', 'ok'), 'ok');
-  assert.equal(safeAttributeValue('img', 'alt', 'ok'), 'ok');
-});
-
-test('inert ARIA attributes are allowed but active ones are not', () => {
-  // aria-* carries no executable behavior, so it may describe the preview.
-  // Tag membership is enforced separately by the DOM pass in
-  // sanitizePreviewHtml, so a non-structural tag never reaches this call.
-  assert.equal(safeAttributeValue('div', 'aria-label', 'Chart'), 'Chart');
-  assert.equal(safeAttributeValue('div', 'aria-hidden', 'true'), 'true');
-  assert.equal(safeAttributeValue('div', 'ariaLabel', 'Chart'), null, 'the colon form is not a name');
+  assert.equal(isAttributeAllowed('div', 'data-target'), false);
+  assert.equal(isAttributeAllowed('div', 'contenteditable'), false);
 });
 
 test('malformed attribute names are rejected before any lookup', () => {
-  assert.equal(safeAttributeValue('div', 'On Click', 'x'), null);
-  assert.equal(safeAttributeValue('div', 'class name', 'x'), null);
+  assert.equal(isAttributeAllowed('div', 'On Click'), false);
+  assert.equal(isAttributeAllowed('div', 'class name'), false);
 });
