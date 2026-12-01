@@ -687,6 +687,18 @@ impl Agent {
         if tail.iter().any(|line| is_unchecked_task_item(line)) {
             return true;
         }
+        // The reply ends on a section heading that names work it did not do
+        // ("## Next steps" followed by ordinary list items). This is the shape
+        // that ended live turns at a checkpoint: it has no announcement
+        // punctuation and no task-list syntax, only a deferral heading, so
+        // every rule above declined. A heading is a whole line of markdown
+        // structure, so this fires in any language that uses the heading.
+        if tail
+            .iter()
+            .any(|line| crate::todo::line_is_deferral_heading(line))
+        {
+            return true;
+        }
         // Open work by the session's own accounting, and the turn ends on a
         // lone short statement line instead of a tool call: a stall,
         // whatever language the statement is written in.

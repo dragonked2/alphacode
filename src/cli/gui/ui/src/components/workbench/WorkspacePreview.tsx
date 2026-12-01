@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Download, RotateCcw } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge } from '../../services/bridge';
+import { sanitizePreviewHtml } from '../../utils/previewSanitizer';
 
 export function isMediaFile(path: string) {
   return /\.(png|jpe?g|gif|webp|avif|mp4|m4v|webm|ogv|pdf)$/i.test(path);
@@ -13,15 +14,16 @@ export function isHtmlFile(path: string) {
 
 export function HtmlPreview({ source, title }: { source: string; title: string }) {
   const documentSource = useMemo(() => {
-    const template = document.createElement('template');
-    template.innerHTML = source;
-    template.content.querySelectorAll('meta, base, script, noscript, template, iframe, frame, object, embed, link, svg, math')
-      .forEach(element => element.remove());
-    template.content.querySelectorAll('a, area').forEach(element => element.removeAttribute('href'));
+    // `sanitizePreviewHtml` reduces the untrusted file to an explicit tag and
+    // attribute whitelist (no scripts, no event handlers, no javascript: URLs)
+    // and returns escaped text, so no input markup is ever re-parsed here.
+    // The frame is still sandboxed with an opaque origin and a strict CSP;
+    // this is defence in depth for a future CSP regression.
+    const body = sanitizePreviewHtml(source);
 
     // The frame has an opaque origin. Its static preview can use inline styles
     // and embedded images, with no network requests, scripts, or navigation.
-    return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">${template.innerHTML}`;
+    return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">${body}`;
   }, [source]);
 
   return <iframe title={title} sandbox="" srcDoc={documentSource} className="min-h-80 w-full flex-1 bg-white" />;
