@@ -408,7 +408,13 @@ fn load_disk_cache_entry_from_path(path: PathBuf) -> Option<DiskCache> {
         .ok()
         .and_then(|content| serde_json::from_str::<DiskCache>(&content).ok());
 
-    if let Ok(mut memo) = DISK_CACHE_MEMO.lock() {
+    // Memoize only when the file did not change while it was being read.
+    // The stat above was taken before the read; pinning this result to it
+    // anyway could memoize a torn or already-superseded read as the cache's
+    // current state.
+    if disk_cache_modified_at(&path) == modified_at
+        && let Ok(mut memo) = DISK_CACHE_MEMO.lock()
+    {
         memo.insert(
             path,
             DiskCacheMemoEntry {
@@ -533,6 +539,21 @@ pub fn save_disk_cache_with_source_for_namespace(
     );
 }
 
+/// Replace a cache file atomically: write the new content to a unique
+/// sibling temp file, then rename it over the target. A concurrent reader
+/// therefore sees either the whole previous cache or the whole new one —
+/// never the torn, half-written file a truncating `fs::write` exposes,
+/// whose JSON fails to parse and was then treated (and memoized) as
+/// "no cache on disk".
+fn write_cache_file_atomically(path: &PathBuf, content: &str) {
+    static WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+    if std::fs::write(&tmp, content).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 fn save_disk_cache_with_source_to_path(
     path: PathBuf,
     models: &[ModelInfo],
@@ -554,7 +575,7 @@ fn save_disk_cache_with_source_to_path(
     };
 
     if let Ok(content) = serde_json::to_string(&cache) {
-        let _ = std::fs::write(&path, content);
+        write_cache_file_atomically(&path, &content);
     }
 
     if let Ok(mut memo) = DISK_CACHE_MEMO.lock() {
@@ -578,29 +599,37 @@ fn endpoints_cache_path(model: &str) -> PathBuf {
         .join(format!("{}_endpoints_{}.json", namespace, safe_name))
 }
 
-pub fn load_endpoints_disk_cache_public(model: &str) -> Option<(Vec<EndpointInfo>, u64)> {
-    let path = endpoints_cache_path(model);
-    let modified_at = disk_cache_modified_at(&path);
-    let cache = if let Ok(memo) = ENDPOINTS_DISK_CACHE_MEMO.lock()
-        && let Some(entry) = memo.get(&path)
+/// Load an endpoints cache file through the shared memo, with the same
+/// changed-during-read guard as the model catalog loader: a result is
+/// memoized only when the file's mtime is unchanged after the read.
+fn load_endpoints_cache_entry(path: &PathBuf) -> Option<EndpointsDiskCache> {
+    let modified_at = disk_cache_modified_at(path);
+    if let Ok(memo) = ENDPOINTS_DISK_CACHE_MEMO.lock()
+        && let Some(entry) = memo.get(path)
         && entry.modified_at == modified_at
     {
-        entry.cache.clone()?
-    } else {
-        let loaded = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|content| serde_json::from_str::<EndpointsDiskCache>(&content).ok());
-        if let Ok(mut memo) = ENDPOINTS_DISK_CACHE_MEMO.lock() {
-            memo.insert(
-                path.clone(),
-                EndpointsDiskCacheMemoEntry {
-                    modified_at,
-                    cache: loaded.clone(),
-                },
-            );
-        }
-        loaded?
-    };
+        return entry.cache.clone();
+    }
+    let loaded = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| serde_json::from_str::<EndpointsDiskCache>(&content).ok());
+    if disk_cache_modified_at(path) == modified_at
+        && let Ok(mut memo) = ENDPOINTS_DISK_CACHE_MEMO.lock()
+    {
+        memo.insert(
+            path.clone(),
+            EndpointsDiskCacheMemoEntry {
+                modified_at,
+                cache: loaded.clone(),
+            },
+        );
+    }
+    loaded
+}
+
+pub fn load_endpoints_disk_cache_public(model: &str) -> Option<(Vec<EndpointInfo>, u64)> {
+    let path = endpoints_cache_path(model);
+    let cache = load_endpoints_cache_entry(&path)?;
     if cache.endpoints.is_empty() {
         return None;
     }
@@ -614,27 +643,7 @@ pub fn load_endpoints_disk_cache_public(model: &str) -> Option<(Vec<EndpointInfo
 
 pub fn load_endpoints_disk_cache(model: &str) -> Option<Vec<EndpointInfo>> {
     let path = endpoints_cache_path(model);
-    let modified_at = disk_cache_modified_at(&path);
-    let cache = if let Ok(memo) = ENDPOINTS_DISK_CACHE_MEMO.lock()
-        && let Some(entry) = memo.get(&path)
-        && entry.modified_at == modified_at
-    {
-        entry.cache.clone()?
-    } else {
-        let loaded = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|content| serde_json::from_str::<EndpointsDiskCache>(&content).ok());
-        if let Ok(mut memo) = ENDPOINTS_DISK_CACHE_MEMO.lock() {
-            memo.insert(
-                path.clone(),
-                EndpointsDiskCacheMemoEntry {
-                    modified_at,
-                    cache: loaded.clone(),
-                },
-            );
-        }
-        loaded?
-    };
+    let cache = load_endpoints_cache_entry(&path)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
@@ -660,7 +669,7 @@ pub fn save_endpoints_disk_cache(model: &str, endpoints: &[EndpointInfo]) {
         endpoints: endpoints.to_vec(),
     };
     if let Ok(content) = serde_json::to_string(&cache) {
-        let _ = std::fs::write(&path, content);
+        write_cache_file_atomically(&path, &content);
     }
 
     if let Ok(mut memo) = ENDPOINTS_DISK_CACHE_MEMO.lock() {
@@ -864,6 +873,47 @@ mod tests {
             model_created_timestamp_from_index("unknown-model", &timestamps),
             None
         );
+    }
+
+    #[test]
+    fn disk_cache_loads_never_observe_a_torn_write() {
+        // Regression: the cache file used to be replaced with a truncating
+        // `fs::write`, so a load racing a save could read half-written JSON,
+        // fail to parse it, and treat (and memoize) the catalog as missing —
+        // the shape of the one-off Windows CI failure in
+        // lmstudio_generic_runtime_keeps_endpoint_catalog_and_recovers_old_model,
+        // where the endpoint catalog vanished between the test's own save
+        // and its model_routes read. Saves are atomic now, so once the first
+        // save lands, every racing load must return a complete catalog.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("race_models.json");
+        let model = |id: &str| ModelInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Default::default()
+        };
+        save_disk_cache_with_source_to_path(path.clone(), &[model("seed")], None);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let path = path.clone();
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                for n in 0..300 {
+                    save_disk_cache_with_source_to_path(
+                        path.clone(),
+                        &[model(&format!("model-{n}"))],
+                        None,
+                    );
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let entry = load_disk_cache_entry_from_path(path.clone())
+                .expect("a load racing a save must still return the complete cache");
+            assert_eq!(entry.models.len(), 1);
+        }
+        writer.join().unwrap();
     }
 
     fn make_endpoint(

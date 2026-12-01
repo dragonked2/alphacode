@@ -48,6 +48,14 @@ adheres to [Semantic Versioning](https://semver.org/).
   (continuation budget exhausted) instead of ending silently, and returns
   the same plain-language provider error explanations as the streaming
   loop.
+- The on-disk model-catalog cache could lose a provider's whole catalog:
+  cache files were replaced with a truncating write, so a load racing a
+  background refresh could read half-written JSON and treat the catalog as
+  absent — and the loader memoized that miss, pinning it as the current
+  state. Cache files are now replaced atomically (unique temp file +
+  rename), and a load is only memoized when the file did not change while
+  it was being read. A regression test hammers concurrent saves and loads
+  and asserts every load observes a complete catalog.
 
 ## [Unreleased]
 
