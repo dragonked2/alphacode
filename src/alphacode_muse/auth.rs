@@ -59,7 +59,11 @@ impl StoredSession {
     }
 }
 
-pub(super) fn contains_session_cookie(cookie: &str) -> bool {
+/// Whether a cookie header carries a non-empty Muse session cookie.
+///
+/// Public so login surfaces can answer "is this browser signed in?" before
+/// spending a network round-trip on validation.
+pub fn contains_session_cookie(cookie: &str) -> bool {
     cookie.split(';').any(|pair| {
         pair.trim()
             .split_once('=')
