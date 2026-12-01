@@ -296,7 +296,7 @@ impl super::Agent {
     }
 }
 
-fn has_actionable_todo(todos: &[crate::alphacode_task_types::TodoItem]) -> bool {
+pub(super) fn has_actionable_todo(todos: &[crate::alphacode_task_types::TodoItem]) -> bool {
     todos.iter().any(|todo| {
         matches!(todo.status.as_str(), "pending" | "in_progress")
             && todo.blocked_by.iter().all(|blocker| {

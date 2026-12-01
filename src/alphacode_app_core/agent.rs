@@ -971,6 +971,13 @@ impl Agent {
     }
 
     /// Mark this agent session as closed and persist it.
+    /// The session's lifecycle status. Read-only visibility for the
+    /// server paths that drive the close (the SIGTERM flush) and their
+    /// tests, which otherwise cannot observe a flush's effect.
+    pub fn session_status(&self) -> &SessionStatus {
+        &self.session.status
+    }
+
     pub fn mark_closed(&mut self) {
         crate::telemetry::end_session_with_reason(
             self.provider.name(),

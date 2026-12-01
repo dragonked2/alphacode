@@ -706,11 +706,13 @@ impl QualityControl {
 
         // Check for common false positive patterns.
         //
-        // NOTE: `Finding::auth_context` is initialised to "unknown" and is
-        // never assigned anywhere in the crate, so this branch is currently
-        // inert. It is kept because it is correct once the field is populated
-        // — but until then this specific disproof never contributes, and the
-        // IDOR case is effectively uncovered.
+        // NOTE: `Finding::auth_context` starts as "unknown"; it is populated
+        // from real data before this review runs — either by an authorization
+        // assessment (`authz::apply_to_finding`) or, in the hunt decision
+        // path, from the proof's test exchange
+        // (`Finding::populate_auth_context_from_proof`, which derives it
+        // from the credential headers the tool actually sent). A finding
+        // whose context is still "unknown" simply does not take this branch.
         if finding.auth_context == "unauthenticated"
             && finding.vuln_class == super::finding::VulnerabilityClass::IdorBola
         {
@@ -883,6 +885,90 @@ mod tests {
         let validation = ValidationEngine::validate(&finding, &context);
         let review = QualityControl::adversarial_review(&finding, &validation, "reviewer-1");
         assert!(review.disproof_successful);
+    }
+
+    /// The IDOR disproof branch keys on `auth_context == "unauthenticated"`,
+    /// a value nothing used to write, so the branch never fired. It must
+    /// fire once the context is populated from the proof's test exchange —
+    /// and only then.
+    #[test]
+    fn idor_disproof_fires_once_auth_context_is_populated_from_the_proof_exchange() {
+        use super::super::proof::{HttpExchange, ProofObject};
+
+        let exchange = |request_header_names: Vec<String>| HttpExchange {
+            method: "GET".into(),
+            url: "https://target.test/api/users/2".into(),
+            request_body: None,
+            status: 200,
+            response_headers: Vec::new(),
+            response_body: Some("{\"id\":2}".into()),
+            source_tool: "httpflow".into(),
+            request_header_names,
+        };
+        let idor_finding = |request_header_names: Vec<String>| {
+            let mut finding = Finding::new(
+                "idor-1".into(),
+                "IDOR on user object".into(),
+                VulnerabilityClass::IdorBola,
+                "target".into(),
+            );
+            let mut proof = ProofObject::new("idor-1");
+            proof.test_exchange = Some(exchange(request_header_names));
+            finding.attach_proof(proof);
+            finding
+        };
+        let idor_disproof = |review: &AdversarialReview| {
+            review
+                .attempted_disproof
+                .iter()
+                .any(|d| d.contains("IDOR requires authentication"))
+        };
+
+        // Before population the context is "unknown" and the branch cannot
+        // fire — the inert state this fix removes.
+        let mut finding = idor_finding(Vec::new());
+        assert_eq!(finding.auth_context, "unknown");
+        let validation = ValidationEngine::validate(&finding, &test_context());
+        let review = QualityControl::adversarial_review(&finding, &validation, "reviewer-1");
+        assert!(
+            !idor_disproof(&review),
+            "unknown context must not take the unauthenticated branch: {:?}",
+            review.attempted_disproof
+        );
+
+        // The proof exchange carried no credential header, so population
+        // records "unauthenticated" and the disproof now contributes.
+        finding.populate_auth_context_from_proof();
+        assert_eq!(finding.auth_context, "unauthenticated");
+        let review = QualityControl::adversarial_review(&finding, &validation, "reviewer-1");
+        assert!(
+            idor_disproof(&review),
+            "populated unauthenticated IDOR must be challenged: {:?}",
+            review.attempted_disproof
+        );
+        assert!(
+            review
+                .alternative_explanations
+                .iter()
+                .any(|a| a.contains("publicly accessible")),
+            "the public-by-design alternative must be recorded: {:?}",
+            review.alternative_explanations
+        );
+
+        // The same finding proven with an authenticated exchange populates
+        // "authenticated" instead, and the branch stays silent.
+        let mut finding = idor_finding(vec!["authorization".into()]);
+        finding.populate_auth_context_from_proof();
+        assert_eq!(finding.auth_context, "authenticated");
+        let review = QualityControl::adversarial_review(&finding, &validation, "reviewer-1");
+        assert!(!idor_disproof(&review));
+
+        // A context set by an authorization assessment is never overwritten
+        // by the exchange derivation.
+        let mut finding = idor_finding(Vec::new());
+        finding.auth_context = "authenticated:tester-a".into();
+        finding.populate_auth_context_from_proof();
+        assert_eq!(finding.auth_context, "authenticated:tester-a");
     }
 
     fn repro_with(

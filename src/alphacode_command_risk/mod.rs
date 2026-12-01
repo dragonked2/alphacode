@@ -240,13 +240,21 @@ const DESTRUCTIVE_COMMANDS: &[&str] = &[
 /// *string* evaluator, so `eval "rm -rf ~"` must be handled by the
 /// opaque-shell path instead. Listing it here consumed the token and left the
 /// quoted script as the "program name", which matched nothing.
-const WRAPPER_COMMANDS: &[&str] = &[
+///
+/// This table is the single source of truth for wrapper programs: the
+/// engagement scope gate (`alphacode_app_core::tool::scope`) reads it too,
+/// so a wrapper added here is unwrapped by both gates and the two can never
+/// drift apart (a drift test in the scope gate pins that behaviour).
+pub const WRAPPER_COMMANDS: &[&str] = &[
     "sudo", "doas", "env", "nice", "ionice", "time", "timeout", "nohup", "xargs", "command",
     "builtin", "exec", "setsid", "stdbuf", "chroot", "su", "watch",
 ];
 
 /// Wrapper options that consume the following word as their value.
-const WRAPPER_FLAGS_WITH_VALUES: &[&str] = &[
+///
+/// Shared with the engagement scope gate for the same reason as
+/// [`WRAPPER_COMMANDS`]: one table, read by both gates.
+pub const WRAPPER_FLAGS_WITH_VALUES: &[&str] = &[
     "-n",
     "-u",
     "-s",
@@ -265,7 +273,12 @@ const WRAPPER_FLAGS_WITH_VALUES: &[&str] = &[
 /// (and the tool schema actively *instructs* the model to reach for
 /// `powershell -Command` / `cmd.exe /C`), so it is a bypass on the platform
 /// where it is most dangerous.
-const SHELL_COMMANDS: &[&str] = &[
+///
+/// Also the single source of truth for the engagement scope gate, which
+/// re-parses these programs' inline `-c` scripts (it excludes `source`,
+/// whose program comes from a file rather than an inline string — see
+/// `is_shell_script_program` there).
+pub const SHELL_COMMANDS: &[&str] = &[
     "sh",
     "bash",
     "zsh",

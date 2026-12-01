@@ -38,6 +38,15 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 const SERVICE_DAEMON: i32 = 0;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bounds for multi-frame response reassembly. `total_chunks` and
+/// `chunk_index` are peer-controlled, and a single Noise message is capped
+/// at 65,535 bytes by the protocol, so 512 chunks bound one reassembled
+/// payload — and the total buffered across in-flight chunk ids — to
+/// roughly 32 MiB. Without a bound, a hostile or broken gateway could grow
+/// the reassembly buffer until the client runs out of memory, or park it
+/// forever on an index that can never complete the set.
+const MAX_TOTAL_CHUNKS: u32 = 512;
+const MAX_BUFFERED_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 /// Noise caps a single message at 65535 bytes, and snow rejects a plaintext
 /// larger than `65535 - 16` (the AES-GCM tag). A protobuf frame adds a small
 /// header of its own, so outbound payloads are split with headroom.
@@ -104,8 +113,16 @@ impl MuseGateway {
             urlencoding_encode(hatch_token),
         );
 
-        let connect = tokio_tungstenite::connect_async(&url);
-        let (ws, _response) = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        Self::connect_at(&url, vm_id, CONNECT_TIMEOUT).await
+    }
+
+    /// Connect to an explicit gateway URL and run the Noise handshake.
+    /// Split out of `connect_with_token` so tests can point the client at a
+    /// local mock gateway — and shrink the timeout — without DNS, TLS, or
+    /// the real service.
+    async fn connect_at(url: &str, vm_id: &str, timeout: Duration) -> Result<Self> {
+        let connect = tokio_tungstenite::connect_async(url);
+        let (ws, _response) = tokio::time::timeout(timeout, connect)
             .await
             .context("Timed out connecting to the Muse gateway")?
             .context("Failed to connect to the Muse gateway")?;
@@ -129,7 +146,7 @@ impl MuseGateway {
             .context("Failed to send the Noise handshake")?;
 
         // <- e, ee, s, es
-        let reply = next_binary(&mut ws).await?;
+        let reply = next_binary(&mut ws, timeout).await?;
         handshake
             .read_message(&reply, &mut buf)
             .context("Noise handshake read failed")?;
@@ -254,15 +271,40 @@ impl MuseGateway {
             let payload = if total == 1 {
                 transport.payload
             } else {
-                let entry = self.chunks.entry(transport.chunk_id).or_default();
-                entry.insert(transport.chunk_index, transport.payload);
-                if (0..total).all(|index| entry.contains_key(&index)) {
+                // The peer controls both fields: validate before buffering
+                // anything (see MAX_TOTAL_CHUNKS).
+                if total > MAX_TOTAL_CHUNKS || transport.chunk_index >= total {
+                    anyhow::bail!(
+                        "Muse gateway sent an out-of-range chunked frame (chunk {} of {})",
+                        transport.chunk_index,
+                        transport.total_chunks
+                    );
+                }
+                {
+                    let entry = self.chunks.entry(transport.chunk_id).or_default();
+                    entry.insert(transport.chunk_index, transport.payload);
+                }
+                let complete = self
+                    .chunks
+                    .get(&transport.chunk_id)
+                    .is_some_and(|parts| (0..total).all(|index| parts.contains_key(&index)));
+                if complete {
                     let parts = self.chunks.remove(&transport.chunk_id).unwrap_or_default();
                     (0..total)
                         .filter_map(|index| parts.get(&index).cloned())
                         .flatten()
                         .collect()
                 } else {
+                    let buffered: usize = self
+                        .chunks
+                        .values()
+                        .flat_map(|parts| parts.values())
+                        .map(Vec::len)
+                        .sum();
+                    if buffered > MAX_BUFFERED_CHUNK_BYTES {
+                        self.chunks.clear();
+                        anyhow::bail!("Muse gateway chunked response exceeds the reassembly limit");
+                    }
                     continue;
                 }
             };
@@ -540,9 +582,10 @@ async fn next_binary(
     ws: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
+    timeout: Duration,
 ) -> Result<Vec<u8>> {
     loop {
-        let message = tokio::time::timeout(CONNECT_TIMEOUT, ws.next())
+        let message = tokio::time::timeout(timeout, ws.next())
             .await
             .context("Muse gateway handshake timed out")?
             .context("Muse gateway closed during the handshake")??;
@@ -657,6 +700,221 @@ mod tests {
     fn empty_text_is_rejected() {
         let ev = event("message.assistant", 12, None, Some("completed"), "");
         assert_eq!(assistant_reply_text(&ev, 5), None);
+    }
+
+    // -- mock gateway -----------------------------------------------------
+    //
+    // The tests below run the real client against a one-shot mock gateway
+    // on an ephemeral localhost port: a real WebSocket accept and a real
+    // Noise_XX handshake (responder side), so the failure modes exercised
+    // are the ones production hits — a garbage handshake reply, a peer
+    // that never answers, and transport frames that are malformed at each
+    // layer (ciphertext, frame encoding, chunk header).
+
+    type MockWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn spawn_mock_gateway<F, Fut>(handler: F) -> String
+    where
+        F: FnOnce(MockWs) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock listener binds");
+        let addr = listener.local_addr().expect("mock listener addr");
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("mock accept");
+            let ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("mock websocket accept");
+            handler(ws).await;
+        });
+        format!("ws://{addr}/v1/noise?vm_id=test-vm&auth_token=test")
+    }
+
+    async fn next_mock_binary(ws: &mut MockWs) -> Vec<u8> {
+        loop {
+            match ws
+                .next()
+                .await
+                .expect("mock stream open")
+                .expect("mock message")
+            {
+                WsMessage::Binary(data) => return data,
+                WsMessage::Ping(payload) => {
+                    ws.send(WsMessage::Pong(payload)).await.ok();
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// The responder half of the Noise_XX handshake; returns the transport
+    /// state for encrypting server -> client frames (explicit nonces from
+    /// 0, mirroring the client's receive counter).
+    async fn mock_server_handshake(ws: &mut MockWs) -> snow::StatelessTransportState {
+        let private: [u8; 32] = rand::random();
+        let mut handshake = super::super::noise::builder()
+            .expect("noise builder")
+            .local_private_key(&private)
+            .expect("responder key")
+            .build_responder()
+            .expect("responder builds");
+        let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
+        let first = next_mock_binary(ws).await;
+        handshake
+            .read_message(&first, &mut buf)
+            .expect("handshake message 1");
+        let len = handshake
+            .write_message(&[], &mut buf)
+            .expect("handshake message 2");
+        ws.send(WsMessage::Binary(buf[..len].to_vec()))
+            .await
+            .expect("send handshake message 2");
+        let third = next_mock_binary(ws).await;
+        handshake
+            .read_message(&third, &mut buf)
+            .expect("handshake message 3");
+        handshake
+            .into_stateless_transport_mode()
+            .expect("transport mode")
+    }
+
+    fn mock_encrypt(
+        transport: &snow::StatelessTransportState,
+        nonce: u64,
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; plaintext.len() + 64];
+        let len = transport
+            .write_message(nonce, plaintext, &mut out)
+            .expect("mock encrypt");
+        out.truncate(len);
+        out
+    }
+
+    /// Connect a real client to a mock that completes the handshake and
+    /// then sends one crafted frame; returns the client's read_frame error.
+    async fn read_frame_error_after(frame: Vec<u8>) -> String {
+        let url = spawn_mock_gateway(move |mut ws| async move {
+            let transport = mock_server_handshake(&mut ws).await;
+            let cipher = mock_encrypt(&transport, 0, &frame);
+            ws.send(WsMessage::Binary(cipher))
+                .await
+                .expect("send frame");
+            // Keep the socket open until the client has read the frame.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let mut gateway = MuseGateway::connect_at(&url, "test-vm", Duration::from_secs(5))
+            .await
+            .expect("client connects to the mock gateway");
+        let err = gateway
+            .read_frame(Instant::now() + Duration::from_secs(5))
+            .await
+            .expect_err("the crafted frame must fail");
+        format!("{err:#}")
+    }
+
+    #[tokio::test]
+    async fn handshake_failure_against_a_garbage_reply_is_an_error() {
+        let url = spawn_mock_gateway(|mut ws| async move {
+            // Not a Noise handshake message at all.
+            ws.send(WsMessage::Binary(vec![0xFF; 32]))
+                .await
+                .expect("send garbage");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let err = MuseGateway::connect_at(&url, "test-vm", Duration::from_secs(5))
+            .await
+            .err()
+            .expect("a garbage handshake reply must fail the connect");
+        assert!(
+            format!("{err:#}").contains("Noise handshake"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_against_a_silent_peer_is_an_error() {
+        let url = spawn_mock_gateway(|mut ws| async move {
+            // Read the client's first handshake message, then never answer.
+            let _ = next_mock_binary(&mut ws).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+        .await;
+        let err = MuseGateway::connect_at(&url, "test-vm", Duration::from_millis(300))
+            .await
+            .err()
+            .expect("a silent peer must time the handshake out");
+        assert!(
+            format!("{err:#}").contains("handshake timed out"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_transport_frame_is_an_error() {
+        // Valid Noise encryption around bytes that are not a prost frame.
+        let error = read_frame_error_after(vec![0xFF, 0xFF, 0xFF]).await;
+        assert!(
+            error.contains("Malformed Noise transport frame"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_range_chunk_header_is_an_error() {
+        let frame = NoiseTransportFrame {
+            chunk_id: 7,
+            chunk_index: 0,
+            total_chunks: MAX_TOTAL_CHUNKS + 1,
+            payload: vec![1],
+        }
+        .encode_to_vec();
+        let error = read_frame_error_after(frame).await;
+        assert!(
+            error.contains("out-of-range chunked frame"),
+            "unexpected error: {error}"
+        );
+
+        let frame = NoiseTransportFrame {
+            chunk_id: 7,
+            chunk_index: 5,
+            total_chunks: 2,
+            payload: vec![1],
+        }
+        .encode_to_vec();
+        let error = read_frame_error_after(frame).await;
+        assert!(
+            error.contains("out-of-range chunked frame"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_ciphertext_is_an_error() {
+        let url = spawn_mock_gateway(|mut ws| async move {
+            let _transport = mock_server_handshake(&mut ws).await;
+            // Not a Noise transport message: decryption must fail.
+            ws.send(WsMessage::Binary(vec![0xAB; 64]))
+                .await
+                .expect("send garbage ciphertext");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        })
+        .await;
+        let mut gateway = MuseGateway::connect_at(&url, "test-vm", Duration::from_secs(5))
+            .await
+            .expect("client connects to the mock gateway");
+        let err = gateway
+            .read_frame(Instant::now() + Duration::from_secs(5))
+            .await
+            .expect_err("garbage ciphertext must fail");
+        assert!(
+            format!("{err:#}").contains("Noise transport decrypt failed"),
+            "unexpected error: {err:#}"
+        );
     }
 
     #[test]

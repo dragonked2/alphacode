@@ -988,6 +988,29 @@ fn pipeline_success_is_unverified(
 }
 
 #[cfg(unix)]
+/// Open a detached command's output file owner-only (0600), the same
+/// treatment the background manager gives its own output files. The file
+/// holds arbitrary command output; until now this path created it with the
+/// umask default (typically 0644) and was only mitigated by the task
+/// directory being 0700. `mode()` applies at creation, so a pre-existing
+/// file is tightened explicitly.
+#[cfg(unix)]
+fn open_detached_output(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(error) = crate::alphacode_core::fs::set_permissions_owner_only(path) {
+        crate::logging::warn(&format!(
+            "Failed to restrict detached output file {} to owner-only: {error}",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
 fn build_detached_shell_wrapper(command: &str) -> StdCommand {
     let mut cmd = StdCommand::new("bash");
     cmd.arg("-lc")
@@ -2418,10 +2441,7 @@ impl BashTool {
         let display_name = summarize_background_command(params.intent.as_deref(), &params.command);
 
         let mut cmd = build_detached_shell_wrapper(&params.command);
-        let stdout = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&info.output_file)?;
+        let stdout = open_detached_output(&info.output_file)?;
         let stderr = stdout.try_clone()?;
         cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
         if let Some(ref dir) = ctx.working_dir {
@@ -2827,5 +2847,38 @@ impl BashTool {
                 "output_file": info.output_file.to_string_lossy(),
                 "status_file": info.status_file.to_string_lossy(),
             })))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod detached_output_tests {
+    use super::*;
+
+    #[test]
+    fn detached_output_file_is_created_and_tightened_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mode_of = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        // Fresh file: created 0600, not the umask default.
+        let fresh = dir.path().join("fresh.out");
+        let _file = open_detached_output(&fresh).expect("open fresh");
+        assert_eq!(mode_of(&fresh), 0o600);
+
+        // Pre-existing file with wide permissions: opening tightens it
+        // (mode() alone only applies at creation).
+        let existing = dir.path().join("existing.out");
+        std::fs::write(&existing, "old").expect("seed file");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644))
+            .expect("widen permissions");
+        assert_eq!(mode_of(&existing), 0o644);
+        let _file = open_detached_output(&existing).expect("open existing");
+        assert_eq!(mode_of(&existing), 0o600);
     }
 }
