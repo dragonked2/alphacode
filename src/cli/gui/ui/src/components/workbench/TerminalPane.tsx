@@ -206,10 +206,10 @@ export function TerminalPane({
             ? cmds.map(c => `${(`/${c.name.replace(/^\//, '')}`).padEnd(18)} ${c.help || ''}`).join('\n')
             : 'No slash commands returned by backend.';
         } else if (/^\/model(?:\s|$)/i.test(trimmed)) {
-          const parts = trimmed.split(/\s+/);
-          if (parts[1]) {
-            bridge.switchModel(parts[1]);
-            stdout = `Switched active model to: ${parts[1]}`;
+          const model = trimmed.slice('/model'.length).trim();
+          if (model) {
+            const result = await bridge.switchModel(model);
+            stdout = `Active model: ${result.model || model}`;
           } else {
             const info = bridge.getModelInfo();
             stdout = `Active Model: ${info.model || '(none)'} (${info.provider || 'unknown'})\nAvailable:\n${info.models.map(m => `  • ${m}`).join('\n')}`;
@@ -217,8 +217,8 @@ export function TerminalPane({
         } else if (/^\/effort(?:\s|$)/i.test(trimmed)) {
           const parts = trimmed.split(/\s+/);
           if (parts[1]) {
-            bridge.switchEffort(parts[1]);
-            stdout = `Reasoning effort set to: ${parts[1]}`;
+            const result = await bridge.switchEffort(parts[1]);
+            stdout = `Reasoning effort: ${result.effort || parts[1]}`;
           } else {
             stdout = `Current effort: ${bridge.getModelInfo().effort || 'auto'}`;
           }

@@ -12,7 +12,8 @@ interface WorkflowPanelProps {
 type Tab = 'todos' | 'plan' | 'agents';
 
 export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
-  const { t } = useTranslation();
+  const { t, lang } = useTranslation();
+  const isAr = lang === 'ar';
   const [tab, setTab] = useState<Tab>('todos');
   const [collapsed, setCollapsed] = useState(false);
 
@@ -56,6 +57,7 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
               <button
                 key={tabId}
                 onClick={() => setTab(tabId)}
+                aria-pressed={tab === tabId}
                 className={cn(
                   'px-3 py-1.5 text-xs font-medium rounded-t-lg transition-all',
                   tab === tabId
@@ -71,9 +73,17 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
 
           {/* Content */}
           <div className="flex-1 overflow-y-auto p-3">
-            {tab === 'todos' && <TodosTab todos={workflow.todos} />}
-            {tab === 'plan' && <PlanTab plan={workflow.plan} />}
-            {tab === 'agents' && <AgentsTab agents={workflow.agents} />}
+            {workflow.available !== true ? (
+              <p role="status" className="text-xs text-[var(--ac-text-muted)]">
+                {workflow.detail || (isAr ? 'جارٍ تحميل حالة العمل…' : 'Loading workflow…')}
+              </p>
+            ) : (
+              <>
+                {tab === 'todos' && <TodosTab todos={workflow.todos} />}
+                {tab === 'plan' && <PlanTab plan={workflow.plan} />}
+                {tab === 'agents' && <AgentsTab agents={workflow.agents} />}
+              </>
+            )}
           </div>
         </>
       )}

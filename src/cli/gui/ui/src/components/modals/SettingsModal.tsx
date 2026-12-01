@@ -35,6 +35,8 @@ import {
   type ProviderDescriptor,
   type ProviderConnectionStatus,
   type ModelInfo,
+  type ModelRouteOption,
+  type ModelOption,
   type AccountDescriptor,
   type ConfigPayload,
   type MemoryEntry,
@@ -48,11 +50,12 @@ import { useDialogA11y } from '../../utils/useDialogA11y';
 interface SettingsModalProps {
   onSelectWorkspace: (path: string) => Promise<boolean>;
   workspaceError: string;
+  chatBusy: boolean;
   onClose: () => void;
   initialSection?: SettingsSection;
 }
 
-export function SettingsModal({ onClose, initialSection, onSelectWorkspace, workspaceError }: SettingsModalProps) {
+export function SettingsModal({ onClose, initialSection, onSelectWorkspace, workspaceError, chatBusy }: SettingsModalProps) {
   const { lang, dir, setLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
@@ -82,6 +85,12 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   // Model & Agent Role Mapping State
   const [modelInfo, setModelInfo] = useState<ModelInfo>(bridge.getModelInfo());
 
+  const [bridgeStatus, setBridgeStatus] = useState(() => bridge.getStatus());
+  const [modelSaving, setModelSaving] = useState(false);
+  const [modelError, setModelError] = useState('');
+  const [accountError, setAccountError] = useState('');
+  const [switchingAccount, setSwitchingAccount] = useState(false);
+
   // Config State (/config + /agents)
   const [configState, setConfigState] = useState<ConfigPayload>({});
   const [configSaving, setConfigSaving] = useState(false);
@@ -100,6 +109,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const [memScope, setMemScope] = useState<'project' | 'global'>('project');
   const [scheduleData, setScheduleData] = useState<ScheduleResult | null>(null);
   const [loadingMem, setLoadingMem] = useState(false);
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [memoryError, setMemoryError] = useState('');
+  const [scheduleError, setScheduleError] = useState('');
+  const memoryBusy = loadingMem || memorySaving;
 
   // Workspace Directory State
   const [workspaceDir, setWorkspaceDir] = useState<string>(bridge.getActiveWorkingDir());
@@ -141,15 +154,21 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     }
   }, []);
 
+  useEffect(() => bridge.onStatus(setBridgeStatus), []);
+
   const loadMemoryAndSchedule = useCallback(async () => {
     setLoadingMem(true);
+    setMemoryError('');
+    setScheduleError('');
     try {
       const [memList, schedRes] = await Promise.allSettled([
         bridge.listMemory('all'),
         bridge.scheduleAction('list'),
       ]);
       if (memList.status === 'fulfilled') setMemories(memList.value);
+      else setMemoryError(String(memList.reason));
       if (schedRes.status === 'fulfilled') setScheduleData(schedRes.value);
+      else setScheduleError(String(schedRes.reason));
     } finally {
       setLoadingMem(false);
     }
@@ -225,12 +244,16 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   }, [selectedProvider, authMethod, apiKey, apiBase, setupValue]);
 
   const handleSwitchAccount = async (acc: AccountDescriptor) => {
+    setSwitchingAccount(true);
+    setAccountError('');
     try {
       await bridge.switchAccount(acc.provider, acc.label);
       await loadAccounts();
       bridge.fetchProviders();
     } catch (err) {
-      console.warn('Account switch failed:', err);
+      setAccountError(String(err));
+    } finally {
+      setSwitchingAccount(false);
     }
   };
 
@@ -273,7 +296,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   };
 
   const handleSaveMemory = async () => {
-    if (!memContent.trim()) return;
+    if (!memContent.trim() || memoryBusy) return;
+    setMemorySaving(true);
+    setMemoryError('');
     try {
       const tags = memTags
         .split(',')
@@ -284,25 +309,49 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
       setMemTags('');
       await loadMemoryAndSchedule();
     } catch (err) {
-      console.warn('Save memory failed:', err);
+      setMemoryError(String(err));
+    } finally {
+      setMemorySaving(false);
     }
   };
 
   const handleDeleteMemory = async (id: string) => {
+    if (memoryBusy) return;
+    setMemorySaving(true);
+    setMemoryError('');
     try {
-      await bridge.deleteMemory(id, memScope);
+      await bridge.deleteMemory(id);
       await loadMemoryAndSchedule();
     } catch (err) {
-      console.warn('Delete memory failed:', err);
+      setMemoryError(String(err));
+    } finally {
+      setMemorySaving(false);
     }
   };
 
   const handleScheduleOp = async (op: 'cancel' | 'pause' | 'resume', id: string) => {
+    if (memoryBusy) return;
+    setMemorySaving(true);
+    setScheduleError('');
     try {
       await bridge.scheduleAction(op, id);
       await loadMemoryAndSchedule();
     } catch (err) {
-      console.warn('Schedule action failed:', err);
+      setScheduleError(String(err));
+    } finally {
+      setMemorySaving(false);
+    }
+  };
+
+  const updateModelSettings = async (update: () => Promise<unknown>) => {
+    setModelSaving(true);
+    setModelError('');
+    try {
+      await update();
+    } catch (error) {
+      setModelError(String(error));
+    } finally {
+      setModelSaving(false);
     }
   };
 
@@ -352,6 +401,30 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const displayCfg = configState.display || {};
   const providerCfg = configState.provider || {};
   const agentsCfg = configState.agents || {};
+
+  const modelControlsDisabled = modelSaving || chatBusy || bridgeStatus !== 'connected' || !modelInfo.catalogAvailable;
+  const modelOptions: ModelOption[] = modelInfo.modelOptions?.length
+    ? modelInfo.modelOptions
+    : modelInfo.models.map(id => ({ id }));
+  const modelChoices = modelOptions.flatMap(option => {
+      const label = option.name || option.id;
+      const routes = option.routes ?? [];
+      if (!routes.length) {
+        return [{ id: option.id, label, provider: option.provider || '', route: undefined as ModelRouteOption | undefined }];
+      }
+      return routes.map(route => ({
+        id: option.id,
+        label: routes.some(other => other !== route && other.provider === route.provider) ? `${label} (${route.method})` : label,
+        provider: route.provider,
+        route,
+      }));
+    });
+  const choicesByProvider = new Map<string, Array<(typeof modelChoices)[number] & { index: number }>>();
+  modelChoices.forEach((choice, index) => {
+    const group = choicesByProvider.get(choice.provider) ?? [];
+    group.push({ ...choice, index });
+    choicesByProvider.set(choice.provider, group);
+  });
 
   const agentRoleFields: Array<{ key: string; label: string; value: string }> = [
     { key: 'swarm_model', label: 'Swarm Coordinator / Workers', value: agentsCfg.swarm_model || '' },
@@ -451,6 +524,17 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       {isAr ? 'ربط المزودات وتبديل الحسابات المسجلة' : 'Configure API keys, OAuth, local endpoints, and switch active accounts'}
                     </p>
                   </div>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    {providers.some(provider => provider.configured) && (
+                      <button
+                        type="button"
+                        onClick={() => setSection('models')}
+                        className="flex items-center gap-1.5 rounded-lg bg-[var(--ac-control)] px-2.5 py-1 text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]"
+                      >
+                        <Cpu size={13} aria-hidden="true" />
+                        {isAr ? 'اختيار نموذج' : 'Choose model'}
+                      </button>
+                    )}
                   <button
                     onClick={() => { loadProviders(); loadAccounts(); }}
                     className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
@@ -458,6 +542,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     <RefreshCw size={13} />
                     <span>{isAr ? 'تحديث' : 'Refresh'}</span>
                   </button>
+                  </div>
                 </div>
 
                 <div className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
@@ -470,6 +555,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       {accounts.length} {isAr ? 'حساب' : accounts.length === 1 ? 'account' : 'accounts'}
                     </span>
                   </div>
+                  {accountError && <p role="alert" className="text-xs text-rose-400">{accountError}</p>}
                   {accountsStatus === 'loading' && accounts.length === 0 ? (
                     <p className="px-4 py-3 text-sm text-[var(--ac-text-muted)]" role="status">
                       {isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}
@@ -531,6 +617,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               ) : acc.switchable ? (
                                 <button
                                   type="button"
+                                  disabled={switchingAccount || chatBusy || bridgeStatus !== 'connected'}
                                   onClick={() => handleSwitchAccount(acc)}
                                   className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[var(--ac-control)] hover:bg-white/15 text-[var(--ac-gold)] cursor-pointer"
                                 >
@@ -834,22 +921,30 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
                 <div className="p-4 rounded-xl border space-y-4" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
                   <div>
-                    <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
-                      {isAr ? 'النموذج الحالي' : 'Current Model'}
+                    <label htmlFor="settings-current-model" className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
+                      {isAr ? 'النموذج والمزود' : 'Model and provider'}
                     </label>
                     <select
-                      value={modelInfo.model}
-                      onChange={e => bridge.switchModel(e.target.value)}
+                      id="settings-current-model"
+                      value=""
+                      disabled={modelControlsDisabled || !modelChoices.length}
+                      onChange={e => {
+                        const choice = e.target.value && modelChoices[Number(e.target.value)];
+                        if (choice) void updateModelSettings(() => bridge.switchModel(choice.id, undefined, choice.route));
+                      }}
                       className="w-full px-3.5 py-2.5 rounded-xl text-xs font-mono outline-none cursor-pointer"
                       style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
                     >
-                      {modelInfo.models.length === 0 ? (
-                        <option value="">{isAr ? 'في انتظار اتصال المحرك…' : 'Connecting to backend models…'}</option>
-                      ) : (
-                        modelInfo.models.map(m => (
-                          <option key={m} value={m}>{m}</option>
-                        ))
-                      )}
+                      <option value="" disabled>
+                        {modelInfo.model
+                          ? [modelInfo.model, modelInfo.provider].filter(Boolean).join(' · ')
+                          : isAr ? 'اختر نموذجاً' : 'Choose a model'}
+                      </option>
+                      {[...choicesByProvider].map(([provider, choices]) => (
+                        <optgroup key={provider} label={provider || (isAr ? 'النماذج المتاحة' : 'Available models')}>
+                          {choices.map(choice => <option key={choice.index} value={choice.index}>{choice.label}</option>)}
+                        </optgroup>
+                      ))}
                     </select>
                   </div>
 
@@ -857,15 +952,17 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-2 uppercase tracking-wider">
                       {isAr ? 'مستوى التفكير (Effort)' : 'Reasoning Effort'}
                     </label>
-                    <div className="grid grid-cols-4 gap-2">
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                       {(['auto', 'low', 'medium', 'high'] as const).map(eff => {
                         const active = modelInfo.effort.toLowerCase() === eff;
                         return (
                           <button
                             key={eff}
-                            onClick={() => bridge.switchEffort(eff)}
+                            disabled={modelControlsDisabled}
+                            aria-pressed={active}
+                            onClick={() => void updateModelSettings(() => bridge.switchEffort(eff))}
                             className={cn(
-                              'py-2 px-3 rounded-xl text-xs font-bold capitalize transition-all border text-center cursor-pointer',
+                              'py-2 px-3 rounded-xl text-xs font-bold capitalize transition-all border text-center cursor-pointer disabled:opacity-50',
                               active
                                 ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border-[var(--ac-gold)]'
                                 : 'bg-[var(--ac-bg-canvas)] text-[var(--ac-text-muted)] border-[var(--ac-border)] hover:border-zinc-600',
@@ -878,6 +975,18 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </div>
                   </div>
                 </div>
+
+                {bridgeStatus !== 'connected' && <p role="status" className="text-xs text-[var(--ac-text-muted)]">
+                  {isAr ? 'في انتظار الاتصال بالمحرك…' : 'Waiting for the engine to connect…'}
+                </p>}
+                {bridgeStatus === 'connected' && !chatBusy && !modelChoices.length && <p role="status" className="text-xs text-[var(--ac-text-muted)]">
+                  {modelInfo.catalogAvailable
+                    ? (isAr ? 'اربط مزوداً لتفعيل نماذجه.' : 'Connect a provider to enable its models.')
+                    : (isAr ? 'افتح محادثة لعرض النماذج.' : 'Open a live chat to load its models.')}
+                </p>}
+                {modelSaving && <p role="status" className="text-xs">{isAr ? 'جارٍ تحديث إعدادات النموذج…' : 'Updating model settings…'}</p>}
+                {chatBusy && <p className="text-xs text-[var(--ac-text-muted)]">{isAr ? 'انتظر انتهاء الرد لتغيير النموذج.' : 'Wait for the response to finish before changing models.'}</p>}
+                {modelError && <p role="alert" className="text-xs text-rose-400">{modelError}</p>}
 
                 {/* /agents Role Model Mapping */}
                 <div className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
@@ -1254,7 +1363,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   </div>
                   <button
                     onClick={loadMemoryAndSchedule}
-                    disabled={loadingMem}
+                    disabled={memoryBusy}
                     className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text)] bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
                     <RefreshCw size={13} className={cn(loadingMem && 'animate-spin text-[var(--ac-gold)]')} />
@@ -1268,6 +1377,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     <Brain size={14} />
                     <span>{isAr ? 'إضافة ذاكرة (/memory)' : 'Add Memory Entry'}</span>
                   </div>
+                  {memoryError && <p role="alert" className="text-xs text-rose-400">{memoryError}</p>}
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                     <input
                       type="text"
@@ -1296,7 +1406,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </select>
                     <button
                       onClick={handleSaveMemory}
-                      disabled={!memContent.trim()}
+                      disabled={memoryBusy || !memContent.trim()}
                       className="flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] disabled:opacity-40 cursor-pointer"
                     >
                       <Plus size={13} />
@@ -1314,7 +1424,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
                   <div className="space-y-2 max-h-48 overflow-y-auto pt-1">
                     {memories.length === 0 ? (
-                      <p className="text-xs text-[var(--ac-text-dim)] italic">{isAr ? 'لا توجد ذكريات محفوظة.' : 'No memory entries stored.'}</p>
+                      <p className="text-xs text-[var(--ac-text-dim)] italic">{loadingMem ? (isAr ? 'جارٍ تحميل الذاكرة…' : 'Loading memories…') : !memoryError && (isAr ? 'لا توجد ذكريات محفوظة.' : 'No memory entries stored.')}</p>
                     ) : (
                       memories.map(m => (
                         <div key={m.id} className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs">
@@ -1331,6 +1441,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           </div>
                           <button
                             onClick={() => handleDeleteMemory(m.id)}
+                            disabled={memoryBusy}
                             className="p-1 rounded text-[var(--ac-text-dim)] hover:text-rose-400 cursor-pointer shrink-0"
                             title={isAr ? 'حذف' : 'Delete'}
                           >
@@ -1349,40 +1460,53 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       <Calendar size={14} />
                       <span>{isAr ? 'المهام المجدولة (/schedule)' : 'Scheduled Jobs & Timers (/schedule)'}</span>
                     </div>
-                    {scheduleData?.state && (
+                    {scheduleData && (
                       <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[var(--ac-control)] text-[var(--ac-text)]">
-                        {scheduleData.state}
+                        {scheduleData.enabled === false
+                          ? (isAr ? 'الجدولة معطلة' : 'Scheduling disabled')
+                          : scheduleData.status}
                       </span>
                     )}
                   </div>
 
-                  {!scheduleData || scheduleData.items.length === 0 ? (
+                  {scheduleError && <p role="alert" className="text-xs text-rose-400">{scheduleError}</p>}
+                  {!scheduleData?.items.length ? (
                     <p className="text-xs text-[var(--ac-text-dim)] italic">
-                      {loadingMem ? 'Loading schedules…' : 'No active scheduled jobs.'}
+                      {loadingMem ? (isAr ? 'جارٍ تحميل المهام…' : 'Loading schedules…') : !scheduleError && (isAr ? 'لا توجد مهام مجدولة.' : 'No scheduled jobs.')}
                     </p>
                   ) : (
                     <div className="space-y-2">
-                      {scheduleData.items.map((item, idx) => {
-                        const jobId = String(item.id || idx);
-                        const paused = Boolean(item.paused);
+                      {scheduleData.items.map(item => {
+                        const jobId = item.id;
+                        const paused = item.paused === true;
+                        const when = item.scheduled_for ? new Date(item.scheduled_for) : undefined;
+                        const scheduledFor = when && Number.isFinite(when.getTime()) ? when.toLocaleString(lang) : '';
                         return (
-                          <div key={jobId} className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs">
+                          <div key={jobId} className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs">
                             <div className="min-w-0 font-mono">
-                              <div className="text-[var(--ac-text)] font-semibold truncate">{String(item.prompt || item.name || jobId)}</div>
-                              <div className="text-[10px] text-[var(--ac-text-muted)]">{String(item.cron || item.schedule || '')}</div>
+                              <div className="text-[var(--ac-text)] font-semibold break-words">{item.task_description || jobId}</div>
+                              <div className="text-xs text-[var(--ac-text-muted)]">
+                                {[
+                                  scheduledFor,
+                                  item.repeat_every_minutes && (isAr ? `كل ${item.repeat_every_minutes} دقيقة` : `Every ${item.repeat_every_minutes} min`),
+                                  paused && (isAr ? 'متوقفة مؤقتًا' : 'Paused'),
+                                ].filter(Boolean).join(' · ')}
+                              </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
                               <button
                                 onClick={() => handleScheduleOp(paused ? 'resume' : 'pause', jobId)}
                                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)]"
-                                title={paused ? 'Resume' : 'Pause'}
+                                disabled={memoryBusy}
+                                title={paused ? (isAr ? 'استئناف' : 'Resume') : (isAr ? 'إيقاف مؤقت' : 'Pause')}
                               >
                                 {paused ? <Play size={12} /> : <Pause size={12} />}
                               </button>
                               <button
                                 onClick={() => handleScheduleOp('cancel', jobId)}
                                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-rose-400"
-                                title="Cancel"
+                                disabled={memoryBusy}
+                                title={isAr ? 'إلغاء المهمة' : 'Cancel job'}
                               >
                                 <Trash2 size={12} />
                               </button>

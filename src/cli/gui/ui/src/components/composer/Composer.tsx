@@ -53,8 +53,11 @@ export function Composer({
   const [connection, setConnection] = useState(() => bridge.getStatus());
   const [text, setText] = useState('');
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
-  const [model, setModel] = useState(() => bridge.getModelInfo().model || '');
-  const [effort, setEffort] = useState<Effort>('Auto');
+  const { model } = modelInfo;
+  const effort = EFFORTS.find(value => value.toLowerCase() === modelInfo.effort.toLowerCase()) ?? 'Auto';
+  const [modelPending, setModelPending] = useState(false);
+  const [composerError, setComposerError] = useState('');
+  const modelControlsDisabled = modelPending || isStreaming || isLoadingChat || connection !== 'connected';
   const [modelOpen, setModelOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
   const [toolCount, setToolCount] = useState(() => bridge.getCapabilities().tools.length);
@@ -79,14 +82,7 @@ export function Composer({
   // Sync real models & capabilities from AlphaCode engine
   useEffect(() => {
     const offStatus = bridge.onStatus(setConnection);
-    const offModel = bridge.onModelInfo((info: ModelInfo) => {
-      setModelInfo(info);
-      setModel(info.model);
-      if (info.effort) {
-        const matchedEffort = EFFORTS.find(e => e.toLowerCase() === info.effort.toLowerCase());
-        if (matchedEffort) setEffort(matchedEffort);
-      }
-    });
+    const offModel = bridge.onModelInfo(setModelInfo);
     const offCap = bridge.onCapabilities(caps => {
       setToolCount(caps.tools.length);
     });
@@ -95,9 +91,21 @@ export function Composer({
       setModelOpen(true);
     };
     const onPrefillPrompt = (event: Event) => {
-      const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean }>).detail;
+      const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean; append?: boolean }>).detail;
       if (!detail || typeof detail.prompt !== 'string') return;
-      setText(detail.prompt);
+      const draft = textareaRef.current?.value || '';
+      const next = detail.append && draft.trim() ? `${draft}
+
+${detail.prompt}` : detail.prompt;
+      if (detail.append && new TextEncoder().encode(next.trim()).length > promptByteLimit) {
+        setComposerError(isAr
+          ? 'تتجاوز المخرجات والمسودة الحد الأقصى للرسالة. اختصر المسودة ثم أضف المخرجات مجددًا.'
+          : 'The output and your draft exceed the message limit. Shorten the draft and add the output again.');
+        return;
+      }
+      setComposerError('');
+      setHistoryIndex(null);
+      setText(next);
       if (detail.focus !== false) {
         window.setTimeout(() => {
           const ta = textareaRef.current;
@@ -118,7 +126,7 @@ export function Composer({
       window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
       window.removeEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     };
-  }, []);
+  }, [isAr]);
 
   const modelList = (modelInfo.modelOptions && modelInfo.modelOptions.length > 0)
     ? modelInfo.modelOptions.map(opt => ({
@@ -224,9 +232,21 @@ export function Composer({
     }
   }, [onOpenWorkspace, openSettingsSection]);
 
+  const updateModelSettings = useCallback(async (update: () => Promise<unknown>) => {
+    setModelPending(true);
+    setComposerError('');
+    try {
+      await update();
+    } catch (error) {
+      setComposerError(String(error));
+    } finally {
+      setModelPending(false);
+    }
+  }, []);
+
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
-    if (!hasWorkspace || !trimmed || isStreaming || isLoadingChat || isTooLarge) return;
+    if (!hasWorkspace || !trimmed || isStreaming || isLoadingChat || modelPending || isTooLarge) return;
 
     // Record into prompt history
     setPromptHistory(prev => {
@@ -254,16 +274,15 @@ export function Composer({
         modelList.find(m => m.label.toLowerCase() === q) ??
         modelList.find(m => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q));
       const nextModel = resolved ? resolved.id : requested;
-      setModel(nextModel);
-      bridge.switchModel(nextModel);
+      void updateModelSettings(() => bridge.switchModel(nextModel));
       return;
     }
 
-    onSend(trimmed, model, effort);
+    onSend(trimmed, '', '');
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [hasWorkspace, text, isStreaming, isLoadingChat, onSend, model, effort, modelList, isTooLarge]);
+  }, [hasWorkspace, text, isStreaming, isLoadingChat, modelPending, onSend, modelList, isTooLarge, updateModelSettings]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -372,6 +391,12 @@ export function Composer({
       className="ac-composer shrink-0 px-4 pb-4 pt-2.5 relative"
       style={{ background: 'var(--ac-bg-canvas)', borderTop: '1px solid var(--ac-border)' }}
     >
+      {composerError && (
+        <div className="ac-inline-error mb-2">
+          <span role="alert">{composerError}</span>
+          <button type="button" onClick={() => setComposerError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
+        </div>
+      )}
       {/* Floating Slash Commands Suggestion Menu */}
       {slashMenuOpen && (
         <div className="absolute bottom-full mb-2 start-4 z-50">
@@ -566,9 +591,9 @@ export function Composer({
                     filteredModels.map(m => (
                       <button
                         key={m.id}
+                        disabled={modelControlsDisabled}
                         onClick={() => {
-                          setModel(m.id);
-                          bridge.switchModel(m.id);
+                          void updateModelSettings(() => bridge.switchModel(m.id));
                           setModelOpen(false);
                           setModelSearch('');
                         }}
@@ -608,10 +633,9 @@ export function Composer({
               return (
                 <button
                   key={e}
-                  onClick={() => {
-                    setEffort(e);
-                    bridge.switchEffort(e.toLowerCase());
-                  }}
+                  disabled={modelControlsDisabled}
+                  aria-pressed={isSelected}
+                  onClick={() => void updateModelSettings(() => bridge.switchEffort(e.toLowerCase()))}
                   className="px-2 py-0.5 rounded-md text-xs font-semibold transition-all cursor-pointer hover:text-[var(--ac-text)]"
                   style={
                     isSelected
@@ -729,7 +753,7 @@ export function Composer({
             ) : (
               <button
                 onClick={handleSend}
-                disabled={!hasWorkspace || isLoadingChat || !text.trim() || isTooLarge}
+                disabled={!hasWorkspace || isLoadingChat || modelPending || !text.trim() || isTooLarge}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
                   hasWorkspace && !isLoadingChat && text.trim() && !isTooLarge

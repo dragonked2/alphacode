@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { PanelBoundary } from './components/layout/PanelBoundary';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
 import { ConversationView } from './components/views/ConversationView';
@@ -235,6 +236,7 @@ export default function App() {
   const [selectedExplorerFile, setSelectedExplorerFile] = useState<{ path: string; workingDir: string }>();
   const [terminalVisited, setTerminalVisited] = useState(false);
   const [filesVisited, setFilesVisited] = useState(false);
+  const [reconVisited, setReconVisited] = useState(false);
   const [commandInput, setCommandInput] = useState<InputRequest | null>(null);
   const [rewindSessionId, setRewindSessionId] = useState<string>();
   const [sessionActionError, setSessionActionError] = useState('');
@@ -252,6 +254,7 @@ export default function App() {
   useEffect(() => {
     if (activeTab === 'terminal') setTerminalVisited(true);
     if (activeTab === 'explorer') setFilesVisited(true);
+    if (activeTab === 'recon') setReconVisited(true);
   }, [activeTab]);
 
 
@@ -398,6 +401,7 @@ export default function App() {
             if (
               existing.content === msg.content &&
               existing.isStreaming === msg.isStreaming &&
+              existing.completed === msg.completed &&
               (msg.thinking ?? existing.thinking) === existing.thinking &&
               msg.thinkingActive === existing.thinkingActive &&
               sameTools &&
@@ -891,7 +895,7 @@ export default function App() {
       if (modelCmdMatch) {
         const requested = modelCmdMatch[1]?.trim();
         if (requested) {
-          bridge.switchModel(requested);
+          void bridge.switchModel(requested).catch(error => setSessionActionError(String(error)));
         } else {
           window.dispatchEvent(new CustomEvent('alphacode:open-model-picker'));
         }
@@ -1241,9 +1245,20 @@ export default function App() {
             </div>
           )}
 
-          {activeTab === 'recon' && (
-            <div className="ac-workbench-pane">
-              <ReconDashboard className="h-full" />
+          {(reconVisited || activeTab === 'recon') && (
+            <div hidden={activeTab !== 'recon'} className="ac-workbench-pane">
+              <PanelBoundary key={normalizeWsKey(activeWorkspacePath)} label={isAr ? 'الاستطلاع' : 'Recon'}>
+                <ReconDashboard
+                  className="h-full"
+                  active={activeTab === 'recon'}
+                  onAddToChat={prompt => {
+                    setActiveTab('chat');
+                    window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
+                      detail: { prompt, focus: true, append: true },
+                    }));
+                  }}
+                />
+              </PanelBoundary>
             </div>
           )}
 
@@ -1298,7 +1313,14 @@ export default function App() {
         <Suspense fallback={<div className="ac-dialog-loading" role="status">
           {isAr ? 'جاري فتح الإعدادات…' : 'Opening settings…'}
         </div>}>
-          <SettingsModal onClose={() => setSettingsOpen(false)} onSelectWorkspace={handleSelectWorkspace} workspaceError={workspaceError} />
+          <PanelBoundary label={isAr ? 'الإعدادات' : 'Settings'} onClose={() => setSettingsOpen(false)}>
+            <SettingsModal
+              onClose={() => setSettingsOpen(false)}
+              onSelectWorkspace={handleSelectWorkspace}
+              workspaceError={workspaceError}
+              chatBusy={isStreaming || Boolean(loadingChatId)}
+            />
+          </PanelBoundary>
         </Suspense>
       )}
       {commandPaletteOpen && (
@@ -1307,6 +1329,7 @@ export default function App() {
           onClose={() => setCommandPaletteOpen(false)}
           onNewChat={handleNewChat}
           onQuickOpen={() => setQuickOpen(true)}
+          onError={setSessionActionError}
           onSessionCommand={handleRunSessionCommand}
           onBookmarkChat={handleBookmarkChat}
           onRenameChat={handleRenameChat}

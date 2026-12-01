@@ -2,6 +2,8 @@
 
 use super::{OwnedChat, append_reply};
 
+pub(super) const RESPONSE_READY: &str = "Response ready";
+
 const EMPTY_RESPONSE_MESSAGE: &str =
     "AlphaCode returned no reply. Check the selected model or try sending the prompt again.";
 
@@ -24,7 +26,7 @@ impl OwnedChat {
             append_reply(&mut self.transcript, "\n\n");
             self.finish_turn("No reply received", Some(EMPTY_RESPONSE_MESSAGE.to_owned()));
         } else {
-            self.finish_turn("Response ready", None);
+            self.finish_turn(RESPONSE_READY, None);
         }
     }
 }

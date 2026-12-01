@@ -54,6 +54,7 @@ export function HeaderBar({
     toggleTheme,
     setCommandPaletteOpen,
     setSettingsOpen,
+    openSettingsSection,
     sidebarOpen,
     setSidebarOpen,
     activeTab,
@@ -284,7 +285,7 @@ export function HeaderBar({
           return (
             <button
               type="button"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => openSettingsSection('providers')}
               title={pillTooltip}
               aria-label={pillLabel}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold min-w-0 ac-header-connection max-w-[165px] xl:max-w-[220px] shrink hover:brightness-110 transition cursor-pointer"

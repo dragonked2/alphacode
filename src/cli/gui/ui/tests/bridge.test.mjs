@@ -341,3 +341,69 @@ test('command replies carry a separate prompt ID and surface delivery failures',
   bridge.handleBackendResponse({ request_id: sent[0].request_id, ok: false, error: 'The command no longer needs input' });
   await assert.rejects(pending, /no longer needs input/);
 });
+
+test('scheduler normalizes daemon state and rejects an invalid list', async t => {
+  const bridge = await loadBridge('schedule-state');
+  t.after(() => bridge.stopPolling());
+  let request;
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => { request = JSON.parse(wire); } };
+
+  const list = bridge.scheduleAction();
+  const job = { id: 'job-1', task_description: 'Review notes', paused: true };
+  bridge.handleBackendResponse({
+    action: 'schedule',
+    request_id: request.request_id,
+    ok: true,
+    state: { status: { Paused: { reason: 'manual' } }, total_cycles: 1 },
+    items: [job, null, { task_description: 'Missing ID' }],
+  });
+  const result = await list;
+  assert.equal(result.status, 'Paused');
+  assert.deepEqual(result.items, [job]);
+
+  const malformed = bridge.scheduleAction();
+  bridge.handleBackendResponse({ action: 'schedule', request_id: request.request_id, ok: true });
+  await assert.rejects(malformed, /invalid job list/);
+});
+
+test('model and effort switches publish only acknowledged changes in the selected chat', async t => {
+  const bridge = await loadBridge('switch-settings');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  const route = { provider: 'Provider A', method: 'openai-oauth' };
+
+  const change = bridge.switchModel('shared-model', '__companion__', route);
+  assert.deepEqual(sent[0].value, ['Provider A', 'openai-oauth']);
+  assert.equal(bridge.getModelInfo().model, '');
+  bridge.handleBackendResponse({
+    action: 'model', request_id: sent[0].request_id, ok: true,
+    selected_session_id: '__companion__', model: 'shared-model', provider: 'Provider A',
+  });
+  await change;
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
+  assert.equal(bridge.getModelInfo().provider, 'Provider A');
+
+  const effort = bridge.switchEffort('high');
+  bridge.handleBackendResponse({
+    action: 'effort', request_id: sent.at(-1).request_id, ok: true,
+    selected_session_id: '__companion__', effort: 'high',
+  });
+  await effort;
+  assert.equal(bridge.getModelInfo().effort, 'high');
+
+  const rejected = bridge.switchModel('wrong-model');
+  bridge.handleBackendResponse({
+    action: 'model', request_id: sent.at(-1).request_id, ok: false, error: 'Route is unavailable',
+  });
+  await assert.rejects(rejected, /Route is unavailable/);
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
+
+  const other = bridge.switchModel('other-model', 'other-chat');
+  bridge.handleBackendResponse({
+    action: 'model', request_id: sent.at(-1).request_id, ok: true,
+    selected_session_id: 'other-chat', model: 'other-model',
+  });
+  await other;
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
+});

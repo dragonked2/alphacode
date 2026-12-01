@@ -1293,6 +1293,11 @@ const MessageBubble = React.memo(function MessageBubble({
             defaultExpanded={Boolean(message.isStreaming) || message.toolCalls.some(tc => tc.status === 'running' || tc.status === 'error')}
           />
         )}
+        {message.completed && (
+          <div className="mt-2 text-xs text-[var(--ac-text-muted)]" role="status">
+            {isAr ? 'اكتمل الرد' : 'Response complete'}
+          </div>
+        )}
       </div>
     </div>
   );

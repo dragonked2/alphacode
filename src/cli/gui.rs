@@ -137,6 +137,7 @@ impl OwnedChat {
             "client_prompt_id": self.client_prompt_id,
             "owned_session_id": self.session_id,
             "owned_busy": self.busy,
+            "owned_completed": !self.busy && self.detail == turn_state::RESPONSE_READY,
             "owned_error": self.error,
             "input_request": self.input_request,
             "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
@@ -2346,17 +2347,38 @@ impl Bridge {
                         .collect()
                 })
                 .unwrap_or_default();
-            self.model_options = value.get("model_options").and_then(Value::as_array)
-                .map(|choices| choices.iter().filter_map(|choice| {
-                    let id = choice.get("id")?.as_str()?;
-                    if !self.models.iter().any(|model| model == id) { return None; }
-                    let id = hidden_pool_models_to_display_names(vec![id.into()]).into_iter().next()?;
-                    Some(json!({"id": id, "provider": choice.get("provider").and_then(Value::as_str).unwrap_or(&self.provider)}))
-                }).collect()).unwrap_or_else(|| {
+            self.model_options = value
+                .get("model_options")
+                .and_then(Value::as_array)
+                .map(|choices| {
+                    choices
+                        .iter()
+                        .filter_map(|choice| {
+                            let id = choice.get("id")?.as_str()?;
+                            if !self.models.iter().any(|model| model == id) {
+                                return None;
+                            }
+                            let label = hidden_pool_models_to_display_names(vec![id.into()])
+                                .into_iter()
+                                .next()?;
+                            let mut choice = choice.clone();
+                            choice["id"] = json!(label);
+                            if label != id {
+                                choice.as_object_mut()?.remove("routes");
+                            }
+                            Some(choice)
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| {
                     // An older daemon supplies no connection provenance for
                     // its full catalog. Offer only its active provider/model.
-                    self.models.retain(|model| model == &self.model && !self.provider.is_empty());
-                    self.models.iter().map(|id| json!({"id": id, "provider": self.provider})).collect()
+                    self.models
+                        .retain(|model| model == &self.model && !self.provider.is_empty());
+                    self.models
+                        .iter()
+                        .map(|id| json!({"id": id, "provider": self.provider}))
+                        .collect()
                 });
         }
         // The list and the *selected* model must use the same mapping. Mapping
@@ -2377,6 +2399,15 @@ impl Bridge {
     }
 
     async fn submit_model(&mut self, selected: Option<&str>, model: &str) -> Result<()> {
+        self.submit_model_selection(selected, model, None).await
+    }
+
+    async fn submit_model_selection(
+        &mut self,
+        selected: Option<&str>,
+        model: &str,
+        route: Option<&Value>,
+    ) -> Result<()> {
         let model = model.trim();
         if model.is_empty() || model.len() > 256 {
             bail!("Model name is invalid");
@@ -2392,8 +2423,19 @@ impl Bridge {
         } else {
             selected
         };
-        let result = self.desktop_output("model", target, Some(model)).await?;
+        let result = if let Some(route) = route {
+            let (provider, method): (String, String) =
+                serde_json::from_value(route.clone()).context("Invalid model route")?;
+            let selection = serde_json::to_string(&(model, provider, method))?;
+            self.desktop_output("model_route", target, Some(&selection))
+                .await?
+        } else {
+            self.desktop_output("model", target, Some(model)).await?
+        };
         self.last_runtime_probe = None;
+        if let Some(provider) = result.get("provider").and_then(Value::as_str) {
+            self.provider = provider.to_string();
+        }
         // The server answers with the resolved model id, which for a free-pool
         // selection is the raw internal name. Re-apply the display mapping so a
         // successful switch does not flip the picker back to that name.
@@ -4925,6 +4967,7 @@ impl Bridge {
             own,
             active_dir,
             owned_busy,
+            owned_completed,
             owned_error,
             owned_session_id,
             input_request,
@@ -5010,6 +5053,7 @@ impl Bridge {
                 own,
                 active_dir,
                 owned.busy,
+                !owned.busy && owned.detail == turn_state::RESPONSE_READY,
                 owned.error.clone(),
                 owned.session_id.clone(),
                 owned.input_request.clone(),
@@ -5094,6 +5138,7 @@ impl Bridge {
             "owned_snapshot_seq": owned_snapshot_seq,
             "client_prompt_id": client_prompt_id,
             "owned_busy": owned_busy,
+            "owned_completed": owned_completed,
             "owned_error": owned_error,
             "owned_session_id": owned_session_id,
             "input_request": input_request,
@@ -5317,6 +5362,32 @@ async fn connect_owned_chat(
     let mut client = BridgeSocketClient::connect()
         .await
         .context("Could not connect to AlphaCode")?;
+    // Fresh desktop chats start outside automatic workspace swarm sharing.
+    // Apply this before subscribing, so the initial workspace bind cannot
+    // advertise the chat to sibling sessions in the same workspace.
+    if resume.is_none() {
+        let id = client.alloc_id();
+        client
+            .send_request(&Request::SetFeature {
+                id,
+                feature: crate::protocol::FeatureToggle::Swarm,
+                enabled: false,
+            })
+            .await?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match client.read_event().await? {
+                    ServerEvent::Done { id: reply_id } if reply_id == id => return Ok(()),
+                    ServerEvent::Error { id: reply_id, message, .. } if reply_id == id => {
+                        bail!("{message}")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .context("Could not confirm the chat's workspace sharing preference")??;
+    }
     let request_id = client
         .subscribe_with_info(working_dir, Some(false), resume.clone(), false, false)
         .await?;
@@ -6201,7 +6272,10 @@ async fn run_owned_chat(
                         break;
                     }
                     ServerEvent::Interrupted => {
-                        state.finish_turn("Interrupted", None);
+                        state.finish_turn(
+                            "Interrupted",
+                            Some("The response was interrupted before it finished.".into()),
+                        );
                         break;
                     }
                     ServerEvent::ProviderGuardrail { message, .. } => {
@@ -6215,6 +6289,7 @@ async fn run_owned_chat(
                     } => {
                         if retry_after_secs.is_some() {
                             state.detail = format!("Retrying: {message}");
+                            state.notify_live_change();
                         } else {
                             state.finish_turn("Response failed", Some(message));
                             break;
@@ -6373,14 +6448,15 @@ impl Bridge {
             }
             "model" => {
                 match self
-                    .submit_model(
+                    .submit_model_selection(
                         request.session_id.as_deref(),
                         request.model.as_deref().unwrap_or(""),
+                        request.value.as_ref(),
                     )
                     .await
                 {
                     Ok(()) => {
-                        json!({"ok": true, "action": "model", "model": self.model, "provider": self.provider})
+                        json!({"ok": true, "action": "model", "model": self.model, "provider": self.provider, "selected_session_id": request.session_id})
                     }
                     Err(error) => {
                         json!({"ok": false, "action": "model", "error": format!("{error:#}")})
@@ -6395,7 +6471,9 @@ impl Bridge {
                     )
                     .await
                 {
-                    Ok(()) => json!({"ok": true, "action": "effort", "effort": self.effort}),
+                    Ok(()) => {
+                        json!({"ok": true, "action": "effort", "effort": self.effort, "selected_session_id": request.session_id})
+                    }
                     Err(error) => {
                         json!({"ok": false, "action": "effort", "error": format!("{error:#}")})
                     }

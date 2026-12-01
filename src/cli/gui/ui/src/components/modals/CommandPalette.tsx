@@ -60,6 +60,7 @@ export interface PaletteCommand {
 }
 
 interface CommandPaletteProps {
+  onError: (message: string) => void;
   onClose: () => void;
   onNewChat: () => void;
   onExecuteCommand?: (cmd: string) => void;
@@ -69,7 +70,7 @@ interface CommandPaletteProps {
   onRenameChat: (id: string, title: string) => void;
 }
 
-export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen, onSessionCommand, onBookmarkChat, onRenameChat }: CommandPaletteProps) {
+export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOpen, onSessionCommand, onBookmarkChat, onRenameChat, onError }: CommandPaletteProps) {
   const { lang, dir, toggleLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
@@ -253,7 +254,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         icon: <Cpu size={15} className="text-[#F1C86A]" />,
         action: (arg?: string) => {
           if (arg && arg.trim()) {
-            bridge.switchModel(arg.trim());
+            void bridge.switchModel(arg.trim()).catch(error => onError(String(error)));
           } else {
             openSettingsSection('models');
           }
@@ -639,6 +640,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
       onNewChat,
       setActiveTab,
       onClose,
+      onError,
       onQuickOpen,
       onSessionCommand,
       onBookmarkChat,
