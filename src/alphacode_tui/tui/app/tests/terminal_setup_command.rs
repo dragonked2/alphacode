@@ -74,7 +74,11 @@ fn decode_key_event_via_pty(bytes: &[u8]) -> Option<(crossterm::event::KeyCode, 
     // needed to give the child a controlling terminal.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) == -1 {
+            #[cfg(target_vendor = "apple")]
+            let request = libc::c_ulong::from(libc::TIOCSCTTY);
+            #[cfg(not(target_vendor = "apple"))]
+            let request = libc::TIOCSCTTY;
+            if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, request, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
