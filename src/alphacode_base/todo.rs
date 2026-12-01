@@ -441,9 +441,8 @@ pub fn line_is_deferral_heading(line: &str) -> bool {
     // Strip markdown noise that wraps a heading label: ATX hashes, list
     // bullets, emphasis, blockquote markers, and the closing hashes ATX allows.
     let label = trimmed
-        .trim_start_matches(|ch: char| ch == '#' || ch == '>' || ch.is_whitespace())
-        .trim_start_matches(['-', '*', '+', '_', '~'])
-        .trim_start_matches(|ch: char| ch == '*' || ch == '_' || ch == '~')
+        .trim_start_matches(['#', '>', '-', '*', '+', '_', '~'])
+        .trim_start_matches(char::is_whitespace)
         .trim_end_matches('#')
         .trim()
         .trim_end_matches(['*', '_', '~', ':', '\u{ff1a}'])

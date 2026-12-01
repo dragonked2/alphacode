@@ -1,4 +1,4 @@
-# Adaptive hunting and reproduction correctness — 2026-11-14
+# Adaptive hunting and reproduction correctness â€” 2026-11-14
 
 This pass preserves the pre-existing investigation, reasoning-tool and prompt
 changes in the shared checkout. Its additions are limited to the bundled bounty
