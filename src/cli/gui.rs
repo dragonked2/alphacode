@@ -5282,7 +5282,7 @@ impl Bridge {
         if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
             bail!("Enter a prompt between 1 and 65,536 bytes");
         }
-        const MAX_ENCODED_IMAGE_BYTES: usize = (4 * 1024 * 1024 + 2) / 3 * 4 + 24;
+        const MAX_ENCODED_IMAGE_BYTES: usize = (4usize * 1024 * 1024).div_ceil(3) * 4 + 24;
         if images.len() > 6
             || images.iter().any(|(mime, data)| {
                 !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
