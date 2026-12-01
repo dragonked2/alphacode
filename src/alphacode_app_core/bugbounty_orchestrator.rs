@@ -3529,6 +3529,7 @@ mod tests {
             status,
             response_headers: Vec::new(),
             response_body: Some(body.to_string()),
+            request_header_names: Vec::new(),
             source_tool: "httpflow".to_string(),
         }
     }

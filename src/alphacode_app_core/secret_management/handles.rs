@@ -163,7 +163,10 @@ impl SecretHandleRegistry {
 
     /// Register a new handle
     pub fn register(&self, handle: SecretHandle, metadata: HandleMetadata) -> Result<()> {
-        let mut handles = self.handles.write().unwrap();
+        let mut handles = self
+            .handles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if handles.len() >= self.max_handles {
             return Err(anyhow!("Handle registry full"));
@@ -179,7 +182,10 @@ impl SecretHandleRegistry {
 
     /// Get handle metadata
     pub fn get(&self, handle: &SecretHandle) -> Result<HandleMetadata> {
-        let handles = self.handles.read().unwrap();
+        let handles = self
+            .handles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         handles
             .get(handle.id())
             .cloned()
@@ -188,7 +194,10 @@ impl SecretHandleRegistry {
 
     /// Increment access count
     pub fn increment_access(&self, handle: &SecretHandle) -> Result<()> {
-        let mut handles = self.handles.write().unwrap();
+        let mut handles = self
+            .handles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(metadata) = handles.get_mut(handle.id()) {
             metadata.access_count += 1;
             metadata.last_accessed_ms = Some(chrono::Utc::now().timestamp_millis());
@@ -207,14 +216,20 @@ impl SecretHandleRegistry {
 
     /// Revoke a handle
     pub fn revoke(&self, handle: &SecretHandle) -> Result<()> {
-        let mut handles = self.handles.write().unwrap();
+        let mut handles = self
+            .handles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         handles.remove(handle.id());
         Ok(())
     }
 
     /// List all handles for a session
     pub fn list_session_handles(&self, session_id: &str) -> Vec<(SecretHandle, HandleMetadata)> {
-        let handles = self.handles.read().unwrap();
+        let handles = self
+            .handles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         handles
             .iter()
             .filter(|(_, m)| m.session_id == session_id)
@@ -228,7 +243,10 @@ impl SecretHandleRegistry {
 
     /// Get expired handles
     pub fn get_expired(&self) -> Vec<SecretHandle> {
-        let handles = self.handles.read().unwrap();
+        let handles = self
+            .handles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now_ms = chrono::Utc::now().timestamp_millis();
         handles
             .iter()
@@ -239,7 +257,10 @@ impl SecretHandleRegistry {
 
     /// Get handle count for a session
     pub fn session_handle_count(&self, session_id: &str) -> usize {
-        let handles = self.handles.read().unwrap();
+        let handles = self
+            .handles
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         handles
             .values()
             .filter(|m| m.session_id == session_id)
@@ -248,7 +269,10 @@ impl SecretHandleRegistry {
 
     /// Clean up expired handles
     pub fn cleanup_expired(&self) -> usize {
-        let mut handles = self.handles.write().unwrap();
+        let mut handles = self
+            .handles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now_ms = chrono::Utc::now().timestamp_millis();
         let initial = handles.len();
         handles.retain(|_, m| m.expires_at_ms.is_none_or(|exp| now_ms <= exp));

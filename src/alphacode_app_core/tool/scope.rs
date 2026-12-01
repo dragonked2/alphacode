@@ -39,6 +39,7 @@ use std::sync::{LazyLock, RwLock as StdRwLock};
 
 use serde_json::Value;
 
+use crate::alphacode_command_risk::{SHELL_COMMANDS, WRAPPER_COMMANDS, WRAPPER_FLAGS_WITH_VALUES};
 use crate::alphacode_security_core::probe_runtime::HostRateLimiter;
 use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy};
 use crate::tool::ToolContext;
@@ -561,34 +562,20 @@ fn destination_urls(input: &Value) -> Vec<String> {
     urls
 }
 
-/// Wrapper programs that run another program as one of their arguments.
-///
-/// This mirrors `WRAPPER_COMMANDS` and the unwrapping loop in
-/// `alphacode_command_risk::assess_segment` (that list is private to the
-/// command-risk module, so the contents are duplicated here and must be kept
-/// in step with it). Without unwrapping, the *wrapper* is the segment's
-/// program, it is not in [`SHELL_NETWORK_PROGRAMS`], and the segment is
-/// waved through: `env curl https://out-of-scope.test`,
-/// `sudo nuclei -u https://out-of-scope.test`, `timeout 10 curl ...` and
-/// `xargs curl ...` were all complete scope bypasses.
-const SHELL_WRAPPER_PROGRAMS: &[&str] = &[
-    "sudo", "doas", "env", "nice", "ionice", "time", "timeout", "nohup", "xargs", "command",
-    "builtin", "exec", "setsid", "stdbuf", "chroot", "su", "watch",
-];
-
-/// Wrapper options that consume the following word as their value, mirroring
-/// `WRAPPER_FLAGS_WITH_VALUES` in `alphacode_command_risk` (`nice -n 10`,
-/// `sudo -u nobody`, `timeout -s KILL`).
-const SHELL_WRAPPER_FLAGS_WITH_VALUES: &[&str] = &[
-    "-n",
-    "-u",
-    "-s",
-    "-c",
-    "-k",
-    "--signal",
-    "--adjustment",
-    "--user",
-];
+// Wrapper programs that run another program as one of their arguments are
+// unwrapped before classification, using [`WRAPPER_COMMANDS`] from
+// `alphacode_command_risk` — the single source of truth both gates read.
+// Without unwrapping, the *wrapper* is the segment's program, it is not in
+// [`SHELL_NETWORK_PROGRAMS`], and the segment is waved through:
+// `env curl https://out-of-scope.test`,
+// `sudo nuclei -u https://out-of-scope.test`, `timeout 10 curl ...` and
+// `xargs curl ...` were all complete scope bypasses. (This module used to
+// carry its own copy of the table; the copies could drift, so there is now
+// exactly one list, and a drift test below pins the shared behaviour.)
+//
+// Wrapper options that consume the following word as their value likewise
+// come from [`WRAPPER_FLAGS_WITH_VALUES`] (`nice -n 10`, `sudo -u nobody`,
+// `timeout -s KILL`).
 
 /// Extra value-taking flags for `xargs`, whose grammar the generic table
 /// does not cover (`xargs -I {} curl ...`, `xargs -P 4 curl ...`). `-I`'s
@@ -611,27 +598,19 @@ const XARGS_FLAGS_WITH_VALUES: &[&str] = &[
     "--eof",
 ];
 
-/// Shells and string evaluators, mirroring `SHELL_COMMANDS` in
-/// `alphacode_command_risk`. Their real program is not an operand but the
-/// *contents* of a `-c` / `-Command` string, so the string is re-parsed as
-/// a command line of its own: `sh -c 'nuclei -u https://evil.test'` names
-/// its destination inside the quotes, and a gate that only looks at the
-/// outer segment sees a program (`sh`) that is not a network program.
-const SHELL_SCRIPT_PROGRAMS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "ksh",
-    "fish",
-    "powershell",
-    "powershell.exe",
-    "pwsh",
-    "pwsh.exe",
-    "cmd",
-    "cmd.exe",
-    "eval",
-];
+/// Whether `program` is a shell or string evaluator whose real program is
+/// the *contents* of an inline `-c` / `-Command` string, so the string is
+/// re-parsed as a command line of its own: `sh -c 'nuclei -u
+/// https://evil.test'` names its destination inside the quotes, and a gate
+/// that only looks at the outer segment sees a program (`sh`) that is not a
+/// network program.
+///
+/// The list is [`SHELL_COMMANDS`] from `alphacode_command_risk` (the single
+/// source of truth) minus `source`: `source` runs a *file*, not an inline
+/// string, so there is no script text on the command line to re-parse.
+fn is_shell_script_program(program: &str) -> bool {
+    program != "source" && SHELL_COMMANDS.contains(&program)
+}
 
 /// Deepest wrapper/shell nesting the gate will unwrap before giving up.
 /// `sh -c 'sh -c ...'` chains are legitimate to a couple of levels; past
@@ -699,9 +678,9 @@ fn is_shell_target_flag(program: &str, word: &str) -> bool {
 ///
 /// The program is found the way `alphacode_command_risk` finds it: leading
 /// `VAR=value` assignments are stripped, wrapper programs
-/// ([`SHELL_WRAPPER_PROGRAMS`]: `env`, `xargs`, `nohup`, `time`, `sudo`, …)
+/// ([`WRAPPER_COMMANDS`]: `env`, `xargs`, `nohup`, `time`, `sudo`, …)
 /// are unwrapped together with their own flags and operands, and a shell's
-/// `-c` script ([`SHELL_SCRIPT_PROGRAMS`]: `sh -c '...'`, `eval ...`) is
+/// `-c` script (`sh -c '...'`, `eval ...`; see [`is_shell_script_program`]) is
 /// re-parsed as a command line. Checking only the literal first word let
 /// every one of those spellings carry a network program past this gate.
 pub(crate) fn shell_network_targets(command: &str, working_dir: Option<&Path>) -> Vec<String> {
@@ -759,7 +738,7 @@ fn collect_segment_targets(
             return;
         };
         let wrapper = shell_program_name(word);
-        if !SHELL_WRAPPER_PROGRAMS.contains(&wrapper.as_str()) {
+        if !WRAPPER_COMMANDS.contains(&wrapper.as_str()) {
             break;
         }
         idx += 1;
@@ -783,7 +762,7 @@ fn collect_segment_targets(
                     return;
                 }
                 idx += 1;
-                if SHELL_WRAPPER_FLAGS_WITH_VALUES.contains(&word)
+                if WRAPPER_FLAGS_WITH_VALUES.contains(&word)
                     || (wrapper == "xargs" && XARGS_FLAGS_WITH_VALUES.contains(&word))
                 {
                     // The flag's value is the next word; skip it too.
@@ -811,7 +790,7 @@ fn collect_segment_targets(
     // A shell's destination lives inside its `-c` script. Re-parse the
     // script as a command line; a shell with no inline script (`sh
     // script.sh`, an interactive shell) names no static destination.
-    if SHELL_SCRIPT_PROGRAMS.contains(&program.as_str()) {
+    if is_shell_script_program(&program) {
         if program == "eval" {
             let script = words[idx..].join(" ");
             if !script.is_empty() {
@@ -2130,6 +2109,68 @@ not-in-scope.test
                 "no network target expected: {command}"
             );
         }
+    }
+
+    /// Drift guard for the merged scope/risk tables. The wrapper, flag and
+    /// shell tables live in `alphacode_command_risk` and this gate reads
+    /// them from there — there is no local copy. This test iterates the
+    /// shared tables themselves, so it fails if an entry is added there
+    /// without being honoured here, or if a local table ever reappears and
+    /// diverges: every entry must produce the unwrapping / re-parsing
+    /// behaviour the risk gate's classification assumes.
+    #[test]
+    fn scope_gate_honours_every_shared_wrapper_and_shell_table_entry() {
+        // Every wrapper in the shared table unwraps here too, exposing the
+        // network program underneath.
+        for wrapper in WRAPPER_COMMANDS {
+            let command = format!("{wrapper} curl https://evil.test/");
+            let targets = shell_network_targets(&command, None);
+            assert!(
+                targets.iter().any(|target| target.contains("evil.test")),
+                "shared wrapper {wrapper} must unwrap in the scope gate: {command} -> {targets:?}"
+            );
+        }
+        // Every value-taking wrapper flag in the shared table is consumed
+        // together with its value; otherwise the value would be mistaken
+        // for the wrapped program and the real one never classified.
+        for flag in WRAPPER_FLAGS_WITH_VALUES {
+            let command = format!("sudo {flag} somevalue curl https://evil.test/");
+            let targets = shell_network_targets(&command, None);
+            assert!(
+                targets.iter().any(|target| target.contains("evil.test")),
+                "shared wrapper flag {flag} must consume its value: {command} -> {targets:?}"
+            );
+        }
+        // Every shell in the shared table has its inline script re-parsed,
+        // except `source`, which runs a file (there is no inline script).
+        for shell in SHELL_COMMANDS {
+            assert_eq!(
+                is_shell_script_program(shell),
+                *shell != "source",
+                "script-program view must track the shared shell table: {shell}"
+            );
+            if *shell == "source" {
+                continue;
+            }
+            let command = if *shell == "eval" {
+                "eval curl https://evil.test/".to_string()
+            } else {
+                format!("{shell} -c 'curl https://evil.test/'")
+            };
+            let targets = shell_network_targets(&command, None);
+            assert!(
+                targets.iter().any(|target| target.contains("evil.test")),
+                "shared shell {shell} must have its inline script re-parsed: {command} -> {targets:?}"
+            );
+        }
+        // A program in neither shared table is neither a wrapper nor a
+        // script program here.
+        assert!(!is_shell_script_program("curl"));
+        assert!(!is_shell_script_program("source"));
+        assert!(
+            shell_network_targets("source build.sh", None).is_empty(),
+            "sourcing a file names no network destination"
+        );
     }
 
     /// `env curl <out-of-scope>` through the full gate: the wrapper is the

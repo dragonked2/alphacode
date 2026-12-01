@@ -1604,7 +1604,10 @@ impl Agent {
                         if saw_message_end
                             && !self.is_graceful_shutdown()
                             && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
-                            && let Some(notice) = Self::work_remaining_notice(&text_content)
+                            && let Some(notice) = Self::work_remaining_notice(
+                                &text_content,
+                                self.session_work_remaining(),
+                            )
                         {
                             logging::warn(
                                 "Turn ended with work the reply described as unfinished; continuation budget exhausted",

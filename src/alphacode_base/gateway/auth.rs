@@ -66,6 +66,30 @@ pub(super) fn extract_ws_auth(
     })
 }
 
+/// Refuse an extracted auth that came from the query string.
+///
+/// Query-string tokens end up in proxy logs, browser history and server
+/// access logs, so the gateway never accepts them: the device must send
+/// `Authorization: Bearer <token>`. The decision used to be inlined in the
+/// handshake callback (with a second copy as a post-handshake bail); it
+/// lives here so the refusal itself is unit-testable.
+// The error type is tungstenite's handshake `ErrorResponse`, fixed by the
+// callback signature this feeds; it cannot be boxed without changing the
+// protocol-facing type.
+#[allow(clippy::result_large_err)]
+pub(super) fn refuse_query_token_source(
+    auth: &WsAuth,
+) -> std::result::Result<(), tokio_tungstenite::tungstenite::handshake::server::ErrorResponse> {
+    if auth.source == WsAuthSource::Query {
+        return Err(ws_error_response(
+            401,
+            "Unauthorized",
+            "Query-string tokens are not accepted; use the Authorization: Bearer header",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_bearer_token(header_value: &str) -> Option<&str> {
     let mut parts = header_value.split_whitespace();
     let scheme = parts.next()?;
@@ -160,6 +184,92 @@ pub(super) fn ws_error_response(
     *response.status_mut() =
         tokio_tungstenite::tungstenite::http::StatusCode::INTERNAL_SERVER_ERROR;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Request = tokio_tungstenite::tungstenite::handshake::server::Request;
+
+    fn make_request(uri: &str, authorization: Option<String>) -> Request {
+        let mut builder = tokio_tungstenite::tungstenite::http::Request::builder().uri(uri);
+        if let Some(value) = authorization {
+            builder = builder.header("authorization", value);
+        }
+        builder.body(()).expect("static request builds")
+    }
+
+    fn valid_token() -> String {
+        "a1".repeat(32)
+    }
+
+    fn other_token() -> String {
+        "b2".repeat(32)
+    }
+
+    #[test]
+    fn header_token_extracts_as_header_source_and_is_accepted() {
+        let token = valid_token();
+        let request = make_request("/ws", Some(format!("Bearer {token}")));
+        let auth = extract_ws_auth(&request).expect("header token extracts");
+        assert_eq!(auth.source, WsAuthSource::Header);
+        assert_eq!(auth.token, token);
+        assert!(refuse_query_token_source(&auth).is_ok());
+    }
+
+    #[test]
+    fn query_token_extracts_as_query_source_and_is_refused() {
+        // The extraction still *finds* the query token (so the refusal is a
+        // deliberate policy decision, not a parse miss), and the refusal is
+        // what the handshake callback returns: a 401.
+        let token = valid_token();
+        let request = make_request(&format!("/ws?token={token}"), None);
+        let auth = extract_ws_auth(&request).expect("query token extracts");
+        assert_eq!(auth.source, WsAuthSource::Query);
+        let error = refuse_query_token_source(&auth).expect_err("query tokens are refused");
+        assert_eq!(error.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn conflicting_header_and_query_tokens_are_rejected() {
+        let request = make_request(
+            &format!("/ws?token={}", other_token()),
+            Some(format!("Bearer {}", valid_token())),
+        );
+        let error = extract_ws_auth(&request).expect_err("conflicting sources are rejected");
+        assert_eq!(error.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn identical_header_and_query_tokens_resolve_to_the_header() {
+        let token = valid_token();
+        let request = make_request(
+            &format!("/ws?token={token}"),
+            Some(format!("Bearer {token}")),
+        );
+        let auth = extract_ws_auth(&request).expect("matching tokens extract");
+        assert_eq!(auth.source, WsAuthSource::Header);
+        assert!(refuse_query_token_source(&auth).is_ok());
+    }
+
+    #[test]
+    fn malformed_and_missing_tokens_are_rejected() {
+        // Well-formed source, malformed token (not 64 hex chars).
+        let request = make_request("/ws?token=short", None);
+        let error = extract_ws_auth(&request).expect_err("malformed token is rejected");
+        assert_eq!(error.status().as_u16(), 401);
+
+        // No token anywhere.
+        let request = make_request("/ws", None);
+        let error = extract_ws_auth(&request).expect_err("missing token is rejected");
+        assert_eq!(error.status().as_u16(), 401);
+
+        // A non-Bearer authorization scheme is not a token source.
+        let request = make_request("/ws", Some(format!("Token {}", valid_token())));
+        let error = extract_ws_auth(&request).expect_err("wrong scheme is rejected");
+        assert_eq!(error.status().as_u16(), 401);
+    }
 }
 
 // ---------------------------------------------------------------------------

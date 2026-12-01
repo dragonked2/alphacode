@@ -670,6 +670,11 @@ impl Tool for InvestigationTool {
                     "finding proof no longer matches observed exchanges"
                 );
                 finding.proof = Some(proof.clone());
+                // Record the auth context the proof exchange was actually
+                // performed under, so the stored finding carries it for the
+                // report surfaces (severity preconditions, the adversarial
+                // review in the decision path below).
+                finding.populate_auth_context_from_proof();
                 // The gates, adversarial review, arbitration and severity
                 // assessment run through the one decision path the
                 // Validate and Report phases consume

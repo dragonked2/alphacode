@@ -29,7 +29,8 @@ pub mod control;
 mod registry;
 pub use crate::alphacode_gateway_types::{PairedDevice, PairingCode};
 use auth::{
-    AuthorizedDevice, WsAuth, WsAuthSource, authorize_ws_device, extract_ws_auth, ws_error_response,
+    AuthorizedDevice, WsAuth, WsAuthSource, authorize_ws_device, extract_ws_auth,
+    refuse_query_token_source, ws_error_response,
 };
 pub use control::{
     PairingInvite, RemoteCommand, RemoteStatus, ToggleOutcome, create_pairing_invite,
@@ -363,13 +364,7 @@ async fn handle_ws_connection(
                 }
 
                 let ws_auth = extract_ws_auth(request)?;
-                if ws_auth.source == WsAuthSource::Query {
-                    return Err(ws_error_response(
-                        401,
-                        "Unauthorized",
-                        "Query-string tokens are not accepted; use the Authorization: Bearer header",
-                    ));
-                }
+                refuse_query_token_source(&ws_auth)?;
                 // Reload from disk to pick up newly paired or revoked devices.
                 let device = authorize_ws_device(&DeviceRegistry::load(), &ws_auth.token)?;
                 let mut guard = auth_cb

@@ -370,6 +370,14 @@ pub(crate) fn decide_hunt_finding(
     policy: &crate::alphacode_security_core::ScopePolicy,
 ) -> Result<FindingDecision> {
     use crate::alphacode_security_core::{QualityControl, SeverityAssessment, VerifierVerdict};
+    // Derive the finding's auth context from its proof exchange before any
+    // consumer reads it: the adversarial review's IDOR disproof branch keys
+    // on `auth_context == "unauthenticated"`, and the field otherwise sits
+    // at its `"unknown"` initialiser forever. The caller's finding is not
+    // mutated; the finalize path populates its own stored copy the same way.
+    let mut finding = finding.clone();
+    finding.populate_auth_context_from_proof();
+    let finding = &finding;
     let mut validation = validate_hunt_finding(state, finding, policy)?;
     let review = QualityControl::adversarial_review(finding, &validation, "validation_engine");
     validation.final_confidence = QualityControl::apply_confidence_adjustment(
@@ -629,7 +637,11 @@ pub fn ranked_hunt_queue(
         let Some(lead) = next else {
             break;
         };
-        let experiment = lead.research.plan.as_ref().expect("structured plan");
+        // A lead without a structured plan has no oracle to budget a probe
+        // against; skip it instead of asserting the plan exists.
+        let Some(experiment) = lead.research.plan.as_ref() else {
+            continue;
+        };
         selected.insert(lead.id.clone());
         queue.push(ProbeBudget {
             hypothesis_id: lead.id.clone(),
@@ -671,7 +683,7 @@ fn scored_queue_entries(
         .iter()
         .filter_map(|scored| {
             let entry = queue.iter().find(|e| e.hypothesis_id == scored.id)?;
-            let mut value = serde_json::to_value(entry).expect("serializable budget");
+            let mut value = serde_json::to_value(entry).ok()?;
             value["score"] = json!(scored.score);
             value["rationale"] = json!(scored.rationale);
             value["inadmissible"] = json!(scored.inadmissible);
@@ -1283,6 +1295,7 @@ mod tests {
             status,
             response_headers: Vec::new(),
             response_body: None,
+            request_header_names: Vec::new(),
             source_tool: "httpflow".to_string(),
         }
     }

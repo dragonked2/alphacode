@@ -1320,7 +1320,8 @@ impl Agent {
                 // describes unfinished work, the budget ran out — say so in
                 // the returned text instead of ending silently.
                 if !Self::is_guardrail_stop_reason(stop_reason.as_deref())
-                    && let Some(notice) = Self::work_remaining_notice(&text_content)
+                    && let Some(notice) =
+                        Self::work_remaining_notice(&text_content, self.session_work_remaining())
                 {
                     logging::warn(
                         "Turn ended with work the reply described as unfinished; continuation budget exhausted",
