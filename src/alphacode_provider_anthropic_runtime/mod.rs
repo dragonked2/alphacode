@@ -1698,7 +1698,11 @@ async fn stream_response(
             }
         };
         let chunk_str = String::from_utf8_lossy(&chunk);
-        buffer.push_str(&chunk_str);
+        // Cap the reassembly buffer (audit W-01): a delimiter-free trickle
+        // would otherwise grow `buffer` without bound, since
+        // `parse_sse_event` only drains complete events.
+        crate::alphacode_provider_core::append_sse_chunk(&mut buffer, &chunk_str)
+            .context("Anthropic SSE stream buffer limit exceeded")?;
 
         // Process complete SSE events
         while let Some(event) = parse_sse_event(&mut buffer) {

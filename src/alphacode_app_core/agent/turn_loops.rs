@@ -204,7 +204,13 @@ impl Agent {
             if let Some(cached) = cached_tools.as_mut() {
                 super::turn_execution::retain_available_tool_definitions(cached, &capability_names);
             }
-            let tools: &[ToolDefinition] = cached_tools.as_deref().unwrap();
+            // `cached_tools` is always populated by the block above; the
+            // empty fallback replaces a panic with a tool-less iteration
+            // if that invariant is ever broken (W-18).
+            let tools: &[ToolDefinition] = match cached_tools.as_deref() {
+                Some(tools) => tools,
+                None => &[],
+            };
             let messages: std::sync::Arc<[Message]> = messages.into();
             // Non-blocking memory: uses pending result from last turn, spawns check for next turn
             // Only rebuild memory prompt on fresh user turns (not every tool-result iteration)

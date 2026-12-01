@@ -1,5 +1,124 @@
+# AlphaCode configuration example.
+#
 # Copy this file to ~/.alphacode/config.toml, or use ALPHACODE_HOME
-# to choose the directory. Leave provider selection to alphacode login.
+# to choose the directory. Leave provider selection to `alphacode login`.
+#
+# Every section and key below exists in the binary's config schema
+# (src/alphacode_base/config.rs `Config`, with the section types in
+# src/alphacode_config_types/). Values shown are the shipped defaults
+# or safe placeholders — uncomment and edit only what you want to change.
+# Unknown keys are ignored, and every key is optional.
+
 [display]
 # Align the transcript at the left edge of the terminal.
 centered = false
+# How file diffs are shown: "off", "inline", "full-inline", "pinned", "file".
+diff_mode = "inline"
+# Capture mouse events (scroll wheel; disables terminal text selection).
+mouse_capture = true
+# Render emoji in terminal-facing output.
+emoji = true
+
+[provider]
+# Reasoning effort for the OpenAI Responses API.
+openai_reasoning_effort = "medium"
+# Reasoning effort for the Anthropic Messages API (unset by default).
+# anthropic_reasoning_effort = "medium"
+# Cross-provider failover: "countdown" (default) or "manual".
+cross_provider_failover = "countdown"
+# Try another account on the same provider before switching providers.
+same_provider_account_failover = true
+# Seconds with no streamed data before a request times out.
+stream_idle_timeout_secs = 300
+# Maximum streaming attempts (including the first) before output appears.
+stream_max_attempts = 3
+
+# Named OpenAI-compatible provider profiles live under [providers.<name>]:
+# [providers.my-gateway]
+# type = "openai-compatible"
+# base_url = "https://llm.example.com/v1"
+# api_key_env = "MY_GATEWAY_API_KEY"
+
+[compaction]
+# Compaction mode: "reactive" (default), "proactive", or "semantic".
+mode = "reactive"
+# Turns of lookahead when projecting token growth (proactive mode).
+lookahead_turns = 15
+# Minimum turns between two compactions (proactive/semantic modes).
+min_turns_between_compactions = 10
+
+[features]
+# Enable memory retrieval/extraction.
+memory = true
+# Enable swarm coordination.
+swarm = true
+# Automatic follow-up when a reply reports its own work as unfinished.
+auto_poke = true
+# Update channel: "stable" (releases only) or "main" (latest commits).
+update_channel = "stable"
+
+[websearch]
+# Preferred search engine: "duckduckgo", "bing", or "searxng".
+engine = "duckduckgo"
+# Bing market used for Bing searches.
+bing_market = "en-US"
+
+[tools]
+# Tools to remove from the exposed set (after profile/allow-list apply).
+disabled = []
+# Disable all built-in tools unless an allow-list is provided.
+disable_base_tools = false
+
+[agents]
+# Maximum live swarm worker agents in one swarm (0 = hard cap only).
+swarm_max_concurrent_agents = 32
+# Maximum nodes one task graph may grow to (0 disables the cap).
+plan_max_nodes = 40
+# Use the LLM sidecar for memory relevance/extraction.
+memory_sidecar_enabled = true
+
+[hooks]
+# Milliseconds to wait for the pre-tool gate hook before failing open.
+pre_tool_timeout_ms = 5000
+# Lifecycle hook commands (unset by default), e.g.:
+# turn_start = "my-script.sh"
+# pre_tool = "my-gate.sh"
+
+[ambient]
+# Enable ambient (background) mode.
+enabled = false
+# Minimum/maximum interval between ambient cycles, in minutes.
+min_interval_minutes = 5
+max_interval_minutes = 120
+# Pause ambient work while the user has an active session.
+pause_on_active_session = true
+
+[notifications]
+# Desktop notification when a long agent turn completes.
+turn_complete = true
+# Minimum turn duration, in seconds, before completion notifies.
+turn_complete_min_secs = 120
+
+[safety]
+# Enable email notifications (SMTP/IMAP details are set per account).
+email_enabled = false
+# SMTP port for outgoing notification mail.
+email_smtp_port = 587
+# IMAP port for incoming email replies.
+email_imap_port = 993
+# Enable Telegram notifications (bot token/chat id set per account).
+telegram_enabled = false
+# Enable Discord notifications (bot token/channel id set per account).
+discord_enabled = false
+
+[gateway]
+# Enable the WebSocket gateway for iOS/web clients.
+enabled = false
+# TCP port the gateway listens on.
+port = 7643
+# Bind address (loopback by default; non-loopback binds require TLS).
+bind_addr = "127.0.0.1"
+
+[power]
+# Prevent automatic system sleep while a session is actively streaming.
+prevent_sleep_while_streaming = true

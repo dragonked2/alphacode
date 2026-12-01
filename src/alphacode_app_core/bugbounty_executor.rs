@@ -899,7 +899,11 @@ async fn build_tool_inputs(
                 .into_iter()
                 .map(|url| {
                     let mut call = serde_json::json!({ "url": url });
-                    seed_call_timeout(call.as_object_mut().expect("object"), 120);
+                    // The literal above is always an object; if-let keeps
+                    // that guarantee local instead of asserting it (W-18).
+                    if let Some(object) = call.as_object_mut() {
+                        seed_call_timeout(object, 120);
+                    }
                     call
                 })
                 .collect();
@@ -919,7 +923,11 @@ async fn build_tool_inputs(
                 .into_iter()
                 .map(|url| {
                     let mut call = serde_json::json!({ "url": url });
-                    seed_call_timeout(call.as_object_mut().expect("object"), 30);
+                    // The literal above is always an object; if-let keeps
+                    // that guarantee local instead of asserting it (W-18).
+                    if let Some(object) = call.as_object_mut() {
+                        seed_call_timeout(object, 30);
+                    }
                     call
                 })
                 .collect();

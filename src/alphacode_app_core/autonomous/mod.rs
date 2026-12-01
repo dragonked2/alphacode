@@ -4,6 +4,17 @@
 //! software engineering agent: hierarchical agents, task decomposition,
 //! agent reports, checkpoints, quality gates, resource monitoring, and
 //! configurable limits.
+//!
+//! # Status: NOT wired into the agent loop (audit W-15)
+//!
+//! As of the 2026-12-01 audit, nothing outside this module references
+//! `MainBrain`, `CheckpointManager`, `QualityGate`, `ResourceMonitor`, or
+//! `TaskDecomposition` — the running agent does not plan, checkpoint, or
+//! gate work through any of this code. The module is retained deliberately
+//! (it is the plan2.md design's implementation and its own tests pass),
+//! but it is *dormant*: do not mistake anything here for live behaviour,
+//! and do not cite it as a capability of the shipped agent. If it is ever
+//! wired in, update this note in the same change.
 
 pub mod checkpoint_manager;
 pub mod main_brain;

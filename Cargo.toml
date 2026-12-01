@@ -84,6 +84,8 @@ hmac = "0.12"
 hex = "0.4"
 open = "5"
 uuid = { version = "1", features = ["v4", "v5"] }
+# Patch-level floor (0.9.3), not a bare "0.9": deliberate — raise it only
+# as its own change, with the RNG call sites re-checked.
 rand = "0.9.3"
 zeroize = { version = "1", features = ["derive"] }
 regex = "1"
@@ -99,6 +101,10 @@ tar = "0.4"
 # Windows because it had no zip extractor at all.
 # Reuse flate2's existing Rust backend; do not compile the unused Zopfli
 # encoder and second zlib-rs backend for archive extraction.
+# NOTE (audit W-32): the `zip` 9 lineage is a major-version jump from the
+# widely used 2.x/4.x lines. The pin is left unchanged here, but confirm
+# the 9.x lineage is intended (and its archive-extraction API is the one
+# the updater builds against) before the next dependency bump.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 thiserror = "1"
 proctitle = "0.1"
@@ -142,7 +148,16 @@ mdwright-latex = "0.1.3"
 arboard = { version = "3", features = ["wayland-data-control"] }
 
 # Optional integrations
+# The alpha pin is required by the current notify_email implementation
+# (src/alphacode_notify_email/mod.rs::poll_imap_once), which builds its
+# client through `imap::ClientBuilder` and selects TLS with
+# `imap::ConnectionMode::AutoTls` — the builder API that the
+# 3.0.0-alpha.15 line provides and that the code is written against.
+# Re-evaluate against a stable imap release before removing the alpha;
+# do not "tidy" this to a round version without porting that call site.
 imap = { version = "3.0.0-alpha.15", default-features = true, optional = true }
+# Patch-level floor (0.11.22), not a bare "0.11": deliberate, like rand
+# above — bump it as its own change.
 lettre = { version = "0.11.22", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"], optional = true }
 mail-parser = { version = "0.9", optional = true }
 

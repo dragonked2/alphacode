@@ -106,12 +106,7 @@ impl MuseGateway {
 
     /// Connect with an already-minted gateway token.
     pub async fn connect_with_token(vm_id: &str, hatch_token: &str) -> Result<Self> {
-        let url = format!(
-            "wss://{}/v1/noise?vm_id={}&auth_token={}",
-            auth::GATEWAY_HOST,
-            urlencoding_encode(vm_id),
-            urlencoding_encode(hatch_token),
-        );
+        let url = gateway_noise_url(vm_id, hatch_token);
 
         Self::connect_at(&url, vm_id, CONNECT_TIMEOUT).await
     }
@@ -374,14 +369,30 @@ impl MuseGateway {
                 } else {
                     &mut error_body
                 };
+                // The per-frame reassembly cap in `read_frame` does not bound
+                // the application-level total across frames, so enforce the
+                // same 32 MiB ceiling here before extending either sink.
+                if sink.len().saturating_add(response.body.len()) > MAX_BUFFERED_CHUNK_BYTES {
+                    anyhow::bail!(
+                        "Muse gateway response body exceeds the {}-byte limit",
+                        MAX_BUFFERED_CHUNK_BYTES
+                    );
+                }
                 sink.extend_from_slice(&response.body);
                 finished = response.end_body;
             } else if let Some(BodyChunk { data, end_body }) = frame.body_chunk {
-                if matches!(status, Some(s) if (200..300).contains(&s)) {
-                    collected.extend_from_slice(&data);
+                let sink = if matches!(status, Some(s) if (200..300).contains(&s)) {
+                    &mut collected
                 } else {
-                    error_body.extend_from_slice(&data);
+                    &mut error_body
+                };
+                if sink.len().saturating_add(data.len()) > MAX_BUFFERED_CHUNK_BYTES {
+                    anyhow::bail!(
+                        "Muse gateway response body exceeds the {}-byte limit",
+                        MAX_BUFFERED_CHUNK_BYTES
+                    );
                 }
+                sink.extend_from_slice(&data);
                 finished = end_body;
             }
         }
@@ -598,6 +609,33 @@ async fn next_binary(
             _ => continue,
         }
     }
+}
+
+/// Build the gateway WebSocket URL (W-20 exception, documented).
+///
+/// SECURITY EXCEPTION: the gateway token travels in the `auth_token` query
+/// parameter. That is the upstream muse.ai gateway protocol's design — the
+/// `/v1/noise` endpoint takes its credentials this way and offers no header
+/// alternative for this client handshake — so it cannot be moved into an
+/// `Authorization` header without breaking the connection. This mirrors,
+/// in reverse, the local gateway's `refuse_query_token_source` policy
+/// (`alphacode_base::gateway::auth`): alphacode's *own* gateway refuses
+/// query-string tokens because it controls that protocol; here alphacode
+/// is the client of someone else's protocol and must follow it.
+///
+/// Mitigations: the token is a short-lived, per-connection hatch token
+/// minted just before this call (see `connect`), both values are
+/// percent-encoded, and the constructed URL must NEVER be logged, put in
+/// an error message, or formatted for display — callers pass it straight
+/// to `connect_at`. Keep this function the only place the token is
+/// formatted into a URL.
+fn gateway_noise_url(vm_id: &str, hatch_token: &str) -> String {
+    format!(
+        "wss://{}/v1/noise?vm_id={}&auth_token={}",
+        auth::GATEWAY_HOST,
+        urlencoding_encode(vm_id),
+        urlencoding_encode(hatch_token),
+    )
 }
 
 fn random_i64() -> i64 {
@@ -911,6 +949,29 @@ mod tests {
             format!("{err:#}").contains("Noise transport decrypt failed"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn gateway_noise_url_carries_percent_encoded_credentials_in_query() {
+        // W-20 regression pin: the upstream protocol requires the token in
+        // the query string (see `gateway_noise_url`'s comment). This test
+        // proves the URL's *format* — scheme, host, path, parameter names,
+        // and percent-encoding of both values — and nothing more: it does
+        // not (and cannot, from here) prove the URL is never logged at a
+        // call site. That half of the exception is a code-review rule
+        // stated on the builder; this builder is the only place the token
+        // is formatted into a URL.
+        let url = gateway_noise_url("vm 1/x", "tok en/?");
+        assert_eq!(
+            url,
+            format!(
+                "wss://{}/v1/noise?vm_id=vm%201%2Fx&auth_token=tok%20en%2F%3F",
+                auth::GATEWAY_HOST
+            )
+        );
+        // A token with no reserved characters passes through unchanged.
+        let url = gateway_noise_url("vm-1", "abc123");
+        assert!(url.ends_with("?vm_id=vm-1&auth_token=abc123"), "{url}");
     }
 
     #[test]

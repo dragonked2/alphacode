@@ -24,6 +24,25 @@
 
 use std::path::PathBuf;
 
+/// Whether this environment must be able to run the GUI screenshot test.
+/// Set `ALPHACODE_REQUIRE_GUI_TEST=1` (or `true`) in CI jobs that provide
+/// Chrome and the built frontend: the self-skip branches below then fail
+/// the test instead of silently passing, so a missing prerequisite can
+/// never masquerade as coverage. Unset (local runs) keeps the skip.
+fn gui_test_required() -> bool {
+    std::env::var("ALPHACODE_REQUIRE_GUI_TEST")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// Report a GUI-test prerequisite that is missing: a hard failure when
+/// [`gui_test_required`], otherwise the historical self-skip message.
+fn skip_or_fail(reason: &str) {
+    if gui_test_required() {
+        panic!("ALPHACODE_REQUIRE_GUI_TEST is set but {reason}");
+    }
+    eprintln!("SKIP gui screenshot test: {reason}");
+}
+
 /// Locate a Chrome/Chromium binary. Returns `None` when no browser is
 /// installed (the test then self-skips).
 fn find_headless_chrome() -> Option<PathBuf> {
@@ -58,23 +77,25 @@ fn find_headless_chrome() -> Option<PathBuf> {
 /// The test self-skips (with a printed reason) when the environment
 /// cannot run it — no Chrome/Chromium on PATH, or the frontend has not
 /// been built into `src/cli/gui/ui/dist`. The `gui-screenshot` CI job
-/// provides both, so in CI this always executes for real.
+/// provides both, so in CI this always executes for real; setting
+/// `ALPHACODE_REQUIRE_GUI_TEST=1` turns either skip into a failure so a
+/// CI job that loses a prerequisite cannot go silently green.
 #[tokio::test]
 async fn gui_screenshot_with_headless_chrome() {
     use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
     let Some(chrome) = find_headless_chrome() else {
-        eprintln!("SKIP gui screenshot test: no Chrome/Chromium binary on PATH");
+        skip_or_fail("no Chrome/Chromium binary on PATH");
         return;
     };
     let dist_index =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/cli/gui/ui/dist/index.html");
     if !dist_index.is_file() {
-        eprintln!(
-            "SKIP gui screenshot test: {} not found — build the frontend first \
+        skip_or_fail(&format!(
+            "{} not found — build the frontend first \
              (npm ci && npm run build in src/cli/gui/ui)",
             dist_index.display()
-        );
+        ));
         return;
     }
 

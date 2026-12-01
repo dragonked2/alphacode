@@ -209,7 +209,9 @@ impl ZcodeProvider {
             .await
             .context("failed to reach the Z.ai coding plan model catalog")?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::alphacode_provider_core::read_body_capped_text(response, 8 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
         if !status.is_success() {
             anyhow::bail!("ZCode model catalog error (HTTP {status}): {body}");
         }
@@ -479,6 +481,11 @@ async fn process_sse_stream(
     let sse_chunk_timeout = crate::alphacode_base::provider::stream_idle_timeout();
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
+    // Offset of the first unconsumed byte in `buffer`. Lines are consumed
+    // by advancing this cursor (with periodic compaction) instead of
+    // copying the remaining buffer per line (audit W-33).
+    let mut buffer_start = 0usize;
+    let mut malformed_events = 0usize;
     let mut state = SseState::default();
 
     loop {
@@ -492,19 +499,49 @@ async fn process_sse_stream(
             ),
         };
 
+        // Compact once per refill, rather than once per SSE line.
+        if buffer_start > 0 && buffer_start >= buffer.len() / 2 {
+            buffer.drain(..buffer_start);
+            buffer_start = 0;
+        }
         buffer.push_str(&String::from_utf8_lossy(&chunk));
 
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim_end_matches('\r').to_string();
-            buffer = buffer[line_end + 1..].to_string();
+        while let Some(relative_end) = buffer[buffer_start..].find('\n') {
+            let line_end = buffer_start + relative_end;
+            let line = buffer[buffer_start..line_end]
+                .trim_end_matches('\r')
+                .to_string();
+            buffer_start = line_end + 1;
+            if buffer_start == buffer.len() {
+                buffer.clear();
+                buffer_start = 0;
+            }
             if line.is_empty() || line.starts_with(':') {
                 continue;
             }
             let Some(data) = crate::alphacode_base::util::sse_data_line(&line) else {
                 continue;
             };
-            let Ok(event) = serde_json::from_str::<SseEvent>(data) else {
-                continue;
+            // Malformed events are dropped, but not silently (audit W-22):
+            // count and log them, and bail once a stream is clearly
+            // garbage — the same fail-fast spirit as Copilot, which bails
+            // on its first invalid SSE JSON payload.
+            let event = match serde_json::from_str::<SseEvent>(data) {
+                Ok(event) => event,
+                Err(error) => {
+                    malformed_events += 1;
+                    crate::alphacode_base::logging::warn(&format!(
+                        "ZCode dropped malformed SSE event #{malformed_events}: {error}"
+                    ));
+                    if malformed_events > crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS {
+                        anyhow::bail!(
+                            "ZCode stream exceeded the malformed SSE event limit \
+                             ({malformed_events} > {})",
+                            crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS
+                        );
+                    }
+                    continue;
+                }
             };
 
             match event.r#type.as_str() {
@@ -650,6 +687,13 @@ async fn process_sse_stream(
                 _ => {}
             }
         }
+
+        // Whatever remains has no line delimiter yet: cap it so a
+        // delimiter-free trickle cannot grow the buffer without bound
+        // (audit W-01).
+        crate::alphacode_provider_core::ensure_sse_incomplete_within_cap(
+            buffer.len() - buffer_start,
+        )?;
     }
 
     anyhow::bail!(crate::alphacode_provider_core::turn_stream::INCOMPLETE_STREAM)
@@ -849,5 +893,60 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn static_response(payload: Vec<u8>) -> reqwest::Response {
+        let response = http::Response::builder()
+            .status(200)
+            .header("content-type", "text/event-stream")
+            .body(payload)
+            .expect("static response");
+        response.into()
+    }
+
+    #[tokio::test]
+    async fn sse_stream_tolerates_a_few_malformed_events() {
+        let (tx, _rx) = mpsc::channel::<Result<StreamEvent>>(64);
+        let mut payload = String::new();
+        for _ in 0..3 {
+            payload.push_str("data: {not-json}\n");
+        }
+        payload.push_str("data: {\"type\":\"message_stop\"}\n\n");
+        process_sse_stream(static_response(payload.into_bytes()), tx)
+            .await
+            .expect("a few malformed events are dropped, not fatal");
+    }
+
+    #[tokio::test]
+    async fn sse_stream_bails_after_too_many_malformed_events() {
+        let (tx, _rx) = mpsc::channel::<Result<StreamEvent>>(64);
+        let mut payload = String::new();
+        for _ in 0..=crate::alphacode_provider_core::MAX_MALFORMED_SSE_EVENTS {
+            payload.push_str("data: {not-json}\n");
+        }
+        payload.push_str("data: {\"type\":\"message_stop\"}\n\n");
+        let err = process_sse_stream(static_response(payload.into_bytes()), tx)
+            .await
+            .expect_err("an unbounded run of malformed events must fail the stream");
+        assert!(
+            err.to_string().contains("malformed SSE event limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_stream_bails_when_incomplete_event_exceeds_the_cap() {
+        let (tx, _rx) = mpsc::channel::<Result<StreamEvent>>(64);
+        // No line delimiter at all: the whole payload is one incomplete
+        // event (audit W-01).
+        let payload =
+            vec![b'x'; crate::alphacode_provider_core::MAX_SSE_INCOMPLETE_BUFFER_BYTES + 1];
+        let err = process_sse_stream(static_response(payload), tx)
+            .await
+            .expect_err("a delimiter-free payload past the cap must fail the stream");
+        assert!(
+            err.to_string().contains("incomplete-event"),
+            "unexpected error: {err}"
+        );
     }
 }

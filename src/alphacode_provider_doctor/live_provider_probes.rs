@@ -111,7 +111,9 @@ pub async fn fetch_live_openai_compatible_models(
             )
         })?;
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
+    let body = crate::alphacode_provider_core::read_body_capped_text(response, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     ensure!(
         status.is_success(),
         "{} live model catalog failed (HTTP {}): {}",
@@ -191,7 +193,9 @@ pub async fn run_live_openai_compatible_smoke(
         .context("timed out running live smoke completion")?
         .with_context(|| format!("run live {} smoke completion", resolved.display_name))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = crate::alphacode_provider_core::read_body_capped_text(response, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     ensure!(
         status.is_success(),
         "{} live smoke failed (HTTP {}): {}",
@@ -412,7 +416,9 @@ pub async fn run_live_openai_compatible_stream_smoke(
         .context("timed out running live stream smoke completion")?
         .with_context(|| format!("run live {} stream smoke completion", resolved.display_name))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = crate::alphacode_provider_core::read_body_capped_text(response, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     ensure!(
         status.is_success(),
         "{} live stream smoke failed (HTTP {}): {}",
@@ -526,7 +532,9 @@ pub async fn run_live_openai_compatible_tool_smoke(
         .context("timed out running live tool-call smoke completion")?
         .with_context(|| format!("run live {} tool-call smoke", resolved.display_name))?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = crate::alphacode_provider_core::read_body_capped_text(response, 8 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
     ensure!(
         status.is_success(),
         "{} live tool-call smoke failed (HTTP {}): {}",

@@ -237,7 +237,12 @@ pub async fn refresh_free_pool_from_gateway(api_base: &str) {
     if !response.status().is_success() {
         return;
     }
-    let Ok(body) = response.json::<serde_json::Value>().await else {
+    let Ok(bytes) =
+        crate::alphacode_provider_core::read_body_capped(response, 8 * 1024 * 1024).await
+    else {
+        return;
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return;
     };
     let discovered = free_model_ids_from_catalog(&body);

@@ -1,21 +1,49 @@
 //! Centralized Secret Management Architecture
 //!
-//! # Integration status
+//! # Integration status — NOT wired into the agent loop
 //!
-//! This module is a self-contained facility with its own unit tests; nothing in
-//! the agent loop calls it yet. Its public surface (redaction entry points,
-//! `SecretReference` resolution, and the storage API) therefore looks unused to
-//! the compiler even though it is the intended integration point.
+//! This module is a self-contained facility with its own unit tests; nothing
+//! in the agent loop calls it yet. Its public surface (redaction entry
+//! points, `SecretReference` resolution, and the storage API) therefore
+//! looks unused to the compiler even though it is the intended integration
+//! point. Do not cite this module as evidence that running sessions are
+//! protected: today, no tool input, tool output, log line, or model context
+//! passes through it.
 //!
 //! `dead_code` is allowed here for that reason, with two conditions: every
-//! finding is re-checked when the first caller is wired up, and the encryption
-//! path fails closed rather than pretending (`SecretStore::encrypt_value`).
+//! finding is re-checked when the first caller is wired up, and the
+//! encryption path fails closed rather than pretending
+//! (`SecretStore::encrypt_value`).
+//!
+//! ## What actually holds today (storage layer only, for direct callers)
+//!
+//! - **Owner-only storage files**: the on-disk store is written with
+//!   owner-only permissions (see `storage.rs`).
+//! - **Fail-closed encryption**: `SecretStore::encrypt_value` errors rather
+//!   than storing plaintext when encryption is unavailable.
+//! - **Opaque handles**: a caller that stores a secret through
+//!   `SecretManager::store_secret` gets a handle, and per-session
+//!   ownership/expiry checks are enforced on retrieval.
+//!
+//! ## What does NOT hold yet
+//!
+//! - **No log/telemetry redaction in practice**: the redaction engine
+//!   exists and is unit-tested, but no logging or telemetry path calls it,
+//!   so secrets can still enter logs, telemetry, and crash reports through
+//!   the ordinary code paths.
+//! - **No lifecycle coverage**: input → storage → tool use → output →
+//!   persistence protection is the *design goal*, not current behaviour.
+//!   Model context, tool arguments, and tool results are not routed
+//!   through this module.
+//! - **Not centralized in practice**: secret handling elsewhere in the
+//!   codebase does not flow through here until a caller is wired up.
 
 #![allow(dead_code)]
 
 //!
-//! This module provides a comprehensive secret protection system that protects
-//! sensitive values throughout their complete lifecycle.
+//! The principles below describe the facility's design. They are goals
+//! for the system as a whole, not guarantees about running sessions, until
+//! the integration described above lands.
 //!
 //! ## Design Principles
 //!

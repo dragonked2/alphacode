@@ -734,8 +734,11 @@ pub fn verification_report(results: &[ClaimCheckResult]) -> String {
     if !proofs.is_empty() {
         out.push_str("\nStructured proof:\n");
         for result in proofs {
-            let verdict = result.proof.as_ref().expect("filtered on Some");
-            out.push_str(&describe_verdict(&result.claim.text, verdict));
+            // `proofs` is filtered on `is_some()` above; if-let keeps that
+            // guarantee local instead of asserting it with expect (W-18).
+            if let Some(verdict) = &result.proof {
+                out.push_str(&describe_verdict(&result.claim.text, verdict));
+            }
         }
     }
     out

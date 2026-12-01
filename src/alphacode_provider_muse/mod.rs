@@ -198,7 +198,13 @@ impl Provider for MuseProvider {
     }
 
     fn fork(&self) -> std::sync::Arc<dyn Provider> {
-        std::sync::Arc::new(MuseProvider::new())
+        // Preserve configuration the original carries: `title` is the only
+        // configurable field `new()` defaults (the remote session id is
+        // per-conversation state and intentionally not shared with a fork).
+        let forked = MuseProvider::new();
+        *forked.title.lock().unwrap_or_else(|p| p.into_inner()) =
+            self.title.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        std::sync::Arc::new(forked)
     }
 
     fn fork_for_decisions(&self) -> Option<std::sync::Arc<dyn Provider>> {

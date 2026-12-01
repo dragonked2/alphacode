@@ -3,6 +3,7 @@
 //! Provides structured redaction with provenance tracking for different
 //! output channels (model context, logs, telemetry, session exports, etc.).
 
+use super::detection::{ASSIGNMENT_KEY_TYPES, DIRECT_PATTERN_REGEXES, DIRECT_PATTERN_SPECS};
 use crate::secret_management::SecretType;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -106,199 +107,35 @@ impl RedactionEngine {
     }
 
     fn load_default_patterns(&mut self) {
-        // Direct secret patterns (high confidence)
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::AnthropicApiKey,
-            pattern: Regex::new(r"sk-ant-(?:oat|ort)01-[A-Za-z0-9_-]{20,}").unwrap(),
-            replacement: "[REDACTED_ANTHROPIC_KEY]".to_string(),
-            confidence: 0.99,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::OpenAIApiKey,
-            pattern: Regex::new(r"sk-[A-Za-z0-9]{48,}").unwrap(),
-            replacement: "[REDACTED_OPENAI_KEY]".to_string(),
-            confidence: 0.95,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::OpenAIApiKey,
-            pattern: Regex::new(r"sk-proj-[A-Za-z0-9_-]{40,}").unwrap(),
-            replacement: "[REDACTED_OPENAI_PROJ_KEY]".to_string(),
-            confidence: 0.99,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::GitHubToken,
-            pattern: Regex::new(r"ghp_[A-Za-z0-9]{20,}").unwrap(),
-            replacement: "[REDACTED_GITHUB_TOKEN]".to_string(),
-            confidence: 0.99,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::GitHubAppToken,
-            pattern: Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(),
-            replacement: "[REDACTED_GITHUB_APP_TOKEN]".to_string(),
-            confidence: 0.99,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::GoogleApiKey,
-            pattern: Regex::new(r"AIza[0-9A-Za-z_-]{20,}").unwrap(),
-            replacement: "[REDACTED_GOOGLE_API_KEY]".to_string(),
-            confidence: 0.99,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::GoogleOAuthToken,
-            pattern: Regex::new(r"ya29\.[A-Za-z0-9._-]{20,}").unwrap(),
-            replacement: "[REDACTED_GOOGLE_OAUTH]".to_string(),
-            confidence: 0.95,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::SlackToken,
-            pattern: Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(),
-            replacement: "[REDACTED_SLACK_TOKEN]".to_string(),
-            confidence: 0.95,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::AwsAccessKey,
-            pattern: Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(),
-            replacement: "[REDACTED_AWS_ACCESS_KEY]".to_string(),
-            confidence: 0.99,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::PrivateKey,
-            pattern: Regex::new(r"-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----[\s\S]*?-----END (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----").unwrap(),
-            replacement: "[REDACTED_PRIVATE_KEY]".to_string(),
-            confidence: 0.99,
-            scopes: vec![RedactionScope::Full, RedactionScope::ModelContext, RedactionScope::LogsAndTelemetry, RedactionScope::SessionExport, RedactionScope::DebugOutput],
-        });
-
-        self.patterns.push(RedactionPattern {
-            secret_type: SecretType::JwtToken,
-            pattern: Regex::new(r"eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*").unwrap(),
-            replacement: "[REDACTED_JWT]".to_string(),
-            confidence: 0.9,
-            scopes: vec![
-                RedactionScope::Full,
-                RedactionScope::ModelContext,
-                RedactionScope::LogsAndTelemetry,
-                RedactionScope::SessionExport,
-                RedactionScope::DebugOutput,
-            ],
-        });
-
-        // Assignment patterns (environment variables, config files)
-        let assignment_keys = vec![
-            ("OPENROUTER_API_KEY", SecretType::GenericApiKey),
-            ("OPENCODE_API_KEY", SecretType::GenericApiKey),
-            ("OPENCODE_GO_API_KEY", SecretType::GenericApiKey),
-            ("ZHIPU_API_KEY", SecretType::GenericApiKey),
-            ("ZAI_API_KEY", SecretType::GenericApiKey),
-            ("AI302_API_KEY", SecretType::GenericApiKey),
-            ("BASETEN_API_KEY", SecretType::GenericApiKey),
-            ("CORTECS_API_KEY", SecretType::GenericApiKey),
-            ("DEEPSEEK_API_KEY", SecretType::GenericApiKey),
-            ("FIRMWARE_API_KEY", SecretType::GenericApiKey),
-            ("HF_TOKEN", SecretType::GenericApiKey),
-            ("MOONSHOT_API_KEY", SecretType::GenericApiKey),
-            ("NEBIUS_API_KEY", SecretType::GenericApiKey),
-            ("SCALEWAY_API_KEY", SecretType::GenericApiKey),
-            ("STACKIT_API_KEY", SecretType::GenericApiKey),
-            ("GROQ_API_KEY", SecretType::GenericApiKey),
-            ("MISTRAL_API_KEY", SecretType::GenericApiKey),
-            ("PERPLEXITY_API_KEY", SecretType::GenericApiKey),
-            ("TOGETHER_API_KEY", SecretType::GenericApiKey),
-            ("DEEPINFRA_API_KEY", SecretType::GenericApiKey),
-            ("XAI_API_KEY", SecretType::GenericApiKey),
-            ("LMSTUDIO_API_KEY", SecretType::GenericApiKey),
-            ("OLLAMA_API_KEY", SecretType::GenericApiKey),
-            ("CHUTES_API_KEY", SecretType::GenericApiKey),
-            ("CEREBRAS_API_KEY", SecretType::GenericApiKey),
-            ("OPENAI_COMPAT_API_KEY", SecretType::OpenAIApiKey),
-            ("ANTHROPIC_API_KEY", SecretType::AnthropicApiKey),
-            ("OPENAI_API_KEY", SecretType::OpenAIApiKey),
-            ("AZURE_OPENAI_API_KEY", SecretType::OpenAIApiKey),
-            ("CURSOR_API_KEY", SecretType::GenericApiKey),
-            ("GITHUB_TOKEN", SecretType::GitHubToken),
-            ("DATABASE_URL", SecretType::DatabaseUrl),
-            ("POSTGRES_URL", SecretType::DatabaseUrl),
-            ("MYSQL_URL", SecretType::DatabaseUrl),
-            ("MONGODB_URI", SecretType::DatabaseUrl),
-            ("REDIS_URL", SecretType::DatabaseUrl),
-            ("JWT_SECRET", SecretType::ConfigValue),
-            ("SESSION_SECRET", SecretType::SessionCookie),
-            ("COOKIE_SECRET", SecretType::SessionCookie),
+        // Direct secret patterns come from the shared table in
+        // `detection` (DIRECT_PATTERN_SPECS / DIRECT_PATTERN_REGEXES) that
+        // the classifier also uses, so detection and redaction can no
+        // longer drift apart (W-16/W-17). The one deliberate unification:
+        // the private-key pattern is the broader full-block pattern this
+        // engine always had, now shared with detection.
+        let all_scopes = vec![
+            RedactionScope::Full,
+            RedactionScope::ModelContext,
+            RedactionScope::LogsAndTelemetry,
+            RedactionScope::SessionExport,
+            RedactionScope::DebugOutput,
         ];
+        for (spec, regex) in DIRECT_PATTERN_SPECS
+            .iter()
+            .zip(DIRECT_PATTERN_REGEXES.iter())
+        {
+            self.patterns.push(RedactionPattern {
+                secret_type: spec.secret_type,
+                pattern: regex.clone(),
+                replacement: spec.replacement.to_string(),
+                confidence: spec.confidence,
+                scopes: all_scopes.clone(),
+            });
+        }
 
-        for (key, secret_type) in assignment_keys {
+        // Assignment patterns (environment variables, config files), from
+        // the same shared key list detection uses.
+        for &(key, secret_type) in ASSIGNMENT_KEY_TYPES {
             // Keep the key (group 1) and redact the value. The previous
             // pattern had a stray ")" that closed no group, so Regex::new
             // failed with "unopened group" and .unwrap() panicked on first use.
@@ -309,13 +146,7 @@ impl RedactionEngine {
                 pattern,
                 replacement: format!("${{1}}[REDACTED_{}]", key),
                 confidence: 0.8,
-                scopes: vec![
-                    RedactionScope::Full,
-                    RedactionScope::ModelContext,
-                    RedactionScope::LogsAndTelemetry,
-                    RedactionScope::SessionExport,
-                    RedactionScope::DebugOutput,
-                ],
+                scopes: all_scopes.clone(),
             });
         }
     }
@@ -641,6 +472,38 @@ mod tests {
             SecretType::AnthropicApiKey
         );
         assert!(result.provenance[0].confidence > 0.9);
+    }
+
+    #[test]
+    fn detection_and_redaction_share_the_same_pattern_set() {
+        // W-16/W-17 drift regression: both modules build from
+        // DIRECT_PATTERN_SPECS, and this pins that they stay in lockstep —
+        // the engine's compiled patterns are exactly the shared table, in
+        // order, and samples are matched by both paths.
+        use crate::secret_management::SecretClassifier;
+
+        let engine = RedactionEngine::new(RedactionScope::Full);
+        let engine_patterns: Vec<&str> =
+            engine.patterns.iter().map(|p| p.pattern.as_str()).collect();
+        let shared_patterns: Vec<&str> = DIRECT_PATTERN_SPECS.iter().map(|s| s.pattern).collect();
+        assert_eq!(engine_patterns, shared_patterns);
+
+        let classifier = SecretClassifier::new();
+
+        // Sample private key (full block — the broader shared pattern).
+        let key =
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA...\n-----END RSA PRIVATE KEY-----";
+        assert_eq!(classifier.classify(key), SecretType::PrivateKey);
+        let result = engine.redact(key, RedactionContext::default());
+        assert!(result.redacted.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(!result.redacted.contains("MIIEowIBAAKCAQEA"));
+
+        // Sample API token.
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz123456";
+        assert_eq!(classifier.classify(token), SecretType::GitHubToken);
+        let result = engine.redact(token, RedactionContext::default());
+        assert!(result.redacted.contains("[REDACTED_GITHUB_TOKEN]"));
+        assert!(!result.redacted.contains("ghp_"));
     }
 
     #[test]

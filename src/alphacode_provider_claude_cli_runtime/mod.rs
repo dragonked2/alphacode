@@ -1158,3 +1158,215 @@ fn to_internal_tool_name(name: &str) -> String {
     }
     .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_names_map_both_ways_and_pass_unknown_names_through() {
+        for (internal, cli) in [
+            ("bash", "Bash"),
+            ("read", "Read"),
+            ("apply_patch", "ApplyPatch"),
+            ("websearch", "WebSearch"),
+            ("subagent", "Task"),
+            ("todo", "Todo"),
+        ] {
+            assert_eq!(to_claude_tool_name(internal), cli, "forward: {internal}");
+            assert_eq!(to_internal_tool_name(cli), internal, "reverse: {cli}");
+        }
+        // Aliases collapse: task/todowrite read back as subagent/todo.
+        assert_eq!(to_claude_tool_name("task"), "Task");
+        assert_eq!(to_claude_tool_name("todowrite"), "Todo");
+        assert_eq!(to_internal_tool_name("TodoWrite"), "todo");
+        assert_eq!(to_internal_tool_name("Launch"), "open");
+        // Unknown names pass through unchanged in both directions.
+        assert_eq!(to_claude_tool_name("my_tool"), "my_tool");
+        assert_eq!(to_internal_tool_name("MyTool"), "MyTool");
+    }
+
+    #[test]
+    fn tool_names_for_cli_drops_native_tools_and_dedupes() {
+        let provider = ClaudeProvider::new();
+        let definition = |name: &str| ToolDefinition {
+            name: name.to_string(),
+            description: String::new(),
+            input_schema: json!({}),
+        };
+        let names = provider.tool_names_for_cli(&[
+            definition("bash"),
+            definition("memory"),
+            definition("selfdev"),
+            definition("task"),
+            definition("subagent"),
+            definition("read"),
+        ]);
+        // memory/selfdev are alphacode-native (never sent to the CLI);
+        // task and subagent both map to Task and dedupe to one entry.
+        assert_eq!(names, ["Bash", "Task", "Read"]);
+    }
+
+    #[test]
+    fn extract_user_prompt_takes_the_latest_user_text() {
+        let provider = ClaudeProvider::new();
+        let messages = vec![
+            Message::user("first prompt"),
+            Message::assistant_text("an answer"),
+            Message::user("second prompt"),
+        ];
+        assert_eq!(
+            provider.extract_user_prompt(&messages).expect("prompt"),
+            "second prompt"
+        );
+        // No user message at all is an error, not an empty prompt.
+        assert!(
+            provider
+                .extract_user_prompt(&[Message::assistant_text("only assistant")])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_content_blocks_handles_strings_arrays_and_other_shapes() {
+        let blocks = parse_content_blocks(&json!("plain text"));
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(
+            &blocks[0],
+            SdkContentBlock::Text { text } if text == "plain text"
+        ));
+
+        let blocks = parse_content_blocks(&json!([
+            { "type": "text", "text": "hi" },
+            { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls" } },
+            { "type": "something_new", "data": 1 },
+        ]));
+        assert_eq!(blocks.len(), 3);
+        assert!(matches!(&blocks[1], SdkContentBlock::ToolUse { name, .. } if name == "Bash"));
+        assert!(matches!(&blocks[2], SdkContentBlock::Other));
+
+        assert!(parse_content_blocks(&json!(42)).is_empty());
+        assert!(parse_content_blocks(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn translator_maps_the_sse_event_sequence() {
+        let mut translator = ClaudeEventTranslator::new();
+
+        // message_start with usage surfaces exactly one TokenUsage event.
+        let events = translator.handle_event(SseEvent::MessageStart {
+            message: json!({ "usage": { "input_tokens": 10, "output_tokens": 2 } }),
+        });
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            StreamEvent::TokenUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                ..
+            }
+        ));
+
+        // Tool block start/delta/stop -> ToolUseStart/InputDelta/ToolUseEnd,
+        // with the CLI name mapped back to the internal one.
+        let events = translator.handle_event(SseEvent::ContentBlockStart {
+            _index: 0,
+            content_block: ContentBlockInfo::ToolUse {
+                id: "t1".to_string(),
+                name: "Bash".to_string(),
+            },
+        });
+        assert!(matches!(
+            &events[0],
+            StreamEvent::ToolUseStart { id, name } if id == "t1" && name == "bash"
+        ));
+        let events = translator.handle_event(SseEvent::ContentBlockDelta {
+            _index: 0,
+            delta: DeltaInfo::InputJsonDelta {
+                partial_json: "{\"command\"".to_string(),
+            },
+        });
+        assert!(matches!(
+            &events[0],
+            StreamEvent::ToolInputDelta(partial) if partial == "{\"command\""
+        ));
+        let events = translator.handle_event(SseEvent::ContentBlockStop { _index: 0 });
+        assert!(matches!(events[0], StreamEvent::ToolUseEnd));
+
+        // message_delta records the stop reason; message_stop emits it once.
+        let events = translator.handle_event(SseEvent::MessageDelta {
+            delta: MessageDeltaInfo {
+                stop_reason: Some("tool_use".to_string()),
+            },
+            usage: None,
+        });
+        assert!(events.is_empty());
+        let events = translator.handle_event(SseEvent::MessageStop);
+        assert!(matches!(
+            &events[0],
+            StreamEvent::MessageEnd { stop_reason } if stop_reason.as_deref() == Some("tool_use")
+        ));
+    }
+
+    #[test]
+    fn cli_output_parser_defers_message_end_until_the_result() {
+        let mut parser = CliOutputParser::new();
+
+        // A stream_event message_stop is recorded, not emitted: the CLI
+        // result line is what ends the request.
+        let stream_event = serde_json::from_value::<CliOutput>(json!({
+            "type": "stream_event",
+            "event": {
+                "type": "message_stop"
+            }
+        }))
+        .expect("stream_event output parses");
+        assert!(parser.handle_output(stream_event).is_empty());
+
+        // The result line emits the deferred MessageEnd plus usage/session.
+        let result = serde_json::from_value::<CliOutput>(json!({
+            "type": "result",
+            "is_error": false,
+            "session_id": "sess-1",
+            "usage": { "input_tokens": 5, "output_tokens": 7 }
+        }))
+        .expect("result output parses");
+        let events = parser.handle_output(result);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::SessionId(id) if id == "sess-1"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::MessageEnd { .. }))
+        );
+
+        // An error result surfaces an Error event instead of MessageEnd.
+        let mut parser = CliOutputParser::new();
+        let result = serde_json::from_value::<CliOutput>(json!({
+            "type": "result",
+            "is_error": true
+        }))
+        .expect("error result parses");
+        let events = parser.handle_output(result);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Error { .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::MessageEnd { .. }))
+        );
+    }
+
+    #[test]
+    fn retryable_error_matching_covers_cli_transport_failures() {
+        assert!(is_retryable_error("ProcessTransport not ready for writing"));
+        assert!(is_retryable_error("taskgroup failed"));
+        assert!(!is_retryable_error("invalid api key provided"));
+    }
+}

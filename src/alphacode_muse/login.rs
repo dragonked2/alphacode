@@ -42,6 +42,13 @@ pub async fn capture_from_browser(session_id: &str) -> Result<bool> {
 /// `muse.ai` / `.muse.ai` entries are kept so unrelated cookies are never
 /// imported. HttpOnly cookies are included, which is essential: `hatch_sess`
 /// is HttpOnly and invisible to `document.cookie`.
+///
+/// A cookie with a *missing* `domain` is treated as unknown and skipped:
+/// defaulting it to `muse.ai` would import cookies the bridge never
+/// attributed to muse.ai. Normalisation happens here, in
+/// `capture_from_browser`'s path, before validation/storage; `auth::save`'s
+/// `sanitize_cookie_pairs` still drops any pair carrying CR/LF or other
+/// control characters, so no injection can reach the wire.
 pub fn cookie_header_from_bridge_payload(payload: &serde_json::Value) -> String {
     let array = payload
         .get("cookies")
@@ -55,12 +62,8 @@ pub fn cookie_header_from_bridge_payload(payload: &serde_json::Value) -> String 
         .filter_map(|cookie| {
             let name = cookie.get("name").and_then(|name| name.as_str())?;
             let value = cookie.get("value").and_then(|value| value.as_str())?;
-            let domain = cookie
-                .get("domain")
-                .and_then(|domain| domain.as_str())
-                .unwrap_or("muse.ai")
-                .trim_start_matches('.')
-                .to_ascii_lowercase();
+            let domain = cookie.get("domain").and_then(|domain| domain.as_str())?;
+            let domain = domain.trim_start_matches('.').to_ascii_lowercase();
             (domain == "muse.ai").then(|| format!("{name}={value}"))
         })
         .collect::<Vec<_>>()
@@ -130,6 +133,15 @@ mod tests {
             cookie_header_from_bridge_payload(&payload),
             "hatch_sess=abc"
         );
+    }
+
+    #[test]
+    fn bridge_payload_skips_cookies_with_missing_domain() {
+        // Missing domain is unknown, not muse.ai: it must not be imported.
+        let payload = json!({
+            "cookies": [{ "name": "hatch_sess", "value": "abc" }]
+        });
+        assert!(cookie_header_from_bridge_payload(&payload).is_empty());
     }
 
     #[test]

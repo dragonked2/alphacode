@@ -1148,6 +1148,10 @@ fn explain_unauthorized(error: &str, lower: &str) -> String {
              Create a fresh key (AgentRouter: https://agentrouter.org/console/token), store it with `/login` or `/keys`, and retry."
         );
     }
+    // Deliberate fall-through (W-37): the generic 401 explanation below
+    // does not need the raw error text — the provider-specific cases were
+    // handled above — so `error` is intentionally unused here, not
+    // accidentally swallowed.
     let _ = error;
     "HTTP 401 (unauthorized): the API key was rejected, expired, or is missing. Run `/login` or `/keys` to refresh credentials.".to_string()
 }

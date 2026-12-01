@@ -607,7 +607,11 @@ impl ScraplingTool {
                     // Score: high text density + low link density = good content
                     let score = text_density * (1.0 - link_ratio);
 
-                    if score > 0.1 && (best.is_none() || score > best.as_ref().unwrap().1) {
+                    if score > 0.1
+                        && best
+                            .as_ref()
+                            .is_none_or(|(_, best_score)| score > *best_score)
+                    {
                         best = Some((html, score));
                     }
                 }

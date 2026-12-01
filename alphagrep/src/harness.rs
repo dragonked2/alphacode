@@ -121,8 +121,41 @@ impl HarnessContext {
     /// Load the context document, returning `None` on any problem.
     pub fn load(path: Option<&str>) -> Option<Self> {
         let path = path?;
-        let bytes = std::fs::read(path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        // Same size cap as scanned files (fsutil::MAX_SCAN_BYTES): the
+        // document is a small JSON summary, so anything larger is not a
+        // harness context — and reading it whole would blow the caller's
+        // memory budget. Failures stay best-effort (`None`), but no longer
+        // silent: a debug-level note on stderr says why, so a missing boost
+        // is diagnosable instead of mysterious.
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                eprintln!("alphagrep: harness context {path}: {error}");
+                return None;
+            }
+        };
+        if metadata.len() > fsutil::MAX_SCAN_BYTES {
+            eprintln!(
+                "alphagrep: harness context {path}: {} bytes exceeds the {} byte limit, ignoring",
+                metadata.len(),
+                fsutil::MAX_SCAN_BYTES
+            );
+            return None;
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("alphagrep: harness context {path}: {error}");
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(context) => Some(context),
+            Err(error) => {
+                eprintln!("alphagrep: harness context {path}: invalid JSON: {error}");
+                None
+            }
+        }
     }
 
     /// Ranking boost for a path the session is actively working on.
@@ -236,5 +269,18 @@ mod tests {
     fn missing_or_broken_documents_yield_no_context() {
         assert!(HarnessContext::load(None).is_none());
         assert!(HarnessContext::load(Some("does-not-exist.json")).is_none());
+    }
+
+    #[test]
+    fn oversized_documents_yield_no_context() {
+        // One byte past the scan cap: valid JSON inside, but load must
+        // refuse on size before reading (W-36).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("context.json");
+        let mut body = br#"{"version": 1, "focus_files": ["src/auth.rs"], "pad": ""#.to_vec();
+        body.resize((fsutil::MAX_SCAN_BYTES + 1) as usize, b' ');
+        body.extend_from_slice(b"\"}");
+        fs::write(&path, &body).expect("write");
+        assert!(HarnessContext::load(Some(&path.display().to_string())).is_none());
     }
 }
