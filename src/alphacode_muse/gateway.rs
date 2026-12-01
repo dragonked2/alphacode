@@ -38,8 +38,16 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 const SERVICE_DAEMON: i32 = 0;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// Noise caps a single message at 65535 bytes.
+/// Noise caps a single message at 65535 bytes, and snow rejects a plaintext
+/// larger than `65535 - 16` (the AES-GCM tag). A protobuf frame adds a small
+/// header of its own, so outbound payloads are split with headroom.
 const MAX_NOISE_MESSAGE: usize = 65535;
+/// Largest plaintext one Noise message can carry.
+const MAX_NOISE_PLAINTEXT: usize = MAX_NOISE_MESSAGE - 16;
+/// Chunk payload size: comfortably under the Noise limit and under the
+/// varint-encoded length of a protobuf `bytes` field, so each
+/// `NoiseTransportFrame` still fits in one Noise message.
+const SEND_CHUNK_SIZE: usize = 60_000;
 /// Longest a single `chat.send` will wait for the assistant reply.
 pub const MAX_REPLY_WAIT: Duration = Duration::from_secs(300);
 
@@ -155,6 +163,13 @@ impl MuseGateway {
     // -- framing ----------------------------------------------------------
 
     fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if plaintext.len() > MAX_NOISE_PLAINTEXT {
+            anyhow::bail!(
+                "Muse gateway payload of {} bytes exceeds one Noise message ({} bytes)",
+                plaintext.len(),
+                MAX_NOISE_PLAINTEXT
+            );
+        }
         let mut out = vec![0u8; plaintext.len() + 64];
         let len = self
             .noise
@@ -187,17 +202,27 @@ impl MuseGateway {
             service: SERVICE_DAEMON,
             payload: frame.encode_to_vec(),
         };
-        let transport = NoiseTransportFrame {
-            chunk_id: random_i64(),
-            chunk_index: 0,
-            total_chunks: 1,
-            payload: inner.encode_to_vec(),
-        };
-        let cipher = self.encrypt(&transport.encode_to_vec())?;
-        self.ws
-            .send(WsMessage::Binary(cipher))
-            .await
-            .context("Failed to send to the Muse gateway")?;
+        // A long prompt or tool result can exceed one Noise message. The
+        // gateway reassembles frames that share a `chunk_id`, so split the
+        // protobuf payload and send the chunks in order. A single chunk keeps
+        // the common case byte-identical to the original framing.
+        let payload = inner.encode_to_vec();
+        let chunk_id = random_i64();
+        let chunks = split_payload(&payload);
+        let total_chunks = chunks.len() as u32;
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let transport = NoiseTransportFrame {
+                chunk_id,
+                chunk_index: index as u32,
+                total_chunks,
+                payload: chunk.to_vec(),
+            };
+            let cipher = self.encrypt(&transport.encode_to_vec())?;
+            self.ws
+                .send(WsMessage::Binary(cipher))
+                .await
+                .context("Failed to send to the Muse gateway")?;
+        }
         Ok(())
     }
 
@@ -536,6 +561,18 @@ fn random_i64() -> i64 {
     rand::random()
 }
 
+/// Split an outbound payload into chunks that each fit in one Noise message.
+///
+/// An empty payload still yields one (empty) chunk so the peer always sees a
+/// frame for the request.
+fn split_payload(payload: &[u8]) -> Vec<&[u8]> {
+    let mut chunks: Vec<&[u8]> = payload.chunks(SEND_CHUNK_SIZE).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
+    }
+    chunks
+}
+
 /// Minimal RFC 3986 percent-encoding for query/path segments.
 fn urlencoding_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -626,5 +663,54 @@ mod tests {
     fn percent_encoding_matches_query_expectations() {
         assert_eq!(urlencoding_encode("a b/c"), "a%20b%2Fc");
         assert_eq!(urlencoding_encode("safe-._~"), "safe-._~");
+    }
+
+    #[test]
+    fn oversized_payload_is_split_into_noise_sized_chunks() {
+        // Regression: a single protobuf frame larger than one Noise message
+        // used to make `snow::write_message` fail with `Error::Input`
+        // ("Noise transport encrypt failed: input error"). Every chunk, once
+        // wrapped in a NoiseTransportFrame, must still fit one Noise message.
+        let payload = vec![0xABu8; SEND_CHUNK_SIZE * 2 + 123];
+        let chunks = split_payload(&payload);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), payload.len());
+
+        for (index, chunk) in chunks.iter().enumerate() {
+            let frame = NoiseTransportFrame {
+                chunk_id: 7,
+                chunk_index: index as u32,
+                total_chunks: chunks.len() as u32,
+                payload: chunk.to_vec(),
+            };
+            let encoded = frame.encode_to_vec();
+            assert!(
+                encoded.len() <= MAX_NOISE_PLAINTEXT,
+                "chunk {index} encodes to {} bytes, over the {} byte limit",
+                encoded.len(),
+                MAX_NOISE_PLAINTEXT
+            );
+        }
+    }
+
+    #[test]
+    fn small_and_empty_payloads_stay_single_frame() {
+        assert_eq!(split_payload(b"tiny").len(), 1);
+        let empty = split_payload(b"");
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].is_empty());
+    }
+
+    #[test]
+    fn chunked_payload_reassembles_in_order() {
+        // Mirrors `read_frame`'s reassembly: index frames by chunk_index and
+        // join in order.
+        let payload: Vec<u8> = (0..(SEND_CHUNK_SIZE + 500))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let chunks = split_payload(&payload);
+        assert_eq!(chunks.len(), 2);
+        let joined: Vec<u8> = chunks.concat();
+        assert_eq!(joined, payload);
     }
 }

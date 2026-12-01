@@ -1,15 +1,17 @@
 //! Muse.ai remote-agent provider.
 //!
 //! Muse is a *stateful remote agent*: it owns the conversation, memory and tools
-//! on the user's VM. Alphacode therefore does not send it a tool schema or a
-//! system prompt — it forwards the latest user turn into a dedicated Muse side
-//! chat (one per Alphacode conversation) and returns the agent's answer.
+//! on the user's VM. Alphacode sends the system prompt and tool contract once,
+//! when it opens the dedicated Muse side chat, and thereafter forwards only the
+//! new content of each turn.
 //!
 //! Consequences that are reported honestly rather than faked:
 //!
-//! * **No native tool calling.** `tools` is ignored; every side effect happens
-//!   on the Muse side. Alphacode never interprets Muse prose as a local command.
-//! * **No system prompt.** The agent's persona lives on the remote VM.
+//! * **No native tool calling.** Muse has no tool-call wire format, so Alphacode
+//!   asks for an explicitly marked JSON block, validates the tool against its own
+//!   registry, and executes it locally.
+//! * **System prompt is sent once.** The side chat keeps it; repeating it every
+//!   turn would duplicate the persona and overflow the gateway frame limit.
 //! * **No token streaming.** The gateway has no incremental reply API, so the
 //!   whole reply is delivered once it completes. The UI shows a waiting state.
 //! * **No model list.** There is exactly one agent; no invented model ids.
@@ -23,7 +25,7 @@ use crate::alphacode_muse::{MAX_REPLY_WAIT, gateway::MuseGateway};
 use crate::alphacode_provider_core::{EventStream, ModelRoute, Provider};
 use anyhow::Result;
 use async_trait::async_trait;
-use prompt::{build_prompt, parse_tool_request};
+use prompt::{build_followup_prompt, build_prompt, parse_tool_request};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -81,8 +83,6 @@ impl Provider for MuseProvider {
         system: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        let prompt = build_prompt(messages, tools, system);
-
         let session = crate::alphacode_muse::auth::load().ok_or_else(|| {
             anyhow::anyhow!(
                 "Muse.ai is not connected. Run /login and choose Muse.ai to connect your account."
@@ -92,6 +92,13 @@ impl Provider for MuseProvider {
         let mut gateway = MuseGateway::connect(&session.cookie).await?;
 
         let mut saved_id = Arc::clone(&self.session_id).lock_owned().await;
+        // The system prompt and tool contract belong to the first turn of a
+        // remote side chat. Once it exists, Muse already holds them, so a
+        // follow-up carries only the new turn instead of the whole transcript.
+        let existing = resume_session_id
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| saved_id.as_deref().map(str::to_string));
         let session_id = match resume_session_id
             .filter(|id| !id.is_empty())
             .or(saved_id.as_deref())
@@ -103,6 +110,14 @@ impl Provider for MuseProvider {
             }
         };
         *saved_id = Some(session_id.clone());
+        let prompt = match existing {
+            Some(_) => build_followup_prompt(messages),
+            None => build_prompt(messages, tools, system),
+        };
+        if prompt.trim().is_empty() {
+            drop(saved_id);
+            anyhow::bail!("Muse needs a non-empty message to answer.");
+        }
 
         let reply = gateway
             .send_and_wait(&prompt, Some(&session_id), MAX_REPLY_WAIT)

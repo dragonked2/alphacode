@@ -53,7 +53,10 @@ WSS    wss://hatch.metaaivm.com/v1/noise?vm_id=..&auth_token=..
 
 Implementation: `src/alphacode_muse/`
 - `auth.rs` — cookie parsing, validation, protected storage
-- `gateway.rs` — Noise-XX WebSocket client, protobuf framing, chunk reassembly
+- `gateway.rs` — Noise-XX WebSocket client, protobuf framing, outbound chunking
+  and chunk reassembly. One Noise message carries at most 65519 plaintext bytes,
+  so a larger request is split into `NoiseTransportFrame`s sharing a `chunk_id`
+  (`total_chunks` > 1) and sent in index order.
 - `noise.rs` — Noise crypto resolver (Ring for SHA-256/AES-GCM/RNG, a patched
   Curve25519 implementation for X25519) so the handshake does not depend on
   `protoc`, a Python runtime, or a native CLI
@@ -73,8 +76,17 @@ The provider adapter is `src/alphacode_provider_muse/mod.rs`.
 | Alphacode's local tools (read/edit/bash/...) | Yes, via the marked-JSON bridge below |
 | Token streaming | **No** - the gateway returns completed replies only |
 | Native function calling | **No** - Muse has no tool-call wire format |
-| System prompt override | **No** - the agent persona lives on the VM |
+| System prompt | Sent once, on the first turn of a side chat |
 | Model list / context size / pricing | **Not exposed** - the API publishes none |
+
+### What each turn sends
+
+Muse keeps its own conversation state, so Alphacode sends the system prompt and
+the tool contract **only when it opens the remote side chat**. Every later turn
+on that chat carries just the new content: the user's message and any tool
+results Alphacode produced since Muse's previous reply. Re-sending the persona
+and the whole transcript each turn duplicated it inside the chat and eventually
+pushed a request past the single-Noise-message limit.
 
 ### How local tools work
 
