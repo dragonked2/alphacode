@@ -420,7 +420,7 @@ impl Cdp {
         }
         self.ws
             .send(tokio_tungstenite::tungstenite::Message::Text(
-                request.to_string().into(),
+                request.to_string(),
             ))
             .await
             .expect("CDP send");

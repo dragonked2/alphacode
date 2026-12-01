@@ -454,8 +454,7 @@ mod tests {
         // dropped silently, sending the request out unauthenticated and
         // surfacing as a misleading "session rejected" error.
         let err = hatch_headers("a=1\r\nInjected: 2", None)
-            .err()
-            .expect("an unusable cookie must be an error, not a silent drop");
+            .expect_err("an unusable cookie must be an error, not a silent drop");
         assert!(
             format!("{err:#}").contains("not a valid HTTP header value"),
             "unexpected error: {err:#}"

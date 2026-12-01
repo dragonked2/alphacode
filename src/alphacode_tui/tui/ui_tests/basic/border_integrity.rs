@@ -12,13 +12,14 @@
 // buffer — the same thing the terminal would show.
 
 /// Assert the composer border is intact in the terminal's current buffer:
-/// rounded corners in place, vertical edges unbroken, the bottom edge a
-/// clean rule, and no reply text leaked onto the top edge (whose middle
+/// rounded corners in place, vertical edges unbroken, the expected footer
+/// surrounded by the bottom rule, and no reply text leaked onto the top edge (whose middle
 /// legitimately carries the frame title, so it is checked for leaked
 /// transcript words instead of exact glyphs).
 fn assert_composer_border_intact(
     terminal: &ratatui::Terminal<ratatui::backend::TestBackend>,
     state_name: &str,
+    streaming: bool,
 ) {
     let snapshot = last_layout_snapshot().expect("a draw publishes a layout snapshot");
     let area = snapshot.input_area.expect("the page has a composer area");
@@ -33,7 +34,11 @@ fn assert_composer_border_intact(
 
     assert_eq!(symbol(left, top), "╭", "{state_name}: top-left corner");
     assert_eq!(symbol(right, top), "╮", "{state_name}: top-right corner");
-    assert_eq!(symbol(left, bottom), "╰", "{state_name}: bottom-left corner");
+    assert_eq!(
+        symbol(left, bottom),
+        "╰",
+        "{state_name}: bottom-left corner"
+    );
     assert_eq!(
         symbol(right, bottom),
         "╯",
@@ -51,13 +56,22 @@ fn assert_composer_border_intact(
             "{state_name}: right border overwritten at y={y}"
         );
     }
-    for x in left + 1..right {
-        assert_eq!(
-            symbol(x, bottom),
-            "─",
-            "{state_name}: bottom border overwritten at x={x}"
-        );
-    }
+    let bottom_row: String = (left + 1..right).map(|x| symbol(x, bottom)).collect();
+    assert!(
+        bottom_row.starts_with("──") && bottom_row.ends_with("──"),
+        "{state_name}: missing rule around footer: {bottom_row:?}"
+    );
+    let idle_footer = "/ commands · @ files · F1 help · Ctrl+F find · Ctrl+R history";
+    let expected = if streaming {
+        format!("Esc stop · {idle_footer}")
+    } else {
+        idle_footer.to_owned()
+    };
+    assert_eq!(
+        bottom_row.trim_matches('─'),
+        expected,
+        "{state_name}: composer footer overwritten"
+    );
     // The top edge carries the frame title and brand badge by design, so
     // instead of exact glyphs assert the transcript did not leak onto it.
     let top_row: String = (left..=right).map(|x| symbol(x, top)).collect();
@@ -93,7 +107,7 @@ fn composer_border_survives_streamed_reply_transitions() {
         terminal
             .draw(|frame| draw(frame, &streaming))
             .expect("streaming draw");
-        assert_composer_border_intact(&terminal, "streaming");
+        assert_composer_border_intact(&terminal, "streaming", true);
 
         // 2. Just finished: the same text is now a committed transcript
         // message and the status is idle — the transition the original
@@ -109,7 +123,7 @@ fn composer_border_survives_streamed_reply_transitions() {
         terminal
             .draw(|frame| draw(frame, &finished))
             .expect("finished draw");
-        assert_composer_border_intact(&terminal, "just-finished");
+        assert_composer_border_intact(&terminal, "just-finished", false);
 
         // 3. Pending feedback present: the pending chunk above the composer
         // is populated, shifting the composer geometry again.
@@ -126,6 +140,6 @@ fn composer_border_survives_streamed_reply_transitions() {
         terminal
             .draw(|frame| draw(frame, &pending))
             .expect("pending draw");
-        assert_composer_border_intact(&terminal, "pending-feedback");
+        assert_composer_border_intact(&terminal, "pending-feedback", false);
     }
 }
