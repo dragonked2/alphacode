@@ -20,15 +20,13 @@ use super::auth;
 /// Returns `Ok(false)` when the browser has no muse.ai session, which is a
 /// normal "not signed in yet" answer rather than an error.
 pub async fn capture_from_browser(session_id: &str) -> Result<bool> {
-    let payload = crate::alphacode_app_core::tool::read_browser_cookies(
-        "https://muse.ai",
-        session_id,
-    )
-    .await
-    .context(
-        "Could not read cookies from the browser. Make sure the Alphacode browser \
+    let payload =
+        crate::alphacode_app_core::tool::read_browser_cookies("https://muse.ai", session_id)
+            .await
+            .context(
+                "Could not read cookies from the browser. Make sure the Alphacode browser \
          bridge is installed (`alphacode browser setup`) and Firefox is running.",
-    )?;
+            )?;
 
     let cookie = cookie_header_from_bridge_payload(&payload);
     if !auth::contains_session_cookie(&cookie) {
@@ -128,7 +126,10 @@ mod tests {
         let payload = json!([
             { "name": "hatch_sess", "value": "abc", "domain": "muse.ai" }
         ]);
-        assert_eq!(cookie_header_from_bridge_payload(&payload), "hatch_sess=abc");
+        assert_eq!(
+            cookie_header_from_bridge_payload(&payload),
+            "hatch_sess=abc"
+        );
     }
 
     #[test]

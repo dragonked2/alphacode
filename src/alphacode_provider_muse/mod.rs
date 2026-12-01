@@ -19,11 +19,11 @@ mod prompt;
 pub use prompt::{TOOL_MARKER_CLOSE, TOOL_MARKER_OPEN};
 
 use crate::alphacode_message_types::{Message, StreamEvent, ToolDefinition};
-use prompt::{build_prompt, parse_tool_request};
 use crate::alphacode_muse::{MAX_REPLY_WAIT, gateway::MuseGateway};
 use crate::alphacode_provider_core::{EventStream, ModelRoute, Provider};
 use anyhow::Result;
 use async_trait::async_trait;
+use prompt::{build_prompt, parse_tool_request};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -179,9 +179,7 @@ impl Provider for MuseProvider {
         if matches {
             return Ok(());
         }
-        anyhow::bail!(
-            "Muse.ai exposes one agent, '{MODEL_ID}'. Select it from /model."
-        )
+        anyhow::bail!("Muse.ai exposes one agent, '{MODEL_ID}'. Select it from /model.")
     }
 
     fn fork(&self) -> std::sync::Arc<dyn Provider> {
@@ -232,7 +230,12 @@ mod tests {
     #[test]
     fn set_model_accepts_the_name_the_key_and_the_routed_spec() {
         let provider = MuseProvider::new();
-        for accepted in ["Muse Assistant", "muse assistant", "muse", "muse:Muse Assistant"] {
+        for accepted in [
+            "Muse Assistant",
+            "muse assistant",
+            "muse",
+            "muse:Muse Assistant",
+        ] {
             assert!(
                 provider.set_model(accepted).is_ok(),
                 "{accepted:?} should be accepted"

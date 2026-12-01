@@ -70,21 +70,42 @@ The provider adapter is `src/alphacode_provider_muse/mod.rs`.
 | Send a message, receive the reply | Yes |
 | Dedicated remote side chat per conversation | Yes |
 | Resume a remote session id | Yes |
-| Token streaming | **No** — the gateway returns completed replies only |
-| Native tool calling | **No** — tools execute on the Muse side |
-| System prompt override | **No** — the agent persona lives on the VM |
-| Model list / context size / pricing | **Not exposed** — the API publishes none |
+| Alphacode's local tools (read/edit/bash/...) | Yes, via the marked-JSON bridge below |
+| Token streaming | **No** - the gateway returns completed replies only |
+| Native function calling | **No** - Muse has no tool-call wire format |
+| System prompt override | **No** - the agent persona lives on the VM |
+| Model list / context size / pricing | **Not exposed** - the API publishes none |
 
-Alphacode never interprets Muse prose as a local command. Every local action
-still runs through Alphacode's own tools, permissions and policies, and is not
-available to the Muse provider path.
+### How local tools work
+
+Muse cannot emit native tool calls, so Alphacode asks for one explicitly marked
+block:
+
+```text
+ALPHACODE_TOOL
+{"name": "bash", "input": {"command": "ls"}}
+END_ALPHACODE_TOOL
+```
+
+Alphacode then:
+
+1. accepts the request **only** from that marked block - a JSON object appearing
+   in ordinary prose is never executed;
+2. validates the tool name against its own registry;
+3. runs it under its own permission and execution policies;
+4. sends the result back to Muse as the next turn.
+
+Muse never executes anything on the local machine itself.
 
 ## Selection
 
 ```text
-alphacode login --provider muse     # import the account session
+alphacode login --provider muse     # capture the signed-in browser session
 /provider muse                      # or: --provider muse
 ```
+
+Selecting the provider makes **Muse Assistant** the current model, so it appears
+at the top of `/model`.
 
 ## Limitations and operations
 

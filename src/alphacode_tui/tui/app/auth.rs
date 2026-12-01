@@ -625,7 +625,7 @@ impl App {
                     .build()
                 {
                     std::thread::spawn(move || {
-                        let _ = runtime.block_on(task);
+                        runtime.block_on(task);
                     });
                 }
             }

@@ -345,8 +345,8 @@ impl MuseGateway {
         if raw.is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        let value: serde_json::Value = serde_json::from_slice(&raw)
-            .context("Muse gateway returned a non-JSON response")?;
+        let value: serde_json::Value =
+            serde_json::from_slice(&raw).context("Muse gateway returned a non-JSON response")?;
         // The gateway wraps successful payloads as {"ok": true, "result": {...}}.
         // Unwrap `result` so callers see the documented shape (e.g.
         // `session.start` -> {session_id}), and surface `ok: false` as an error

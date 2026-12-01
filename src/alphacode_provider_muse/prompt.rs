@@ -177,10 +177,17 @@ mod tests {
     #[test]
     fn malformed_or_empty_requests_are_rejected() {
         assert!(parse_tool_request("").is_none());
-        assert!(parse_tool_request(&format!("{TOOL_MARKER_OPEN}\nnot json\n{TOOL_MARKER_CLOSE}")).is_none());
         assert!(
-            parse_tool_request(&format!("{TOOL_MARKER_OPEN}\n{{\"name\":\"\"}}\n{TOOL_MARKER_CLOSE}"))
-                .is_none()
+            parse_tool_request(&format!(
+                "{TOOL_MARKER_OPEN}\nnot json\n{TOOL_MARKER_CLOSE}"
+            ))
+            .is_none()
+        );
+        assert!(
+            parse_tool_request(&format!(
+                "{TOOL_MARKER_OPEN}\n{{\"name\":\"\"}}\n{TOOL_MARKER_CLOSE}"
+            ))
+            .is_none()
         );
         assert!(parse_tool_request(TOOL_MARKER_OPEN).is_none());
     }

@@ -11,28 +11,19 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **Muse.ai provider (stateful remote agent).** Muse can now be selected like any
   other provider: `alphacode login --provider muse` captures the signed-in
   browser session (session-export import is the fallback), then `/provider muse`
-  (or `--provider muse`) selects it. Implemented
-  natively in Rust - session auth over HTTPS, a Noise-XX
+  (or `--provider muse`) selects it. It appears in `/model` as **Muse Assistant**.
+  Implemented natively in Rust - session auth over HTTPS, a Noise-XX
   (`Noise_XX_25519_AESGCM_SHA256`) WebSocket gateway client and hand-written
   protobuf envelopes - so no `muse-cli`, Python, Node or browser automation is
-  needed at run time. Each Alphacode conversation gets its own remote side chat.
-  Muse exposes no token streaming, native tool calling, system-prompt override or
-  model catalog, and the integration reports those limitations rather than
-  faking them. See `docs/muse-provider.md`.
-
-### Added
-
-- **Muse.ai provider (stateful remote agent).** Muse can now be selected like any
-  other provider: `alphacode login --provider muse` captures the signed-in
-  browser session (session-export import is the fallback), then `/provider muse`
-  (or `--provider muse`) selects it. Implemented
-  natively in Rust - session auth over HTTPS, a Noise-XX
-  (`Noise_XX_25519_AESGCM_SHA256`) WebSocket gateway client and hand-written
-  protobuf envelopes - so no `muse-cli`, Python, Node or browser automation is
-  needed at run time. Each Alphacode conversation gets its own remote side chat.
-  Muse exposes no token streaming, native tool calling, system-prompt override or
-  model catalog, and the integration reports those limitations rather than
-  faking them. See `docs/muse-provider.md`.
+  needed at run time. Each Alphacode conversation gets its own remote side chat,
+  so the personal main chat is never used implicitly.
+- **Muse can drive Alphacode's local tools.** The provider asks Muse for an
+  explicitly marked JSON block, then Alphacode validates the requested tool
+  against its own registry and runs it under its own permissions before feeding
+  the result back - so read/edit/bash and the rest of the local toolkit work
+  through Muse. A JSON object appearing in ordinary prose is never executed.
+  Muse still has no token streaming and no model catalog, and the integration
+  reports those limitations rather than faking them. See `docs/muse-provider.md`.
 
 ### Fixed
 
