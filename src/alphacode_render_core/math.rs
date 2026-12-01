@@ -590,10 +590,12 @@ impl<'a> Parser<'a> {
 
 fn collapse_sequence(mut items: Vec<Expr>) -> Expr {
     if items.len() == 1 {
-        items.pop().unwrap()
-    } else {
-        Expr::Sequence(items)
+        // The length check above guarantees the element exists.
+        if let Some(only) = items.pop() {
+            return only;
+        }
     }
+    Expr::Sequence(items)
 }
 
 fn append_expr(existing: Option<Box<Expr>>, next: Expr) -> Expr {

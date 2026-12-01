@@ -115,6 +115,43 @@ pub fn clear() -> Result<()> {
 /// `{"cookies": {...}}`) and a Netscape cookie jar. Non-`muse.ai` jar rows are
 /// skipped so unrelated cookies are never imported.
 pub fn normalize_cookie_header(input: &str) -> String {
+    sanitize_cookie_pairs(&normalize_cookie_header_raw(input))
+}
+
+/// Whether `name` is a valid cookie name (the RFC 6265 `token` charset).
+/// Anything else — whitespace, separators, control characters — can never
+/// be a real cookie name, so a pair carrying one came from a malformed or
+/// hostile import rather than a browser.
+fn is_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            matches!(b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
+        })
+}
+
+/// Drop the pairs of a normalized cookie header that can never form a
+/// valid `Cookie` header: a name outside the token charset, or a value
+/// carrying control characters. CR/LF in a value would be header injection
+/// if a downstream client accepted the string — and reqwest instead
+/// rejects the *whole* header, which used to surface as a baffling
+/// "session rejected" auth failure with the cookie silently missing.
+fn sanitize_cookie_pairs(header: &str) -> String {
+    header
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| {
+            let Some((name, value)) = pair.split_once('=') else {
+                return false;
+            };
+            is_cookie_name(name.trim()) && !value.chars().any(|c| c.is_control())
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn normalize_cookie_header_raw(input: &str) -> String {
     let raw = input.trim();
     if raw.is_empty() {
         return String::new();
@@ -181,9 +218,11 @@ fn http_client() -> Result<reqwest::Client> {
         .context("Failed to build the Muse HTTP client")
 }
 
-fn hatch_headers(cookie: &str, access_token: Option<&str>) -> reqwest::header::HeaderMap {
+fn hatch_headers(cookie: &str, access_token: Option<&str>) -> Result<reqwest::header::HeaderMap> {
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
     let mut headers = HeaderMap::new();
+    // The static headers are compile-time constants and always valid; the
+    // lenient setter is fine for them.
     let mut set = |name: &'static str, value: &str| {
         if let Ok(v) = HeaderValue::from_str(value) {
             headers.insert(HeaderName::from_static(name), v);
@@ -197,11 +236,21 @@ fn hatch_headers(cookie: &str, access_token: Option<&str>) -> reqwest::header::H
     set("sec-fetch-dest", "empty");
     set("accept", "application/json");
     set("content-type", "application/json");
-    set("cookie", cookie);
+    // The credential headers must NOT go through the lenient setter: a
+    // cookie that fails HeaderValue parsing was silently dropped, and the
+    // request went out unauthenticated, surfacing as a misleading
+    // "session rejected" error. Fail here, where the cause is known.
+    let cookie_value = HeaderValue::from_str(cookie).context(
+        "The stored Muse session cookie is not a valid HTTP header value. \
+         Log in again at https://muse.ai/ and reconnect.",
+    )?;
+    headers.insert(HeaderName::from_static("cookie"), cookie_value);
     if let Some(token) = access_token {
-        set("authorization", &format!("Bearer {token}"));
+        let auth_value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("The Muse access token is not a valid HTTP header value")?;
+        headers.insert(HeaderName::from_static("authorization"), auth_value);
     }
-    headers
+    Ok(headers)
 }
 
 /// Exchange the cookie jar for a short-lived access token.
@@ -209,7 +258,7 @@ pub async fn fetch_access_token(cookie: &str) -> Result<String> {
     let client = http_client()?;
     let response = client
         .post(format!("{MUSE_API_BASE}/api/auth/check"))
-        .headers(hatch_headers(cookie, None))
+        .headers(hatch_headers(cookie, None)?)
         .body("")
         .send()
         .await
@@ -236,7 +285,7 @@ pub async fn fetch_vm_id(cookie: &str) -> Result<String> {
     let client = http_client()?;
     let response = client
         .get(format!("{MUSE_API_BASE}/api/session"))
-        .headers(hatch_headers(cookie, None))
+        .headers(hatch_headers(cookie, None)?)
         .send()
         .await
         .context("Failed to reach muse.ai/api/session")?;
@@ -264,7 +313,7 @@ pub async fn fetch_hatch_token(cookie: &str, access_token: &str, vm_id: &str) ->
     let client = http_client()?;
     let response = client
         .post(format!("{MUSE_API_BASE}/api/hatch/token"))
-        .headers(hatch_headers(cookie, Some(access_token)))
+        .headers(hatch_headers(cookie, Some(access_token))?)
         .json(&serde_json::json!({
             "vmAddress": format!("wss://{vm_id}.metaaivm.com/"),
             "vmName": vm_id,
@@ -373,5 +422,49 @@ mod tests {
     #[test]
     fn save_refuses_empty() {
         assert!(normalize_cookie_header("   ").is_empty());
+    }
+
+    #[test]
+    fn normalize_drops_pairs_with_control_characters_or_bad_names() {
+        // A JSON import carrying a CR/LF-bearing value (header injection if
+        // it ever reached a client verbatim) loses that pair; the clean
+        // pair survives.
+        let json = "{\"cookies\":{\"good\":\"abc\",\"evil\":\"a\\r\\nInjected: 1\"}}";
+        assert_eq!(normalize_cookie_header(json), "good=abc");
+        // A raw header with a control character in one value.
+        assert_eq!(
+            normalize_cookie_header("good=abc; evil=a\u{7}b"),
+            "good=abc"
+        );
+        // A name outside the cookie token charset is not a cookie name.
+        assert_eq!(
+            normalize_cookie_header("good=abc; not a name=xyz"),
+            "good=abc"
+        );
+        // Ordinary values — including '=' padding — are untouched.
+        assert_eq!(
+            normalize_cookie_header("hatch_sess=abc==; datr=xyz"),
+            "hatch_sess=abc==; datr=xyz"
+        );
+    }
+
+    #[test]
+    fn hatch_headers_fail_loudly_on_an_unusable_cookie() {
+        // A cookie with CR/LF can never be a header value. This used to be
+        // dropped silently, sending the request out unauthenticated and
+        // surfacing as a misleading "session rejected" error.
+        let err = hatch_headers("a=1\r\nInjected: 2", None)
+            .expect_err("an unusable cookie must be an error, not a silent drop");
+        assert!(
+            format!("{err:#}").contains("not a valid HTTP header value"),
+            "unexpected error: {err:#}"
+        );
+        let headers = hatch_headers("hatch_sess=abc", Some("token-123"))
+            .expect("a clean cookie builds headers");
+        assert_eq!(
+            headers.get("cookie").map(|v| v.to_str().unwrap_or("")),
+            Some("hatch_sess=abc")
+        );
+        assert!(headers.contains_key("authorization"));
     }
 }

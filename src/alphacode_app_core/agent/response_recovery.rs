@@ -628,105 +628,93 @@ impl Agent {
     /// "ok". Observed live: three consecutive turns ended this way and the
     /// session only advanced when the user prodded it.
     ///
-    /// The check is deliberately narrow, because a false positive appends a
-    /// wasted API call to a legitimate answer:
-    /// - only the final non-empty line is inspected, so a proposal in the
-    ///   middle of a longer explanation, followed by real conclusions, is not
-    ///   matched;
-    /// - the line must open with a first-person future/attempt marker
-    ///   ("let me", "i'll", "I will", "now I", ...);
-    /// - it must also reference doing something concrete (a tool-ish verb), or
-    ///   close with a colon/ellipsis announcing the action that never came;
-    /// - a trailing question is excluded — that is the model asking the user
-    ///   something, which is a legitimate way to end a turn.
-    pub(crate) fn visible_text_announces_missing_tool_call(text: &str) -> bool {
-        let last_line = text
+    /// The detector is **structural, not linguistic**. It used to match
+    /// English first-person phrase patterns ("let me ", "i'll ", a verb
+    /// list), which silently missed the identical stall in any other
+    /// language — and models working in Arabic, Chinese, or Spanish stall
+    /// exactly the same way. It now reads only the reply's shape and the
+    /// session's own task state:
+    ///
+    /// - a trailing question (`?`, `؟`) is excluded first: the model is
+    ///   asking the user something, a legitimate way to end a turn, in any
+    ///   language;
+    /// - the final line ends with announcement punctuation (`:`, `：`, `…`,
+    ///   `...`) — the reply trails into the action it never performs.
+    ///   Punctuation carries no language, so this fires for any reply;
+    /// - the reply's tail block contains an unchecked markdown task item
+    ///   (`- [ ] ...`) — the reply's own plan states work remains undone,
+    ///   in markdown's language-independent syntax;
+    /// - `work_remaining` (the session's todo list has an actionable item —
+    ///   see [`Self::session_work_remaining`]) and the reply ends on a lone
+    ///   short statement line: the task is unfinished by the session's own
+    ///   accounting, and the turn ends on a declaration instead of a tool
+    ///   call, so nothing will run until someone pokes the model.
+    ///
+    /// The check stays deliberately narrow, because a false positive appends
+    /// a wasted API call to a legitimate answer: a multi-line concluding
+    /// block never matches the last rule, and with no open work only the
+    /// punctuation and task-list shapes match at all.
+    pub(crate) fn visible_text_announces_missing_tool_call(
+        text: &str,
+        work_remaining: bool,
+    ) -> bool {
+        // The reply's tail block: the final run of non-empty lines.
+        let tail: Vec<&str> = text
             .lines()
             .rev()
             .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("");
-        if last_line.is_empty() || last_line.ends_with('?') {
+            .take_while(|line| !line.is_empty())
+            .collect();
+        let Some(&last_line) = tail.first() else {
+            return false;
+        };
+        // A trailing question — in any language — is the model asking the
+        // user something, which is a legitimate way to end a turn.
+        if last_line.ends_with('?') || last_line.ends_with('\u{61f}') {
             return false;
         }
-        let lower = last_line.to_ascii_lowercase();
-        let opens_with_intent = [
-            "let me ",
-            "i'll ",
-            "i will ",
-            "i'm going to ",
-            "i am going to ",
-            "now i'll ",
-            "now i will ",
-            "next, i'll ",
-            "next i'll ",
-            "next, let me ",
-            "next let me ",
-            "first, let me ",
-            "first let me ",
-            // Connectors that precede the same announcement. Without these,
-            // "Now let me run the baseline request:" — the exact shape from the
-            // live transcript — slipped through unmatched.
-            "now let me ",
-            "ok, let me ",
-            "ok let me ",
-            "so let me ",
-            "then let me ",
-            "and let me ",
-            "let me now ",
-        ]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix));
-        if !opens_with_intent {
-            return false;
+        // Announcement punctuation: the reply trails into the action it is
+        // about to perform, with the action itself missing.
+        if last_line.ends_with(':')
+            || last_line.ends_with('\u{ff1a}')
+            || last_line.ends_with('\u{2026}')
+            || last_line.ends_with("...")
+        {
+            return true;
         }
-        // A concrete next action: either a tool-ish verb, or a line that
-        // trails into the action it is about to describe.
-        const ACTION_VERBS: &[&str] = &[
-            "run",
-            "check",
-            "fetch",
-            "send",
-            "request",
-            "call",
-            "test",
-            "try",
-            "search",
-            "read",
-            "write",
-            "edit",
-            "create",
-            "open",
-            "inspect",
-            "verify",
-            "confirm",
-            "execute",
-            "start",
-            "apply",
-            "install",
-            "download",
-            "upload",
-            "query",
-            "scan",
-            "enumerate",
-            "probe",
-            "craft",
-            "build",
-            "compile",
-            "extract",
-            "look up",
-            "grep",
-            "curl",
-            "navigate",
-            "visit",
-            "submit",
-            "poison",
-            "solve",
-            "reproduce",
-        ];
-        let names_action = ACTION_VERBS.iter().any(|verb| lower.contains(verb));
-        let trails_into_action = last_line.ends_with(':') || last_line.ends_with('…');
-        names_action || trails_into_action
+        // The reply's own plan, in markdown task-list syntax, says work in
+        // the tail is still undone.
+        if tail.iter().any(|line| is_unchecked_task_item(line)) {
+            return true;
+        }
+        // Open work by the session's own accounting, and the turn ends on a
+        // lone short statement line instead of a tool call: a stall,
+        // whatever language the statement is written in.
+        if work_remaining && tail.len() == 1 {
+            let is_structure = last_line.starts_with('#')
+                || last_line.starts_with('|')
+                || last_line.starts_with('>')
+                || last_line.starts_with("```")
+                || is_list_item(last_line);
+            if !is_structure && last_line.chars().count() <= 200 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the session's own task state says the work is unfinished:
+    /// the todo list holds an item still pending or in progress whose
+    /// blockers are all completed. This is the structural "the task is not
+    /// done" signal the announced-action detector combines with the reply's
+    /// shape, so the decision needs no understanding of the reply's
+    /// language. A session with no readable todo list reports no remaining
+    /// work — absence of a plan is not by itself proof of a stall (the
+    /// challenge path handles no-plan sessions separately).
+    pub(crate) fn session_work_remaining(&self) -> bool {
+        crate::todo::load_todos(&self.session.id)
+            .map(|todos| super::challenge_context::has_actionable_todo(&todos))
+            .unwrap_or(false)
     }
 
     /// Ask for the tool call the previous response only described.
@@ -738,7 +726,10 @@ impl Agent {
         visible_text: &str,
         attempts: &mut u32,
     ) -> Result<bool> {
-        if !Self::visible_text_announces_missing_tool_call(visible_text) {
+        if !Self::visible_text_announces_missing_tool_call(
+            visible_text,
+            self.session_work_remaining(),
+        ) {
             return Ok(false);
         }
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
@@ -818,8 +809,11 @@ impl Agent {
     /// declined, which in practice means the continuation budget ran out.
     /// Returns `None` for ordinary completed replies so a normal turn end
     /// stays silent.
-    pub(crate) fn work_remaining_notice(visible_text: &str) -> Option<String> {
-        if Self::visible_text_announces_missing_tool_call(visible_text)
+    pub(crate) fn work_remaining_notice(
+        visible_text: &str,
+        work_remaining: bool,
+    ) -> Option<String> {
+        if Self::visible_text_announces_missing_tool_call(visible_text, work_remaining)
             || Self::visible_text_defers_remaining_work(visible_text)
         {
             Some(
@@ -898,6 +892,32 @@ impl Agent {
         }
     }
 }
+/// Whether a line is an unchecked markdown task-list item (`- [ ] ...`,
+/// `* [] ...`). The checkbox syntax is language-independent: the reply's
+/// own plan is stating that this item is not done.
+fn is_unchecked_task_item(line: &str) -> bool {
+    let Some(rest) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+    else {
+        return false;
+    };
+    rest.starts_with("[ ]") || rest.starts_with("[]")
+}
+
+/// Whether a line is a markdown list item (bulleted or numbered), as
+/// opposed to a plain statement line.
+fn is_list_item(line: &str) -> bool {
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+        return true;
+    }
+    // Numbered: digits, then '.' or ')', then a space ("1. ...", "2) ...").
+    // (The digits are ASCII, so the char count is also the byte offset.)
+    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    digits > 0 && (line[digits..].starts_with(". ") || line[digits..].starts_with(") "))
+}
+
 /// Match an HTTP 5xx status embedded anywhere in the (already lowercased)
 /// error string. The match is bounded by non-digit boundaries so model
 /// versions like "gpt-5" or "claude-3-5" do not register as status codes.
@@ -1272,38 +1292,91 @@ mod provider_error_tests {
 
     #[test]
     fn announced_next_step_without_a_tool_call_is_detected() {
+        // Mid-task state: the session's todo list still has actionable
+        // items, so a turn ending on a lone announcement line is a stall.
         for text in [
-            "This is the Web cache poisoning lab.
-
-Let me confirm the cookie name and cache behavior with a baseline request.",
+            "This is the Web cache poisoning lab.\n\nLet me confirm the cookie name and cache behavior with a baseline request.",
             "I'll start by identifying which lab this is, then solve it.",
             "Now let me run the baseline request:",
-            "First, let me fetch the page…",
+            "First, let me fetch the page\u{2026}",
             "OK, let me send the payload now.",
             "Next, I'll verify the cache is poisoned.",
             // Regression: a long mid-task status report whose final line is
             // the announcement. This exact shape ended a live session when
             // the streaming loop lacked the announced-call recovery.
-            "Scope is captured and the source is cloned locally. The live probe returned 401 as expected — auth is required.
-
-Current state:
-- Scope recorded, with rate limits and exclusions.
-- Source repos cloned locally.
-- One high-value lead identified for the audit.
-
-I'll proceed with the source audit now, focusing on the service boundaries.
-
-Let me run targeted greps.",
+            "Scope is captured and the source is cloned locally. The live probe returned 401 as expected \u{2014} auth is required.\n\nCurrent state:\n- Scope recorded, with rate limits and exclusions.\n- Source repos cloned locally.\n- One high-value lead identified for the audit.\n\nI'll proceed with the source audit now, focusing on the service boundaries.\n\nLet me run targeted greps.",
         ] {
             assert!(
-                Agent::visible_text_announces_missing_tool_call(text),
+                Agent::visible_text_announces_missing_tool_call(text, true),
                 "must request the tool call: {text:?}"
             );
         }
     }
 
     #[test]
+    fn announced_detection_is_structural_not_english() {
+        // The old detector matched English phrase patterns only. The same
+        // stall in Arabic produced no match and the session sat idle until
+        // the user typed "continue". The structural detector catches it
+        // from the session state (work remaining) plus the reply's shape
+        // (a lone closing statement, no tool call) \u{2014} no Arabic phrase list.
+        let arabic_announcement = "\u{633}\u{623}\u{642}\u{648}\u{645} \u{627}\u{644}\u{622}\u{646} \u{628}\u{62a}\u{634}\u{63a}\u{64a}\u{644} \u{627}\u{644}\u{627}\u{62e}\u{62a}\u{628}\u{627}\u{631} \u{627}\u{644}\u{623}\u{633}\u{627}\u{633}\u{64a} \u{644}\u{644}\u{62a}\u{62d}\u{642}\u{642} \u{645}\u{646} \u{627}\u{633}\u{645} \u{645}\u{644}\u{641} \u{62a}\u{639}\u{631}\u{64a}\u{641} \u{627}\u{644}\u{627}\u{631}\u{62a}\u{628}\u{627}\u{637}.";
+        assert!(
+            Agent::visible_text_announces_missing_tool_call(arabic_announcement, true),
+            "an Arabic announcement with work remaining must be detected"
+        );
+        // Without open work the same sentence is just a statement: the
+        // detector must not fire on shape alone.
+        assert!(!Agent::visible_text_announces_missing_tool_call(
+            arabic_announcement,
+            false
+        ),);
+        // An Arabic question is the model asking the user something \u{2014} a
+        // legitimate turn end, never a stall, even with work remaining.
+        assert!(!Agent::visible_text_announces_missing_tool_call(
+            "\u{647}\u{644} \u{62a}\u{631}\u{64a}\u{62f} \u{623}\u{646} \u{623}\u{643}\u{645}\u{644} \u{627}\u{644}\u{62a}\u{62d}\u{642}\u{642}\u{61f}",
+            true
+        ),);
+        // Announcement punctuation fires in any language, open work or not:
+        // the reply trails into an action that never arrives.
+        assert!(
+            Agent::visible_text_announces_missing_tool_call(
+                "\u{627}\u{644}\u{62e}\u{637}\u{648}\u{629} \u{627}\u{644}\u{62a}\u{627}\u{644}\u{64a}\u{629}:",
+                false
+            ),
+            "a colon-terminated announcement must be detected without open work"
+        );
+        assert!(Agent::visible_text_announces_missing_tool_call(
+            "Voy a ejecutar la prueba\u{2026}",
+            false
+        ),);
+        // An unchecked task-list item in the tail is the reply's own plan
+        // reporting undone work, whatever language the items are written in.
+        assert!(
+            Agent::visible_text_announces_missing_tool_call(
+                "\u{627}\u{644}\u{62d}\u{627}\u{644}\u{629} \u{627}\u{644}\u{62d}\u{627}\u{644}\u{64a}\u{629}:\n\n- [ ] \u{62a}\u{634}\u{63a}\u{64a}\u{644} \u{627}\u{644}\u{627}\u{62e}\u{62a}\u{628}\u{627}\u{631} \u{627}\u{644}\u{623}\u{633}\u{627}\u{633}\u{64a}\n- [x] \u{642}\u{631}\u{627}\u{621}\u{629} \u{627}\u{644}\u{646}\u{637}\u{627}\u{642}",
+                false
+            ),
+            "an unchecked task item in the tail must be detected"
+        );
+        // A completed checklist and a multi-line conclusion are not stalls.
+        assert!(!Agent::visible_text_announces_missing_tool_call(
+            "\u{627}\u{644}\u{62d}\u{627}\u{644}\u{629} \u{627}\u{644}\u{62d}\u{627}\u{644}\u{64a}\u{629}:\n\n- [x] \u{62a}\u{634}\u{63a}\u{64a}\u{644} \u{627}\u{644}\u{627}\u{62e}\u{62a}\u{628}\u{627}\u{631} \u{627}\u{644}\u{623}\u{633}\u{627}\u{633}\u{64a}\n- [x] \u{642}\u{631}\u{627}\u{621}\u{629} \u{627}\u{644}\u{646}\u{637}\u{627}\u{642}",
+            true
+        ),);
+        assert!(
+            !Agent::visible_text_announces_missing_tool_call(
+                "\u{627}\u{643}\u{62a}\u{645}\u{644} \u{627}\u{644}\u{62a}\u{62d}\u{642}\u{642}.\n\n\u{627}\u{644}\u{646}\u{62a}\u{64a}\u{62c}\u{629} \u{627}\u{644}\u{623}\u{648}\u{644}\u{649} \u{645}\u{648}\u{62b}\u{642}\u{629}.\n\u{627}\u{644}\u{646}\u{62a}\u{64a}\u{62c}\u{629} \u{627}\u{644}\u{62b}\u{627}\u{646}\u{64a}\u{629} \u{645}\u{648}\u{62b}\u{642}\u{629}.",
+                true
+            ),
+            "a multi-line concluding block is a summary, not an announcement"
+        );
+    }
+
+    #[test]
     fn ordinary_answers_do_not_trigger_a_tool_call_continuation() {
+        // Completed-task state: no actionable todos remain, so only the
+        // punctuation / task-list shapes could fire, and none apply here.
         for text in [
             "The lab is solved. The victim's browser ran alert(document.cookie).",
             "Let me know if you want me to keep going?",
@@ -1319,7 +1392,7 @@ The cache is now poisoned and serving the payload.",
             "",
         ] {
             assert!(
-                !Agent::visible_text_announces_missing_tool_call(text),
+                !Agent::visible_text_announces_missing_tool_call(text, false),
                 "must not append a wasted continuation: {text:?}"
             );
         }
@@ -1341,7 +1414,7 @@ The cache is now poisoned and serving the payload.",
                 "must request continuation of the deferred work: {text:?}"
             );
             assert!(
-                Agent::work_remaining_notice(text).is_some(),
+                Agent::work_remaining_notice(text, false).is_some(),
                 "must surface a work-remaining notice: {text:?}"
             );
         }
@@ -1362,7 +1435,7 @@ The cache is now poisoned and serving the payload.",
                 "must not append a wasted continuation: {text:?}"
             );
             assert!(
-                Agent::work_remaining_notice(text).is_none(),
+                Agent::work_remaining_notice(text, false).is_none(),
                 "must not warn about remaining work: {text:?}"
             );
         }

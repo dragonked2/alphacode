@@ -16,3 +16,4 @@ include!("basic/idle_animation_partial.rs");
 include!("basic/redraw_cadence.rs");
 
 include!("basic/composer_review.rs");
+include!("basic/border_integrity.rs");

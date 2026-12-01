@@ -431,6 +431,29 @@ impl Finding {
         self.proof = Some(proof);
     }
 
+    /// Populate `auth_context` from the attached proof's test exchange,
+    /// when it is still the uninitialised `"unknown"`.
+    ///
+    /// The validation engine's IDOR disproof branch reads this field, and
+    /// for years nothing wrote it: the field was initialised to `"unknown"`
+    /// and never assigned, so the branch could never fire and the IDOR case
+    /// was effectively uncovered. The honest source is the observed
+    /// exchange itself — the credential headers the tool actually sent (see
+    /// [`ProofObject::observed_auth_context`]) — not a claim recorded
+    /// alongside the finding. A context set by an authorization assessment
+    /// ([`super::authz::apply_to_finding`]) is never overwritten: that
+    /// value carries an identity this derivation cannot name.
+    pub fn populate_auth_context_from_proof(&mut self) {
+        if self.auth_context != "unknown" && !self.auth_context.is_empty() {
+            return;
+        }
+        if let Some(proof) = &self.proof
+            && let Some(context) = proof.observed_auth_context()
+        {
+            self.auth_context = context;
+        }
+    }
+
     /// Verify this finding's proof *on its own terms* — that the required
     /// evidence is present and internally consistent.
     ///
@@ -687,6 +710,7 @@ mod tests {
             status,
             response_headers: Vec::new(),
             response_body: Some(body.to_string()),
+            request_header_names: Vec::new(),
             source_tool: "httpflow".to_string(),
         }
     }

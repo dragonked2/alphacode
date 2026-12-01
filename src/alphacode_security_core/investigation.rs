@@ -1328,6 +1328,7 @@ mod tests {
             status: 403,
             response_headers: Vec::new(),
             response_body: Some("denied".into()),
+            request_header_names: Vec::new(),
             source_tool: "lab".into(),
         };
         let treatment = HttpExchange {

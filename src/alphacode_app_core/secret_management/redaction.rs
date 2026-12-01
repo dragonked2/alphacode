@@ -353,13 +353,15 @@ impl RedactionEngine {
             let matches: Vec<(usize, usize, Option<String>)> = pattern
                 .pattern
                 .captures_iter(&redacted)
-                .map(|caps| {
-                    let whole = caps.get(0).expect("group 0 always matches");
-                    (
+                .filter_map(|caps| {
+                    // Group 0 is the whole match and always exists for a
+                    // successful capture; filter_map just avoids asserting it.
+                    let whole = caps.get(0)?;
+                    Some((
                         whole.start(),
                         whole.end(),
                         caps.get(1).map(|m| m.as_str().to_string()),
-                    )
+                    ))
                 })
                 .collect();
             for (start, end, group1) in matches.into_iter().rev() {
@@ -399,13 +401,15 @@ impl RedactionEngine {
             let matches: Vec<(usize, usize, Option<String>)> = pattern
                 .pattern
                 .captures_iter(&redacted)
-                .map(|caps| {
-                    let whole = caps.get(0).expect("group 0 always matches");
-                    (
+                .filter_map(|caps| {
+                    // Group 0 is the whole match and always exists for a
+                    // successful capture; filter_map just avoids asserting it.
+                    let whole = caps.get(0)?;
+                    Some((
                         whole.start(),
                         whole.end(),
                         caps.get(1).map(|m| m.as_str().to_string()),
-                    )
+                    ))
                 })
                 .collect();
             for (start, end, group1) in matches.into_iter().rev() {

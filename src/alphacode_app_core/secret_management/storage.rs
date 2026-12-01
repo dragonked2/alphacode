@@ -231,7 +231,10 @@ impl SecretStore {
 
         // Check session limit
         {
-            let sessions = self.sessions.read().unwrap();
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(session) = sessions.get(&session_id)
                 && session.secrets.len() >= self.config.max_secrets_per_session
             {
@@ -249,7 +252,10 @@ impl SecretStore {
 
         // Store in memory
         {
-            let mut sessions = self.sessions.write().unwrap();
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let session = sessions
                 .entry(session_id.clone())
                 .or_insert_with(|| SessionSecrets {
@@ -273,7 +279,10 @@ impl SecretStore {
 
         // Find which session owns this handle
         let session_id = {
-            let sessions = self.sessions.read().unwrap();
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sessions
                 .iter()
                 .find(|(_, s)| s.secrets.contains_key(&handle_id))
@@ -283,7 +292,10 @@ impl SecretStore {
 
         // Retrieve and update access info
         let mut entry = {
-            let mut sessions = self.sessions.write().unwrap();
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| anyhow!("Session not found"))?;
@@ -322,7 +334,10 @@ impl SecretStore {
         let handle_id = handle.id().to_string();
 
         let session_id = {
-            let sessions = self.sessions.read().unwrap();
+            let sessions = self
+                .sessions
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sessions
                 .iter()
                 .find(|(_, s)| s.secrets.contains_key(&handle_id))
@@ -331,7 +346,10 @@ impl SecretStore {
         };
 
         {
-            let mut sessions = self.sessions.write().unwrap();
+            let mut sessions = self
+                .sessions
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(session) = sessions.get_mut(&session_id) {
                 session.secrets.remove(&handle_id);
             }
@@ -352,7 +370,10 @@ impl SecretStore {
 
     /// Get all handles for a session
     pub fn list_handles(&self, session_id: &str) -> Vec<SecretHandle> {
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         sessions
             .get(session_id)
             .map(|s| s.secrets.values().map(|e| e.handle.clone()).collect())
@@ -361,7 +382,10 @@ impl SecretStore {
 
     /// Clean up expired secrets for a session
     pub fn cleanup_expired(&self, session_id: &str) -> usize {
-        let mut sessions = self.sessions.write().unwrap();
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(session) = sessions.get_mut(session_id) {
             let now_ms = chrono::Utc::now().timestamp_millis();
             let initial_len = session.secrets.len();
@@ -376,7 +400,10 @@ impl SecretStore {
 
     /// Persist a session to disk
     fn persist_session(&self, session_id: &str) -> Result<()> {
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self
+            .sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(session) = sessions.get(session_id) {
             let path = self.session_path(session_id);
             let data = serde_json::to_vec(&session.secrets)?;
@@ -406,7 +433,10 @@ impl SecretStore {
         let data = std::fs::read(path)?;
         let secrets: HashMap<String, SecretEntry> = serde_json::from_slice(&data)?;
 
-        let mut sessions = self.sessions.write().unwrap();
+        let mut sessions = self
+            .sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         sessions.insert(
             session_id.to_string(),
             SessionSecrets {

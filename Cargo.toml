@@ -190,6 +190,17 @@ mermaid-rs-renderer = { version = "0.3.1", optional = true }
 # Native TLS (optional, for linux-compat-vendored-openssl)
 native-tls = { version = "0.2.18", optional = true }
 
+# Integration tests drive the real binary and a headless browser, so they
+# need the async runtime / websocket / JSON stack the library already uses.
+# These mirror the [dependencies] specs exactly (same versions and
+# features), so no additional crates enter the tree.
+[dev-dependencies]
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake", "stream", "rustls-tls-native-roots"] }
+futures = "0.3"
+serde_json = { version = "1", features = ["raw_value"] }
+base64 = "0.22"
+
 [features]
 # Heavy optional stacks are opt-in for fast default builds:
 #   bedrock (AWS SDK, ~25 codegen-heavy crates)      -> --features bedrock

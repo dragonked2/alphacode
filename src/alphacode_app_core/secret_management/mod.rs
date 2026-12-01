@@ -51,13 +51,18 @@ static SECRET_MANAGER: LazyLock<StdRwLock<Option<Arc<SecretManager>>>> =
 /// Initialize the global secret manager
 pub fn initialize_secret_manager(config: SecretManagerConfig) -> Arc<SecretManager> {
     let manager = Arc::new(SecretManager::new(config));
-    *SECRET_MANAGER.write().unwrap() = Some(manager.clone());
+    *SECRET_MANAGER
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(manager.clone());
     manager
 }
 
 /// Get the global secret manager
 pub fn secret_manager() -> Option<Arc<SecretManager>> {
-    SECRET_MANAGER.read().unwrap().clone()
+    SECRET_MANAGER
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Configuration for the secret manager
@@ -155,14 +160,17 @@ impl SecretManager {
 
         // Audit log
         if self.config.audit_enabled {
-            self.audit_log.write().unwrap().push(AuditEntry {
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                operation: AuditOperation::Store,
-                session_id: session_id.to_string(),
-                handle_id: handle.id().to_string(),
-                secret_type,
-                success: true,
-            });
+            self.audit_log
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(AuditEntry {
+                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                    operation: AuditOperation::Store,
+                    session_id: session_id.to_string(),
+                    handle_id: handle.id().to_string(),
+                    secret_type,
+                    success: true,
+                });
         }
 
         Ok(handle)
@@ -205,14 +213,17 @@ impl SecretManager {
 
         // Audit log
         if self.config.audit_enabled {
-            self.audit_log.write().unwrap().push(AuditEntry {
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                operation: AuditOperation::Retrieve,
-                session_id: session_id.to_string(),
-                handle_id: handle.id().to_string(),
-                secret_type: entry.secret_type,
-                success: true,
-            });
+            self.audit_log
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(AuditEntry {
+                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                    operation: AuditOperation::Retrieve,
+                    session_id: session_id.to_string(),
+                    handle_id: handle.id().to_string(),
+                    secret_type: entry.secret_type,
+                    success: true,
+                });
         }
 
         // `entry.value` cannot be moved out (SecretEntry drops through its
@@ -243,14 +254,17 @@ impl SecretManager {
 
         // Audit log
         if self.config.audit_enabled {
-            self.audit_log.write().unwrap().push(AuditEntry {
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                operation: AuditOperation::UseInTool,
-                session_id: session_id.to_string(),
-                handle_id: handle.id().to_string(),
-                secret_type: secret.secret_type,
-                success: result.is_ok(),
-            });
+            self.audit_log
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(AuditEntry {
+                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                    operation: AuditOperation::UseInTool,
+                    session_id: session_id.to_string(),
+                    handle_id: handle.id().to_string(),
+                    secret_type: secret.secret_type,
+                    success: result.is_ok(),
+                });
         }
 
         result
@@ -277,14 +291,17 @@ impl SecretManager {
         self.handle_registry.revoke(handle)?;
 
         if self.config.audit_enabled {
-            self.audit_log.write().unwrap().push(AuditEntry {
-                timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                operation: AuditOperation::Revoke,
-                session_id: session_id.to_string(),
-                handle_id: handle.id().to_string(),
-                secret_type: metadata.secret_type,
-                success: true,
-            });
+            self.audit_log
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(AuditEntry {
+                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
+                    operation: AuditOperation::Revoke,
+                    session_id: session_id.to_string(),
+                    handle_id: handle.id().to_string(),
+                    secret_type: metadata.secret_type,
+                    success: true,
+                });
         }
 
         Ok(())
@@ -294,7 +311,7 @@ impl SecretManager {
     pub fn get_audit_log(&self, session_id: &str) -> Vec<AuditEntry> {
         self.audit_log
             .read()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
             .filter(|e| e.session_id == session_id)
             .cloned()

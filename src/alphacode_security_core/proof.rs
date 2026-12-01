@@ -61,9 +61,58 @@ pub struct HttpExchange {
     pub response_body: Option<String>,
     /// Tool that produced this exchange, for provenance in the report.
     pub source_tool: String,
+    /// Names (lowercased) of the request headers the tool sent, captured
+    /// from the tool input at parse time. Header *values* are deliberately
+    /// never retained: a session cookie or bearer token must not land in
+    /// persisted session state, proof objects, or reports. The names alone
+    /// are enough to derive the exchange's authentication context (see
+    /// [`HttpExchange::auth_context_label`]).
+    #[serde(default)]
+    pub request_header_names: Vec<String>,
+}
+
+/// Request header names declared in a tool input's `headers` object,
+/// lowercased. Values are never read — see
+/// [`HttpExchange::request_header_names`].
+fn request_header_names(input: &serde_json::Value) -> Vec<String> {
+    let mut names: Vec<String> = input
+        .get("headers")
+        .and_then(|headers| headers.as_object())
+        .map(|map| {
+            map.keys()
+                .map(|name| name.trim().to_ascii_lowercase())
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    names
 }
 
 impl HttpExchange {
+    /// Whether this exchange carried any credential header
+    /// (`Authorization`, `Cookie`, or an API-key header) — i.e. whether the
+    /// request was made with an authenticated session behind it.
+    pub fn carried_credentials(&self) -> bool {
+        self.request_header_names
+            .iter()
+            .any(|name| name == "authorization" || name == "cookie" || name == "x-api-key")
+    }
+
+    /// The `Finding::auth_context` label for the request this exchange
+    /// records, in the vocabulary the validation engine reads: a request
+    /// sent with no credential header is `unauthenticated`; one sent with
+    /// credentials is `authenticated`. Derived from the observed exchange,
+    /// never from a claim about the request.
+    pub fn auth_context_label(&self) -> String {
+        if self.carried_credentials() {
+            "authenticated".to_string()
+        } else {
+            "unauthenticated".to_string()
+        }
+    }
+
     /// Rebuild an exchange from an HTTP tool's input and output.
     ///
     /// `input` supplies the request side (method, url, body) because the
@@ -152,12 +201,17 @@ impl HttpExchange {
                 Some(retain_body(&body))
             },
             source_tool: source_tool.to_string(),
+            request_header_names: request_header_names(input),
         })
     }
 
     /// Identity of the exchange for cross-checking against observed activity:
     /// Match the retained request, response, and tool provenance. A shared URL
     /// and status alone cannot authenticate evidence from another response.
+    ///
+    /// `request_header_names` is deliberately not part of the identity: it
+    /// is provenance captured when the exchange was parsed, and an exchange
+    /// recorded before it existed (empty list) must still match itself.
     pub fn matches_observed(&self, other: &Self) -> bool {
         self.method.eq_ignore_ascii_case(&other.method)
             && self.url == other.url
@@ -560,6 +614,18 @@ impl ProofObject {
         }
     }
 
+    /// The authentication context the proof's test exchange was actually
+    /// performed under, derived from the credential headers the tool sent
+    /// (see [`HttpExchange::auth_context_label`]). `None` when the proof
+    /// has no test exchange — there is then no observed request to derive
+    /// a context from, and callers must leave the finding's context alone
+    /// rather than guess one.
+    pub fn observed_auth_context(&self) -> Option<String> {
+        self.test_exchange
+            .as_ref()
+            .map(|exchange| exchange.auth_context_label())
+    }
+
     /// Check the proof on its own terms, without cross-checking against the
     /// session's observed activity.
     ///
@@ -781,8 +847,56 @@ mod tests {
             status,
             response_headers: Vec::new(),
             response_body: Some(body.to_string()),
+            request_header_names: Vec::new(),
             source_tool: "httpflow".to_string(),
         }
+    }
+
+    #[test]
+    fn transcript_parse_captures_request_header_names_but_never_values() {
+        let input = serde_json::json!({
+            "url": "https://example.test/object",
+            "headers": {
+                "Authorization": "Bearer sekret-token",
+                "Cookie": "sid=sekret-cookie",
+                "X-Custom": "1"
+            }
+        });
+        let captured =
+            HttpExchange::parse_http_transcript("httpflow", &input, "HTTP 200\n\nok").unwrap();
+        assert_eq!(
+            captured.request_header_names,
+            vec!["authorization", "cookie", "x-custom"]
+        );
+        // The credential values must not survive anywhere in the exchange:
+        // it is persisted into session state and quoted in reports.
+        let serialized = serde_json::to_string(&captured).unwrap();
+        assert!(
+            !serialized.contains("sekret"),
+            "header values leaked into the exchange: {serialized}"
+        );
+        assert!(captured.carried_credentials());
+        assert_eq!(captured.auth_context_label(), "authenticated");
+    }
+
+    #[test]
+    fn exchange_without_credential_headers_is_unauthenticated() {
+        let input = serde_json::json!({"url": "https://example.test/object"});
+        let captured =
+            HttpExchange::parse_http_transcript("httpflow", &input, "HTTP 200\n\nok").unwrap();
+        assert!(captured.request_header_names.is_empty());
+        assert!(!captured.carried_credentials());
+        assert_eq!(captured.auth_context_label(), "unauthenticated");
+
+        // A proof built on the exchange reports the same observed context,
+        // and a proof with no exchange reports none.
+        let mut proof = ProofObject::new("f-1");
+        proof.test_exchange = Some(captured);
+        assert_eq!(
+            proof.observed_auth_context().as_deref(),
+            Some("unauthenticated")
+        );
+        assert_eq!(ProofObject::new("f-2").observed_auth_context(), None);
     }
 
     /// Mirrors the shape `httpflow` actually emits: a status line, a URL line,

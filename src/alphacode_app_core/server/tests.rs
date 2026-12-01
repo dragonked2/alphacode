@@ -1217,3 +1217,33 @@ async fn agent_clear_drops_hook_client_env_of_the_closed_session() {
     assert_ne!(guard.session_id(), old_session_id);
     assert_eq!(crate::hooks::session_client_env(&old_session_id), None);
 }
+
+/// The SIGTERM flush (review-28 follow-up): every live session in the
+/// map must come out of `flush_sessions_for_shutdown` marked closed —
+/// that call is the only thing standing between a graceful shutdown and
+/// unsaved session state. Constructible here because `test_agent` builds
+/// a real agent without a live provider.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_flush_marks_live_sessions_closed() {
+    use crate::alphacode_agent_runtime::InterruptSignal;
+    use crate::alphacode_app_core::session::SessionStatus;
+
+    let agent = test_agent(Arc::new(StreamingMockProvider::default())).await;
+    let id = agent.lock().await.session_id().to_string();
+    assert!(
+        !matches!(agent.lock().await.session_status(), SessionStatus::Closed),
+        "a fresh session must not start closed"
+    );
+    let sessions: super::SessionAgents =
+        Arc::new(RwLock::new(HashMap::from([(id, Arc::clone(&agent))])));
+    let shutdown_signals: Arc<RwLock<HashMap<String, InterruptSignal>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+
+    super::flush_sessions_for_shutdown(&sessions, &shutdown_signals).await;
+
+    assert!(
+        matches!(agent.lock().await.session_status(), SessionStatus::Closed),
+        "the SIGTERM flush must mark the live session closed"
+    );
+}
