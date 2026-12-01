@@ -714,9 +714,11 @@ mod tests {
     }
 
     /// The responder half of the Noise_XX handshake; returns the transport
-    /// state for encrypting server -> client frames (explicit nonces from
-    /// 0, mirroring the client's receive counter).
-    async fn mock_server_handshake(ws: &mut MockWs) -> snow::StatelessTransportState {
+    /// state for encrypting server -> client frames. The stateful
+    /// transport manages the nonce sequence itself (starting where the
+    /// client's receive counter starts), so no nonce is ever written out
+    /// by hand in the mock.
+    async fn mock_server_handshake(ws: &mut MockWs) -> snow::TransportState {
         let private: [u8; 32] = rand::random();
         let mut handshake = super::super::noise::builder()
             .expect("noise builder")
@@ -739,19 +741,13 @@ mod tests {
         handshake
             .read_message(&third, &mut buf)
             .expect("handshake message 3");
-        handshake
-            .into_stateless_transport_mode()
-            .expect("transport mode")
+        handshake.into_transport_mode().expect("transport mode")
     }
 
-    fn mock_encrypt(
-        transport: &snow::StatelessTransportState,
-        nonce: u64,
-        plaintext: &[u8],
-    ) -> Vec<u8> {
+    fn mock_encrypt(transport: &mut snow::TransportState, plaintext: &[u8]) -> Vec<u8> {
         let mut out = vec![0u8; plaintext.len() + 64];
         let len = transport
-            .write_message(nonce, plaintext, &mut out)
+            .write_message(plaintext, &mut out)
             .expect("mock encrypt");
         out.truncate(len);
         out
@@ -761,8 +757,8 @@ mod tests {
     /// then sends one crafted frame; returns the client's read_frame error.
     async fn read_frame_error_after(frame: Vec<u8>) -> String {
         let url = spawn_mock_gateway(move |mut ws| async move {
-            let transport = mock_server_handshake(&mut ws).await;
-            let cipher = mock_encrypt(&transport, 0, &frame);
+            let mut transport = mock_server_handshake(&mut ws).await;
+            let cipher = mock_encrypt(&mut transport, &frame);
             ws.send(WsMessage::Binary(cipher))
                 .await
                 .expect("send frame");
