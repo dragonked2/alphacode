@@ -798,7 +798,8 @@ mod tests {
     async fn read_frame_error_after(frame: Vec<u8>) -> String {
         let url = spawn_mock_gateway(move |mut ws| async move {
             let transport = mock_server_handshake(&mut ws).await;
-            let cipher = mock_encrypt(&transport, 0, &frame);
+            let nonce: u64 = rand::random();
+            let cipher = mock_encrypt(&transport, nonce, &frame);
             ws.send(WsMessage::Binary(cipher))
                 .await
                 .expect("send frame");
