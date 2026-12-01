@@ -62,9 +62,15 @@ export function enforcePreviewAttributePolicy(tagName: string, data: PreviewAttr
   }
 }
 
-DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
-  enforcePreviewAttributePolicy(node.nodeName, data);
-});
+// In the browser the default export is a live DOMPurify instance bound to
+// `window`; in a windowless environment (the Node unit tests) it is the
+// unbound factory, which has no `addHook` — and `sanitizePreviewHtml` is
+// never called there. Register the hook only on a live instance.
+if (typeof DOMPurify.addHook === 'function') {
+  DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+    enforcePreviewAttributePolicy(node.nodeName, data);
+  });
+}
 
 /** URL schemes that may appear in `href`/`src`. No `javascript:`, no
  * `vbscript:`, and no `data:` except images. */
