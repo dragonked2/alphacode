@@ -307,7 +307,6 @@ pub(super) fn create_transfer_session_from_parent(
     parent: &crate::session::Session,
     compaction: Option<crate::session::StoredCompactionState>,
 ) -> anyhow::Result<(String, String)> {
-    let todos = crate::todo::load_todos(parent_session_id).unwrap_or_default();
     let mut child = crate::session::Session::create(Some(parent_session_id.to_string()), None);
     child.messages.clear();
     child.compaction = compaction;
@@ -323,7 +322,10 @@ pub(super) fn create_transfer_session_from_parent(
     child.status = crate::session::SessionStatus::Closed;
     child.provider_session_id = None;
     child.save()?;
-    crate::todo::save_todos(&child.id, &todos)?;
+    // Transfer inherits the parent's full todo state (todos, goals, plan,
+    // gate observations) via the shared lifecycle helper, matching the
+    // server-side transfer path.
+    crate::todo::copy_session_state(parent_session_id, &child.id)?;
     Ok((child.id.clone(), child.display_name().to_string()))
 }
 
@@ -1880,6 +1882,11 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
         let current_count = app.session.rewind_target_count();
         let restored = snapshot.visible_message_count.saturating_sub(current_count);
         app.session.replace_messages(snapshot.messages);
+        // Restore the todo state captured at the rewind point alongside the
+        // messages, so undo returns the plan to its pre-rewind contents.
+        if let Some(todo_state) = &snapshot.todo_state {
+            let _ = crate::todo::restore_session_state(&app.session.id, todo_state);
+        }
         app.provider_session_id = snapshot.provider_session_id;
         app.session.provider_session_id = snapshot.session_provider_session_id;
         app.session.updated_at = chrono::Utc::now();
@@ -1959,6 +1966,7 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
                     provider_session_id: app.provider_session_id.clone(),
                     session_provider_session_id: app.session.provider_session_id.clone(),
                     visible_message_count: visible_count,
+                    todo_state: crate::todo::load_session_state(&app.session.id).ok(),
                 });
                 app.session.truncate_messages(targets[n - 1] + 1);
                 let provider_messages = app.session.messages_for_provider_uncached();

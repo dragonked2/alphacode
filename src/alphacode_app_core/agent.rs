@@ -212,6 +212,12 @@ struct RewindUndoSnapshot {
     provider_session_id: Option<String>,
     session_provider_session_id: Option<String>,
     visible_message_count: usize,
+    /// Todo state as it was just before the rewind, so undo restores the
+    /// plan alongside the transcript.
+    todo_state: crate::todo::SessionTodoState,
+    /// The per-turn todo-state history as it was just before the rewind
+    /// pruned it, so undo restores the full rollback timeline too.
+    todo_state_history: Vec<(usize, crate::todo::SessionTodoState)>,
 }
 
 pub struct Agent {
@@ -273,6 +279,12 @@ pub struct Agent {
     memory_enabled: bool,
     /// One-step undo snapshot captured before the most recent rewind.
     rewind_undo_snapshot: Option<RewindUndoSnapshot>,
+    /// Todo state recorded at the start of each turn, keyed by the visible
+    /// message count at that moment. `rewind_to_message` restores the entry
+    /// for the rewind point so work done by rewound-away turns cannot
+    /// resurrect through auto-poke. In-memory only: after a restart the
+    /// history is empty and rewind leaves todo state untouched.
+    todo_state_history: Vec<(usize, crate::todo::SessionTodoState)>,
     /// Channel for tools to request stdin input from the user
     stdin_request_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::tool::StdinInputRequest>>,
     /// Canonical reducer-backed view of runtime provider/model selection.
@@ -345,6 +357,7 @@ impl Agent {
             system_prompt_override: None,
             memory_enabled: crate::config::config().features.memory,
             rewind_undo_snapshot: None,
+            todo_state_history: Vec::new(),
             stdin_request_tx: None,
             provider_runtime_state: ProviderRuntimeState::observed(initial_provider_model),
             inline_output_tap: false,
@@ -641,6 +654,7 @@ impl Agent {
         self.locked_tools = None;
         self.mcp_late_register_resolved = false;
         self.rewind_undo_snapshot = None;
+        self.todo_state_history.clear();
     }
 
     fn sync_session_compaction_state_from_manager(
