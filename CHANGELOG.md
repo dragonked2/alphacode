@@ -53,6 +53,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **The TUI no longer shows a provider retry countdown.** A rate-limit error
+  returns control to the composer so you can retry or choose another model.
 - **Muse replies no longer close a turn early.** When the reply stream ends
   before the turn completes, the provider waits for the current assistant
   snapshot and fills any text the stream did not deliver, without duplicating

@@ -383,5 +383,8 @@ fn remote_rate_limit_hint_is_visible_without_automatic_replay() {
         .last()
         .expect("missing rate-limit status message");
     assert_eq!(last.role, "error");
-    assert!(last.content.contains("Try again in 3s"));
+    assert_eq!(
+        last.content,
+        "Provider is temporarily busy. Retry or use /model to switch."
+    );
 }

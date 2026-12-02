@@ -13,9 +13,9 @@
 //! Run with: `cargo test --test reporting_eval`
 
 use alphacode::alphacode_security_core::{
-    CvssInputs, EvidenceTier, Finding, FindingAnalysis, FindingReport, ImpactDescription,
-    ProofObject, ReportReview, ReproductionSteps, Severity, SeverityAssessment,
-    SeverityAssessmentInput, VulnerabilityClass, category_natural_severity,
+    CvssInputs, Finding, FindingAnalysis, FindingReport, ImpactDescription, ProofObject,
+    ReportReview, ReproductionSteps, Severity, SeverityAssessment, SeverityAssessmentInput,
+    SeverityEvidenceTier as EvidenceTier, VulnerabilityClass, category_natural_severity,
 };
 
 fn cvss(av: &str, ac: &str, pr: &str, ui: &str, s: &str, c: &str, i: &str, a: &str) -> CvssInputs {
