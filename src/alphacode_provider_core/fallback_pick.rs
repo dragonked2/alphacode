@@ -163,6 +163,49 @@ pub fn pick_next_fallback_route_with_options(
         .map(|(_, _, index)| index)
 }
 
+/// Pick the route an `auto` model request should resolve to.
+///
+/// `auto` is the swarm spawn resolver's promise (see the `swarm` tool schema):
+/// choose among the *connected* providers' models using live availability and
+/// cost metadata — never a fixed model name. Ranking:
+///
+/// 1. **Available only** — a route the catalog marks unavailable is never
+///    picked, no matter how cheap.
+/// 2. **Cheapest first** by `estimated_reference_cost_micros` (a reference-task
+///    estimate, so subscription routes priced at 0 win over metered ones).
+///    Routes with *no* cost estimate sort after every costed route: an unknown
+///    price cannot be compared, so it must not silently beat a known price.
+/// 3. **Deterministic tie-break** — provider label, then api_method, then
+///    model name, then catalog order — so the same catalog always yields the
+///    same pick (important for reproducible spawns and tests).
+///
+/// `excluded_routable_ids` removes routes from consideration entirely (routes
+/// already tried for a task, routes behind a broken credential, ...). Returns
+/// the index into `routes`, mirroring [`pick_next_fallback_route`], or `None`
+/// when no available, non-excluded route exists.
+pub fn pick_auto_route(
+    routes: &[ModelRoute],
+    excluded_routable_ids: &std::collections::HashSet<String>,
+) -> Option<usize> {
+    routes
+        .iter()
+        .enumerate()
+        .filter(|(_, route)| route.available)
+        .filter(|(_, route)| !excluded_routable_ids.contains(&route.routable_id()))
+        .map(|(index, route)| {
+            let cost_key = route.estimated_reference_cost_micros().unwrap_or(u64::MAX);
+            (
+                cost_key,
+                route.provider.as_str(),
+                route.api_method.as_str(),
+                route.model.as_str(),
+                index,
+            )
+        })
+        .min()
+        .map(|(_, _, _, _, index)| index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +373,116 @@ mod tests {
         let pick = pick_next_fallback_route_with_options(&routes, "gpt-5.5", "OpenAI", "", options)
             .expect("a fallback should exist");
         assert_eq!(routes[pick].provider, "Anthropic");
+    }
+
+    fn costed_route(
+        model: &str,
+        provider: &str,
+        api_method: &str,
+        available: bool,
+        cost_micros: Option<u64>,
+    ) -> ModelRoute {
+        let mut route = route(model, provider, api_method, available);
+        route.cheapness = Some(crate::alphacode_provider_core::RouteCheapnessEstimate {
+            billing_kind: crate::alphacode_provider_core::RouteBillingKind::Metered,
+            source: crate::alphacode_provider_core::RouteCostSource::PublicApiPricing,
+            confidence: crate::alphacode_provider_core::RouteCostConfidence::High,
+            monthly_price_micros: None,
+            input_price_per_mtok_micros: None,
+            output_price_per_mtok_micros: None,
+            cache_read_price_per_mtok_micros: None,
+            included_requests_per_month: None,
+            reference_input_tokens: 0,
+            reference_output_tokens: 0,
+            estimated_reference_cost_micros: cost_micros,
+            note: None,
+        });
+        route
+    }
+
+    #[test]
+    fn auto_pick_prefers_cheapest_available_route() {
+        let routes = vec![
+            costed_route(
+                "claude-opus-4",
+                "Anthropic",
+                "claude-oauth",
+                true,
+                Some(900),
+            ),
+            costed_route("gpt-5", "OpenAI", "openai-api", true, Some(250)),
+            costed_route(
+                "claude-sonnet-4",
+                "Anthropic",
+                "claude-api",
+                true,
+                Some(400),
+            ),
+        ];
+        let pick = pick_auto_route(&routes, &Default::default()).expect("a route");
+        assert_eq!(routes[pick].model, "gpt-5");
+    }
+
+    #[test]
+    fn auto_pick_never_picks_unavailable_or_excluded_routes() {
+        let routes = vec![
+            costed_route("gpt-5", "OpenAI", "openai-api", false, Some(100)),
+            costed_route(
+                "claude-sonnet-4",
+                "Anthropic",
+                "claude-api",
+                true,
+                Some(400),
+            ),
+            costed_route(
+                "claude-opus-4",
+                "Anthropic",
+                "claude-oauth",
+                true,
+                Some(900),
+            ),
+        ];
+        // Cheapest is unavailable; next cheapest is excluded by routable id.
+        let excluded = std::collections::HashSet::from([routes[1].routable_id()]);
+        let pick = pick_auto_route(&routes, &excluded).expect("a route");
+        assert_eq!(routes[pick].model, "claude-opus-4");
+        // Exclude everything available -> no pick.
+        let excluded_all =
+            std::collections::HashSet::from([routes[1].routable_id(), routes[2].routable_id()]);
+        assert!(pick_auto_route(&routes, &excluded_all).is_none());
+        assert!(pick_auto_route(&[], &Default::default()).is_none());
+    }
+
+    #[test]
+    fn auto_pick_sorts_unknown_cost_after_known_cost() {
+        let routes = vec![
+            costed_route("mystery-model", "Local", "current", true, None),
+            costed_route("gpt-5", "OpenAI", "openai-api", true, Some(5_000)),
+        ];
+        // The unknown-cost route must not beat a known price, however large.
+        let pick = pick_auto_route(&routes, &Default::default()).expect("a route");
+        assert_eq!(routes[pick].model, "gpt-5");
+        // But an unknown-cost route is still picked when it is the only one.
+        let only_unknown = vec![costed_route(
+            "mystery-model",
+            "Local",
+            "current",
+            true,
+            None,
+        )];
+        assert_eq!(pick_auto_route(&only_unknown, &Default::default()), Some(0));
+    }
+
+    #[test]
+    fn auto_pick_tie_break_is_deterministic() {
+        let routes = vec![
+            costed_route("b-model", "ProviderB", "api", true, Some(100)),
+            costed_route("a-model", "ProviderA", "api", true, Some(100)),
+            costed_route("a-model", "ProviderA", "api", true, Some(100)),
+        ];
+        // Same cost: provider label decides; identical keys keep catalog order.
+        let pick = pick_auto_route(&routes, &Default::default()).expect("a route");
+        assert_eq!(pick, 1);
     }
 
     #[test]
