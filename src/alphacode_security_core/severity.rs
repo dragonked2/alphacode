@@ -1406,6 +1406,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)] // One argument for each CVSS v3.1 base metric.
     fn cvss_full(
         av: &str,
         ac: &str,
