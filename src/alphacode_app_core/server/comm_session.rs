@@ -784,7 +784,7 @@ pub(super) async fn spawn_swarm_agent(
     let configured_is_auto = !requested_is_auto
         && requested_model
             .as_deref()
-            .map_or(true, |model| model.trim().is_empty())
+            .is_none_or(|model| model.trim().is_empty())
         && configured_swarm_model
             .as_deref()
             .is_some_and(is_auto_sentinel);
