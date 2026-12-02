@@ -111,20 +111,20 @@ struct PersistedLedger {
 struct LedgerState {
     path: PathBuf,
     days: BTreeMap<String, BTreeMap<String, ModelUsage>>,
-    dirty: bool,
+    pending: BTreeMap<String, BTreeMap<String, ModelUsage>>,
     last_flush: Option<Instant>,
     alphax_totals: Option<(u64, u64, f64)>,
 }
 
 impl LedgerState {
     fn record_usage(&mut self, day: String, model: &str, usage: &ModelUsage) {
-        self.days
-            .entry(day)
-            .or_default()
-            .entry(model.to_string())
-            .or_default()
-            .merge(usage);
-        self.dirty = true;
+        for days in [&mut self.days, &mut self.pending] {
+            days.entry(day.clone())
+                .or_default()
+                .entry(model.to_string())
+                .or_default()
+                .merge(usage);
+        }
         self.alphax_totals = None;
     }
 }
@@ -154,7 +154,7 @@ fn with_state<T>(f: impl FnOnce(&mut LedgerState) -> T) -> Option<T> {
         *guard = Some(LedgerState {
             path,
             days: persisted.days,
-            dirty: false,
+            pending: BTreeMap::new(),
             last_flush: None,
             alphax_totals: None,
         });
@@ -164,28 +164,52 @@ fn with_state<T>(f: impl FnOnce(&mut LedgerState) -> T) -> Option<T> {
 }
 
 fn flush_locked(state: &mut LedgerState) {
-    if !state.dirty {
-        return;
-    }
-    let persisted = PersistedLedger {
-        version: LEDGER_VERSION,
-        days: state.days.clone(),
-    };
-    match crate::storage::write_json(&state.path, &persisted) {
-        Ok(()) => {
-            state.dirty = false;
-            state.last_flush = Some(Instant::now());
+    let result = (|| -> anyhow::Result<()> {
+        let lock_path = state.path.with_extension("lock");
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-        Err(error) => {
-            crate::logging::warn(&format!(
-                "Failed to persist usage ledger to {}: {}",
-                state.path.display(),
-                error
-            ));
-            // Retry on the next record; leave `dirty` set.
-            state.last_flush = Some(Instant::now());
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
+        let mut persisted: PersistedLedger = if state.path.try_exists()? {
+            crate::storage::read_json(&state.path)?
+        } else {
+            crate::storage::read_json(&state.path).unwrap_or_default()
+        };
+        if !state.pending.is_empty() {
+            for (day, pending) in &state.pending {
+                let models = persisted.days.entry(day.clone()).or_default();
+                for (model, usage) in pending {
+                    models.entry(model.clone()).or_default().merge(usage);
+                }
+            }
+            persisted.version = LEDGER_VERSION;
+            crate::storage::write_json(&state.path, &persisted)?;
+            state.pending.clear();
+        }
+        if state.days != persisted.days {
+            state.days = persisted.days;
+            state.alphax_totals = None;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        crate::logging::warn(&format!("Failed to sync usage ledger: {error}"));
     }
+    state.last_flush = Some(Instant::now());
+}
+
+fn route_parts(key: &str) -> (Option<&str>, &str) {
+    key.split_once('\u{1f}')
+        .map_or((None, key), |(provider, model)| (Some(provider), model))
 }
 
 /// Force any pending ledger changes to disk. Read paths (`/usage`) call this
@@ -202,6 +226,7 @@ fn today_key() -> String {
 
 /// Record one completed API response served by `model`.
 pub fn record_response(
+    provider: &str,
     model: &str,
     input_tokens: u64,
     output_tokens: u64,
@@ -212,10 +237,8 @@ pub fn record_response(
     if model.is_empty() {
         return;
     }
-    if input_tokens == 0 && output_tokens == 0 && cache_read_tokens == 0 && cache_write_tokens == 0
-    {
-        return;
-    }
+    let provider = provider.trim();
+    let route = format!("{provider}\u{1f}{model}");
     let entry = ModelUsage {
         requests: 1,
         input_tokens,
@@ -224,7 +247,7 @@ pub fn record_response(
         cache_write_tokens,
     };
     with_state(|state| {
-        state.record_usage(today_key(), model, &entry);
+        state.record_usage(today_key(), &route, &entry);
         let overdue = state
             .last_flush
             .map(|last| last.elapsed() >= FLUSH_MIN_INTERVAL)
@@ -235,13 +258,38 @@ pub fn record_response(
     });
 }
 
+/// Per-provider and model usage. Older records have no provider attribution.
+pub fn provider_model_snapshot() -> Vec<(Option<String>, String, ModelUsage)> {
+    with_state(|state| {
+        let mut merged = BTreeMap::<String, ModelUsage>::new();
+        for models in state.days.values() {
+            for (route, usage) in models {
+                merged.entry(route.clone()).or_default().merge(usage);
+            }
+        }
+        let mut rows: Vec<_> = merged
+            .into_iter()
+            .map(|(route, usage)| {
+                let (provider, model) = route_parts(&route);
+                (provider.map(str::to_owned), model.to_owned(), usage)
+            })
+            .collect();
+        rows.sort_by_key(|(_, _, usage)| std::cmp::Reverse((usage.total_tokens(), usage.requests)));
+        rows
+    })
+    .unwrap_or_default()
+}
+
 /// Per-model lifetime totals across every recorded day, most-used first.
 pub fn snapshot() -> Vec<(String, ModelUsage)> {
     with_state(|state| {
         let mut merged: BTreeMap<String, ModelUsage> = BTreeMap::new();
         for models in state.days.values() {
             for (model, usage) in models {
-                merged.entry(model.clone()).or_default().merge(usage);
+                merged
+                    .entry(route_parts(model).1.to_string())
+                    .or_default()
+                    .merge(usage);
             }
         }
         let mut rows: Vec<(String, ModelUsage)> = merged.into_iter().collect();
@@ -296,7 +344,7 @@ pub fn daily_usage() -> Vec<DailyRow> {
                     row.cache_write_tokens = row
                         .cache_write_tokens
                         .saturating_add(usage.cache_write_tokens);
-                    if let Some(cost) = estimate_cost_usd(model, usage) {
+                    if let Some(cost) = estimate_cost_usd(route_parts(model).1, usage) {
                         cost_sum += cost;
                         any_cost_known = true;
                     }
@@ -546,7 +594,7 @@ fn cached_alphax_pool_totals(state: &mut LedgerState) -> (u64, f64) {
         .days
         .values()
         .flat_map(|day| day.iter())
-        .filter(|(model, _)| pool.contains(model.as_str()))
+        .filter(|(model, _)| pool.contains(route_parts(model).1))
         .fold((0u64, 0.0f64), |(tokens, cost), (_, usage)| {
             (
                 tokens.saturating_add(usage.total_tokens()),
@@ -571,7 +619,7 @@ mod tests {
         let mut state = LedgerState {
             path: PathBuf::new(),
             days: BTreeMap::new(),
-            dirty: false,
+            pending: BTreeMap::new(),
             last_flush: None,
             alphax_totals: None,
         };
@@ -592,6 +640,33 @@ mod tests {
         assert_eq!(cached_alphax_pool_totals(&mut state).0, 20);
         absorb_discovered_free_models(vec![discovered.to_string()]);
         assert_eq!(cached_alphax_pool_totals(&mut state).0, 30);
+    }
+
+    #[test]
+    fn flushing_another_writer_keeps_both_providers_for_the_same_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let new_writer = || LedgerState {
+            path: dir.path().join(LEDGER_FILE),
+            days: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            last_flush: None,
+            alphax_totals: None,
+        };
+        let mut first = new_writer();
+        let mut second = new_writer();
+        let usage = ModelUsage {
+            requests: 1,
+            ..Default::default()
+        };
+        first.record_usage("day".to_string(), "Provider A\u{1f}shared", &usage);
+        second.record_usage("day".to_string(), "Provider B\u{1f}shared", &usage);
+        flush_locked(&mut first);
+        flush_locked(&mut second);
+        flush_locked(&mut first);
+        let routes = &first.days["day"];
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes.values().map(|row| row.requests).sum::<u64>(), 2);
+        assert_eq!(route_parts("legacy"), (None, "legacy"));
     }
 
     #[test]

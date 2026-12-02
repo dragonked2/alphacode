@@ -151,8 +151,8 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     setLoadingDiag(true);
     try {
       const [doc, usg] = await Promise.allSettled([bridge.runDoctor(), bridge.fetchUsage()]);
-      if (doc.status === 'fulfilled') setDoctorData(doc.value);
-      if (usg.status === 'fulfilled') setUsageData(usg.value);
+      setDoctorData(doc.status === 'fulfilled' ? doc.value : null);
+      setUsageData(usg.status === 'fulfilled' ? usg.value : null);
     } finally {
       setLoadingDiag(false);
     }
@@ -225,27 +225,36 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const providerId = selectedProvider?.id;
   const defaultAuthMethod = selectedProvider?.api_key ? 'api_key'
     : selectedProvider?.oauth ? 'oauth' : 'local';
-  const defaultApiBase = selectedProvider?.local ? 'http://localhost:11434' : '';
 
   useEffect(() => {
     if (!providerId) return;
     setAuthMethod(defaultAuthMethod);
     setApiKey('');
-    setApiBase(defaultApiBase);
+    setApiBase('');
     setSetupValue('');
-  }, [providerId, defaultAuthMethod, defaultApiBase]);
+  }, [providerId, defaultAuthMethod]);
 
-  const handleConnectProvider = useCallback(() => {
-    if (!selectedProvider) return;
+  const handleConnectProvider = useCallback(async () => {
+    if (!selectedProvider || isSubmitting) return;
     setIsSubmitting(true);
-    bridge.providerConnect({
+    setConnectionStatus({ provider: selectedProvider.id, phase: 'connecting', detail: '' });
+    try {
+      await bridge.providerConnect({
       provider: selectedProvider.id,
       auth_method: authMethod,
       api_key: apiKey.trim() || undefined,
       api_base: apiBase.trim() || undefined,
       setup_value: setupValue.trim() || undefined,
-    });
-  }, [selectedProvider, authMethod, apiKey, apiBase, setupValue]);
+      });
+    } catch (error) {
+      setIsSubmitting(false);
+      setConnectionStatus({
+        provider: selectedProvider.id,
+        phase: 'failed',
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, [selectedProvider, isSubmitting, authMethod, apiKey, apiBase, setupValue]);
 
   const handleSwitchAccount = async (acc: AccountDescriptor) => {
     setSwitchingAccount(true);
@@ -801,7 +810,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           aria-label={isAr ? 'نقطة النهاية' : 'API Endpoint URL'}
                           value={apiBase}
                           onChange={e => setApiBase(e.target.value)}
-                          placeholder="http://localhost:11434"
+                          placeholder={isAr ? 'عنوان المزود الافتراضي' : 'Use provider default'}
                           className="w-full px-3.5 py-2.5 rounded-xl text-xs font-mono outline-none"
                           style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
                         />
@@ -1259,6 +1268,32 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               : '—'}
                           </div>
                         </div>
+                      </div>
+
+                      <div className="overflow-x-auto rounded-lg border border-[var(--ac-border-subtle)]">
+                        <table className="w-full text-start text-xs tabular-nums">
+                          <caption className="px-3 py-2 text-start font-semibold">{isAr ? 'الاستهلاك حسب المزود والنموذج' : 'Usage by provider and model'}</caption>
+                          <thead className="bg-[var(--ac-bg-window)] text-[var(--ac-text-muted)]">
+                            <tr>
+                              {[isAr ? 'المزود' : 'Provider', isAr ? 'النموذج' : 'Model', isAr ? 'الطلبات' : 'Requests', isAr ? 'الرموز' : 'Tokens'].map(label => (
+                                <th key={label} scope="col" className="px-3 py-2 text-start font-medium">{label}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {usageData.lifetime.models?.map((row, index) => (
+                              <tr key={`${row.provider ?? ''}:${row.model}:${index}`} className="border-t border-[var(--ac-border-subtle)]">
+                                <td className="px-3 py-2">{row.provider || (isAr ? 'غير مسجل' : 'Unrecorded')}</td>
+                                <td className="px-3 py-2 break-all">{row.model}</td>
+                                <td className="px-3 py-2">{row.requests.toLocaleString()}</td>
+                                <td className="px-3 py-2">{row.total_tokens.toLocaleString()}</td>
+                              </tr>
+                            ))}
+                            {!usageData.lifetime.models?.length && (
+                              <tr><td colSpan={4} className="px-3 py-2 text-[var(--ac-text-muted)]">{isAr ? 'لا يوجد استهلاك مسجل بعد.' : 'No requests recorded yet.'}</td></tr>
+                            )}
+                          </tbody>
+                        </table>
                       </div>
 
                       {usageData.providers.length > 0 && (

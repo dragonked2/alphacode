@@ -497,6 +497,8 @@ pub const ALPHAX_FREE_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile
 /// surface raw. Returns `None` for ordinary ids so callers pass them
 /// through unchanged.
 pub fn internal_model_display_name(model: &str) -> Option<&str> {
+    let model = model.trim();
+    let model = model.strip_prefix("alphax-free:").unwrap_or(model);
     if is_alphax_free_builtin_model(model) {
         return Some(ALPHAX_FREE_PROFILE.display_name);
     }

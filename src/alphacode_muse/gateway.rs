@@ -551,40 +551,52 @@ impl MuseGateway {
     ) -> Result<String> {
         let baseline = self.history_baseline(session_id).await?;
 
-        let mut params = serde_json::json!({
-            "items": [{ "type": "text", "text": text }],
-            "node_id": uuid::Uuid::new_v4().to_string(),
-            "capabilities": {},
-        });
-        if let Some(session_id) = session_id {
-            params["session_id"] = serde_json::Value::String(session_id.to_string());
+        let params = chat_prompt_body(text, session_id, serde_json::json!({}));
+        // chat.stream submits the prompt; the reply itself is read from history.
+        let response = self
+            .exchange(
+                SERVICE_DAEMON,
+                "POST",
+                "/chat/stream",
+                Some(&params),
+                DEFAULT_TIMEOUT,
+            )
+            .await
+            .context("Muse did not acknowledge the prompt submission")?;
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&response)
+            && value.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+        {
+            anyhow::bail!("Muse rejected the prompt submission");
         }
-        // chat.stream opens the send; the reply itself is read from history.
-        self.exchange(
-            SERVICE_DAEMON,
-            "POST",
-            "/chat/stream",
-            Some(&params),
-            DEFAULT_TIMEOUT,
-        )
-        .await?;
 
+        self.wait_for_history_reply(session_id, baseline, max_wait)
+            .await
+    }
+
+    async fn wait_for_history_reply(
+        &mut self,
+        session_id: Option<&str>,
+        baseline: i64,
+        max_wait: Duration,
+    ) -> Result<String> {
         let deadline = Instant::now() + max_wait;
         let poll = Duration::from_secs(2);
         loop {
-            if Instant::now() >= deadline {
-                anyhow::bail!(
-                    "Muse did not reply within {}s. The message may still be processing; check the chat later.",
-                    max_wait.as_secs()
-                );
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            tokio::time::sleep(poll).await;
-            let events = match self.history(session_id, 20).await {
-                Ok(events) => events,
-                Err(error) => {
+            let events = match tokio::time::timeout(remaining, self.history(session_id, 20)).await {
+                Ok(Ok(events)) => events,
+                Ok(Err(error)) => {
                     crate::alphacode_logging::warn(&format!("Muse history poll failed: {error}"));
+                    tokio::time::sleep(
+                        poll.min(deadline.saturating_duration_since(Instant::now())),
+                    )
+                    .await;
                     continue;
                 }
+                Err(_) => break,
             };
             let mut sorted = events;
             sorted.sort_by_key(|event| event.get("seq").and_then(|seq| seq.as_i64()).unwrap_or(0));
@@ -593,7 +605,12 @@ impl MuseGateway {
                     return Ok(text);
                 }
             }
+            tokio::time::sleep(poll.min(deadline.saturating_duration_since(Instant::now()))).await;
         }
+        anyhow::bail!(
+            "Muse did not reply within {}s. The message may still be processing; check the Muse chat before retrying.",
+            max_wait.as_secs()
+        );
     }
 
     pub fn close(self) {
@@ -611,20 +628,30 @@ pub struct ChatSubscription {
 }
 
 impl MuseGateway {
-    /// **Realtime** chat: open a `chat.subscribe` stream, send the user turn
-    /// through the same subscription, and return the streamed events.
-    ///
-    /// Unlike [`Self::send_and_wait`] (which polls `chat.history` every two
-    /// seconds and only returns once the reply is `completed`), this delivers
-    /// `delta.text_append` / `delta.tool_start` / `delta.message_done` as the
-    /// gateway pushes them, so a caller can render the reply as it is written.
-    ///
-    /// The gateway keeps the connection alive with a periodic keepalive;
-    /// `idle_timeout` bounds how long the reader waits between events before
-    /// giving up, and the reader exits with `Ok(())` when the subscription
-    /// ends cleanly.
+    /// Submit one turn and read its response as it arrives. If the gateway
+    /// ends the response body before delivering an answer, read the same turn
+    /// from history without submitting the prompt again.
+    pub async fn stream_chat(
+        self,
+        text: &str,
+        session_id: &str,
+        baseline: i64,
+        max_wait: Duration,
+    ) -> Result<ChatSubscription> {
+        let body = chat_prompt_body(text, Some(session_id), serde_json::json!({}));
+        self.open_chat_stream(
+            "/chat/stream",
+            body,
+            64,
+            Duration::from_secs(5),
+            Some((session_id.to_string(), baseline, max_wait)),
+        )
+        .await
+    }
+
+    /// Subscribe to live chat events using the gateway's subscription route.
     pub async fn subscribe_chat(
-        mut self,
+        self,
         text: Option<&str>,
         session_id: Option<&str>,
         after_seq: i64,
@@ -632,26 +659,36 @@ impl MuseGateway {
         buffer: usize,
         idle_timeout: Duration,
     ) -> Result<ChatSubscription> {
+        let mut body = if let Some(text) = text {
+            chat_prompt_body(text, session_id, capabilities)
+        } else {
+            let mut body = serde_json::json!({"capabilities": capabilities});
+            if let Some(session_id) = session_id {
+                body["session_id"] = serde_json::json!(session_id);
+            }
+            body
+        };
+        body["after_stream_seq"] = serde_json::json!(after_seq);
+        body["after_chat_event_seq"] = serde_json::json!(after_seq);
+        self.open_chat_stream("/chat/subscribe", body, buffer, idle_timeout, None)
+            .await
+    }
+
+    async fn open_chat_stream(
+        mut self,
+        path: &str,
+        body: serde_json::Value,
+        buffer: usize,
+        idle_timeout: Duration,
+        history_fallback: Option<(String, i64, Duration)>,
+    ) -> Result<ChatSubscription> {
         let stream_id = self.next_stream;
         self.next_stream += 1;
-
-        let mut body = serde_json::json!({
-            "after_stream_seq": after_seq,
-            "after_chat_event_seq": after_seq,
-            "capabilities": capabilities,
-        });
-        if let Some(session_id) = session_id {
-            body["session_id"] = serde_json::Value::String(session_id.to_string());
-        }
-        if let Some(text) = text {
-            body["items"] = serde_json::json!([{ "type": "text", "text": text }]);
-            body["node_id"] = serde_json::Value::String(uuid::Uuid::new_v4().to_string());
-        }
 
         let raw = serde_json::to_vec(&body)?;
         let request = ApplicationRequest {
             verb: "POST".to_string(),
-            path: "/chat/subscribe".to_string(),
+            path: path.to_string(),
             headers: vec![
                 Header {
                     key: "x-request-id".to_string(),
@@ -671,8 +708,14 @@ impl MuseGateway {
         let (tx, rx) = tokio::sync::mpsc::channel(buffer.max(16));
         tokio::spawn(async move {
             let mut splitter = JsonStreamSplitter::default();
-            loop {
-                let deadline = Instant::now() + idle_timeout;
+            let mut acknowledged = false;
+            'read: loop {
+                let wait = if history_fallback.is_some() && !acknowledged {
+                    DEFAULT_TIMEOUT
+                } else {
+                    idle_timeout
+                };
+                let deadline = Instant::now() + wait;
                 let next = tokio::select! {
                     _ = tx.closed() => return,
                     next = self.try_read_frame(deadline) => next,
@@ -682,48 +725,77 @@ impl MuseGateway {
                         if let Some(reset) = frame.reset {
                             let _ = tx
                                 .send(Err(anyhow::anyhow!(
-                                    "Muse gateway reset the chat subscription: {}",
+                                    "Muse gateway reset the chat stream: {}",
                                     reset.reason
                                 )))
                                 .await;
                             return;
                         }
-                        if let Some(response) = &frame.response
-                            && !(200..300).contains(&response.status)
-                        {
-                            let _ = tx
-                                .send(Err(anyhow::anyhow!(
-                                    "Muse rejected the chat subscription (status {}).",
-                                    response.status
-                                )))
-                                .await;
-                            return;
+                        if let Some(response) = &frame.response {
+                            if !(200..300).contains(&response.status) {
+                                let _ = tx
+                                    .send(Err(anyhow::anyhow!(
+                                        "Muse rejected the chat request (status {}).",
+                                        response.status
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            acknowledged = true;
                         }
                         let response_body = frame.response.map(|r| (r.body, r.end_body));
                         let chunk_body = frame.body_chunk.map(|c| (c.data, c.end_body));
                         for (data, ended) in response_body.into_iter().chain(chunk_body) {
                             for raw in splitter.push(&data) {
-                                if let Some(event) = parse_event(&raw)
-                                    && tx.send(Ok(event)).await.is_err()
+                                if let Some(event) = parse_event(&raw) {
+                                    if tx.send(Ok(event)).await.is_err() {
+                                        return;
+                                    }
+                                } else if let Ok(value) =
+                                    serde_json::from_slice::<serde_json::Value>(&raw)
+                                    && value.get("ok").and_then(serde_json::Value::as_bool)
+                                        == Some(false)
                                 {
+                                    let _ = tx
+                                        .send(Err(anyhow::anyhow!(
+                                            "Muse rejected the chat request."
+                                        )))
+                                        .await;
                                     return;
                                 }
                             }
                             if ended {
-                                return;
+                                break 'read;
                             }
                         }
                     }
-                    // A frame for another stream (an approval decide racing the
-                    // subscription) is simply skipped.
                     Ok(Some(_)) => continue,
-                    // Idle: keep the subscription open until the gateway closes.
-                    Ok(None) => continue,
+                    Ok(None) if history_fallback.is_none() => continue,
+                    Ok(None) if acknowledged => break,
+                    Ok(None) => {
+                        let _ = tx.send(Err(anyhow::anyhow!(
+                            "Muse did not acknowledge the prompt. Check the Muse chat before retrying."
+                        ))).await;
+                        return;
+                    }
                     Err(error) => {
                         let _ = tx.send(Err(error)).await;
-                        break;
+                        return;
                     }
                 }
+            }
+            if let Some((session_id, baseline, max_wait)) = history_fallback {
+                let reply = tokio::select! {
+                    _ = tx.closed() => return,
+                    reply = self.wait_for_history_reply(Some(&session_id), baseline, max_wait) => reply,
+                };
+                let _ = tx
+                    .send(reply.map(|text| MuseEvent {
+                        event_name: "delta.message_done".to_string(),
+                        data: serde_json::json!({"status": "completed", "content": text}),
+                        seq: 0,
+                    }))
+                    .await;
             }
         });
 
@@ -954,6 +1026,22 @@ pub fn parse_event(raw: &[u8]) -> Option<MuseEvent> {
     })
 }
 
+fn chat_prompt_body(
+    text: &str,
+    session_id: Option<&str>,
+    capabilities: serde_json::Value,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "items": [{"type": "text", "text": text}],
+        "node_id": uuid::Uuid::new_v4().to_string(),
+        "capabilities": capabilities,
+    });
+    if let Some(session_id) = session_id {
+        body["session_id"] = serde_json::json!(session_id);
+    }
+    body
+}
+
 /// Extract reply text from a history event iff it is a genuine assistant reply.
 ///
 /// Genuine replies are `message.assistant` events newer than the send baseline
@@ -979,15 +1067,16 @@ fn assistant_reply_text(event: &serde_json::Value, baseline: i64) -> Option<Stri
     if has_reply_to {
         return None;
     }
-    let text = payload
-        .and_then(|p| p.get("display_text").or_else(|| p.get("content")))
-        .and_then(|v| v.as_str())?;
-    if text.is_empty() {
-        return None;
-    }
+    let payload = payload?;
+    let text = ["display_text", "content"].into_iter().find_map(|field| {
+        payload
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+    })?;
     // Only a completed message carries the final, untruncated text.
     let completed = payload
-        .and_then(|p| p.get("status"))
+        .get("status")
         .and_then(|v| v.as_str())
         .is_some_and(|status| status == "completed");
     completed.then(|| text.to_string())
@@ -1229,6 +1318,86 @@ mod tests {
             .expect("mock encrypt");
         out.truncate(len);
         out
+    }
+
+    #[tokio::test]
+    async fn stream_chat_submits_once_and_recovers_the_completed_reply() {
+        let history_path = "/chat/history?limit=1&session_id=side-chat";
+        let url = spawn_mock_gateway(move |mut ws| async move {
+            let mut transport = mock_server_handshake(&mut ws).await;
+            let assistant = |seq, content| {
+                serde_json::json!({
+                    "event_name": "message.assistant",
+                    "seq": seq,
+                    "payload": {"status": "completed", "display_text": "", "content": content},
+                })
+            };
+            for (verb, path, response) in [
+                ("GET", history_path, serde_json::json!({"chat_events": [assistant(7, "Old reply")]})),
+                (
+                    "POST",
+                    "/chat/stream",
+                    serde_json::json!({"event_name": "delta.text_append", "text": "New "}),
+                ),
+                (
+                    "GET",
+                    "/chat/history?limit=20&session_id=side-chat",
+                    serde_json::json!({"chat_events": [assistant(7, "Old reply"), assistant(8, "New reply")]}),
+                ),
+            ] {
+                let cipher = next_mock_binary(&mut ws).await;
+                let mut plain = vec![0; cipher.len()];
+                let len = transport.read_message(&cipher, &mut plain).unwrap();
+                let wire = NoiseTransportFrame::decode(&plain[..len]).unwrap();
+                let envelope = ServiceRequest::decode(wire.payload.as_slice()).unwrap();
+                let frame = ServiceFrame::decode(envelope.payload.as_slice()).unwrap();
+                let request = frame.request.unwrap();
+                assert_eq!(envelope.service, SERVICE_DAEMON);
+                assert_eq!(request.verb, verb);
+                assert_eq!(request.path, path);
+                if verb == "POST" {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    assert_eq!(body["session_id"], "side-chat");
+                    assert_eq!(body["items"][0]["text"], "Hello Muse");
+                }
+                let response = ServiceFrame {
+                    stream_id: frame.stream_id,
+                    response: Some(crate::alphacode_muse::proto::ApplicationResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&response).unwrap(),
+                        end_body: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let wire = NoiseTransportFrame {
+                    total_chunks: 1,
+                    payload: ServiceResponse { payload: response.encode_to_vec() }.encode_to_vec(),
+                    ..Default::default()
+                };
+                ws.send(WsMessage::Binary(mock_encrypt(&mut transport, &wire.encode_to_vec())))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        let mut gateway = MuseGateway::connect_at(&url, "test-vm", Duration::from_secs(5))
+            .await
+            .unwrap();
+        let baseline = gateway.history_baseline(Some("side-chat")).await.unwrap();
+        assert_eq!(baseline, 7);
+        let mut stream = gateway
+            .stream_chat("Hello Muse", "side-chat", baseline, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let delta = stream.events.recv().await.unwrap().unwrap();
+        assert_eq!(delta.text_delta(), Some("New "));
+        let completed = stream.events.recv().await.unwrap().unwrap();
+        assert_eq!(
+            completed.message_done_status(),
+            Some(("completed", "New reply".to_string()))
+        );
+        assert!(stream.events.recv().await.is_none());
     }
 
     /// Connect a real client to a mock that completes the handshake and

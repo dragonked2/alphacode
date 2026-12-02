@@ -1,6 +1,6 @@
 [package]
 name = "alphacode"
-version = "1.1.31"
+version = "1.1.32"
 rust-version = "1.94.1"
 authors = ["Ali Essam <tlbbeg313@gmail.com>"]
 description = "Terminal-native coding agent with multi-model orchestration, swarm coordination, and 40+ tools — built to make the smallest change that solves the problem."
@@ -30,6 +30,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "alphacode"
 path = "src/main.rs"
+test = false
 
 [build-dependencies]
 # Compresses the bundled skill corpus at build time so several megabytes of
@@ -364,11 +365,8 @@ codegen-units = 1
 
 # Dev/test builds are tuned for compile speed, not runtime speed.
 #
-# First-party code runs at `opt-level = 1` with incremental caching and 32
-# codegen units (up from the cargo default of 16) for faster incremental
-# recompilation during development; third-party dependencies build at
-# `opt-level = 2` (was 3) which noticeably speeds up cold builds while
-# keeping hot dependency code (ratatui, crossterm, tokio) fast.
+# Keep ordinary dev and test dependencies unoptimized so cold builds spend
+# less time in LLVM. Use release builds for runtime performance measurements.
 # `debug = "line-tables-only"` keeps usable backtraces without the cost of
 # full debug info. The heavy optional stacks (embeddings, pdf) are no longer
 # in `default`, so cold builds skip ~150 dependency crates entirely.
@@ -379,23 +377,20 @@ codegen-units = 1
 # the `catch_unwind` recovery paths in `alphacode_tui` exercisable while
 # working on them.
 [profile.dev]
-opt-level = 1
+opt-level = 0
 codegen-units = 32
 debug = "line-tables-only"
 incremental = true
-
-[profile.dev.package."*"]
-opt-level = 2
 
 # Self-development builds and reload tooling expect artifacts under
 # target/selfdev. Inherit the fast, unwind-enabled development settings.
 [profile.selfdev]
 inherits = "dev"
+opt-level = 1
 
 [profile.test]
-# Match CI: optimizing the monolithic test harness takes minutes and gigabytes
-# without benefiting shipped code. Keep dependencies optimized below; measure
-# performance with the dedicated release-profile gates.
+# Optimizing the monolithic test harness is expensive. CI measures runtime
+# performance separately using the release profile.
 opt-level = 0
 codegen-units = 32
 debug = "line-tables-only"
@@ -404,6 +399,3 @@ debug = "line-tables-only"
 # harness object gets too large. Non-incremental test linking succeeds.
 # Dev builds keep incremental=true for speed; tests must link reliably.
 incremental = false
-
-[profile.test.package."*"]
-opt-level = 2

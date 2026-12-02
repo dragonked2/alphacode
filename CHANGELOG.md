@@ -4,6 +4,14 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.32]
+
+- Improved desktop chat readiness, photo submission and retry, small-window layout, and terminal panel focus.
+- Fixed provider sign-in errors that could leave Settings stuck on Connecting. Doctor and Usage now show recorded requests by provider and model and use the public model name for the default route.
+- Restored Muse prompt delivery with live replies, history recovery, and local tool calls. Clear conversation resets the session title, and the terminal distinguishes local request deferrals from provider HTTP 429 responses.
+- Improved turn recovery for unfinished monitoring requests and reduced avoidable build work in local development and CI.
+- Includes the GUI accessibility and TUI fixes from PRs #72 and #74.
+
 ## [1.1.31]
 
 ### Added

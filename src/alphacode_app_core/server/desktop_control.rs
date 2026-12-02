@@ -294,8 +294,8 @@ pub(super) async fn execute(
             }
             Ok(json!({"cancelled": true}))
         }
-        "history" | "state" | "refresh_auth" | "model" | "model_route" | "effort" | "rename"
-        | "save" | "unsave" | "tools" => {
+        "history" | "state" | "input_capabilities" | "refresh_auth" | "model" | "model_route"
+        | "effort" | "rename" | "save" | "unsave" | "tools" => {
             let mut agent = agent
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Chat is working; try again when it is ready"))?;
@@ -319,6 +319,10 @@ pub(super) async fn execute(
                     Ok(json!({"message_count": count, "messages": recent}))
                 }
                 "state" => Ok(desktop_state_payload(&agent)),
+                "input_capabilities" => Ok(json!({
+                    "model": agent.provider_model(),
+                    "supports_image_input": agent.provider_supports_image_input(),
+                })),
                 "refresh_auth" => {
                     agent.refresh_provider_auth();
                     Ok(desktop_state_payload(&agent))

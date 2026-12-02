@@ -122,7 +122,12 @@ export function TelemetryBar({
           {effectiveMax > 0 && (
             <>
               <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">({tokenPercent}%)</span>
-              <div className="ac-status-progress w-20 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ml-1">
+              <div
+                className="ac-status-progress w-20 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ms-1"
+                role="progressbar"
+                aria-label={isAr ? 'استخدام نافذة السياق' : 'Context window usage'}
+                aria-valuenow={tokenPercent}
+              >
                 <div
                   className={cn('h-full transition-all duration-500 rounded-full', getProgressColor())}
                   style={{ width: `${tokenPercent}%` }}
@@ -138,9 +143,9 @@ export function TelemetryBar({
           disabled={isCompacting || compactDisabled}
           title={isAr ? 'ضغط وتقليص حجم نافذة السياق (/compact)' : 'Compact context window (/compact)'}
           className={cn(
-            'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer',
+            'flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium transition-all active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60',
             compactedSuccess
-              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+              ? 'bg-emerald-500/20 text-[var(--ac-success)] border border-emerald-500/30'
               : 'bg-[var(--ac-control)] hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-subtle)] hover:border-[var(--ac-border-glow)]',
           )}
         >

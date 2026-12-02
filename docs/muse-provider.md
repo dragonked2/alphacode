@@ -54,7 +54,7 @@ WSS    wss://hatch.metaaivm.com/v1/noise?vm_id=..&auth_token=..
 Implementation: `src/alphacode_muse/`
 - `auth.rs` — cookie parsing, validation, protected storage
 - `gateway.rs` — Noise-XX WebSocket client, protobuf framing, outbound chunking
-  and chunk reassembly, realtime `chat.subscribe` streaming (a string-aware
+  and chunk reassembly, live `chat/stream` response parsing (a string-aware
   brace-depth splitter for concatenated JSON events) and the sentinel-service
   approval/permission calls. One Noise message carries at most 65519 plaintext
   bytes, so a larger request is split into `NoiseTransportFrame`s sharing a
@@ -76,38 +76,19 @@ The provider adapter is `src/alphacode_provider_muse/mod.rs`.
 | Dedicated remote side chat per conversation | Yes |
 | Resume a remote session id | Yes |
 | Alphacode's local tools (read/edit/bash/...) | Yes, via the marked-JSON bridge below |
-| Token streaming | **Yes** - `chat.subscribe` streams `delta.text_append` / `delta.tool_*` / `delta.message_done` |
-| In-chat approval auto-decision | **Yes** - pending Muse approvals are allowed once while a turn is live |
+| Reply delivery | Live deltas when available, with a completed reply from history as fallback |
+| Muse connector and tool approvals | Review in Muse |
 | Native function calling | **No** - Muse has no tool-call wire format |
 | System prompt | Sent when the side chat is created; re-stated once on a resumed chat |
 | Model list / context size / pricing | **Not exposed** - the API publishes none |
 
-### Realtime streaming
+### Turn delivery
 
-The reply is read from a `chat.subscribe` subscription opened on the same
-gateway stream that carries the user turn:
-
-- `delta.text_append` carries incremental text;
-- `delta.tool_start` / `delta.tool_done` report the agent's own tool activity
-  (surfaced as a status line, not as an Alphacode tool call);
-- `delta.message_done` carries the terminal status and the full text.
-
-The subscription payload is a sequence of concatenated JSON objects that a
-single body chunk may split or batch; a brace-depth splitter (string-aware)
-reassembles them before parsing. The provider can use final text from
-`delta.message_done` or a completed assistant snapshot to fill in missing
-deltas. It waits for a usable snapshot after an empty completion event and
-reports a Muse-specific error if the stream closes first. The `chat.history`
-polling path remains available to non-streaming callers.
-
-### In-chat approvals
-
-Muse's connector and tool calls (GitHub, mail, payments, ...) can raise an
-egress approval. While a turn is live, Alphacode polls `GET /approvals` on the
-`sentinel` service and answers each pending approval with `allow_once` at
-`POST /approvals/{id}/decide`, so the agent keeps working instead of parking on
-a browser prompt. A durable Muse policy rule still gates every action: `allow_once`
-does not widen it, and a rule set to deny is honoured.
+Alphacode submits the prompt to `POST /chat/stream` with the remote session ID.
+Live text and tool activity appear as the gateway emits them. If the live
+stream closes early or goes idle, Alphacode checks `GET /chat/history` for
+the completed reply in that session using the original pre-send baseline.
+If a connector or remote tool needs approval, review the request in Muse.
 
 ### How local tools work
 
@@ -142,15 +123,10 @@ at the top of `/model`.
 
 ## Limitations and operations
 
-- The reply streams from a `chat.subscribe` subscription; the wait is bounded
-  (default 300 s). A subscription that ends without a terminal event emits an
-  explicit error, so a turn is never silently truncated.
-- Auto-approval answers pending approvals with `allow_once`. It never edits a
-  durable rule; to require a human click, set the relevant Muse permission to
-  `ask` in Muse settings, or leave the VM's approval surface unattended.
-- A `message.assistant` event (the fallback path) only counts as the reply when
-  it is newer than the send baseline, has an empty `reply_to_message_id`
-  (proactive pushes are self-referential) and carries `status: "completed"`.
+- The history wait is bounded to 300 seconds. If it expires, check the Muse chat
+  for a turn that may still be processing before retrying.
+- Alphacode accepts completed assistant replies newer than the pre-send
+  baseline. The gateway's reply discriminator filters proactive pushes.
 - If the personal VM is restarting, `/api/session` reports it as unavailable —
   this is surfaced as a retryable error, not an auth failure.
 - Cross-process session sharing is not implemented: each Alphacode process opens

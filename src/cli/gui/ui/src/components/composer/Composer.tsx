@@ -41,7 +41,7 @@ const TEXT_FILE_TYPES = ['text/*', ...TEXT_EXTENSIONS.map(ext => `.${ext}`)].joi
 const IMAGE_FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 type DraftAttachment =
   | { id: string; name: string; bytes: number; text: string }
-  | { id: string; name: string; bytes: number; image: PromptImage };
+  | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean };
 const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
 
 function readImage(file: File): Promise<PromptImage> {
@@ -148,14 +148,17 @@ export function Composer({
   }, [draftKey]);
 
   const hasDraft = Boolean(text.trim() || attachments.length);
-  const attachmentText = useMemo(() => attachments.map(file => {
+  const attachmentText = useMemo(() => attachments.flatMap(file => {
     const name = JSON.stringify(file.name);
-    return 'text' in file ? `Attachment ${name}\n${file.text}` : `Image attachment ${name}`;
+    if ('text' in file) return [`Attachment ${name}\n${file.text}`];
+    return file.restored ? [] : [`Image attachment ${name}`];
   }).join('\n\n'), [attachments]);
   const prompt = [text.trim(), attachmentText].filter(Boolean).join('\n\n');
   const isTooLarge = new TextEncoder().encode(prompt).length > PROMPT_BYTE_LIMIT;
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
+  const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
   const canSend = hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
+    && (!waitingForModel || /^(?:\/model(?:\s|$)|\/clear$)/i.test(text.trim()))
     && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
   const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
@@ -171,7 +174,7 @@ export function Composer({
       setModelOpen(true);
     };
     const onPrefillPrompt = (event: Event) => {
-      const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean; append?: boolean }>).detail;
+      const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean; append?: boolean; images?: string[] }>).detail;
       if (!detail || typeof detail.prompt !== 'string') return;
       const draft = textareaRef.current?.value || '';
       const next = detail.append && draft.trim() ? `${draft}
@@ -186,6 +189,26 @@ ${detail.prompt}` : detail.prompt;
       setComposerError('');
       setHistoryIndex(null);
       setText(next);
+      if (Array.isArray(detail.images)) {
+        let totalBytes = 0;
+        const restored: DraftAttachment[] = [];
+        for (const url of detail.images.slice(0, ATTACHMENT_LIMIT)) {
+          const match = /^data:(image\/(?:png|jpeg|webp));base64,/.exec(url);
+          if (!match) continue;
+          const data = url.slice(match[0].length);
+          const bytes = Math.floor(data.length * 3 / 4) - (data.endsWith('==') ? 2 : Number(data.endsWith('=')));
+          if (bytes <= 0 || totalBytes + bytes > IMAGE_BYTE_LIMIT) continue;
+          totalBytes += bytes;
+          restored.push({
+            id: crypto.randomUUID(),
+            name: `${isAr ? 'صورة' : 'Image'} ${restored.length + 1}`,
+            bytes,
+            image: [match[1], data],
+            restored: true,
+          });
+        }
+        setAttachments(() => restored);
+      }
       if (detail.focus !== false) {
         window.setTimeout(() => {
           const ta = textareaRef.current;
@@ -206,7 +229,7 @@ ${detail.prompt}` : detail.prompt;
       window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
       window.removeEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     };
-  }, [isAr, setText]);
+  }, [isAr, setText, setAttachments]);
 
   useEffect(() => {
     if (!modelOpen) return;
@@ -844,6 +867,11 @@ ${detail.prompt}` : detail.prompt;
 
           <div className="flex-1" />
 
+          {waitingForModel && (
+            <span role="status" className="text-xs text-[var(--ac-text-muted)]">
+              {isAr ? 'جارٍ تأكيد النموذج…' : 'Waiting for the chat model…'}
+            </span>
+          )}
           {isTooLarge && (
             <span id="prompt-limit" role="status" className="text-xs" style={{ color: 'var(--ac-danger)' }}>
               {isAr ? 'تتجاوز الرسالة والمرفقات النصية ٦٤ كيبيبايت. اختصر الرسالة أو أزل ملفًا.' : 'The message and text attachments exceed 64 KiB. Shorten the message or remove a file.'}

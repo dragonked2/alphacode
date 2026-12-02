@@ -183,9 +183,9 @@ impl Agent {
             }
             if cached_tools.is_none() {
                 let definitions = self.tool_definitions().await;
-                cached_tools = Some(if self.uses_compact_context() {
-                    let task = super::prompting::latest_task_text(&self.session.messages)
-                        .unwrap_or_default();
+                let task =
+                    super::prompting::latest_task_text(&self.session.messages).unwrap_or_default();
+                let mut selected = if self.uses_compact_context() {
                     let query = super::prompting::adaptive_tool_query(&task, node_stack_observed);
                     Arc::new(
                         super::turn_execution::context_adaptive_tools_with_promotions(
@@ -197,7 +197,9 @@ impl Agent {
                     )
                 } else {
                     definitions
-                });
+                };
+                self.include_task_browser(&mut selected, &task).await;
+                cached_tools = Some(selected);
             }
             let capability_names = self.session_capability_names().await;
             // Drop removed or newly restricted tools even while schemas are locked.
@@ -1150,13 +1152,16 @@ impl Agent {
                 cache_read_input_tokens: usage_cache_read,
                 cache_creation_input_tokens: usage_cache_creation,
             };
-            crate::usage_ledger::record_response(
-                &self.provider.model(),
-                usage_input.unwrap_or(0),
-                usage_output.unwrap_or(0),
-                usage_cache_read.unwrap_or(0),
-                usage_cache_creation.unwrap_or(0),
-            );
+            if saw_message_end {
+                crate::usage_ledger::record_response(
+                    &self.provider.display_name(),
+                    &self.provider.model(),
+                    usage_input.unwrap_or(0),
+                    usage_output.unwrap_or(0),
+                    usage_cache_read.unwrap_or(0),
+                    usage_cache_creation.unwrap_or(0),
+                );
+            }
 
             self.recover_text_wrapped_tool_call(&mut text_content, &mut tool_calls);
 

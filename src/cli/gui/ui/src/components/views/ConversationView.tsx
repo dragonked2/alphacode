@@ -50,10 +50,10 @@ interface ConversationViewProps {
   sessionActionsDisabled?: boolean;
 }
 
-function dispatchPrefillPrompt(prompt: string) {
+function dispatchPrefillPrompt(prompt: string, images?: string[]) {
   window.dispatchEvent(
     new CustomEvent('alphacode:prefill-prompt', {
-      detail: { prompt, focus: true },
+      detail: { prompt, focus: true, images },
     })
   );
 }
@@ -150,10 +150,10 @@ export function ConversationView({
     openSettingsSection('providers');
   }, [openSettingsSection]);
   const previousPrompts = useMemo(() => {
-    let previous: string | undefined;
+    let previous: ChatMessage | undefined;
     return messages.map(message => {
       const prompt = previous;
-      if (message.role === 'user' && message.content.trim()) previous = message.content;
+      if (message.role === 'user' && (message.content.trim() || message.images?.length)) previous = message;
       return prompt;
     });
   }, [messages]);
@@ -193,12 +193,14 @@ export function ConversationView({
   }, [messages]);
 
   useEffect(() => {
-    if (activeTab === 'chat') scrollToLatest();
+    scrollToLatest();
   }, [chatId, scrollToLatest]);
 
   useEffect(() => {
-    if (!searchOpen && followLatest.current && messages.length > 0) scrollToLatest();
-  }, [messages, searchOpen, scrollToLatest]);
+    if (activeTab === 'chat' && !searchOpen && followLatest.current && messages.length > 0) {
+      scrollToLatest();
+    }
+  }, [activeTab, messages, searchOpen, scrollToLatest]);
 
   // Compute matching messages
   const matchingMsgIds = useMemo(() => {
@@ -220,19 +222,21 @@ export function ConversationView({
 
   // Scroll to active matching message
   useEffect(() => {
-    if (searchOpen && matchingMsgIds.length > 0 && currentMatchIndex < matchingMsgIds.length) {
+    if (activeTab === 'chat' && searchOpen && currentMatchIndex < matchingMsgIds.length) {
       const activeId = matchingMsgIds[currentMatchIndex];
       const elem = document.getElementById(`msg-${activeId}`);
       if (elem) {
-        elem.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        elem.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
       }
     }
-  }, [searchOpen, matchingMsgIds, currentMatchIndex]);
+  }, [activeTab, searchOpen, matchingMsgIds, currentMatchIndex]);
 
   // Global Ctrl+F keyboard shortcut for search
   useEffect(() => {
     if (activeTab !== 'chat') return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || transcriptRef.current?.closest('[inert]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setSearchOpen(prev => {
@@ -612,6 +616,7 @@ export function ConversationView({
       <div
         ref={transcriptRef}
         onScroll={event => {
+          if (activeTab !== 'chat') return;
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
           const atLatest = scrollHeight - scrollTop - clientHeight < 48;
           followLatest.current = atLatest;
@@ -1027,7 +1032,7 @@ function ErrorAlertCard({
   onOpenProviderSettings,
 }: {
   rawContent: string;
-  retryPrompt?: string;
+  retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
 }) {
   const { lang } = useTranslation();
@@ -1094,7 +1099,7 @@ function ErrorAlertCard({
         {retryPrompt && (
           <button
             type="button"
-            onClick={() => dispatchPrefillPrompt(retryPrompt)}
+            onClick={() => dispatchPrefillPrompt(retryPrompt.content, retryPrompt.images ?? [])}
             className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer hover:brightness-110"
             style={{
               background: 'var(--ac-gold)',
@@ -1149,7 +1154,7 @@ const MessageBubble = React.memo(function MessageBubble({
 }: {
   message: ChatMessage;
   workingDir: string;
-  retryPrompt?: string;
+  retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
   highlightQuery?: string;
   isActiveMatch?: boolean;

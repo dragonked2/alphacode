@@ -369,7 +369,10 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .map(|m| m.content.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Provider is temporarily busy"), "{text}");
+    assert!(
+        text.contains("The provider endpoint returned HTTP 429."),
+        "{text}"
+    );
     assert!(!text.contains("Network appears offline"));
     assert!(!text.contains("timeout: 180s"));
     let backend = ratatui::backend::TestBackend::new(120, 35);
@@ -387,11 +390,24 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        rendered.contains("Provider is temporarily busy"),
+        rendered.contains("The provider endpoint returned HTTP 429."),
         "{rendered}"
     );
     assert!(!rendered.contains("Network appears offline"));
     assert!(!rendered.contains("Waiting 59s before retry"));
+
+    app.handle_server_event(
+        crate::protocol::ServerEvent::Error {
+            id: 16,
+            message: "OpenAI-compatible request failed: Provider request deferred\n  status: 429\n  rate limit cooldown\n\"retry_after_seconds\":12".into(),
+            retry_after_secs: None,
+        },
+        &mut remote,
+    );
+    let local_deferral = &app.display_messages().last().unwrap().content;
+    assert!(local_deferral.contains("Alphacode deferred this request locally"));
+    assert!(local_deferral.contains("Retry in 12s"));
+    assert!(!local_deferral.contains("returned HTTP 429"));
 }
 
 #[test]
@@ -1291,6 +1307,35 @@ fn session_widget_uses_custom_title_before_generated_title() {
         app.info_widget_data().session_title.as_deref(),
         Some("My active work")
     );
+}
+
+#[test]
+fn new_remote_session_id_clears_the_previous_session_title() {
+    let mut app = create_test_app();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let mut remote = crate::alphacode_tui::tui::backend::RemoteConnection::dummy();
+    app.remote_session_id = Some("session_previous_123".to_string());
+    app.session.title = Some("Generated conversation title".to_string());
+    app.session.custom_title = Some("My active work".to_string());
+    app.suppress_terminal_title_updates = true;
+
+    app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: "session_previous_123".to_string(),
+        },
+        &mut remote,
+    );
+    assert_eq!(app.session.custom_title.as_deref(), Some("My active work"));
+
+    app.handle_server_event(
+        crate::protocol::ServerEvent::SessionId {
+            session_id: "session_new_456".to_string(),
+        },
+        &mut remote,
+    );
+    assert!(app.session.custom_title.is_none());
+    assert!(app.session.title.is_none());
 }
 
 #[test]

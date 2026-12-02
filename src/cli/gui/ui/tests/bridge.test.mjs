@@ -406,6 +406,24 @@ test('model and effort switches publish only acknowledged changes in the selecte
   });
   await other;
   assert.equal(bridge.getModelInfo().model, 'shared-model');
+
+  bridge.setActiveSessionId('other-chat');
+  assert.equal(bridge.getModelInfo().model, '');
+  assert.equal(bridge.getModelInfo().catalogAvailable, false);
+});
+
+test('provider sign-in surfaces an immediate rejection', async t => {
+  const bridge = await loadBridge('provider-connect-rejected');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  const pending = bridge.providerConnect({ provider: 'test-provider', auth_method: 'api_key' });
+  assert.equal(sent[0].action, 'provider_connect');
+  bridge.handleBackendResponse({
+    action: 'provider_connect', request_id: sent[0].request_id,
+    ok: false, error: 'Enter an API key',
+  });
+  await assert.rejects(pending, /Enter an API key/);
 });
 
 test('desktop prompts carry image attachments separately from message text', async t => {
@@ -415,10 +433,13 @@ test('desktop prompts carry image attachments separately from message text', asy
   bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
   const images = [['image/png', 'aW1hZ2U=']];
 
-  const message = bridge.sendMessage('Review the screenshot.', '', '', images);
+  const message = bridge.sendMessage('Review the screenshot.', 'vision-model', 'High', images);
 
   assert.equal(message.content, 'Review the screenshot.');
+  assert.equal(sent.length, 1);
   assert.equal(sent[0].action, 'prompt');
+  assert.equal(sent[0].model, 'vision-model');
+  assert.equal(sent[0].effort, 'high');
   assert.equal(sent[0].prompt, message.content);
   assert.deepEqual(sent[0].images, images);
 });

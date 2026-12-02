@@ -112,47 +112,47 @@ fn right_rail_inner(area: Rect) -> Rect {
     Block::default().borders(Borders::LEFT).inner(area)
 }
 
-fn right_rail_content_area(area: Rect) -> Option<Rect> {
-    let inner = right_rail_inner(area);
-    if inner.width == 0 || inner.height <= RIGHT_RAIL_HEADER_HEIGHT {
-        return None;
-    }
-
-    Some(Rect {
-        x: inner.x,
-        y: inner.y + RIGHT_RAIL_HEADER_HEIGHT,
-        width: inner.width,
-        height: inner.height - RIGHT_RAIL_HEADER_HEIGHT,
-    })
-}
-
 pub fn draw_right_rail_chrome(
     frame: &mut Frame,
     area: Rect,
     title: Line<'static>,
     border_style: Style,
 ) -> Option<Rect> {
+    let area = area.intersection(frame.area());
     let inner = right_rail_inner(area);
-    let content_area = right_rail_content_area(area)?;
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
 
+    let focused = border_style.add_modifier.contains(Modifier::BOLD);
     let block = Block::default()
         .borders(Borders::LEFT)
+        .border_type(if focused {
+            ratatui::widgets::BorderType::Double
+        } else {
+            ratatui::widgets::BorderType::Plain
+        })
         .border_style(border_style);
     frame.render_widget(block, area);
+    let title_inset = u16::from(inner.width >= 8);
     frame.render_widget(
         Paragraph::new(super::truncate_line_with_ellipsis_to_width(
             &title,
-            usize::from(inner.width),
+            usize::from(inner.width - title_inset),
         )),
         Rect {
-            x: inner.x,
+            x: inner.x + title_inset,
             y: inner.y,
-            width: inner.width,
+            width: inner.width - title_inset,
             height: RIGHT_RAIL_HEADER_HEIGHT,
         },
     );
 
-    Some(content_area)
+    (inner.height > RIGHT_RAIL_HEADER_HEIGHT).then(|| Rect {
+        y: inner.y + RIGHT_RAIL_HEADER_HEIGHT,
+        height: inner.height - RIGHT_RAIL_HEADER_HEIGHT,
+        ..inner
+    })
 }
 
 /// Set alignment on a line only if it doesn't already have one set.
@@ -170,6 +170,27 @@ pub fn align_if_unset(line: Line<'static>, align: Alignment) -> Line<'static> {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn focused_rail_retains_its_title_with_one_visible_row() {
+        let mut terminal = Terminal::new(TestBackend::new(12, 1)).unwrap();
+        terminal
+            .draw(|frame| {
+                assert_eq!(
+                    draw_right_rail_chrome(
+                        frame,
+                        Rect::new(0, 0, 12, 4),
+                        Line::raw("Files"),
+                        right_rail_border_style(true, Color::Reset, Color::Reset),
+                    ),
+                    None
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(0, 0)].symbol(), "║");
+        assert_eq!(buffer[(2, 0)].symbol(), "F");
+    }
 
     #[test]
     fn chrome_clips_rectangles_to_the_frame() {

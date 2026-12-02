@@ -51,7 +51,9 @@ LINKLIBS_DIR := $(CARGO_TARGET_DIR)/linklibs
 XKB_RUNTIME := /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0
 XKB_DEV := /usr/lib/x86_64-linux-gnu/libxkbcommon.so
 
-export RUSTFLAGS := -L $(LINKLIBS_DIR) $(RUSTFLAGS)
+ifneq ($(and $(wildcard $(XKB_RUNTIME)),$(if $(wildcard $(XKB_DEV)),,missing)),)
+export RUSTFLAGS := $(strip $(RUSTFLAGS) -L "$(LINKLIBS_DIR)")
+endif
 
 .PHONY: fmt-check check check-strict clippy-strict test test-fast test-one test-orcarouter test-orcarouter-live linklibs
 
@@ -82,11 +84,11 @@ check: linklibs
 STRICT_TARGET_DIR ?= $(CARGO_TARGET_DIR)-strict
 
 check-strict: linklibs
-	RUSTFLAGS="-D warnings" CARGO_TARGET_DIR=$(STRICT_TARGET_DIR) \
+	RUSTFLAGS='$(strip $(RUSTFLAGS) -D warnings)' CARGO_TARGET_DIR="$(STRICT_TARGET_DIR)" \
 		$(CARGO) check --workspace --tests
 
 clippy-strict: linklibs
-	RUSTFLAGS="-D warnings" CARGO_TARGET_DIR=$(STRICT_TARGET_DIR) \
+	RUSTFLAGS='$(strip $(RUSTFLAGS) -D warnings)' CARGO_TARGET_DIR="$(STRICT_TARGET_DIR)" \
 		$(CARGO) clippy --locked --lib --all-targets -- -D warnings
 
 # The OrcaRouter provider/auth/catalog regression suite.

@@ -788,7 +788,7 @@ impl Agent {
         visible_text: &str,
         attempts: &mut u32,
     ) -> Result<bool> {
-        if !Self::visible_text_defers_remaining_work(visible_text) {
+        if self.is_graceful_shutdown() || !Self::visible_text_defers_remaining_work(visible_text) {
             return Ok(false);
         }
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
@@ -806,7 +806,7 @@ impl Agent {
         self.add_message(
             Role::User,
             vec![ContentBlock::Text {
-                text: "[System reminder: your last message reports the task as partial or lists steps as not done, and then stopped. The task is not finished. Continue now with the next unfinished step and emit the tool calls for it. Do not end with another checkpoint summary, status report, or an offer to continue — keep working until the task is actually complete or you hit a blocker you cannot resolve yourself.]"
+                text: "[System reminder: your last message deferred work or promised continued monitoring, but the turn ended without a tool call. Continue authorized work now. If the user asked you to watch an existing job to a result, wait or poll that job in this turn, using its existing ID or source. For an explicit unattended monitoring request, register a supported wake if one does not already exist and report the actual ID, target, and next wake. Do not duplicate an existing job or claim a wake has fired before verifying it. Report the verified outcome or the specific blocker.]"
                     .to_string(),
                 cache_control: None,
             }],
@@ -829,7 +829,7 @@ impl Agent {
             || Self::visible_text_defers_remaining_work(visible_text)
         {
             Some(
-                "The agent ended its turn with work it described as unfinished, after the automatic continuation attempts ran out. Send Continue to resume from this checkpoint."
+                "The agent stopped before completing the work it described, and automatic continuation is exhausted. This turn is idle. Send Continue to resume from this checkpoint."
                     .to_string(),
             )
         } else {
@@ -1424,6 +1424,8 @@ The cache is now poisoned and serving the payload.",
             "The provider compiles. I'm pausing there — the remaining work is the catalog wiring.",
             "Foundation is in. Let me know if you'd like me to continue with the catalog/login wiring next.",
             "Two modules are wired in. The factory registration is not yet wired, and the CLI surface still needs to be updated.",
+            "No pending approvals. Muse is idle and waiting for you to review the PR.\n\nI’ll keep monitoring. Let me know if you want me to send Muse a message or take any action.",
+            "I will continue monitoring until CI finishes.",
         ] {
             assert!(
                 Agent::visible_text_defers_remaining_work(text),
@@ -1444,6 +1446,10 @@ The cache is now poisoned and serving the payload.",
             "Let me know if you want me to keep going?",
             "All tests pass and the PR is open. Summary of changes is above.",
             "Done — the catalog, login flow, and factory wiring are all implemented and covered by tests.",
+            "Muse is waiting for your approval in its web app.",
+            "The requested monitor is scheduled. Its next check is at 12:00.",
+            "The bot wrote:\n> I'll keep monitoring.",
+            "The old message was:\n```text\nI'll keep monitoring.\n```",
             "",
         ] {
             assert!(

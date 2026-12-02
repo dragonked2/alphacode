@@ -222,6 +222,8 @@ body.light {
   grid-area: views;
   inline-size: max-content;
   max-inline-size: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
   padding: 3px;
   border: 1px solid var(--ac-border-subtle);
   border-radius: 11px;
@@ -229,19 +231,26 @@ body.light {
 }
 .ac-view-tab {
   min-inline-size: 0;
+  flex: 0 0 auto;
   min-block-size: 34px;
   padding-inline: .65rem;
   border-radius: 8px;
   white-space: nowrap;
 }
 .ac-view-tab svg { flex: none; }
+.ac-view-tab:focus-visible { outline-offset: -2px; }
 .ac-view-tab[aria-current="page"] {
   box-shadow: inset 0 0 0 1px var(--ac-border-glow);
+  text-decoration: underline;
+  text-underline-offset: .25em;
 }
 .ac-header-actions button { min-block-size: 30px; }
 .ac-sidebar { inline-size: clamp(15rem, 23vw, 18rem); }
 .ac-file-preview :is(button, a), .ac-settings-nav > button { min-block-size: 32px; }
-.ac-transcript { scrollbar-gutter: stable; }
+.ac-transcript {
+  scrollbar-gutter: stable both-edges;
+  overscroll-behavior-block: contain;
+}
 .ac-composer-editor:focus-within { border-color: var(--ac-border-glow) !important; }
 .ac-composer-editor :disabled { cursor: not-allowed; }
 .ac-settings-dialog { min-block-size: min(42rem, 88dvh); }
@@ -280,7 +289,8 @@ body.light {
   padding: clamp(1rem, 3.5cqi, 2rem);
   border: 1px solid var(--ac-border);
   border-radius: 18px;
-  background: var(--ac-bg-surface);
+  background: linear-gradient(145deg, var(--ac-bg-elevated), var(--ac-bg-surface) 60%);
+  box-shadow: 0 12px 36px var(--ac-shadow);
 }
 .ac-chat-welcome-title {
   font-size: clamp(1.3rem, 4.5cqi, 2.1rem);
@@ -443,8 +453,17 @@ body.light {
 }
 
 .ac-composer {
-  inline-size: min(100%, 58rem);
+  inline-size: min(100%, 56rem);
   margin-inline: auto;
+}
+
+.ac-transcript :is(pre, table) { max-inline-size: 100%; }
+.ac-transcript pre { overscroll-behavior-inline: contain; }
+
+@media (max-height: 560px) {
+  .ac-transcript { padding-block: .65rem; }
+  .ac-chat-welcome-frame { padding-block: 0; }
+  .ac-chat-welcome { gap: .75rem; }
 }
 
 .ac-dialog-loading {

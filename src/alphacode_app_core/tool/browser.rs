@@ -241,7 +241,8 @@ fn browser_tool_description_text() -> &'static str {
     // runtime errors, which only cost tokens when they actually happen.
     "Browser control for JS-heavy interactive pages (login, dynamic DOM, click-through). \
      For read-only research, listings, docs, or APIs use webfetch/websearch. \
-     Check status once if needed; do not loop on setup. 'open' creates an agent-owned \
+     Use 'list_tabs' directly to see existing tabs in connected Firefox. Check 'status' \
+     when diagnosing connection failures. 'open' uses an agent-owned \
      background tab; follow with 'snapshot'. For forms, use one 'fill_form' call with all \
      known selector/value pairs and submit=true; inspect only when selectors are unknown. \
      Read visible text with 'get_content' (alias 'get_page_content'). \
@@ -3274,6 +3275,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 
 fn render_browser_output(action: &str, title: String, result: Value) -> ToolOutput {
     let body = match action {
+        "list_tabs" => format_tab_list(&result),
         "snapshot" => result
             .get("content")
             .and_then(|v| v.as_str())
@@ -3299,6 +3301,34 @@ fn render_browser_output(action: &str, title: String, result: Value) -> ToolOutp
     ToolOutput::new(body)
         .with_title(title)
         .with_metadata(result)
+}
+
+/// Keep the inventory small in model context while retaining the original bridge metadata.
+fn format_tab_list(result: &Value) -> String {
+    let Some(tabs) = result.get("tabs").and_then(Value::as_array) else {
+        return result.to_string();
+    };
+    let mut lines = vec![format!("{} Firefox tabs", tabs.len())];
+    for tab in tabs {
+        let mut summary = Map::new();
+        for key in [
+            "tabId",
+            "id",
+            "windowId",
+            "active",
+            "title",
+            "url",
+            "cookieStoreId",
+            "status",
+            "loadState",
+        ] {
+            if let Some(value) = tab.get(key) {
+                summary.insert(key.to_string(), value.clone());
+            }
+        }
+        lines.push(Value::Object(summary).to_string());
+    }
+    lines.join("\n")
 }
 
 fn content_limit(input: &BrowserInput) -> usize {
@@ -4006,6 +4036,34 @@ mod tests {
             assert_eq!(params["format"], expected);
             assert_eq!(params["maxChars"], 1500);
         }
+    }
+
+    #[test]
+    fn tab_list_keeps_targeting_details_and_full_metadata() {
+        let result = json!({"tabs":[
+            {"tabId": 6, "windowId": 2, "title": "Example", "active": true,
+             "url": "https://example.test/", "cookieStoreId": "firefox-container-3",
+             "favIconUrl": "data:image/png;base64,large-payload"}
+        ]});
+        let rendered = format_tab_list(&result);
+        let (heading, tab) = rendered.split_once('\n').unwrap();
+        assert_eq!(heading, "1 Firefox tabs");
+        let row: Value = serde_json::from_str(tab).unwrap();
+        for key in [
+            "tabId",
+            "windowId",
+            "title",
+            "active",
+            "url",
+            "cookieStoreId",
+        ] {
+            assert_eq!(row[key], result["tabs"][0][key]);
+        }
+        assert!(!rendered.contains("large-payload"));
+        assert_eq!(
+            render_browser_output("list_tabs", "Firefox tabs".into(), result.clone()).metadata,
+            Some(result),
+        );
     }
 
     #[test]

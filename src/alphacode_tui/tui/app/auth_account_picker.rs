@@ -310,6 +310,10 @@ impl App {
             cfg.provider
                 .default_model
                 .as_deref()
+                .map(|model| {
+                    crate::alphacode_provider_metadata::internal_model_display_name(model)
+                        .unwrap_or(model)
+                })
                 .unwrap_or("(provider default)"),
             AccountPickerCommand::PromptValue {
                 prompt: "Enter the default model, or clear to unset it.".to_string(),

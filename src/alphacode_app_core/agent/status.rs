@@ -168,6 +168,10 @@ impl Agent {
         self.provider.model().to_string()
     }
 
+    pub(crate) fn provider_supports_image_input(&self) -> bool {
+        self.provider.supports_image_input()
+    }
+
     /// Get the short/friendly name for this session (e.g., "fox")
     pub fn session_short_name(&self) -> Option<&str> {
         self.session.short_name.as_deref()

@@ -9,6 +9,18 @@ fn allow_runtime_identity_mismatch() -> bool {
     std::env::var_os("ALPHACODE_ALLOW_SERVER_VERSION_MISMATCH").is_some()
 }
 
+fn clear_remote_title_on_session_change(app: &mut App, session_id: &str) {
+    let previous = app
+        .remote_session_id
+        .as_deref()
+        .or(app.resume_session_id.as_deref())
+        .unwrap_or(&app.session.id);
+    if previous != session_id {
+        app.session.custom_title = None;
+        app.session.title = None;
+    }
+}
+
 /// Title prefix of the client-only inline plan-graph card.
 const PLAN_GRAPH_TITLE_PREFIX: &str = "Plan graph · ";
 
@@ -1360,7 +1372,11 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
             }
             completed_current_message || auto_poked
         }
-        ServerEvent::Error { id, message, .. } => {
+        ServerEvent::Error {
+            id,
+            message,
+            retry_after_secs,
+        } => {
             if super::super::commands_copy::handle_session_copy_error(app, id, &message) {
                 return true;
             }
@@ -1400,14 +1416,18 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
             let failover_prompt = crate::provider::parse_failover_prompt_message(&message);
             app.current_message_id = None;
             let lower = message.to_ascii_lowercase();
-            let provider_busy =
-                (crate::alphacode_provider_core::retry::embedded_http_status(&message)
-                    == Some(429)
-                    || lower.contains("rate limited")
-                    || lower.contains("rate limit exceeded")
-                    || lower.contains("too many requests"))
-                    && !crate::alphacode_provider_core::retry::is_hard_quota_error(&lower)
-                    && !crate::alphacode_app_core::agent::is_content_policy_rejection(&message);
+            let http_status = crate::alphacode_provider_core::retry::embedded_http_status(&message);
+            let local_deferral =
+                message.contains("Provider request deferred\n  status: 429\n  rate limit cooldown");
+            let provider_busy = (local_deferral
+                || match http_status {
+                    Some(status) => status == 429,
+                    None => ["rate limited", "rate limit exceeded", "too many requests"]
+                        .iter()
+                        .any(|marker| lower.contains(marker)),
+                })
+                && !crate::alphacode_provider_core::retry::is_hard_quota_error(&lower)
+                && !crate::alphacode_app_core::agent::is_content_policy_rejection(&message);
             let failed_fallback_payload = app
                 .rate_limit_pending_message
                 .take()
@@ -1422,7 +1442,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
                     pastes: app.last_submitted_pastes.clone(),
                 });
             if provider_busy {
-                crate::logging::warn(&format!("Provider rate limit: {message}"));
+                crate::logging::warn(&format!("Provider request deferred or rejected: {message}"));
             }
             app.commit_pending_streaming_assistant_message();
             app.clear_streaming_render_state();
@@ -1430,7 +1450,21 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
             app.batch_progress = None;
             if failover_prompt.is_none() {
                 let content = if provider_busy {
-                    "Provider is temporarily busy. Retry or use /model to switch.".to_string()
+                    let reason = if local_deferral {
+                        "Alphacode deferred this request locally because a shared request budget or cooldown is active."
+                    } else if http_status == Some(429) {
+                        "The provider endpoint returned HTTP 429."
+                    } else {
+                        "The provider reported a request limit."
+                    };
+                    let retry = retry_after_secs
+                        .or_else(|| {
+                            crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(
+                                &message,
+                            )
+                        })
+                        .map_or_else(|| "Retry when ready".to_string(), |secs| format!("Retry in {secs}s"));
+                    format!("{reason} {retry} or use /model to switch.")
                 } else {
                     message.clone()
                 };
@@ -1513,6 +1547,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
             true
         }
         ServerEvent::SessionId { session_id } => {
+            clear_remote_title_on_session_change(app, &session_id);
             remote.set_session_id(session_id.clone());
             app.remote_session_id = Some(session_id.clone());
             crate::set_current_session(&session_id);
@@ -1775,6 +1810,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
                 return false;
             }
 
+            clear_remote_title_on_session_change(app, &session_id);
             remote.set_session_id(session_id.clone());
             app.remote_session_id = Some(session_id.clone());
             crate::set_current_session(&session_id);

@@ -174,7 +174,7 @@ pub(super) async fn handle_clear_session(
     }
 
     let mut new_agent = Agent::new_with_initial_working_dir(
-        Arc::clone(provider),
+        provider.fork(),
         registry.clone(),
         working_dir.as_deref(),
     );

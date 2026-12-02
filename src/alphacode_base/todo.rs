@@ -489,7 +489,7 @@ pub fn line_is_deferral_heading(line: &str) -> bool {
 /// Whether a visible assistant reply reports the task as unfinished and
 /// defers the rest — a checkpoint summary ("Status: PARTIAL", "next steps
 /// (not done): ...", "I'm pausing there", "let me know if you'd like me to
-/// continue with ...") rather than a completed answer.
+/// continue with ...") or promises to keep monitoring after the turn ends.
 ///
 /// The markers are deliberately concrete-work signals, not closing
 /// pleasantries: a bare "let me know if you want me to keep going" does not
@@ -550,7 +550,53 @@ pub fn text_defers_remaining_work(text: &str) -> bool {
     // announcement punctuation, which is the shape that ended turns at a
     // checkpoint. `line_is_deferral_heading` strips ATX hashes and emphasis
     // first, so it also covers headings the string list above cannot.
-    text.lines().any(line_is_deferral_heading)
+    text.lines().any(line_is_deferral_heading) || text_promises_ongoing_monitoring(text)
+}
+
+fn text_promises_ongoing_monitoring(text: &str) -> bool {
+    let mut fence = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(delimiter) = ["```", "~~~"]
+            .into_iter()
+            .find(|prefix| line.starts_with(prefix))
+        {
+            if fence == Some(delimiter) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(delimiter);
+            }
+            continue;
+        }
+        if fence.is_some() || line.starts_with(['>', '"', '\'', '“', '‘']) {
+            continue;
+        }
+        let lower = line.to_lowercase().replace('’', "'");
+        let sentence = lower
+            .split_once(". ")
+            .map_or(lower.as_str(), |(first, _)| first);
+        let promise = sentence
+            .trim_start_matches(['*', '_'])
+            .trim_end_matches(['.', '!', '*', '_']);
+        if [
+            "i'll keep monitoring",
+            "i will keep monitoring",
+            "i'll continue monitoring",
+            "i will continue monitoring",
+            "i'll keep watching",
+            "i will keep watching",
+        ]
+        .iter()
+        .any(|prefix| {
+            promise == *prefix
+                || promise
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with(" until "))
+                    && !promise.ends_with(['?', '؟'])
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Longest list of named todos a gate continuation will spell out, so a big

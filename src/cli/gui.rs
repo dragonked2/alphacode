@@ -286,6 +286,7 @@ struct DesktopCommandAnswer {
 }
 
 enum OwnedControl {
+    Ready(oneshot::Sender<Result<Value, String>>),
     Clear(oneshot::Sender<Result<Value, String>>),
     Compact(oneshot::Sender<Result<Value, String>>),
     Rewind {
@@ -2226,6 +2227,23 @@ impl Bridge {
         self.start_owned_chat(None);
     }
 
+    async fn ensure_owned_ready(&mut self) -> Result<()> {
+        if !self.has_valid_owned_workspace() {
+            bail!("Open a project folder first");
+        }
+        self.ensure_owned_chat();
+        if self
+            .owned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session_id
+            .is_none()
+        {
+            self.send_owned_control(OwnedControl::Ready).await?;
+        }
+        Ok(())
+    }
+
     fn start_owned_chat(&mut self, client: Option<BridgeSocketClient>) {
         let (tx, rx) = mpsc::channel(1);
         let (input_tx, input_rx) = mpsc::channel(1);
@@ -2350,6 +2368,16 @@ impl Bridge {
             self.runtime_available = false;
             self.runtime_for = Some(selected.to_string());
             self.last_runtime_probe = None;
+        }
+        if self.is_owned_selected(Some(selected))
+            && self
+                .owned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_id
+                .is_none()
+        {
+            return;
         }
         let auth_epoch = provider_connections::auth_completed_epoch();
         // The daemon holds the agent lock during generation. Keep the last
@@ -2488,6 +2516,7 @@ impl Bridge {
         let model = crate::alphacode_app_core::agent::free_pool_rotation::resolve_free_pool_model_selection(model)
             .unwrap_or(model);
         let target = if self.is_owned_selected(selected) {
+            self.ensure_owned_ready().await?;
             Some(OWN_CHAT)
         } else {
             selected
@@ -2527,6 +2556,7 @@ impl Bridge {
             bail!("Reasoning effort is invalid");
         }
         let target = if self.is_owned_selected(selected) {
+            self.ensure_owned_ready().await?;
             Some(OWN_CHAT)
         } else {
             selected
@@ -3590,9 +3620,10 @@ impl Bridge {
                     "detail": format!("{configured_providers} configured provider(s)"),
                 }),
                 json!({
-                    "label": "default_model",
+                    "label": "Default model",
                     "status": "info",
-                    "detail": cfg.provider.default_model.as_deref().unwrap_or("<automatic>"),
+                    "detail": hidden_pool_models_to_display_names(cfg.provider.default_model.iter().cloned().collect())
+                        .into_iter().next().unwrap_or_else(|| "Automatic".to_string()),
                 }),
                 json!({
                     "label": "build_type",
@@ -3684,15 +3715,17 @@ impl Bridge {
             crate::usage_ledger::flush();
             let (lifetime_tokens, lifetime_requests) = crate::usage_ledger::totals();
             let since = crate::usage_ledger::first_recorded_day();
-            let model_rows: Vec<Value> = crate::usage_ledger::snapshot()
+            let model_rows: Vec<Value> = crate::usage_ledger::provider_model_snapshot()
                 .into_iter()
-                .map(|(model, usage)| {
+                .map(|(provider, model, usage)| {
                     let cost = crate::usage_ledger::estimate_cost_usd(&model, &usage);
-                    let display_name = crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(&model)
+                    let display_name = crate::alphacode_provider_metadata::internal_model_display_name(&model)
+                        .or_else(|| crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(&model))
                         .map(str::to_string)
                         .unwrap_or(model);
                     json!({
                         "model": display_name,
+                        "provider": provider,
                         "requests": usage.requests,
                         "input_tokens": usage.input_tokens,
                         "output_tokens": usage.output_tokens,
@@ -3703,7 +3736,10 @@ impl Bridge {
                     })
                 })
                 .collect();
-            let daily_rows: Vec<Value> = crate::usage_ledger::daily_usage()
+            let days = crate::usage_ledger::daily_usage();
+            let lifetime_cost_usd: f64 = days.iter().filter_map(|day| day.cost_usd).sum();
+            let any_cost = days.iter().any(|day| day.cost_usd.is_some());
+            let daily_rows: Vec<Value> = days
                 .into_iter()
                 .take(60)
                 .map(|day| {
@@ -3719,11 +3755,6 @@ impl Bridge {
                     })
                 })
                 .collect();
-            let lifetime_cost_usd: f64 = daily_rows
-                .iter()
-                .filter_map(|r| r["cost_usd"].as_f64())
-                .sum();
-            let any_cost = daily_rows.iter().any(|r| r["cost_usd"].is_f64());
             json!({
                 "since": since,
                 "total_tokens": lifetime_tokens,
@@ -5419,6 +5450,20 @@ impl Bridge {
             self.resume_stored_chat(target_id).await?;
         }
         if self.is_owned_selected(Some(target_id)) {
+            if !images.is_empty() {
+                self.ensure_owned_ready().await?;
+                let capabilities = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.desktop_output("input_capabilities", Some(OWN_CHAT), None),
+                )
+                .await
+                .context("Timed out checking the selected model's image support")??;
+                if capabilities["supports_image_input"].as_bool() == Some(false) {
+                    bail!(
+                        "The selected model does not accept images. Switch to an image-capable model before sending."
+                    );
+                }
+            }
             {
                 let mut state = self.owned.lock().unwrap_or_else(|error| error.into_inner());
                 if state.busy {
@@ -5839,6 +5884,9 @@ async fn handle_idle_control(
     control: OwnedControl,
 ) -> Result<()> {
     match control {
+        OwnedControl::Ready(reply) => {
+            let _ = reply.send(Ok(json!({"ready": true})));
+        }
         OwnedControl::Clear(reply) => {
             let id = client.alloc_id();
             if let Err(err) = client.send_request(&Request::Clear { id }).await {
@@ -6210,6 +6258,7 @@ async fn run_owned_chat(
         if !state.busy {
             state.detail = "Connected. Ready for your next task.".to_string();
         }
+        state.notify_live_change();
         client
     };
 
@@ -6248,9 +6297,11 @@ async fn run_owned_chat(
             loop {
                 match client.read_event().await? {
                     ServerEvent::Ack { id } if id == request_id => {
-                        return Ok::<(), anyhow::Error>(());
+                        return Ok::<_, anyhow::Error>(Ok(()));
                     }
-                    ServerEvent::Error { id, message, .. } if id == request_id => bail!(message),
+                    ServerEvent::Error { id, message, .. } if id == request_id => {
+                        return Ok(Err(message));
+                    }
                     other => {
                         let _ = apply_owned_server_event(&state, other);
                     }
@@ -6258,11 +6309,18 @@ async fn run_owned_chat(
             }
         })
         .await;
-        if !matches!(acknowledged, Ok(Ok(()))) {
-            let _ = prompt.accepted.send(Err(
-                "Delivery could not be confirmed. Check the chat before retrying.".to_string(),
-            ));
-            bail!("AlphaCode did not acknowledge the prompt");
+        match acknowledged {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(message))) => {
+                let _ = prompt.accepted.send(Err(message));
+                continue;
+            }
+            _ => {
+                let _ = prompt.accepted.send(Err(
+                    "Delivery could not be confirmed. Check the chat before retrying.".to_string(),
+                ));
+                bail!("AlphaCode did not acknowledge the prompt");
+            }
         }
         {
             let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
@@ -6341,7 +6399,8 @@ async fn run_owned_chat(
                 }
                 Some(control) = controls.recv() => {
                     match control {
-                        OwnedControl::Clear(r)
+                        OwnedControl::Ready(r)
+                        | OwnedControl::Clear(r)
                         | OwnedControl::Compact(r)
                         | OwnedControl::Rewind { reply: r, .. }
                         | OwnedControl::RewindUndo(r)
@@ -6626,15 +6685,24 @@ impl Bridge {
                 }
             }
             "prompt" => {
-                match self
-                    .submit_with_images(
-                        request.session_id.as_deref().unwrap_or(OWN_CHAT),
+                let selected = request.session_id.as_deref().unwrap_or(OWN_CHAT);
+                let result = async {
+                    if let Some(model) = request.model.as_deref() {
+                        self.submit_model(Some(selected), model).await?;
+                    }
+                    if let Some(effort) = request.effort.as_deref() {
+                        self.submit_effort(Some(selected), effort).await?;
+                    }
+                    self.submit_with_images(
+                        selected,
                         request.prompt.as_deref().unwrap_or(""),
                         request.request_id.as_deref(),
                         request.images,
                     )
                     .await
-                {
+                }
+                .await;
+                match result {
                     Ok(()) => {
                         json!({"ok": true, "action": "prompt", "sent": true, "session_id": request.session_id})
                     }
@@ -7065,10 +7133,12 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
 fn hidden_pool_models_to_display_names(models: Vec<String>) -> Vec<String> {
     let mut seen = Vec::<String>::new();
     for model in models {
-        let label =
-            crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(&model)
-                .map(str::to_string)
-                .unwrap_or(model);
+        let label = crate::alphacode_provider_metadata::internal_model_display_name(&model)
+            .or_else(|| {
+                crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(&model)
+            })
+            .map(str::to_string)
+            .unwrap_or(model);
         // Collapsing many pool ids onto one product label would otherwise
         // produce duplicate picker rows.
         if !seen.contains(&label) {

@@ -246,7 +246,7 @@ export interface UsageResult {
     total_tokens: number;
     total_requests: number;
     estimated_cost_usd?: number | null;
-    models?: unknown[];
+    models?: Array<{ provider?: string | null; model: string; requests: number; total_tokens: number; cost_usd?: number | null }>;
     daily?: unknown[];
   };
   session: {
@@ -718,6 +718,16 @@ class BridgeService {
       this.activeAssistantMsgId = null;
       this.lastAssistantSignature = '';
       this.lastAssistantStreaming = false;
+      this.modelInfo = {
+        model: '',
+        provider: '',
+        effort: 'auto',
+        models: [],
+        modelOptions: [],
+        catalogAvailable: false,
+      };
+      this.modelSnapshot = JSON.stringify(this.modelInfo);
+      this.modelInfoHandlers.forEach(handler => handler(this.modelInfo));
       this.minValidStatusSeq = this.statusSeq;
       this.pollStatus();
       this.fetchCapabilities(sessionId);
@@ -896,6 +906,7 @@ class BridgeService {
     this.currentOwnedSessionId = id;
     if (this.activeSessionId === '__companion__') this.activeSessionId = id;
     this.ownedSessionIdHandlers.forEach(handler => handler(id));
+    if (this.activeSessionId === id && !this.modelInfo.model) this.pollStatus();
   }
 
   private lastInputRequest: InputRequest | null = null;
@@ -1425,13 +1436,11 @@ class BridgeService {
       this.submittedPromptId = id;
       const chosenEffort = effort.toLowerCase();
       const currentEffort = this.modelInfo.effort.toLowerCase();
-      if (model && model !== this.modelInfo.model && this.modelInfo.catalogAvailable) {
-        this.ws.send(JSON.stringify({ action: 'model', session_id: targetSessionId, model }));
-      }
-      if (chosenEffort && chosenEffort !== 'auto' && chosenEffort !== currentEffort) {
-        this.ws.send(JSON.stringify({ action: 'effort', session_id: targetSessionId, effort: chosenEffort }));
-      }
-      this.ws.send(JSON.stringify({ action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content, images }));
+      this.ws.send(JSON.stringify({
+        action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content, images,
+        model: model && model !== this.modelInfo.model ? model : undefined,
+        effort: chosenEffort && chosenEffort !== 'auto' && chosenEffort !== currentEffort ? chosenEffort : undefined,
+      }));
       if (!this.liveUpdatesSupported) this.scheduleNextPoll(60);
     } else {
       this.failStreamingTurn('AlphaCode is disconnected. Wait for it to reconnect before retrying.');
@@ -1631,19 +1640,17 @@ class BridgeService {
     apiBase?: string,
     setupValue?: string,
   ) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(
-        JSON.stringify({
+    return this.request({
           action: 'provider_connect',
           provider,
           auth_method: authMethod,
           api_key: apiKey,
           api_base: apiBase,
           setup_value: setupValue,
-        }),
-      );
+    }).then(result => {
       this.pollStatus();
-    }
+      return result;
+    });
   }
 
   sendProviderInput(prompt: string) {
@@ -1672,7 +1679,7 @@ class BridgeService {
     setupValue?: string;
   }) {
     const method = (params.auth_method || params.authMethod || 'api_key') as 'api_key' | 'oauth' | 'local';
-    this.connectProvider(
+    return this.connectProvider(
       params.provider,
       method,
       params.api_key || params.apiKey,

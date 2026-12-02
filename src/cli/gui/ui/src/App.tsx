@@ -901,6 +901,10 @@ export default function App() {
   const handleSend = useCallback(
     (content: string, model: string, effort: string, images?: PromptImage[]) => {
       if (loadingChatIdRef.current && loadingChatIdRef.current === activeChatIdRef.current) return false;
+      if (!images?.length && content.trim().toLowerCase() === '/clear') {
+        void handleNewChat();
+        return true;
+      }
       const modelCmdMatch = content.trim().match(/^\/model(?:\s+(.+))?$/i);
       if (modelCmdMatch) {
         const requested = modelCmdMatch[1]?.trim();
@@ -932,7 +936,7 @@ export default function App() {
       bridge.sendMessage(content, model, effort, images);
       return true;
     },
-    [chats, createChat, workingDir],
+    [chats, createChat, handleNewChat, workingDir],
   );
 
   const handleStop = useCallback(() => {
@@ -1271,7 +1275,7 @@ export default function App() {
                 onAskAgent={filePath => {
                   setActiveTab('chat');
                   window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
-                    detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true },
+                    detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true, append: true },
                   }));
                 }}
               />

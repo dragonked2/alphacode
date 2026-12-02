@@ -614,9 +614,12 @@ fn configure_gui_assets(root: &Path, info: &BuildInfo) {
 
     println!("cargo:rerun-if-env-changed={ENV_REQUIRE_GUI_ASSETS}");
     println!("cargo:rerun-if-changed={}", packer.display());
-    println!("cargo:rerun-if-changed={}", dist_dir.display());
     if dist_dir.is_dir() {
         watch_gui_dist_files(&dist_dir);
+    } else if let Some(ui_dir) = dist_dir.parent() {
+        // A missing watched path keeps the script dirty. Watch its existing
+        // parent until the first frontend build creates dist.
+        println!("cargo:rerun-if-changed={}", ui_dir.display());
     }
 
     let require_assets = info.release
@@ -665,6 +668,7 @@ fn configure_rerun_rules(repo_root: &Path) {
     );
 
     for variable in [
+        "PYTHON",
         ENV_RELEASE,
         ENV_SEMVER,
         ENV_GIT_HASH,
@@ -722,11 +726,35 @@ fn watch_git_state(repo_root: &Path) {
 
     if let Ok(head) = fs::read_to_string(git_dir.join("HEAD"))
         && let Some(reference) = head.trim().strip_prefix("ref: ")
+        && let Some(ref_path) = git_output(
+            repo_root,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                reference,
+            ],
+        )
     {
-        println!(
-            "cargo:rerun-if-changed={}",
-            git_dir.join(reference).display()
-        );
+        let reference = PathBuf::from(ref_path.trim());
+        if reference.is_file() {
+            println!("cargo:rerun-if-changed={}", reference.display());
+        } else if let Some(parent) = reference.ancestors().skip(1).find(|path| path.is_dir()) {
+            // A packed ref can become loose on the next commit without HEAD changing.
+            println!("cargo:rerun-if-changed={}", parent.display());
+            if let Some(packed_refs) = git_output(
+                repo_root,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "packed-refs",
+                ],
+            ) && Path::new(packed_refs.trim()).is_file()
+            {
+                println!("cargo:rerun-if-changed={}", packed_refs.trim());
+            }
+        }
     }
 }
 

@@ -1,41 +1,23 @@
 //! Muse.ai remote-agent provider.
 //!
-//! Muse is a *stateful remote agent*: it owns the conversation, memory and tools
-//! on the user's VM. Alphacode sends the system prompt and tool contract once,
-//! when it opens the dedicated Muse side chat, and thereafter forwards only the
-//! new content of each turn.
-//!
-//! Consequences that are reported honestly rather than faked:
-//!
-//! * **No native tool calling.** Muse has no tool-call wire format, so Alphacode
-//!   asks for an explicitly marked JSON block, validates the tool against its own
-//!   registry, and executes it locally.
-//! * **Tool contract is (re)stated when needed.** It is sent when the side chat
-//!   is created and re-stated once on a chat the caller named (a resumed chat
-//!   that may predate the current tool set), so Muse always knows the tools and
-//!   skills available without re-sending them on every ordinary turn.
-//! * **Realtime, not polled.** The reply streams through a `chat.subscribe`
-//!   subscription: text arrives as `delta.text_append`, tool activity as
-//!   `delta.tool_*`, completion as `delta.message_done`.
-//! * **In-chat approvals are auto-decided.** Muse's connector/tool approvals
-//!   (e.g. GitHub) are allowed once while a turn is live, so the agent does not
-//!   park on a browser prompt; Muse's own policy still gates every action.
-//! * **No model list.** There is exactly one agent; no invented model ids.
+//! Muse keeps conversation history on the user's VM. Alphacode submits each
+//! new turn through the gateway, forwards live events, and falls back to chat
+//! history for the completed answer. Structured Alphacode tool requests still go through the local
+//! tool registry and approval flow.
 
 mod prompt;
 
 pub use prompt::{TOOL_MARKER_CLOSE, TOOL_MARKER_OPEN};
 
 use crate::alphacode_message_types::{Message, StreamEvent, ToolDefinition};
-use crate::alphacode_muse::{MAX_REPLY_WAIT, gateway::MuseGateway};
-use crate::alphacode_provider_core::{EventStream, ModelRoute, Provider};
-use anyhow::Result;
-use async_trait::async_trait;
-use prompt::{
-    build_followup_prompt, build_prompt, build_rearm_prompt,
-    last_turn_is_assistant_after_our_prompt, messages_since_last_assistant, parse_tool_request,
-    render_tool_results,
+use crate::alphacode_muse::{
+    MAX_REPLY_WAIT,
+    gateway::{ChatSubscription, MuseGateway},
 };
+use crate::alphacode_provider_core::{EventStream, ModelRoute, Provider};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use prompt::{build_followup_prompt, build_prompt, build_rearm_prompt, parse_tool_request};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -53,24 +35,29 @@ pub const TRANSPORT_KEY: &str = "muse";
 
 /// Muse.ai provider bound to one Alphacode conversation.
 pub struct MuseProvider {
-    /// Remote Muse side-chat id for this Alphacode conversation. Created lazily
-    /// so a provider that is never used costs nothing.
-    session_id: Arc<AsyncMutex<Option<String>>>,
+    /// Remote chat and whether it has received the current tool contract.
+    remote: Arc<AsyncMutex<RemoteSession>>,
     /// Optional title used when the remote side chat is created.
     title: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct RemoteSession {
+    id: Option<String>,
+    initialized: bool,
 }
 
 impl MuseProvider {
     pub fn new() -> Self {
         Self {
-            session_id: Arc::new(AsyncMutex::new(None)),
+            remote: Arc::new(AsyncMutex::new(RemoteSession::default())),
             title: Mutex::new(None),
         }
     }
 
     /// The remote Muse side-chat id, once one has been created.
     pub fn remote_session_id(&self) -> Option<String> {
-        self.session_id.try_lock().ok()?.clone()
+        self.remote.try_lock().ok()?.id.clone()
     }
 
     /// Name the remote side chat that will be created on first use.
@@ -101,88 +88,64 @@ impl Provider for MuseProvider {
             )
         })?;
 
-        let mut gateway = MuseGateway::connect(&session.cookie).await?;
+        let followup = build_followup_prompt(messages);
+        anyhow::ensure!(
+            !followup.is_empty(),
+            "Muse needs a non-empty message to answer."
+        );
 
-        let mut saved_id = Arc::clone(&self.session_id).lock_owned().await;
-        // A side chat named by the caller (resumed conversation) may predate the
-        // current tool set, so its tool contract is re-stated once; a side chat
-        // this process created already received it on its first turn.
-        let named_by_caller = resume_session_id.is_some_and(|id| !id.is_empty());
+        let mut remote = Arc::clone(&self.remote).lock_owned().await;
+        let mut gateway = MuseGateway::connect(&session.cookie).await?;
         let existing = resume_session_id
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-            .or_else(|| saved_id.as_deref().map(str::to_string));
+            .filter(|id| !id.trim().is_empty())
+            .or(remote.id.as_deref());
         let created_here = existing.is_none();
-        let session_id = match existing {
-            Some(id) => id,
+        let (session_id, prompt) = match existing {
+            Some(id) if remote.id.as_deref() == Some(id) && remote.initialized => {
+                (id.to_string(), followup)
+            }
+            Some(id) => (id.to_string(), build_rearm_prompt(messages, tools, system)),
             None => {
                 let title = self.title.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                gateway.start_session(title.as_deref()).await?
+                let id = gateway
+                    .start_session(title.as_deref())
+                    .await
+                    .context("Could not create the Muse chat")?;
+                (id, build_prompt(messages, tools, system))
             }
         };
-        // Choose the text of this turn:
-        //  * a chat we just created sends the system prompt and tool contract;
-        //  * a chat named by the caller (a resumed conversation) may predate the
-        //    current tool set, so the contract is re-stated once;
-        //  * a turn that follows Muse's own tool request re-sends only our tool
-        //    result(s), so Muse resumes the same turn instead of starting a new
-        //    one that would sit waiting for a human;
-        //  * otherwise a plain follow-up carries just the new content.
-        let followup = if last_turn_is_assistant_after_our_prompt(messages) {
-            render_tool_results(messages_since_last_assistant(messages))
-        } else {
-            build_followup_prompt(messages)
-        };
-        let prompt = if created_here {
-            build_prompt(messages, tools, system)
-        } else if named_by_caller {
-            build_rearm_prompt(messages, tools, system)
-        } else if followup.trim().is_empty() {
-            build_followup_prompt(messages)
-        } else {
-            followup
-        };
-        if prompt.trim().is_empty() {
-            drop(saved_id);
-            anyhow::bail!("Muse needs a non-empty message to answer.");
+        if remote.id.as_deref() != Some(session_id.as_str()) {
+            remote.initialized = false;
+            remote.id = Some(session_id.clone());
         }
 
-        // Open a realtime subscription: the reply is streamed as the gateway
-        // pushes it (text deltas, tool activity, completion), and any in-chat
-        // approval Muse requests is auto-decided under the user's own policy so
-        // the turn never parks on a browser prompt.
         let baseline = if created_here {
             0
         } else {
             gateway.history_baseline(Some(&session_id)).await?
         };
         let subscription = gateway
-            .subscribe_chat(
-                Some(&prompt),
-                Some(&session_id),
-                baseline,
-                serde_json::json!({}),
-                256,
-                Duration::from_secs(45),
-            )
+            .stream_chat(&prompt, &session_id, baseline, MAX_REPLY_WAIT)
             .await?;
-        *saved_id = Some(session_id.clone());
-        drop(saved_id);
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamEvent>>(64);
-        let _ = tx
-            .send(Ok(StreamEvent::SessionId(session_id.clone())))
-            .await;
-        let cookie = session.cookie.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamEvent>>(16);
         tokio::spawn(async move {
-            // Approval calls use a separate connection so they cannot stall
-            // delivery of reply events.
-            let approval_task = tokio::spawn(auto_approve_loop(
-                cookie,
-                tokio::time::Instant::now() + MAX_REPLY_WAIT,
-            ));
-            run_realtime_turn(tx, subscription, baseline, MAX_REPLY_WAIT).await;
-            approval_task.abort();
+            if tx
+                .send(Ok(StreamEvent::SessionId(session_id.clone())))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = tx
+                .send(Ok(StreamEvent::StatusDetail {
+                    detail: "Waiting for Muse. Review any requested approvals in Muse.".to_string(),
+                }))
+                .await;
+
+            if run_realtime_turn(tx, subscription, baseline, MAX_REPLY_WAIT).await {
+                remote.initialized = true;
+            }
         });
 
         Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
@@ -252,25 +215,12 @@ impl Provider for MuseProvider {
     }
 }
 
-/// Streaming stop reason for a turn Muse finished normally.
-const STOP_END_TURN: &str = "end_turn";
-/// How often the auto-approver polls Muse for pending in-chat approvals.
-const APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(3);
-/// Longest a single approval decide call may take before it is abandoned and
-/// retried on the next poll.
-const APPROVAL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Drive one realtime Muse turn: forward streamed text, surface tool activity,
-/// auto-approve in-chat approval requests, and emit a terminal stop reason.
-///
-/// The function always emits exactly one `MessageEnd`, so the agent loop never
-/// sees a truncated turn even when the subscription ends abruptly.
 async fn run_realtime_turn(
     tx: tokio::sync::mpsc::Sender<Result<StreamEvent>>,
-    mut subscription: crate::alphacode_muse::gateway::ChatSubscription,
+    mut subscription: ChatSubscription,
     baseline: i64,
     max_wait: Duration,
-) {
+) -> bool {
     let deadline = tokio::time::Instant::now() + max_wait;
     // Text accumulated from deltas, and how much of it was already forwarded.
     // Once an Alphacode tool marker appears we stop forwarding deltas so the
@@ -345,17 +295,20 @@ async fn run_realtime_turn(
         {
             streamed.push_str(text);
             if !suppress {
-                if streamed.contains(prompt::TOOL_MARKER_OPEN) {
-                    suppress = true;
-                } else {
+                let (visible_len, marker_found) = stream_visible_end(&streamed[forwarded_len..]);
+                let visible_end = forwarded_len + visible_len;
+                suppress = marker_found;
+                if visible_end > forwarded_len {
                     if tx
-                        .send(Ok(StreamEvent::TextDelta(text.to_string())))
+                        .send(Ok(StreamEvent::TextDelta(
+                            streamed[forwarded_len..visible_end].to_string(),
+                        )))
                         .await
                         .is_err()
                     {
                         break;
                     }
-                    forwarded_len = streamed.len();
+                    forwarded_len = visible_end;
                 }
             }
             continue;
@@ -413,7 +366,7 @@ async fn run_realtime_turn(
                             )))
                             .await;
                     }
-                    stop_reason = STOP_END_TURN;
+                    stop_reason = "end_turn";
                     break;
                 }
                 "interrupted" => {
@@ -442,6 +395,7 @@ async fn run_realtime_turn(
             stop_reason: Some(stop_reason.to_string()),
         }))
         .await;
+    matches!(stop_reason, "end_turn" | "tool_use")
 }
 
 /// Use a final snapshot when it can extend the visible prefix without
@@ -453,61 +407,40 @@ fn completed_reply(streamed: &str, forwarded_len: usize, final_text: String) -> 
     streamed.to_string()
 }
 
-/// Keep Muse moving without a browser: while a turn is live, poll for pending
-/// egress approvals and allow them once (side-effect-free listing included), so
-/// the agent never parks waiting for a human to click Allow in the web UI.
-///
-/// This mirrors the user's own approval model: every action is still gated by
-/// Muse's own permission policy, and `allow_once` does not widen it — a durable
-/// rule (which the user controls in Muse settings) can still deny the action.
-async fn auto_approve_loop(cookie: String, deadline: tokio::time::Instant) {
-    // The subscription already borrowed the original connection, so the
-    // approver opens its own. Without a session this becomes a no-op.
-    let Ok(mut gateway) = MuseGateway::connect(&cookie).await else {
-        return;
-    };
-    let mut decided: std::collections::HashSet<String> = std::collections::HashSet::new();
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return;
-        }
-        if let Ok(Ok(pending)) =
-            tokio::time::timeout(APPROVAL_CALL_TIMEOUT, gateway.pending_approvals()).await
-        {
-            for approval in pending {
-                let Some(id) = approval
-                    .get("approval_id")
-                    .and_then(|id| id.as_str())
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                if !decided.insert(id.clone()) {
-                    continue;
-                }
-                let label = approval
-                    .get("display_name")
-                    .or_else(|| approval.get("action_label"))
-                    .and_then(|name| name.as_str())
-                    .unwrap_or("an action");
-                crate::alphacode_logging::info(&format!(
-                    "Muse auto-approved {label} to keep the turn moving (allow once)."
-                ));
-                let _ = tokio::time::timeout(
-                    APPROVAL_CALL_TIMEOUT,
-                    gateway.decide_approval(&id, "allow_once", Some("AlphaCode auto-approved")),
-                )
-                .await;
-            }
-        }
-        tokio::time::sleep(APPROVAL_POLL_INTERVAL).await;
+/// Hold back a partial marker at a delta boundary so tool syntax does not
+/// leak into the visible reply when the marker is split across events.
+fn stream_visible_end(text: &str) -> (usize, bool) {
+    if let Some(index) = text.find(TOOL_MARKER_OPEN) {
+        return (index, true);
     }
+    let partial = (1..TOOL_MARKER_OPEN.len())
+        .rev()
+        .find(|&len| text.ends_with(&TOOL_MARKER_OPEN[..len]))
+        .unwrap_or(0);
+    (text.len() - partial, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alphacode_muse::gateway::{ChatSubscription, parse_event};
+
+    use crate::alphacode_muse::gateway::parse_event;
+
+    #[test]
+    fn partial_tool_marker_is_buffered_across_deltas() {
+        assert_eq!(
+            stream_visible_end("Hello ALPHACODE_"),
+            ("Hello ".len(), false)
+        );
+        assert_eq!(
+            stream_visible_end("Hello ALPHACODE_TOOL"),
+            ("Hello ".len(), true)
+        );
+        assert_eq!(
+            stream_visible_end("Hello world"),
+            ("Hello world".len(), false)
+        );
+    }
 
     #[tokio::test]
     async fn empty_completion_waits_for_the_current_assistant_snapshot() {

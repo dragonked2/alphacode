@@ -210,15 +210,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-test-opt0-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-test-${{ matrix.os }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'alphagrep/Cargo.toml', '.github/workflows/ci.yml') }}
           restore-keys: |
-            cargo-test-opt0-${{ matrix.os }}-
+            cargo-test-${{ matrix.os }}-
       - run: cargo check --workspace --all-targets --locked
       - run: cargo test --lib --locked -- --test-threads=4
-      - run: cargo test --test llamacpp_compat --locked
-      - run: cargo test --test provider_request_audit --locked
-      - name: Verify production accessibility preferences in isolated processes
-        run: cargo test --test render_preferences --locked
+      - name: Run provider and accessibility integration tests
+        run: cargo test --locked --test llamacpp_compat --test provider_request_audit --test render_preferences
       # `alphagrep` is its own workspace member, so root-package commands
       # never run its tests; gate them here.
       - run: cargo test -p alphagrep --locked

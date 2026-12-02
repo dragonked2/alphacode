@@ -342,6 +342,7 @@ pub(super) fn reset_current_session(app: &mut App) {
     app.invalidate_side_pane_images_signature();
     app.active_skill = None;
     app.improve_mode = None;
+    app.provider = app.provider.fork();
     let mut session = Session::create(None, None);
     session.mark_active();
     // A provider with no real model reports a placeholder ("unknown"); record
@@ -355,6 +356,7 @@ pub(super) fn reset_current_session(app: &mut App) {
     clear_side_panel_for_new_session(app);
     reset_todo_view_caches_for_session_change(app);
     app.provider_session_id = None;
+    app.update_terminal_title();
 }
 
 fn observe_status_message(app: &App) -> String {

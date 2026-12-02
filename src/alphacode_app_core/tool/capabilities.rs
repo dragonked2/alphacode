@@ -195,7 +195,7 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
         names.len(),
         visible.len(),
     );
-    out.push_str("Use tool_help with action=search for missing schemas. Enable only tools needed for this task within session restrictions.\n");
+    out.push_str("For a known deferred tool, use tool_help with action=enable and its exact name in tools. Use action=search when the name is unknown.\n");
     // Surface commonly overlooked tools before the bounded family samples.
     // Advertised schemas already describe their tools. Use the brief for
     // deferred capabilities that the model can discover in this session.
@@ -203,7 +203,10 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
     for (name, hint) in [
         ("alphagrep", "code search, symbols, outlines and traces"),
         ("webfetch", "retrieve and inspect a specific web page"),
-        ("browser", "interactive pages and browser state"),
+        (
+            "browser",
+            "interactive pages and existing Firefox tabs via the connected bridge",
+        ),
         ("scrapling", "page extraction and JavaScript rendering"),
         ("httpflow", "stateful HTTP comparisons"),
         ("bg", "inspect, wait for and manage background work"),
@@ -224,8 +227,8 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
         let samples: Vec<_> = members
             .iter()
             .filter(|name| name.len() <= 80)
-            .take(3)
             .filter(|name| !described.contains(**name))
+            .take(3)
             .collect();
         if samples.is_empty() {
             continue;
@@ -325,7 +328,7 @@ mod tests {
         let prompt = brief(&names, &advertised, false);
         assert!(prompt.contains("2 schemas"));
         assert!(prompt.contains("browser: interactive pages"));
-        assert!(prompt.contains("tool_help with action=search"));
+        assert!(prompt.contains("tool_help with action=enable"));
         assert!(!prompt.contains("webfetch"));
     }
 

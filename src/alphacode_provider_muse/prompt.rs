@@ -113,45 +113,6 @@ pub fn build_followup_prompt(messages: &[Message]) -> String {
         .to_string()
 }
 
-/// Whether the last assistant turn already emitted an Alphacode tool request.
-///
-/// A tool result arrives as a user message right after Muse's request. When the
-/// trailing turn is assistant-authored (Muse restated the request, or wrote a
-/// closing note) sending a continuation prompt would start a *new* turn instead
-/// of handing the tool result back. In that case the caller re-sends only the
-/// tool result(s) so Muse resumes the same turn.
-pub fn last_turn_is_assistant_after_our_prompt(messages: &[Message]) -> bool {
-    messages.last().is_some_and(|message| {
-        message.role == Role::Assistant
-            || message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
-    })
-}
-
-/// Render only the tool results in a follow-up, so Muse resumes the turn it
-/// asked about instead of receiving a fresh user turn.
-pub fn render_tool_results(messages: &[Message]) -> String {
-    let mut prompt = String::new();
-    for message in messages {
-        for block in &message.content {
-            if let ContentBlock::ToolResult {
-                content, is_error, ..
-            } = block
-            {
-                let status = if is_error.unwrap_or(false) {
-                    "failed"
-                } else {
-                    "succeeded"
-                };
-                prompt.push_str(&format!("Tool {status}: {content}\n"));
-            }
-        }
-    }
-    prompt.trim().to_string()
-}
-
 /// Render conversation turns as labelled prose.
 fn render_turn(messages: &[Message]) -> String {
     let mut prompt = String::new();
@@ -480,20 +441,10 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_only_turn_is_detected() {
-        // A trailing tool result (a user message after our tool call) resumes
-        // the turn; a trailing plain user message starts one.
-        let resumed = vec![
-            assistant_message(&format!(
-                "{TOOL_MARKER_OPEN}\n{{\"name\":\"bash\",\"input\":{{}}}}\n{TOOL_MARKER_CLOSE}"
-            )),
-            tool_result_message("ok"),
-        ];
-        assert!(!last_turn_is_assistant_after_our_prompt(&resumed));
-        assert_eq!(render_tool_results(&resumed), "Tool succeeded: ok");
-        let fresh = vec![assistant_message("hello"), user_message("next")];
-        assert!(!last_turn_is_assistant_after_our_prompt(&fresh));
-        let trailing_assistant = vec![user_message("q"), assistant_message("a")];
-        assert!(last_turn_is_assistant_after_our_prompt(&trailing_assistant));
+    fn followup_carries_local_tool_result() {
+        let messages = vec![assistant_message("request"), tool_result_message("ok")];
+        let prompt = build_followup_prompt(&messages);
+        assert!(prompt.contains("ok"));
+        assert!(!prompt.contains("request"));
     }
 }

@@ -1,6 +1,33 @@
 use super::Agent;
 
 impl Agent {
+    /// Surface the browser schema for this turn without changing the session's
+    /// locked tool list or probing the user's browser during request assembly.
+    pub(super) async fn include_task_browser(
+        &self,
+        tools: &mut std::sync::Arc<Vec<crate::message::ToolDefinition>>,
+        task: &str,
+    ) {
+        if self.provider.handles_tools_internally()
+            || tools.iter().any(|tool| tool.name == "browser")
+            || self.validate_tool_allowed("browser").is_err()
+            || !task.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+                ["browser", "firefox", "tabs"]
+                    .iter()
+                    .any(|name| word.eq_ignore_ascii_case(name))
+            })
+        {
+            return;
+        }
+        let browser = self
+            .registry
+            .definitions_filtered(self.allowed_tools.as_ref(), |name| name == "browser")
+            .await;
+        if !browser.is_empty() {
+            std::sync::Arc::make_mut(tools).extend(browser);
+        }
+    }
+
     /// Read names only; capability awareness must not construct every schema.
     pub(super) async fn session_capability_names(&self) -> Vec<String> {
         crate::tool::capabilities::eligible_names(
@@ -122,16 +149,20 @@ mod tests {
                     )),
                 )
                 .await;
-            for name in ["browser", "scrapling"] {
-                registry
-                    .register(
-                        name.into(),
-                        Arc::new(crate::tool::tool_help::ToolHelpTool::new()),
-                    )
-                    .await;
-            }
+            registry
+                .register(
+                    "browser".into(),
+                    Arc::new(crate::tool::tool_help::ToolHelpTool::new()),
+                )
+                .await;
+            registry
+                .register(
+                    "scrapling".into(),
+                    Arc::new(crate::tool::tool_help::ToolHelpTool::new()),
+                )
+                .await;
             let mut agent = Agent::new(provider.clone(), registry.clone());
-            for step in 0..3 {
+            for step in 0..6 {
                 if step == 1 {
                     registry
                         .register(
@@ -142,22 +173,22 @@ mod tests {
                 } else if step == 2 {
                     registry.unregister("ghidra").await;
                 }
+                if step == 5 {
+                    agent.disabled_tools.insert("browser".into());
+                }
+                let task = if matches!(step, 3 | 5) {
+                    "Can you see my browser tabs?"
+                } else {
+                    "Inspect this session's available tool inventory"
+                };
                 if streaming {
                     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
                     agent
-                        .run_once_streaming_mpsc(
-                            "Inspect this session's available tool inventory",
-                            Vec::new(),
-                            None,
-                            tx,
-                        )
+                        .run_once_streaming_mpsc(task, Vec::new(), None, tx)
                         .await
                         .unwrap();
                 } else {
-                    agent
-                        .run_once_capture("Inspect this session's available tool inventory")
-                        .await
-                        .unwrap();
+                    agent.run_once_capture(task).await.unwrap();
                 }
                 let requests = provider.requests.lock().unwrap();
                 let request = requests.last().expect("provider request");
@@ -168,7 +199,14 @@ mod tests {
                     .next()
                     .unwrap();
                 assert_eq!(inventory.contains("ghidra"), step == 1);
-                assert!(inventory.contains("browser: interactive pages"));
+                assert_eq!(
+                    inventory.contains("browser: interactive pages"),
+                    !matches!(step, 3 | 5)
+                );
+                assert_eq!(
+                    request.tools.iter().any(|name| name == "browser"),
+                    step == 3
+                );
                 assert!(inventory.contains("scrapling: page extraction"));
                 assert!(!request.tools.iter().any(|name| name == "ghidra"));
                 assert!(request.tools.iter().any(|name| name == "tool_help"));

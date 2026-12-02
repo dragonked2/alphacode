@@ -235,13 +235,13 @@ impl ProviderConnections {
             }
             .into(),
         };
-        let out = tokio::spawn(read_progress(
+        let mut out = tokio::spawn(read_progress(
             stdout,
             self.status.clone(),
             secrets.clone(),
             method != "api_key",
         ));
-        let err = tokio::spawn(read_progress(
+        let mut err = tokio::spawn(read_progress(
             stderr,
             self.status.clone(),
             secrets.clone(),
@@ -275,8 +275,16 @@ impl ProviderConnections {
                     _ = &mut timeout => { let _ = child.kill().await; break ("failed", "Sign-in timed out. Start again when ready."); },
                 }
             };
-            let _ = out.await;
-            let _ = err.await;
+            // A browser or helper may inherit the child's output pipes.
+            if tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                let _ = tokio::join!(&mut out, &mut err);
+            })
+            .await
+            .is_err()
+            {
+                out.abort();
+                err.abort();
+            }
             crate::alphacode_base::auth::AuthStatus::invalidate_cached_status();
             if phase == "completed" {
                 bump_auth_completed_epoch();
