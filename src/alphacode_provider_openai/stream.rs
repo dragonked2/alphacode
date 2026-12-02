@@ -970,6 +970,17 @@ impl Stream for OpenAIResponsesStream {
                         stream.buffer_scan -= start;
                     }
                     stream.utf8.decode_into(&bytes, &mut stream.buffer);
+                    // Cap the incomplete-event remainder (audit W-01): a
+                    // delimiter-free trickle would otherwise grow the
+                    // buffer without bound, since `parse_next_event` only
+                    // drains complete frames.
+                    if let Err(err) =
+                        crate::alphacode_provider_core::ensure_sse_incomplete_within_cap(
+                            stream.buffer.len() - stream.buffer_start,
+                        )
+                    {
+                        return Poll::Ready(Some(Err(err)));
+                    }
                 }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Some(Err(
@@ -1115,6 +1126,24 @@ mod tests {
         assert!(
             matches!(event, Some(StreamEvent::ToolUseStart { .. })),
             "expected ToolUseStart, got {event:?}"
+        );
+    }
+
+    #[test]
+    fn delimiter_free_stream_past_the_cap_errors_out() {
+        // Audit W-01: bytes arrive but no SSE frame delimiter ever does,
+        // so nothing is ever consumed from the reassembly buffer.
+        use futures::StreamExt;
+        let payload =
+            vec![b'x'; crate::alphacode_provider_core::MAX_SSE_INCOMPLETE_BUFFER_BYTES + 1];
+        let mut stream =
+            OpenAIResponsesStream::new(futures::stream::iter([Ok(Bytes::from(payload))]));
+        let err = futures::executor::block_on(stream.next())
+            .expect("the stream must yield an item")
+            .expect_err("a delimiter-free payload past the cap must fail the stream");
+        assert!(
+            err.to_string().contains("incomplete-event"),
+            "unexpected error: {err}"
         );
     }
 

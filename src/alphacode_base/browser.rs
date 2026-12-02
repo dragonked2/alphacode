@@ -43,6 +43,16 @@ pub const PINNED_BRIDGE_ASSET_SHA256: &[(&str, &str)] = &[
 /// (e.g. `ALPHACODE_BRIDGE_SHA256_BROWSER_LINUX_X64`). The env override exists
 /// so an operator who built the bridge themselves can pin *their* artifact
 /// without rebuilding alphacode; it is never populated implicitly.
+///
+/// RELEASE CHECKLIST (bridge releases): in the *same commit* that bumps the
+/// bridge, populate [`PINNED_BRIDGE_ASSET_SHA256`] from the real bridge
+/// release digest — compute the SHA-256 from the exact release artifact
+/// being shipped (e.g. `sha256sum <asset>` on the built/signed file), add
+/// one `("<asset name>", "<lowercase hex sha256>")` entry per asset, and
+/// never copy a digest from an older release or invent one. Until an entry
+/// exists, installs fail closed by design. The env override above is an
+/// operator escape hatch for self-built artifacts, not a substitute for
+/// populating the table in a release commit.
 pub fn pinned_bridge_asset_sha256(asset_name: &str) -> Option<String> {
     if let Some((_, digest)) = PINNED_BRIDGE_ASSET_SHA256
         .iter()
@@ -542,7 +552,9 @@ async fn download_browser_binary() -> Result<()> {
             browser_dir().display()
         );
     } else {
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::alphacode_provider_core::read_body_capped_text(response, 1024 * 1024)
+            .await
+            .unwrap_or_default();
         anyhow::bail!(
             "Browser bridge GitHub API returned HTTP {}: {}",
             status,
@@ -605,10 +617,13 @@ async fn download_bridge_asset(
         .await
         .and_then(reqwest::Response::error_for_status)
         .with_context(|| format!("Failed to download browser bridge asset '{asset_name}'"))?;
-    let bytes = response
-        .bytes()
-        .await
-        .with_context(|| format!("Failed to read browser bridge asset '{asset_name}'"))?;
+    // Cap the download at 64 MiB before buffering it whole; verification
+    // still runs on the complete bytes below (verify-after-download).
+    let bytes = bytes::Bytes::from(
+        crate::alphacode_provider_core::read_body_capped(response, 64 * 1024 * 1024)
+            .await
+            .with_context(|| format!("Failed to read browser bridge asset '{asset_name}'"))?,
+    );
     anyhow::ensure!(
         !bytes.is_empty(),
         "Browser bridge asset '{asset_name}' is empty"

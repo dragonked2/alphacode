@@ -403,7 +403,17 @@ pub(super) async fn execute(
                     .await;
                     Ok(json!({"saved": saved, "label": label}))
                 }
-                _ => unreachable!(),
+                _ => {
+                    // Unreachable by construction today: the outer match
+                    // only routes the actions handled above into this arm.
+                    // Fail gracefully instead of panicking if a future
+                    // action is added to the outer gate but not here (W-18).
+                    debug_assert!(
+                        false,
+                        "desktop action {action} gated by the outer match has no inner handler"
+                    );
+                    bail!("Unknown desktop action")
+                }
             }
         }
         _ => bail!("Unknown desktop action"),

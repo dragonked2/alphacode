@@ -46,7 +46,13 @@ pub async fn send_message(
             "disable_web_page_preview": true,
         }))
         .send()
-        .await?;
+        .await
+        // The bot token is in the URL path (Telegram's API shape), and a
+        // reqwest error's Display can embed that URL — strip it so the
+        // token never reaches logs or error surfaces.
+        .map_err(|err| {
+            anyhow::anyhow!("Telegram sendMessage request failed: {}", err.without_url())
+        })?;
 
     let status = resp.status();
     let body: TelegramResponse<serde_json::Value> = resp.json().await?;
@@ -84,7 +90,11 @@ pub async fn get_updates(
         .json(&params)
         .timeout(std::time::Duration::from_secs(timeout_secs + 5))
         .send()
-        .await?;
+        .await
+        // See `send_message`: strip the token-bearing URL from the error.
+        .map_err(|err| {
+            anyhow::anyhow!("Telegram getUpdates request failed: {}", err.without_url())
+        })?;
 
     let body: TelegramResponse<Vec<Update>> = resp.json().await?;
 

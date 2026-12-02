@@ -41,6 +41,37 @@ const ALLOWED_ATTRS: Record<string, string[]> = {
 
 const FLAT_ATTRS = Array.from(new Set([...ALLOWED_ATTRS['*'], ...Object.values(ALLOWED_ATTRS).flat()]));
 
+/** The subset of DOMPurify's `uponSanitizeAttribute` hook data the policy
+ * reads and writes. Kept structural so tests can drive the hook logic with
+ * plain objects, without a DOM. */
+export interface PreviewAttributeHookData {
+  attrName: string;
+  keepAttr: boolean;
+}
+
+/**
+ * The per-tag attribute policy, applied by the `uponSanitizeAttribute`
+ * hook below. DOMPurify's own `ALLOWED_ATTR` is a flat list, so without
+ * this hook `href` would survive on a `div` and `src` on an anchor just
+ * because some other tag allows them; the hook drops every attribute the
+ * per-tag table does not allow for the tag it actually appears on.
+ */
+export function enforcePreviewAttributePolicy(tagName: string, data: PreviewAttributeHookData): void {
+  if (!isAttributeAllowed(tagName.toLowerCase(), data.attrName)) {
+    data.keepAttr = false;
+  }
+}
+
+// In the browser the default export is a live DOMPurify instance bound to
+// `window`; in a windowless environment (the Node unit tests) it is the
+// unbound factory, which has no `addHook` — and `sanitizePreviewHtml` is
+// never called there. Register the hook only on a live instance.
+if (typeof DOMPurify.addHook === 'function') {
+  DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+    enforcePreviewAttributePolicy(node.nodeName, data);
+  });
+}
+
 /** URL schemes that may appear in `href`/`src`. No `javascript:`, no
  * `vbscript:`, and no `data:` except images. */
 const ALLOWED_URI_REGEXP = /^(?:https?:|mailto:|tel:|data:image\/(?:png|jpe?g|gif|webp|avif);base64,|#)/i;
@@ -63,8 +94,11 @@ export function sanitizePreviewHtml(source: string): string {
     ALLOW_UNKNOWN_PROTOCOLS: false,
     FORBID_TAGS: ['style', 'script', 'svg', 'math', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'link', 'meta', 'base'],
     FORBID_ATTR: ['style', 'srcset', 'formaction', 'action', 'ping'],
-    // A hook-free, string-in/string-out call: no DOM node ever crosses the
-    // boundary, so nothing the caller holds is mutated.
+    // A string-in/string-out call: no DOM node ever crosses the boundary,
+    // so nothing the caller holds is mutated. The flat ALLOWED_ATTR list is
+    // only DOMPurify's first pass — the `uponSanitizeAttribute` hook
+    // registered above narrows it to the per-tag table before any
+    // attribute survives.
     RETURN_DOM: false,
     RETURN_DOM_FRAGMENT: false,
     SANITIZE_DOM: true,

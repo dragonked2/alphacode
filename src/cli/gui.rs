@@ -761,11 +761,21 @@ impl Bridge {
         let mut gui_state = if let Ok(db) = db::GuiDb::open_default() {
             if let Ok(base) = crate::storage::alphacode_dir() {
                 let sessions_dir = base.join("sessions");
-                if sessions_dir.is_dir() {
-                    let _ = db.sync_sessions_index(&sessions_dir);
+                if sessions_dir.is_dir()
+                    && let Err(err) = db.sync_sessions_index(&sessions_dir)
+                {
+                    eprintln!("[gui] failed to sync the session index: {err:#}");
                 }
             }
-            db.load_gui_state().unwrap_or_default()
+            match db.load_gui_state() {
+                Ok(state) => state,
+                Err(err) => {
+                    eprintln!(
+                        "[gui] failed to load saved GUI state, starting with defaults: {err:#}"
+                    );
+                    GuiPersistentState::default()
+                }
+            }
         } else {
             GuiPersistentState::default()
         };
@@ -804,15 +814,19 @@ impl Bridge {
         };
         if !user_home_dir_or_install(Path::new(&clean)) {
             push_unique_workspace(&mut self.gui_state.workspaces, &clean);
-            if let Ok(db) = db::GuiDb::open_default() {
-                let _ = db.upsert_workspace(&clean, None, true);
+            if let Ok(db) = db::GuiDb::open_default()
+                && let Err(err) = db.upsert_workspace(&clean, None, true)
+            {
+                eprintln!("[gui] failed to record workspace visit for {clean}: {err:#}");
             }
         }
         if update_last && !user_home_dir_or_install(Path::new(&clean)) {
             self.gui_state.last_working_dir = Some(clean.clone());
             self.gui_state.active_workspace = Some(clean);
         }
-        let _ = save_gui_state(&self.gui_state);
+        if let Err(err) = save_gui_state(&self.gui_state) {
+            eprintln!("[gui] failed to save GUI state after workspace visit: {err:#}");
+        }
     }
 
     fn gui_state_get(&self) -> Value {
@@ -843,8 +857,10 @@ impl Bridge {
         push_unique_workspace(&mut self.gui_state.workspaces, &clean);
         self.gui_state.active_workspace = Some(clean.clone());
         self.gui_state.last_working_dir = Some(clean.clone());
-        if let Ok(db) = db::GuiDb::open_default() {
-            let _ = db.upsert_workspace(&clean, request.name.as_deref(), true);
+        if let Ok(db) = db::GuiDb::open_default()
+            && let Err(err) = db.upsert_workspace(&clean, request.name.as_deref(), true)
+        {
+            eprintln!("[gui] failed to persist selected workspace {clean}: {err:#}");
         }
         if let Err(err) = save_gui_state(&self.gui_state) {
             return json!({"ok": false, "action": "workspace_select", "error": format!("{err:#}")});
@@ -903,8 +919,10 @@ impl Bridge {
             return json!({"ok": false, "action": "workspace_add", "error": "Program install directory cannot be added as a workspace"});
         }
         push_unique_workspace(&mut self.gui_state.workspaces, &clean);
-        if let Ok(db) = db::GuiDb::open_default() {
-            let _ = db.upsert_workspace(&clean, request.name.as_deref(), true);
+        if let Ok(db) = db::GuiDb::open_default()
+            && let Err(err) = db.upsert_workspace(&clean, request.name.as_deref(), true)
+        {
+            eprintln!("[gui] failed to persist added workspace {clean}: {err:#}");
         }
         if let Err(err) = save_gui_state(&self.gui_state) {
             return json!({"ok": false, "action": "workspace_add", "error": format!("{err:#}")});
@@ -961,7 +979,9 @@ impl Bridge {
         let db_removed = db::GuiDb::open_default()
             .and_then(|db| db.remove_workspace(&target))
             .unwrap_or(false);
-        let _ = save_gui_state(&self.gui_state);
+        if let Err(err) = save_gui_state(&self.gui_state) {
+            eprintln!("[gui] failed to save GUI state after workspace removal: {err:#}");
+        }
         json!({
             "ok": true,
             "action": "workspace_remove",
@@ -1008,8 +1028,10 @@ impl Bridge {
         if next_pinned {
             self.gui_state.pinned_workspaces.push(clean.clone());
         }
-        if let Ok(db) = db::GuiDb::open_default() {
-            let _ = db.set_workspace_pinned(&clean, Some(next_pinned));
+        if let Ok(db) = db::GuiDb::open_default()
+            && let Err(err) = db.set_workspace_pinned(&clean, Some(next_pinned))
+        {
+            eprintln!("[gui] failed to persist workspace pin for {clean}: {err:#}");
         }
         if let Err(err) = save_gui_state(&self.gui_state) {
             return json!({"ok": false, "action": "workspace_pin", "error": format!("{err:#}")});
@@ -1060,8 +1082,10 @@ impl Bridge {
         if next_collapsed {
             self.gui_state.collapsed_workspaces.push(clean.clone());
         }
-        if let Ok(db) = db::GuiDb::open_default() {
-            let _ = db.set_workspace_collapsed(&clean, Some(next_collapsed));
+        if let Ok(db) = db::GuiDb::open_default()
+            && let Err(err) = db.set_workspace_collapsed(&clean, Some(next_collapsed))
+        {
+            eprintln!("[gui] failed to persist workspace collapse for {clean}: {err:#}");
         }
         if let Err(err) = save_gui_state(&self.gui_state) {
             return json!({"ok": false, "action": "workspace_collapse", "error": format!("{err:#}")});
@@ -1242,8 +1266,10 @@ impl Bridge {
                     remove(&journal).context("Could not delete the chat journal")?;
                 let deleted_snapshot =
                     remove(&snapshot).context("Could not delete the chat history")?;
-                if let Ok(db) = db::GuiDb::open_default() {
-                    let _ = db.delete_chat(&stored);
+                if let Ok(db) = db::GuiDb::open_default()
+                    && let Err(err) = db.delete_chat(&stored)
+                {
+                    eprintln!("[gui] failed to delete a chat from the index: {err:#}");
                 }
                 Ok(deleted_snapshot || deleted_journal)
             })
@@ -1255,7 +1281,9 @@ impl Bridge {
             if self.gui_state.last_session_id.as_deref() == Some(stored_id) {
                 self.gui_state.last_session_id = None;
             }
-            let _ = save_gui_state(&self.gui_state);
+            if let Err(err) = save_gui_state(&self.gui_state) {
+                eprintln!("[gui] failed to save GUI state after chat deletion: {err:#}");
+            }
             crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
         }
 
@@ -2581,8 +2609,10 @@ impl Bridge {
             };
             if let Some(sid) = db_target_id.filter(|s| !s.is_empty() && s != OWN_CHAT) {
                 let custom = normalized.map(|_| display_title.as_deref().unwrap_or_default());
-                if let Ok(db) = db::GuiDb::open_default() {
-                    let _ = db.set_chat_title(&sid, display_title.as_deref(), custom);
+                if let Ok(db) = db::GuiDb::open_default()
+                    && let Err(err) = db.set_chat_title(&sid, display_title.as_deref(), custom)
+                {
+                    eprintln!("[gui] failed to persist a chat title: {err:#}");
                 }
             }
             crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
@@ -2599,8 +2629,10 @@ impl Bridge {
             session.rename_title(next_title);
             let final_title = session.display_title_or_name().to_string();
             session.save()?;
-            if let Ok(db) = db::GuiDb::open_default() {
-                let _ = db.upsert_chat_from_session(&session);
+            if let Ok(db) = db::GuiDb::open_default()
+                && let Err(err) = db.upsert_chat_from_session(&session)
+            {
+                eprintln!("[gui] failed to index renamed chat: {err:#}");
             }
             Ok(final_title)
         })
@@ -2651,8 +2683,9 @@ impl Bridge {
             };
             if let Some(sid) = db_target_id.filter(|s| !s.is_empty() && s != OWN_CHAT)
                 && let Ok(db) = db::GuiDb::open_default()
+                && let Err(err) = db.set_chat_saved(&sid, saved, label)
             {
-                let _ = db.set_chat_saved(&sid, saved, label);
+                eprintln!("[gui] failed to persist a chat saved flag: {err:#}");
             }
             crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
             return Ok(json!({"ok": true, "saved": saved, "detail": result}));
@@ -2671,8 +2704,10 @@ impl Bridge {
                 session.unmark_saved();
             }
             session.save()?;
-            if let Ok(db) = db::GuiDb::open_default() {
-                let _ = db.upsert_chat_from_session(&session);
+            if let Ok(db) = db::GuiDb::open_default()
+                && let Err(err) = db.upsert_chat_from_session(&session)
+            {
+                eprintln!("[gui] failed to index saved-state change for chat: {err:#}");
             }
             Ok(())
         })
@@ -2687,8 +2722,9 @@ impl Bridge {
         let output = tokio::task::spawn_blocking(move || {
             if let Ok(base) = crate::storage::alphacode_dir()
                 && let Ok(db) = db::GuiDb::open_default()
+                && let Err(err) = db.sync_sessions_index(&base.join("sessions"))
             {
-                let _ = db.sync_sessions_index(&base.join("sessions"));
+                eprintln!("[gui] failed to sync the session index: {err:#}");
             }
             session_index::desktop_session_index()
         })
@@ -5720,6 +5756,31 @@ fn rebuild_transcript_from_history(messages: &[crate::protocol::HistoryMessage])
     transcript
 }
 
+/// Shared scaffolding for the idle-control arms of [`handle_idle_control`]:
+/// run `wait` under `timeout`, then deliver the outcome on `reply` — the
+/// value on success, the formatted error on failure, or `timeout_message`
+/// when the wait does not finish in time.
+async fn await_control_reply<T, F>(
+    reply: oneshot::Sender<Result<T, String>>,
+    timeout: Duration,
+    timeout_message: &str,
+    wait: F,
+) where
+    F: std::future::Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(timeout, wait).await {
+        Ok(Ok(val)) => {
+            let _ = reply.send(Ok(val));
+        }
+        Ok(Err(err)) => {
+            let _ = reply.send(Err(format!("{err:#}")));
+        }
+        Err(_) => {
+            let _ = reply.send(Err(timeout_message.to_string()));
+        }
+    }
+}
+
 async fn handle_idle_control(
     client: &mut BridgeSocketClient,
     state: &Arc<Mutex<OwnedChat>>,
@@ -5732,7 +5793,7 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            await_control_reply(reply, Duration::from_secs(10), "Clear timed out", async {
                 loop {
                     match client.read_event().await? {
                         ServerEvent::SessionId { session_id } => {
@@ -5769,17 +5830,6 @@ async fn handle_idle_control(
                 }
             })
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("Clear timed out".to_string()));
-                }
-            }
         }
         OwnedControl::Compact(reply) => {
             let id = client.alloc_id();
@@ -5787,39 +5837,33 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(15), async {
-                loop {
-                    match client.read_event().await? {
-                        ServerEvent::CompactResult {
-                            id: cid,
-                            message,
-                            success,
-                        } if cid == id => {
-                            return Ok::<_, anyhow::Error>(
-                                json!({"success": success, "message": message}),
-                            );
-                        }
-                        ServerEvent::Error {
-                            id: eid, message, ..
-                        } if eid == id => bail!(message),
-                        other => {
-                            let _ = apply_owned_server_event(state, other);
+            await_control_reply(
+                reply,
+                Duration::from_secs(15),
+                "Compaction request timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::CompactResult {
+                                id: cid,
+                                message,
+                                success,
+                            } if cid == id => {
+                                return Ok::<_, anyhow::Error>(
+                                    json!({"success": success, "message": message}),
+                                );
+                            }
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("Compaction request timed out".to_string()));
-                }
-            }
         }
         OwnedControl::Rewind {
             message_index,
@@ -5833,7 +5877,7 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            await_control_reply(reply, Duration::from_secs(10), "Rewind timed out", async {
                 loop {
                     match client.read_event().await? {
                         ServerEvent::History { id: hid, messages, .. } if hid == id => {
@@ -5855,17 +5899,6 @@ async fn handle_idle_control(
                 }
             })
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("Rewind timed out".to_string()));
-                }
-            }
         }
         OwnedControl::RewindUndo(reply) => {
             let id = client.alloc_id();
@@ -5873,45 +5906,39 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    match client.read_event().await? {
-                        ServerEvent::History {
-                            id: hid, messages, ..
-                        } if hid == id => {
-                            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-                            s.reply.clear();
-                            s.live_thinking = LiveThinking::default();
-                            s.live_tools.clear();
-                            s.generated_images.clear();
-                            s.side_pane_images.clear();
-                            s.transcript = rebuild_transcript_from_history(&messages);
-                            s.detail = "Restored rewound messages".to_string();
-                            return Ok::<_, anyhow::Error>(
-                                json!({"undone": true, "message_count": messages.len()}),
-                            );
-                        }
-                        ServerEvent::Error {
-                            id: eid, message, ..
-                        } if eid == id => bail!(message),
-                        other => {
-                            let _ = apply_owned_server_event(state, other);
+            await_control_reply(
+                reply,
+                Duration::from_secs(10),
+                "Rewind undo timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::History {
+                                id: hid, messages, ..
+                            } if hid == id => {
+                                let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+                                s.reply.clear();
+                                s.live_thinking = LiveThinking::default();
+                                s.live_tools.clear();
+                                s.generated_images.clear();
+                                s.side_pane_images.clear();
+                                s.transcript = rebuild_transcript_from_history(&messages);
+                                s.detail = "Restored rewound messages".to_string();
+                                return Ok::<_, anyhow::Error>(
+                                    json!({"undone": true, "message_count": messages.len()}),
+                                );
+                            }
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("Rewind undo timed out".to_string()));
-                }
-            }
         }
         OwnedControl::Split(reply) => {
             let id = client.alloc_id();
@@ -5919,7 +5946,7 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            await_control_reply(reply, Duration::from_secs(10), "Fork timed out", async {
                 loop {
                     match client.read_event().await? {
                         ServerEvent::SplitResponse {
@@ -5943,17 +5970,6 @@ async fn handle_idle_control(
                 }
             })
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("Fork timed out".to_string()));
-                }
-            }
         }
         OwnedControl::Transfer(reply) => {
             let id = client.alloc_id();
@@ -5961,39 +5977,33 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(15), async {
-                loop {
-                    match client.read_event().await? {
-                        ServerEvent::Ack { id: aid } if aid == id => {}
-                        ServerEvent::SessionId { session_id } => {
-                            return Ok::<_, anyhow::Error>(
-                                json!({"transferred": true, "session_id": session_id}),
-                            );
-                        }
-                        ServerEvent::Done { id: did } if did == id => {
-                            return Ok::<_, anyhow::Error>(json!({"transferred": true}));
-                        }
-                        ServerEvent::Error {
-                            id: eid, message, ..
-                        } if eid == id => bail!(message),
-                        other => {
-                            let _ = apply_owned_server_event(state, other);
+            await_control_reply(
+                reply,
+                Duration::from_secs(15),
+                "Transfer timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::Ack { id: aid } if aid == id => {}
+                            ServerEvent::SessionId { session_id } => {
+                                return Ok::<_, anyhow::Error>(
+                                    json!({"transferred": true, "session_id": session_id}),
+                                );
+                            }
+                            ServerEvent::Done { id: did } if did == id => {
+                                return Ok::<_, anyhow::Error>(json!({"transferred": true}));
+                            }
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("Transfer timed out".to_string()));
-                }
-            }
         }
         OwnedControl::GetSessionTranscript { session_id, reply } => {
             let id = client.alloc_id();
@@ -6004,33 +6014,27 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    match client.read_event().await? {
-                        ServerEvent::SessionTranscript { id: tid, text, .. } if tid == id => {
-                            return Ok::<_, anyhow::Error>(text);
-                        }
-                        ServerEvent::Error {
-                            id: eid, message, ..
-                        } if eid == id => bail!(message),
-                        other => {
-                            let _ = apply_owned_server_event(state, other);
+            await_control_reply(
+                reply,
+                Duration::from_secs(5),
+                "Transcript export timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::SessionTranscript { id: tid, text, .. } if tid == id => {
+                                return Ok::<_, anyhow::Error>(text);
+                            }
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("Transcript export timed out".to_string()));
-                }
-            }
         }
         OwnedControl::SwitchAccount {
             provider,
@@ -6061,40 +6065,34 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    match client.read_event().await? {
-                        ServerEvent::ServiceTierChanged {
-                            id: sid,
-                            service_tier,
-                            error,
-                        } if sid == id => {
-                            if let Some(err) = error {
-                                bail!(err);
+            await_control_reply(
+                reply,
+                Duration::from_secs(4),
+                "SetServiceTier timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::ServiceTierChanged {
+                                id: sid,
+                                service_tier,
+                                error,
+                            } if sid == id => {
+                                if let Some(err) = error {
+                                    bail!(err);
+                                }
+                                return Ok::<_, anyhow::Error>(service_tier);
                             }
-                            return Ok::<_, anyhow::Error>(service_tier);
-                        }
-                        ServerEvent::Error {
-                            id: eid, message, ..
-                        } if eid == id => bail!(message),
-                        other => {
-                            let _ = apply_owned_server_event(state, other);
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("SetServiceTier timed out".to_string()));
-                }
-            }
         }
         OwnedControl::SetTransport { transport, reply } => {
             let id = client.alloc_id();
@@ -6105,40 +6103,34 @@ async fn handle_idle_control(
                 let _ = reply.send(Err(format!("{err:#}")));
                 return Err(err);
             }
-            let outcome = tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    match client.read_event().await? {
-                        ServerEvent::TransportChanged {
-                            id: tid,
-                            transport,
-                            error,
-                        } if tid == id => {
-                            if let Some(err) = error {
-                                bail!(err);
+            await_control_reply(
+                reply,
+                Duration::from_secs(4),
+                "SetTransport timed out",
+                async {
+                    loop {
+                        match client.read_event().await? {
+                            ServerEvent::TransportChanged {
+                                id: tid,
+                                transport,
+                                error,
+                            } if tid == id => {
+                                if let Some(err) = error {
+                                    bail!(err);
+                                }
+                                return Ok::<_, anyhow::Error>(transport);
                             }
-                            return Ok::<_, anyhow::Error>(transport);
-                        }
-                        ServerEvent::Error {
-                            id: eid, message, ..
-                        } if eid == id => bail!(message),
-                        other => {
-                            let _ = apply_owned_server_event(state, other);
+                            ServerEvent::Error {
+                                id: eid, message, ..
+                            } if eid == id => bail!(message),
+                            other => {
+                                let _ = apply_owned_server_event(state, other);
+                            }
                         }
                     }
-                }
-            })
+                },
+            )
             .await;
-            match outcome {
-                Ok(Ok(val)) => {
-                    let _ = reply.send(Ok(val));
-                }
-                Ok(Err(err)) => {
-                    let _ = reply.send(Err(format!("{err:#}")));
-                }
-                Err(_) => {
-                    let _ = reply.send(Err("SetTransport timed out".to_string()));
-                }
-            }
         }
     }
     Ok(())

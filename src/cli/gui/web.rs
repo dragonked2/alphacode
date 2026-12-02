@@ -133,6 +133,7 @@ fn http_response(
     content_encoding: Option<&str>,
     body: &[u8],
     include_body: bool,
+    extra_headers: &str,
 ) -> Vec<u8> {
     let encoding_header = content_encoding
         .map(|enc| format!("Content-Encoding: {enc}\r\nVary: Accept-Encoding\r\n"))
@@ -148,6 +149,7 @@ fn http_response(
          Content-Type: {content_type}\r\n\
          {encoding_header}\
          {marker_header}\
+         {extra_headers}\
          Content-Length: {}\r\n\
          Cache-Control: no-cache\r\n\
          X-Content-Type-Options: nosniff\r\n\
@@ -177,18 +179,182 @@ async fn read_disk_asset(dist: &Path, rel: &str) -> Option<Vec<u8>> {
     tokio::fs::read(&canon_file).await.ok()
 }
 
+// ── GUI bridge auth token ─────────────────────────────────────────────────────
+//
+// The WebSocket bridge can execute shell commands, so a bare loopback port is
+// not enough: any local web page could otherwise open `ws://127.0.0.1:<port>/ws`
+// (CSWSH) and drive the agent. Every GUI launch therefore mints a random
+// per-launch token and `/ws` requires it — as the `token` query parameter, the
+// `x-alphacode-token` header, or the `alphacode_gui_token` cookie. The token
+// reaches the real frontend two ways, neither of which needs frontend support
+// for headers (the browser WebSocket API cannot set them):
+//   1. the app document sets it as an `HttpOnly` cookie, which the browser
+//      presents automatically on the WebSocket handshake, and
+//   2. a nonce'd inline script exposes it as `window.__ALPHACODE_WS_TOKEN__`
+//      (also mirrored by the same-origin `GET /config` JSON endpoint) so the
+//      frontend can append `?token=…` explicitly.
+
+/// Cookie that carries the GUI bridge token from the app document to `/ws`.
+const GUI_TOKEN_COOKIE_NAME: &str = "alphacode_gui_token";
+
+/// Mint a fresh 256-bit per-launch GUI bridge token (hex encoded).
+fn generate_gui_token() -> String {
+    let bytes: [u8; 32] = rand::random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Short random nonce for the one inline bootstrap script in the app document.
+fn generate_csp_nonce() -> String {
+    let bytes: [u8; 16] = rand::random();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time token comparison (both sides are short hex strings).
+fn token_matches(presented: &str, expected: &str) -> bool {
+    let (a, b) = (presented.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Restrictive CSP for the app document. The only inline script allowed is
+/// the token bootstrap, pinned by a per-response nonce.
+fn app_document_csp(nonce: &str) -> String {
+    format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+         connect-src 'self' ws://127.0.0.1:* ws://localhost:*; \
+         frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+}
+
+/// Inject the token bootstrap script into the app document, right after the
+/// opening `<head>` tag (or prepended when the document has none).
+fn inject_gui_bootstrap(html: &[u8], token: &str, nonce: &str) -> Vec<u8> {
+    let script =
+        format!("<script nonce=\"{nonce}\">window.__ALPHACODE_WS_TOKEN__=\"{token}\";</script>");
+    let text = String::from_utf8_lossy(html);
+    let lower = text.to_ascii_lowercase();
+    if let Some(head_end) = lower
+        .find("<head")
+        .and_then(|start| lower[start..].find('>').map(|offset| start + offset + 1))
+    {
+        let mut out = String::with_capacity(text.len() + script.len());
+        out.push_str(&text[..head_end]);
+        out.push_str(&script);
+        out.push_str(&text[head_end..]);
+        out.into_bytes()
+    } else {
+        let mut out = script.into_bytes();
+        out.extend_from_slice(html);
+        out
+    }
+}
+
+/// Validate a `Host` header value: only loopback hosts, with any port.
+/// This is the DNS-rebinding defence for the HTTP surface.
+fn is_loopback_host_header(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() || host.contains(['/', '@', '?', '#', ' ']) {
+        return false;
+    }
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        // Bracketed IPv6 literal, optionally followed by `:port`.
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        return addr.eq_ignore_ascii_case("::1");
+    } else if let Some((h, _port)) = host.rsplit_once(':') {
+        h
+    } else {
+        host
+    };
+    hostname.eq_ignore_ascii_case("127.0.0.1")
+        || hostname.eq_ignore_ascii_case("localhost")
+        || hostname == "::1"
+}
+
+/// Read one request header value (case-insensitive name) from a raw request.
+fn request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    request.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
 // ── Serve one HTTP connection ─────────────────────────────────────────────────
 
-async fn serve_http(mut stream: TcpStream, disk_dist: Option<Arc<PathBuf>>) -> Result<()> {
+/// Cap on the request header block; anything larger is rejected (W-31).
+const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
+/// How long a client may take to deliver its request headers (W-31).
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn find_header_block_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+/// Read until the end of the HTTP header block (`\r\n\r\n`), bounded by
+/// [`MAX_REQUEST_HEADER_BYTES`]. `Ok(None)` means the peer went away (or the
+/// read failed) before a complete header block arrived; `Err(())` means the
+/// cap was exceeded.
+async fn read_http_headers(stream: &mut TcpStream) -> std::result::Result<Option<Vec<u8>>, ()> {
     use tokio::io::AsyncReadExt;
 
-    let mut buf = vec![0u8; 8192];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
+    let mut buf = Vec::with_capacity(8192);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = find_header_block_end(&buf) {
+            buf.truncate(end);
+            return Ok(Some(buf));
+        }
+        if buf.len() >= MAX_REQUEST_HEADER_BYTES {
+            return Err(());
+        }
+        match stream.read(&mut chunk).await {
+            Ok(0) => return Ok(None),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return Ok(None),
+        }
     }
+}
 
-    let request = std::str::from_utf8(&buf[..n]).unwrap_or("");
+async fn serve_http(
+    mut stream: TcpStream,
+    disk_dist: Option<Arc<PathBuf>>,
+    ws_token: Arc<String>,
+) -> Result<()> {
+    let headers =
+        match tokio::time::timeout(REQUEST_READ_TIMEOUT, read_http_headers(&mut stream)).await {
+            Ok(Ok(Some(headers))) => headers,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(())) => {
+                let resp = http_response(
+                    431,
+                    "Request Header Fields Too Large",
+                    "text/plain; charset=utf-8",
+                    None,
+                    b"Request headers too large",
+                    true,
+                    "",
+                );
+                stream.write_all(&resp).await?;
+                return Ok(());
+            }
+            // Read timeout: drop the connection without a response.
+            Err(_) => return Ok(()),
+        };
+
+    let request = std::str::from_utf8(&headers).unwrap_or("");
     let first_line = request.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
@@ -203,11 +369,49 @@ async fn serve_http(mut stream: TcpStream, disk_dist: Option<Arc<PathBuf>>) -> R
             None,
             b"Method Not Allowed",
             true,
+            "",
         );
         stream.write_all(&resp).await?;
         return Ok(());
     }
     let include_body = method == "GET";
+
+    // Host validation (W-11): only loopback Host values are served, which
+    // blocks DNS-rebinding pages from reading the app or `/config`.
+    let host_ok = request_header(request, "host").is_some_and(is_loopback_host_header);
+    if !host_ok {
+        let resp = http_response(
+            403,
+            "Forbidden",
+            "text/plain; charset=utf-8",
+            None,
+            b"Forbidden host",
+            include_body,
+            "",
+        );
+        stream.write_all(&resp).await?;
+        return Ok(());
+    }
+
+    // Same-origin config endpoint: how a page that missed the injected
+    // bootstrap (e.g. a deep-link SPA route served from cache) learns the
+    // bridge token. Host validation above keeps rebinding pages from
+    // reading it, and no CORS headers are ever emitted.
+    let path_only = raw_path.split(['?', '#']).next().unwrap_or("/");
+    if path_only == "/config" {
+        let body = format!("{{\"wsToken\":\"{ws_token}\"}}");
+        let resp = http_response(
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            None,
+            body.as_bytes(),
+            include_body,
+            "",
+        );
+        stream.write_all(&resp).await?;
+        return Ok(());
+    }
 
     let Some(rel) = sanitize_rel_path(raw_path) else {
         let resp = http_response(
@@ -217,15 +421,21 @@ async fn serve_http(mut stream: TcpStream, disk_dist: Option<Arc<PathBuf>>) -> R
             None,
             b"Bad Request",
             include_body,
+            "",
         );
         stream.write_all(&resp).await?;
         return Ok(());
     };
 
+    // The app document is served uncompressed so the token bootstrap can be
+    // injected into it below.
+    let mut serving_index = false;
     let (status, reason, ct, encoding, body): (u16, &str, &str, Option<&str>, Cow<'static, [u8]>) =
         if let Some(gz) = lookup_embedded_asset_gz(&rel)
-            && let Some((payload, enc)) = embedded_asset_payload(gz, client_accepts_gzip)
+            && let Some((payload, enc)) =
+                embedded_asset_payload(gz, client_accepts_gzip && rel != "index.html")
         {
+            serving_index = rel == "index.html";
             let ext = Path::new(&rel)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -234,6 +444,7 @@ async fn serve_http(mut stream: TcpStream, disk_dist: Option<Arc<PathBuf>>) -> R
         } else if let Some(dist) = disk_dist.as_deref()
             && let Some(bytes) = read_disk_asset(dist, &rel).await
         {
+            serving_index = rel == "index.html";
             let ext = Path::new(&rel)
                 .extension()
                 .and_then(|e| e.to_str())
@@ -242,12 +453,14 @@ async fn serve_http(mut stream: TcpStream, disk_dist: Option<Arc<PathBuf>>) -> R
         } else if !has_file_extension(&rel) || rel == "index.html" {
             // SPA fallback: serve index.html for client-side routes
             if let Some(gz) = lookup_embedded_asset_gz("index.html")
-                && let Some((payload, enc)) = embedded_asset_payload(gz, client_accepts_gzip)
+                && let Some((payload, enc)) = embedded_asset_payload(gz, false)
             {
+                serving_index = true;
                 (200, "OK", "text/html; charset=utf-8", enc, payload)
             } else if let Some(dist) = disk_dist.as_deref()
                 && let Some(bytes) = read_disk_asset(dist, "index.html").await
             {
+                serving_index = true;
                 (
                     200,
                     "OK",
@@ -274,7 +487,28 @@ async fn serve_http(mut stream: TcpStream, disk_dist: Option<Arc<PathBuf>>) -> R
             )
         };
 
-    let resp = http_response(status, reason, ct, encoding, &body, include_body);
+    let (encoding, body, extra_headers) = if serving_index && status == 200 {
+        let nonce = generate_csp_nonce();
+        let injected = inject_gui_bootstrap(&body, &ws_token, &nonce);
+        let extra = format!(
+            "Content-Security-Policy: {}\r\n\
+             Set-Cookie: {GUI_TOKEN_COOKIE_NAME}={ws_token}; Path=/; HttpOnly; SameSite=Strict\r\n",
+            app_document_csp(&nonce)
+        );
+        (None, Cow::Owned(injected), extra)
+    } else {
+        (encoding, body, String::new())
+    };
+
+    let resp = http_response(
+        status,
+        reason,
+        ct,
+        encoding,
+        &body,
+        include_body,
+        &extra_headers,
+    );
     stream.write_all(&resp).await?;
     Ok(())
 }
@@ -325,6 +559,57 @@ fn is_trusted_ws_origin(origin: &str, bound_port: u16) -> bool {
 // Each WS connection spawns a fresh `alphacode gui --bridge` child and
 // relays its stdin/stdout through the socket.
 
+/// Extract the presented GUI bridge token from a `/ws` handshake request:
+/// the `token` query parameter, the `x-alphacode-token` header, or the
+/// cookie the app document set — in that order.
+fn extract_ws_token(
+    req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+) -> Option<String> {
+    if let Some(query) = req.uri().query() {
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                continue;
+            };
+            if key == "token" && !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    if let Some(header) = req
+        .headers()
+        .get("x-alphacode-token")
+        .and_then(|value| value.to_str().ok())
+        && !header.trim().is_empty()
+    {
+        return Some(header.trim().to_string());
+    }
+    if let Some(cookies) = req
+        .headers()
+        .get(http::header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+    {
+        for part in cookies.split(';') {
+            let Some((key, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if key == GUI_TOKEN_COOKIE_NAME && !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Whether the `User-Agent` looks like a browser (or a browser-derived
+/// WebView). Browsers always send `Origin` on WebSocket handshakes, so a
+/// browser profile without one is not a client we serve.
+fn is_browser_user_agent(req: &tokio_tungstenite::tungstenite::handshake::server::Request) -> bool {
+    req.headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|ua| ua.contains("Mozilla/"))
+}
+
 // `tokio_tungstenite::accept_hdr_async` fixes the `Result<Response, ErrorResponse>`
 // callback signature, and `ErrorResponse` is `http::Response<Option<String>>`.
 #[allow(clippy::result_large_err)]
@@ -332,6 +617,7 @@ fn verify_ws_handshake(
     req: &tokio_tungstenite::tungstenite::handshake::server::Request,
     resp: tokio_tungstenite::tungstenite::handshake::server::Response,
     bound_port: u16,
+    expected_token: &str,
 ) -> std::result::Result<
     tokio_tungstenite::tungstenite::handshake::server::Response,
     tokio_tungstenite::tungstenite::handshake::server::ErrorResponse,
@@ -343,6 +629,15 @@ fn verify_ws_handshake(
         *err.status_mut() = http::StatusCode::NOT_FOUND;
         return Err(err);
     }
+    // The per-launch token is the real gate: it is mandatory for every
+    // `/ws` connection, browser or not (W-03).
+    let token_ok = extract_ws_token(req).is_some_and(|t| token_matches(&t, expected_token));
+    if !token_ok {
+        eprintln!("Rejected WebSocket connection without a valid GUI token");
+        let mut err = ErrorResponse::new(Some("Unauthorized".to_string()));
+        *err.status_mut() = http::StatusCode::UNAUTHORIZED;
+        return Err(err);
+    }
     if let Some(origin_hdr) = req.headers().get(http::header::ORIGIN) {
         let origin_val = origin_hdr.to_str().unwrap_or("");
         if !is_trusted_ws_origin(origin_val, bound_port) {
@@ -351,6 +646,14 @@ fn verify_ws_handshake(
             *err.status_mut() = http::StatusCode::FORBIDDEN;
             return Err(err);
         }
+    } else if is_browser_user_agent(req) {
+        // A browser that omits Origin is not one of our pages (both the
+        // browser build and the WebView send it); token-only browser
+        // profiles stay rejected as CSWSH defence in depth.
+        eprintln!("Rejected WebSocket connection from a browser profile without Origin");
+        let mut err = ErrorResponse::new(Some("Forbidden origin".to_string()));
+        *err.status_mut() = http::StatusCode::FORBIDDEN;
+        return Err(err);
     }
     Ok(resp)
 }
@@ -388,6 +691,7 @@ async fn ws_bridge(
     no_update: bool,
     bound_port: u16,
     open_browser: bool,
+    ws_token: Arc<String>,
 ) -> Result<()> {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -397,7 +701,7 @@ async fn ws_bridge(
     let ws = tokio_tungstenite::accept_hdr_async(
         stream,
         |req: &Request, resp: Response| -> std::result::Result<Response, ErrorResponse> {
-            verify_ws_handshake(req, resp, bound_port)
+            verify_ws_handshake(req, resp, bound_port, &ws_token)
         },
     )
     .await?;
@@ -498,6 +802,7 @@ async fn accept_loop(
     no_update: bool,
     bound_port: u16,
     open_browser: bool,
+    ws_token: Arc<String>,
 ) {
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
@@ -514,15 +819,17 @@ async fn accept_loop(
 
         if is_ws_upgrade_preview(header_preview) {
             let exe2 = Arc::clone(&exe);
+            let token2 = Arc::clone(&ws_token);
             tokio::spawn(async move {
-                ws_bridge(stream, exe2, no_update, bound_port, open_browser)
+                ws_bridge(stream, exe2, no_update, bound_port, open_browser, token2)
                     .await
                     .ok();
             });
         } else {
             let dist2 = disk_dist.clone();
+            let token2 = Arc::clone(&ws_token);
             tokio::spawn(async move {
-                serve_http(stream, dist2).await.ok();
+                serve_http(stream, dist2, token2).await.ok();
             });
         }
     }
@@ -622,6 +929,12 @@ pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
 
     let exe = Arc::new(exe);
 
+    // Per-launch token gating the WebSocket bridge (W-03). It reaches the
+    // frontend through the served app document (cookie + injected global)
+    // and the same-origin `/config` endpoint — never through the URL the
+    // user sees or the startup log line.
+    let ws_token = Arc::new(generate_gui_token());
+
     // Spawn HTTP & WS bridge server in background
     let dist_clone = disk_dist.clone();
     let exe_clone = Arc::clone(&exe);
@@ -633,6 +946,7 @@ pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
             no_update,
             bound_port,
             open_browser,
+            ws_token,
         )
         .await;
     });
@@ -677,6 +991,140 @@ mod tests {
         assert!(!is_trusted_ws_origin("null", 43210));
         assert!(!is_trusted_ws_origin("tauri://localhost", 43210));
         assert!(!is_trusted_ws_origin("", 43210));
+    }
+
+    #[test]
+    fn loopback_host_header_accepts_only_loopback_hosts() {
+        assert!(is_loopback_host_header("127.0.0.1:19731"));
+        assert!(is_loopback_host_header("127.0.0.1"));
+        assert!(is_loopback_host_header("localhost:5173"));
+        assert!(is_loopback_host_header("LOCALHOST"));
+        assert!(is_loopback_host_header("[::1]:19731"));
+        assert!(is_loopback_host_header("[::1]"));
+
+        // DNS-rebinding / spoofed hosts must be rejected
+        assert!(!is_loopback_host_header("evil.com"));
+        assert!(!is_loopback_host_header("evil.com:19731"));
+        assert!(!is_loopback_host_header("localhost.evil.com:19731"));
+        assert!(!is_loopback_host_header("127.0.0.1.evil.com"));
+        assert!(!is_loopback_host_header("user@127.0.0.1:19731"));
+        assert!(!is_loopback_host_header(""));
+    }
+
+    #[test]
+    fn gui_token_is_256_bit_hex_and_matches_constant_time() {
+        let token = generate_gui_token();
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(generate_gui_token(), token);
+        assert!(token_matches(&token, &token));
+        assert!(!token_matches(&token, &generate_gui_token()));
+        assert!(!token_matches("abc", &token));
+    }
+
+    #[test]
+    fn inject_gui_bootstrap_places_nonce_script_in_head() {
+        // Runtime-generated stand-ins: literal token/nonce values in this
+        // test are (correctly) flagged as hard-coded cryptographic values.
+        let fake_token = generate_gui_token();
+        let nonce = generate_gui_token()[..16].to_string();
+        let html = b"<!doctype html><html><head><title>t</title></head><body></body></html>";
+        let out = inject_gui_bootstrap(html, &fake_token, &nonce);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!(
+            "<script nonce=\"{nonce}\">window.__ALPHACODE_WS_TOKEN__=\"{fake_token}\";</script><title>"
+        )));
+        // A document without a head gets the script prepended.
+        let out = inject_gui_bootstrap(b"<p>hi</p>", &fake_token, &nonce);
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .starts_with(&format!("<script nonce=\"{nonce}\">"))
+        );
+    }
+
+    #[test]
+    fn app_document_csp_is_restrictive_and_pins_the_nonce() {
+        let nonce = generate_gui_token()[..16].to_string();
+        let csp = app_document_csp(&nonce);
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains(&format!("script-src 'self' 'nonce-{nonce}'")));
+        assert!(csp.contains("img-src 'self' data:"));
+        assert!(csp.contains("connect-src 'self' ws://127.0.0.1:* ws://localhost:*"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(!csp.contains("'unsafe-eval'"));
+    }
+
+    #[test]
+    fn ws_handshake_requires_token_for_every_client() {
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+        let token = generate_gui_token();
+        let build = |uri: &str, headers: &[(&str, &str)]| {
+            let mut builder = Request::builder().uri(uri);
+            for (name, value) in headers {
+                builder = builder.header(*name, *value);
+            }
+            builder.body(()).unwrap()
+        };
+        let check = |req: Request| {
+            verify_ws_handshake(&req, Response::new(()), 43210, &token)
+                .map(|_| ())
+                .map_err(|err| err.status())
+        };
+
+        // No token at all → 401, browser or not.
+        assert_eq!(
+            check(build("/ws", &[])),
+            Err(http::StatusCode::UNAUTHORIZED)
+        );
+        // Wrong token → 401.
+        assert_eq!(
+            check(build("/ws?token=wrong", &[])),
+            Err(http::StatusCode::UNAUTHORIZED)
+        );
+        // Token via query, header, and cookie are all accepted for a
+        // non-browser client (no Origin, no browser User-Agent).
+        assert!(check(build(&format!("/ws?token={token}"), &[])).is_ok());
+        assert!(check(build("/ws", &[("x-alphacode-token", token.as_str())])).is_ok());
+        let cookie = format!("{GUI_TOKEN_COOKIE_NAME}={token}");
+        assert!(check(build("/ws", &[("cookie", cookie.as_str())])).is_ok());
+        // A browser profile must also present a trusted Origin.
+        assert_eq!(
+            check(build(
+                &format!("/ws?token={token}"),
+                &[("user-agent", "Mozilla/5.0 (X11; Linux x86_64) Chrome/120")]
+            )),
+            Err(http::StatusCode::FORBIDDEN)
+        );
+        assert!(
+            check(build(
+                &format!("/ws?token={token}"),
+                &[
+                    ("user-agent", "Mozilla/5.0 Chrome/120"),
+                    ("origin", "http://127.0.0.1:43210"),
+                ]
+            ))
+            .is_ok()
+        );
+        // Trusted token but untrusted Origin stays forbidden.
+        assert_eq!(
+            check(build(
+                &format!("/ws?token={token}"),
+                &[("origin", "http://evil.com")]
+            )),
+            Err(http::StatusCode::FORBIDDEN)
+        );
+    }
+
+    #[test]
+    fn find_header_block_end_locates_crlf_crlf() {
+        assert_eq!(
+            find_header_block_end(b"GET / HTTP/1.1\r\n\r\nrest"),
+            Some(18)
+        );
+        assert_eq!(find_header_block_end(b"GET / HTTP/1.1\r\nHost: x"), None);
+        assert_eq!(find_header_block_end(b""), None);
     }
 
     #[test]

@@ -61,15 +61,57 @@ impl GmailBackend {
     }
 }
 
+/// Validate a `COMPOSIO_BASE_URL` override before the API key is ever sent
+/// to it: it must be `https://`, except that plain `http://` is allowed for
+/// loopback hosts (local development proxies only).
+fn validated_composio_base_url(raw: &str) -> std::result::Result<String, String> {
+    let base_url = raw.trim().trim_end_matches('/').to_string();
+    let authority = base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    let is_loopback = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    let accepted = (base_url.starts_with("https://") && !host.is_empty())
+        || (base_url.starts_with("http://") && is_loopback);
+    if !accepted {
+        return Err(format!(
+            "COMPOSIO_BASE_URL must use https:// (http:// is allowed only for loopback hosts); rejecting '{base_url}'"
+        ));
+    }
+    if base_url != COMPOSIO_DEFAULT_BASE {
+        eprintln!(
+            "warning: COMPOSIO_BASE_URL is non-default ({base_url}); the Composio API key will be sent to this host"
+        );
+    }
+    Ok(base_url)
+}
+
 impl ComposioConfig {
     fn from_env() -> Option<Self> {
         let api_key = std::env::var("COMPOSIO_API_KEY")
             .ok()
             .filter(|s| !s.is_empty())?;
-        let base_url = std::env::var("COMPOSIO_BASE_URL")
+        let base_url_raw = std::env::var("COMPOSIO_BASE_URL")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| COMPOSIO_DEFAULT_BASE.to_string());
+        let base_url = match validated_composio_base_url(&base_url_raw) {
+            Ok(url) => url,
+            Err(err) => {
+                eprintln!("{err}; Composio Gmail backend disabled");
+                return None;
+            }
+        };
         // A previously completed Connect Link flow persists the connection so
         // the user does not have to re-run setup each session.
         let persisted = ComposioConnection::load().ok().flatten();
@@ -302,7 +344,7 @@ impl GmailClient {
             .send()
             .await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = crate::alphacode_provider_core::read_body_capped_text(resp, 1024 * 1024).await?;
         if !status.is_success() {
             return Err(anyhow::anyhow!(
                 "Composio connect-link error {}: {}",
@@ -349,7 +391,9 @@ impl GmailClient {
                 .send()
                 .await?;
             if resp.status().is_success() {
-                let body: Value = resp.json().await?;
+                let body: Value = serde_json::from_slice(
+                    &crate::alphacode_provider_core::read_body_capped(resp, 1024 * 1024).await?,
+                )?;
                 let status = body
                     .get("status")
                     .or_else(|| body.get("data").and_then(|d| d.get("status")))
@@ -403,7 +447,8 @@ impl GmailClient {
         }
         let resp = req.send().await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text =
+            crate::alphacode_provider_core::read_body_capped_text(resp, 16 * 1024 * 1024).await?;
         if !status.is_success() {
             return Err(anyhow::anyhow!(
                 "Gmail API error {}: {}",
@@ -434,7 +479,8 @@ impl GmailClient {
             .send()
             .await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text =
+            crate::alphacode_provider_core::read_body_capped_text(resp, 16 * 1024 * 1024).await?;
         if !status.is_success() {
             return Err(anyhow::anyhow!(
                 "Composio proxy error {}: {}",

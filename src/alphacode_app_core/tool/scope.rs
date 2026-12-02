@@ -109,6 +109,14 @@ const MAX_CACHED_DECISIONS: usize = 4096;
 const DEFAULT_GLOBAL_MAX_CONCURRENT: usize = 64;
 
 /// Tool classes whose input is (or contains) a network target.
+///
+/// Deliberate exclusion: `websearch` is *not* a network tool for scope
+/// purposes. A search call contacts the search *provider*, not the
+/// engagement target — the query terms leave for the provider's API, but no
+/// request reaches any host the engagement is about, so there is no target
+/// to gate and no per-target pacing to apply. Hosts that surface in search
+/// *results* are gated later, when a network tool here actually contacts
+/// them. (W-19)
 pub(crate) fn is_network_tool(tool: &str) -> bool {
     matches!(
         tool,
@@ -268,6 +276,16 @@ pub(crate) fn is_shell_tool(tool: &str) -> bool {
 /// bug-bounty mode).
 pub fn set_session_scope(session_id: &str, policy: Option<ScopePolicy>) {
     let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
+    // W-04: uninstalling a scope that was never installed must not create a
+    // state entry just to hold `None`. Entries live for the whole process
+    // unless `clear_session_scope` runs, so a `None` install for an unknown
+    // session would leak one map entry per such session forever. Behaviour
+    // is unchanged: with no entry, `session_scope_policy` returns `None`
+    // and `session_host_limiter` falls back to the same default limiter an
+    // entry with `policy: None` would have built.
+    if policy.is_none() && !scopes.contains_key(session_id) {
+        return;
+    }
     let entry = scopes.entry(session_id.to_string()).or_default();
     entry.host_limiter = Arc::new(
         policy
@@ -287,11 +305,25 @@ pub fn set_session_scope(session_id: &str, policy: Option<ScopePolicy>) {
 }
 
 /// Remove a session's scope state entirely.
+///
+/// Production teardown: `handle_client` in
+/// `crate::alphacode_app_core::server::client_lifecycle` calls this when a
+/// client connection ends, so per-session entries do not accumulate for the
+/// life of the server process (W-04).
 pub fn clear_session_scope(session_id: &str) {
     SESSION_SCOPES
         .write()
         .unwrap_or_else(|p| p.into_inner())
         .remove(session_id);
+}
+
+/// Test-only view of whether the session map currently holds an entry.
+#[cfg(test)]
+fn session_scope_entry_present(session_id: &str) -> bool {
+    SESSION_SCOPES
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(session_id)
 }
 
 /// Resolve the current policy for a session.
@@ -1354,6 +1386,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn clear_session_scope_removes_the_entry() {
+        // W-04 regression: session entries must not outlive the session.
+        let id = "clear-scope-test";
+        set_session_scope(id, Some(policy(&["example.com"], &[], true)));
+        assert!(session_scope_entry_present(id));
+        clear_session_scope(id);
+        assert!(!session_scope_entry_present(id));
+        assert!(session_scope_policy(id).is_none());
+    }
+
+    #[test]
+    fn uninstalling_a_scope_that_never_existed_creates_no_entry() {
+        // W-04: `set_session_scope(id, None)` for an unknown session is a
+        // no-op, not an entry holding `None` for the life of the process.
+        let id = "never-installed-scope-test";
+        clear_session_scope(id);
+        set_session_scope(id, None);
+        assert!(!session_scope_entry_present(id));
+        assert!(session_scope_policy(id).is_none());
     }
 
     #[test]

@@ -79,6 +79,206 @@ type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<S
 const RELOAD_STARTING_GUARD_MAX_AGE: Duration = Duration::from_secs(30);
 const REQUEST_HANDLER_STALL_THRESHOLDS_MS: [u64; 3] = [2_000, 10_000, 60_000];
 
+/// Capacity of the bounded queue between the per-client event pump and the
+/// socket-writer task (W-05).
+///
+/// Producers across the server module hold
+/// `mpsc::UnboundedSender<ServerEvent>` — that type is baked into helper
+/// signatures in many files, so the channel producers write to cannot be
+/// re-typed from here. What this file *does* own is the receiving end: the
+/// writer task. The pump spawned by [`spawn_client_event_pump`] sits
+/// between the unbounded producer inbox and this bounded queue, and it is
+/// where the backpressure policy lives, so a stalled or dead client can no
+/// longer accumulate an unbounded backlog of streamed events in front of
+/// the writer:
+///
+/// * `TextDelta` / `ReasoningDelta` (the high-frequency token stream) are
+///   *coalesced*: while the bounded queue is full, their text accumulates
+///   in the pump and is forwarded as a single delta once there is room.
+///   Nothing is lost and ordering is preserved.
+/// * Updates that a later event of the same kind supersedes
+///   (`ToolInput` deltas, `TokenUsage`, `ConnectionPhase`, `StatusDetail`)
+///   are *dropped* when the queue is full.
+/// * Any other event is *non-droppable*: the pump waits up to
+///   [`CLIENT_EVENT_BLOCKED_TIMEOUT`] for room. If the queue stays full,
+///   the client is effectively dead, so the pump exits — dropping the
+///   producer inbox (later producer sends fail, which producers already
+///   tolerate with `let _ =`) and the writer queue (the writer task ends)
+///   — disconnecting the client's event stream instead of buffering
+///   forever.
+///
+/// For a healthy client the queue never fills and behaviour is identical:
+/// events are forwarded in order, one task hop later.
+const CLIENT_EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// How long the event pump waits for room in the bounded writer queue
+/// before treating the client as dead and disconnecting its event stream.
+const CLIENT_EVENT_BLOCKED_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Capacity of the bounded turn-completion queue for one client. At most
+/// one turn runs per client connection, so this is slack, not a limit
+/// healthy flow ever reaches.
+const PROCESSING_DONE_QUEUE_CAPACITY: usize = 8;
+
+/// Whether `event` may be dropped when the bounded writer queue is full
+/// because a later event of the same kind supersedes it. Token deltas are
+/// not listed here: they are coalesced instead (see the pump).
+fn is_droppable_client_event(event: &ServerEvent) -> bool {
+    matches!(
+        event,
+        ServerEvent::ToolInput { .. }
+            | ServerEvent::TokenUsage { .. }
+            | ServerEvent::ConnectionPhase { .. }
+            | ServerEvent::StatusDetail { .. }
+    )
+}
+
+/// Forward one non-droppable event, waiting up to
+/// [`CLIENT_EVENT_BLOCKED_TIMEOUT`] for room. Returns `false` when the
+/// client should be considered disconnected (queue stayed full or closed).
+async fn send_client_event_blocking(
+    event_tx: &mpsc::Sender<ServerEvent>,
+    event: ServerEvent,
+    client_connection_id: &str,
+) -> bool {
+    match tokio::time::timeout(CLIENT_EVENT_BLOCKED_TIMEOUT, event_tx.send(event)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            crate::logging::warn(&format!(
+                "event pump for connection {}: writer queue stayed full for {:?}; disconnecting event stream",
+                client_connection_id, CLIENT_EVENT_BLOCKED_TIMEOUT
+            ));
+            false
+        }
+    }
+}
+
+/// Try to flush one coalesced delta buffer into the writer queue. Returns
+/// `false` only when the queue is closed (the writer task is gone).
+fn try_flush_pending_delta(
+    event_tx: &mpsc::Sender<ServerEvent>,
+    pending: &mut String,
+    mut wrap: impl FnMut(String) -> ServerEvent,
+) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    match event_tx.try_send(wrap(std::mem::take(pending))) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(returned)) => {
+            // Still full: keep the text coalesced for the next attempt.
+            match returned {
+                ServerEvent::TextDelta { text } | ServerEvent::ReasoningDelta { text } => {
+                    *pending = text;
+                }
+                _ => {}
+            }
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Pump task between the unbounded producer inbox and the bounded writer
+/// queue; implements the policy documented at
+/// [`CLIENT_EVENT_QUEUE_CAPACITY`].
+fn spawn_client_event_pump(
+    mut inbox_rx: mpsc::UnboundedReceiver<ServerEvent>,
+    event_tx: mpsc::Sender<ServerEvent>,
+    client_connection_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut pending_text = String::new();
+        let mut pending_reasoning = String::new();
+        let mut dropped: u64 = 0;
+        while let Some(event) = inbox_rx.recv().await {
+            // Coalesce token deltas into the pending buffers first; they
+            // are flushed below, in order, ahead of any other event.
+            let event = match event {
+                ServerEvent::TextDelta { text } => {
+                    pending_text.push_str(&text);
+                    None
+                }
+                ServerEvent::ReasoningDelta { text } => {
+                    pending_reasoning.push_str(&text);
+                    None
+                }
+                other => Some(other),
+            };
+            if !try_flush_pending_delta(&event_tx, &mut pending_text, |text| {
+                ServerEvent::TextDelta { text }
+            }) {
+                break;
+            }
+            if !try_flush_pending_delta(&event_tx, &mut pending_reasoning, |text| {
+                ServerEvent::ReasoningDelta { text }
+            }) {
+                break;
+            }
+            let Some(event) = event else {
+                continue;
+            };
+            match event_tx.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(event))
+                    if is_droppable_client_event(&event) =>
+                {
+                    dropped += 1;
+                    if dropped % 100 == 1 {
+                        crate::logging::warn(&format!(
+                            "event pump for connection {}: dropped {} superseded events behind a full writer queue",
+                            client_connection_id, dropped
+                        ));
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(event)) => {
+                    // Non-droppable: coalesced deltas are delivered first
+                    // (order), then the event itself, each with the
+                    // bounded wait. A queue that stays full disconnects
+                    // the client's event stream.
+                    if !pending_text.is_empty()
+                        && !send_client_event_blocking(
+                            &event_tx,
+                            ServerEvent::TextDelta {
+                                text: std::mem::take(&mut pending_text),
+                            },
+                            &client_connection_id,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    if !pending_reasoning.is_empty()
+                        && !send_client_event_blocking(
+                            &event_tx,
+                            ServerEvent::ReasoningDelta {
+                                text: std::mem::take(&mut pending_reasoning),
+                            },
+                            &client_connection_id,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    if !send_client_event_blocking(&event_tx, event, &client_connection_id).await {
+                        break;
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            }
+        }
+        // Best effort: producers are gone, but coalesced text should still
+        // reach a live writer if there is room for it.
+        let _ = try_flush_pending_delta(&event_tx, &mut pending_text, |text| {
+            ServerEvent::TextDelta { text }
+        });
+        let _ = try_flush_pending_delta(&event_tx, &mut pending_reasoning, |text| {
+            ServerEvent::ReasoningDelta { text }
+        });
+    })
+}
+
 fn required_subscribe_working_dir(working_dir: Option<&str>) -> std::result::Result<&str, String> {
     let working_dir = working_dir
         .map(str::trim)
@@ -476,7 +676,7 @@ pub(super) async fn handle_client(
     // Per-client state
     let mut client_is_processing = false;
     let (processing_done_tx, mut processing_done_rx) =
-        mpsc::unbounded_channel::<(u64, Result<()>, Option<String>)>();
+        mpsc::channel::<(u64, Result<()>, Option<String>)>(PROCESSING_DONE_QUEUE_CAPACITY);
     let mut processing_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut processing_message_id: Option<u64> = None;
     let mut processing_session_id: Option<String> = None;
@@ -581,16 +781,26 @@ pub(super) async fn handle_client(
         .force_attribution(),
     );
 
-    // Per-client event channel (not shared with other clients)
-    let (client_event_tx, mut client_event_rx) =
-        tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
+    // Per-client event channel (not shared with other clients). Producers
+    // write to an unbounded inbox — their `UnboundedSender` type is fixed
+    // by helper signatures across the server module — and the pump bounds
+    // what can pile up in front of the socket writer (W-05; see
+    // CLIENT_EVENT_QUEUE_CAPACITY for the drop/coalesce/disconnect policy).
+    let (client_event_tx, client_event_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
+    let (writer_event_tx, mut writer_event_rx) =
+        tokio::sync::mpsc::channel::<ServerEvent>(CLIENT_EVENT_QUEUE_CAPACITY);
+    let _event_pump_handle = spawn_client_event_pump(
+        client_event_rx,
+        writer_event_tx,
+        client_connection_id.clone(),
+    );
 
     // Spawn event forwarder for this client only
     let writer_clone = Arc::clone(&writer);
     let client_connection_id_for_events = client_connection_id.clone();
     let client_connections_for_events = Arc::clone(&client_connections);
     let event_handle = tokio::spawn(async move {
-        while let Some(event) = client_event_rx.recv().await {
+        while let Some(event) = writer_event_rx.recv().await {
             // Token deltas and usage updates do not mutate connection presence.
             // Avoid contending on the global connection map for every token.
             if matches!(
@@ -2812,6 +3022,22 @@ pub(super) async fn handle_client(
         }
     }
 
+    // W-04: this connection is ending, so the session's engagement-scope
+    // state must not outlive it — SESSION_SCOPES otherwise keeps one entry
+    // per session for the life of the server process. Scope state is keyed
+    // by session, not connection, so mirror the successor check
+    // `cleanup_client_connection` performs: if another client is still
+    // attached to the same session, its scope stays installed.
+    let scope_has_live_successor = {
+        let connections = client_connections.read().await;
+        connections.values().any(|info| {
+            info.session_id == client_session_id && info.client_id != client_connection_id
+        })
+    };
+    if !scope_has_live_successor {
+        crate::tool::scope::clear_session_scope(&client_session_id);
+    }
+
     cleanup_client_connection(
         &sessions,
         &client_session_id,
@@ -2845,7 +3071,7 @@ async fn start_processing_message(
     state: &mut ProcessingState<'_>,
     agent: &Arc<Mutex<Agent>>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
-    processing_done_tx: &mpsc::UnboundedSender<(u64, Result<()>, Option<String>)>,
+    processing_done_tx: &mpsc::Sender<(u64, Result<()>, Option<String>)>,
     swarm: &SwarmStatusRefs<'_>,
 ) {
     let ProcessingMessage {
@@ -2940,7 +3166,10 @@ async fn start_processing_message(
         // attachments. A replacement turn can only publish after this.
         relay.send(terminal_event).await;
         drop(agent);
-        let _ = done_tx.send((id, result, completion_report));
+        // Bounded queue (W-05): the receiver is this connection's own main
+        // loop, which drains one completion per turn, so awaiting room can
+        // only block while that loop is itself busy — never indefinitely.
+        let _ = done_tx.send((id, result, completion_report)).await;
         if let Some(title_input) = auto_title_input {
             super::auto_title::spawn_background_auto_title(
                 agent_ref,

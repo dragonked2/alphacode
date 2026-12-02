@@ -21,9 +21,12 @@ export function HtmlPreview({ source, title }: { source: string; title: string }
     // this is defence in depth for a future CSP regression.
     const body = sanitizePreviewHtml(source);
 
-    // The frame has an opaque origin. Its static preview can use inline styles
-    // and embedded images, with no network requests, scripts, or navigation.
-    return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">${body}`;
+    // The frame has an opaque origin. Its static preview can show embedded
+    // `data:` images and the remote `https:` images the sanitizer
+    // deliberately preserves (the one permitted network fetch), with no
+    // scripts, no styles — the sanitizer strips `style` attributes and
+    // elements, so the CSP needs no 'unsafe-inline' — and no navigation.
+    return `<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: https:; style-src 'none'; base-uri 'none'; form-action 'none'">${body}`;
   }, [source]);
 
   return <iframe title={title} sandbox="" srcDoc={documentSource} className="min-h-80 w-full flex-1 bg-white" />;
@@ -90,7 +93,12 @@ export function WorkspaceMedia({ path, workingDir }: { path: string; workingDir:
       ) : state.mime.startsWith('video/') ? (
         <video src={state.url} aria-label={filename} controls playsInline preload="metadata" className="mx-auto max-h-[65vh] w-full" onError={() => setPlaybackError(true)} />
       ) : (
-        <iframe src={state.url} title={filename} className="min-h-[60vh] w-full flex-1 bg-white" />
+        // Media/PDF preview of a blob the app itself created. Sandboxed like
+        // the HTML preview; `allow-scripts` is the one token the built-in
+        // PDF viewers need to run at all (Chrome's viewer is script-driven),
+        // and without `allow-same-origin` the frame keeps an opaque origin,
+        // so document scripts still cannot reach the app.
+        <iframe src={state.url} title={filename} sandbox="allow-scripts" className="min-h-[60vh] w-full flex-1 bg-white" />
       )}
     </div>
   );

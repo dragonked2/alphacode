@@ -107,6 +107,12 @@ pub fn sender_matches_configured(from_value: &str, configured: &str) -> bool {
     }
 }
 
+/// Largest RFC822 body `poll_imap_once` will hand to the parser. The imap
+/// fetch API offers no size cap, so the bound is enforced on the fetched
+/// bytes (W-24).
+#[cfg(feature = "email")]
+const MAX_RFC822_BYTES: usize = 1 << 20;
+
 #[cfg(feature = "email")]
 pub fn poll_imap_once(host: &str, port: u16, user: &str, pass: &str) -> Result<Vec<ReplyAction>> {
     // Never plain TCP (review-28 #8): `ConnectionMode::AutoTls` uses
@@ -136,29 +142,58 @@ pub fn poll_imap_once(host: &str, port: u16, user: &str, pass: &str) -> Result<V
         return Ok(Vec::new());
     }
 
-    let seq_set: String = all_seqs
-        .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
+    // Fetch and process one message at a time so the Seen marking below
+    // can name exactly the messages that were actually processed or
+    // deliberately rejected (W-24). The previous batch fetch marked the
+    // whole search result seen unconditionally, which silently consumed
+    // messages whose bodies failed to parse.
     let mut actions = Vec::new();
-    let messages = session.fetch(&seq_set, "RFC822")?;
-    for message in messages.iter() {
-        if let Some(body) = message.body()
-            && let Some(parsed) = mail_parser::MessageParser::default().parse(body)
-        {
+    let mut seen_seqs: Vec<_> = Vec::new();
+    for seq in &all_seqs {
+        let messages = session.fetch(seq.to_string(), "RFC822")?;
+        for message in messages.iter() {
+            let Some(body) = message.body() else {
+                // Nothing to parse and nothing to extract; leaving it
+                // unseen would re-fetch it on every poll forever.
+                seen_seqs.push(seq.clone());
+                continue;
+            };
+            if body.len() > MAX_RFC822_BYTES {
+                // Deliberately rejected: do not feed an unbounded body to
+                // the parser. (The imap fetch itself has no size cap in
+                // this API, so the bound is enforced here, post-fetch.)
+                crate::logging::warn(&format!(
+                    "poll_imap_once: skipping oversized message seq {} ({} bytes, cap {})",
+                    seq,
+                    body.len(),
+                    MAX_RFC822_BYTES
+                ));
+                seen_seqs.push(seq.clone());
+                continue;
+            }
+            let Some(parsed) = mail_parser::MessageParser::default().parse(body) else {
+                // Parse failure: NOT marked seen, so the message is
+                // retried on the next poll instead of being silently
+                // consumed, and the failure is visible in the log.
+                crate::logging::warn(&format!(
+                    "poll_imap_once: failed to parse message seq {}; leaving it unseen for the next poll",
+                    seq
+                ));
+                continue;
+            };
+
             // Sender gate (review-28 #9): only replies From the configured
             // address may become directives or permission decisions. Any
             // other sender is skipped entirely — the message is still
-            // marked Seen below with the rest of the batch, so a forged
-            // reply cannot be replayed on a later poll either.
+            // marked Seen, so a forged reply cannot be replayed on a later
+            // poll either. That consumption is deliberate.
             let sender = parsed
                 .from()
                 .and_then(|address| address.first())
                 .and_then(|addr| addr.address.as_deref())
                 .unwrap_or("");
             if !sender_matches_configured(sender, user) {
+                seen_seqs.push(seq.clone());
                 continue;
             }
 
@@ -174,6 +209,9 @@ pub fn poll_imap_once(host: &str, port: u16, user: &str, pass: &str) -> Result<V
                 let rest = &subject[start + "[alphacode-perm:".len()..];
                 rest.split(']').next().unwrap_or("").to_string()
             } else {
+                // Matched a search but carries no cycle/request id:
+                // deliberately rejected, nothing to act on.
+                seen_seqs.push(seq.clone());
                 continue;
             };
 
@@ -189,6 +227,7 @@ pub fn poll_imap_once(host: &str, port: u16, user: &str, pass: &str) -> Result<V
             };
 
             if effective_text.trim().is_empty() {
+                seen_seqs.push(seq.clone());
                 continue;
             }
 
@@ -205,10 +244,20 @@ pub fn poll_imap_once(host: &str, port: u16, user: &str, pass: &str) -> Result<V
                     text: effective_text.trim().to_string(),
                 });
             }
+            seen_seqs.push(seq.clone());
         }
     }
 
-    session.store(&seq_set, "+FLAGS (\\Seen)")?;
+    if !seen_seqs.is_empty() {
+        seen_seqs.sort_unstable();
+        seen_seqs.dedup();
+        let seen_set: String = seen_seqs
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        session.store(&seen_set, "+FLAGS (\\Seen)")?;
+    }
     session.logout()?;
     Ok(actions)
 }
@@ -256,6 +305,27 @@ pub fn parse_permission_reply(text: &str) -> (bool, Option<String>) {
     (approved, message)
 }
 
+/// Escape a string for interpolation into HTML text or attribute values.
+///
+/// The permission email interpolates caller-supplied fields (action,
+/// description, request id) into markup; unescaped, a description like
+/// `<script>…` or `"><img …>` would inject markup into the mail the user
+/// is asked to trust with an approval click (W-10).
+fn html_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
 pub fn build_permission_email_html(
     action: &str,
     description: &str,
@@ -280,6 +350,16 @@ pub fn build_permission_email_html(
         "mailto:{}?subject={}&body={}",
         reply_to, deny_subject, deny_body
     );
+
+    // Every interpolated field is escaped (W-10): the three text fields
+    // because they are caller/model-controlled, and the hrefs because
+    // `reply_to` is interpolated raw into an attribute value (the subject
+    // and body parts are already URL-encoded).
+    let action = html_escape(action);
+    let description = html_escape(description);
+    let request_id = html_escape(request_id);
+    let approve_href = html_escape(&approve_href);
+    let deny_href = html_escape(&deny_href);
 
     format!(
         r#"<!DOCTYPE html>
@@ -650,6 +730,24 @@ mod tests {
             Some("req_123".to_string())
         );
         assert_eq!(extract_permission_id("nothing here"), None);
+    }
+
+    #[test]
+    fn test_build_permission_email_html_escapes_markup() {
+        // W-10: caller-supplied fields must not inject markup into the
+        // approval email.
+        let html = build_permission_email_html(
+            "<script>alert(1)</script>",
+            "Run <b>rm</b> & check \"quotes\"",
+            "req_1\"><img src=x onerror=alert(1)>",
+            "alphacode@example.com",
+        );
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<b>rm</b>"));
+        assert!(html.contains("Run &lt;b&gt;rm&lt;/b&gt; &amp; check &quot;quotes&quot;"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
     }
 
     #[test]

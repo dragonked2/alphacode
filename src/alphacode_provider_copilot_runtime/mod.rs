@@ -676,6 +676,10 @@ impl CopilotApiProvider {
 
         let mut stream = resp.bytes_stream();
         let mut buffer = String::new();
+        // Offset of the first unconsumed byte in `buffer`. Lines are
+        // consumed by advancing this cursor (with periodic compaction)
+        // instead of copying the remaining buffer per line (audit W-33).
+        let mut buffer_start = 0usize;
         let mut utf8 = crate::alphacode_core::util::Utf8StreamDecoder::new();
         let mut tool_calls = std::collections::BTreeMap::<u64, CopilotToolCall>::new();
         let mut stop_reason = None;
@@ -705,12 +709,24 @@ impl CopilotApiProvider {
             };
             saw_any_data = true;
 
+            // Compact once per refill, rather than once per SSE line.
+            if buffer_start > 0 && buffer_start >= buffer.len() / 2 {
+                buffer.drain(..buffer_start);
+                buffer_start = 0;
+            }
             utf8.decode_into(&chunk, &mut buffer);
 
             // Process complete SSE lines
-            while let Some(line_end) = buffer.find('\n') {
-                let line = buffer[..line_end].trim_end_matches('\r').to_string();
-                buffer = buffer[line_end + 1..].to_string();
+            while let Some(relative_end) = buffer[buffer_start..].find('\n') {
+                let line_end = buffer_start + relative_end;
+                let line = buffer[buffer_start..line_end]
+                    .trim_end_matches('\r')
+                    .to_string();
+                buffer_start = line_end + 1;
+                if buffer_start == buffer.len() {
+                    buffer.clear();
+                    buffer_start = 0;
+                }
 
                 if line.is_empty() || line.starts_with(':') {
                     continue;
@@ -794,9 +810,16 @@ impl CopilotApiProvider {
                     }
                 }
             }
+
+            // Whatever remains has no line delimiter yet: cap it so a
+            // delimiter-free trickle cannot grow the buffer without
+            // bound (audit W-01).
+            crate::alphacode_provider_core::ensure_sse_incomplete_within_cap(
+                buffer.len() - buffer_start,
+            )?;
         }
 
-        if !saw_done && (stop_reason.is_none() || !buffer.trim().is_empty()) {
+        if !saw_done && (stop_reason.is_none() || !buffer[buffer_start..].trim().is_empty()) {
             anyhow::bail!(crate::alphacode_provider_core::turn_stream::INCOMPLETE_STREAM);
         }
         if tool_calls
@@ -1123,5 +1146,191 @@ impl Provider for CopilotApiProvider {
         } else {
             vec![]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_message(role: Role, text: &str) -> ChatMessage {
+        ChatMessage {
+            role,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_is_supported_only_for_sonnet_5() {
+        assert!(copilot_model_supports_reasoning_effort("claude-sonnet-5"));
+        assert!(!copilot_model_supports_reasoning_effort(
+            "claude-sonnet-4.6"
+        ));
+        assert!(!copilot_model_supports_reasoning_effort("gpt-5.4"));
+        assert_eq!(SONNET5_EFFORTS, ["low", "medium", "high", "xhigh", "max"]);
+    }
+
+    #[test]
+    fn max_token_parameter_name_depends_on_the_model_family() {
+        // GPT-5 routes take `max_completion_tokens`; everything else
+        // takes the classic `max_tokens`.
+        let mut body = json!({});
+        CopilotApiProvider::add_max_token_parameter(&mut body, "gpt-5.4", 1024);
+        assert_eq!(body["max_completion_tokens"], json!(1024));
+        assert!(body.get("max_tokens").is_none());
+
+        let mut body = json!({});
+        CopilotApiProvider::add_max_token_parameter(&mut body, "claude-sonnet-4.6", 2048);
+        assert_eq!(body["max_tokens"], json!(2048));
+        assert!(body.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn build_messages_puts_system_first_and_maps_roles() {
+        let messages = vec![
+            text_message(Role::User, "hello"),
+            text_message(Role::Assistant, "hi there"),
+        ];
+        let built = CopilotApiProvider::build_messages("be brief", &messages);
+        assert_eq!(built.len(), 3);
+        assert_eq!(built[0]["role"], json!("system"));
+        assert_eq!(built[0]["content"], json!("be brief"));
+        assert_eq!(built[1]["role"], json!("user"));
+        assert_eq!(built[1]["content"], json!("hello"));
+        assert_eq!(built[2]["role"], json!("assistant"));
+        assert_eq!(built[2]["content"], json!("hi there"));
+
+        // An empty system prompt produces no system entry at all.
+        let built = CopilotApiProvider::build_messages("", &messages);
+        assert_eq!(built.len(), 2);
+        assert_eq!(built[0]["role"], json!("user"));
+    }
+
+    #[test]
+    fn build_messages_pairs_tool_calls_with_their_results() {
+        let assistant = ChatMessage {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "call-1".to_string(),
+                name: "read".to_string(),
+                input: json!({ "path": "src/lib.rs" }),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        };
+        let result = ChatMessage {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".to_string(),
+                content: "file body".to_string(),
+                is_error: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        };
+        let built = CopilotApiProvider::build_messages("", &[assistant, result]);
+        let assistant_entry = built
+            .iter()
+            .find(|entry| entry["role"] == json!("assistant"))
+            .expect("assistant entry");
+        assert_eq!(
+            assistant_entry["tool_calls"][0]["function"]["name"],
+            json!("read")
+        );
+        let tool_entry = built
+            .iter()
+            .find(|entry| entry["role"] == json!("tool"))
+            .expect("tool entry");
+        assert_eq!(tool_entry["tool_call_id"], json!("call-1"));
+        assert_eq!(tool_entry["content"], json!("file body"));
+    }
+
+    #[test]
+    fn build_tools_uses_the_openai_function_shape() {
+        let tools = vec![ToolDefinition {
+            name: "bash".to_string(),
+            description: "Run a command".to_string(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }];
+        let built = CopilotApiProvider::build_tools(&tools);
+        assert_eq!(built.len(), 1);
+        assert_eq!(built[0]["type"], json!("function"));
+        assert_eq!(built[0]["function"]["name"], json!("bash"));
+        assert_eq!(built[0]["function"]["description"], json!("Run a command"));
+        assert_eq!(
+            built[0]["function"]["parameters"],
+            json!({ "type": "object", "properties": {} })
+        );
+        assert!(CopilotApiProvider::build_tools(&[]).is_empty());
+    }
+
+    #[test]
+    fn user_initiated_detection_distinguishes_prompts_from_tool_results() {
+        // No messages at all, and a plain user prompt, are user-initiated.
+        assert!(CopilotApiProvider::is_user_initiated_raw(&[]));
+        assert!(CopilotApiProvider::is_user_initiated_raw(&[text_message(
+            Role::User,
+            "do the thing"
+        )]));
+        // A trailing tool result is the agent continuing, not a new prompt.
+        let tool_result = ChatMessage {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".to_string(),
+                content: "output".to_string(),
+                is_error: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        };
+        assert!(!CopilotApiProvider::is_user_initiated_raw(&[tool_result]));
+    }
+
+    #[test]
+    fn auth_error_statuses_are_401_and_403_only() {
+        assert!(CopilotApiProvider::is_auth_error(
+            reqwest::StatusCode::UNAUTHORIZED
+        ));
+        assert!(CopilotApiProvider::is_auth_error(
+            reqwest::StatusCode::FORBIDDEN
+        ));
+        assert!(!CopilotApiProvider::is_auth_error(reqwest::StatusCode::OK));
+        assert!(!CopilotApiProvider::is_auth_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+    }
+
+    #[test]
+    fn tool_call_deltas_accumulate_and_conflicts_are_rejected() {
+        let mut call = CopilotToolCall::default();
+        call.apply_delta(
+            &json!({ "id": "call-1", "function": { "name": "read", "arguments": "{\"pa" } }),
+        )
+        .expect("first delta");
+        call.apply_delta(&json!({ "function": { "arguments": "th\": \"x\"}" } }))
+            .expect("continuation delta");
+        assert_eq!(call.id, "call-1");
+        assert_eq!(call.name, "read");
+        assert_eq!(call.arguments, "{\"path\": \"x\"}");
+
+        // Reusing the index for a different id or name is a hard error.
+        let mut call = CopilotToolCall::default();
+        call.apply_delta(&json!({ "id": "call-1", "function": { "name": "read" } }))
+            .expect("first delta");
+        assert!(
+            call.apply_delta(&json!({ "id": "call-2" })).is_err(),
+            "a conflicting id must be rejected"
+        );
+        assert!(
+            call.apply_delta(&json!({ "function": { "name": "write" } }))
+                .is_err(),
+            "a conflicting name must be rejected"
+        );
     }
 }

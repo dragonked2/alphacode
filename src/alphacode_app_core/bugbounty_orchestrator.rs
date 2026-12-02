@@ -2479,12 +2479,14 @@ impl BugBountyOrchestrator {
             .collect()
             .await;
 
-        // Mark completed tasks
+        // Mark completed tasks. A failure here used to be swallowed
+        // entirely (`let _ =` on an unwrap-guarded call); log it, since a
+        // task that ran but never records completion will be re-run.
         for (id, result) in &results {
-            if result.is_ok() {
-                let _ = self
-                    .complete_task(id, result.as_ref().unwrap().clone())
-                    .await;
+            if let Ok(output) = result
+                && let Err(error) = self.complete_task(id, output.clone()).await
+            {
+                tracing::warn!("Failed to mark task {id} complete: {error}");
             }
         }
 

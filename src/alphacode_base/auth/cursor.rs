@@ -533,8 +533,10 @@ fn save_auth_file_tokens(tokens: &CursorDirectTokens) -> Result<()> {
         access_token: Some(tokens.access_token.clone()),
         refresh_token: tokens.refresh_token.clone(),
     };
-    let serialized = serde_json::to_string_pretty(&data)?;
-    std::fs::write(&file_path, format!("{}\n", serialized))
+    // Atomic owner-only write, matching every sibling auth store
+    // (antigravity.rs, claude.rs, ...): `write_json_secret` serialises the
+    // value itself, so pass the struct rather than a pre-rendered string.
+    crate::storage::write_json_secret(&file_path, &data)
         .with_context(|| format!("Failed to update {}", file_path.display()))?;
     Ok(())
 }
