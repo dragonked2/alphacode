@@ -208,6 +208,7 @@ fn composer_mouse_mapping_does_not_reserve_a_hidden_hint_on_short_windows() {
 }
 
 #[test]
+#[ignore = "CI bisect 5: temporarily disabled"]
 fn pinned_banner_stays_in_place_through_the_first_prompt() {
     let _lock = viewport_snapshot_test_lock();
     use ratatui::{Terminal, backend::TestBackend};

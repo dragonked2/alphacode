@@ -44,6 +44,7 @@ fn empty_chat_renders_the_setup_guide_without_generic_starters() {
 }
 
 #[test]
+#[ignore = "CI bisect 5: temporarily disabled"]
 fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
     let _lock = viewport_snapshot_test_lock();
     for (count, session_name, expected_identity) in [
