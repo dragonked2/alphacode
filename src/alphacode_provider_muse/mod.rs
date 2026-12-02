@@ -328,16 +328,15 @@ async fn run_realtime_turn(
             continue;
         }
         if let Some((name, _tool_type, status)) = event.tool() {
-            if status == "running" {
-                if tx
+            if status == "running"
+                && tx
                     .send(Ok(StreamEvent::StatusDetail {
                         detail: format!("Muse is running {name}"),
                     }))
                     .await
                     .is_err()
-                {
-                    break;
-                }
+            {
+                break;
             }
             continue;
         }
