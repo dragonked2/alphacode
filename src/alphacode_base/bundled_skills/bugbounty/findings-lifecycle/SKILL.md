@@ -117,8 +117,10 @@ For every finding, track:
 
 **ID:** FND-001
 **State:** candidate | observed | verified | reportable | rejected | stale
-**Severity:** Critical | High | Medium | Low | Info
-**CVSS:** 8.5 (CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:N)
+**Severity:** the assessed severity (evidence-derived — see severity-engine)
+**CVSS:** the computed score and vector, from the base metrics recorded on
+the finding (the severity engine computes CVSS v3.1 exactly; never type a
+score that was not computed from recorded metrics)
 
 ### Description
 [What is the vulnerability?]
