@@ -27,6 +27,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   `muse-spark` / `muse-wonder` / `muse-ember` families.
 - **Windows workspace folder picker.** The GUI can open the native shell folder
   dialog (STA COM) to choose a workspace root.
+- **Vulnerability intelligence and reporting review.** Severity assessment now
+  renders CVSS vectors with metric explanations and an evidence ceiling, and a
+  new `report_review` pass checks a finding report for readiness (evidence,
+  reproducibility, scope, known-issue and out-of-scope matches) before export.
 
 ### Changed
 
