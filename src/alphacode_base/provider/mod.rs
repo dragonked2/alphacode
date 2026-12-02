@@ -30,8 +30,6 @@ mod startup;
 mod state;
 mod stream_timeout;
 
-#[cfg(test)]
-use crate::alphacode_provider_core::FailoverDecision;
 use crate::auth;
 use crate::message::{Message, ToolDefinition};
 use account_failover::{
@@ -59,11 +57,14 @@ pub use crate::alphacode_provider_core::{
     summarize_model_catalog_refresh,
 };
 pub use crate::alphacode_provider_core::{
+    FailoverDecision, ProviderFailoverPrompt, classify_failover_error_message,
+    parse_failover_prompt_message,
+};
+pub use crate::alphacode_provider_core::{
     FallbackPickOptions, error_looks_like_credential_failure, model_route_provider_labels_match,
-    normalize_model_route_provider_label, pick_next_fallback_route,
+    normalize_model_route_provider_label, pick_auto_route, pick_next_fallback_route,
     pick_next_fallback_route_with_options,
 };
-pub use crate::alphacode_provider_core::{ProviderFailoverPrompt, parse_failover_prompt_message};
 pub use catalog_routes::{
     append_simplified_anthropic_model_routes, remote_current_openai_compatible_route_for_model,
     remote_model_is_server_copilot_only, remote_model_routes_fallback,

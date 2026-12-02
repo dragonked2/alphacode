@@ -327,6 +327,96 @@ fn is_inherit_sentinel(model: &str) -> bool {
     trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("coordinator")
 }
 
+/// True when a model string is the "auto" sentinel: resolve against the live
+/// route catalog (availability first, then cost) instead of naming a model.
+/// The `swarm` tool schema advertises this behaviour, so the resolver must
+/// honour it — treating `auto` as a literal model name spawns a worker on a
+/// nonexistent model (or silently degrades it onto a fallback route).
+fn is_auto_sentinel(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("auto")
+}
+
+/// Resolve an `auto` model request against the live route catalog: pick the
+/// cheapest available route (see
+/// [`crate::alphacode_provider_core::pick_auto_route`] for the ranking) and
+/// reconcile it against the coordinator exactly like an explicit request for
+/// that route, so route pinning (explicit auth-route prefixes) behaves the
+/// same whether the model was named or auto-picked. Returns the selection,
+/// the picked route's routable id, and a human-readable reason for the log.
+/// `None` when the catalog has no available route at all.
+fn auto_spawn_selection(
+    routes: &[crate::alphacode_provider_core::ModelRoute],
+    coordinator: &CoordinatorSpawnIdentity,
+) -> Option<(SwarmSpawnSelection, String, String)> {
+    let index = crate::alphacode_provider_core::pick_auto_route(routes, &HashSet::new())?;
+    let route = &routes[index];
+    let routable_id = route.routable_id();
+    let reason = match route.estimated_reference_cost_micros() {
+        Some(micros) => format!(
+            "cheapest available route: {} via {} [{}] (~${:.2}/ref-task)",
+            route.model,
+            route.provider,
+            route.api_method,
+            micros as f64 / 1_000_000.0
+        ),
+        None => format!(
+            "available route without cost metadata: {} via {} [{}]",
+            route.model, route.provider, route.api_method
+        ),
+    };
+    let selection = selection_for_concrete_model(routable_id.clone(), coordinator);
+    Some((selection, routable_id, reason))
+}
+
+/// The route catalog for spawn decisions, from the same sources
+/// `comm_list_models` reports: the coordinator agent's live catalog when its
+/// lock is free, otherwise the provider template's catalog.
+async fn spawn_route_catalog(
+    req_session_id: &str,
+    sessions: &SessionAgents,
+    provider_template: &Arc<dyn Provider>,
+) -> Vec<crate::alphacode_provider_core::ModelRoute> {
+    let agent = {
+        let agent_sessions = sessions.read().await;
+        agent_sessions.get(req_session_id).cloned()
+    };
+    match agent.as_ref().and_then(|agent| agent.try_lock().ok()) {
+        Some(agent_guard) => agent_guard.model_routes(),
+        None => provider_template.model_routes(),
+    }
+}
+
+/// Best-effort `(model, provider, api_method)` identity of a spawn selection
+/// within the catalog, for the failover picker. Matches on the routable id
+/// first, then on the bare model name. When the selection names no catalog
+/// route (e.g. an inherited coordinator model the catalog lists under a
+/// different id), the provider/method come back empty, which the picker
+/// treats as "unknown method" and handles conservatively.
+fn catalog_identity_for_selection(
+    routes: &[crate::alphacode_provider_core::ModelRoute],
+    selection: &SwarmSpawnSelection,
+) -> (String, String, String) {
+    let Some(model) = selection
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    else {
+        return (String::new(), String::new(), String::new());
+    };
+    if let Some(route) = routes
+        .iter()
+        .find(|route| route.routable_id() == model || route.model == model)
+    {
+        return (
+            route.model.clone(),
+            route.provider.clone(),
+            route.api_method.clone(),
+        );
+    }
+    (model.to_string(), String::new(), String::new())
+}
+
 /// Selection that inherits the coordinator's model, provider key, and route.
 fn inherit_coordinator_selection(coordinator: &CoordinatorSpawnIdentity) -> SwarmSpawnSelection {
     SwarmSpawnSelection {
@@ -579,6 +669,68 @@ async fn register_visible_spawned_member(
     broadcast_swarm_status(swarm_id, swarm_members, swarms_by_id).await;
 }
 
+/// Shared context for one headless-spawn attempt, so the primary spawn and
+/// every fallback attempt in the chain call `create_headless_session` with
+/// identical wiring and differ only in the route selection.
+struct HeadlessSpawnContext<'a> {
+    sessions: &'a SessionAgents,
+    global_session_id: &'a Arc<RwLock<String>>,
+    provider_template: &'a Arc<dyn Provider>,
+    cmd: &'a str,
+    swarm_members: &'a Arc<RwLock<HashMap<String, SwarmMember>>>,
+    swarms_by_id: &'a Arc<RwLock<HashMap<String, HashSet<String>>>>,
+    swarm_coordinators: &'a Arc<RwLock<HashMap<String, String>>>,
+    swarm_plans: &'a Arc<RwLock<HashMap<String, VersionedPlan>>>,
+    soft_interrupt_queues: &'a SessionInterruptQueues,
+    coordinator_is_canary: bool,
+    spawn_effort: Option<String>,
+    mcp_pool: &'a Arc<crate::mcp::SharedMcpPool>,
+    req_session_id: &'a str,
+}
+
+/// One headless-spawn attempt on `selection`'s route; returns the new
+/// session id. Extracted from `spawn_swarm_agent` so the failover chain can
+/// retry the identical spawn on alternate routes.
+async fn attempt_headless_spawn(
+    ctx: &HeadlessSpawnContext<'_>,
+    selection: &SwarmSpawnSelection,
+) -> anyhow::Result<String> {
+    let result_json = create_headless_session(
+        ctx.sessions,
+        ctx.global_session_id,
+        ctx.provider_template,
+        ctx.cmd,
+        ctx.swarm_members,
+        ctx.swarms_by_id,
+        ctx.swarm_coordinators,
+        ctx.swarm_plans,
+        ctx.soft_interrupt_queues,
+        ctx.coordinator_is_canary,
+        selection.model.clone(),
+        selection.provider_key.clone(),
+        selection.route_api_method.clone(),
+        ctx.spawn_effort.clone(),
+        Some(Arc::clone(ctx.mcp_pool)),
+        Some(ctx.req_session_id.to_string()),
+    )
+    .await?;
+    serde_json::from_str::<serde_json::Value>(&result_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("session_id")
+                .and_then(|session_id| session_id.as_str())
+                .map(|session_id| session_id.to_string())
+        })
+        .ok_or_else(|| anyhow::anyhow!("Failed to parse spawned session id"))
+}
+
+/// Maximum alternate routes the spawn failover chain tries after the primary
+/// route fails, before falling back to the coordinator's own route. Bounded
+/// so a catalog-wide outage fails the spawn promptly instead of burning one
+/// session-creation attempt per route.
+const MAX_SPAWN_FALLBACK_ALTERNATES: usize = 2;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "server-side swarm spawning needs session, swarm state, provider, and event sinks together"
@@ -616,8 +768,51 @@ pub(super) async fn spawn_swarm_agent(
     let client_terminal_env =
         client_terminal_env_for_session(req_session_id, client_connections).await;
     let agents_config = &crate::config::config().agents;
-    let configured_swarm_model = agents_config.swarm_model.clone();
+    let mut requested_model = requested_model;
+    let mut configured_swarm_model = agents_config.swarm_model.clone();
     let resolved_spawn_mode = spawn_mode.unwrap_or(agents_config.swarm_spawn_mode);
+    // `auto` resolution: the tool schema promises that `auto` selects from
+    // live availability and cost metadata, but the pure resolver below only
+    // knows concrete models and the inherit sentinels — left alone it would
+    // spawn a worker on a literal model named "auto". Resolve `auto` (whether
+    // requested per-spawn or pinned via `agents.swarm_model`) against the
+    // live catalog first and hand the resolver the picked routable id, so
+    // every downstream path (visible spawn, headless spawn, failover chain)
+    // sees a concrete route. When the catalog has no available route, fall
+    // back to coordinator inheritance rather than a literal "auto".
+    let requested_is_auto = requested_model.as_deref().is_some_and(is_auto_sentinel);
+    let configured_is_auto = !requested_is_auto
+        && requested_model
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+        && configured_swarm_model
+            .as_deref()
+            .is_some_and(is_auto_sentinel);
+    if requested_is_auto || configured_is_auto {
+        let routes = spawn_route_catalog(req_session_id, sessions, provider_template).await;
+        match auto_spawn_selection(&routes, &coordinator) {
+            Some((_selection, routable_id, reason)) => {
+                crate::logging::info(&format!(
+                    "Swarm spawn auto resolution: {reason} -> spawn model {routable_id}"
+                ));
+                if requested_is_auto {
+                    requested_model = Some(routable_id);
+                } else {
+                    configured_swarm_model = Some(routable_id);
+                }
+            }
+            None => {
+                crate::logging::warn(
+                    "Swarm spawn auto resolution: route catalog has no available route; falling back to coordinator inheritance",
+                );
+                if requested_is_auto {
+                    requested_model = Some("inherit".to_string());
+                } else {
+                    configured_swarm_model = None;
+                }
+            }
+        }
+    }
     let selection = resolve_swarm_spawn_selection(
         requested_model.clone(),
         configured_swarm_model.clone(),
@@ -688,102 +883,136 @@ pub(super) async fn spawn_swarm_agent(
             } else {
                 "create_session".to_string()
             };
-            let headless_result = create_headless_session(
+            let headless_ctx = HeadlessSpawnContext {
                 sessions,
                 global_session_id,
                 provider_template,
-                &cmd,
+                cmd: &cmd,
                 swarm_members,
                 swarms_by_id,
                 swarm_coordinators,
                 swarm_plans,
                 soft_interrupt_queues,
                 coordinator_is_canary,
-                spawn_model.clone(),
-                spawn_provider_key.clone(),
-                spawn_route_api_method.clone(),
-                spawn_effort.clone(),
-                Some(Arc::clone(mcp_pool)),
-                Some(req_session_id.to_string()),
-            )
-            .await
-            .and_then(|result_json| {
-                serde_json::from_str::<serde_json::Value>(&result_json)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .get("session_id")
-                            .and_then(|session_id| session_id.as_str())
-                            .map(|session_id| session_id.to_string())
-                    })
-                    .map(|session_id| (session_id, true))
-                    .ok_or_else(|| anyhow::anyhow!("Failed to parse spawned session id"))
-            });
-
-            // Degraded-mode fallback (audit S2): a worker model that cannot
-            // spawn on its own route (unauthenticated provider, unresolvable
-            // model id, a route quirk) used to abort the entire fan-out, so a
-            // coordinator asking for four workers could end up with zero
-            // findings and no member. When the requested worker model is not
-            // the coordinator's own, retry the spawn once on the coordinator's
-            // authenticated route and report the degraded member.
-            if headless_result.is_err()
-                && swarm_spawn_differs_from_coordinator(&selection, &coordinator)
-            {
-                crate::logging::warn(&format!(
-                    "Swarm worker spawn failed on model {:?} ({:?}); retrying on the coordinator's authenticated route",
-                    spawn_model,
-                    headless_result.as_ref().err().map(|e| format!("{e:#}"))
-                ));
-                let fallback_result = create_headless_session(
-                    sessions,
-                    global_session_id,
-                    provider_template,
-                    &cmd,
-                    swarm_members,
-                    swarms_by_id,
-                    swarm_coordinators,
-                    swarm_plans,
-                    soft_interrupt_queues,
-                    coordinator_is_canary,
-                    coordinator.model.clone(),
-                    coordinator.provider_key.clone(),
-                    coordinator.route_api_method.clone(),
-                    spawn_effort.clone(),
-                    Some(Arc::clone(mcp_pool)),
-                    Some(req_session_id.to_string()),
-                )
+                spawn_effort: spawn_effort.clone(),
+                mcp_pool,
+                req_session_id,
+            };
+            let headless_result = attempt_headless_spawn(&headless_ctx, &selection)
                 .await
-                .and_then(|result_json| {
-                    serde_json::from_str::<serde_json::Value>(&result_json)
-                        .ok()
-                        .and_then(|value| {
-                            value
-                                .get("session_id")
-                                .and_then(|session_id| session_id.as_str())
-                                .map(|session_id| session_id.to_string())
-                        })
-                        .map(|session_id| (session_id, true))
-                        .ok_or_else(|| anyhow::anyhow!("Failed to parse spawned session id"))
-                });
-                match fallback_result {
-                    Ok((session_id, true)) => {
-                        crate::logging::info(&format!(
-                            "Swarm worker spawned in degraded mode on the coordinator's model {:?} (requested {:?} could not spawn)",
-                            coordinator.model, spawn_model
+                .map(|session_id| (session_id, true));
+
+            // Degraded-mode failover chain (audit S2, extended): a worker
+            // model that cannot spawn on its own route (unauthenticated
+            // provider, unresolvable model id, a route quirk) used to abort
+            // the entire fan-out, so a coordinator asking for four workers
+            // could end up with zero findings and no member. The chain tries,
+            // in order: up to MAX_SPAWN_FALLBACK_ALTERNATES catalog alternates
+            // from the shared failover picker (same model on another auth
+            // method first, then sibling models, then other providers; a
+            // credential failure excludes every route behind the broken
+            // credential), then the coordinator's own authenticated route
+            // when the failed selection differs from it. The chain also runs
+            // when the failed selection IS the coordinator's route — that
+            // case previously had no fallback at all, so a dead inherited
+            // route guaranteed the spawn (and the swarm) died with it. Every
+            // hop is logged with its reason; if the whole chain fails, the
+            // original error is returned so the caller sees the failure of
+            // the route it actually asked for.
+            match headless_result {
+                Ok(ok) => Ok(ok),
+                Err(primary_err) => {
+                    let routes =
+                        spawn_route_catalog(req_session_id, sessions, provider_template).await;
+                    let credential_failure =
+                        crate::alphacode_provider_core::error_looks_like_credential_failure(
+                            &format!("{primary_err:#}"),
+                        );
+                    let mut current_identity = catalog_identity_for_selection(&routes, &selection);
+                    let mut recovered: Option<String> = None;
+                    for _ in 0..MAX_SPAWN_FALLBACK_ALTERNATES {
+                        let Some(index) =
+                            crate::alphacode_provider_core::pick_next_fallback_route_with_options(
+                                &routes,
+                                &current_identity.0,
+                                &current_identity.1,
+                                &current_identity.2,
+                                crate::alphacode_provider_core::FallbackPickOptions {
+                                    credential_failure,
+                                },
+                            )
+                        else {
+                            break;
+                        };
+                        let route = &routes[index];
+                        let alternate =
+                            selection_for_concrete_model(route.routable_id(), &coordinator);
+                        crate::logging::warn(&format!(
+                            "Swarm worker spawn failed on model {:?} ({:#}); failing over to {} ({} via {} [{}])",
+                            spawn_model,
+                            primary_err,
+                            route.routable_id(),
+                            route.model,
+                            route.provider,
+                            route.api_method
                         ));
-                        Ok((session_id, true))
+                        match attempt_headless_spawn(&headless_ctx, &alternate).await {
+                            Ok(session_id) => {
+                                crate::logging::info(&format!(
+                                    "Swarm worker spawned in degraded mode on {} (requested {:?} could not spawn)",
+                                    route.routable_id(),
+                                    spawn_model
+                                ));
+                                recovered = Some(session_id);
+                                break;
+                            }
+                            Err(alternate_err) => {
+                                crate::logging::warn(&format!(
+                                    "Swarm worker failover attempt on {} also failed: {:#}",
+                                    route.routable_id(),
+                                    alternate_err
+                                ));
+                                current_identity = (
+                                    route.model.clone(),
+                                    route.provider.clone(),
+                                    route.api_method.clone(),
+                                );
+                            }
+                        }
                     }
-                    Ok((session_id, false)) => {
-                        // The fallback spawn succeeded on the coordinator's
-                        // model without falling back — report it as a normal
-                        // spawn rather than a degraded one.
-                        Ok((session_id, false))
+                    if recovered.is_none()
+                        && swarm_spawn_differs_from_coordinator(&selection, &coordinator)
+                    {
+                        crate::logging::warn(&format!(
+                            "Swarm worker spawn failed on model {:?} ({:#}); retrying on the coordinator's authenticated route",
+                            spawn_model, primary_err
+                        ));
+                        match attempt_headless_spawn(
+                            &headless_ctx,
+                            &inherit_coordinator_selection(&coordinator),
+                        )
+                        .await
+                        {
+                            Ok(session_id) => {
+                                crate::logging::info(&format!(
+                                    "Swarm worker spawned in degraded mode on the coordinator's model {:?} (requested {:?} could not spawn)",
+                                    coordinator.model, spawn_model
+                                ));
+                                recovered = Some(session_id);
+                            }
+                            Err(coordinator_err) => {
+                                crate::logging::warn(&format!(
+                                    "Swarm worker spawn on the coordinator's route also failed: {:#}",
+                                    coordinator_err
+                                ));
+                            }
+                        }
                     }
-                    Err(fallback_err) => Err(headless_result.err().unwrap_or(fallback_err)),
+                    match recovered {
+                        Some(session_id) => Ok((session_id, true)),
+                        None => Err(primary_err),
+                    }
                 }
-            } else {
-                headless_result
             }
         }
     }?;
@@ -1521,4 +1750,143 @@ async fn ensure_spawn_coordinator_swarm(
     }
 
     Some(swarm_id)
+}
+
+#[cfg(test)]
+mod auto_resolution_tests {
+    use super::*;
+
+    fn route(
+        model: &str,
+        provider: &str,
+        api_method: &str,
+        available: bool,
+        cost_micros: Option<u64>,
+    ) -> crate::alphacode_provider_core::ModelRoute {
+        let cheapness =
+            cost_micros.map(
+                |micros| crate::alphacode_provider_core::RouteCheapnessEstimate {
+                    billing_kind: crate::alphacode_provider_core::RouteBillingKind::Metered,
+                    source: crate::alphacode_provider_core::RouteCostSource::PublicApiPricing,
+                    confidence: crate::alphacode_provider_core::RouteCostConfidence::High,
+                    monthly_price_micros: None,
+                    input_price_per_mtok_micros: None,
+                    output_price_per_mtok_micros: None,
+                    cache_read_price_per_mtok_micros: None,
+                    included_requests_per_month: None,
+                    reference_input_tokens: 0,
+                    reference_output_tokens: 0,
+                    estimated_reference_cost_micros: Some(micros),
+                    note: None,
+                },
+            );
+        crate::alphacode_provider_core::ModelRoute {
+            model: model.to_string(),
+            provider: provider.to_string(),
+            api_method: api_method.to_string(),
+            available,
+            detail: String::new(),
+            cheapness,
+        }
+    }
+
+    fn coordinator() -> CoordinatorSpawnIdentity {
+        CoordinatorSpawnIdentity {
+            model: Some("claude-opus-4".to_string()),
+            provider_key: Some("claude-oauth".to_string()),
+            route_api_method: Some("claude-oauth".to_string()),
+            is_canary: false,
+        }
+    }
+
+    #[test]
+    fn auto_sentinel_is_case_and_whitespace_insensitive() {
+        assert!(is_auto_sentinel("auto"));
+        assert!(is_auto_sentinel(" Auto "));
+        assert!(is_auto_sentinel("AUTO"));
+        assert!(!is_auto_sentinel("automatic"));
+        assert!(!is_auto_sentinel("inherit"));
+        assert!(!is_auto_sentinel("gpt-5"));
+    }
+
+    #[test]
+    fn auto_selection_picks_cheapest_available_route() {
+        let routes = vec![
+            route(
+                "claude-opus-4",
+                "Anthropic",
+                "claude-oauth",
+                true,
+                Some(900),
+            ),
+            route("gpt-5", "OpenAI", "openai-api", true, Some(250)),
+            route(
+                "claude-sonnet-4",
+                "Anthropic",
+                "claude-api",
+                false,
+                Some(100),
+            ),
+        ];
+        let (selection, routable_id, reason) =
+            auto_spawn_selection(&routes, &coordinator()).expect("a selection");
+        // The cheapest *available* route wins; the unavailable 100-micro
+        // route is never picked.
+        assert_eq!(routable_id, "openai-api:gpt-5");
+        assert_eq!(selection.model.as_deref(), Some("gpt-5"));
+        assert!(reason.contains("cheapest available route"), "{reason}");
+    }
+
+    #[test]
+    fn auto_selection_returns_none_without_available_routes() {
+        let routes = vec![route("gpt-5", "OpenAI", "openai-api", false, Some(100))];
+        assert!(auto_spawn_selection(&routes, &coordinator()).is_none());
+        assert!(auto_spawn_selection(&[], &coordinator()).is_none());
+    }
+
+    #[test]
+    fn auto_selection_never_yields_literal_auto_model() {
+        // Regression for the original defect: whatever the catalog holds, an
+        // `auto` request must resolve to a concrete model or to nothing
+        // (inheritance), never to a worker spawned on a model named "auto".
+        let routes = vec![route("gpt-5", "OpenAI", "openai-oauth", true, None)];
+        let (selection, routable_id, _) =
+            auto_spawn_selection(&routes, &coordinator()).expect("a selection");
+        assert_ne!(selection.model.as_deref(), Some("auto"));
+        assert_ne!(routable_id, "auto");
+    }
+
+    #[test]
+    fn catalog_identity_matches_by_routable_id_then_model() {
+        let routes = vec![
+            route("gpt-5", "OpenAI", "openai-api", true, Some(250)),
+            route(
+                "claude-sonnet-4",
+                "Anthropic",
+                "claude-api",
+                true,
+                Some(400),
+            ),
+        ];
+        let by_id = SwarmSpawnSelection {
+            model: Some("claude-api:claude-sonnet-4".to_string()),
+            provider_key: None,
+            route_api_method: None,
+        };
+        let (model, provider, method) = catalog_identity_for_selection(&routes, &by_id);
+        assert_eq!(
+            (model.as_str(), provider.as_str(), method.as_str()),
+            ("claude-sonnet-4", "Anthropic", "claude-api")
+        );
+        let unknown = SwarmSpawnSelection {
+            model: Some("not-in-catalog".to_string()),
+            provider_key: None,
+            route_api_method: None,
+        };
+        let (model, provider, method) = catalog_identity_for_selection(&routes, &unknown);
+        assert_eq!(
+            (model.as_str(), provider.as_str(), method.as_str()),
+            ("not-in-catalog", "", "")
+        );
+    }
 }

@@ -4,6 +4,37 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Swarm `auto` model selection works as advertised.** Spawning with
+  `model: "auto"` (or pinning `agents.swarm_model = "auto"`) now resolves
+  against the live route catalog — available routes only, cheapest first,
+  deterministic tie-breaks — instead of treating `auto` as a literal model
+  name. The pick and its reason are logged.
+- **Automatic mid-run failover for swarm plans.** When a `run_plan` worker
+  dies from a route problem (credential failure, rate limit, provider
+  outage, request-size rejection), the driver moves the node to a fresh
+  worker on an alternate route automatically, with per-node and per-run
+  budgets, rate-limit backoff, and a failover log in the terminal summary.
+  Task-level failures are never auto-retried.
+- **Credential-failure waves rotate routes before pausing.** The
+  credential-wave circuit breaker now pauses dispatch only when automatic
+  rotation could not place the affected nodes on any viable route.
+
+### Changed
+
+- **Spawn failover is a chain, not a single retry.** A headless spawn that
+  fails on its route now tries catalog alternates (same model on another
+  auth method, then sibling models, then other providers; credential
+  failures exclude every route behind the broken credential) before the
+  coordinator-route fallback, and the chain also covers spawns that inherit
+  the coordinator's own route.
+- **`run_plan` drivers survive server reloads.** Transport outages are
+  waited out with backoff (up to 10 minutes) and the driver resumes from
+  fresh server-side plan state; workers keep running throughout.
+
 ## [1.1.30]
 
 ### Fixed
