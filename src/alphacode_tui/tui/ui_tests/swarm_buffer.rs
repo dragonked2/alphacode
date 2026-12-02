@@ -170,6 +170,43 @@ fn right_fact_stack_uses_transcript_status_notification_and_input_rows_in_order(
 }
 
 #[test]
+fn right_fact_stack_shows_the_free_route_name_once() {
+    let _lock = viewport_snapshot_test_lock();
+    clear_flicker_frame_history_for_tests();
+    // The free route's provider label restates its tier: provider
+    // "Alphax Free", model "Free". The stack used to show both, stacked —
+    // one fact wearing two rows.
+    let mut state = fact_test_state(String::new(), false);
+    state.provider_name = Some("Alphax Free".to_string());
+    state.provider_model = Some("free".to_string());
+    state.info_widget_data.provider_name = Some("Alphax Free".to_string());
+    state.info_widget_data.model = Some("free".to_string());
+    state.info_widget_data.auth_method = info_widget::AuthMethod::Unknown;
+    state.info_widget_data.reasoning_effort = None;
+    state.info_widget_data.observed_context_tokens = None;
+    state.info_widget_data.context_limit = None;
+    let backend = TestBackend::new(120, 18);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &state))
+        .expect("fact stack frame");
+
+    let rows = buffer_rows(&terminal);
+    let free_rows: Vec<&String> = rows.iter().filter(|row| row.contains("Free")).collect();
+    assert_eq!(
+        free_rows.len(),
+        1,
+        "the free-route fact must render exactly once:\n{}",
+        rows.join("\n")
+    );
+    assert!(
+        free_rows[0].contains("Alphax Free"),
+        "the surviving row keeps the informative label:\n{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
 fn right_fact_stack_uses_neutral_gray_except_for_context_usage() {
     use unicode_width::UnicodeWidthStr;
 
