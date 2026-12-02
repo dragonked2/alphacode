@@ -1,11 +1,23 @@
 ---
 name: report
-description: Bug bounty report writing with mandatory 7-gate validation. Professional report templates, severity mapping, VRT alignment. Every report must reference which gates the finding passed. Use when writing reports or preparing submissions.
+description: Bug bounty report writing driven by a structured finding analysis and a mandatory quality review. Adaptive report structure, evidence-linked claims, evidence-derived severity. Use when writing reports or preparing submissions.
 ---
 
-# REPORT WRITING — GATE-VALIDATED REPORTS
+# REPORT WRITING — ANALYSIS FIRST, THEN PROSE
 
-Every report must reference the 7-gate validation that the finding passed.
+A report is the last step of a chain, not the first. Before any prose is
+written, the finding must exist as a structured analysis (Section 1). The
+report is then written *from* that analysis, in a structure that fits the
+finding (Section 3), and it is not ready until the quality review passes
+(Section 6). A report that skips the analysis inherits whatever the writer
+happened to be thinking about; a report written from an analysis can be
+checked against it, claim by claim.
+
+Nothing in this skill assigns severity, impact, or remediation by
+vulnerability category. Every statement in a report must trace to the
+finding's own recorded evidence. Where the evidence does not establish
+something, the report says so precisely — it never fills the gap with the
+category's usual story.
 
 ---
 
@@ -23,7 +35,7 @@ FINDING STATE: VALIDATED (passed all 7 gates)
   Gate 6 (FP): ✓ Relevant benign explanations tested; remaining uncertainty disclosed
   Gate 7 (Program): ✓ Checked against available program eligibility rules
 
-IF ANY GATE FAILED → DO NOT WRITE REPORT
+IF ANY GATE FAILED → DO NOT WRITE A SUBMISSION REPORT
 ```
 
 These gates govern submission-ready vulnerability claims. A failed or unknown
@@ -52,215 +64,235 @@ reproduction instructions in the evidence index.
 Close the assessment with completed coverage under exact tested conditions,
 failed/skipped/inconclusive work and its retry prerequisites, cleanup status and
 remaining high-value questions. Tool completion and request volume are not proof
-of exhaustive coverage. Never infer severity solely from the vulnerability label
-in a template table below; explain attacker prerequisites and demonstrated effect.
+of exhaustive coverage.
 
 ---
 
-## REPORT TEMPLATES
+## 1. THE STRUCTURED ANALYSIS (BEFORE ANY PROSE)
 
-### HackerOne Report
+For every finding, establish these points from the recorded evidence —
+not from the vulnerability's category — and keep them distinct:
 
-```markdown
-# Summary
+1. **What was discovered** — the specific behavior, stated as an observation.
+2. **Affected component and behavior** — where it happens, under what input.
+3. **Underlying weakness** — the missing or incorrect control, in the
+   technology's own terms.
+4. **Supporting evidence** — the artifacts (exchanges, outputs, captures)
+   that establish each claim, by evidence ID.
+5. **Required conditions** — authentication state, privileges, interaction,
+   configuration, timing: only the ones the evidence shows are needed.
+6. **Demonstrated capability** — what the tester actually did, end to end.
+7. **Impact, classified** — each consequence labelled as one of:
+   *demonstrated* (observed), *reasonable potential* (follows from the
+   demonstrated behavior without new assumptions), *speculative* (needs an
+   additional unproven step), or *not established*.
+8. **Limitations** — what was not tested, what could not be verified, and
+   which benign explanations remain open.
+9. **Reproducibility** — how many times, under what variation, with what
+   controls; or why reproduction is partial.
+10. **What would raise confidence** — the specific missing evidence, named
+    concretely (the severity engine computes this list for scored findings).
 
-Vulnerability type: [Vulnerability Type]
-Vulnerability severity: [Critical/High/Medium/Low/Info]
-Weakness: [CWE-XXX]
+Distinguish, in the analysis and in the report: raw observations,
+application-specific identifiers, standardized classifications (CWE,
+taxonomy categories), technical evidence, inferred behavior, and
+demonstrated impact. They are different kinds of statement and a report
+must never present one as another.
 
-# Vulnerability Detail
+The analysis is also where grouping is decided: multiple observations that
+share one demonstrated root cause are one finding; observations with
+different fixes are separate findings even when they share a category.
 
-[Detailed technical explanation]
-
-# Steps To Reproduce
-
-1. [Exact HTTP request — copy-paste ready]
-2. [Exact response showing impact]
-3. [Screenshot/video of impact]
-
-# Proof of Concept
-
-[Request/Response pairs, screenshots, code]
-
-# Impact
-
-[Business impact, affected users, data exposure]
-
-# Remediation
-
-[Specific fix recommendations]
-
-# Supported Scenario
-
-[When this vulnerability can be exploited]
-
-# Out Of Scope
-
-[Any limitations or edge cases]
-```
-
-### Bugcrowd Report (VRT-aligned)
-
-```markdown
-# Vulnerability Name
-
-**VRT Category**: [Category from VRT]
-**VRT Subcategory**: [Subcategory]
-**Severity**: [P1-P5]
-
-## Description
-[Technical description]
-
-## Impact
-[Business impact]
-
-## Steps to Reproduce
-1. [Step 1]
-2. [Step 2]
-3. [Step 3]
-
-## Proof of Concept
-[Evidence]
-
-## Remediation
-[Fix recommendation]
-```
-
-### Immunefi Report (Web3)
-
-```markdown
-# Summary
-
-Vulnerability Type: [Type]
-Affected Protocol: [Name]
-Chain(s): [Ethereum, BSC, etc.]
-Severity: [Critical/High/Medium/Low/Info]
-
-## Vulnerability Description
-[Technical details]
-
-## Impact
-[Financial impact, affected users]
-
-## Proof of Concept
-[Steps and evidence]
-
-## Remediation
-[Fix recommendations]
-```
+Recording convention the engine reads: on the finding record, prefix
+notes so the severity assessment and report can use them correctly —
+`chain:` or `hypothetical:` for plausible-but-unverified consequences,
+`mitigation:` for existing mitigations or recovery mechanisms,
+`remediation:` for the recommended fix. Unprefixed notes are treated as
+observations and are never promoted into impact, chains, or remediation.
 
 ---
 
-## SEVERITY MAPPING
+## 2. WRITING STANDARD
 
-### CVSS Scoring
+Reports are written for a knowledgeable engineering reader who was not
+present during testing. The standard:
 
-| Severity | Score | Typical Findings |
-|----------|-------|------------------|
-| Critical | 9.0-10.0 | RCE, SQLi with data exfil, Auth bypass, ATO |
-| High | 7.0-8.9 | SSRF, Stored XSS, IDOR with PII, Privilege escalation |
-| Medium | 4.0-6.9 | CSRF, Open Redirect, Limited IDOR, Race condition |
-| Low | 0.1-3.9 | Info disclosure, Limited impact findings |
-| Info | 0.0 | Best practice violations (only if chained) |
-
-### Severity Justification
-
-Pick severity from the **impact you demonstrated**, and show the reasoning so
-the owner (or triager) can disagree with evidence rather than opinion:
-
-| Demonstrated impact | Typical severity |
-|---------------------|------------------|
-| RCE, or auth bypass taking over arbitrary accounts | Critical |
-| Read/write access to other users' sensitive data, privilege escalation | High |
-| CSRF on a meaningful action, open redirect on a trusted origin, limited cross-tenant read | Medium |
-| Minor information exposure with no sensitive data | Low |
-| Hardening gaps with no demonstrated impact | Info (usually not worth a report on its own) |
-
-Two rules that keep reports honest:
-- **Do not inflate.** If you proved a read-only IDOR, it is not Critical just
-  because write access might exist. State the demonstrated severity.
-- **Do not under-report by timidity.** A proven high-impact bug reported as
-  "medium, probably" is as wrong as inflation — say what you showed.
-- **Chains are notes, not severity.** "This may compound with an XSS on the
-  same origin" belongs in an analyst note, not in the impact score.
+- Native-quality English: correct grammar, natural sentence construction,
+  no awkward machine-generated phrasing.
+- Precise technical vocabulary, used consistently — one term per concept,
+  throughout the report.
+- Logical progression: behavior → observation → weakness → consequence.
+- Concise paragraphs that each carry information. No filler, no padding,
+  no restating the same fact in summary, description, and impact.
+- Professional, neutral tone. No exaggeration, no marketing language, no
+  claims stronger than the evidence.
+- Depth follows the finding: a simple, well-evidenced issue gets a short
+  report; a complex one gets the full treatment. Length is an output of
+  the analysis, never a target.
+- Two reports about different findings should not read as the same text
+  with the names swapped. If they do, the writing is being driven by a
+  template instead of by the analyses.
 
 ---
 
-## SEVERITY FILTERING
+## 3. ADAPTIVE STRUCTURE
+
+There is no fixed section list. Build the report from the analysis,
+including what this finding needs and omitting what it does not:
+
+- **Always**: a specific title; a short summary (what, where, demonstrated
+  effect); the affected component; reproduction that a stranger can
+  follow; the evidence, linked by ID; demonstrated impact; severity with
+  its reasoning; remediation that addresses the demonstrated weakness.
+- **When the analysis supports them**: preconditions (only if non-obvious),
+  baseline/control comparisons (when the proof is differential),
+  quantification (only with measured counts and their basis stated),
+  chain notes (clearly labelled, unscored, in their own note),
+  limitations (whenever anything material is unverified — which is most
+  of the time), program-policy notes (when the program's own matrix
+  differs from the technical assessment, one factual sentence).
+- **Never**: sections present only because a template has them; generic
+  category definitions standing in for an explanation of this finding;
+  impact language copied from the category's reputation.
+
+Platform field requirements (what the submission form asks for) are a
+checklist to satisfy at submission time, not a prose structure:
+
+- **HackerOne**: summary, weakness (CWE), steps, PoC, impact, remediation,
+  severity (researcher-proposed CVSS where the program uses it).
+- **Bugcrowd**: VRT category/subcategory for classification, P-rating
+  proposed from demonstrated impact, description, steps, PoC, remediation.
+- **Immunefi**: affected protocol/chain, demonstrated financial or
+  protocol impact, PoC; theoretical impact is discounted — demonstrated
+  only.
+- **Intigriti / others**: follow the program's published fields and
+  severity policy where one exists.
+
+Classification labels (VRT, CWE) describe the finding for routing; they
+never set its severity.
+
+---
+
+## 4. SEVERITY
+
+Severity comes from the severity engine, not from this skill and not from
+the category:
+
+- The engine derives the proposed severity from the evidence tier, the
+  demonstrated impact, and — when complete base metrics were recorded —
+  the computed CVSS score. The category's typical rating is recorded as a
+  triage anchor only; it is not the score, and the assessment says when
+  the two diverge.
+- CVSS in AlphaCode is **computed** from the recorded base metrics
+  (exact CVSS v3.1 arithmetic in the severity engine) — never estimated,
+  never arithmetic done in prose. Incomplete metrics are reported as an
+  unscored vector, not rounded into a number.
+- If a program scores with CVSS v4.0, record the v4.0 metrics the same
+  way and compute with the official calculator; report the vector and
+  the score together.
+- Report demonstrated impact at its demonstrated severity. Chains are
+  analyst notes, never scored. Confidence is reported separately from
+  severity — a high-confidence Low is a Low.
+- Where the program publishes its own severity matrix, state the
+  technical assessment and, in one sentence, where it lands in the
+  program's terms. Do not argue with the matrix.
+
+### Severity filtering
 
 When the user scopes the report ("Critical only", "High and above"):
 
 1. Parse the filter at assessment start and record it in the scope
    file (see scope skill) — e.g. `Severity focus: Critical only`.
-2. Tag EVERY finding with a severity DURING testing, not at report time.
+2. Tag EVERY finding with its assessed severity DURING testing, not at
+   report time.
 3. At report time, include only matching findings. State explicitly
    what was tested but filtered out:
    `Tested: XSS, open redirect, headers (below Critical threshold — excluded).`
-4. Critical means: RCE, SQLi with data exfiltration, SSRF with
-   internal-network access, auth bypass / ATO. Never inflate a
-   Medium to fill a Critical-only report — report "no Critical
-   findings" with the no-finding checklist (see runbook 10.9) instead.
+4. Never inflate a finding to fill a filtered report — report "no
+   findings at the requested severity" with the no-finding checklist
+   (see runbook 10.9) instead.
 
 ---
 
-## EVIDENCE STANDARD
+## 5. EVIDENCE IN THE REPORT
 
 Every finding ships with request + response + status code + impact
-analysis (full templates live in the evidence-locker skill):
+analysis (full standard in the evidence-locker skill):
 
-- Auth findings: demonstrated with real authenticated requests —
-  an unauthenticated CORS/CSRF observation without authed impact
-  is not a finding.
-- RCE: full command-execution output.
-- Data exposure: the exposed data and why it is sensitive.
-- Link each finding to its evidence IDs (EVD-001…); no evidence,
-  no report.
-
----
-
-## WRITING BEST PRACTICES
-
-### Title
-- Be specific: "IDOR in /api/users/{id} allows reading any user's PII"
-- Not generic: "Security Vulnerability Found"
-
-### Summary
-- One paragraph maximum
-- What, where, impact
-- No technical jargon
-
-### Steps to Reproduce
-- Numbered list
-- Exact URLs and parameters
-- Include request/response pairs
-- Reproducible by anyone
-
-### Impact
-- Business impact, not just technical
-- Quantify if possible (users affected, data exposed)
-- Real-world scenario
-
-### Remediation
-- Specific, actionable recommendations
-- Not just "fix the vulnerability"
-- Include code examples if helpful
+- Each claim in the report names the evidence that supports it.
+  Unsupported claims are removed or moved to limitations — never left
+  standing as fact.
+- Original evidence is preserved verbatim. Redaction removes secrets and
+  real user data; it never edits the behavior the evidence demonstrates,
+  and synthetic canary values are shown, not masked — they exist to be
+  matched byte-for-byte.
+- Auth findings: demonstrated with real authenticated requests — an
+  unauthenticated observation without authed impact is not a finding.
+- Code execution: the actual command output, not a description of it.
+- Data exposure: the exposed data class and why it is sensitive, with
+  real personal data minimized.
+- Conflicting observations are reported as conflicts, with the current
+  best explanation — not silently resolved in the finding's favor.
+- Inconclusive results are labelled inconclusive, with the retry
+  condition named.
 
 ---
 
-## COMMON MISTAKES TO AVOID
+## 6. QUALITY REVIEW (MANDATORY BEFORE "READY")
 
-1. **Vague titles** — "Security Issue" vs "IDOR in /api/users/{id}"
-2. **Missing impact** — Technical details without business context
-3. **Unreproducible steps** — Steps that don't work for triagers
-4. **Sensitive data** — Including real PII in reports
-5. **Poor formatting** — Walls of text without structure
-6. **Duplicate submissions** — Not checking Hacktivity first
-7. **Out of scope** — Testing excluded assets
-8. **Theoretical impact** — "Could potentially" instead of "did"
+A report is ready when the review passes, not when its sections are
+filled. The deterministic review (`report_review` in the severity/report
+layer) checks, and the writer must resolve or explicitly accept, every
+finding it raises:
+
+- **Technical correctness** — claims match the structured analysis.
+- **Evidence completeness** — every load-bearing claim is linked to
+  evidence; missing reproduction information is named.
+- **Reproducibility** — ordered steps, prerequisites stated, expected vs
+  observed results distinguishable, conclusions traceable to steps.
+- **Severity justification** — the stated severity equals the assessed
+  severity; any divergence from the category anchor is explained by
+  evidence, not by preference.
+- **Impact accuracy** — demonstrated-impact text contains no speculative
+  language ("could", "potentially", "may allow") presented as fact;
+  potential consequences live in their own labelled place.
+- **Remediation quality** — the recommendation addresses the demonstrated
+  weakness in the affected technology; a restatement of the problem is
+  not a remediation.
+- **Internal consistency** — title, summary, impact, and severity agree;
+  no section contradicts another.
+- **English quality** — read the report once as its recipient: natural,
+  precise, no filler, no repeated facts.
+
+The review's readiness verdict measures exactly the checks above — it is
+a completeness-and-consistency verdict over the report's own evidence,
+not a prediction of program acceptance. Auto-revision is permitted for
+mechanical issues (structure, labelling, consistency) while preserving
+the original evidence and showing the user what changed; substantive
+claims are never auto-revised into existence.
 
 ---
 
-## EVIDENCE CLEANING
+## 7. COMMON MISTAKES TO AVOID
+
+1. **Vague titles** — "Security Issue" vs a title naming the behavior,
+   the component, and the demonstrated effect.
+2. **Category severity** — rating the label instead of the demonstration.
+3. **Missing impact** — technical details without demonstrated consequence.
+4. **Unreproducible steps** — steps that only work with the tester's
+   unstated state.
+5. **Sensitive data** — including real PII or live credentials.
+6. **Walls of text** — structure exists to be navigated; use it.
+7. **Duplicate submissions** — not checking the program's disclosed
+   reports and known issues first.
+8. **Out of scope** — testing or reporting excluded assets.
+9. **Theoretical impact as fact** — "could potentially" written where
+   "did" belongs, or the reverse.
+10. **Template voice** — every report sounding identical.
+
+---
+
+## 8. EVIDENCE CLEANING
 
 ```bash
 # Remove PII from screenshots
@@ -278,48 +310,25 @@ analysis (full templates live in the evidence-locker skill):
 # Use generic placeholders
 ```
 
----
-
-## SUBMISSION PLATFORMS
-
-### HackerOne
-- https://hackerone.com
-- Follow program rules strictly
-- Use their report template
-- Check Hacktivity for duplicates
-
-### Bugcrowd
-- https://bugcrowd.com
-- Align with VRT (Vulnerability Rating Taxonomy)
-- Use their severity definitions
-- Follow disclosure policy
-
-### Intigriti
-- https://intigriti.com
-- European bug bounty platform
-- Follow their submission guidelines
-- Check for duplicate reports
-
-### Immunefi
-- https://immunefi.com
-- Web3/DeFi focused
-- Follow their disclosure policy
-- Report demonstrated impact; do not inflate a theoretical drain into a Critical
+Redaction is for submission copies. The evidence locker keeps the
+original, hashed; the report notes what was redacted and why.
 
 ---
 
 ## REPORT REVIEW CHECKLIST
 
 Before submitting:
-- [ ] Title is specific and descriptive
-- [ ] Summary is clear and concise
-- [ ] Steps are reproducible
-- [ ] Evidence is clean (no PII)
-- [ ] Impact is quantified
-- [ ] Remediation is actionable
-- [ ] Formatting is consistent
-- [ ] No sensitive data exposed
+- [ ] Structured analysis exists and the report matches it
+- [ ] Title names behavior, component, and demonstrated effect
+- [ ] Summary is one short paragraph: what, where, demonstrated effect
+- [ ] Steps are reproducible by a stranger, in order
+- [ ] Every load-bearing claim links to evidence
+- [ ] Evidence is clean (no PII, no live credentials) and originals preserved
+- [ ] Impact is demonstrated impact; potential is labelled as potential
+- [ ] Severity equals the assessed severity, with its reasoning shown
+- [ ] Remediation addresses the demonstrated weakness
+- [ ] Limitations name everything material that is unverified
+- [ ] Quality review passed or its findings explicitly accepted
 - [ ] Duplicate check completed
 - [ ] Program rules followed
 - [ ] All 7 gates passed (documented in finding state)
-- [ ] Severity matches demonstrated impact

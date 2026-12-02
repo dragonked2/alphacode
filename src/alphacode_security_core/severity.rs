@@ -95,97 +95,203 @@ impl CvssInputs {
             && self.availability.is_some()
     }
 
-    /// Render the vector string, with `X` for unscored metrics.
+    /// Render the canonical vector string, with `X` for unscored
+    /// metrics. Recorded values are normalised to the single-letter
+    /// CVSS spellings, so a metric recorded as "network" renders as
+    /// `AV:N`, not `AV:network`.
     pub fn vector_string(&self) -> String {
-        let pick = |v: &Option<String>| {
-            v.as_deref()
-                .map(str::to_string)
-                .unwrap_or_else(|| "X".to_string())
-        };
         format!(
             "CVSS:3.1/AV:{}/AC:{}/PR:{}/UI:{}/S:{}/C:{}/I:{}/A:{}",
-            pick(&self.attack_vector),
-            pick(&self.attack_complexity),
-            pick(&self.privileges_required),
-            pick(&self.user_interaction),
-            pick(&self.scope),
-            pick(&self.confidentiality),
-            pick(&self.integrity),
-            pick(&self.availability),
+            metric_letter(
+                &self.attack_vector,
+                &[
+                    ("network", "N"),
+                    ("adjacent", "A"),
+                    ("local", "L"),
+                    ("physical", "P")
+                ]
+            ),
+            metric_letter(&self.attack_complexity, &[("low", "L"), ("high", "H")]),
+            metric_letter(
+                &self.privileges_required,
+                &[("none", "N"), ("low", "L"), ("high", "H")]
+            ),
+            metric_letter(&self.user_interaction, &[("none", "N"), ("required", "R")]),
+            metric_letter(&self.scope, &[("unchanged", "U"), ("changed", "C")]),
+            metric_letter(
+                &self.confidentiality,
+                &[("none", "N"), ("low", "L"), ("high", "H")]
+            ),
+            metric_letter(
+                &self.integrity,
+                &[("none", "N"), ("low", "L"), ("high", "H")]
+            ),
+            metric_letter(
+                &self.availability,
+                &[("none", "N"), ("low", "L"), ("high", "H")]
+            ),
         )
     }
 
-    /// A conservative qualitative severity derived from the *inputs*.
+    /// The exact CVSS v3.1 base score computed from the recorded
+    /// metrics, using the published formula (ISC, impact, exploitability,
+    /// and the v3.1 round-up). `None` when the inputs are incomplete or
+    /// a metric value is not a recognised CVSS spelling — an unscored
+    /// vector is reported as unscored, never estimated.
     ///
-    /// This is deliberately a simple, transparent mapping rather than a
-    /// re-implementation of the CVSS rounding formula: it reads the metrics
-    /// and says which band they suggest, and it refuses to rate above the
-    /// inputs. When inputs are incomplete it returns `None`.
-    pub fn qualitative(&self) -> Option<Severity> {
+    /// Verified against the reference vectors in the CVSS v3.1
+    /// specification examples (9.8 / 10.0 / 6.1 / 4.3 cases are pinned
+    /// in this module's tests).
+    pub fn score(&self) -> Option<f64> {
         if !self.is_complete() {
             return None;
         }
-        // Normalise case first: every comparison below is against
-        // lowercase literals, so CVSS-canonical spellings ("Network",
-        // "N", "High") used to fail every band check and fall through
-        // to a confident `Low` instead of rating — or refusing.
-        let lower = |v: &Option<String>| v.as_deref().unwrap_or("").to_lowercase();
-        let av_owned = lower(&self.attack_vector);
-        let ac_owned = lower(&self.attack_complexity);
-        let pr_owned = lower(&self.privileges_required);
-        let ui_owned = lower(&self.user_interaction);
-        let c_owned = lower(&self.confidentiality);
-        let i_owned = lower(&self.integrity);
-        let a_owned = lower(&self.availability);
-        let av = av_owned.as_str();
-        let ac = ac_owned.as_str();
-        let scope_changed =
-            matches!(self.scope.as_deref(), Some(s) if s.eq_ignore_ascii_case("changed"));
-        let pr = pr_owned.as_str();
-        let ui = ui_owned.as_str();
-        let c = c_owned.as_str();
-        let i = i_owned.as_str();
-        let a = a_owned.as_str();
-
-        let impact = [c, i, a];
-        let all_high = impact.iter().all(|&x| x == "high");
-        let any_high = impact.contains(&"high");
-
-        // Zero impact is zero impact: with C/I/A all `none`, no
-        // combination of reachability bands above Low — the network /
-        // no-privileges clause used to return High here.
-        if impact.iter().all(|&x| x == "none") {
-            return Some(Severity::Low);
-        }
-
-        // Network + no privs + no UI + any high impact => critical band.
-        // High attack complexity caps the band: a race-window or
-        // environment-dependent exploit is not critical-band reliable.
-        if av == "network" && pr == "none" && ui == "none" && all_high && ac != "high" {
-            return Some(Severity::Critical);
-        }
-        // Scope change (impact lands on a different security authority)
-        // raises a high-impact network bug into the critical conversation
-        // only with low complexity; otherwise it stays High below.
-        if scope_changed
-            && any_high
-            && av == "network"
-            && pr == "none"
-            && ui == "none"
-            && ac != "high"
+        let av = match metric_letter(
+            &self.attack_vector,
+            &[
+                ("network", "N"),
+                ("adjacent", "A"),
+                ("local", "L"),
+                ("physical", "P"),
+            ],
+        )
+        .as_str()
         {
-            return Some(Severity::Critical);
+            "N" => 0.85,
+            "A" => 0.62,
+            "L" => 0.55,
+            "P" => 0.20,
+            _ => return None,
+        };
+        let ac =
+            match metric_letter(&self.attack_complexity, &[("low", "L"), ("high", "H")]).as_str() {
+                "L" => 0.77,
+                "H" => 0.44,
+                _ => return None,
+            };
+        let scope_letter = metric_letter(&self.scope, &[("unchanged", "U"), ("changed", "C")]);
+        if scope_letter != "U" && scope_letter != "C" {
+            return None;
         }
-        if av == "network" && pr == "none" && ui == "none" && any_high {
-            return Some(Severity::High);
+        let scope_changed = scope_letter == "C";
+        let pr = match (
+            scope_changed,
+            metric_letter(
+                &self.privileges_required,
+                &[("none", "N"), ("low", "L"), ("high", "H")],
+            )
+            .as_str(),
+        ) {
+            (_, "N") => 0.85,
+            (false, "L") => 0.62,
+            (false, "H") => 0.27,
+            (true, "L") => 0.68,
+            (true, "H") => 0.50,
+            _ => return None,
+        };
+        let ui = match metric_letter(&self.user_interaction, &[("none", "N"), ("required", "R")])
+            .as_str()
+        {
+            "N" => 0.85,
+            "R" => 0.62,
+            _ => return None,
+        };
+        let impact_weight = |v: &Option<String>| -> Option<f64> {
+            match metric_letter(v, &[("none", "N"), ("low", "L"), ("high", "H")]).as_str() {
+                "N" => Some(0.0),
+                "L" => Some(0.22),
+                "H" => Some(0.56),
+                _ => None,
+            }
+        };
+        let c = impact_weight(&self.confidentiality)?;
+        let i = impact_weight(&self.integrity)?;
+        let a = impact_weight(&self.availability)?;
+
+        let isc_base = 1.0 - (1.0 - c) * (1.0 - i) * (1.0 - a);
+        let impact = if scope_changed {
+            7.52 * (isc_base - 0.029) - 3.25 * (isc_base - 0.02).powi(15)
+        } else {
+            6.42 * isc_base
+        };
+        if impact <= 0.0 {
+            return Some(0.0);
         }
-        if any_high || (av == "network" && pr == "none") {
-            return Some(Severity::High);
+        let exploitability = 8.22 * av * ac * pr * ui;
+        let raw = if scope_changed {
+            (1.08 * (impact + exploitability)).min(10.0)
+        } else {
+            (impact + exploitability).min(10.0)
+        };
+        Some(cvss_round_up(raw))
+    }
+
+    /// The severity band of the computed score, per the CVSS v3.1
+    /// rating scale. `None` when the inputs cannot be scored.
+    pub fn qualitative(&self) -> Option<Severity> {
+        self.score().map(|score| {
+            if score >= 9.0 {
+                Severity::Critical
+            } else if score >= 7.0 {
+                Severity::High
+            } else if score >= 4.0 {
+                Severity::Medium
+            } else if score > 0.0 {
+                Severity::Low
+            } else {
+                Severity::Info
+            }
+        })
+    }
+
+    /// Per-metric explanation lines for the rendered report: each
+    /// recorded metric with its value, so a reader can see exactly
+    /// which inputs produced the score. Metrics that were not recorded
+    /// are named as not assessed rather than silently absent.
+    pub fn metric_explanations(&self) -> Vec<String> {
+        let line = |label: &str, v: &Option<String>| -> String {
+            match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(value) => format!("{label}: {value}"),
+                None => format!("{label}: not assessed"),
+            }
+        };
+        vec![
+            line("Attack vector", &self.attack_vector),
+            line("Attack complexity", &self.attack_complexity),
+            line("Privileges required", &self.privileges_required),
+            line("User interaction", &self.user_interaction),
+            line("Scope", &self.scope),
+            line("Confidentiality impact", &self.confidentiality),
+            line("Integrity impact", &self.integrity),
+            line("Availability impact", &self.availability),
+        ]
+    }
+}
+
+/// Normalise a recorded metric value to its canonical CVSS letter.
+/// Accepts the long spelling ("network"), the letter ("N"), and any
+/// case; returns "X" for anything unrecognised.
+fn metric_letter(value: &Option<String>, table: &[(&str, &str)]) -> String {
+    let Some(raw) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return "X".to_string();
+    };
+    for (long, letter) in table {
+        if raw.eq_ignore_ascii_case(long) || raw.eq_ignore_ascii_case(letter) {
+            return letter.to_string();
         }
-        if pr == "low" || av == "adjacent" || any_high {
-            return Some(Severity::Medium);
-        }
-        Some(Severity::Low)
+    }
+    "X".to_string()
+}
+
+/// The CVSS v3.1 round-up: round to one decimal, always up, computed
+/// at 5-decimal precision so binary float representation cannot turn
+/// an exact band boundary into the band below it.
+fn cvss_round_up(input: f64) -> f64 {
+    let scaled = (input * 100_000.0).round() as i64;
+    if scaled % 10_000 == 0 {
+        scaled as f64 / 100_000.0
+    } else {
+        (scaled / 10_000 + 1) as f64 / 10.0
     }
 }
 
@@ -248,21 +354,52 @@ impl SeverityAssessment {
     /// Build an assessment from evidence. Fails closed in both directions:
     /// the proposed severity can never exceed the evidence ceiling, and a
     /// hypothetical impact never counts toward it.
+    ///
+    /// The proposal is **derived from the evidence** — the evidence tier
+    /// and whether a security impact was actually demonstrated — never
+    /// from the vulnerability category. The category's typical rating is
+    /// carried through as a labelled anchor for triage context (and the
+    /// rationale says when the evidence-derived rating diverges from
+    /// it), because a category is a routing label, not a measurement:
+    /// the same class with pattern-only evidence and the same class with
+    /// validated impact are different findings, and different classes
+    /// with the same demonstrated evidence are the same severity.
+    ///
+    /// Derivation, before the ceiling and CVSS intersection below:
+    /// - no demonstrated impact: Low (pattern) / Low (path traced) /
+    ///   Medium (defect reproduced or beyond — the behavior is real,
+    ///   its consequence is not yet measured);
+    /// - demonstrated impact: Low (pattern tier — the claim outruns
+    ///   the evidence and the rationale flags it) / Medium (traced or
+    ///   reproduced) / High (impact validated end to end);
+    /// - Critical additionally requires a complete CVSS whose computed
+    ///   band is Critical: the highest rating is a scored claim, and
+    ///   the score must exist.
     pub fn assess(input: &SeverityAssessmentInput) -> Self {
         let ceiling = ceiling_for_evidence(input.evidence_tier);
 
-        // Start from the category's "natural" severity if supplied, but cap it.
-        let mut proposed = input
-            .category_suggested_severity
-            .clone()
-            .unwrap_or(Severity::Info);
+        let impact_demonstrated = !input.demonstrated_impact.trim().is_empty();
+        let mut proposed = match (input.evidence_tier, impact_demonstrated) {
+            (EvidenceTier::PatternObserved, _) => Severity::Low,
+            (EvidenceTier::PathTraced, false) => Severity::Low,
+            (EvidenceTier::PathTraced, true) => Severity::Medium,
+            (EvidenceTier::Reproduced, _) => Severity::Medium,
+            (EvidenceTier::ImpactValidated, false) => Severity::Medium,
+            (EvidenceTier::ImpactValidated, true) => Severity::High,
+            (EvidenceTier::FixVerified, false) => Severity::Medium,
+            (EvidenceTier::FixVerified, true) => Severity::High,
+        };
+        // Critical is a scored claim: impact validated end to end AND a
+        // complete CVSS computation in the Critical band.
+        if input.evidence_tier >= EvidenceTier::ImpactValidated && impact_demonstrated {
+            if let Some(band) = input.cvss.as_ref().and_then(|c| c.qualitative()) {
+                if band == Severity::Critical {
+                    proposed = Severity::Critical;
+                }
+            }
+        }
         if proposed > ceiling {
             proposed = ceiling.clone();
-        }
-        // No demonstrated impact at all: cannot exceed Medium, even with a
-        // reproduced defect, because impact is what severity measures.
-        if input.demonstrated_impact.trim().is_empty() && proposed > Severity::Medium {
-            proposed = Severity::Medium;
         }
 
         // Duplicate-risk scoring (Doctrine A11): only when the caller
@@ -285,31 +422,56 @@ impl SeverityAssessment {
             _ => None,
         };
 
+        // CVSS, when fully assessed, can lower the rating further; its band
+        // is intersected with the ceiling. It can never raise a rating.
+        // Applied before the rationale is written so the rationale's
+        // numbers describe the final proposal.
+        let cvss = input.cvss.clone();
+        let cvss_band = cvss.as_ref().and_then(|c| c.qualitative());
+        if let Some(band) = &cvss_band {
+            if *band < proposed {
+                proposed = band.clone();
+            }
+        }
+
         let mut rationale = format!(
             "Evidence tier: {} (ceiling {}). {}",
             input.evidence_tier.as_str(),
             ceiling.as_str(),
             input.rationale_basis
         );
-        if input
-            .category_suggested_severity
-            .as_ref()
-            .is_some_and(|s| *s > ceiling)
-        {
-            rationale.push_str(&format!(
-                " The category-natural rating ({}) was capped by available evidence.",
-                input.category_suggested_severity.as_ref().unwrap().as_str()
-            ));
+        // The category anchor is context, not the score. Say so, and say
+        // when it disagrees with what the evidence supports — that
+        // divergence is exactly what a reviewer needs to see.
+        if let Some(anchor) = &input.category_suggested_severity {
+            if *anchor > ceiling {
+                rationale.push_str(&format!(
+                    " The category-natural rating ({}) was capped by available evidence.",
+                    anchor.as_str()
+                ));
+            } else if *anchor != proposed {
+                rationale.push_str(&format!(
+                    " The category-natural rating for this class is {}; the evidence-derived \
+                     rating is {} — severity follows the demonstrated evidence, not the \
+                     category.",
+                    anchor.as_str(),
+                    proposed.as_str()
+                ));
+            }
         }
-
-        // CVSS, when fully assessed, can lower the rating further; its band
-        // is intersected with the ceiling. It can never raise a rating.
-        let cvss = input.cvss.clone();
+        if impact_demonstrated && input.evidence_tier < EvidenceTier::Reproduced {
+            rationale.push_str(
+                " Impact text is recorded but the evidence tier is below reproduction; \
+                 the impact is treated as unverified until the defect is reproduced.",
+            );
+        }
         if let Some(inputs) = &cvss {
-            if let Some(band) = inputs.qualitative() {
-                if band < proposed {
-                    proposed = band;
-                }
+            if let Some(score) = inputs.score() {
+                rationale.push_str(&format!(
+                    " CVSS v3.1 base score {score:.1} ({}) computed from the recorded \
+                     metrics.",
+                    inputs.vector_string()
+                ));
             } else if !inputs.is_complete() {
                 // Partially assessed: keep the vector but do not let it
                 // affect the rating, and say so in the rationale.
@@ -413,8 +575,10 @@ impl ProgramPolicy {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SeverityAssessmentInput {
     pub evidence_tier: EvidenceTier,
-    /// The severity the vulnerability *category* would suggest if impact
-    /// were proven. Capped by evidence; `None` means "derive from evidence".
+    /// The severity the vulnerability *category* typically carries.
+    /// Recorded as a triage anchor only: the assessment never uses it
+    /// as the proposed severity, and the rationale names it when the
+    /// evidence-derived rating diverges from it.
     pub category_suggested_severity: Option<Severity>,
     pub underlying_defect: String,
     pub preconditions: Vec<String>,
@@ -628,8 +792,19 @@ impl FindingReport {
         }
         if let Some(cvss) = &sev.cvss {
             sev_body.push_str(&format!("- CVSS vector: `{}`\n", cvss.vector_string()));
-            if !cvss.is_complete() {
-                sev_body.push_str("- CVSS score: _not scored (incomplete inputs)_\n");
+            match cvss.score() {
+                Some(score) => {
+                    sev_body.push_str(&format!(
+                        "- CVSS v3.1 base score: {score:.1} (computed from the recorded \
+                         metrics)\n"
+                    ));
+                    for line in cvss.metric_explanations() {
+                        sev_body.push_str(&format!("  - {line}\n"));
+                    }
+                }
+                None => {
+                    sev_body.push_str("- CVSS score: _not scored (incomplete inputs)_\n");
+                }
             }
         } else {
             sev_body.push_str("- CVSS: _not assessed_\n");
@@ -647,6 +822,194 @@ impl FindingReport {
             "Scope and testing-policy considerations",
             &self.scope_considerations,
         );
+        out
+    }
+
+    /// Render the report adaptively: the structure follows the finding.
+    ///
+    /// The legacy [`Self::render`] emits the same fourteen sections for
+    /// every finding, so a simple, fully-evidenced issue arrives as a
+    /// skeleton of "_Not established._" headings and a complex one is
+    /// indistinguishable in shape. This renderer instead:
+    ///
+    /// - always carries the title, the severity rationale (the
+    ///   assessment is the report's core claim), and whatever content
+    ///   sections the record actually fills;
+    /// - orders content by what a triager needs first: summary,
+    ///   demonstrated impact, reproduction, evidence, then the rest;
+    /// - consolidates every material gap into a single
+    ///   "Not established" list that names what is missing, instead of
+    ///   scattering empty sections through the document;
+    /// - keeps unverified consequences in their own labelled place,
+    ///   never inside the demonstrated-impact section.
+    ///
+    /// A simple finding therefore renders short, and a complex one
+    /// renders complete — length is an output of the evidence, not of
+    /// the template.
+    pub fn render_adaptive(&self) -> String {
+        let sev = &self.severity_assessment;
+        let mut out = String::new();
+        out.push_str(&format!("# {}\n\n", self.title));
+
+        let mut missing: Vec<&str> = Vec::new();
+        let mut section = |out: &mut String, heading: &str, body: &str, gap_label: &'static str| {
+            if body.trim().is_empty() {
+                missing.push(gap_label);
+            } else {
+                out.push_str(&format!("## {heading}\n\n{}\n\n", body.trim()));
+            }
+        };
+
+        section(&mut out, "Summary", &self.summary, "a summary");
+        if !self.affected_component.trim().is_empty() || !self.revision.trim().is_empty() {
+            out.push_str(&format!(
+                "## Affected component and revision\n\n{}\n\nRevision: {}\n\n",
+                self.affected_component, self.revision
+            ));
+        }
+        section(
+            &mut out,
+            "Demonstrated impact",
+            &self.demonstrated_impact,
+            "demonstrated impact",
+        );
+        let repro = self
+            .reproduction_steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        section(&mut out, "Reproduction steps", &repro, "reproduction steps");
+        if !self.actual_result.trim().is_empty() || !self.expected_result.trim().is_empty() {
+            out.push_str(&format!(
+                "## Actual and expected results\n\n**Actual:** {}\n\n**Expected:** {}\n\n",
+                empty_as_not(&self.actual_result),
+                empty_as_not(&self.expected_result)
+            ));
+        } else {
+            missing.push("expected and actual results");
+        }
+        section(
+            &mut out,
+            "Evidence and logs",
+            &self.evidence_and_logs,
+            "evidence and logs",
+        );
+        section(
+            &mut out,
+            "Technical details",
+            &self.technical_details,
+            "technical details",
+        );
+        section(
+            &mut out,
+            "Exact vulnerable code path",
+            &self.vulnerable_code_path,
+            "the vulnerable code path",
+        );
+        let pre = self
+            .preconditions
+            .iter()
+            .map(|p| format!("- {p}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        section(
+            &mut out,
+            "Preconditions and attack prerequisites",
+            &pre,
+            "preconditions",
+        );
+        section(&mut out, "Remediation", &self.remediation, "remediation");
+        section(
+            &mut out,
+            "Regression-test results",
+            &self.regression_test_result,
+            "regression-test results",
+        );
+
+        // Severity rationale — always present; it is the report's core
+        // claim and its reasoning must survive every rendering.
+        let mut sev_body = format!(
+            "**Proposed severity: {}** (evidence ceiling: {})\n\n{}\n\n",
+            sev.proposed.as_str(),
+            sev.evidence_ceiling.as_str(),
+            sev.rationale
+        );
+        sev_body.push_str(&format!("- Underlying defect: {}\n", sev.underlying_defect));
+        sev_body.push_str(&format!(
+            "- Demonstrated behavior: {}\n",
+            empty_as_not(&sev.demonstrated_behavior)
+        ));
+        sev_body.push_str(&format!(
+            "- Demonstrated impact: {}\n",
+            empty_as_not(&sev.demonstrated_impact)
+        ));
+        if let Some(cvss) = &sev.cvss {
+            sev_body.push_str(&format!("- CVSS vector: `{}`\n", cvss.vector_string()));
+            match cvss.score() {
+                Some(score) => sev_body.push_str(&format!(
+                    "- CVSS v3.1 base score: {score:.1} (computed from the recorded metrics)\n"
+                )),
+                None => {
+                    sev_body.push_str("- CVSS score: _not scored (incomplete inputs)_\n");
+                }
+            }
+        } else {
+            sev_body.push_str("- CVSS: _not assessed_\n");
+        }
+        match &sev.program_policy_context {
+            Some(ctx) => sev_body.push_str(&format!("- Program policy context: {ctx}\n")),
+            None => sev_body.push_str(
+                "- Program policy context: _not established (no program policy was provided)_\n",
+            ),
+        }
+        out.push_str(&format!("## Severity rationale\n\n{sev_body}\n"));
+
+        // Unverified consequences and limitations: one labelled place,
+        // never blended into demonstrated impact.
+        if !sev.hypothetical_impacts.is_empty() || !self.limitations.is_empty() {
+            out.push_str("## Limitations and unverified assumptions\n\n");
+            for l in &self.limitations {
+                // `from_finding` historically copies hypothetical impacts
+                // into limitations; render those once, in their labelled
+                // form below, not twice.
+                if sev.hypothetical_impacts.contains(l) {
+                    continue;
+                }
+                out.push_str(&format!("- {l}\n"));
+            }
+            for h in &sev.hypothetical_impacts {
+                out.push_str(&format!("- Plausible but unverified: {h}\n"));
+            }
+            out.push('\n');
+        }
+        if !sev.evidence_needed_for_higher.is_empty() {
+            out.push_str("## Evidence needed for a higher rating\n\n");
+            for needed in &sev.evidence_needed_for_higher {
+                out.push_str(&format!("- {needed}\n"));
+            }
+            out.push('\n');
+        }
+
+        section(
+            &mut out,
+            "Scope and testing-policy considerations",
+            &self.scope_considerations,
+            "scope considerations",
+        );
+
+        if !missing.is_empty() {
+            out.push_str("## Not established\n\n");
+            out.push_str(
+                "The record does not establish the following, and this report does not \
+                 claim them:\n\n",
+            );
+            for gap in missing {
+                out.push_str(&format!("- {gap}\n"));
+            }
+            out.push('\n');
+        }
         out
     }
 
@@ -717,9 +1080,10 @@ fn empty_as_not(text: &str) -> String {
     }
 }
 
-/// Convenience: does the finding's class suggest a high "natural" severity
-/// that reviewers tend to anchor on? Used to make anchoring explicit in the
-/// rationale ("the category suggests Critical, but evidence allows High").
+/// The severity reviewers tend to anchor on for a finding's class.
+/// Used only to make anchoring explicit in the rationale ("the category
+/// suggests Critical; the evidence supports Medium") — never as the
+/// proposed severity itself.
 pub fn category_natural_severity(class: &VulnerabilityClass) -> Severity {
     match class {
         VulnerabilityClass::CommandInjection
@@ -839,14 +1203,20 @@ mod tests {
     /// called Critical — this is the exact regression from the session.
     #[test]
     fn a_reproduced_defect_without_demonstrated_impact_is_capped() {
-        // Reproduced + some impact: capped at High, never Critical.
+        // Reproduced + some impact: Medium. This expectation changed when
+        // severity became evidence-derived: the previous code proposed
+        // High here because the *category* anchor (Critical) set the
+        // proposal and the tier merely capped it. A reproduced defect
+        // with a demonstrated local consequence is Medium until the
+        // impact is validated end to end (High) or a computed CVSS says
+        // otherwise — the category no longer votes.
         let mut inp = input(EvidenceTier::Reproduced);
         inp.demonstrated_impact = "Sign() returns with the read lock held".into();
         let assessment = SeverityAssessment::assess(&inp);
         assert_eq!(
             assessment.proposed,
-            Severity::High,
-            "category Critical + reproduced defect must cap at High"
+            Severity::Medium,
+            "reproduced defect + local impact is Medium, whatever the category"
         );
         // No demonstrated impact at all => never above Medium regardless of tier.
         let mut inp = input(EvidenceTier::ImpactValidated);
@@ -1004,5 +1374,189 @@ mod tests {
             category_natural_severity(&VulnerabilityClass::OpenRedirect),
             Severity::Medium
         );
+    }
+
+    fn cvss_full(
+        av: &str,
+        ac: &str,
+        pr: &str,
+        ui: &str,
+        s: &str,
+        c: &str,
+        i: &str,
+        a: &str,
+    ) -> CvssInputs {
+        CvssInputs {
+            attack_vector: Some(av.into()),
+            attack_complexity: Some(ac.into()),
+            privileges_required: Some(pr.into()),
+            user_interaction: Some(ui.into()),
+            scope: Some(s.into()),
+            confidentiality: Some(c.into()),
+            integrity: Some(i.into()),
+            availability: Some(a.into()),
+        }
+    }
+
+    /// The computed score must reproduce the CVSS v3.1 specification's
+    /// own reference examples — this is what makes the number a
+    /// computation rather than an estimate.
+    #[test]
+    fn cvss_score_matches_specification_reference_vectors() {
+        let cases = [
+            // (vector inputs, published score)
+            (
+                cvss_full(
+                    "network",
+                    "low",
+                    "none",
+                    "none",
+                    "unchanged",
+                    "high",
+                    "high",
+                    "high",
+                ),
+                9.8,
+            ),
+            (
+                cvss_full(
+                    "network", "low", "none", "none", "changed", "high", "high", "high",
+                ),
+                10.0,
+            ),
+            (
+                cvss_full(
+                    "network", "low", "none", "required", "changed", "low", "low", "none",
+                ),
+                6.1,
+            ),
+            (
+                cvss_full(
+                    "network",
+                    "low",
+                    "low",
+                    "none",
+                    "unchanged",
+                    "low",
+                    "none",
+                    "none",
+                ),
+                4.3,
+            ),
+            (
+                cvss_full(
+                    "network",
+                    "low",
+                    "none",
+                    "none",
+                    "unchanged",
+                    "none",
+                    "none",
+                    "none",
+                ),
+                0.0,
+            ),
+        ];
+        for (inputs, expected) in cases {
+            let score = inputs.score().expect("complete inputs score");
+            assert!(
+                (score - expected).abs() < 0.051,
+                "{} scored {score}, expected {expected}",
+                inputs.vector_string()
+            );
+        }
+    }
+
+    #[test]
+    fn cvss_vector_string_is_canonical_and_incomplete_inputs_do_not_score() {
+        let inputs = cvss_full(
+            "Network",
+            "Low",
+            "None",
+            "None",
+            "Unchanged",
+            "High",
+            "High",
+            "High",
+        );
+        assert_eq!(
+            inputs.vector_string(),
+            "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+        );
+        let partial = CvssInputs {
+            attack_vector: Some("network".into()),
+            ..Default::default()
+        };
+        assert_eq!(partial.score(), None);
+        assert_eq!(partial.qualitative(), None);
+        assert!(partial.vector_string().contains("/AC:X/"));
+    }
+
+    /// The headline category-independence property: identical evidence
+    /// postures in different categories propose identical severities,
+    /// and the same category at different evidence tiers does not.
+    #[test]
+    fn severity_comes_from_evidence_not_category() {
+        let mut a = input(EvidenceTier::Reproduced);
+        a.category_suggested_severity = Some(Severity::Critical);
+        a.demonstrated_impact = "local consequence demonstrated".into();
+        let mut b = input(EvidenceTier::Reproduced);
+        b.category_suggested_severity = Some(Severity::Low);
+        b.demonstrated_impact = "local consequence demonstrated".into();
+        assert_eq!(
+            SeverityAssessment::assess(&a).proposed,
+            SeverityAssessment::assess(&b).proposed,
+            "same evidence, different category anchors must propose the same severity"
+        );
+
+        let mut weak = input(EvidenceTier::PatternObserved);
+        weak.category_suggested_severity = Some(Severity::Critical);
+        let mut strong = input(EvidenceTier::ImpactValidated);
+        strong.category_suggested_severity = Some(Severity::Critical);
+        strong.demonstrated_impact = "consequence demonstrated end to end".into();
+        assert!(
+            SeverityAssessment::assess(&weak).proposed
+                < SeverityAssessment::assess(&strong).proposed,
+            "same category, stronger evidence must rate higher"
+        );
+    }
+
+    #[test]
+    fn adaptive_render_omits_empty_sections_and_consolidates_gaps() {
+        let assessment = SeverityAssessment::assess(&input(EvidenceTier::PatternObserved));
+        let report = FindingReport {
+            title: "t".into(),
+            summary: String::new(),
+            affected_component: "c".into(),
+            revision: "r".into(),
+            technical_details: String::new(),
+            vulnerable_code_path: String::new(),
+            preconditions: vec![],
+            reproduction_steps: vec![],
+            actual_result: String::new(),
+            expected_result: String::new(),
+            evidence_and_logs: String::new(),
+            demonstrated_impact: String::new(),
+            limitations: vec![],
+            remediation: String::new(),
+            regression_test_result: String::new(),
+            severity_assessment: assessment,
+            scope_considerations: String::new(),
+        };
+        let rendered = report.render_adaptive();
+        // No empty-section skeleton...
+        assert!(
+            !rendered.contains("## Exact vulnerable code path"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("## Technical details"), "{rendered}");
+        assert!(!rendered.contains("## Reproduction steps"), "{rendered}");
+        // ...gaps are named once, in one place...
+        assert!(rendered.contains("## Not established"), "{rendered}");
+        assert!(rendered.contains("reproduction steps"), "{rendered}");
+        // ...and the severity rationale always survives.
+        assert!(rendered.contains("## Severity rationale"), "{rendered}");
+        // The legacy renderer keeps its fixed shape for compatibility.
+        assert!(report.render().contains("## Exact vulnerable code path"));
     }
 }

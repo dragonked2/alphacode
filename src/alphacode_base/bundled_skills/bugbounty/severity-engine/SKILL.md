@@ -89,6 +89,16 @@ Use a calculator for the number (`cvss` from `pipx install cvss`, or any
 verified v4.0 calculator). Never do this arithmetic in your head — and never
 let an LLM do it for you. **Compute it, then write it in.**
 
+Which arithmetic AlphaCode itself performs: the severity engine in code
+computes **CVSS v3.1 base scores exactly** (the published formula, applied
+to the base metrics recorded on the finding) and derives the band from the
+computed score. It does not yet compute v4.0. So: when a program scores in
+v3.1, record the metrics and let the engine produce the number. When a
+program scores in v4.0, use the metric guidance in this skill and an
+official v4.0 calculator, and record the v4.0 vector alongside the score.
+Either way the rule is the same — a score in a report is always a computed
+score over recorded metrics, never an estimate and never prose arithmetic.
+
 ---
 
 ## THE METRICS MOST OFTEN SCORED WRONG

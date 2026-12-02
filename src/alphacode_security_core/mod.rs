@@ -33,6 +33,7 @@ pub mod priority_score;
 pub mod probe_runtime;
 pub mod proof;
 pub mod reasoning;
+pub mod report_review;
 pub mod repro_harness;
 pub mod research_session;
 pub mod resources;
@@ -120,6 +121,10 @@ pub use priority_score::{
 pub use proof::{
     BaselineComparison, HttpExchange, ObservedDifference, ProofDefect, ProofObject, ProofStep,
     ProofVerdict, StatusClass, describe_verdict, is_sensitive_path,
+};
+pub use report_review::{
+    EvidenceSummary, FindingAnalysis, ImpactStanding, IssueSeverity, Readiness, ReportReview,
+    Reproducibility, ReviewIssue,
 };
 pub use repro_harness::{
     BlockingObservation, DEFAULT_TIMEOUT, ReproLanguage, ReproOutcome, ReproResult, ReproWorkspace,
