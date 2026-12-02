@@ -134,7 +134,7 @@ pub fn draw_right_rail_chrome(
         })
         .border_style(border_style);
     frame.render_widget(block, area);
-    let title_inset = u16::from(inner.width >= 8);
+    let title_inset = u16::from(inner.width >= 8 && title.width() < usize::from(inner.width));
     frame.render_widget(
         Paragraph::new(super::truncate_line_with_ellipsis_to_width(
             &title,
