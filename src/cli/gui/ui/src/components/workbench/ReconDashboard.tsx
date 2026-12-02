@@ -23,6 +23,27 @@ import { bridge, type DoctorReconTool } from '../../services/bridge';
 
 export type CVSSSeverity = 'Critical' | 'High' | 'Medium' | 'Info';
 
+/**
+ * The severity filter accepts single levels plus two scope-oriented presets:
+ * `serious` (those a program pays for: Critical/High) and `reportable`
+ * (Critical/High/Medium). Presets keep "only what matters" a single click when
+ * a program scopes out low-severity noise.
+ */
+export type SeverityFilter = 'all' | 'critical' | 'high' | 'medium' | 'info' | 'serious' | 'reportable';
+
+export function matchesSeverityFilter(severity: CVSSSeverity, filter: SeverityFilter): boolean {
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'serious':
+      return severity === 'Critical' || severity === 'High';
+    case 'reportable':
+      return severity === 'Critical' || severity === 'High' || severity === 'Medium';
+    default:
+      return severity.toLowerCase() === filter;
+  }
+}
+
 export interface SubdomainItem {
   id: string;
   subdomain: string;
@@ -86,7 +107,7 @@ export function ReconDashboard({
   const [isScanning, setIsScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('raw');
-  const [severityFilter, setSeverityFilter] = useState<string>('all');
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Binary availability from real `doctor` diagnostics
@@ -158,13 +179,13 @@ export function ReconDashboard({
 
   const filteredVulns = useMemo(() => {
     return vulnerabilities.filter(v => {
-      const matchSeverity = severityFilter === 'all' || v.severity.toLowerCase() === severityFilter.toLowerCase();
+      const matchesSeverity = matchesSeverityFilter(v.severity, severityFilter);
       const matchQuery =
         !searchQuery ||
         v.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
         v.endpoint.toLowerCase().includes(searchQuery.toLowerCase()) ||
         v.tool.toLowerCase().includes(searchQuery.toLowerCase());
-      return matchSeverity && matchQuery;
+      return matchesSeverity && matchQuery;
     });
   }, [vulnerabilities, severityFilter, searchQuery]);
 
@@ -624,6 +645,36 @@ export function ReconDashboard({
             <span>{counts.total}</span>
             {counts.critical > 0 && <span className="text-xs font-normal text-rose-300/80">({counts.critical} Critical)</span>}
           </div>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {([
+              ['serious', 'serious', counts.critical + counts.high, 'Critical + High', 'var(--ac-danger, #fb7185)'],
+              ['critical', 'critical', counts.critical, 'Critical', '#fb7185'],
+              ['high', 'high', counts.high, 'High', '#fb923c'],
+              ['medium', 'medium', counts.medium, 'Medium', '#facc15'],
+              ['info', 'info', counts.info, 'Info', 'var(--ac-text-dim)'],
+            ] as const)
+              .filter(([, , n]) => n > 0)
+              .map(([filter, key, n, label, color]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation();
+                    setSeverityFilter(filter);
+                    setActiveTab('vulns');
+                  }}
+                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer hover:brightness-125"
+                  style={{
+                    borderColor: 'var(--ac-border)',
+                    background: 'var(--ac-control)',
+                    color,
+                  }}
+                  title={isAr ? `تصفية حسب ${label}` : `Filter by ${label}`}
+                >
+                  {label} {n}
+                </button>
+              ))}
+          </div>
         </div>
       </div>
 
@@ -702,10 +753,12 @@ export function ReconDashboard({
             <select
               value={severityFilter}
               aria-label={isAr ? 'خطورة النتيجة' : 'Finding severity'}
-              onChange={e => setSeverityFilter(e.target.value)}
+              onChange={e => setSeverityFilter(e.target.value as SeverityFilter)}
               className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-2.5 py-1 text-xs text-[var(--ac-text)] focus:outline-none"
             >
               <option value="all">All Severities</option>
+              <option value="serious">Serious only (Critical + High)</option>
+              <option value="reportable">Reportable (Critical → Medium)</option>
               <option value="critical">Critical</option>
               <option value="high">High</option>
               <option value="medium">Medium</option>

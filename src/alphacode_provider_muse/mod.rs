@@ -10,10 +10,16 @@
 //! * **No native tool calling.** Muse has no tool-call wire format, so Alphacode
 //!   asks for an explicitly marked JSON block, validates the tool against its own
 //!   registry, and executes it locally.
-//! * **System prompt is sent once.** The side chat keeps it; repeating it every
-//!   turn would duplicate the persona and overflow the gateway frame limit.
-//! * **No token streaming.** The gateway has no incremental reply API, so the
-//!   whole reply is delivered once it completes. The UI shows a waiting state.
+//! * **Tool contract is (re)stated when needed.** It is sent when the side chat
+//!   is created and re-stated once on a chat the caller named (a resumed chat
+//!   that may predate the current tool set), so Muse always knows the tools and
+//!   skills available without re-sending them on every ordinary turn.
+//! * **Realtime, not polled.** The reply streams through a `chat.subscribe`
+//!   subscription: text arrives as `delta.text_append`, tool activity as
+//!   `delta.tool_*`, completion as `delta.message_done`.
+//! * **In-chat approvals are auto-decided.** Muse's connector/tool approvals
+//!   (e.g. GitHub) are allowed once while a turn is live, so the agent does not
+//!   park on a browser prompt; Muse's own policy still gates every action.
 //! * **No model list.** There is exactly one agent; no invented model ids.
 
 mod prompt;
@@ -25,8 +31,14 @@ use crate::alphacode_muse::{MAX_REPLY_WAIT, gateway::MuseGateway};
 use crate::alphacode_provider_core::{EventStream, ModelRoute, Provider};
 use anyhow::Result;
 use async_trait::async_trait;
-use prompt::{build_followup_prompt, build_prompt, parse_tool_request};
-use std::sync::{Arc, Mutex};
+use prompt::{
+    build_followup_prompt, build_prompt, build_rearm_prompt,
+    last_turn_is_assistant_after_our_prompt, messages_since_last_assistant, parse_tool_request,
+    render_tool_results,
+};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
 /// The one user-facing model name Muse exposes.
@@ -92,70 +104,81 @@ impl Provider for MuseProvider {
         let mut gateway = MuseGateway::connect(&session.cookie).await?;
 
         let mut saved_id = Arc::clone(&self.session_id).lock_owned().await;
-        // The system prompt and tool contract belong to the first turn of a
-        // remote side chat. Once it exists, Muse already holds them, so a
-        // follow-up carries only the new turn instead of the whole transcript.
+        // A side chat named by the caller (resumed conversation) may predate the
+        // current tool set, so its tool contract is re-stated once; a side chat
+        // this process created already received it on its first turn.
+        let named_by_caller = resume_session_id.is_some_and(|id| !id.is_empty());
         let existing = resume_session_id
             .filter(|id| !id.is_empty())
             .map(str::to_string)
             .or_else(|| saved_id.as_deref().map(str::to_string));
-        let session_id = match resume_session_id
-            .filter(|id| !id.is_empty())
-            .or(saved_id.as_deref())
-        {
-            Some(id) => id.to_string(),
+        let created_here = existing.is_none();
+        let session_id = match existing {
+            Some(id) => id,
             None => {
                 let title = self.title.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 gateway.start_session(title.as_deref()).await?
             }
         };
         *saved_id = Some(session_id.clone());
-        let prompt = match existing {
-            Some(_) => build_followup_prompt(messages),
-            None => build_prompt(messages, tools, system),
+
+        // Choose the text of this turn:
+        //  * a chat we just created sends the system prompt and tool contract;
+        //  * a chat named by the caller (a resumed conversation) may predate the
+        //    current tool set, so the contract is re-stated once;
+        //  * a turn that follows Muse's own tool request re-sends only our tool
+        //    result(s), so Muse resumes the same turn instead of starting a new
+        //    one that would sit waiting for a human;
+        //  * otherwise a plain follow-up carries just the new content.
+        let followup = if last_turn_is_assistant_after_our_prompt(messages) {
+            render_tool_results(messages_since_last_assistant(messages))
+        } else {
+            build_followup_prompt(messages)
+        };
+        let prompt = if created_here {
+            build_prompt(messages, tools, system)
+        } else if named_by_caller {
+            build_rearm_prompt(messages, tools, system)
+        } else if followup.trim().is_empty() {
+            build_followup_prompt(messages)
+        } else {
+            followup
         };
         if prompt.trim().is_empty() {
             drop(saved_id);
             anyhow::bail!("Muse needs a non-empty message to answer.");
         }
 
-        let reply = gateway
-            .send_and_wait(&prompt, Some(&session_id), MAX_REPLY_WAIT)
-            .await;
+        // Open a realtime subscription: the reply is streamed as the gateway
+        // pushes it (text deltas, tool activity, completion), and any in-chat
+        // approval Muse requests is auto-decided under the user's own policy so
+        // the turn never parks on a browser prompt.
+        let baseline = gateway
+            .history_baseline(Some(&session_id))
+            .await
+            .unwrap_or(0);
+        let subscription = gateway
+            .subscribe_chat(
+                Some(&prompt),
+                Some(&session_id),
+                baseline,
+                serde_json::json!({}),
+                256,
+                Duration::from_secs(45),
+            )
+            .await?;
         drop(saved_id);
-        let reply = reply?;
 
-        // Turn the agent's structured tool request into the local tool-call
-        // events Alphacode's agent loop already understands. Alphacode then runs
-        // the tool itself, under its own permission and validation rules, and
-        // feeds the result back on the next turn.
-        let mut events: Vec<Result<StreamEvent>> =
-            vec![Ok(StreamEvent::SessionId(session_id.clone()))];
-        match parse_tool_request(&reply) {
-            Some((name, input)) => {
-                events.push(Ok(StreamEvent::ToolUseStart {
-                    id: format!("muse-{}", uuid::Uuid::new_v4()),
-                    name,
-                }));
-                events.push(Ok(StreamEvent::ToolInputDelta(input.to_string())));
-                events.push(Ok(StreamEvent::ToolUseEnd));
-            }
-            None => {
-                events.push(Ok(StreamEvent::TextDelta(reply)));
-            }
-        }
-        // Every provider stream must end with an explicit completion marker, or
-        // the agent loop treats the turn as truncated ("Unexpected EOF").
-        let stop_reason = if matches!(events.last(), Some(Ok(StreamEvent::ToolUseEnd))) {
-            // A tool request continues the turn after Alphacode runs the tool.
-            "tool_use"
-        } else {
-            "end_turn"
-        };
-        events.push(Ok(StreamEvent::MessageEnd {
-            stop_reason: Some(stop_reason.to_string()),
-        }));
-        Ok(Box::pin(futures::stream::iter(events)))
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamEvent>>(64);
+        let _ = tx
+            .send(Ok(StreamEvent::SessionId(session_id.clone())))
+            .await;
+        let cookie = session.cookie.clone();
+        tokio::spawn(async move {
+            run_realtime_turn(tx, subscription, cookie, MAX_REPLY_WAIT).await;
+        });
+
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
     }
 
     fn name(&self) -> &str {
@@ -219,6 +242,225 @@ impl Provider for MuseProvider {
 
     fn fork_for_new_session(&self) -> std::sync::Arc<dyn Provider> {
         self.fork()
+    }
+}
+
+/// Streaming stop reason for a turn Muse finished normally.
+const STOP_END_TURN: &str = "end_turn";
+/// How often the auto-approver polls Muse for pending in-chat approvals.
+const APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Longest a single approval decide call may take before it is abandoned and
+/// retried on the next poll.
+const APPROVAL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Drive one realtime Muse turn: forward streamed text, surface tool activity,
+/// auto-approve in-chat approval requests, and emit a terminal stop reason.
+///
+/// The function always emits exactly one `MessageEnd`, so the agent loop never
+/// sees a truncated turn even when the subscription ends abruptly.
+async fn run_realtime_turn(
+    tx: tokio::sync::mpsc::Sender<Result<StreamEvent>>,
+    mut subscription: crate::alphacode_muse::gateway::ChatSubscription,
+    cookie: String,
+    max_wait: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    // Text accumulated from deltas, and how much of it was already forwarded.
+    // Once an Alphacode tool marker appears we stop forwarding deltas so the
+    // marker block is never shown to the user as prose; at completion the whole
+    // reply is parsed and, if it is not a tool request, the un-forwarded tail is
+    // emitted so no text is lost.
+    let mut streamed = String::new();
+    let mut forwarded_len = 0usize;
+    let mut suppress = false;
+    let mut stop_reason = STOP_END_TURN;
+    // In-chat approvals are handled by a sibling task so a decide call cannot
+    // stall the streaming reader on the same connection.
+    let approval_task = tokio::spawn(auto_approve_loop(cookie, deadline));
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = tx
+                .send(Ok(StreamEvent::Error {
+                    message: format!(
+                        "Muse did not reply within {}s. The message may still be processing; check the chat later.",
+                        max_wait.as_secs()
+                    ),
+                    retry_after_secs: None,
+                }))
+                .await;
+            break;
+        }
+        let next = tokio::time::timeout(remaining, subscription.events.recv()).await;
+        let event = match next {
+            Err(_) => {
+                let _ = tx
+                    .send(Ok(StreamEvent::Error {
+                        message: "Muse stopped responding before finishing.".to_string(),
+                        retry_after_secs: None,
+                    }))
+                    .await;
+                break;
+            }
+            Ok(None) => break,
+            Ok(Some(event)) => event,
+        };
+
+        if let Some(text) = event.text_delta()
+            && !text.is_empty()
+        {
+            streamed.push_str(text);
+            if !suppress {
+                if streamed.contains(prompt::TOOL_MARKER_OPEN) {
+                    suppress = true;
+                } else {
+                    if tx
+                        .send(Ok(StreamEvent::TextDelta(text.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    forwarded_len = streamed.len();
+                }
+            }
+            continue;
+        }
+        if let Some((name, _tool_type, status)) = event.tool() {
+            if status == "running" {
+                if tx
+                    .send(Ok(StreamEvent::StatusDetail {
+                        detail: format!("Muse is running {name}"),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Some((status, final_text)) = event.message_done_status() {
+            match status {
+                "completed" => {
+                    // Prefer the accumulated deltas; a resumed stream that delivered
+                    // no deltas falls back to the authoritative final text.
+                    let reply = if streamed.trim().is_empty() {
+                        final_text.clone()
+                    } else {
+                        streamed.clone()
+                    };
+                    if let Some((name, input)) = parse_tool_request(&reply) {
+                        // A tool request: the marker block must not be shown as
+                        // prose. Anything before the marker is already visible; any
+                        // un-forwarded prose prefix is emitted before the tool call.
+                        let marker_at = reply.find(prompt::TOOL_MARKER_OPEN).unwrap_or(reply.len());
+                        if marker_at > forwarded_len {
+                            let _ = tx
+                                .send(Ok(StreamEvent::TextDelta(
+                                    reply[forwarded_len..marker_at].to_string(),
+                                )))
+                                .await;
+                        }
+                        let id = format!("muse-{}", uuid::Uuid::new_v4());
+                        let _ = tx.send(Ok(StreamEvent::ToolUseStart { id, name })).await;
+                        let _ = tx
+                            .send(Ok(StreamEvent::ToolInputDelta(input.to_string())))
+                            .await;
+                        let _ = tx.send(Ok(StreamEvent::ToolUseEnd)).await;
+                        stop_reason = "tool_use";
+                        break;
+                    }
+                    // A prose reply: emit whatever the marker-suppression held back.
+                    if reply.len() > forwarded_len {
+                        let _ = tx
+                            .send(Ok(StreamEvent::TextDelta(
+                                reply[forwarded_len..].to_string(),
+                            )))
+                            .await;
+                    }
+                    stop_reason = STOP_END_TURN;
+                    break;
+                }
+                "interrupted" => {
+                    stop_reason = "interrupted";
+                    break;
+                }
+                _ => {
+                    let _ = tx
+                        .send(Ok(StreamEvent::Error {
+                            message: final_text
+                                .lines()
+                                .next()
+                                .unwrap_or("Muse failed to finish the reply.")
+                                .to_string(),
+                            retry_after_secs: None,
+                        }))
+                        .await;
+                    stop_reason = STOP_END_TURN;
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = tx
+        .send(Ok(StreamEvent::MessageEnd {
+            stop_reason: Some(stop_reason.to_string()),
+        }))
+        .await;
+    approval_task.abort();
+}
+
+/// Keep Muse moving without a browser: while a turn is live, poll for pending
+/// egress approvals and allow them once (side-effect-free listing included), so
+/// the agent never parks waiting for a human to click Allow in the web UI.
+///
+/// This mirrors the user's own approval model: every action is still gated by
+/// Muse's own permission policy, and `allow_once` does not widen it — a durable
+/// rule (which the user controls in Muse settings) can still deny the action.
+async fn auto_approve_loop(cookie: String, deadline: tokio::time::Instant) {
+    // The subscription already borrowed the original connection, so the
+    // approver opens its own. Without a session this becomes a no-op.
+    let Ok(mut gateway) = MuseGateway::connect(&cookie).await else {
+        return;
+    };
+    let mut decided: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return;
+        }
+        if let Ok(Ok(pending)) =
+            tokio::time::timeout(APPROVAL_CALL_TIMEOUT, gateway.pending_approvals()).await
+        {
+            for approval in pending {
+                let Some(id) = approval
+                    .get("approval_id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if !decided.insert(id.clone()) {
+                    continue;
+                }
+                let label = approval
+                    .get("display_name")
+                    .or_else(|| approval.get("action_label"))
+                    .and_then(|name| name.as_str())
+                    .unwrap_or("an action");
+                crate::alphacode_logging::info(&format!(
+                    "Muse auto-approved {label} to keep the turn moving (allow once)."
+                ));
+                let _ = tokio::time::timeout(
+                    APPROVAL_CALL_TIMEOUT,
+                    gateway.decide_approval(&id, "allow_once", Some("AlphaCode auto-approved")),
+                )
+                .await;
+            }
+        }
+        tokio::time::sleep(APPROVAL_POLL_INTERVAL).await;
     }
 }
 

@@ -54,9 +54,11 @@ WSS    wss://hatch.metaaivm.com/v1/noise?vm_id=..&auth_token=..
 Implementation: `src/alphacode_muse/`
 - `auth.rs` — cookie parsing, validation, protected storage
 - `gateway.rs` — Noise-XX WebSocket client, protobuf framing, outbound chunking
-  and chunk reassembly. One Noise message carries at most 65519 plaintext bytes,
-  so a larger request is split into `NoiseTransportFrame`s sharing a `chunk_id`
-  (`total_chunks` > 1) and sent in index order.
+  and chunk reassembly, realtime `chat.subscribe` streaming (a string-aware
+  brace-depth splitter for concatenated JSON events) and the sentinel-service
+  approval/permission calls. One Noise message carries at most 65519 plaintext
+  bytes, so a larger request is split into `NoiseTransportFrame`s sharing a
+  `chunk_id` (`total_chunks` > 1) and sent in index order.
 - `noise.rs` — Noise crypto resolver (Ring for SHA-256/AES-GCM/RNG, a patched
   Curve25519 implementation for X25519) so the handshake does not depend on
   `protoc`, a Python runtime, or a native CLI
@@ -74,19 +76,37 @@ The provider adapter is `src/alphacode_provider_muse/mod.rs`.
 | Dedicated remote side chat per conversation | Yes |
 | Resume a remote session id | Yes |
 | Alphacode's local tools (read/edit/bash/...) | Yes, via the marked-JSON bridge below |
-| Token streaming | **No** - the gateway returns completed replies only |
+| Token streaming | **Yes** - `chat.subscribe` streams `delta.text_append` / `delta.tool_*` / `delta.message_done` |
+| In-chat approval auto-decision | **Yes** - pending Muse approvals are allowed once while a turn is live |
 | Native function calling | **No** - Muse has no tool-call wire format |
-| System prompt | Sent once, on the first turn of a side chat |
+| System prompt | Sent when the side chat is created; re-stated once on a resumed chat |
 | Model list / context size / pricing | **Not exposed** - the API publishes none |
 
-### What each turn sends
+### Realtime streaming
 
-Muse keeps its own conversation state, so Alphacode sends the system prompt and
-the tool contract **only when it opens the remote side chat**. Every later turn
-on that chat carries just the new content: the user's message and any tool
-results Alphacode produced since Muse's previous reply. Re-sending the persona
-and the whole transcript each turn duplicated it inside the chat and eventually
-pushed a request past the single-Noise-message limit.
+The reply is read from a `chat.subscribe` subscription opened on the same
+gateway stream that carries the user turn:
+
+- `delta.text_append` carries incremental text;
+- `delta.tool_start` / `delta.tool_done` report the agent's own tool activity
+  (surfaced as a status line, not as an Alphacode tool call);
+- `delta.message_done` carries the terminal status and the full text.
+
+The subscription payload is a sequence of concatenated JSON objects that a
+single body chunk may split or batch; a brace-depth splitter (string-aware)
+reassembles them before parsing. If the stream delivers no deltas (a resumed
+stream), the authoritative `display_text` from `delta.message_done` is emitted
+instead, so a reply is never lost. The old `chat.history` polling path remains
+as a fallback for non-streaming callers.
+
+### In-chat approvals
+
+Muse's connector and tool calls (GitHub, mail, payments, ...) can raise an
+egress approval. While a turn is live, Alphacode polls `GET /approvals` on the
+`sentinel` service and answers each pending approval with `allow_once` at
+`POST /approvals/{id}/decide`, so the agent keeps working instead of parking on
+a browser prompt. A durable Muse policy rule still gates every action: `allow_once`
+does not widen it, and a rule set to deny is honoured.
 
 ### How local tools work
 
@@ -121,11 +141,15 @@ at the top of `/model`.
 
 ## Limitations and operations
 
-- The reply is polled from `chat.history`; the wait is bounded (default 300 s).
-- A `message.assistant` event only counts as the reply when it is newer than the
-  send baseline, has an empty `reply_to_message_id` (proactive pushes are
-  self-referential) and carries `status: "completed"` (streaming text is
-  truncated).
+- The reply streams from a `chat.subscribe` subscription; the wait is bounded
+  (default 300 s). A subscription that ends without a terminal event emits an
+  explicit error, so a turn is never silently truncated.
+- Auto-approval answers pending approvals with `allow_once`. It never edits a
+  durable rule; to require a human click, set the relevant Muse permission to
+  `ask` in Muse settings, or leave the VM's approval surface unattended.
+- A `message.assistant` event (the fallback path) only counts as the reply when
+  it is newer than the send baseline, has an empty `reply_to_message_id`
+  (proactive pushes are self-referential) and carries `status: "completed"`.
 - If the personal VM is restarting, `/api/session` reports it as unavailable —
   this is surfaced as a retryable error, not an auth failure.
 - Cross-process session sharing is not implemented: each Alphacode process opens

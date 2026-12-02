@@ -36,6 +36,10 @@ use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 const SERVICE_DAEMON: i32 = 0;
+/// `hatch.noise.ServiceType` for the sentinel service. Approval and
+/// permission calls (`/approvals`, `/permissions`, ...) are routed to
+/// sentinel, not daemon; sending them to daemon returns "not found".
+const SERVICE_SENTINEL: i32 = 1;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounds for multi-frame response reassembly. `total_chunks` and
@@ -204,14 +208,19 @@ impl MuseGateway {
         Ok(out)
     }
 
-    async fn send_envelope(&mut self, stream_id: i64, request: ApplicationRequest) -> Result<()> {
+    async fn send_envelope_service(
+        &mut self,
+        stream_id: i64,
+        service: i32,
+        request: ApplicationRequest,
+    ) -> Result<()> {
         let frame = ServiceFrame {
             stream_id,
             request: Some(request),
             ..Default::default()
         };
         let inner = ServiceRequest {
-            service: SERVICE_DAEMON,
+            service,
             payload: frame.encode_to_vec(),
         };
         // A long prompt or tool result can exceed one Noise message. The
@@ -238,18 +247,31 @@ impl MuseGateway {
         Ok(())
     }
 
-    /// Read one whole `ServiceFrame`, joining multi-frame replies.
+    /// Read one whole `ServiceFrame`, joining multi-frame replies. A read
+    /// that reaches `deadline` is an error, which is what unary callers want.
     async fn read_frame(&mut self, deadline: Instant) -> Result<ServiceFrame> {
+        match self.try_read_frame(deadline).await? {
+            Some(frame) => Ok(frame),
+            None => anyhow::bail!("Muse gateway response timed out"),
+        }
+    }
+
+    /// Like [`Self::read_frame`] but returns `Ok(None)` when `deadline`
+    /// elapses instead of erroring, so a subscription reader can keep
+    /// waiting until its own overall bound.
+    async fn try_read_frame(&mut self, deadline: Instant) -> Result<Option<ServiceFrame>> {
         loop {
             let now = Instant::now();
             if now >= deadline {
-                anyhow::bail!("Muse gateway response timed out");
+                return Ok(None);
             }
             let remaining = deadline - now;
-            let message = tokio::time::timeout(remaining, self.ws.next())
-                .await
-                .context("Muse gateway response timed out")?
-                .context("Muse gateway connection closed")??;
+            let message = match tokio::time::timeout(remaining, self.ws.next()).await {
+                Err(_) => return Ok(None),
+                Ok(message) => message
+                    .context("Muse gateway connection closed")?
+                    .context("Muse gateway connection closed")?,
+            };
             let data = match message {
                 WsMessage::Binary(data) => data,
                 WsMessage::Ping(payload) => {
@@ -307,7 +329,7 @@ impl MuseGateway {
                 .context("Malformed gateway service response")?;
             let frame = ServiceFrame::decode(&response.payload[..])
                 .context("Malformed gateway service frame")?;
-            return Ok(frame);
+            return Ok(Some(frame));
         }
     }
 
@@ -316,6 +338,7 @@ impl MuseGateway {
     /// Perform one unary request and return the joined response body.
     async fn exchange(
         &mut self,
+        service: i32,
         verb: &str,
         path: &str,
         body: Option<&serde_json::Value>,
@@ -345,7 +368,8 @@ impl MuseGateway {
             body: raw,
             end_body: true,
         };
-        self.send_envelope(stream_id, request).await?;
+        self.send_envelope_service(stream_id, service, request)
+            .await?;
 
         let deadline = Instant::now() + timeout;
         let mut collected: Vec<u8> = Vec::new();
@@ -419,7 +443,21 @@ impl MuseGateway {
         body: Option<&serde_json::Value>,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
-        let raw = self.exchange(verb, path, body, timeout).await?;
+        self.call_json_on(SERVICE_DAEMON, verb, path, body, timeout)
+            .await
+    }
+
+    /// Unary request against an explicit gateway service (`daemon` or
+    /// `sentinel`). Approval and permission routes live on sentinel.
+    pub async fn call_json_on(
+        &mut self,
+        service: i32,
+        verb: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let raw = self.exchange(service, verb, path, body, timeout).await?;
         if raw.is_empty() {
             return Ok(serde_json::Value::Null);
         }
@@ -488,6 +526,19 @@ impl MuseGateway {
         Ok(session_id)
     }
 
+    /// Current highest chat-event sequence for a side chat (0 when empty).
+    /// Used as the "only events newer than this are new" baseline when opening
+    /// a realtime subscription.
+    pub async fn history_baseline(&mut self, session_id: Option<&str>) -> Result<i64> {
+        Ok(self
+            .history(session_id, 1)
+            .await?
+            .iter()
+            .filter_map(|event| event.get("seq").and_then(|seq| seq.as_i64()))
+            .max()
+            .unwrap_or(0))
+    }
+
     /// Send a message and wait for the assistant reply text.
     ///
     /// `node_id` identifies this install to the gateway; a random one per
@@ -498,13 +549,7 @@ impl MuseGateway {
         session_id: Option<&str>,
         max_wait: Duration,
     ) -> Result<String> {
-        let baseline = self
-            .history(session_id, 1)
-            .await?
-            .iter()
-            .filter_map(|event| event.get("seq").and_then(|seq| seq.as_i64()))
-            .max()
-            .unwrap_or(0);
+        let baseline = self.history_baseline(session_id).await?;
 
         let mut params = serde_json::json!({
             "items": [{ "type": "text", "text": text }],
@@ -515,8 +560,14 @@ impl MuseGateway {
             params["session_id"] = serde_json::Value::String(session_id.to_string());
         }
         // chat.stream opens the send; the reply itself is read from history.
-        self.exchange("POST", "/chat/stream", Some(&params), DEFAULT_TIMEOUT)
-            .await?;
+        self.exchange(
+            SERVICE_DAEMON,
+            "POST",
+            "/chat/stream",
+            Some(&params),
+            DEFAULT_TIMEOUT,
+        )
+        .await?;
 
         let deadline = Instant::now() + max_wait;
         let poll = Duration::from_secs(2);
@@ -548,6 +599,331 @@ impl MuseGateway {
     pub fn close(self) {
         // Dropping the WebSocket closes it; kept explicit for call-site clarity.
     }
+}
+
+/// A live chat subscription returned by [`MuseGateway::subscribe_chat`].
+pub struct ChatSubscription {
+    /// Server-pushed events, in order, until the subscription ends or the
+    /// gateway disconnects.
+    pub events: tokio::sync::mpsc::Receiver<MuseEvent>,
+    /// The gateway stream id the subscription runs on.
+    pub stream_id: i64,
+}
+
+impl MuseGateway {
+    /// **Realtime** chat: open a `chat.subscribe` stream, send the user turn
+    /// through the same subscription, and return the streamed events.
+    ///
+    /// Unlike [`Self::send_and_wait`] (which polls `chat.history` every two
+    /// seconds and only returns once the reply is `completed`), this delivers
+    /// `delta.text_append` / `delta.tool_start` / `delta.message_done` as the
+    /// gateway pushes them, so a caller can render the reply as it is written.
+    ///
+    /// The gateway keeps the connection alive with a periodic keepalive;
+    /// `idle_timeout` bounds how long the reader waits between events before
+    /// giving up, and the reader exits with `Ok(())` when the subscription
+    /// ends cleanly.
+    pub async fn subscribe_chat(
+        mut self,
+        text: Option<&str>,
+        session_id: Option<&str>,
+        after_seq: i64,
+        capabilities: serde_json::Value,
+        buffer: usize,
+        idle_timeout: Duration,
+    ) -> Result<ChatSubscription> {
+        let stream_id = self.next_stream;
+        self.next_stream += 1;
+
+        let mut body = serde_json::json!({
+            "after_stream_seq": after_seq,
+            "after_chat_event_seq": after_seq,
+            "capabilities": capabilities,
+        });
+        if let Some(session_id) = session_id {
+            body["session_id"] = serde_json::Value::String(session_id.to_string());
+        }
+        if let Some(text) = text {
+            body["items"] = serde_json::json!([{ "type": "text", "text": text }]);
+            body["node_id"] = serde_json::Value::String(uuid::Uuid::new_v4().to_string());
+        }
+
+        let raw = serde_json::to_vec(&body)?;
+        let request = ApplicationRequest {
+            verb: "POST".to_string(),
+            path: "/chat/subscribe".to_string(),
+            headers: vec![
+                Header {
+                    key: "x-request-id".to_string(),
+                    value: uuid::Uuid::new_v4().to_string(),
+                },
+                Header {
+                    key: "content-type".to_string(),
+                    value: "application/json".to_string(),
+                },
+            ],
+            body: raw,
+            end_body: true,
+        };
+        self.send_envelope_service(stream_id, SERVICE_DAEMON, request)
+            .await?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel(buffer.max(16));
+        tokio::spawn(async move {
+            let mut splitter = JsonStreamSplitter::default();
+            loop {
+                let deadline = Instant::now() + idle_timeout;
+                match self.try_read_frame(deadline).await {
+                    Ok(Some(frame)) if frame.stream_id == stream_id => {
+                        let chunk = match frame.body_chunk {
+                            Some(chunk) => chunk,
+                            None => {
+                                // A terminal response (e.g. an error frame from
+                                // the subscription setup) ends the stream.
+                                if frame.response.is_some() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        for raw in splitter.push(&chunk.data) {
+                            if let Some(event) = parse_event(&raw)
+                                && tx.send(event).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        if chunk.end_body {
+                            break;
+                        }
+                    }
+                    // A frame for another stream (an approval decide racing the
+                    // subscription) is simply skipped.
+                    Ok(Some(_)) => continue,
+                    // Idle: keep the subscription open until the gateway closes.
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(ChatSubscription {
+            events: rx,
+            stream_id,
+        })
+    }
+
+    /// Pending egress approvals (`GET /approvals` on the sentinel service).
+    ///
+    /// Returns the `pending_approvals` array (falling back to `pending`), each
+    /// entry carrying at least `approval_id`, `reason`, `display_name` and
+    /// `payload_preview`.
+    pub async fn pending_approvals(&mut self) -> Result<Vec<serde_json::Value>> {
+        let value = self
+            .call_json_on(SERVICE_SENTINEL, "GET", "/approvals", None, DEFAULT_TIMEOUT)
+            .await?;
+        Ok(value
+            .get("pending_approvals")
+            .or_else(|| value.get("pending"))
+            .and_then(|items| items.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    /// Decide a pending approval (`POST /approvals/{id}/decide` on sentinel).
+    ///
+    /// `decision` is one of `allow_once`, `allow_always`, `deny_once`,
+    /// `deny_always`. Returns the updated approval object.
+    pub async fn decide_approval(
+        &mut self,
+        approval_id: &str,
+        decision: &str,
+        reason: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let mut body = serde_json::json!({ "decision": decision });
+        if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
+            body["reason"] = serde_json::Value::String(reason.to_string());
+        }
+        let path = format!(
+            "/approvals/{}/decide",
+            urlencoding_encode(approval_id.trim())
+        );
+        let value = self
+            .call_json_on(
+                SERVICE_SENTINEL,
+                "POST",
+                &path,
+                Some(&body),
+                DEFAULT_TIMEOUT,
+            )
+            .await?;
+        Ok(value.get("approval").cloned().unwrap_or(value))
+    }
+}
+
+/// Incremental splitter for a stream of concatenated JSON objects.
+///
+/// The gateway's subscription delivers events as body chunks that may contain
+/// several JSON objects, or a single object split across chunks. This buffers
+/// bytes and yields each complete top-level object as it is closed, tracking
+/// brace depth so braces inside strings do not miscount.
+#[derive(Default)]
+struct JsonStreamSplitter {
+    buffer: Vec<u8>,
+}
+
+impl JsonStreamSplitter {
+    /// Upper bound on a single in-flight object; a hostile or broken gateway
+    /// must not grow the buffer without limit.
+    const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
+
+    fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        self.buffer.extend_from_slice(data);
+        let mut out = Vec::new();
+        loop {
+            let Some(end) = self.first_object_end() else {
+                if self.buffer.len() > Self::MAX_OBJECT_BYTES {
+                    self.buffer.clear();
+                }
+                break;
+            };
+            let object: Vec<u8> = self.buffer.drain(..end).collect();
+            // Drop the object's trailing byte(s) that only separated it from
+            // the next value (whitespace/newlines).
+            let trimmed: Vec<u8> = object
+                .into_iter()
+                .skip_while(|byte| byte.is_ascii_whitespace())
+                .collect();
+            if !trimmed.is_empty() {
+                out.push(trimmed);
+            }
+        }
+        out
+    }
+
+    /// Byte index just past the first complete top-level `{...}` object, if
+    /// one is buffered.
+    fn first_object_end(&self) -> Option<usize> {
+        let mut start = None;
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (index, &byte) in self.buffer.iter().enumerate() {
+            if start.is_none() {
+                if byte.is_ascii_whitespace() {
+                    continue;
+                }
+                if byte != b'{' {
+                    // Not a JSON object; skip a leading byte so we do not
+                    // stall forever on stray data.
+                    return Some(index + 1);
+                }
+                start = Some(index);
+                depth = 1;
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// One server-pushed chat event read from a `chat.subscribe` /
+/// `chat.stream` subscription.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuseEvent {
+    /// Wire event name, e.g. `delta.text_append`, `delta.message_done`,
+    /// `delta.tool_start`, `approval`.
+    pub event_name: String,
+    /// The event's JSON object (the same shape the web client consumes).
+    pub data: serde_json::Value,
+    /// Monotonic server sequence, when present.
+    pub seq: i64,
+}
+
+impl MuseEvent {
+    /// Text appended by this event, if it is `delta.text_append`.
+    pub fn text_delta(&self) -> Option<&str> {
+        (self.event_name == "delta.text_append")
+            .then(|| self.data.get("text").and_then(|v| v.as_str()))
+            .flatten()
+    }
+
+    /// Terminal status of a completed assistant message (`completed`,
+    /// `interrupted`, `failed`), if this event is `delta.message_done`.
+    pub fn message_done_status(&self) -> Option<(&str, String)> {
+        if self.event_name != "delta.message_done" && self.event_name != "message.assistant" {
+            return None;
+        }
+        let status = self
+            .data
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("completed");
+        let text = self
+            .data
+            .get("display_text")
+            .or_else(|| self.data.get("content"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Some((status, text))
+    }
+
+    /// A tool the agent began or finished, as `(name, tool_type, status)`.
+    pub fn tool(&self) -> Option<(&str, &str, &str)> {
+        let status = match self.event_name.as_str() {
+            "delta.tool_start" | "tool_call.started" => "running",
+            "delta.tool_done" | "tool_call.completed" => "completed",
+            _ => return None,
+        };
+        let name = self.data.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let tool_type = self
+            .data
+            .get("tool_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or(name);
+        Some((name, tool_type, status))
+    }
+}
+
+/// Parse a raw subscription payload (one JSON object per streamed blob) into
+/// a [`MuseEvent`]. Returns `None` for anything that is not a JSON object,
+/// so a keepalive or a split frame is skipped rather than misread.
+pub fn parse_event(raw: &[u8]) -> Option<MuseEvent> {
+    let value: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    let object = value.as_object()?;
+    let event_name = object
+        .get("event_name")
+        .or_else(|| object.get("event"))
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let seq = object.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+    Some(MuseEvent {
+        event_name,
+        data: value,
+        seq,
+    })
 }
 
 /// Extract reply text from a history event iff it is a genuine assistant reply.
@@ -978,6 +1354,77 @@ mod tests {
     fn percent_encoding_matches_query_expectations() {
         assert_eq!(urlencoding_encode("a b/c"), "a%20b%2Fc");
         assert_eq!(urlencoding_encode("safe-._~"), "safe-._~");
+    }
+
+    #[test]
+    fn subscription_events_are_parsed_and_classified() {
+        let text = parse_event(
+            br#"{"event_name":"delta.text_append","seq":7,"message_id":"m1","text":"Hel"}"#,
+        )
+        .expect("text delta parsed");
+        assert_eq!(text.event_name, "delta.text_append");
+        assert_eq!(text.seq, 7);
+        assert_eq!(text.text_delta(), Some("Hel"));
+        assert!(text.tool().is_none());
+
+        let tool = parse_event(
+            br#"{"event_name":"delta.tool_start","seq":8,"message_id":"m1","name":"bash","tool_type":"shell"}"#,
+        )
+        .expect("tool event parsed");
+        assert_eq!(tool.tool(), Some(("bash", "shell", "running")));
+
+        let done = parse_event(
+            br#"{"event_name":"delta.message_done","seq":9,"message_id":"m1","status":"completed","display_text":"Hello"}"#,
+        )
+        .expect("done event parsed");
+        assert_eq!(
+            done.message_done_status(),
+            Some(("completed", "Hello".to_string()))
+        );
+        assert_eq!(done.text_delta(), None);
+    }
+
+    #[test]
+    fn non_object_subscription_blobs_are_skipped() {
+        // Keepalives and partial frames must not be misread as events.
+        assert!(parse_event(b"\n").is_none());
+        assert!(parse_event(b"keepalive").is_none());
+        assert!(parse_event(br#"{"seq":5}"#).is_none());
+    }
+
+    #[test]
+    fn json_stream_splitter_joins_split_and_batched_objects() {
+        let mut splitter = JsonStreamSplitter::default();
+        // First chunk ends mid-object and also carries a whole object.
+        let mut out = splitter.push(b"{\"event_name\":\"a\"}\n{\"event_name\":\"b\",\"text\":\"x");
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            String::from_utf8(out.pop().unwrap()).unwrap(),
+            "{\"event_name\":\"a\"}"
+        );
+        // Second chunk completes the split object and adds one more.
+        let out = splitter.push(b"yz\"}{\"event_name\":\"c\"}");
+        let joined: Vec<String> = out
+            .iter()
+            .map(|raw| String::from_utf8(raw.clone()).unwrap())
+            .collect();
+        assert_eq!(
+            joined,
+            vec![
+                "{\"event_name\":\"b\",\"text\":\"xyz\"}".to_string(),
+                "{\"event_name\":\"c\"}".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn json_stream_splitter_ignores_braces_inside_strings() {
+        let mut splitter = JsonStreamSplitter::default();
+        let out = splitter.push(br#"{"text":"a } b { c","event_name":"d"}"#);
+        assert_eq!(out.len(), 1);
+        let parsed = parse_event(&out[0]).expect("parsed");
+        assert_eq!(parsed.text_delta(), None);
+        assert_eq!(parsed.event_name, "d");
     }
 
     #[test]

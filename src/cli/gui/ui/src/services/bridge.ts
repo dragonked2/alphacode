@@ -492,6 +492,7 @@ class BridgeService {
     effort: 'auto',
     models: [],
     modelOptions: [],
+    catalogAvailable: false,
   };
 
   private capabilities: CapabilitiesInfo = {
@@ -559,6 +560,15 @@ class BridgeService {
         this.sessionsSnapshot = '';
         this.storedSessionsSnapshot = '';
         this.modelSnapshot = '';
+
+        // Bind the chat before any stateful request. The backend records the
+        // workspace here so status/prompt calls arrive already attached to it.
+        const subscribePayload = {
+          action: 'subscribe',
+          working_dir: this.activeWorkingDir || undefined,
+        };
+        this.ws!.send(JSON.stringify(subscribePayload));
+
         this.setStatus('connected');
         if (this.reconnectTimer) {
           clearTimeout(this.reconnectTimer);
@@ -2234,6 +2244,37 @@ class BridgeService {
     return () => {
       this.workingDirHandlers.delete(h);
     };
+  }
+
+  /**
+   * Bind the bridge to a workspace before any stateful request. The backend
+   * records the workspace here so the first prompt arrives already attached to
+   * it. It replies with `needs_workspace` when it has nothing to bind yet, so a
+   * fresh chat is never silently bound to the home or install directory.
+   */
+  async subscribe(workingDir = this.activeWorkingDir, sessionId?: string): Promise<{
+    subscribed?: boolean;
+    needs_workspace?: boolean;
+    working_dir?: string | null;
+  }> {
+    const result = await this.request<{
+      subscribed?: boolean;
+      needs_workspace?: boolean;
+      working_dir?: string | null;
+    }>(
+      {
+        action: 'subscribe',
+        working_dir: workingDir || undefined,
+        session_id: sessionId || undefined,
+      },
+      15000,
+    );
+    const bound = result.working_dir;
+    if (typeof bound === 'string' && bound && bound !== this.activeWorkingDir) {
+      this.workspaceFileCache = undefined;
+      this.setActiveWorkingDir(bound);
+    }
+    return result;
   }
 
   async selectWorkspace(workingDir: string): Promise<string> {

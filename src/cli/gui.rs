@@ -390,6 +390,10 @@ impl BridgeSocketClient {
             .filter(|d| !d.is_empty() && !user_home_dir_or_install(Path::new(d)))
         {
             Some(dir) => Some(dir),
+            // A named target session carries its own workspace, so it may be
+            // resumed without one. A fresh session still requires a project
+            // folder; otherwise the daemon would bind the chat to the user's
+            // home directory or the install directory.
             None if target_session_id.is_some() => None,
             None => bail!("Open a project folder first before starting a chat"),
         };
@@ -660,7 +664,6 @@ struct Bridge {
     runtime_for: Option<String>,
     runtime_available: bool,
     last_runtime_probe: Option<(Instant, u64)>,
-    git_branch_cache: Option<(PathBuf, Instant, String)>,
     last_reconnect_attempt: Option<Instant>,
     workflow_requested: bool,
     gui_state: GuiPersistentState,
@@ -1524,6 +1527,8 @@ $dialog.Description = "Select AlphaCode Workspace Folder"
 $dialog.ShowNewFolderButton = $true
 $topForm = New-Object System.Windows.Forms.Form
 $topForm.TopMost = $true
+$topForm.ShowInTaskbar = $false
+$topForm.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
 if ($dialog.ShowDialog($topForm) -eq [System.Windows.Forms.DialogResult]::OK) {
     Write-Output $dialog.SelectedPath
 }
@@ -1534,15 +1539,21 @@ if ($dialog.ShowDialog($topForm) -eq [System.Windows.Forms.DialogResult]::OK) {
         cmd.creation_flags(CREATE_NO_WINDOW);
 
         match cmd.output().await {
-            Ok(output) if output.status.success() => {
-                let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !chosen.is_empty() && std::path::Path::new(&chosen).is_dir() {
-                    json!({"ok": true, "action": "pick_folder", "path": chosen, "cancelled": false})
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                if output.status.success()
+                    && !stdout.is_empty()
+                    && std::path::Path::new(&stdout).is_dir()
+                {
+                    json!({"ok": true, "action": "pick_folder", "path": stdout, "cancelled": false})
                 } else {
-                    json!({"ok": true, "action": "pick_folder", "cancelled": true})
+                    json!({"ok": true, "action": "pick_folder", "cancelled": true, "error": if !stderr.is_empty() { stderr } else { "No folder selected".to_string() }})
                 }
             }
-            _ => json!({"ok": true, "action": "pick_folder", "cancelled": true}),
+            Err(err) => {
+                json!({"ok": false, "action": "pick_folder", "error": format!("PowerShell execution failed: {err}")})
+            }
         }
     }
     #[cfg(not(windows))]
@@ -5077,10 +5088,12 @@ impl Bridge {
         ));
         sockets.sort();
         sockets.dedup();
-        // A stale daemon must not hold up status from healthy ones.
+        // Only the primary daemon socket is polled for status. Fanning out to
+        // every registered socket (up to 16) on each poll multiplied latency for
+        // no benefit to the single active workspace the GUI is showing.
         let sessions =
-            futures::future::join_all(sockets.into_iter().take(16).map(|(debug, socket)| {
-                tokio::time::timeout(Duration::from_millis(1200), server_sessions(debug, socket))
+            futures::future::join_all(sockets.into_iter().take(1).map(|(debug, socket)| {
+                tokio::time::timeout(Duration::from_millis(400), server_sessions(debug, socket))
             }));
         let workflow = async {
             if !self.workflow_requested {
@@ -5108,7 +5121,6 @@ impl Bridge {
             .count();
         let (
             own,
-            active_dir,
             owned_busy,
             owned_completed,
             owned_error,
@@ -5187,14 +5199,12 @@ impl Bridge {
                 saved: owned.saved,
                 socket: None,
             };
-            let active_dir = own.working_dir.as_deref().map(PathBuf::from);
             let live_reply = owned.reply.clone();
             let turn_seq = owned.turn_seq;
             let mut conversation = owned.transcript.clone();
             append_reply(&mut conversation, &live_reply);
             (
                 own,
-                active_dir,
                 owned.busy,
                 !owned.busy && owned.detail == turn_state::RESPONSE_READY,
                 owned.error.clone(),
@@ -5233,22 +5243,10 @@ impl Bridge {
             .filter(|session| session.state == "offline")
             .count();
         let dictation_available = !crate::config::config().dictation.command.trim().is_empty();
-        let git_branch = match active_dir.as_deref() {
-            Some(dir) if dir.is_dir() => {
-                if let Some((path, updated, branch)) = &self.git_branch_cache
-                    && path == dir
-                    && updated.elapsed() < Duration::from_secs(3)
-                {
-                    branch.clone()
-                } else {
-                    let branch = git_current_branch(dir).await;
-                    self.git_branch_cache =
-                        Some((dir.to_path_buf(), Instant::now(), branch.clone()));
-                    branch
-                }
-            }
-            _ => String::new(),
-        };
+        // Git branch is intentionally NOT resolved here. Spawning `git` on every
+        // status poll added latency to the whole GUI. The branch is fetched on
+        // demand by the diff/git actions instead.
+        let git_branch = String::new();
 
         let context_size = if last_context_tokens > 0 {
             last_context_tokens
@@ -6572,6 +6570,57 @@ impl Bridge {
                 self.ensure_owned_chat();
                 json!({"ok": true, "action": "reconnect", "reconnecting": true})
             }
+            "subscribe" => {
+                // The desktop announces its workspace on every (re)connect so
+                // the bridge can bind the chat before any stateful request.
+                // A named target session carries its own workspace, so it can
+                // be resumed without one; a fresh chat still needs a project
+                // folder, and we answer with `needs_workspace` instead of
+                // guessing the user's home or install directory.
+                let requested = request
+                    .working_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|dir| !dir.is_empty());
+                let has_target_session = request
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|id| !id.is_empty() && id != OWN_CHAT);
+                let restored = match requested {
+                    Some(dir) => normalize_existing_dir(dir)
+                        .filter(|dir| !user_home_dir_or_install(Path::new(dir))),
+                    None => self
+                        .owned
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .working_dir
+                        .clone()
+                        .and_then(|dir| normalize_existing_dir(&dir))
+                        .filter(|dir| !user_home_dir_or_install(Path::new(dir))),
+                };
+                if let Some(dir) = &restored {
+                    {
+                        let mut state =
+                            self.owned.lock().unwrap_or_else(|error| error.into_inner());
+                        if state.working_dir.is_none() {
+                            state.working_dir = Some(dir.clone());
+                        }
+                    }
+                    self.record_workspace_visit(dir, false);
+                }
+                let ready = restored.is_some() || has_target_session;
+                if ready {
+                    self.ensure_owned_chat();
+                }
+                json!({
+                    "ok": true,
+                    "action": "subscribe",
+                    "subscribed": ready,
+                    "needs_workspace": !ready,
+                    "working_dir": restored,
+                })
+            }
             "dictate" => match self.submit_dictate().await {
                 Ok(value) => value,
                 Err(error) => {
@@ -6777,10 +6826,7 @@ impl Bridge {
             "create_dir" => self.create_dir(&request).await,
             "delete_path" => self.delete_path(&request).await,
             "rename_path" => self.rename_path(&request).await,
-            "git_action" => {
-                self.git_branch_cache = None;
-                self.git_action(&request).await
-            }
+            "git_action" => self.git_action(&request).await,
             "shell_exec" => self.shell_exec(&request).await,
             "slash_commands" => self.slash_commands_list(),
             "slash_command" => self.execute_slash_command(&request).await,

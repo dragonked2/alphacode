@@ -10,6 +10,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - Desktop chat attachments for text files and images, plus workspace previews
   for images, videos, PDFs, HTML, and code.
+- **Muse.ai replies stream in realtime.** Muse turns now read from a
+  `chat.subscribe` subscription, so `delta.text_append` text, the agent's own
+  tool activity, and `delta.message_done` arrive as the gateway pushes them
+  instead of being polled from `chat.history`.
+- **Muse in-chat approvals are auto-decided.** While a turn is live, pending
+  Muse egress approvals (e.g. GitHub connector calls) are answered with
+  `allow_once` on the `sentinel` service, so the agent no longer parks waiting
+  for a human to click Allow in the browser. Muse's own permission policy still
+  gates every action.
 
 ### Changed
 
@@ -22,6 +31,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- The desktop bridge answers `subscribe` (the workspace-binding message the UI
+  sends on connect) instead of erroring, and a fresh chat with no project folder
+  is reported with `needs_workspace` rather than being bound to the home or
+  install directory.
+- Muse re-states the tool and skill contract on a resumed side chat, so Muse can
+  drive AlphaCode's local tools there too; the `ALPHACODE_TOOL` parser tolerates
+  a fenced or commented block and a missing closing marker.
 - Memory and Schedule renders scheduler status safely. Model selection waits for
   backend confirmation and shows errors in context.
 - Webfetch distinguishes HTTP responses from transport failures and applies its

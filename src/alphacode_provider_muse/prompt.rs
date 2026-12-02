@@ -13,6 +13,58 @@ pub const TOOL_MARKER_OPEN: &str = "ALPHACODE_TOOL";
 /// End marker for the structured tool request.
 pub const TOOL_MARKER_CLOSE: &str = "END_ALPHACODE_TOOL";
 
+/// The tool-contract block Muse is taught to answer with, plus the catalog of
+/// tools Alphacode will run locally. Kept as its own function so the contract
+/// can be re-sent to a side chat that predates the current tool set (a resumed
+/// chat, or one opened before Alphacode's tools were advertised).
+fn tool_contract(tools: &[ToolDefinition]) -> String {
+    let mut block = String::new();
+    block.push_str(
+        "You are running inside Alphacode, which executes tools on the user's own \
+         machine. To run one of these tools, reply with ONLY this block and nothing \
+         else:\n\n",
+    );
+    block.push_str(TOOL_MARKER_OPEN);
+    block.push_str("\n{\"name\": \"<tool name>\", \"input\": {}}\n");
+    block.push_str(TOOL_MARKER_CLOSE);
+    block.push_str(
+        "\n\nAlphacode runs that tool locally under its own permissions and sends you \
+         the result as the next message. Otherwise answer normally, in prose.\n\n\
+         Available tools:\n",
+    );
+    let catalog = tools
+        .iter()
+        .map(|tool| {
+            format!(
+                "- {}: {}",
+                tool.name,
+                tool.description.replace('\n', " ").trim()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    block.push_str(&catalog);
+    block.push_str("\n\n");
+    block
+}
+
+/// Re-send the system prompt and tool contract to a side chat that is already
+/// open. Used when Alphacode cannot be sure the chat ever received the tool
+/// catalog (a resumed chat, or one opened before tools were advertised): the
+/// catalogue is re-stated once, then the current turn follows.
+pub fn build_rearm_prompt(messages: &[Message], tools: &[ToolDefinition], system: &str) -> String {
+    let mut prompt = String::new();
+    if !system.trim().is_empty() {
+        prompt.push_str(system.trim());
+        prompt.push_str("\n\n");
+    }
+    if !tools.is_empty() {
+        prompt.push_str(&tool_contract(tools));
+    }
+    prompt.push_str(&render_turn(messages));
+    prompt.trim().to_string()
+}
+
 /// Build the message Muse receives for this turn.
 ///
 /// Carries the system prompt, the tool contract, the conversation so far, and
@@ -31,32 +83,7 @@ pub fn build_prompt(messages: &[Message], tools: &[ToolDefinition], system: &str
     }
 
     if !tools.is_empty() {
-        let catalog = tools
-            .iter()
-            .map(|tool| {
-                format!(
-                    "- {}: {}",
-                    tool.name,
-                    tool.description.replace('\n', " ").trim()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        prompt.push_str(
-            "You are running inside Alphacode, which executes tools on the user's own \
-             machine. To run one of these tools, reply with ONLY this block and nothing \
-             else:\n\n",
-        );
-        prompt.push_str(TOOL_MARKER_OPEN);
-        prompt.push_str("\n{\"name\": \"<tool name>\", \"input\": {}}\n");
-        prompt.push_str(TOOL_MARKER_CLOSE);
-        prompt.push_str(
-            "\n\nAlphacode runs that tool locally under its own permissions and sends you \
-             the result as the next message. Otherwise answer normally, in prose.\n\n\
-             Available tools:\n",
-        );
-        prompt.push_str(&catalog);
-        prompt.push_str("\n\n");
+        prompt.push_str(&tool_contract(tools));
     }
 
     prompt.push_str(&render_turn(messages));
@@ -84,6 +111,45 @@ pub fn build_followup_prompt(messages: &[Message]) -> String {
     render_turn(messages_since_last_assistant(messages))
         .trim()
         .to_string()
+}
+
+/// Whether the last assistant turn already emitted an Alphacode tool request.
+///
+/// A tool result arrives as a user message right after Muse's request. When the
+/// trailing turn is assistant-authored (Muse restated the request, or wrote a
+/// closing note) sending a continuation prompt would start a *new* turn instead
+/// of handing the tool result back. In that case the caller re-sends only the
+/// tool result(s) so Muse resumes the same turn.
+pub fn last_turn_is_assistant_after_our_prompt(messages: &[Message]) -> bool {
+    messages.last().is_some_and(|message| {
+        message.role == Role::Assistant
+            || message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse { .. }))
+    })
+}
+
+/// Render only the tool results in a follow-up, so Muse resumes the turn it
+/// asked about instead of receiving a fresh user turn.
+pub fn render_tool_results(messages: &[Message]) -> String {
+    let mut prompt = String::new();
+    for message in messages {
+        for block in &message.content {
+            if let ContentBlock::ToolResult {
+                content, is_error, ..
+            } = block
+            {
+                let status = if is_error.unwrap_or(false) {
+                    "failed"
+                } else {
+                    "succeeded"
+                };
+                prompt.push_str(&format!("Tool {status}: {content}\n"));
+            }
+        }
+    }
+    prompt.trim().to_string()
 }
 
 /// Render conversation turns as labelled prose.
@@ -124,26 +190,94 @@ fn render_turn(messages: &[Message]) -> String {
 /// Extract a structured tool request from a Muse reply, if it made one.
 ///
 /// Only the explicit marker block is accepted; everything outside it is ignored.
+/// The JSON is located by the first balanced `{...}` between the markers rather
+/// than assuming the block contains nothing but JSON, because Muse often wraps
+/// it in a fenced code block, adds a leading sentence, or trails an explanation
+/// after the closing brace.
 pub fn parse_tool_request(reply: &str) -> Option<(String, serde_json::Value)> {
     let start = reply.find(TOOL_MARKER_OPEN)? + TOOL_MARKER_OPEN.len();
     let rest = &reply[start..];
-    let end = rest.find(TOOL_MARKER_CLOSE)?;
-    let raw = rest[..end].trim();
-    let raw = raw
+    let end = rest.find(TOOL_MARKER_CLOSE).unwrap_or(rest.len());
+    let block = &rest[..end];
+
+    for candidate in json_object_candidates(block) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&candidate) else {
+            continue;
+        };
+        let Some(name) = value.get("name").and_then(|name| name.as_str()) else {
+            continue;
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let input = value
+            .get("input")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+        return Some((name, input));
+    }
+    None
+}
+
+/// Yield candidate JSON object substrings in `block` order: the whole trimmed
+/// block first, then each balanced `{...}` run found inside it. This tolerates
+/// a fenced block, surrounding prose, or several objects (only the first
+/// parseable one with a `name` is used).
+fn json_object_candidates(block: &str) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let trimmed = block
         .trim_start_matches("```json")
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let name = value.get("name")?.as_str()?.trim().to_string();
-    if name.is_empty() {
-        return None;
+    if !trimmed.is_empty() {
+        candidates.push(trimmed.to_string());
     }
-    let input = value
-        .get("input")
-        .cloned()
-        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-    Some((name, input))
+    let bytes = block.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'{' {
+            index += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = None;
+        for (offset, &byte) in bytes[index..].iter().enumerate() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(index + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match end {
+            Some(end) => {
+                candidates.push(block[index..end].to_string());
+                index = end;
+            }
+            None => break,
+        }
+    }
+    candidates
 }
 
 #[cfg(test)]
@@ -308,5 +442,58 @@ mod tests {
         let (name, input) = parse_tool_request(&reply).expect("request parsed");
         assert_eq!(name, "todo");
         assert!(input.as_object().is_some_and(|object| object.is_empty()));
+    }
+
+    #[test]
+    fn tool_request_tolerates_prose_around_and_multiple_objects() {
+        // The block may carry a leading sentence, a fenced code block, a second
+        // object, and trailing prose. The parser must still find the request.
+        let reply = format!(
+            "Sure, running it now.\n{TOOL_MARKER_OPEN}\nHere you go:\n```json\n{{\"name\":\"bash\",\"input\":{{\"command\":\"ls\"}}}}\n```\n{{\"note\":\"extra\"}}\n{TOOL_MARKER_CLOSE}\nDone."
+        );
+        let (name, input) = parse_tool_request(&reply).expect("request parsed from prose");
+        assert_eq!(name, "bash");
+        assert_eq!(input["command"], "ls");
+    }
+
+    #[test]
+    fn tool_request_parses_when_closing_marker_is_missing() {
+        let reply =
+            format!("{TOOL_MARKER_OPEN}\n{{\"name\":\"read\",\"input\":{{\"path\":\"a\"}}}}");
+        let (name, _input) = parse_tool_request(&reply).expect("request parsed without close");
+        assert_eq!(name, "read");
+    }
+
+    #[test]
+    fn rearm_prompt_restates_contract_and_current_turn() {
+        let tools = vec![ToolDefinition {
+            name: "bash".to_string(),
+            description: "Run a shell command".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        }];
+        let history = vec![user_message("do it")];
+        let prompt = build_rearm_prompt(&history, &tools, "Be brief.");
+        assert!(prompt.contains("Be brief."));
+        assert!(prompt.contains(TOOL_MARKER_OPEN));
+        assert!(prompt.contains("bash"));
+        assert!(prompt.contains("User: do it"));
+    }
+
+    #[test]
+    fn tool_result_only_turn_is_detected() {
+        // A trailing tool result (a user message after our tool call) resumes
+        // the turn; a trailing plain user message starts one.
+        let resumed = vec![
+            assistant_message(&format!(
+                "{TOOL_MARKER_OPEN}\n{{\"name\":\"bash\",\"input\":{{}}}}\n{TOOL_MARKER_CLOSE}"
+            )),
+            tool_result_message("ok"),
+        ];
+        assert!(!last_turn_is_assistant_after_our_prompt(&resumed));
+        assert_eq!(render_tool_results(&resumed), "Tool succeeded: ok");
+        let fresh = vec![assistant_message("hello"), user_message("next")];
+        assert!(!last_turn_is_assistant_after_our_prompt(&fresh));
+        let trailing_assistant = vec![user_message("q"), assistant_message("a")];
+        assert!(last_turn_is_assistant_after_our_prompt(&trailing_assistant));
     }
 }

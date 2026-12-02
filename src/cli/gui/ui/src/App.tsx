@@ -318,6 +318,11 @@ export default function App() {
           if (initialDir && !userInteractedRef.current) {
             setWorkingDir(prev => prev || initialDir);
             bridge.setActiveWorkingDir(initialDir);
+            // Re-bind the backend chat now that a workspace is known. The
+            // WebSocket opened before hydration, so its initial Subscribe
+            // carried no working_dir; without this the backend rejects the
+            // first prompt with "Open a project folder first".
+            bridge.subscribe(initialDir).catch(() => {});
             setChats(prev =>
               prev.map(c =>
                 (c.id === '__companion__' || (ownedSessionIdRef.current && c.id === ownedSessionIdRef.current)) &&
