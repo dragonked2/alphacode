@@ -192,11 +192,20 @@ fn right_fact_stack_shows_the_free_route_name_once() {
         .expect("fact stack frame");
 
     let rows = buffer_rows(&terminal);
-    let free_rows: Vec<&String> = rows.iter().filter(|row| row.contains("Free")).collect();
+    // The claim is about the fact stack, so count only rows at or below the
+    // transcript: the header's identity line legitimately names the model
+    // and provider as well ("◆ AlphaCode · Free · Alphax Free"), and it is
+    // not a fact-stack row.
+    let layout = crate::alphacode_tui::tui::ui::last_layout_snapshot().expect("layout snapshot");
+    let below_header = &rows[layout.messages_area.y as usize..];
+    let free_rows: Vec<&String> = below_header
+        .iter()
+        .filter(|row| row.contains("Free"))
+        .collect();
     assert_eq!(
         free_rows.len(),
         1,
-        "the free-route fact must render exactly once:\n{}",
+        "the free-route fact must render exactly once below the header:\n{}",
         rows.join("\n")
     );
     assert!(
