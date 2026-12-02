@@ -53,6 +53,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Termux installs build natively.** AlphaCode uses Android's DNS resolver,
+  and the updater identifies DNS lookup failures in its status message.
 - **The TUI no longer shows a provider retry countdown.** A rate-limit error
   returns control to the composer so you can retry or choose another model.
 - **Muse replies no longer close a turn early.** When the reply stream ends
