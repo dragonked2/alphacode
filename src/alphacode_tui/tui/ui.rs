@@ -169,7 +169,7 @@ use viewport::draw_messages;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use viewport::{
-    copy_badge_alt_badge, copy_badge_reserved_width, expand_badge_reserved_width,
+    copy_badge_alt_label, copy_badge_reserved_width, expand_badge_reserved_width,
     pick_copy_badge_line, reserve_copy_badge_margins, truncate_line_for_copy_badge,
     truncate_line_in_place_to_width as truncate_copy_badge_line_to_width,
 };
@@ -3255,15 +3255,12 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let widget_data_start = Instant::now();
     let widget_data = app.info_widget_data();
     let widget_data_elapsed = widget_data_start.elapsed();
-    let pinned_info_width = if app.info_widget_overlays_enabled()
-        && !swarm_page_active
-        && info_widget::is_enabled()
-        && !widget_data.available_widgets().is_empty()
-    {
-        info_widget::pinned_column_width(chat_area.width)
-    } else {
-        None
-    };
+    let pinned_info_width =
+        if app.info_widget_overlays_enabled() && !swarm_page_active && info_widget::is_enabled() {
+            info_widget::pinned_column_width(chat_area.width)
+        } else {
+            None
+        };
 
     // Inline swarm strip: when `swarm_spawn_mode = inline` and this session
     // manages agents, render a compact strip (vertical agent list by default,
@@ -3869,7 +3866,10 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // border. Splitting through the same helper the transcript uses keeps the
     // no-scrollbar layout byte-identical.
     let (widget_bounds, _) = split_native_scrollbar_area(messages_area, chat_scrollbar_visible);
-    if app.info_widget_overlays_enabled() && !widget_data.is_empty() && !swarm_page_active {
+    if app.info_widget_overlays_enabled()
+        && (pinned_info_column.is_some() || !widget_data.is_empty())
+        && !swarm_page_active
+    {
         if let Some(ref mut capture) = debug_capture {
             capture.render_order.push("render_info_widgets".to_string());
         }

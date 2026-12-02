@@ -139,12 +139,11 @@ pin_images = true
 # show/hide it for the current window.
 # info_widget = true
 
-# Where the info widget panel is drawn (default: "flow")
+# Where the info widget panel is drawn (default: "pinned")
 #   "flow"   - float in the transcript's empty right margin, moving with it
-#   "pinned" - fixed 40-column panel on the right; the transcript wraps
-#              narrower. Needs a chat area of at least 100 columns; narrower
-#              windows fall back to "flow".
-# info_widget_position = "flow"
+#   "pinned" - reserve up to 40 columns on the right; the transcript wraps
+#              around the panel. Below 69 columns the panel flows instead.
+# info_widget_position = "pinned"
 
 # Wrap long lines in the pinned diff pane (default: true)
 # Set to false for horizontal scrolling instead of wrapping

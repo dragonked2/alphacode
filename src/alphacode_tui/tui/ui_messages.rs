@@ -3950,7 +3950,7 @@ pub(crate) fn render_tool_message(
     } else if is_error {
         ("✖", rgb(255, 90, 90))
     } else {
-        ("✔", rgb(100, 220, 130))
+        ("✓", rgb(100, 220, 130))
     };
 
     let is_edit_tool = tools_ui::is_edit_tool_name(&tc.name);
@@ -3974,7 +3974,8 @@ pub(crate) fn render_tool_message(
     let skill_suffix = tools_ui::skill_name_for_tool(tc)
         .map(|name| format!(" ({})", crate::alphacode_tui_render::single_line_text(name)))
         .unwrap_or_default();
-    let base_prefix = format!("  {} {}{} ", icon, display_name, skill_suffix);
+    let icon_gap = if row_width < 24 { " " } else { "  " };
+    let icon_prefix = format!("  {icon}{icon_gap}");
     let token_suffix_width =
         UnicodeWidthStr::width(format!(" · {}", token_badge.label.as_str()).as_str());
     let edit_suffix_width = if is_edit_tool && has_diff_changes {
@@ -3983,7 +3984,7 @@ pub(crate) fn render_tool_message(
         0
     };
     let reserved_summary_width = row_width
-        .saturating_sub(UnicodeWidthStr::width(base_prefix.as_str()))
+        .saturating_sub(icon_prefix.width() + display_name.width() + skill_suffix.width() + 1)
         .saturating_sub(token_suffix_width)
         .saturating_sub(edit_suffix_width);
 
@@ -4036,7 +4037,7 @@ pub(crate) fn render_tool_message(
     let tool_name_color = gradient[5]; // teal for tool names
     let mut tool_line = vec![
         Span::styled(
-            format!("  {} ", icon),
+            icon_prefix,
             Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -4052,7 +4053,7 @@ pub(crate) fn render_tool_message(
             Style::default().fg(crate::alphacode_tui_style::theme::accent_color()),
         ));
     }
-    let mut token_suffix = Line::from(vec![
+    let token_suffix = Line::from(vec![
         Span::styled(" · ", Style::default().fg(dim_color())),
         Span::styled(token_badge.label, Style::default().fg(token_badge.color)),
     ]);
@@ -4103,23 +4104,8 @@ pub(crate) fn render_tool_message(
             ));
             tool_line.push(Span::styled(")", Style::default().fg(dim_color())));
         }
-        let tool_line = Line::from(tool_line);
-        let output_hint = " · output hidden";
-        if preview_limit > 0
-            && !details_visible
-            && !matches!(msg.content.trim(), "" | "ok")
-            && row_width
-                >= tool_line.width()
-                    + token_suffix.width()
-                    + output_hint.width()
-                    + super::viewport::copy_badge_shortcut_width()
-        {
-            token_suffix
-                .spans
-                .push(Span::styled(output_hint, Style::default().fg(dim_color())));
-        }
         lines.push(super::truncate_line_preserving_suffix_to_width(
-            &tool_line,
+            &Line::from(tool_line),
             &token_suffix,
             row_width,
         ));

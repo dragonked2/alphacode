@@ -94,10 +94,11 @@ gateway stream that carries the user turn:
 
 The subscription payload is a sequence of concatenated JSON objects that a
 single body chunk may split or batch; a brace-depth splitter (string-aware)
-reassembles them before parsing. If the stream delivers no deltas (a resumed
-stream), the authoritative `display_text` from `delta.message_done` is emitted
-instead, so a reply is never lost. The old `chat.history` polling path remains
-as a fallback for non-streaming callers.
+reassembles them before parsing. The provider can use final text from
+`delta.message_done` or a completed assistant snapshot to fill in missing
+deltas. It waits for a usable snapshot after an empty completion event and
+reports a Muse-specific error if the stream closes first. The `chat.history`
+polling path remains available to non-streaming callers.
 
 ### In-chat approvals
 

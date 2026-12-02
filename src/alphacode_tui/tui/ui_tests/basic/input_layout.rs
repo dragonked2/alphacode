@@ -313,12 +313,9 @@ fn test_copy_badge_truncates_full_width_line_before_appending_shortcut() {
     let mut line = Line::from("x".repeat(viewport_width));
 
     truncate_copy_badge_line_to_width(&mut line, viewport_width.saturating_sub(reserved));
-    // Matches the render path: one separator space, then the shortcut badges.
-    // The Alt badge is platform-dependent (Option keycap on macOS), so build it
-    // from the same helper the renderer uses rather than hardcoding "[Alt]".
-    line.spans.push(Span::raw(" "));
+    // The configured modifier label defaults to Alt or the macOS Option glyph.
     line.spans
-        .push(Span::raw(format!("{} [⇧] [A]", copy_badge_alt_badge())));
+        .push(Span::raw(format!(" {}+⇧+A", copy_badge_alt_label())));
 
     assert_eq!(line.width(), viewport_width);
     assert!(line.width() <= viewport_width);
@@ -332,7 +329,7 @@ fn test_copy_badge_line_prefers_row_with_free_width_over_truncation() {
     let full = Line::from("│ ".to_string() + &"x".repeat(60));
     let short = Line::from("│ short".to_string());
     let visible_lines = vec![full, short];
-    let reserved = 14usize; // " [Alt] [⇧] [S]"
+    let reserved = format!(" {}+⇧+S", copy_badge_alt_label()).width();
 
     let picked = pick_copy_badge_line(0, 0, 2, 0, 2, &visible_lines, 62, reserved);
     assert_eq!(picked, 1, "badge should move to the line with free width");

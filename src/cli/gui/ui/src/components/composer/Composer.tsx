@@ -42,6 +42,7 @@ const IMAGE_FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 type DraftAttachment =
   | { id: string; name: string; bytes: number; text: string }
   | { id: string; name: string; bytes: number; image: PromptImage };
+const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
 
 function readImage(file: File): Promise<PromptImage> {
   return new Promise((resolve, reject) => {
@@ -126,17 +127,25 @@ export function Composer({
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
-  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
-  const [readingFiles, setReadingFiles] = useState(false);
-  const attachmentScope = draftKey;
-  const scopeRef = useRef({ key: attachmentScope });
-  if (scopeRef.current.key !== attachmentScope) scopeRef.current = { key: attachmentScope };
+  const [attachmentsByDraft, setAttachmentsByDraft] = useState<Record<string, DraftAttachment[]>>({});
+  const [readingDrafts, setReadingDrafts] = useState<ReadonlySet<string>>(() => new Set());
+  const activeDraftKey = useRef(draftKey);
+  activeDraftKey.current = draftKey;
+  const attachments = attachmentsByDraft[draftKey] ?? EMPTY_ATTACHMENTS;
+  const readingFiles = readingDrafts.has(draftKey);
+  const setAttachments = useCallback((update: (previous: DraftAttachment[]) => DraftAttachment[]) => {
+    setAttachmentsByDraft(previous => {
+      const next = { ...previous };
+      const updated = update(previous[draftKey] ?? EMPTY_ATTACHMENTS);
+      if (updated.length) next[draftKey] = updated;
+      else delete next[draftKey];
+      return next;
+    });
+  }, [draftKey]);
   useEffect(() => {
-    setAttachments([]);
-    setReadingFiles(false);
     setHistoryIndex(null);
     setComposerError('');
-  }, [attachmentScope]);
+  }, [draftKey]);
 
   const hasDraft = Boolean(text.trim() || attachments.length);
   const attachmentText = useMemo(() => attachments.map(file => {
@@ -145,8 +154,9 @@ export function Composer({
   }).join('\n\n'), [attachments]);
   const prompt = [text.trim(), attachmentText].filter(Boolean).join('\n\n');
   const isTooLarge = new TextEncoder().encode(prompt).length > PROMPT_BYTE_LIMIT;
+  const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const canSend = hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
-    && hasDraft && !isTooLarge && !readingFiles;
+    && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
   const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
   // Sync real models & capabilities from AlphaCode engine
@@ -328,8 +338,7 @@ ${detail.prompt}` : detail.prompt;
   }, []);
 
   const addAttachments = async (files: File[]) => {
-    if (!files.length) return;
-    const scope = scopeRef.current;
+    if (!files.length || readingFiles) return;
     const imageBytes = attachments.reduce((bytes, file) => bytes + ('image' in file ? file.bytes : 0), 0);
     const chosenImageBytes = files.reduce((bytes, file) => bytes + (IMAGE_FILE_TYPES.includes(file.type) ? file.size : 0), 0);
     if (files.length + attachments.length > ATTACHMENT_LIMIT || imageBytes + chosenImageBytes > IMAGE_BYTE_LIMIT) {
@@ -339,7 +348,7 @@ ${detail.prompt}` : detail.prompt;
       return;
     }
 
-    setReadingFiles(true);
+    setReadingDrafts(previous => new Set(previous).add(draftKey));
     setComposerError('');
     try {
       const selected = await Promise.all(files.map(async file => {
@@ -355,16 +364,20 @@ ${detail.prompt}` : detail.prompt;
         }
         throw new Error(file.name);
       }));
-      if (scopeRef.current === scope) setAttachments(previous => [...previous, ...selected]);
+      setAttachments(previous => [...previous, ...selected]);
     } catch (error) {
-      if (scopeRef.current === scope) {
+      if (activeDraftKey.current === draftKey) {
         const detail = error instanceof Error ? ` ${error.message}` : '';
         setComposerError((isAr
           ? 'تعذر قراءة المرفق. اختر ملف نص UTF-8 صغيرًا أو صورة مدعومة.'
           : 'Could not read the attachment. Choose a small UTF-8 text file or a supported image.') + detail);
       }
     } finally {
-      if (scopeRef.current === scope) setReadingFiles(false);
+      setReadingDrafts(previous => {
+        const next = new Set(previous);
+        next.delete(draftKey);
+        return next;
+      });
     }
   };
 
@@ -408,11 +421,11 @@ ${detail.prompt}` : detail.prompt;
 
     const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
     if (!onSend(prompt, '', '', images.length ? images : undefined)) return;
-    setAttachments([]);
+    setAttachments(() => []);
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, prompt, setText]);
+  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, prompt, setText, setAttachments]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -670,6 +683,7 @@ ${detail.prompt}` : detail.prompt;
               ref={modelToggleRef}
               onClick={() => setModelOpen(v => !v)}
               aria-expanded={modelOpen}
+              aria-controls={modelOpen ? 'composer-model-picker' : undefined}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer hover:brightness-110"
               style={{
                 background: 'var(--ac-bg-elevated)',
@@ -697,6 +711,7 @@ ${detail.prompt}` : detail.prompt;
 
             {modelOpen && (
               <div
+                id="composer-model-picker"
                 className="absolute bottom-full mb-1.5 start-0 w-[min(19rem,calc(100vw-3rem))] rounded-xl shadow-2xl z-50 overflow-hidden slide-down"
                 style={{
                   background: 'var(--ac-bg-elevated)',
@@ -740,10 +755,12 @@ ${detail.prompt}` : detail.prompt;
                       <button
                         key={m.id}
                         disabled={modelControlsDisabled}
+                        aria-current={m.id === model || undefined}
                         onClick={() => {
                           void updateModelSettings(() => bridge.switchModel(m.id));
                           setModelOpen(false);
                           setModelSearch('');
+                          modelToggleRef.current?.focus();
                         }}
                         className="w-full text-start px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer flex items-center justify-between gap-2 hover:bg-[var(--ac-control-hover)]"
                         style={{
@@ -832,6 +849,11 @@ ${detail.prompt}` : detail.prompt;
               {isAr ? 'تتجاوز الرسالة والمرفقات النصية ٦٤ كيبيبايت. اختصر الرسالة أو أزل ملفًا.' : 'The message and text attachments exceed 64 KiB. Shorten the message or remove a file.'}
             </span>
           )}
+          {hasUnsupportedImages && (
+            <span id="prompt-image-limit" role="status" className="text-xs text-[var(--ac-danger)]">
+              {isAr ? 'أزل مرفقات الصور للإرسال في هذه المحادثة.' : 'Remove image attachments to send in this conversation.'}
+            </span>
+          )}
         </div>
 
         {attachments.length > 0 && (
@@ -864,7 +886,10 @@ ${detail.prompt}` : detail.prompt;
             ref={textareaRef}
             value={text}
             disabled={!hasWorkspace}
-            aria-describedby={isTooLarge ? 'prompt-limit' : undefined}
+            aria-describedby={[
+              isTooLarge && 'prompt-limit',
+              hasUnsupportedImages && 'prompt-image-limit',
+            ].filter(Boolean).join(' ') || undefined}
             aria-label={isAr ? 'رسالة' : 'Message'}
             onChange={e => {
               setHistoryIndex(null);

@@ -33,7 +33,9 @@ fn shell_output_keeps_failure_tail_and_indicates_folded_success() {
     msg.content = (0..70).map(|n| format!("result {n}\n")).collect();
     let folded = render(&msg);
     assert!(
-        folded.contains("output hidden") && !folded.contains("result 0"),
+        folded.contains("✓  bash · Check tests")
+            && !folded.contains("output hidden")
+            && !folded.contains("result 0"),
         "{folded}"
     );
     tools_ui::tests_tool_call_details_override::set(true);
@@ -198,7 +200,7 @@ fn test_render_tool_message_batch_flat_subcall_params_include_read_details() {
 
     assert_eq!(rendered.len(), 3, "rendered={rendered:?}");
     assert!(
-        rendered[0].contains("✔ batch 2 calls"),
+        rendered[0].contains("✓  batch 2 calls"),
         "rendered={rendered:?}"
     );
     assert!(
@@ -242,7 +244,7 @@ fn test_render_tool_message_batch_subcalls_show_individual_token_badges() {
 
     assert_eq!(rendered.len(), 3, "rendered={rendered:?}");
     assert!(
-        rendered[0].contains("✔ batch 2 calls"),
+        rendered[0].contains("✓  batch 2 calls"),
         "rendered={rendered:?}"
     );
     assert!(
@@ -363,7 +365,7 @@ Completed: 2 succeeded, 1 failed"
     let rendered: Vec<String> = lines.iter().map(extract_line_text).collect();
 
     assert!(
-        rendered[0].contains("⚠ batch · 2/3 succeeded"),
+        rendered[0].contains("⚠  batch · 2/3 succeeded"),
         "rendered={rendered:?}"
     );
     assert!(
@@ -412,7 +414,7 @@ fn test_render_tool_message_batch_all_failed_marks_all_children_failed() {
     let rendered: Vec<String> = lines.iter().map(extract_line_text).collect();
 
     assert!(
-        rendered[0].contains("✖ batch · 3/3 failed"),
+        rendered[0].contains("✖  batch · 3/3 failed"),
         "rendered={rendered:?}"
     );
     let failed_children = rendered
@@ -646,7 +648,7 @@ fn test_render_tool_message_batch_includes_start_end_read_details() {
 
     assert_eq!(rendered.len(), 2, "rendered={rendered:?}");
     assert!(
-        rendered[0].contains("✔ batch 1 call"),
+        rendered[0].contains("✓  batch 1 call"),
         "rendered={rendered:?}"
     );
     assert!(
@@ -1449,8 +1451,8 @@ fn browser_failure_recovery_is_visible_on_narrow_transcript_rows() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("✔ session_search"), "{text}");
-    assert!(text.contains("✖ browser"), "{text}");
+    assert!(text.contains("✓  session_search"), "{text}");
+    assert!(text.contains("✖  browser"), "{text}");
     assert!(text.contains("✗ browser"), "{text}");
     assert_eq!(text.matches("'get_page_content'").count(), 2, "{text}");
     assert_eq!(text.matches("'get_content'").count(), 2, "{text}");
@@ -1494,8 +1496,11 @@ fn browser_failure_copy_badge_keeps_the_suggested_action_visible() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("✖ browser"), "{text}");
-    assert!(text.contains("[S]"), "{text}");
+    assert!(text.contains("✖  browser"), "{text}");
+    assert!(
+        text.contains(&format!("{}+⇧+S", copy_badge_alt_label())),
+        "{text}"
+    );
     assert!(text.contains("use 'get_content'"), "{text}");
 }
 

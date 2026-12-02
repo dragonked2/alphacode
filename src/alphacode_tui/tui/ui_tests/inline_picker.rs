@@ -117,6 +117,43 @@ fn model_picker_keeps_search_tail_and_escape_visible_in_short_filtered_layout() 
 }
 
 #[test]
+fn compact_model_picker_shows_the_correct_empty_search_action() {
+    let mut state = model_picker_state();
+    let picker = state.inline_interactive_state.as_mut().unwrap();
+    picker.filter = "not-found-確認".to_owned();
+    picker.filtered.clear();
+
+    for (width, height) in [(9, 1), (18, 2), (24, 5), (32, 3)] {
+        let lines = render_inline_picker(&state, width, height);
+        assert!(
+            lines.iter().any(|line| line.contains("Esc clear")),
+            "{lines:?}"
+        );
+        if width >= 22 {
+            assert!(
+                lines.iter().any(|line| line.contains("No matches")),
+                "{lines:?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("確 認") || line.contains("確認")),
+                "{lines:?}"
+            );
+        }
+    }
+
+    state.inline_interactive_state.as_mut().unwrap().preview = true;
+    let lines = render_inline_picker(&state, 24, 3);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("No matches · Esc close")),
+        "{lines:?}"
+    );
+}
+
+#[test]
 fn model_picker_marks_an_unavailable_selection_and_keeps_footer_visible() {
     let mut state = model_picker_state();
     let picker = state.inline_interactive_state.as_mut().unwrap();

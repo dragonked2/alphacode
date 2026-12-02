@@ -120,8 +120,6 @@ impl Provider for MuseProvider {
                 gateway.start_session(title.as_deref()).await?
             }
         };
-        *saved_id = Some(session_id.clone());
-
         // Choose the text of this turn:
         //  * a chat we just created sends the system prompt and tool contract;
         //  * a chat named by the caller (a resumed conversation) may predate the
@@ -153,10 +151,11 @@ impl Provider for MuseProvider {
         // pushes it (text deltas, tool activity, completion), and any in-chat
         // approval Muse requests is auto-decided under the user's own policy so
         // the turn never parks on a browser prompt.
-        let baseline = gateway
-            .history_baseline(Some(&session_id))
-            .await
-            .unwrap_or(0);
+        let baseline = if created_here {
+            0
+        } else {
+            gateway.history_baseline(Some(&session_id)).await?
+        };
         let subscription = gateway
             .subscribe_chat(
                 Some(&prompt),
@@ -167,6 +166,7 @@ impl Provider for MuseProvider {
                 Duration::from_secs(45),
             )
             .await?;
+        *saved_id = Some(session_id.clone());
         drop(saved_id);
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<StreamEvent>>(64);
@@ -175,7 +175,14 @@ impl Provider for MuseProvider {
             .await;
         let cookie = session.cookie.clone();
         tokio::spawn(async move {
-            run_realtime_turn(tx, subscription, cookie, MAX_REPLY_WAIT).await;
+            // Approval calls use a separate connection so they cannot stall
+            // delivery of reply events.
+            let approval_task = tokio::spawn(auto_approve_loop(
+                cookie,
+                tokio::time::Instant::now() + MAX_REPLY_WAIT,
+            ));
+            run_realtime_turn(tx, subscription, baseline, MAX_REPLY_WAIT).await;
+            approval_task.abort();
         });
 
         Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
@@ -261,7 +268,7 @@ const APPROVAL_CALL_TIMEOUT: Duration = Duration::from_secs(20);
 async fn run_realtime_turn(
     tx: tokio::sync::mpsc::Sender<Result<StreamEvent>>,
     mut subscription: crate::alphacode_muse::gateway::ChatSubscription,
-    cookie: String,
+    baseline: i64,
     max_wait: Duration,
 ) {
     let deadline = tokio::time::Instant::now() + max_wait;
@@ -273,10 +280,8 @@ async fn run_realtime_turn(
     let mut streamed = String::new();
     let mut forwarded_len = 0usize;
     let mut suppress = false;
-    let mut stop_reason = STOP_END_TURN;
-    // In-chat approvals are handled by a sibling task so a decide call cannot
-    // stall the streaming reader on the same connection.
-    let approval_task = tokio::spawn(auto_approve_loop(cookie, deadline));
+    let mut stop_reason = "error";
+    let mut saw_empty_completion = false;
 
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -292,7 +297,10 @@ async fn run_realtime_turn(
                 .await;
             break;
         }
-        let next = tokio::time::timeout(remaining, subscription.events.recv()).await;
+        let next = tokio::select! {
+            _ = tx.closed() => break,
+            next = tokio::time::timeout(remaining, subscription.events.recv()) => next,
+        };
         let event = match next {
             Err(_) => {
                 let _ = tx
@@ -303,10 +311,35 @@ async fn run_realtime_turn(
                     .await;
                 break;
             }
-            Ok(None) => break,
-            Ok(Some(event)) => event,
+            Ok(None) => {
+                let message = if saw_empty_completion {
+                    "Muse completed the turn without sending reply text. Check the Muse chat before retrying."
+                } else {
+                    "Muse closed the reply stream before completing the turn. Check the Muse chat before retrying."
+                };
+                let _ = tx
+                    .send(Ok(StreamEvent::Error {
+                        message: message.to_string(),
+                        retry_after_secs: None,
+                    }))
+                    .await;
+                break;
+            }
+            Ok(Some(Err(error))) => {
+                let _ = tx
+                    .send(Ok(StreamEvent::Error {
+                        message: error.to_string(),
+                        retry_after_secs: None,
+                    }))
+                    .await;
+                break;
+            }
+            Ok(Some(Ok(event))) => event,
         };
 
+        if event.event_name == "message.assistant" && event.seq <= baseline {
+            continue;
+        }
         if let Some(text) = event.text_delta()
             && !text.is_empty()
         {
@@ -343,13 +376,14 @@ async fn run_realtime_turn(
         if let Some((status, final_text)) = event.message_done_status() {
             match status {
                 "completed" => {
-                    // Prefer the accumulated deltas; a resumed stream that delivered
-                    // no deltas falls back to the authoritative final text.
-                    let reply = if streamed.trim().is_empty() {
-                        final_text.clone()
-                    } else {
-                        streamed.clone()
-                    };
+                    // A final snapshot can fill in text the stream did not deliver.
+                    let reply = completed_reply(&streamed, forwarded_len, final_text);
+                    if reply.trim().is_empty() {
+                        // A completion without text can precede the full assistant
+                        // snapshot. Keep reading instead of reporting success.
+                        saw_empty_completion = true;
+                        continue;
+                    }
                     if let Some((name, input)) = parse_tool_request(&reply) {
                         // A tool request: the marker block must not be shown as
                         // prose. Anything before the marker is already visible; any
@@ -397,7 +431,6 @@ async fn run_realtime_turn(
                             retry_after_secs: None,
                         }))
                         .await;
-                    stop_reason = STOP_END_TURN;
                     break;
                 }
             }
@@ -409,7 +442,15 @@ async fn run_realtime_turn(
             stop_reason: Some(stop_reason.to_string()),
         }))
         .await;
-    approval_task.abort();
+}
+
+/// Use a final snapshot when it can extend the visible prefix without
+/// duplicating or rewriting text already sent to the caller.
+fn completed_reply(streamed: &str, forwarded_len: usize, final_text: String) -> String {
+    if !final_text.trim().is_empty() && final_text.starts_with(&streamed[..forwarded_len]) {
+        return final_text;
+    }
+    streamed.to_string()
 }
 
 /// Keep Muse moving without a browser: while a turn is live, poll for pending
@@ -466,6 +507,53 @@ async fn auto_approve_loop(cookie: String, deadline: tokio::time::Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alphacode_muse::gateway::{ChatSubscription, parse_event};
+
+    #[tokio::test]
+    async fn empty_completion_waits_for_the_current_assistant_snapshot() {
+        let (wire_tx, events) = tokio::sync::mpsc::channel(8);
+        for json in [
+            br#"{"event_name":"message.assistant","seq":7,"payload":{"status":"completed","content":"Old reply"}}"#.as_slice(),
+            br#"{"event_name":"delta.message_done","status":"completed"}"#,
+            br#"{"event_name":"message.assistant","seq":8,"payload":{"status":"completed","content":"New reply"}}"#,
+        ] {
+            wire_tx.send(Ok(parse_event(json).unwrap())).await.unwrap();
+        }
+        drop(wire_tx);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        run_realtime_turn(
+            tx,
+            ChatSubscription {
+                events,
+                stream_id: 1,
+            },
+            7,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(
+            rx.recv().await.unwrap().unwrap(),
+            StreamEvent::TextDelta(text) if text == "New reply"
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap().unwrap(),
+            StreamEvent::MessageEnd { stop_reason } if stop_reason.as_deref() == Some("end_turn")
+        ));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn final_snapshot_fills_missing_text_without_duplicating_visible_output() {
+        assert_eq!(
+            completed_reply("", 0, "Final answer".to_string()),
+            "Final answer"
+        );
+        assert_eq!(completed_reply("Hel", 3, "Hello".to_string()), "Hello");
+        assert_eq!(
+            completed_reply("Hel", 3, "Unrelated text".to_string()),
+            "Hel"
+        );
+    }
 
     #[test]
     fn provider_identity_is_stable() {

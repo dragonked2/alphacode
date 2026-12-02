@@ -44,6 +44,8 @@ pub enum ProviderChoice {
     Bedrock,
     #[value(alias = "muse.ai", alias = "muse-ai")]
     Muse,
+    #[value(alias = "muse-code")]
+    Musecode,
     #[value(alias = "azure-openai", alias = "aoai")]
     Azure,
     #[value(alias = "opencode-zen", alias = "zen")]
@@ -174,6 +176,7 @@ impl ProviderChoice {
             Self::Openrouter => "openrouter",
             Self::Bedrock => "bedrock",
             Self::Muse => "muse",
+            Self::Musecode => "musecode",
             Self::Azure => "azure",
             Self::Opencode => "opencode",
             Self::OpencodeGo => "opencode-go",
@@ -262,6 +265,10 @@ const PROVIDER_CHOICE_LOGIN_PROVIDERS: &[(ProviderChoice, LoginProviderDescripto
     (
         ProviderChoice::Muse,
         crate::provider_catalog::MUSE_LOGIN_PROVIDER,
+    ),
+    (
+        ProviderChoice::Musecode,
+        crate::provider_catalog::MUSECODE_LOGIN_PROVIDER,
     ),
     (
         ProviderChoice::Bedrock,
@@ -1707,6 +1714,7 @@ async fn init_provider_with_options(
         | ProviderChoice::Chutes
         | ProviderChoice::AlphaxFree
         | ProviderChoice::Cerebras
+        | ProviderChoice::Musecode
         | ProviderChoice::AlibabaCodingPlan
         | ProviderChoice::GeminiApi
         | ProviderChoice::Tokenrouter

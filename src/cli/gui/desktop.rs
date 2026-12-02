@@ -215,8 +215,8 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
             "Could not start the macOS desktop web view"
         })?;
 
+    let mut webview = Some(webview);
     event_loop.run(move |event, _, control_flow| {
-        let _keep_alive = &webview;
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -248,9 +248,6 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
                 #[cfg(not(windows))]
                 window.set_maximized(!window.is_maximized());
             }
-            Event::UserEvent(UserEvent::Close) => {
-                *control_flow = ControlFlow::Exit;
-            }
             Event::UserEvent(UserEvent::Drag) => {
                 #[cfg(windows)]
                 unsafe {
@@ -268,10 +265,14 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
                 #[cfg(not(windows))]
                 let _ = window.drag_window();
             }
-            Event::WindowEvent {
+            Event::UserEvent(UserEvent::Close)
+            | Event::WindowEvent {
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
             } => {
+                // Wry closes the WebView2 controller on drop. Do it while the
+                // parent window and the native message loop are still alive.
+                drop(webview.take());
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}

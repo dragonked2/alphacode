@@ -520,6 +520,14 @@ fn picker_empty_message(
     }
 }
 
+fn picker_empty_action(picker: &crate::alphacode_tui::tui::InlineInteractiveState) -> &'static str {
+    if picker.preview || picker.filter.is_empty() {
+        "Esc close"
+    } else {
+        "Esc clear"
+    }
+}
+
 pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, area: Rect) {
     let picker = match app.inline_interactive_state() {
         Some(p) => p,
@@ -586,8 +594,19 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
             ));
         }
         if picker.filtered.is_empty() {
+            let action = picker_empty_action(picker);
+            let status = if picker.filter.is_empty() {
+                "No entries"
+            } else {
+                "No matches"
+            };
+            let message = if width >= status.width() + " · ".width() + action.width() {
+                format!("{status} · {action}")
+            } else {
+                truncate_display(action, width)
+            };
             lines.push(Line::styled(
-                truncate_display(picker_empty_message(picker), width),
+                message,
                 Style::default().fg(muted_text_color()),
             ));
         }
@@ -679,11 +698,7 @@ pub(super) fn draw_inline_interactive(frame: &mut Frame, app: &dyn TuiState, are
         ])
     };
     let help = if picker.filtered.is_empty() {
-        if is_preview || picker.filter.is_empty() {
-            "Esc close"
-        } else {
-            "Esc clear"
-        }
+        picker_empty_action(picker)
     } else if is_preview {
         picker.preview_submit_hint().trim()
     } else if !picker.filter.is_empty() {

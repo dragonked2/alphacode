@@ -1632,6 +1632,7 @@ pub(super) async fn handle_client(
                 client_instance_id,
                 client_has_local_history,
                 allow_session_takeover,
+                swarm_enabled: subscribe_swarm_enabled,
                 terminal_env,
             } => {
                 if let Err(message) =
@@ -1643,6 +1644,12 @@ pub(super) async fn handle_client(
                         retry_after_secs: None,
                     });
                     continue;
+                }
+                if !client_subscribed
+                    && target_session_id.is_none()
+                    && let Some(enabled) = subscribe_swarm_enabled
+                {
+                    swarm_enabled = enabled;
                 }
                 current_client_instance_id = client_instance_id.clone();
                 {

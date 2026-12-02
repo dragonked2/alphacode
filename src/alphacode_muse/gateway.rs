@@ -605,7 +605,7 @@ impl MuseGateway {
 pub struct ChatSubscription {
     /// Server-pushed events, in order, until the subscription ends or the
     /// gateway disconnects.
-    pub events: tokio::sync::mpsc::Receiver<MuseEvent>,
+    pub events: tokio::sync::mpsc::Receiver<Result<MuseEvent>>,
     /// The gateway stream id the subscription runs on.
     pub stream_id: i64,
 }
@@ -673,28 +673,45 @@ impl MuseGateway {
             let mut splitter = JsonStreamSplitter::default();
             loop {
                 let deadline = Instant::now() + idle_timeout;
-                match self.try_read_frame(deadline).await {
+                let next = tokio::select! {
+                    _ = tx.closed() => return,
+                    next = self.try_read_frame(deadline) => next,
+                };
+                match next {
                     Ok(Some(frame)) if frame.stream_id == stream_id => {
-                        let chunk = match frame.body_chunk {
-                            Some(chunk) => chunk,
-                            None => {
-                                // A terminal response (e.g. an error frame from
-                                // the subscription setup) ends the stream.
-                                if frame.response.is_some() {
-                                    break;
+                        if let Some(reset) = frame.reset {
+                            let _ = tx
+                                .send(Err(anyhow::anyhow!(
+                                    "Muse gateway reset the chat subscription: {}",
+                                    reset.reason
+                                )))
+                                .await;
+                            return;
+                        }
+                        if let Some(response) = &frame.response
+                            && !(200..300).contains(&response.status)
+                        {
+                            let _ = tx
+                                .send(Err(anyhow::anyhow!(
+                                    "Muse rejected the chat subscription (status {}).",
+                                    response.status
+                                )))
+                                .await;
+                            return;
+                        }
+                        let response_body = frame.response.map(|r| (r.body, r.end_body));
+                        let chunk_body = frame.body_chunk.map(|c| (c.data, c.end_body));
+                        for (data, ended) in response_body.into_iter().chain(chunk_body) {
+                            for raw in splitter.push(&data) {
+                                if let Some(event) = parse_event(&raw)
+                                    && tx.send(Ok(event)).await.is_err()
+                                {
+                                    return;
                                 }
-                                continue;
                             }
-                        };
-                        for raw in splitter.push(&chunk.data) {
-                            if let Some(event) = parse_event(&raw)
-                                && tx.send(event).await.is_err()
-                            {
+                            if ended {
                                 return;
                             }
-                        }
-                        if chunk.end_body {
-                            break;
                         }
                     }
                     // A frame for another stream (an approval decide racing the
@@ -702,7 +719,10 @@ impl MuseGateway {
                     Ok(Some(_)) => continue,
                     // Idle: keep the subscription open until the gateway closes.
                     Ok(None) => continue,
-                    Err(_) => break,
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                        break;
+                    }
                 }
             }
         });
@@ -862,10 +882,18 @@ pub struct MuseEvent {
 }
 
 impl MuseEvent {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.data
+            .get("payload")
+            .and_then(|payload| payload.get(name))
+            .and_then(|value| value.as_str())
+            .or_else(|| self.data.get(name).and_then(|value| value.as_str()))
+    }
+
     /// Text appended by this event, if it is `delta.text_append`.
     pub fn text_delta(&self) -> Option<&str> {
         (self.event_name == "delta.text_append")
-            .then(|| self.data.get("text").and_then(|v| v.as_str()))
+            .then(|| self.field("text"))
             .flatten()
     }
 
@@ -875,16 +903,20 @@ impl MuseEvent {
         if self.event_name != "delta.message_done" && self.event_name != "message.assistant" {
             return None;
         }
-        let status = self
-            .data
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("completed");
+        let status = self.field("status");
+        if self.event_name == "message.assistant"
+            && (!matches!(status, Some("completed" | "interrupted" | "failed"))
+                || self
+                    .field("reply_to_message_id")
+                    .is_some_and(|id| !id.is_empty()))
+        {
+            return None;
+        }
+        let status = status.unwrap_or("completed");
         let text = self
-            .data
-            .get("display_text")
-            .or_else(|| self.data.get("content"))
-            .and_then(|v| v.as_str())
+            .field("display_text")
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| self.field("content"))
             .unwrap_or("")
             .to_string();
         Some((status, text))
@@ -897,12 +929,8 @@ impl MuseEvent {
             "delta.tool_done" | "tool_call.completed" => "completed",
             _ => return None,
         };
-        let name = self.data.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let tool_type = self
-            .data
-            .get("tool_type")
-            .and_then(|v| v.as_str())
-            .unwrap_or(name);
+        let name = self.field("name").unwrap_or("");
+        let tool_type = self.field("tool_type").unwrap_or(name);
         Some((name, tool_type, status))
     }
 }
@@ -1382,6 +1410,30 @@ mod tests {
             Some(("completed", "Hello".to_string()))
         );
         assert_eq!(done.text_delta(), None);
+    }
+
+    #[test]
+    fn assistant_snapshot_requires_status_and_reads_nested_content() {
+        let pending = parse_event(
+            br#"{"event_name":"message.assistant","seq":7,"payload":{"display_text":"draft"}}"#,
+        )
+        .unwrap();
+        assert_eq!(pending.message_done_status(), None);
+
+        let proactive = parse_event(
+            br#"{"event_name":"message.assistant","seq":8,"payload":{"status":"completed","reply_to_message_id":"self","display_text":"background"}}"#,
+        )
+        .unwrap();
+        assert_eq!(proactive.message_done_status(), None);
+
+        let done = parse_event(
+            br#"{"event_name":"message.assistant","seq":9,"payload":{"status":"completed","display_text":"","content":"Final answer"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            done.message_done_status(),
+            Some(("completed", "Final answer".to_string()))
+        );
     }
 
     #[test]
