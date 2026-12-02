@@ -304,6 +304,7 @@ fn test_remote_fatal_model_endpoint_error_fails_fast_without_retry_budget() {
 
 #[test]
 fn replacement_server_status_renders_in_the_terminal_buffer() {
+    let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
     let state = remote::RemoteRunState {
         reconnect_attempts: 2,
@@ -315,7 +316,7 @@ fn replacement_server_status_renders_in_the_terminal_buffer() {
         "server unavailable; starting a replacement server",
     );
     app.push_display_message(DisplayMessage::system(message));
-    let backend = ratatui::backend::TestBackend::new(140, 35);
+    let backend = ratatui::backend::TestBackend::new(160, 35);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal
         .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app))
@@ -323,7 +324,7 @@ fn replacement_server_status_renders_in_the_terminal_buffer() {
     let buffer = terminal.backend().buffer();
     let rendered = (0..35)
         .map(|y| {
-            (0..140)
+            (0..160)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect::<String>()
         })

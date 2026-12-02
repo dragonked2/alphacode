@@ -1310,6 +1310,12 @@ pub(crate) fn clear_widget_placements_for_tests() {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn reset_widget_state_for_tests() {
+    *get_or_init_state() = Some(WidgetsState::default());
+    store_close_targets(&[]);
+}
+
 /// Calculate the height needed for a specific widget type
 pub(crate) fn calculate_widget_height(
     kind: WidgetKind,

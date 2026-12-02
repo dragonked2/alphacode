@@ -544,7 +544,7 @@ fn swarm_strip_stands_down_through_dock_blinks() {
     use crate::alphacode_tui::tui::info_widget::{
         WidgetKind, calculate_placements, swarm_strip_stands_down_for_dock,
     };
-    crate::alphacode_tui::tui::info_widget::clear_widget_placements_for_tests();
+    crate::alphacode_tui::tui::info_widget::reset_widget_state_for_tests();
 
     let mut coordinator = strip_member("s0", "researcher", "running");
     coordinator.role = Some("coordinator".to_string());
@@ -659,6 +659,7 @@ fn swarm_strip_stands_down_through_dock_blinks() {
 #[test]
 fn swarm_dock_widget_full_render_writes_agent_rows_in_margin() {
     let _lock = viewport_snapshot_test_lock();
+    crate::alphacode_tui::tui::info_widget::reset_widget_state_for_tests();
     let mut coordinator = strip_member("s0", "researcher", "running");
     coordinator.role = Some("coordinator".to_string());
     coordinator.output_tail = Some("tracing the refresh path".to_string());
