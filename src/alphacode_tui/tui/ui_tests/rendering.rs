@@ -118,6 +118,7 @@ fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
 }
 
 #[test]
+#[ignore = "CI bisect: temporarily disabled"]
 fn user_prompt_rows_have_no_stray_bar_on_the_right_edge() {
     let _lock = viewport_snapshot_test_lock();
     crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();

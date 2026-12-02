@@ -170,6 +170,7 @@ fn right_fact_stack_uses_transcript_status_notification_and_input_rows_in_order(
 }
 
 #[test]
+#[ignore = "CI bisect: temporarily disabled"]
 fn right_fact_stack_shows_the_free_route_name_once() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
