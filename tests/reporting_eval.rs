@@ -18,28 +18,15 @@ use alphacode::alphacode_security_core::{
     SeverityEvidenceTier as EvidenceTier, VulnerabilityClass, category_natural_severity,
 };
 
-fn cvss(av: &str, ac: &str, pr: &str, ui: &str, s: &str, c: &str, i: &str, a: &str) -> CvssInputs {
-    CvssInputs {
-        attack_vector: Some(av.into()),
-        attack_complexity: Some(ac.into()),
-        privileges_required: Some(pr.into()),
-        user_interaction: Some(ui.into()),
-        scope: Some(s.into()),
-        confidentiality: Some(c.into()),
-        integrity: Some(i.into()),
-        availability: Some(a.into()),
-    }
-}
-
 fn assess_input(
-    class: VulnerabilityClass,
+    class: &VulnerabilityClass,
     tier: EvidenceTier,
     impact: &str,
     cvss_in: Option<CvssInputs>,
 ) -> SeverityAssessmentInput {
     SeverityAssessmentInput {
         evidence_tier: tier,
-        category_suggested_severity: Some(category_natural_severity(&class)),
+        category_suggested_severity: Some(category_natural_severity(class)),
         underlying_defect: "synthetic fixture defect".into(),
         preconditions: vec!["synthetic precondition".into()],
         demonstrated_behavior: "synthetic demonstrated behavior".into(),
@@ -73,7 +60,7 @@ fn identical_evidence_proposes_identical_severity_across_categories() {
         .iter()
         .map(|class| {
             SeverityAssessment::assess(&assess_input(
-                class.clone(),
+                class,
                 EvidenceTier::Reproduced,
                 "a local consequence was demonstrated",
                 None,
@@ -94,21 +81,21 @@ fn identical_evidence_proposes_identical_severity_across_categories() {
 fn severity_tracks_evidence_tier_for_one_category() {
     let class = VulnerabilityClass::SqlInjection;
     let pattern = SeverityAssessment::assess(&assess_input(
-        class,
+        &class,
         EvidenceTier::PatternObserved,
         "",
         None,
     ));
     let traced =
-        SeverityAssessment::assess(&assess_input(class, EvidenceTier::PathTraced, "", None));
+        SeverityAssessment::assess(&assess_input(&class, EvidenceTier::PathTraced, "", None));
     let reproduced = SeverityAssessment::assess(&assess_input(
-        class,
+        &class,
         EvidenceTier::Reproduced,
         "a canary row was returned",
         None,
     ));
     let validated = SeverityAssessment::assess(&assess_input(
-        class,
+        &class,
         EvidenceTier::ImpactValidated,
         "another tenant's records were read end to end",
         None,
@@ -125,19 +112,19 @@ fn severity_tracks_evidence_tier_for_one_category() {
 #[test]
 fn computed_cvss_lowers_an_anchor_pleasing_rating() {
     let assessment = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::IdorBola,
+        &VulnerabilityClass::IdorBola,
         EvidenceTier::ImpactValidated,
         "one other account's record readable",
-        Some(cvss(
-            "network",
-            "low",
-            "low",
-            "none",
-            "unchanged",
-            "low",
-            "none",
-            "none",
-        )),
+        Some(CvssInputs {
+            attack_vector: Some("network".into()),
+            attack_complexity: Some("low".into()),
+            privileges_required: Some("low".into()),
+            user_interaction: Some("none".into()),
+            scope: Some("unchanged".into()),
+            confidentiality: Some("low".into()),
+            integrity: Some("none".into()),
+            availability: Some("none".into()),
+        }),
     ));
     let score = assessment.cvss.as_ref().and_then(|c| c.score()).unwrap();
     assert!((score - 4.3).abs() < 0.051, "score {score}");
@@ -154,26 +141,26 @@ fn computed_cvss_lowers_an_anchor_pleasing_rating() {
 #[test]
 fn critical_requires_validated_impact_and_a_computed_critical_score() {
     let scored = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::Ssrf,
+        &VulnerabilityClass::Ssrf,
         EvidenceTier::ImpactValidated,
         "internal service responses readable from the internet-facing endpoint",
-        Some(cvss(
-            "network",
-            "low",
-            "none",
-            "none",
-            "unchanged",
-            "high",
-            "high",
-            "high",
-        )),
+        Some(CvssInputs {
+            attack_vector: Some("network".into()),
+            attack_complexity: Some("low".into()),
+            privileges_required: Some("none".into()),
+            user_interaction: Some("none".into()),
+            scope: Some("unchanged".into()),
+            confidentiality: Some("high".into()),
+            integrity: Some("high".into()),
+            availability: Some("high".into()),
+        }),
     ));
     assert_eq!(scored.proposed, Severity::Critical);
 
     // Same tier and impact text, no recorded metrics: High, with the
     // missing metrics named as the evidence still needed.
     let unscored = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::Ssrf,
+        &VulnerabilityClass::Ssrf,
         EvidenceTier::ImpactValidated,
         "internal service responses readable from the internet-facing endpoint",
         None,
@@ -195,7 +182,7 @@ fn critical_requires_validated_impact_and_a_computed_critical_score() {
 #[test]
 fn adaptive_rendering_scales_with_the_finding() {
     let assessment = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::InformationDisclosure,
+        &VulnerabilityClass::InformationDisclosure,
         EvidenceTier::PatternObserved,
         "",
         None,
@@ -225,7 +212,7 @@ fn adaptive_rendering_scales_with_the_finding() {
 #[test]
 fn review_distinguishes_a_ready_report_from_an_inflated_one() {
     let assessment = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::IdorBola,
+        &VulnerabilityClass::IdorBola,
         EvidenceTier::Reproduced,
         "the second account read the first account's record",
         None,
@@ -294,7 +281,7 @@ fn review_distinguishes_a_ready_report_from_an_inflated_one() {
 #[test]
 fn review_blocks_a_draft_that_inflates_severity() {
     let assessment = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::OpenRedirect,
+        &VulnerabilityClass::OpenRedirect,
         EvidenceTier::Reproduced,
         "browser redirected to an attacker-controlled origin",
         None,
@@ -329,7 +316,7 @@ fn review_blocks_a_draft_that_inflates_severity() {
 #[test]
 fn inconclusive_proof_is_surfaced_by_analysis_and_review() {
     let assessment = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::Xss,
+        &VulnerabilityClass::Xss,
         EvidenceTier::Reproduced,
         "script executed in the page",
         None,
@@ -365,7 +352,7 @@ fn inconclusive_proof_is_surfaced_by_analysis_and_review() {
 #[test]
 fn missing_evidence_is_named_concretely() {
     let assessment = SeverityAssessment::assess(&assess_input(
-        VulnerabilityClass::SqlInjection,
+        &VulnerabilityClass::SqlInjection,
         EvidenceTier::PatternObserved,
         "",
         None,
@@ -405,7 +392,7 @@ fn missing_evidence_is_named_concretely() {
 #[test]
 fn duplicate_risk_is_priced_without_changing_severity() {
     let mut input = assess_input(
-        VulnerabilityClass::IdorBola,
+        &VulnerabilityClass::IdorBola,
         EvidenceTier::ImpactValidated,
         "another account's record read end to end",
         None,
