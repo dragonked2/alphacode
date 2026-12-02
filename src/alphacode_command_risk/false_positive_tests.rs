@@ -392,3 +392,70 @@ fn python_script_path_is_still_a_target() {
         "a destructive verb writing to a protected path is still caught"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Regression: an in-tree glob is routine cleanup, not a held command.
+
+/// `rm -rf build/*` deletes build output that the session itself produced. The
+/// glob branch used to return `Confirm` (with a concrete target) before the
+/// working-directory check ran, so this routine cleanup was held for a
+/// justification the user could never satisfy from a normal prompt. The finding
+/// stays `Confirm` as a recorded verdict, but without a concrete target it is not
+/// held by stage 2.
+#[test]
+fn a_glob_inside_the_working_directory_is_not_held() {
+    for command in [
+        "rm -rf build/*",
+        "rm -rf target/debug/*",
+        "rm -f src/*.bak",
+        "rm -rf ./*",
+    ] {
+        let assessment = assess(command, &ctx());
+        assert_ne!(
+            assessment.level,
+            RiskLevel::Catastrophic,
+            "in-tree glob must never be catastrophic: {command}"
+        );
+        assert_eq!(
+            super::gate(&assessment, &super::Justification::default()),
+            super::GateOutcome::Allow,
+            "in-tree glob must run, not be held: {command} ({:?})",
+            assessment.findings
+        );
+    }
+}
+
+/// A glob whose parent is *outside* the working directory keeps a concrete
+/// target, so stage 2 still holds it: the tool cannot enumerate its footprint,
+/// and it is not the session's own scratch space. The in-tree exemption must not
+/// widen this.
+#[test]
+fn a_glob_outside_the_working_directory_is_still_held() {
+    let ctx = RiskContext {
+        working_dir: Some(if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\work\proj")
+        } else {
+            std::path::PathBuf::from("/work/proj")
+        }),
+        home_dir: Some(if cfg!(windows) {
+            std::path::PathBuf::from(r"C:\Users\other")
+        } else {
+            std::path::PathBuf::from("/home/other")
+        }),
+    };
+    let assessment = assess("rm -rf /var/log/app/*.log", &ctx);
+    assert_eq!(
+        assessment.level,
+        RiskLevel::Confirm,
+        "a glob outside the working directory stays Confirm: {:?}",
+        assessment.findings
+    );
+    assert!(
+        matches!(
+            super::gate(&assessment, &super::Justification::default()),
+            super::GateOutcome::Prompt { .. }
+        ),
+        "a glob outside the working directory must still be held: {:?}",
+        assessment.findings
+    );
+}

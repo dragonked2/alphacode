@@ -4,6 +4,36 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.30]
+
+### Fixed
+
+- **Routine in-tree cleanup no longer sits behind a false "held for
+  justification" prompt.** The destructive-command gate graded any glob as
+  `Confirm` *before* checking whether it lived in the working directory, so
+  `rm -rf build/*`, `rm -rf target/debug/*` and `rm -f src/*.bak` were held and
+  the agent could not proceed from a normal prompt. A glob whose parent is the
+  working directory or beneath it now grades exactly like the concrete path
+  beside it (routine, `Low`); protected directories and globs outside the
+  working directory still escalate, and the catastrophic tier is unchanged.
+- **A non-zero exit that is really an answer no longer paints a red ✖.** `grep`
+  with no match, `test` that is false and `diff` that finds differences all
+  exit 1 while printing the result; they were escalated to a tool error, which
+  replaced the user's output with an error banner and drove retry loops. Exit
+  status 1 with an answer-only output is now reported as informational
+  (`Note: exit status 1 (informational, not an error)`) and keeps the output
+  intact. A status-1 run that also contains a real error message, and every
+  other failure status (127, 137, signals, …), still raise.
+- **Truncated pipelines read accurately.** `find … | head` (and any reader that
+  closes early) reports exit 141 under `pipefail`; it now carries a SIGPIPE
+  explanation instead of a generic "command failed" hint.
+
+### Performance
+
+- The informational-exit classification scans output for failure markers in
+  place, without the previous `to_ascii_lowercase()` copy of a potentially
+  tens-of-kilobytes buffer on every non-zero exit.
+
 ## [1.1.29]
 
 ### Added

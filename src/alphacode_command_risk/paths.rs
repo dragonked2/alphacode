@@ -496,12 +496,42 @@ pub fn classify_target(
                 target: Some(raw.to_string()),
             });
         }
+        // Everything below a *working-directory* parent is already inside the
+        // session's own blast radius. A glob there has exactly the blast radius of
+        // the concrete path beside it, which this same function grades as routine
+        // (`recursive delete inside the working directory` -> Low). The glob
+        // branch used to escalate first with a concrete target, so `rm -rf
+        // build/*`, `rm -rf target/debug/*` and `rm -f src/*.bak` were held for a
+        // justification -- a false positive on the most routine cleanup an agent
+        // performs, and one a user could not clear without re-issuing the command
+        // with a paragraph of text.
+        //
+        // The level stays `Confirm` (an unenumerated wildcard is still worth
+        // surfacing as a recorded verdict), but an in-tree finding carries **no
+        // concrete target**. Stage 2 holds only `Confirm` findings that name one
+        // (`gate.rs`), so an in-tree glob is surfaced without blocking. Protected
+        // directories and globs whose parent is outside the working directory keep
+        // their concrete target and are still held.
+        let glob_parent_inside_working_dir = expanded
+            .parent()
+            .is_some_and(|parent_of_glob| is_inside_working_dir(parent_of_glob, ctx));
         return Some(RiskFinding {
             level: RiskLevel::Confirm,
-            reason: "target contains a glob, so the exact set of affected files \
-                     is not known before execution"
-                .to_string(),
-            target: Some(raw.to_string()),
+            reason: if glob_parent_inside_working_dir {
+                "target contains a glob inside the working directory, so the exact \
+                 set of affected files is not known before execution (routine, \
+                 in-tree)"
+                    .to_string()
+            } else {
+                "target contains a glob, so the exact set of affected files \
+                 is not known before execution"
+                    .to_string()
+            },
+            target: if glob_parent_inside_working_dir {
+                None
+            } else {
+                Some(raw.to_string())
+            },
         });
     }
 

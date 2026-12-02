@@ -8,6 +8,15 @@ pub(super) struct CommandFailure {
 
 impl CommandFailure {
     pub(super) fn check(output: ToolOutput) -> Result<ToolOutput> {
+        // A non-zero exit is a real failure only when it is NOT informational.
+        // `grep` with no match exits 1, `test`/`[` exit 1 for a false condition,
+        // and `find`/`ls` can exit 1 for an unreadable path -- all ordinary,
+        // expected outcomes whose output is the *answer*, not an error. Treating
+        // every one of them as a hard error painted a red `✖` over a correct
+        // result and replaced the content with an error banner.
+        if command_output_is_informational(&output) {
+            return Ok(output);
+        }
         match output
             .metadata
             .as_ref()
@@ -987,6 +996,91 @@ fn pipeline_success_is_unverified(
     output_is_empty && exit_code == Some(0) && cmd_str.contains('|')
 }
 
+/// Whether a command's non-zero exit status is an expected, informative outcome
+/// rather than a failure worth surfacing as an error.
+///
+/// The bash tool is used for discovery as much as for building: `grep` to find a
+/// symbol, `rg` to confirm a pattern is absent, `test -f` to branch on a path's
+/// existence. All of those signal "nothing matched"/"not there" through a
+/// non-zero status while printing the answer on stdout. Escalating that to a
+/// tool error hid the result behind a red ✖ banner and told the model the run
+/// had failed, which is both wrong and a direct cause of retry spirals.
+///
+/// This only relaxes the exit status; the output (including the `Exit code: N`
+/// line appended by [`format_command_output`]) is still returned unchanged, so a
+/// reader can always see that the command exited non-zero. Genuine failures --
+/// a compiler error, a missing program (127), an OOM kill (137), a signal --
+/// are not in the informational set and still raise.
+pub(super) fn command_output_is_informational(output: &ToolOutput) -> bool {
+    let Some(code) = output
+        .metadata
+        .as_ref()
+        .and_then(|value| value.get("process_exit_code"))
+        .and_then(|value| value.as_i64())
+    else {
+        return false;
+    };
+    if code == 0 {
+        return true;
+    }
+    // 1 is the universal "the predicate was false / nothing matched" status.
+    // It is the search-and-compare idiom, not a crash. Every other non-zero
+    // status keeps its failure meaning.
+    if code != 1 {
+        return false;
+    }
+    // A signal-closed pipeline stage (`find | head` under `pipefail` reports
+    // 141) is similarly routine; but 141 is not 1, so it is handled by the
+    // hint in `format_command_output` rather than being silently swallowed.
+    let text = &output.output;
+    !contains_failure_marker(text)
+}
+
+/// Substrings that mean "this exit 1 is a real error, not a no-match".
+///
+/// Kept deliberately small and specific: an empty or answer-only output with
+/// status 1 is informational, but any of these phrases means the command
+/// actually broke and must keep its error status.
+///
+/// The scan is ASCII case-insensitive and allocation-free. The previous shape
+/// (`text.to_ascii_lowercase()` then `contains`) copied the entire output -- which
+/// can be tens of kilobytes -- just to look for twelve short markers, and did it
+/// twice per non-zero exit once the informational check landed. `haystack` is
+/// scanned in place instead.
+fn contains_failure_marker(text: &str) -> bool {
+    const FAILURE_MARKERS: &[&str] = &[
+        "error:",
+        "fatal:",
+        "command not found",
+        "no such file or directory",
+        "permission denied",
+        "cannot open",
+        "syntax error",
+        "unexpected eof",
+        "traceback (most recent call last)",
+        "panic",
+        "segmentation fault",
+        "core dumped",
+    ];
+    let haystack = text.as_bytes();
+    FAILURE_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_case_insensitive(haystack, marker.as_bytes()))
+}
+
+/// Whether `haystack` contains `needle`, comparing ASCII letters
+/// case-insensitively. Both inputs must be UTF-8 text; a byte-wise scan is safe
+/// here because every marker and every marker character is ASCII, and ASCII
+/// bytes never occur inside a multi-byte UTF-8 sequence.
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 #[cfg(unix)]
 /// Open a detached command's output file owner-only (0600), the same
 /// treatment the background manager gives its own output files. The file
@@ -1056,8 +1150,18 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
     }
 
     if let Some(code) = exit_code.filter(|code| *code != 0) {
-        output.push_str(&format!("\n\nExit code: {}", code));
         let lower = output.to_ascii_lowercase();
+        // Exit 1 with an answer-only output is informational. Say so with a
+        // marker the TUI does not paint as an error, so a correct `grep` miss or
+        // a false `test` no longer shows a red ✖ over the user's own result.
+        // The transcript-render heuristic keys on `Exit code:`; `Note:` does not
+        // match it, and the hint below already explains what status 1 means.
+        let informational = code == 1 && !contains_failure_marker(&output);
+        if informational {
+            output.push_str("\n\nNote: exit status 1 (informational, not an error)");
+        } else {
+            output.push_str(&format!("\n\nExit code: {}", code));
+        }
 
         // On Windows, common failure patterns get actionable hints so the
         // model self-corrects instead of spiraling through retries.
@@ -1106,6 +1210,22 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
         } else if code == 137 {
             output
                 .push_str("\nHint: Process killed (OOM or SIGKILL). Reduce scope or check memory.");
+        } else if code == 141 {
+            // 128 + SIGPIPE. `find | head`, `cat | head` and `grep | head` close
+            // the upstream stage as soon as the reader has enough, so `pipefail`
+            // reports the upstream stage's SIGPIPE. The pipeline still produced
+            // the answer, so this is expected, not a failure.
+            output.push_str(
+                "\nHint: SIGPIPE (141): a reader in the pipeline (`head`, `grep -m`, \
+                 `sed q`) closed early, so an earlier stage was signalled. This is \
+                 normal for a truncated pipeline and does not mean the command failed.",
+            );
+        } else if informational {
+            output.push_str(
+                "\nHint: Exit status 1 without an error message is usually an \
+                 informational result (`grep`/`rg` found no match, `test` was false, \
+                 `diff` found differences). The output above is the answer.",
+            );
         } else if (2..=125).contains(&code) {
             // Standard shell exit codes: generic failure hint
             output.push_str("\nHint: Command failed. Check the error output above for details.");
@@ -2881,5 +3001,85 @@ mod detached_output_tests {
         assert_eq!(mode_of(&existing), 0o644);
         let _file = open_detached_output(&existing).expect("open existing");
         assert_eq!(mode_of(&existing), 0o600);
+    }
+}
+
+#[cfg(test)]
+mod informational_exit_tests {
+    use super::{CommandFailure, command_output_is_informational, format_command_output};
+    use crate::alphacode_tool_types::ToolOutput;
+    use serde_json::json;
+
+    fn with_code(code: i64, output: &str) -> ToolOutput {
+        ToolOutput::new(output).with_metadata(json!({"process_exit_code": code}))
+    }
+
+    /// `grep` with no match exits 1 and prints nothing. That is an answer, not a
+    /// failure, so it must neither raise nor render as an error.
+    #[test]
+    fn a_no_match_exit_status_is_informational() {
+        let no_match = with_code(1, "");
+        assert!(command_output_is_informational(&no_match));
+        assert!(CommandFailure::check(no_match).is_ok());
+    }
+
+    /// A real failure (compiler error, missing program) keeps status 1 *and* an
+    /// error message, so it must still raise.
+    #[test]
+    fn a_status_one_with_an_error_message_still_raises() {
+        for text in [
+            "error: could not compile `x`",
+            "bash: nope: command not found",
+            "cat: /root/x: Permission denied",
+        ] {
+            let failed = with_code(1, text);
+            assert!(
+                !command_output_is_informational(&failed),
+                "must stay an error: {text}"
+            );
+            assert!(CommandFailure::check(failed).is_err(), "{text}");
+        }
+    }
+
+    /// Distinct failure statuses are never informational regardless of output.
+    #[test]
+    fn non_one_failure_statuses_still_raise() {
+        for code in [2, 127, 130, 137, 141] {
+            let failed = with_code(code, "");
+            assert!(!command_output_is_informational(&failed), "code {code}");
+            assert!(CommandFailure::check(failed).is_err(), "code {code}");
+        }
+    }
+
+    /// A successful command is always allowed through.
+    #[test]
+    fn zero_exit_is_always_ok() {
+        assert!(CommandFailure::check(with_code(0, "hi")).is_ok());
+    }
+
+    /// The rendered text distinguishes informational status 1 from a real
+    /// failure, so the transcript does not paint a red ✖ over a correct result.
+    #[test]
+    fn format_marks_informational_status_one_without_the_failure_marker() {
+        let informational = format_command_output(String::new(), Some(1));
+        assert!(
+            !informational.contains("Exit code:"),
+            "informational exit must not use the failure marker: {informational}"
+        );
+        assert!(informational.contains("informational"));
+
+        let failure = format_command_output("error: boom".to_string(), Some(1));
+        assert!(
+            failure.contains("Exit code: 1"),
+            "a real failure keeps the exit marker: {failure}"
+        );
+    }
+
+    /// SIGPIPE from a truncated pipeline gets an accurate, non-alarming hint.
+    #[test]
+    fn sigpipe_gets_an_expected_outcome_hint() {
+        let output = format_command_output("some lines".to_string(), Some(141));
+        assert!(output.contains("SIGPIPE"), "{output}");
+        assert!(output.contains("Exit code: 141"), "{output}");
     }
 }
