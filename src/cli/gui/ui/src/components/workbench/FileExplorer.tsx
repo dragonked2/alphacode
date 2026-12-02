@@ -380,24 +380,27 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
               onClick={() => startAction({ type: 'create_file', basePath: '' })}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-white/5 transition-colors cursor-pointer"
               title={isAr ? 'ملف جديد' : 'New File'}
+              aria-label={isAr ? 'ملف جديد' : 'New File'}
             >
-              <FilePlus size={14} />
+              <FilePlus size={14} aria-hidden="true" />
             </button>
             <button
               disabled={!workingDir || connectionStatus !== 'connected'}
               onClick={() => startAction({ type: 'create_dir', basePath: '' })}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-white/5 transition-colors cursor-pointer"
               title={isAr ? 'مجلد جديد' : 'New Folder'}
+              aria-label={isAr ? 'مجلد جديد' : 'New Folder'}
             >
-              <FolderPlus size={14} />
+              <FolderPlus size={14} aria-hidden="true" />
             </button>
             <button
               onClick={() => loadFiles(true)}
               disabled={loadingFiles}
               className="p-1.5 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-white/5 transition-colors cursor-pointer"
               title={isAr ? 'تحديث قائمة الملفات' : 'Refresh file list'}
+              aria-label={isAr ? 'تحديث قائمة الملفات' : 'Refresh file list'}
             >
-              <RefreshCw size={13} className={cn(loadingFiles && 'animate-spin text-[var(--ac-gold)]')} />
+              <RefreshCw size={13} aria-hidden="true" className={cn(loadingFiles && 'animate-spin text-[var(--ac-gold)]')} />
             </button>
           </div>
         </div>
@@ -413,10 +416,12 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 {pendingAction.type === 'delete' && (isAr ? 'تأكيد الحذف' : 'Confirm Delete')}
               </span>
               <button
+                type="button"
                 onClick={() => setPendingAction(null)}
+                aria-label={isAr ? 'إلغاء الإجراء' : 'Cancel action'}
                 className="text-[var(--ac-text-muted)] hover:text-white cursor-pointer"
               >
-                <X size={13} />
+                <X size={13} aria-hidden="true" />
               </button>
             </div>
 
@@ -446,6 +451,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                 <input
                   ref={actionInputRef}
                   type="text"
+                  aria-label={isAr ? 'مسار الملف أو المجلد' : 'File or folder path'}
                   value={actionInput}
                   onChange={e => setActionInput(e.target.value)}
                   onKeyDown={e => {
@@ -480,14 +486,15 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
             <Search size={13} className="text-[var(--ac-text-dim)] shrink-0" />
             <input
               type="text"
+              aria-label={isAr ? 'تصفية الملفات' : 'Search files'}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               placeholder={isAr ? 'تصفية الملفات…' : 'Search files…'}
               className="w-full bg-transparent text-xs text-[var(--ac-text)] outline-none"
             />
             {searchQuery && (
-              <button onClick={() => setSearchQuery('')} className="text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]">
-                <X size={12} />
+              <button type="button" onClick={() => setSearchQuery('')} aria-label={isAr ? 'مسح تصفية الملفات' : 'Clear file search'} className="text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]">
+                <X size={12} aria-hidden="true" />
               </button>
             )}
           </div>
@@ -652,8 +659,9 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   onClick={handleCopy}
                   className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/5 hover:bg-white/10 text-[var(--ac-text)] border border-white/5 hover:border-[var(--ac-gold)]/30 transition-all cursor-pointer"
                   title={isAr ? 'نسخ المحتوى' : 'Copy Content'}
+                  aria-label={isAr ? 'نسخ المحتوى' : 'Copy Content'}
                 >
-                  {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+                  {copied ? <Check size={13} aria-hidden="true" className="text-emerald-400" /> : <Copy size={13} aria-hidden="true" />}
                 </button>
 
                 )}
@@ -664,8 +672,9 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   onClick={closeFile}
                   className="p-1 rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] hover:bg-white/10 transition-colors cursor-pointer"
                   title={isAr ? 'إغلاق' : 'Close'}
+                  aria-label={isAr ? 'إغلاق الملف' : 'Close file'}
                 >
-                  <X size={15} />
+                  <X size={15} aria-hidden="true" />
                 </button>
               </div>
             </div>
@@ -786,22 +795,25 @@ function renderTree(
                 onClick={() => onAction({ type: 'create_file', basePath: node.path })}
                 className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)]"
                 title={isAr ? 'ملف جديد هنا' : 'New file here'}
+                aria-label={isAr ? `ملف جديد في ${node.path}` : `New file in ${node.path}`}
               >
-                <FilePlus size={11} />
+                <FilePlus size={11} aria-hidden="true" />
               </button>
               <button
                 onClick={() => onAction({ type: 'rename', targetPath: node.path })}
                 className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
                 title={isAr ? 'إعادة تسمية' : 'Rename'}
+                aria-label={isAr ? `إعادة تسمية ${node.path}` : `Rename ${node.path}`}
               >
-                <Pencil size={11} />
+                <Pencil size={11} aria-hidden="true" />
               </button>
               <button
                 onClick={() => onAction({ type: 'delete', targetPath: node.path })}
                 className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-rose-400"
                 title={isAr ? 'حذف' : 'Delete'}
+                aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
               >
-                <Trash2 size={11} />
+                <Trash2 size={11} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -849,15 +861,17 @@ function renderTree(
             onClick={() => onAction({ type: 'rename', targetPath: node.path })}
             className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
             title={isAr ? 'إعادة تسمية' : 'Rename'}
+            aria-label={isAr ? `إعادة تسمية ${node.path}` : `Rename ${node.path}`}
           >
-            <Pencil size={11} />
+            <Pencil size={11} aria-hidden="true" />
           </button>
           <button
             onClick={() => onAction({ type: 'delete', targetPath: node.path })}
             className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-rose-400"
             title={isAr ? 'حذف' : 'Delete'}
+            aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
           >
-            <Trash2 size={11} />
+            <Trash2 size={11} aria-hidden="true" />
           </button>
         </div>
       </div>

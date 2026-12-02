@@ -424,6 +424,7 @@ export function ToolsCatalogModal({
             />
             <input
               type="text"
+              aria-label={isAr ? 'بحث في الأدوات والمهارات' : 'Search tools and skills'}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               placeholder={
@@ -508,6 +509,7 @@ export function ToolsCatalogModal({
             <div className="flex items-center gap-1 shrink-0">
               <SlidersHorizontal className="w-3.5 h-3.5 mr-1" style={{ color: 'var(--ac-text-dim)' }} />
               <select
+                aria-label={isAr ? 'تصفية حسب مستوى الخطر' : 'Filter by risk level'}
                 value={selectedRisk}
                 onChange={e => setSelectedRisk(e.target.value as ToolRiskLevel | 'all')}
                 className="text-xs py-1.5 px-2.5 rounded-lg outline-none cursor-pointer"
@@ -717,7 +719,9 @@ export function ToolsCatalogModal({
                 </div>
 
                 <button
+                  type="button"
                   onClick={() => setSelectedTool(null)}
+                  aria-label={isAr ? 'عودة إلى قائمة الأدوات' : 'Back to tool list'}
                   className="w-8 h-8 rounded-lg flex items-center justify-center hover:bg-white/10 cursor-pointer"
                   style={{ color: 'var(--ac-text-dim)' }}
                 >
@@ -810,6 +814,7 @@ export function ToolsCatalogModal({
                           )}
                           <input
                             type="text"
+                            aria-label={param.name}
                             value={paramInputs[param.name] ?? ''}
                             onChange={e => setParamInputs(prev => ({ ...prev, [param.name]: e.target.value }))}
                             placeholder={param.defaultValue ? `Default: ${param.defaultValue}` : `Enter ${param.name}...`}

@@ -660,7 +660,8 @@ fn verify_ws_handshake(
 
 fn configure_bridge_command(bridge_exe: &Path, no_update: bool, open_browser: bool) -> ProcCommand {
     let mut cmd = ProcCommand::new(bridge_exe);
-    cmd.args(["gui", "--bridge"])
+    cmd.kill_on_drop(true)
+        .args(["gui", "--bridge"])
         .args(if no_update {
             &["--no-update"][..]
         } else {
@@ -779,6 +780,10 @@ async fn ws_bridge(
         }
     }
 
+    // Normal exit path kills the bridge child explicitly; the error paths
+    // above (a failed write to the child's stdin returns via `?`) rely on
+    // `kill_on_drop(true)` in `configure_bridge_command` — without it the
+    // dropped `Child` was left running as an orphaned bridge process.
     child.kill().await.ok();
     Ok(())
 }

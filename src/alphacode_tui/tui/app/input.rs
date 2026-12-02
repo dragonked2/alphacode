@@ -633,6 +633,72 @@ mod tests {
     }
 
     #[test]
+    fn escape_closes_inline_view_without_clearing_the_draft() {
+        let mut app = super::super::tests::tests::create_test_app();
+        crate::alphacode_tui::tui::ui_error_toast::clear();
+        app.input = "draft worth keeping".to_string();
+        app.cursor_pos = app.input.len();
+        app.inline_view_state = Some(crate::alphacode_tui::tui::InlineViewState {
+            title: "Help".to_string(),
+            status: None,
+            lines: vec!["body".to_string()],
+        });
+
+        assert!(super::handle_basic_key(&mut app, KeyCode::Esc));
+        assert!(app.inline_view_state.is_none(), "Esc should close the view");
+        assert_eq!(
+            app.input, "draft worth keeping",
+            "Esc closing a view must not eat the draft underneath it"
+        );
+
+        // A second Esc, with no layer left open, keeps the long-standing
+        // clear-the-draft behavior.
+        assert!(super::handle_basic_key(&mut app, KeyCode::Esc));
+        assert_eq!(app.input, "");
+    }
+
+    #[test]
+    fn folded_paste_registers_payload_at_the_placeholder() {
+        let payload = "a longer structured paste\nwith a second line".to_string();
+
+        // Paste at the end of a draft.
+        let mut app = super::super::tests::tests::create_test_app();
+        app.input = "see: ".to_string();
+        app.cursor_pos = app.input.len();
+        super::handle_text_paste(&mut app, payload.clone());
+        assert!(app.input.contains(super::PASTE_PLACEHOLDER));
+        assert_eq!(
+            app.pasted_contents.expand(&app.input),
+            format!("see: {payload}"),
+            "the payload must expand back at the placeholder position"
+        );
+
+        // Paste in the middle of a draft: the payload belongs to the
+        // placeholder at the caret, not to the end of the input.
+        let mut app = super::super::tests::tests::create_test_app();
+        app.input = "ab".to_string();
+        app.cursor_pos = 1;
+        super::handle_text_paste(&mut app, payload.clone());
+        assert_eq!(
+            app.pasted_contents.expand(&app.input),
+            format!("a{payload}b"),
+            "a mid-draft paste must expand at the caret"
+        );
+    }
+
+    #[test]
+    fn key_event_with_plain_character_still_inserts_text() {
+        // Exercises the error-surfacing wrapper in `handle_key_event`: the
+        // happy path must keep inserting text exactly as before.
+        let mut app = super::super::tests::tests::create_test_app();
+        app.handle_key_event(crossterm::event::KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(app.input, "x");
+    }
+
+    #[test]
     fn wayland_text_type_prefers_utf8_plain_text() {
         let types = "text/plain\ntext/plain;charset=utf-8\nTEXT\nSTRING\nUTF8_STRING\n";
 
@@ -1025,8 +1091,27 @@ pub(super) fn handle_text_paste(app: &mut App, text: String) {
     // original text is restored on explicit submit; file and image drops are
     // handled separately.
     insert_input_text(app, PASTE_PLACEHOLDER);
-    app.pasted_contents
-        .insert(app.cursor_pos - PASTE_PLACEHOLDER.len(), text);
+    // Register the payload against the placeholder that was actually
+    // inserted, located from the text itself. Computing the position as
+    // `cursor_pos - PASTE_PLACEHOLDER.len()` assumed the insertion always
+    // advanced the cursor by exactly the placeholder length; if an
+    // insertion path ever swallows or shifts it (selection replacement,
+    // picker separator insertion), that subtraction underflows in debug
+    // builds and registers the payload at a corrupt position in release
+    // builds, silently losing the pasted text on submit.
+    let placeholder_start = app
+        .input
+        .get(..app.cursor_pos)
+        .and_then(|before_cursor| before_cursor.rfind(PASTE_PLACEHOLDER))
+        .filter(|start| start + PASTE_PLACEHOLDER.len() == app.cursor_pos);
+    match placeholder_start {
+        Some(start) => app.pasted_contents.insert(start, text),
+        None => {
+            // The placeholder never landed: keep the pasted text as literal
+            // input rather than dropping it.
+            insert_input_text(app, &text);
+        }
+    }
     app.set_status_notice("Paste folded · Alt+Shift+E to edit at cursor");
 }
 
@@ -3311,12 +3396,14 @@ pub(super) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
                 .map(|p| p.preview)
                 .unwrap_or(false)
             {
+                // Esc dismisses one layer at a time (the same rule the
+                // command palette follows): closing the picker preview must
+                // not also wipe the draft underneath it. A second Esc, with
+                // no layer left open, is the one that clears the input.
                 app.inline_interactive_state = None;
                 app.inline_view_state = None;
-                clear_input_for_escape(app);
             } else if app.inline_view_state.is_some() {
                 app.inline_view_state = None;
-                clear_input_for_escape(app);
             } else if app.is_processing {
                 let disabled_auto_poke = app.auto_poke_incomplete_todos
                     || app
@@ -3418,7 +3505,13 @@ impl App {
             event.kind,
             crossterm::event::KeyEventKind::Press | crossterm::event::KeyEventKind::Repeat
         ) {
-            let _ = self.handle_key_press_event(event);
+            // A failed key action (picker, clipboard, overlay handler) must
+            // not vanish silently: log it and surface it on the status line
+            // so the user can see that the keypress did not take effect.
+            if let Err(err) = self.handle_key_press_event(event) {
+                crate::logging::warn(&format!("key handling failed: {err}"));
+                self.set_status_notice(format!("Key action failed: {err}"));
+            }
         }
     }
 

@@ -139,6 +139,7 @@ export function ToolCard({
             className="p-1 rounded-md hover:bg-white/10 transition-colors"
             style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-dim)' }}
             title={copied ? 'Copied!' : 'Copy tool output'}
+            aria-label={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
           >
             {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
           </button>

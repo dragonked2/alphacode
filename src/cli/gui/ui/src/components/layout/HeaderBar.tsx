@@ -163,6 +163,7 @@ export function HeaderBar({
             'hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
           )}
           title={t('cmdToggleSidebar')}
+          aria-label={t('cmdToggleSidebar')}
           aria-expanded={sidebarOpen}
           aria-controls={sidebarOpen ? 'workspace-sidebar' : undefined}
         >
@@ -338,24 +339,27 @@ export function HeaderBar({
             onClick={() => setCommandPaletteOpen(true)}
             className="ac-optional-header-control p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
             title={`${t('commandPalette')} (Ctrl+Shift+P)`}
+            aria-label={t('commandPalette')}
           >
-            <Command size={15} />
+            <Command size={15} aria-hidden="true" />
           </button>
 
           <button
             onClick={toggleLang}
             className="ac-optional-header-control p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
             title={t('langToggle')}
+            aria-label={t('langToggle')}
           >
-            <Globe size={15} />
+            <Globe size={15} aria-hidden="true" />
           </button>
 
           <button
             onClick={() => setSettingsOpen(true)}
             className="p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
             title={t('settings')}
+            aria-label={t('settings')}
           >
-            <SlidersHorizontal size={15} />
+            <SlidersHorizontal size={15} aria-hidden="true" />
           </button>
         </div>
 
@@ -368,22 +372,25 @@ export function HeaderBar({
             onClick={() => sendWindowEvent('minimize')}
             className="h-7 w-7 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
             title={isAr ? 'تصغير' : 'Minimize'}
+            aria-label={isAr ? 'تصغير' : 'Minimize'}
           >
-            <Minus size={13} />
+            <Minus size={13} aria-hidden="true" />
           </button>
           <button
             onClick={() => sendWindowEvent('maximize')}
             className="h-7 w-7 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
             title={isAr ? 'تكبير / استعادة' : 'Maximize / Restore'}
+            aria-label={isAr ? 'تكبير / استعادة' : 'Maximize / Restore'}
           >
-            <Square size={12} />
+            <Square size={12} aria-hidden="true" />
           </button>
           <button
             onClick={() => sendWindowEvent('close')}
             className="h-7 w-7 flex items-center justify-center rounded-lg hover:bg-rose-600 hover:text-white text-[var(--ac-text-muted)] transition cursor-pointer"
             title={isAr ? 'إغلاق' : 'Close'}
+            aria-label={isAr ? 'إغلاق' : 'Close'}
           >
-            <X size={14} />
+            <X size={14} aria-hidden="true" />
           </button>
         </div>
         </>}

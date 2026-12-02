@@ -11,6 +11,7 @@ import { CommandInputModal } from './components/modals/CommandInputModal';
 import { RewindModal } from './components/modals/RewindModal';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
+import { WifiOff } from 'lucide-react';
 import { bridge } from './services/bridge';
 import type {
   ChatMessage,
@@ -202,7 +203,7 @@ export default function App() {
   const { dir, lang, setLang } = useTranslation();
   const isAr = lang === 'ar';
 
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('disconnected');
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(() => bridge.getStatus());
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const activeChatIdRef = useRef<string | null>(null);
@@ -1058,10 +1059,22 @@ export default function App() {
 
       {connectionStatus === 'disconnected' && (
         <div className="ac-inline-error">
-          <span role="status">{isAr ? 'انقطع الاتصال بالمحرك. يمكنك متابعة كتابة المسودة.' : 'The engine disconnected. Your draft stays available while it reconnects.'}</span>
+          <span role="alert" className="flex items-center gap-2">
+            <WifiOff size={15} aria-hidden="true" className="shrink-0" />
+            <span>
+              <strong>{isAr ? 'انقطع الاتصال. ' : 'Disconnected. '}</strong>
+              {isAr ? 'انقطع الاتصال بالمحرك. يمكنك متابعة كتابة المسودة.' : 'The engine disconnected. Your draft stays available while it reconnects.'}
+            </span>
+          </span>
           <button type="button" onClick={() => bridge.connect()}>
             {isAr ? 'إعادة الاتصال' : 'Reconnect'}
           </button>
+        </div>
+      )}
+
+      {connectionStatus === 'connecting' && (
+        <div className="ac-inline-error" style={{ background: 'var(--ac-gold-soft)', borderBlockEndColor: 'var(--ac-border-glow)' }}>
+          <span role="status">{isAr ? 'جارٍ الاتصال بالمحرك…' : 'Connecting to the engine…'}</span>
         </div>
       )}
 
@@ -1121,10 +1134,11 @@ export default function App() {
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
+                    aria-label={isAr ? 'رابط الاستجابة أو رمز الدخول' : 'Callback URL or sign-in code'}
                     value={providerInputText}
                     onChange={e => setProviderInputText(e.target.value)}
                     onKeyDown={e => {
-                      if (e.key === 'Enter' && providerInputText.trim()) {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && providerInputText.trim()) {
                         bridge.sendProviderInput(providerInputText.trim());
                         setProviderInputText('');
                       }

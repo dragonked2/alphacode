@@ -755,6 +755,8 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         <div className="relative">
                           <input
                             type={showApiKey ? 'text' : 'password'}
+                            aria-label={isAr ? 'مفتاح الـ API' : 'API Key'}
+                            autoComplete="off"
                             value={apiKey}
                             onChange={e => setApiKey(e.target.value)}
                             placeholder={selectedProvider.configured ? 'Key configured (leave blank to keep)' : 'sk-...'}
@@ -764,9 +766,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           <button
                             type="button"
                             onClick={() => setShowApiKey(!showApiKey)}
+                            aria-label={showApiKey ? (isAr ? 'إخفاء مفتاح الـ API' : 'Hide API key') : (isAr ? 'إظهار مفتاح الـ API' : 'Show API key')}
+                            aria-pressed={showApiKey}
                             className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
                           >
-                            {showApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                            {showApiKey ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
                           </button>
                         </div>
                       </div>
@@ -794,6 +798,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         </label>
                         <input
                           type="text"
+                          aria-label={isAr ? 'نقطة النهاية' : 'API Endpoint URL'}
                           value={apiBase}
                           onChange={e => setApiBase(e.target.value)}
                           placeholder="http://localhost:11434"
@@ -810,6 +815,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         </label>
                         <input
                           type="text"
+                          aria-label={selectedProvider.setup_label}
                           value={setupValue}
                           onChange={e => setSetupValue(e.target.value)}
                           className="w-full px-3.5 py-2.5 rounded-xl text-xs font-mono outline-none"
@@ -857,14 +863,15 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             <div className="flex gap-2 pt-1">
                               <input
                                 type="text"
+                                aria-label={isAr ? 'رمز التحقق أو رابط الاستجابة' : 'Verification code or callback URL'}
                                 value={interactiveInput}
                                 onChange={e => setInteractiveInput(e.target.value)}
-                                onKeyDown={e => e.key === 'Enter' && handleSendInteractiveInput()}
+                                onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && handleSendInteractiveInput()}
                                 placeholder={isAr ? 'أدخل الرمز أو رابط الاستجابة…' : 'Paste callback URL or verification code...'}
                                 className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-[var(--ac-bg-code)] border border-purple-500/30 text-[var(--ac-text)] outline-none"
                               />
-                              <button onClick={handleSendInteractiveInput} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 text-white cursor-pointer">
-                                <Send size={13} />
+                              <button type="button" onClick={handleSendInteractiveInput} aria-label={isAr ? 'إرسال الرمز' : 'Submit code'} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 text-white cursor-pointer">
+                                <Send size={13} aria-hidden="true" />
                               </button>
                             </div>
                           )}
@@ -1004,6 +1011,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       <div key={role.key} className="flex items-center justify-between gap-3">
                         <span className="text-xs font-mono text-[var(--ac-text)] w-48 truncate">{role.label}</span>
                         <select
+                          aria-label={role.label}
                           value={role.value}
                           disabled={configSaving}
                           onChange={e => handleConfigUpdate({ [role.key]: e.target.value })}
@@ -1076,6 +1084,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       )}
                     </div>
                     <select
+                      aria-label={isAr ? 'وضع تشكيل الحروف العربية في الطرفية' : 'Arabic Terminal Shaping Mode'}
                       value={String(displayCfg.arabic_shaping_mode || 'auto')}
                       disabled={configSaving}
                       onChange={e => handleConfigUpdate({ arabic_shaping_mode: e.target.value })}
@@ -1096,6 +1105,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         {isAr ? 'محاذاة النص (Alignment)' : 'Text Alignment'}
                       </label>
                       <select
+                        aria-label={isAr ? 'محاذاة النص' : 'Text Alignment'}
                         value={String(displayCfg.alignment || 'left')}
                         disabled={configSaving}
                         onChange={e => handleConfigUpdate({ alignment: e.target.value })}
@@ -1113,6 +1123,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         {isAr ? 'وضع الفروقات (Diff Mode)' : 'Diff Display Mode'}
                       </label>
                       <select
+                        aria-label={isAr ? 'وضع الفروقات' : 'Diff Display Mode'}
                         value={String(displayCfg.diff_mode || 'unified')}
                         disabled={configSaving}
                         onChange={e => handleConfigUpdate({ diff_mode: e.target.value })}
@@ -1132,6 +1143,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         {isAr ? 'بروتوكول النقل (Transport)' : 'Transport'}
                       </label>
                       <select
+                        aria-label={isAr ? 'بروتوكول النقل' : 'Transport'}
                         value={String(providerCfg.transport || 'auto')}
                         disabled={configSaving}
                         onChange={e => handleConfigUpdate({ transport: e.target.value })}
@@ -1385,6 +1397,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                     <input
                       type="text"
+                      aria-label={isAr ? 'فئة الذاكرة' : 'Memory category'}
                       value={memCategory}
                       onChange={e => setMemCategory(e.target.value)}
                       placeholder="Category (e.g. convention)"
@@ -1393,6 +1406,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     />
                     <input
                       type="text"
+                      aria-label={isAr ? 'وسوم الذاكرة' : 'Memory tags'}
                       value={memTags}
                       onChange={e => setMemTags(e.target.value)}
                       placeholder="Tags (comma-sep)"
@@ -1400,6 +1414,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
                     />
                     <select
+                      aria-label={isAr ? 'نطاق الذاكرة' : 'Memory scope'}
                       value={memScope}
                       onChange={e => setMemScope(e.target.value as 'project' | 'global')}
                       className="px-3 py-1.5 rounded-lg text-xs font-mono outline-none"
@@ -1419,6 +1434,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   </div>
                   <textarea
                     rows={2}
+                    aria-label={isAr ? 'محتوى الذاكرة' : 'Memory content'}
                     value={memContent}
                     onChange={e => setMemContent(e.target.value)}
                     placeholder={isAr ? 'المحتوى المراد حفظه في الذاكرة…' : 'Memory fact or project convention…'}
@@ -1448,8 +1464,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             disabled={memoryBusy}
                             className="p-1 rounded text-[var(--ac-text-dim)] hover:text-rose-400 cursor-pointer shrink-0"
                             title={isAr ? 'حذف' : 'Delete'}
+                            aria-label={isAr ? 'حذف إدخال الذاكرة' : 'Delete memory entry'}
                           >
-                            <Trash2 size={13} />
+                            <Trash2 size={13} aria-hidden="true" />
                           </button>
                         </div>
                       ))
@@ -1503,16 +1520,18 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text)]"
                                 disabled={memoryBusy}
                                 title={paused ? (isAr ? 'استئناف' : 'Resume') : (isAr ? 'إيقاف مؤقت' : 'Pause')}
+                                aria-label={paused ? (isAr ? 'استئناف المهمة' : 'Resume job') : (isAr ? 'إيقاف المهمة مؤقتًا' : 'Pause job')}
                               >
-                                {paused ? <Play size={12} /> : <Pause size={12} />}
+                                {paused ? <Play size={12} aria-hidden="true" /> : <Pause size={12} aria-hidden="true" />}
                               </button>
                               <button
                                 onClick={() => handleScheduleOp('cancel', jobId)}
                                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-rose-400"
                                 disabled={memoryBusy}
                                 title={isAr ? 'إلغاء المهمة' : 'Cancel job'}
+                                aria-label={isAr ? 'إلغاء المهمة' : 'Cancel job'}
                               >
-                                <Trash2 size={12} />
+                                <Trash2 size={12} aria-hidden="true" />
                               </button>
                             </div>
                           </div>

@@ -757,6 +757,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           </div>
           <input
             type="text"
+            aria-label={lang === 'ar' ? 'بحث في الأوامر' : 'Search commands'}
             value={query}
             onChange={e => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}

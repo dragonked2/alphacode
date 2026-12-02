@@ -19,6 +19,15 @@ impl OwnedChat {
         self.notify_live_change();
     }
 
+    /// A prompt that could not be delivered (or whose delivery could not be
+    /// confirmed) is a failed turn, not an idle one: clearing `busy` alone
+    /// left `detail` at "Connecting to AlphaCode…" / the previous turn's
+    /// "Response ready" and `error` at `None`, so the frontend presented a
+    /// prompt that never reached the server as a normally finished chat.
+    pub(super) fn fail_prompt_delivery(&mut self, error: String) {
+        self.finish_turn("Could not send prompt", Some(error));
+    }
+
     pub(super) fn finish_response(&mut self) {
         if self.reply.trim().is_empty() && self.generated_images.is_empty() {
             self.reply.clear();
@@ -28,6 +37,32 @@ impl OwnedChat {
         } else {
             self.finish_turn(RESPONSE_READY, None);
         }
+    }
+}
+
+/// Whether a server `Error` event terminates the current turn.
+///
+/// The server emits exactly one terminal event per turn
+/// (`turn_terminal_event`: `Done` on success, `Interrupted` on cancel, and
+/// `Error` — carrying the turn's request id — on failure). An `Error` whose
+/// id belongs to a different (e.g. control) request is not this turn's
+/// outcome; the TUI makes the same distinction and leaves the active turn
+/// running for it. Treating every `Error` as this turn's failure ended live
+/// turns early, and treating a terminal rate-limit `Error` as a non-terminal
+/// "Retrying" state left the GUI busy forever, because no `Done` ever
+/// follows a terminal `Error`.
+pub(super) fn error_ends_turn(event_id: u64, request_id: u64) -> bool {
+    event_id == request_id
+}
+
+/// User-facing text for a terminal turn error. `retry_after_secs` is a hint
+/// about when a *new* attempt may succeed, not evidence the server is still
+/// retrying this turn, so it is surfaced as recovery detail on the failure
+/// instead of being used to keep the turn in a running state.
+pub(super) fn turn_error_message(message: &str, retry_after_secs: Option<u64>) -> String {
+    match retry_after_secs.filter(|secs| *secs > 0) {
+        Some(secs) => format!("{message} (provider asked to retry after {secs}s)"),
+        None => message.to_owned(),
     }
 }
 
@@ -52,6 +87,34 @@ mod tests {
         assert!(state.transcript.contains(EMPTY_RESPONSE_MESSAGE));
         assert_eq!(state.error.as_deref(), Some(EMPTY_RESPONSE_MESSAGE));
         assert!(state.turn_started_at.is_none() && state.api_call_started_at.is_none());
+    }
+
+    #[test]
+    fn undelivered_prompt_is_a_failure_not_a_completion() {
+        // Even when the previous turn ended in "Response ready", a prompt
+        // that never reached the server must not inherit that success state.
+        let mut state = OwnedChat {
+            busy: true,
+            detail: RESPONSE_READY.into(),
+            ..Default::default()
+        };
+        state.fail_prompt_delivery("connection closed".into());
+        assert!(!state.busy);
+        assert_eq!(state.detail, "Could not send prompt");
+        assert_eq!(state.error.as_deref(), Some("connection closed"));
+        assert_ne!(state.detail, RESPONSE_READY);
+    }
+
+    #[test]
+    fn only_the_turns_own_error_ends_it_and_retry_after_is_recovery_detail() {
+        assert!(error_ends_turn(7, 7));
+        assert!(!error_ends_turn(9, 7));
+        assert_eq!(turn_error_message("boom", None), "boom");
+        assert_eq!(turn_error_message("boom", Some(0)), "boom");
+        assert_eq!(
+            turn_error_message("rate limited", Some(30)),
+            "rate limited (provider asked to retry after 30s)"
+        );
     }
 
     #[test]

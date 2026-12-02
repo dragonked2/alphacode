@@ -438,12 +438,13 @@ export function Sidebar({
             value={query}
             onChange={e => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
+            aria-label={isAr ? 'بحث في المحادثات' : 'Search conversations'}
             placeholder={isAr ? 'بحث في المحادثات...' : 'Search conversations...'}
             className="flex-1 bg-transparent text-xs outline-none text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)]"
           />
           {query && (
-            <button onClick={() => setQuery('')} className="text-xs text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]">
-              <X size={12} />
+            <button type="button" onClick={() => setQuery('')} aria-label={isAr ? 'مسح البحث' : 'Clear search'} className="text-xs text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]">
+              <X size={12} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -504,8 +505,10 @@ export function Sidebar({
                       toggleWorkspaceCollapse(wsPath);
                     }}
                     className="p-0.5 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)]"
+                    aria-expanded={!isCollapsed}
+                    aria-label={isCollapsed ? (isAr ? `توسيع ${folderTitle}` : `Expand ${folderTitle}`) : (isAr ? `طي ${folderTitle}` : `Collapse ${folderTitle}`)}
                   >
-                    {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                    {isCollapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
                   </button>
 
                   <FolderOpen
@@ -522,7 +525,10 @@ export function Sidebar({
                   )}
 
                   {isCurrentWs && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" title="Active Workspace" />
+                    <>
+                      <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                      <span className="sr-only">{isAr ? 'مساحة العمل النشطة' : 'Active workspace'}</span>
+                    </>
                   )}
 
                   <span className="text-[10px] font-mono text-[var(--ac-text-dim)] px-1 rounded bg-[var(--ac-control)]">
@@ -538,8 +544,9 @@ export function Sidebar({
                   }}
                   className="p-1 rounded-md text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition-colors"
                   title={isAr ? `بدء محادثة في ${folderTitle}` : `New chat in ${folderTitle}`}
+                  aria-label={isAr ? `بدء محادثة في ${folderTitle}` : `New chat in ${folderTitle}`}
                 >
-                  <Plus size={13} />
+                  <Plus size={13} aria-hidden="true" />
                 </button>
               </div>
 
@@ -584,7 +591,10 @@ export function Sidebar({
                             ) : chat.saved ? (
                               <Star size={12} className="text-amber-400 fill-amber-400 mt-0.5 shrink-0" />
                             ) : chat.isLive ? (
-                              <span className="w-2 h-2 rounded-full bg-emerald-400 mt-1 shrink-0" />
+                              <>
+                                <span aria-hidden="true" className="w-2 h-2 rounded-full bg-emerald-400 mt-1 shrink-0" />
+                                <span className="sr-only">{isAr ? 'محادثة نشطة' : 'Live chat'}</span>
+                              </>
                             ) : (
                               <Clock size={12} className="text-[var(--ac-text-dim)] mt-0.5 shrink-0" />
                             )}
@@ -593,6 +603,7 @@ export function Sidebar({
                                 <input
                                   autoFocus
                                   type="text"
+                                  aria-label={isAr ? 'اسم المحادثة الجديد' : 'New conversation name'}
                                   value={renameDraft}
                                   onClick={e => e.stopPropagation()}
                                   onChange={e => setRenameDraft(e.target.value)}
@@ -634,8 +645,9 @@ export function Sidebar({
                                 }}
                                 className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] cursor-pointer"
                                 title={isAr ? 'إعادة التسمية' : 'Rename'}
+                                aria-label={isAr ? `إعادة تسمية ${chat.title}` : `Rename ${chat.title}`}
                               >
-                                <Edit2 size={11} />
+                                <Edit2 size={11} aria-hidden="true" />
                               </button>
                             )}
                             {onPinChat && (
@@ -646,8 +658,10 @@ export function Sidebar({
                                 }}
                                 className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-gold)] cursor-pointer"
                                 title={chat.pinned ? (isAr ? 'إلغاء التثبيت' : 'Unpin') : (isAr ? 'تثبيت بالأعلى' : 'Pin chat')}
+                                aria-label={chat.pinned ? (isAr ? `إلغاء تثبيت ${chat.title}` : `Unpin ${chat.title}`) : (isAr ? `تثبيت ${chat.title}` : `Pin ${chat.title}`)}
+                                aria-pressed={Boolean(chat.pinned)}
                               >
-                                <Pin size={11} className={cn(chat.pinned && 'text-[var(--ac-gold)]')} />
+                                <Pin size={11} aria-hidden="true" className={cn(chat.pinned && 'text-[var(--ac-gold)]')} />
                               </button>
                             )}
                             {onBookmarkChat && (
@@ -658,8 +672,10 @@ export function Sidebar({
                                 }}
                                 className="p-1 rounded text-[var(--ac-text-muted)] hover:text-amber-300 cursor-pointer"
                                 title={chat.saved ? (isAr ? 'إزالة من المفضلة' : 'Remove favorite') : (isAr ? 'إضافة للمفضلة' : 'Add to favorites')}
+                                aria-label={chat.saved ? (isAr ? `إزالة ${chat.title} من المفضلة` : `Remove ${chat.title} from favorites`) : (isAr ? `إضافة ${chat.title} للمفضلة` : `Add ${chat.title} to favorites`)}
+                                aria-pressed={Boolean(chat.saved)}
                               >
-                                <Star size={11} className={cn(chat.saved && 'fill-current text-amber-400')} />
+                                <Star size={11} aria-hidden="true" className={cn(chat.saved && 'fill-current text-amber-400')} />
                               </button>
                             )}
                             <button
@@ -669,8 +685,9 @@ export function Sidebar({
                               }}
                               className="p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer"
                               title={isAr ? 'حذف المحادثة' : 'Delete Chat'}
+                              aria-label={isAr ? `حذف ${chat.title}` : `Delete ${chat.title}`}
                             >
-                              <Trash2 size={11} />
+                              <Trash2 size={11} aria-hidden="true" />
                             </button>
                           </div>
                         </div>
@@ -746,8 +763,9 @@ export function Sidebar({
                         }}
                         className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer shrink-0"
                         title={isAr ? 'حذف المحادثة' : 'Delete Chat'}
+                        aria-label={isAr ? `حذف ${chat.title}` : `Delete ${chat.title}`}
                       >
-                        <Trash2 size={11} />
+                        <Trash2 size={11} aria-hidden="true" />
                       </button>
                     </div>
                   );

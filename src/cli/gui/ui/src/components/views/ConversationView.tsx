@@ -354,6 +354,8 @@ export function ConversationView({
                   ? isAr ? 'إلغاء الإشارة المرجعية' : 'Bookmarked (Click to remove)'
                   : isAr ? 'حفظ كإشارة مرجعية' : 'Bookmark conversation'
               }
+              aria-label={isBookmarked ? (isAr ? 'إلغاء الإشارة المرجعية' : 'Remove bookmark') : (isAr ? 'حفظ كإشارة مرجعية' : 'Bookmark conversation')}
+              aria-pressed={Boolean(isBookmarked)}
             >
               <Star
                 size={15}
@@ -370,6 +372,7 @@ export function ConversationView({
               <input
                 autoFocus
                 type="text"
+                aria-label={isAr ? 'عنوان المحادثة' : 'Conversation title'}
                 value={titleInput}
                 onChange={e => setTitleInput(e.target.value)}
                 onKeyDown={handleTitleKeyDown}
@@ -381,16 +384,18 @@ export function ConversationView({
                 onClick={handleSaveTitle}
                 className="p-1 rounded bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:brightness-110 cursor-pointer"
                 title={isAr ? 'حفظ' : 'Save title'}
+                aria-label={isAr ? 'حفظ العنوان' : 'Save title'}
               >
-                <Check size={12} />
+                <Check size={12} aria-hidden="true" />
               </button>
               <button
                 onClick={() => setIsEditingTitle(false)}
                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
                 style={{ color: 'var(--ac-text-muted)' }}
                 title={isAr ? 'إلغاء' : 'Cancel'}
+                aria-label={isAr ? 'إلغاء تعديل العنوان' : 'Cancel title edit'}
               >
-                <X size={12} />
+                <X size={12} aria-hidden="true" />
               </button>
             </div>
           ) : (
@@ -535,6 +540,7 @@ export function ConversationView({
             <input
               ref={searchInputRef}
               type="text"
+              aria-label={isAr ? 'البحث داخل المحادثة' : 'Find in conversation'}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
@@ -572,8 +578,9 @@ export function ConversationView({
                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] disabled:opacity-30 cursor-pointer"
                 style={{ color: 'var(--ac-text-muted)' }}
                 title={isAr ? 'المطابقة السابقة (Shift+Enter)' : 'Previous match (Shift+Enter)'}
+                aria-label={isAr ? 'المطابقة السابقة' : 'Previous match'}
               >
-                <ChevronUp size={14} />
+                <ChevronUp size={14} aria-hidden="true" />
               </button>
               <button
                 onClick={handleNextMatch}
@@ -581,8 +588,9 @@ export function ConversationView({
                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] disabled:opacity-30 cursor-pointer"
                 style={{ color: 'var(--ac-text-muted)' }}
                 title={isAr ? 'المطابقة التالية (Enter)' : 'Next match (Enter)'}
+                aria-label={isAr ? 'المطابقة التالية' : 'Next match'}
               >
-                <ChevronDown size={14} />
+                <ChevronDown size={14} aria-hidden="true" />
               </button>
             </div>
 
@@ -592,8 +600,9 @@ export function ConversationView({
               className="p-1 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
               style={{ color: 'var(--ac-text-muted)' }}
               title={isAr ? 'إغلاق البحث (Esc)' : 'Close search (Esc)'}
+              aria-label={isAr ? 'إغلاق البحث' : 'Close search'}
             >
-              <X size={15} />
+              <X size={15} aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -988,6 +997,7 @@ function ThinkingProcessCard({
             className="p-1 rounded hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-gold)] cursor-pointer"
             style={{ color: 'var(--ac-text-muted)' }}
             title={isAr ? 'نسخ التفكير' : 'Copy thinking'}
+            aria-label={isAr ? 'نسخ التفكير' : 'Copy thinking'}
           >
             {copiedThinking ? <Check size={11} style={{ color: 'var(--ac-success)' }} /> : <Copy size={11} />}
           </button>
