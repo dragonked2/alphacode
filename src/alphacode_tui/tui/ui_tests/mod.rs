@@ -234,6 +234,7 @@ struct TestState {
     provider_name: Option<String>,
     provider_model: Option<String>,
     working_dir: Option<String>,
+    session_name: Option<String>,
     current_context_tokens: Option<u64>,
     context_window: Option<usize>,
     info_widget_data: info_widget::InfoWidgetData,
@@ -441,7 +442,7 @@ impl crate::alphacode_tui::tui::TuiState for TestState {
         None
     }
     fn session_display_name(&self) -> Option<String> {
-        None
+        self.session_name.clone()
     }
     fn server_display_name(&self) -> Option<String> {
         None

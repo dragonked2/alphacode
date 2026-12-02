@@ -391,12 +391,11 @@ impl SeverityAssessment {
         };
         // Critical is a scored claim: impact validated end to end AND a
         // complete CVSS computation in the Critical band.
-        if input.evidence_tier >= EvidenceTier::ImpactValidated && impact_demonstrated {
-            if let Some(band) = input.cvss.as_ref().and_then(|c| c.qualitative()) {
-                if band == Severity::Critical {
-                    proposed = Severity::Critical;
-                }
-            }
+        if input.evidence_tier >= EvidenceTier::ImpactValidated
+            && impact_demonstrated
+            && input.cvss.as_ref().and_then(|c| c.qualitative()) == Some(Severity::Critical)
+        {
+            proposed = Severity::Critical;
         }
         if proposed > ceiling {
             proposed = ceiling.clone();
@@ -428,10 +427,10 @@ impl SeverityAssessment {
         // numbers describe the final proposal.
         let cvss = input.cvss.clone();
         let cvss_band = cvss.as_ref().and_then(|c| c.qualitative());
-        if let Some(band) = &cvss_band {
-            if *band < proposed {
-                proposed = band.clone();
-            }
+        if let Some(band) = &cvss_band
+            && *band < proposed
+        {
+            proposed = band.clone();
         }
 
         let mut rationale = format!(
@@ -852,15 +851,27 @@ impl FindingReport {
         out.push_str(&format!("# {}\n\n", self.title));
 
         let mut missing: Vec<&str> = Vec::new();
-        let mut section = |out: &mut String, heading: &str, body: &str, gap_label: &'static str| {
+        fn section(
+            out: &mut String,
+            missing: &mut Vec<&str>,
+            heading: &str,
+            body: &str,
+            gap_label: &'static str,
+        ) {
             if body.trim().is_empty() {
                 missing.push(gap_label);
             } else {
                 out.push_str(&format!("## {heading}\n\n{}\n\n", body.trim()));
             }
-        };
+        }
 
-        section(&mut out, "Summary", &self.summary, "a summary");
+        section(
+            &mut out,
+            &mut missing,
+            "Summary",
+            &self.summary,
+            "a summary",
+        );
         if !self.affected_component.trim().is_empty() || !self.revision.trim().is_empty() {
             out.push_str(&format!(
                 "## Affected component and revision\n\n{}\n\nRevision: {}\n\n",
@@ -869,6 +880,7 @@ impl FindingReport {
         }
         section(
             &mut out,
+            &mut missing,
             "Demonstrated impact",
             &self.demonstrated_impact,
             "demonstrated impact",
@@ -880,7 +892,13 @@ impl FindingReport {
             .map(|(i, s)| format!("{}. {s}", i + 1))
             .collect::<Vec<_>>()
             .join("\n");
-        section(&mut out, "Reproduction steps", &repro, "reproduction steps");
+        section(
+            &mut out,
+            &mut missing,
+            "Reproduction steps",
+            &repro,
+            "reproduction steps",
+        );
         if !self.actual_result.trim().is_empty() || !self.expected_result.trim().is_empty() {
             out.push_str(&format!(
                 "## Actual and expected results\n\n**Actual:** {}\n\n**Expected:** {}\n\n",
@@ -892,18 +910,21 @@ impl FindingReport {
         }
         section(
             &mut out,
+            &mut missing,
             "Evidence and logs",
             &self.evidence_and_logs,
             "evidence and logs",
         );
         section(
             &mut out,
+            &mut missing,
             "Technical details",
             &self.technical_details,
             "technical details",
         );
         section(
             &mut out,
+            &mut missing,
             "Exact vulnerable code path",
             &self.vulnerable_code_path,
             "the vulnerable code path",
@@ -916,13 +937,21 @@ impl FindingReport {
             .join("\n");
         section(
             &mut out,
+            &mut missing,
             "Preconditions and attack prerequisites",
             &pre,
             "preconditions",
         );
-        section(&mut out, "Remediation", &self.remediation, "remediation");
         section(
             &mut out,
+            &mut missing,
+            "Remediation",
+            &self.remediation,
+            "remediation",
+        );
+        section(
+            &mut out,
+            &mut missing,
             "Regression-test results",
             &self.regression_test_result,
             "regression-test results",
@@ -994,6 +1023,7 @@ impl FindingReport {
 
         section(
             &mut out,
+            &mut missing,
             "Scope and testing-policy considerations",
             &self.scope_considerations,
             "scope considerations",
@@ -1376,6 +1406,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)] // One argument for each CVSS v3.1 base metric.
     fn cvss_full(
         av: &str,
         ac: &str,

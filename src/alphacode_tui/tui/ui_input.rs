@@ -88,25 +88,9 @@ pub(crate) fn composer_inner_area(area: Rect) -> Rect {
     }
 }
 
-/// Narrowest composer that still shows the brand badge. Below this the top
-/// border belongs entirely to the transcript edge and the badge is dropped
-/// rather than crowding the frame.
-const COMPOSER_BRAND_MIN_WIDTH: u16 = 56;
-
-fn composer_brand_reserved_width(area: Rect) -> usize {
-    if area.width < COMPOSER_BRAND_MIN_WIDTH {
-        return 0;
-    }
-    unicode_width::UnicodeWidthStr::width(crate::alphacode_brand::widget_title().as_str()) + 3
-}
-
 /// Rounded-frame chrome for the composer.
 ///
-/// The frame carries the product mark on its top-right corner: the one piece of
-/// always-visible chrome where the brand can live without stealing a text row
-/// from the editor. The border takes the accent colour while a turn is
-/// running so the composer's state is readable from the frame alone, and the
-/// subtle neutral colour otherwise so it stays out of the way.
+/// Use the border to indicate focus or an active turn.
 fn composer_frame_block(busy: bool, focused: bool) -> ratatui::widgets::Block<'static> {
     use ratatui::widgets::Block;
 
@@ -121,36 +105,6 @@ fn composer_frame_block(busy: bool, focused: bool) -> ratatui::widgets::Block<'s
         .borders(ratatui::widgets::Borders::ALL)
         .border_type(crate::alphacode_tui_style::Radius::Card.to_border_type())
         .border_style(Style::default().fg(border))
-}
-
-/// Paint the brand badge into the right end of the composer's top border.
-///
-/// The badge is drawn as a one-row overlay rather than a `Block` title because
-/// the frame's geometry readers (`composer_inner_area`, click hit-testing, the
-/// cursor row) all derive from the border inset; keeping the badge out of the
-/// `Block` means it cannot change how much title space the border allocates.
-/// It is skipped on narrow frames where it would crowd the frame edge.
-fn draw_composer_brand_badge(frame: &mut Frame, frame_area: Rect) {
-    if frame_area.width < COMPOSER_BRAND_MIN_WIDTH || frame_area.height == 0 {
-        return;
-    }
-    let badge = crate::alphacode_brand::widget_title();
-    let badge_w = unicode_width::UnicodeWidthStr::width(badge.as_str()) as u16;
-    // Stop one column short of the rounded corner so the frame still closes.
-    let right_edge = frame_area.right().saturating_sub(1);
-    if badge_w >= frame_area.width.saturating_sub(2) {
-        return;
-    }
-    let rect = Rect {
-        x: right_edge.saturating_sub(badge_w),
-        y: frame_area.y,
-        width: badge_w,
-        height: 1,
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(badge, Style::default().fg(BrandTheme::dim()))),
-        rect,
-    );
 }
 
 /// Prepare a transient status string for rendering inside the TUI.
@@ -3625,14 +3579,14 @@ pub(super) fn build_notification_spans(app: &dyn TuiState) -> Vec<Span<'static>>
             spans.push(Span::styled(feedback_text, feedback_style));
         }
         spans.push(Span::styled(
-            super::viewport::copy_badge_alt_badge(),
+            super::viewport::copy_badge_alt_label(),
             alt_style,
         ));
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("[⇧]", shift_style));
-        spans.push(Span::raw(" "));
+        spans.push(Span::styled("+", Style::default().fg(dim_color())));
+        spans.push(Span::styled("⇧", shift_style));
+        spans.push(Span::styled("+", Style::default().fg(dim_color())));
         spans.push(Span::styled(
-            format!("[{}]", key.to_ascii_uppercase()),
+            key.to_ascii_uppercase().to_string(),
             key_style,
         ));
     }
@@ -4522,8 +4476,7 @@ fn right_fact_cell_is_blank(cell: &ratatui::buffer::Cell, status_background: Col
 
 /// Paint the active-work ribbon into the composer's top border row while a
 /// turn is running: what the agent is doing right now (current tool, batch
-/// fan-out progress, todo/plan progress, queued prompts), how long it has
-/// been running. Zero layout cost — it reuses the border row the rounded
+/// fan-out progress, todo/plan progress, queued prompts). It reuses the border row the rounded
 /// frame already owns, drawn as an embedded title in the manner of a modern
 /// app window, so the transcript never shifts when work starts or ends.
 ///
@@ -4538,26 +4491,11 @@ fn draw_active_work_border_title(frame: &mut Frame, app: &dyn TuiState, frame_ar
         return false;
     }
     tasks.truncate(3);
-    // Live elapsed readout rides on the end of the ribbon; the processing
-    // tick already repaints every second while a turn runs.
-    if let Some(elapsed) = app.elapsed() {
-        let secs = elapsed.as_secs();
-        let stamp = if secs >= 3_600 {
-            format!("{}:{:02}:{:02}", secs / 3_600, (secs / 60) % 60, secs % 60)
-        } else {
-            format!("{}:{:02}", secs / 60, secs % 60)
-        };
-        tasks.push((stamp, "elapsed"));
-    }
-
     fn state_style(state: &str) -> ratatui::style::Style {
         use crate::alphacode_tui::tui::brand_ux::BrandTheme;
         match state {
             "running" => Style::default().fg(BrandTheme::tool()),
             "queued" => Style::default().fg(BrandTheme::warning()),
-            "elapsed" => Style::default()
-                .fg(BrandTheme::dim_bright())
-                .add_modifier(Modifier::ITALIC),
             "info" => Style::default()
                 .fg(BrandTheme::dim_bright())
                 .add_modifier(Modifier::ITALIC),
@@ -4568,15 +4506,12 @@ fn draw_active_work_border_title(frame: &mut Frame, app: &dyn TuiState, frame_ar
     fn state_marker(state: &str) -> &'static str {
         match state {
             "running" => "\u{25BA} ", // ►
-            "elapsed" | "info" => "",
+            "info" => "",
             _ => "\u{2022} ", // •
         }
     }
 
-    // Titles and the brand share a border; reserve their space explicitly.
-    // The shared truncator respects display cells and grapheme boundaries.
-    let budget = usize::from(frame_area.width.saturating_sub(6))
-        .saturating_sub(composer_brand_reserved_width(frame_area));
+    let budget = usize::from(frame_area.width.saturating_sub(6));
     let mut spans = Vec::new();
     for (index, (label, state)) in tasks.iter().enumerate() {
         if index > 0 {
@@ -4890,8 +4825,6 @@ pub(super) fn draw_input(
         composer_frame_block(app.is_processing(), composer_focused),
         frame_area,
     );
-    draw_composer_brand_badge(frame, frame_area);
-
     // Active-work ribbon paints the live task summary into the top border row
     // while a turn runs; drawn after the block so it owns those border cells.
     let has_work_title = draw_active_work_border_title(frame, app, frame_area);
@@ -4904,8 +4837,7 @@ pub(super) fn draw_input(
             ComposerMode::ShellLocal => " Local shell ",
             ComposerMode::ShellRemote => " Server shell ",
         };
-        let budget = usize::from(frame_area.width.saturating_sub(6))
-            .saturating_sub(composer_brand_reserved_width(frame_area));
+        let budget = usize::from(frame_area.width.saturating_sub(6));
         let label_width = unicode_width::UnicodeWidthStr::width(label);
         if label_width <= budget {
             frame.render_widget(
@@ -5588,18 +5520,6 @@ fn send_mode_indicator(app: &dyn TuiState, mode: ComposerMode) -> (&'static str,
         ("$", shell_mode_color())
     } else if app.next_prompt_new_session_armed() {
         ("↗", info_color())
-    } else if let Some(ref conn) = app.connection_type() {
-        let lower = conn.to_lowercase();
-        // ASCII tags, not Nerd-Font icons: 󰌘/󰆍/󰖟 render as a lone "?" on
-        // terminals without a Nerd Font, which read as a stray question mark
-        // sitting at the end of the input field.
-        if lower.contains("websocket") {
-            ("ws", success_color())
-        } else if lower.contains("subprocess") || lower.contains("cli") {
-            ("cli", accent_color())
-        } else {
-            ("net", info_color())
-        }
     } else {
         ("", asap_color())
     }

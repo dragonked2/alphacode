@@ -65,7 +65,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "alphacode"
-version = "1.1.30"
+version = "1.1.31"
 dependencies = [
  "alphagrep",
  "anyhow",
@@ -170,6 +170,7 @@ dependencies = [
  "wait-timeout",
  "walkdir",
  "webpki-roots",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
  "wry",
  "xa11y",

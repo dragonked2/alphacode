@@ -6,7 +6,7 @@ fn test_local_error_copy_badge_shortcut_supported() {
 
     let initial = render_and_snap(&app, &mut terminal);
     assert!(
-        initial.contains("[S]"),
+        initial.contains("+⇧+S"),
         "expected visible error copy badge: {}",
         initial
     );
@@ -38,7 +38,7 @@ fn test_local_tool_error_copy_badge_shortcut_supported() {
 
     let initial = render_and_snap(&app, &mut terminal);
     assert!(
-        initial.contains("[S]"),
+        initial.contains("+⇧+S"),
         "expected visible tool error copy badge: {}",
         initial
     );
@@ -71,7 +71,7 @@ fn test_local_tool_failed_output_copy_badge_shortcut_supported() {
 
     let initial = render_and_snap(&app, &mut terminal);
     assert!(
-        initial.contains("[S]"),
+        initial.contains("+⇧+S"),
         "expected visible failed tool output copy badge: {}",
         initial
     );
@@ -104,7 +104,7 @@ fn test_local_blockquote_copy_badge_shortcut_supported() {
 
     let initial = render_and_snap(&app, &mut terminal);
     assert!(
-        initial.contains("[S]"),
+        initial.contains("+⇧+S"),
         "expected visible blockquote copy badge: {}",
         initial
     );

@@ -529,6 +529,25 @@ mod tests {
     }
 
     #[test]
+    fn musecode_profile_uses_meta_model_api() {
+        assert_eq!(MUSECODE_PROFILE.api_base, "https://api.meta.ai/v1");
+        assert_eq!(MUSECODE_PROFILE.api_key_env, "MODEL_API_KEY");
+        assert_eq!(MUSECODE_PROFILE.default_model, Some("muse-spark-1.3"));
+        const { assert!(MUSECODE_PROFILE.requires_api_key) };
+
+        for provider in ["musecode", "muse-code", "Muse Code"] {
+            assert!(matches!(
+                resolve_login_provider_loose(provider).map(|descriptor| descriptor.target),
+                Some(LoginProviderTarget::OpenAiCompatible(profile)) if profile.id == "musecode"
+            ));
+        }
+        assert!(matches!(
+            resolve_login_provider("muse").map(|descriptor| descriptor.target),
+            Some(LoginProviderTarget::Muse)
+        ));
+    }
+
+    #[test]
     fn cerebras_profile_uses_official_openai_compatible_configuration() {
         assert_eq!(CEREBRAS_PROFILE.id, "cerebras");
         assert_eq!(CEREBRAS_PROFILE.display_name, "Cerebras");

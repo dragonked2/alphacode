@@ -672,7 +672,18 @@ pub const ATRIA_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
     requires_api_key: true,
 };
 
-pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 49] = [
+pub const MUSECODE_PROFILE: OpenAiCompatibleProfile = OpenAiCompatibleProfile {
+    id: "musecode",
+    display_name: "Muse Code",
+    api_base: "https://api.meta.ai/v1",
+    api_key_env: "MODEL_API_KEY",
+    env_file: "musecode.env",
+    setup_url: "https://dev.meta.ai/docs/authentication",
+    default_model: Some("muse-spark-1.3"),
+    requires_api_key: true,
+};
+
+pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 50] = [
     GMICLOUD_PROFILE,
     OPENCODE_PROFILE,
     OPENCODE_GO_PROFILE,
@@ -722,6 +733,7 @@ pub(crate) const OPENAI_COMPAT_PROFILES: [OpenAiCompatibleProfile; 49] = [
     ORCAROUTER_PROFILE,
     OPENAI_COMPAT_PROFILE,
     ATRIA_PROFILE,
+    MUSECODE_PROFILE,
 ];
 
 pub const CLAUDE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
@@ -1569,7 +1581,20 @@ pub const MUSE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor
     order: LoginProviderSurfaceOrder::new(Some(45), Some(45), Some(45), Some(45), Some(45)),
 };
 
-pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 63] = [
+pub const MUSECODE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "musecode",
+    display_name: "Muse Code",
+    auth_kind: LoginProviderAuthKind::ApiKey,
+    auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
+    auth_status_method: "Meta Model API key",
+    aliases: &["muse-code"],
+    menu_detail: "Meta Model API key (pay-as-you-go)",
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(MUSECODE_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(47), Some(47), Some(47), Some(47), Some(47)),
+};
+
+pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 64] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
     ALPHAX_FREE_LOGIN_PROVIDER,
@@ -1633,4 +1658,5 @@ pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 63] = [
     ANTIGRAVITY_LOGIN_PROVIDER,
     GOOGLE_LOGIN_PROVIDER,
     MUSE_LOGIN_PROVIDER,
+    MUSECODE_LOGIN_PROVIDER,
 ];

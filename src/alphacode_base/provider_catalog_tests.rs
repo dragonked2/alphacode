@@ -16,6 +16,35 @@ use crate::provider_catalog::{
 use std::collections::HashSet;
 
 #[test]
+fn musecode_catalog_seeds_chat_default_and_skips_other_model_families() {
+    use super::{
+        MUSECODE_PROFILE, openai_compatible_profile_context_limit,
+        openai_compatible_profile_model_supports_chat,
+    };
+
+    assert_eq!(
+        openai_compatible_profile_static_models(MUSECODE_PROFILE),
+        ["muse-spark-1.3"]
+    );
+    assert_eq!(
+        openai_compatible_profile_context_limit(MUSECODE_PROFILE.id, "muse-spark-1.3"),
+        Some(1_048_576)
+    );
+    for model in ["muse-spark-1.3", "muse-wonder-1.0", "muse-ember-1.0"] {
+        assert!(openai_compatible_profile_model_supports_chat(
+            MUSECODE_PROFILE.id,
+            model
+        ));
+    }
+    for model in ["muse-image-1.0", "muse-voice-transcribe-1.0", "sam-3.1"] {
+        assert!(!openai_compatible_profile_model_supports_chat(
+            MUSECODE_PROFILE.id,
+            model
+        ));
+    }
+}
+
+#[test]
 fn openai_compatible_profile_ids_are_unique() {
     let mut seen = HashSet::new();
     for profile in openai_compatible_profiles() {

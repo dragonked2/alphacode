@@ -4,7 +4,7 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.31]
 
 ### Added
 
@@ -22,6 +22,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **Credential-failure waves rotate routes before pausing.** The
   credential-wave circuit breaker now pauses dispatch only when automatic
   rotation could not place the affected nodes on any viable route.
+- **Muse (`musecode`) provider.** Added as a login provider with its Meta
+  model API profile, model catalog, and 1,048,576-token context window for the
+  `muse-spark` / `muse-wonder` / `muse-ember` families.
+- **Windows workspace folder picker.** The GUI can open the native shell folder
+  dialog (STA COM) to choose a workspace root.
+- **Vulnerability intelligence and reporting review.** Severity assessment now
+  renders CVSS vectors with metric explanations and an evidence ceiling, and a
+  new `report_review` pass checks a finding report for readiness (evidence,
+  reproducibility, scope, known-issue and out-of-scope matches) before export.
 
 ### Changed
 
@@ -34,6 +43,24 @@ adheres to [Semantic Versioning](https://semver.org/).
 - **`run_plan` drivers survive server reloads.** Transport outages are
   waited out with backoff (up to 10 minutes) and the driver resumes from
   fresh server-side plan state; workers keep running throughout.
+- **The info panel is pinned by default.** `info_widget_position` now defaults
+  to `pinned` (reserve up to 40 columns on the right; below 69 columns the
+  panel flows). Set `info_widget_position = "flow"` for the old behavior.
+- **Session picker and header redesign.** The picker renders multi-row session
+  cards (icon, title, status/time, source badge, crash reason on selection);
+  the workspace header drops the large wordmark band for a compact identity
+  strip, freeing transcript rows on short terminals.
+
+### Fixed
+
+- **Termux installs build natively.** AlphaCode uses Android's DNS resolver,
+  and the updater identifies DNS lookup failures in its status message.
+- **The TUI no longer shows a provider retry countdown.** A rate-limit error
+  returns control to the composer so you can retry or choose another model.
+- **Muse replies no longer close a turn early.** When the reply stream ends
+  before the turn completes, the provider waits for the current assistant
+  snapshot and fills any text the stream did not deliver, without duplicating
+  what was already shown.
 
 ## [1.1.30]
 

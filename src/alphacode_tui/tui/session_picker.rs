@@ -1290,19 +1290,27 @@ impl SessionPicker {
     }
 
     fn render_preview(&mut self, frame: &mut Frame, area: Rect) {
-        let empty_border_color = if self.focus == PaneFocus::Preview {
-            role_color(Role::PanelBorder)
+        let focused = self.focus == PaneFocus::Preview;
+        let (title, title_style, border_color) = if focused {
+            (
+                " › Preview ",
+                Style::default().fg(role_color(Role::Accent)).bold(),
+                role_color(Role::PanelBorder),
+            )
         } else {
-            role_color(Role::PanelBorderMuted)
+            (
+                " Preview ",
+                Style::default().fg(role_color(Role::MutedText)),
+                role_color(Role::PanelBorderMuted),
+            )
         };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .title(Span::styled(title, title_style))
+            .border_style(Style::default().fg(border_color));
 
         if let Some(message) = self.loading_message.as_deref() {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .title(" Preview ")
-                .title_bottom(" Tab sessions ")
-                .border_style(Style::default().fg(empty_border_color));
             let body = vec![
                 Line::from(vec![
                     Span::styled("⏳ ", Style::default().fg(role_color(Role::Warning))),
@@ -1319,7 +1327,7 @@ impl SessionPicker {
                     Style::default().fg(role_color(Role::MutedText)),
                 )]),
             ];
-            let paragraph = Paragraph::new(body).block(block);
+            let paragraph = Paragraph::new(body).block(block.title_bottom(" Tab sessions "));
             frame.render_widget(paragraph, area);
             return;
         }
@@ -1328,14 +1336,8 @@ impl SessionPicker {
         self.ensure_selected_preview_loading();
 
         let Some(session) = self.selected_session().cloned() else {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .title(" Preview ")
-                .title_bottom(" Tab sessions ")
-                .border_style(Style::default().fg(empty_border_color));
             let paragraph = Paragraph::new("No session selected")
-                .block(block)
+                .block(block.title_bottom(" Tab sessions "))
                 .style(Style::default().fg(role_color(Role::MutedText)));
             frame.render_widget(paragraph, area);
             return;
@@ -1351,17 +1353,12 @@ impl SessionPicker {
 
         // Draw the bordered block first so we know the inner rect (which drives
         // wrapping width and the scrollbar decision) before building content.
-        let preview_border_color = if self.focus == PaneFocus::Preview {
-            role_color(Role::PanelBorder)
+        let help = if area.width >= 30 {
+            " Tab sessions · ↑↓ scroll "
         } else {
-            role_color(Role::PanelBorderMuted)
+            " Tab sessions "
         };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .title(" Preview ")
-            .title_bottom(" Tab sessions · ↑↓ scroll ")
-            .border_style(Style::default().fg(preview_border_color));
+        let block = block.title_bottom(help);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.width == 0 || inner.height == 0 {
@@ -2379,6 +2376,96 @@ mod responsive_render_tests {
         (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
             .collect()
+    }
+
+    fn sample_sessions() -> SessionPicker {
+        let mut picker = SessionPicker::loading();
+        picker.loading_message = None;
+        let now = chrono::Utc::now();
+        picker.all_sessions = (0..8)
+            .map(|index| {
+                let id = format!("session-{index}");
+                let time = now - chrono::Duration::minutes(index + 1);
+                SessionInfo {
+                    id: id.clone(),
+                    parent_id: None,
+                    short_name: id.clone(),
+                    icon: "◆".into(),
+                    title: format!("Session {index} 確認👩‍💻 with a long title"),
+                    message_count: 2,
+                    user_message_count: 1,
+                    assistant_message_count: 1,
+                    created_at: time,
+                    last_message_time: time,
+                    last_active_at: None,
+                    working_dir: None,
+                    model: None,
+                    provider_key: None,
+                    is_canary: false,
+                    is_debug: false,
+                    saved: false,
+                    save_label: None,
+                    status: SessionStatus::Closed,
+                    needs_catchup: false,
+                    estimated_tokens: 123,
+                    first_user_prompt: Some(format!("Prompt {index}")),
+                    messages_preview: vec![PreviewMessage {
+                        role: "user".into(),
+                        content: format!("Prompt {index}"),
+                        tool_calls: vec![],
+                        tool_data: None,
+                        timestamp: Some(time),
+                    }],
+                    search_index: String::new(),
+                    server_name: None,
+                    server_icon: None,
+                    source: SessionSource::Alphacode,
+                    resume_target: ResumeTarget::AlphacodeSession { session_id: id },
+                    external_path: None,
+                }
+            })
+            .collect();
+        picker.rebuild_items();
+        picker
+    }
+
+    #[test]
+    fn session_list_brings_more_titles_into_view_and_expands_only_the_selection() {
+        let mut picker = sample_sessions();
+        let rows = draw(&mut picker, 42, 14);
+        assert!(rows[0].contains("› Sessions · 8"), "{rows:?}");
+        for index in 0..8 {
+            let title = format!("Session {index}");
+            let row = rows.iter().find(|row| row.contains(&title)).expect(&title);
+            assert!(row.contains("closed"), "{row}");
+        }
+        assert!(rows.iter().any(|row| row.contains("Prompt 0")));
+        assert!(!rows.iter().any(|row| row.contains("Prompt 1")));
+        assert!(rows.last().unwrap().contains("Tab preview"));
+
+        picker.handle_focus_navigation_key(KeyCode::Down, KeyModifiers::NONE);
+        let rows = draw(&mut picker, 42, 14);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('›') && row.contains("Session 1"))
+        );
+        assert!(rows.iter().any(|row| row.contains("Prompt 1")));
+        assert!(!rows.iter().any(|row| row.contains("Prompt 0")));
+    }
+
+    #[test]
+    fn narrow_session_list_keeps_status_and_the_preview_shortcut_visible() {
+        let mut picker = sample_sessions();
+        let rows = draw(&mut picker, 32, 7);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Session 0") && row.contains("closed"))
+        );
+        assert!(rows.last().unwrap().contains("Tab preview"), "{rows:?}");
+        picker.handle_focus_navigation_key(KeyCode::Tab, KeyModifiers::NONE);
+        let rows = draw(&mut picker, 32, 7);
+        assert!(rows[0].contains("› Preview"));
+        assert!(rows.last().unwrap().contains("Tab sessions"));
     }
 
     #[test]

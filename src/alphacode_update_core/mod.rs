@@ -387,6 +387,9 @@ pub fn summarize_update_error(error: &str) -> String {
     if let Some(known) = known_update_error_summary(first_line) {
         return known.to_string();
     }
+    if stripped.lines().skip(1).any(is_update_dns_error) {
+        return "DNS lookup failed".to_string();
+    }
 
     // Keep one clause: drop any trailing context sentence and punctuation.
     let clause = first_line
@@ -412,12 +415,23 @@ pub fn summarize_update_error(error: &str) -> String {
 }
 
 /// Map noisy transport/tooling failures onto short human phrases.
+fn is_update_dns_error(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "dns error",
+        "failed to lookup address",
+        "name or service not known",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 fn known_update_error_summary(line: &str) -> Option<&'static str> {
     let lower = line.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle);
 
-    if has("dns") || has("failed to lookup address") || has("name or service not known") {
-        return Some("no network connection");
+    if is_update_dns_error(line) {
+        return Some("DNS lookup failed");
     }
     if has("timed out") || has("timeout") {
         return Some("GitHub timed out");
@@ -747,7 +761,13 @@ mod tests {
     fn summarize_update_error_maps_known_causes() {
         assert_eq!(
             summarize_update_error("Update failed: dns error: failed to lookup address"),
-            "no network connection"
+            "DNS lookup failed"
+        );
+        assert_eq!(
+            summarize_update_error(
+                "Update check failed: error sending request\nCaused by:\n    dns error: failed to lookup address"
+            ),
+            "DNS lookup failed"
         );
         assert_eq!(
             summarize_update_error("Check failed: operation timed out"),

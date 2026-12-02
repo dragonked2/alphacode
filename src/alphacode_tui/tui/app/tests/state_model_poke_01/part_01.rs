@@ -1048,7 +1048,8 @@ fn test_pinned_side_diagram_layout_allocates_right_pane() {
         diagram.width
     );
     assert_eq!(diagram.height, 40);
-    assert_eq!(diagram.x, messages.x + messages.width);
+    assert!(messages.x + messages.width <= diagram.x);
+    assert_eq!(diagram.x + diagram.width, 120);
     assert_eq!(diagram.y, 0);
     assert!(
         diagram.width < 120,
@@ -1104,17 +1105,17 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
     );
     let diagram_bottom = diagram.y + diagram.height;
     assert!(messages.y >= diagram_bottom, "transcript overlaps diagram");
-    let expected_banner_rows = crate::alphacode_brand::WORDMARK_BLOCK.len() as u16 + 3;
+    let expected_header_rows = 3;
     assert_eq!(
         messages.y - diagram_bottom,
-        expected_banner_rows,
+        expected_header_rows,
         "only the workspace header should separate the diagram and transcript"
     );
     let rendered = buffer_to_text(&terminal);
     let banner = rendered
         .lines()
         .skip(usize::from(diagram_bottom))
-        .take(usize::from(expected_banner_rows))
+        .take(usize::from(expected_header_rows))
         .collect::<Vec<_>>()
         .join("\n");
     assert!(banner.contains(crate::alphacode_brand::DISPLAY_NAME));
@@ -1126,7 +1127,6 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
     );
 
     crate::alphacode_tui::tui::visual_debug::disable();
-    let _diagram_lock = crate::alphacode_tui::tui::mermaid::active_diagram_test_lock();
     crate::alphacode_tui::tui::mermaid::clear_active_diagrams();
 }
 
@@ -1207,18 +1207,15 @@ fn test_pinned_tall_diagram_does_not_crush_transcript() {
         "pinned pane exceeded configured ratio: width={} (ratio cap=48)",
         diagram.width
     );
-    // The transcript keeps the majority of the width so the inline diagram
-    // and text stay readable.
+    // The diagram leaves at least 60% for chat and its optional info column.
+    assert!(diagram.x - messages.x >= 72);
     assert!(
-        messages.width >= 72,
+        messages.width >= 45,
         "transcript crushed by pinned pane: messages width={}",
         messages.width
     );
-    assert_eq!(
-        diagram.width + messages.width,
-        120,
-        "chat + diagram widths should tile the full terminal"
-    );
+    assert!(messages.x + messages.width <= diagram.x);
+    assert_eq!(diagram.x + diagram.width, 120);
 
     crate::alphacode_tui::tui::visual_debug::disable();
     let _diagram_lock = crate::alphacode_tui::tui::mermaid::active_diagram_test_lock();

@@ -376,35 +376,23 @@ impl BridgeSocketClient {
         Ok(id)
     }
 
-    async fn subscribe_with_info(
+    async fn subscribe(
         &mut self,
-        working_dir: Option<String>,
-        selfdev: Option<bool>,
+        working_dir: String,
         target_session_id: Option<String>,
-        client_has_local_history: bool,
-        allow_session_takeover: bool,
     ) -> Result<u64> {
         let id = self.alloc_id();
-        let working_dir = match working_dir
-            .map(|d| d.trim().to_string())
-            .filter(|d| !d.is_empty() && !user_home_dir_or_install(Path::new(d)))
-        {
-            Some(dir) => Some(dir),
-            // A named target session carries its own workspace, so it may be
-            // resumed without one. A fresh session still requires a project
-            // folder; otherwise the daemon would bind the chat to the user's
-            // home directory or the install directory.
-            None if target_session_id.is_some() => None,
-            None => bail!("Open a project folder first before starting a chat"),
-        };
         self.send_request(&Request::Subscribe {
             id,
-            working_dir,
-            selfdev,
+            working_dir: Some(working_dir),
+            selfdev: Some(false),
+            // Keep fresh desktop chats outside automatic swarm sharing
+            // without sending a stateful command ahead of Subscribe.
+            swarm_enabled: target_session_id.is_none().then_some(false),
             target_session_id,
             client_instance_id: None,
-            client_has_local_history,
-            allow_session_takeover,
+            client_has_local_history: false,
+            allow_session_takeover: false,
             terminal_env: crate::terminal_launch::snapshot_client_terminal_env(),
         })
         .await?;
@@ -762,14 +750,8 @@ async fn load_stored_transcript_response(id: &str) -> Value {
 impl Bridge {
     fn with_saved_state() -> Self {
         let mut gui_state = if let Ok(db) = db::GuiDb::open_default() {
-            if let Ok(base) = crate::storage::alphacode_dir() {
-                let sessions_dir = base.join("sessions");
-                if sessions_dir.is_dir()
-                    && let Err(err) = db.sync_sessions_index(&sessions_dir)
-                {
-                    eprintln!("[gui] failed to sync the session index: {err:#}");
-                }
-            }
+            // History discovery refreshes the index on demand. Opening a
+            // window only needs workspace preferences, even with a large index.
             match db.load_gui_state() {
                 Ok(state) => state,
                 Err(err) => {
@@ -1520,45 +1502,77 @@ async fn git_current_branch(directory: &std::path::Path) -> String {
 async fn pick_folder() -> Value {
     #[cfg(windows)]
     {
-        let ps_script = r#"
-Add-Type -AssemblyName System.Windows.Forms
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-$dialog.Description = "Select AlphaCode Workspace Folder"
-$dialog.ShowNewFolderButton = $true
-$topForm = New-Object System.Windows.Forms.Form
-$topForm.TopMost = $true
-$topForm.ShowInTaskbar = $false
-$topForm.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
-if ($dialog.ShowDialog($topForm) -eq [System.Windows.Forms.DialogResult]::OK) {
-    Write-Output $dialog.SelectedPath
-}
-"#;
-        let mut cmd = tokio::process::Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps_script]);
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        match cmd.output().await {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                if output.status.success()
-                    && !stdout.is_empty()
-                    && std::path::Path::new(&stdout).is_dir()
-                {
-                    json!({"ok": true, "action": "pick_folder", "path": stdout, "cancelled": false})
-                } else {
-                    json!({"ok": true, "action": "pick_folder", "cancelled": true, "error": if !stderr.is_empty() { stderr } else { "No folder selected".to_string() }})
-                }
+        // The modal COM dialog needs its own STA thread. Using a dedicated
+        // thread also lets the bridge shut down if the picker is still open.
+        let (tx, rx) = oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("alphacode-folder-picker".into())
+            .spawn(move || {
+                let _ = tx.send(pick_folder_windows());
+            });
+        let result = match worker {
+            Ok(_) => rx
+                .await
+                .context("Folder picker closed unexpectedly")
+                .and_then(|result| result),
+            Err(error) => Err(error).context("Could not open the folder picker"),
+        };
+        match result {
+            Ok(Some(path)) => {
+                json!({"ok": true, "action": "pick_folder", "path": path, "cancelled": false})
             }
-            Err(err) => {
-                json!({"ok": false, "action": "pick_folder", "error": format!("PowerShell execution failed: {err}")})
+            Ok(None) => json!({"ok": true, "action": "pick_folder", "cancelled": true}),
+            Err(error) => {
+                json!({"ok": false, "action": "pick_folder", "error": format!("{error:#}")})
             }
         }
     }
     #[cfg(not(windows))]
     {
         json!({"ok": false, "action": "pick_folder", "error": "Folder picker is only supported on Windows"})
+    }
+}
+
+#[cfg(windows)]
+fn pick_folder_windows() -> Result<Option<String>> {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    use windows::core::{HRESULT, w};
+
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            // This guard is created and dropped on the picker thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    // The dialog and its returned COM object are confined to this STA. The
+    // shell allocates the displayed path, which we copy before freeing it.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = ComApartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.SetTitle(w!("Select AlphaCode Workspace Folder"))?;
+        match dialog.Show(None) {
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
+                return Ok(None);
+            }
+            result => result?,
+        }
+        let item = dialog.GetResult()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(Some(path?))
     }
 }
 
@@ -2898,9 +2912,15 @@ impl Bridge {
         })
         .await
         .context("Could not read the saved chat")??;
+        let working_dir = restored
+            .working_dir
+            .clone()
+            .or_else(|| self.gui_state.active_workspace.clone())
+            .or_else(|| self.gui_state.last_working_dir.clone());
         let (client, session_id) =
-            connect_owned_chat(restored.working_dir.clone(), restored.session_id.take()).await?;
+            connect_owned_chat(working_dir.clone(), restored.session_id.take()).await?;
         restored.session_id = Some(session_id);
+        restored.working_dir = working_dir;
 
         // Keep the previous conversation available until the daemon confirms
         // that the new connection is attached to the requested session.
@@ -5511,19 +5531,11 @@ async fn connect_owned_chat(
     working_dir: Option<String>,
     resume: Option<String>,
 ) -> Result<(BridgeSocketClient, String)> {
-    if resume.is_none() {
-        let valid = working_dir
-            .as_deref()
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .is_some_and(|d| {
-                let path = Path::new(d);
-                path.is_dir() && !user_home_dir_or_install(path)
-            });
-        if !valid {
-            bail!("Open a project folder first before starting a chat");
-        }
-    }
+    let working_dir = working_dir
+        .as_deref()
+        .and_then(normalize_existing_dir)
+        .filter(|dir| !user_home_dir_or_install(Path::new(dir)))
+        .context("Open a project folder first before starting or resuming a chat")?;
     if !crate::server_spawn::is_running().await {
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -5535,39 +5547,7 @@ async fn connect_owned_chat(
     let mut client = BridgeSocketClient::connect()
         .await
         .context("Could not connect to AlphaCode")?;
-    // Fresh desktop chats start outside automatic workspace swarm sharing.
-    // Apply this before subscribing, so the initial workspace bind cannot
-    // advertise the chat to sibling sessions in the same workspace.
-    if resume.is_none() {
-        let id = client.alloc_id();
-        client
-            .send_request(&Request::SetFeature {
-                id,
-                feature: crate::protocol::FeatureToggle::Swarm,
-                enabled: false,
-            })
-            .await?;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                match client.read_event().await? {
-                    ServerEvent::Done { id: reply_id } if reply_id == id => return Ok(()),
-                    ServerEvent::Error {
-                        id: reply_id,
-                        message,
-                        ..
-                    } if reply_id == id => {
-                        bail!("{message}")
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .context("Could not confirm the chat's workspace sharing preference")??;
-    }
-    let request_id = client
-        .subscribe_with_info(working_dir, Some(false), resume.clone(), false, false)
-        .await?;
+    let request_id = client.subscribe(working_dir, resume.clone()).await?;
     let session_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match client.read_event().await? {
@@ -6811,7 +6791,6 @@ impl Bridge {
                 )
                 .await
             }
-            "pick_folder" => pick_folder().await,
             "read_file" => {
                 self.read_file(
                     request.path.as_deref(),
@@ -6974,6 +6953,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     });
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut folder_picker: Option<tokio::task::JoinHandle<()>> = None;
     while let Some(line) = lines.next_line().await? {
         let parsed = serde_json::from_str::<BridgeRequest>(&line);
         let req_id_echo = parsed
@@ -6982,6 +6962,28 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
             .and_then(|r| r.request_id.clone())
             .filter(|id| !id.trim().is_empty());
         match parsed {
+            Ok(request) if request.action == "pick_folder" => {
+                if folder_picker
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+                {
+                    let _ = out_tx.send(json!({
+                        "ok": false,
+                        "action": "pick_folder",
+                        "request_id": req_id_echo,
+                        "error": "The folder picker is already open"
+                    }));
+                    continue;
+                }
+                let output = out_tx.clone();
+                folder_picker = Some(tokio::spawn(async move {
+                    let mut response = pick_folder().await;
+                    if let Some(id) = req_id_echo {
+                        response["request_id"] = json!(id);
+                    }
+                    let _ = output.send(response);
+                }));
+            }
             Ok(request) if request.action == "capabilities" => {
                 capability_tx.send_replace(Some((request.session_id, req_id_echo)));
             }
@@ -7040,6 +7042,10 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     }
     drop(work_tx);
     let _ = worker_handle.await;
+    if let Some(task) = folder_picker {
+        task.abort();
+        let _ = task.await;
+    }
     live_handle.abort();
     capability_handle.abort();
     let _ = live_handle.await;

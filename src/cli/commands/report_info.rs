@@ -616,6 +616,7 @@ pub(super) fn list_cli_providers() -> Vec<ProviderListEntry> {
         ProviderChoice::Xai,
         ProviderChoice::Chutes,
         ProviderChoice::Cerebras,
+        ProviderChoice::Musecode,
         ProviderChoice::AlibabaCodingPlan,
         ProviderChoice::Dragonmeta,
         ProviderChoice::OpenaiCompatible,

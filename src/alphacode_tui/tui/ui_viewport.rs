@@ -46,9 +46,8 @@ pub(crate) fn copy_badge_alt_badge() -> String {
 }
 
 pub(super) fn copy_badge_shortcut_width() -> usize {
-    // Includes the single separator space rendered between the row content and
-    // the first badge. All shortcut keys are single ASCII letters.
-    copy_badge_alt_label().width() + " [] [⇧] [A]".width()
+    // Includes the separator before the chord. Keys are single ASCII letters.
+    copy_badge_alt_label().width() + " +⇧+A".width()
 }
 
 /// Display width reserved for the inline expand-edit badge (`[Alt] [⇧] [E] …`).
@@ -858,12 +857,14 @@ pub(super) fn draw_messages(
             }
 
             line.spans
-                .push(Span::styled(copy_badge_alt_badge(), alt_style));
-            line.spans.push(Span::raw(" "));
-            line.spans.push(Span::styled("[⇧]", shift_style));
-            line.spans.push(Span::raw(" "));
+                .push(Span::styled(copy_badge_alt_label(), alt_style));
+            line.spans
+                .push(Span::styled("+", Style::default().fg(dim_color())));
+            line.spans.push(Span::styled("⇧", shift_style));
+            line.spans
+                .push(Span::styled("+", Style::default().fg(dim_color())));
             line.spans.push(Span::styled(
-                format!("[{}]", key.to_ascii_uppercase()),
+                key.to_ascii_uppercase().to_string(),
                 key_style,
             ));
         }

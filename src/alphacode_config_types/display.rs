@@ -260,10 +260,10 @@ mod info_widget_config_tests {
     use super::*;
 
     #[test]
-    fn info_widget_options_default_to_shown_and_flowing() {
+    fn info_widget_options_default_to_shown_and_pinned() {
         let display: DisplayConfig = toml::from_str("").unwrap();
         assert!(display.info_widget);
-        assert_eq!(display.info_widget_position, InfoWidgetPosition::Flow);
+        assert_eq!(display.info_widget_position, InfoWidgetPosition::Pinned);
     }
 
     #[test]
@@ -274,6 +274,9 @@ mod info_widget_config_tests {
         assert_eq!(display.info_widget_position, InfoWidgetPosition::Pinned);
 
         let display: DisplayConfig = toml::from_str("info_widget_position = \"sideways\"").unwrap();
+        assert_eq!(display.info_widget_position, InfoWidgetPosition::Pinned);
+
+        let display: DisplayConfig = toml::from_str("info_widget_position = \"flow\"").unwrap();
         assert_eq!(display.info_widget_position, InfoWidgetPosition::Flow);
     }
 }

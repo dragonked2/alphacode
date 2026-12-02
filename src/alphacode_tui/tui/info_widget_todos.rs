@@ -1140,30 +1140,31 @@ fn compact_summary_spans(
     spans
 }
 
-pub(super) fn render_todos_compact(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
-    // An empty list renders nothing, matching the expanded and widget forms.
-    // The rail only shows this panel when there is work to report, so a
-    // placeholder would be permanent noise in every other session.
+pub(super) fn render_todos_compact(data: &InfoWidgetData, inner: Rect) -> Option<Line<'static>> {
     if data.todos.is_empty() {
-        return Vec::new();
+        return None;
     }
+    let label = format!("{} ", todos_widget_label(data));
+    let width = usize::from(inner.width);
+    let budget = width.saturating_sub(label.width());
+    let mut spans = vec![Span::styled(truncate_smart(&label, width), style_title())];
     let counts = count_todos(&data.todos);
     let summary = compact_summary_spans(
         counts,
         aggregate_todo_confidence(&data.todos),
         goal_for_group(&data.todo_goals, None),
-        usize::from(inner.width),
+        budget,
     );
-
-    let mut lines = vec![
-        Line::from(Span::styled(todos_widget_label(data), style_title())),
-        Line::from(summary),
-    ];
-    // Inline progress bar when there is enough width (matches the widget bar).
-    if let Some(bar) = progress_line(counts, inner.width.saturating_sub(2), 8) {
-        lines.push(bar);
+    if spans_cols(&summary) <= budget {
+        spans.extend(summary);
+    } else {
+        let completed = format!("{}/{}", counts.completed, counts.total);
+        spans.push(Span::styled(
+            truncate_smart(&completed, budget),
+            style_muted(),
+        ));
     }
-    lines
+    Some(Line::from(spans))
 }
 
 #[cfg(test)]
@@ -1773,7 +1774,7 @@ mod tests {
     #[test]
     fn the_compact_summary_reconciles_with_the_total() {
         let lines = render_todos_compact(&data(&["completed", "in_progress", "pending"]), rect(80));
-        let text = line_text(&lines[1]);
+        let text = line_text(&lines.unwrap());
         assert!(text.contains("3 total"), "{text}");
         assert!(text.contains("1 active"), "{text}");
         assert!(text.contains("1 open"), "{text}");
@@ -1784,7 +1785,7 @@ mod tests {
     #[test]
     fn the_compact_summary_reports_cancelled_work_when_there_is_any() {
         let lines = render_todos_compact(&data(&["completed", "cancelled"]), rect(80));
-        let text = line_text(&lines[1]);
+        let text = line_text(&lines.unwrap());
         assert!(text.contains("1 cancelled"), "{text}");
     }
 
@@ -1793,12 +1794,12 @@ mod tests {
     fn the_compact_summary_fits_narrow_rails() {
         let data = data(&["completed", "in_progress", "pending", "cancelled"]);
         for width in 12..=60u16 {
-            let lines = render_todos_compact(&data, rect(width));
+            let line = render_todos_compact(&data, rect(width)).unwrap();
             assert!(
-                cols(&lines[1]) <= width as usize,
+                cols(&line) <= width as usize,
                 "width {width}: summary rendered {} columns: {}",
-                cols(&lines[1]),
-                line_text(&lines[1])
+                cols(&line),
+                line_text(&line)
             );
         }
     }
@@ -1806,7 +1807,7 @@ mod tests {
     #[test]
     fn an_empty_list_renders_nothing_at_all() {
         let empty = data(&[]);
-        assert!(render_todos_compact(&empty, rect(80)).is_empty());
+        assert!(render_todos_compact(&empty, rect(80)).is_none());
         assert!(render_todos_widget(&empty, rect(80)).is_empty());
         assert!(render_todos_expanded(&empty, rect(80)).is_empty());
     }

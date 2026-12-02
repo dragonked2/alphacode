@@ -247,7 +247,7 @@ pub enum IssueSeverity {
 }
 
 /// One specific, actionable review finding.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReviewIssue {
     /// Stable check identifier (e.g. `reproduction_complete`).
     pub check: &'static str,
@@ -270,7 +270,7 @@ pub enum Readiness {
 }
 
 /// The outcome of reviewing one report.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ReportReview {
     pub readiness: Readiness,
     pub issues: Vec<ReviewIssue>,

@@ -10,14 +10,9 @@
 # Supported: Linux and macOS on x86_64 and arm64/aarch64 (glibc and musl), and
 # Termux on Android.
 #
-# TERMUX NOTE: Termux uses Android's Bionic libc, so the glibc prebuilt will not
-# start there (the classic failure is
-#   .local/bin/alphacode: cannot execute: required file not found
-# -- the ELF interpreter `/lib/ld-linux-*.so.1` does not exist in Termux).
-# The installer detects Termux, tries the static musl build first (which does
-# launch under Termux on most devices), and if that binary also cannot run it
-# automatically continues with an on-device source build instead of leaving you
-# with a binary that only declares an error. The source build needs:
+# TERMUX NOTE: The installer builds natively on Android so AlphaCode uses
+# Android's Bionic resolver. A Linux musl prebuilt can start but fail DNS
+# lookups because Android does not provide /etc/resolv.conf. The build needs:
 #   pkg install -y rust git clang pkg-config libxkbcommon
 # and typically takes 5-30 minutes on a modern phone.
 #
@@ -117,9 +112,8 @@ By default, downloads the prebuilt release for your platform, verifies its
 checksum, installs it, and puts it on PATH. If no release or asset exists, it
 falls back to building from source.
 
-On Termux (Android) the installer automatically tries the fully static musl
-build first; if the binary cannot execute there, it continues with an
-on-device source build so the install never finishes with a dead binary.
+On Termux (Android) the installer builds from source to use Android's DNS
+resolver. Use --source-only to explicitly try a Linux prebuilt.
 Termux prerequisites for the source build: pkg install -y rust git clang.
 
 Flags:
@@ -1069,6 +1063,17 @@ main() {
 
   if [ -n "$NEVER_RELEASE" ]; then
     info "--from-source requested; skipping the release download."
+    build_from_source
+  elif is_termux && [ -z "$SOURCE_ONLY" ]; then
+    info "Building natively for Termux to use Android's DNS resolver."
+    if [ -z "$SOURCE_REF" ]; then
+      resolve_release_bases
+      case "$VERSION" in
+        latest) ;;
+        [0-9]*) SOURCE_REF="v$VERSION" ;;
+        *) SOURCE_REF="$VERSION" ;;
+      esac
+    fi
     build_from_source
   else
     resolve_release_bases

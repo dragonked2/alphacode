@@ -645,6 +645,11 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
             push("gpt-oss-120b");
             push("zai-glm-4.7");
         }
+        "musecode" => {
+            if let Some(model) = profile.default_model {
+                push(model);
+            }
+        }
         // Celeris serves exactly one model per base URL today, and `/models`
         // requires auth, so keep the documented id available pre-refresh.
         "celeris" => {
@@ -911,6 +916,14 @@ pub fn openai_compatible_profile_model_supports_chat(profile_id: &str, model: &s
     if profile_id.eq_ignore_ascii_case(crate::alphacode_provider_metadata::ORCAROUTER_PROFILE.id) {
         return orcarouter_model_supports_chat(model);
     }
+    if profile_id.eq_ignore_ascii_case(MUSECODE_PROFILE.id) {
+        // Meta's /models response also includes these families, but their
+        // tasks use image, transcription, or segmentation endpoints.
+        let model = model.trim().to_ascii_lowercase();
+        return !["muse-image-", "muse-voice-transcribe-", "sam-"]
+            .iter()
+            .any(|prefix| model.starts_with(prefix));
+    }
     true
 }
 
@@ -943,6 +956,20 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
         "deepseek" if model.starts_with("deepseek-v4-") => Some(1_000_000),
         // Atria Dawn Preview advertises a 256K context window.
         "atria" => Some(256_000),
+        "musecode"
+            if matches!(
+                model.as_str(),
+                "muse-spark-1.3"
+                    | "muse-spark-1.2"
+                    | "muse-spark-1.1"
+                    | "muse-spark-1.3-contributor"
+                    | "muse-spark-1.2-contributor"
+                    | "muse-wonder-1.0"
+                    | "muse-ember-1.0"
+            ) =>
+        {
+            Some(1_048_576)
+        }
         // Fall back to the shared open-weight family classifier. Many bundled
         // OpenAI-compatible gateways (Z.AI/GLM, Moonshot/Kimi, MiniMax, Qwen,
         // etc.) serve `/v1/models` entries without a `context_length`, so this

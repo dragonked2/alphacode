@@ -188,6 +188,9 @@ pub enum Request {
         client_has_local_history: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_session_takeover: bool,
+        /// Per-connection override applied before a fresh session joins a swarm.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        swarm_enabled: Option<bool>,
         /// Terminal-identifying env vars (tmux/zellij/kitty/DISPLAY/...) captured
         /// from the connecting client so the server can route spawn/focus hooks
         /// to the client's terminal instead of its own stale startup env (#405).

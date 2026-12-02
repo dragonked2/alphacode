@@ -1136,7 +1136,8 @@ pub(crate) fn note_widget_pass_skipped() {
 pub const PINNED_COLUMN_WIDTH: u16 = 40;
 /// Narrowest transcript the pinned column will squeeze down to. Below this the
 /// panel falls back to flowing in the margin rather than crushing the chat.
-const PINNED_MIN_CHAT_WIDTH: u16 = 60;
+const PINNED_MIN_CHAT_WIDTH: u16 = 45;
+const PINNED_MIN_COLUMN_WIDTH: u16 = 24;
 
 /// Width to reserve for the pinned info column in a chat area `area_width`
 /// wide, or `None` when the panel should flow in the margin instead (flow
@@ -1152,9 +1153,11 @@ fn pinned_column_width_for(
     position: crate::config::InfoWidgetPosition,
     area_width: u16,
 ) -> Option<u16> {
-    (position == crate::config::InfoWidgetPosition::Pinned
-        && area_width >= PINNED_COLUMN_WIDTH + PINNED_MIN_CHAT_WIDTH)
-        .then_some(PINNED_COLUMN_WIDTH)
+    let width = area_width
+        .saturating_sub(PINNED_MIN_CHAT_WIDTH)
+        .min(PINNED_COLUMN_WIDTH);
+    (position == crate::config::InfoWidgetPosition::Pinned && width >= PINNED_MIN_COLUMN_WIDTH)
+        .then_some(width)
 }
 
 /// Placements for `info_widget_position = "pinned"`: widgets stacked top-down
@@ -1187,18 +1190,22 @@ fn stack_pinned(column: Rect, data: &InfoWidgetData) -> Vec<WidgetPlacement> {
         width: column.width.saturating_sub(1),
         ..column
     };
-    let mut available = data.available_widgets();
-    available.sort_by_key(|k| *k != WidgetKind::Overview);
-    let overview = available.first() == Some(&WidgetKind::Overview);
+    let available = std::iter::once(WidgetKind::Overview).chain(
+        data.available_widgets()
+            .into_iter()
+            .filter(|kind| *kind != WidgetKind::Overview && !is_overview_mergeable(*kind)),
+    );
 
     let mut placements = Vec::new();
     let mut top = inner.y;
     for kind in available {
-        if overview && is_overview_mergeable(kind) {
-            continue;
-        }
         let room = inner.bottom().saturating_sub(top);
-        if room < kind.min_height() + 2 {
+        let min_height = if kind == WidgetKind::Overview {
+            3
+        } else {
+            kind.min_height() + 2
+        };
+        if room < min_height {
             continue;
         }
         let height = calculate_widget_height(kind, data, inner.width, room).min(room);
@@ -1301,6 +1308,12 @@ pub(crate) fn clear_widget_placements_for_tests() {
         state.swarm_dock_last_engaged = None;
         state.overview_tabs.clear();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_widget_state_for_tests() {
+    *get_or_init_state() = Some(WidgetsState::default());
+    store_close_targets(&[]);
 }
 
 /// Calculate the height needed for a specific widget type
@@ -1585,18 +1598,14 @@ fn render_single_widget(frame: &mut Frame, placement: &WidgetPlacement, data: &I
             let available = usize::from(rect.width.saturating_sub(2))
                 .saturating_sub(close_button_rect(rect).map_or(0, |button| button.width as usize));
             let title = if let Some(version) = &data.session_version {
-                let section = format!("Session · {version}");
-                let branded = crate::alphacode_brand::section_title(&section);
-                let compact = format!(" {section} ");
-                if branded.width() <= available {
-                    branded
-                } else if compact.width() <= available {
+                let compact = format!(" Session · {version} ");
+                if compact.width() <= available {
                     compact
                 } else {
                     truncate_smart(&format!(" {version} "), available)
                 }
             } else {
-                crate::alphacode_brand::section_title("Session")
+                " Session ".to_owned()
             };
             block = block.title(Span::styled(title, title_style(Role::HeaderIcon)));
         }
@@ -2211,7 +2220,7 @@ fn render_page(kind: InfoPageKind, data: &InfoWidgetData, inner: Rect) -> Vec<Li
     }
 }
 
-pub(super) fn session_identity_height(data: &InfoWidgetData, inner_width: usize) -> u16 {
+fn session_identity(data: &InfoWidgetData) -> Option<(&'static str, &str)> {
     let title = data
         .session_title
         .as_deref()
@@ -2222,25 +2231,29 @@ pub(super) fn session_identity_height(data: &InfoWidgetData, inner_width: usize)
         .as_deref()
         .map(str::trim)
         .filter(|goal| !goal.is_empty());
-    let (label, text) = if let Some(title) = title {
-        ("Session ", title)
+    if let Some(title) = title {
+        Some(("", title))
     } else if let Some(goal) = goal {
-        ("Goal ", goal)
-    } else if data
-        .working_dir
-        .as_deref()
-        .is_some_and(|dir| !dir.trim().is_empty())
-    {
-        return 1;
+        Some(("Goal ", goal))
     } else {
-        return 0;
-    };
+        None
+    }
+}
 
+pub(super) fn session_identity_height(data: &InfoWidgetData, inner_width: usize) -> u16 {
+    let Some((label, text)) = session_identity(data) else {
+        return u16::from(
+            data.working_dir
+                .as_deref()
+                .is_some_and(|dir| !dir.trim().is_empty())
+                || data.model.is_some(),
+        );
+    };
     let text_width = inner_width.saturating_sub(UnicodeWidthStr::width(label));
     if text_width == 0 {
         1
     } else {
-        wrap_tip_text(text, text_width).len().max(1) as u16
+        wrap_tip_text(text, text_width).len().clamp(1, 2) as u16
     }
 }
 
@@ -2249,6 +2262,7 @@ fn push_wrapped_identity(
     label: &'static str,
     text: &str,
     width: usize,
+    max_rows: usize,
 ) {
     let label_width = UnicodeWidthStr::width(label);
     let text_width = width.saturating_sub(label_width);
@@ -2261,7 +2275,15 @@ fn push_wrapped_identity(
     }
 
     let wrapped = wrap_tip_text(text, text_width);
-    for (index, part) in wrapped.iter().enumerate() {
+    for (index, part) in wrapped.iter().take(max_rows).enumerate() {
+        let part = if index + 1 == max_rows && index + 1 < wrapped.len() {
+            format!(
+                "{}…",
+                text::truncate_width(part, text_width.saturating_sub(1)).trim_end()
+            )
+        } else {
+            part.clone()
+        };
         if index == 0 {
             lines.push(Line::from(vec![
                 Span::styled(
@@ -2269,9 +2291,9 @@ fn push_wrapped_identity(
                     Style::default().fg(crate::alphacode_tui_style::theme::muted_text_color()),
                 ),
                 Span::styled(
-                    part.clone(),
+                    part,
                     Style::default()
-                        .fg(crate::alphacode_tui_style::theme::accent_color())
+                        .fg(crate::alphacode_tui_style::theme::header_name_color())
                         .bold(),
                 ),
             ]));
@@ -2279,9 +2301,9 @@ fn push_wrapped_identity(
             lines.push(Line::from(vec![
                 Span::raw(" ".repeat(label_width)),
                 Span::styled(
-                    part.clone(),
+                    part,
                     Style::default()
-                        .fg(crate::alphacode_tui_style::theme::accent_color())
+                        .fg(crate::alphacode_tui_style::theme::header_name_color())
                         .bold(),
                 ),
             ]));
@@ -2292,9 +2314,22 @@ fn push_wrapped_identity(
 fn render_sections(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // Keep the compact dashboard predictable: model, current session identity,
-    // one combined context/usage/memory row, then optional details.
-    if let Some(model) = &data.model {
+    let telemetry = render_overview_telemetry(data, inner.width);
+    if let Some((label, text)) = session_identity(data) {
+        let reserved = u16::from(telemetry.is_some() && inner.height > 1);
+        let max_rows = inner.height.saturating_sub(reserved).clamp(1, 2) as usize;
+        push_wrapped_identity(&mut lines, label, text, usize::from(inner.width), max_rows);
+    } else if let Some(dir) = data
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|dir| !dir.is_empty())
+    {
+        lines.push(Line::from(Span::styled(
+            truncate_smart(dir, usize::from(inner.width)),
+            Style::default().fg(crate::alphacode_tui_style::theme::muted_text_color()),
+        )));
+    } else if let Some(model) = &data.model {
         let mut label = crate::alphacode_tui::tui::session_facts::pretty_model(model);
         if let Some(provider) = data
             .provider_name
@@ -2313,47 +2348,11 @@ fn render_sections(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
         )));
     }
 
-    let mut telemetry = render_overview_telemetry(data, inner.width);
-    let identity_height = session_identity_height(data, usize::from(inner.width));
-    if lines.len() + usize::from(identity_height) >= usize::from(inner.height)
-        && let Some(line) = telemetry.take()
-    {
-        lines.push(line);
-    }
-
-    let session_title = data
-        .session_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty());
-    let goal = data
-        .goal
-        .as_deref()
-        .map(str::trim)
-        .filter(|goal| !goal.is_empty());
-    if let Some(title) = session_title {
-        push_wrapped_identity(&mut lines, "Session ", title, usize::from(inner.width));
-    } else if let Some(goal) = goal {
-        push_wrapped_identity(&mut lines, "Goal ", goal, usize::from(inner.width));
-    } else if let Some(dir) = data
-        .working_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|dir| !dir.is_empty())
-    {
-        lines.push(Line::from(Span::styled(
-            truncate_smart(dir, usize::from(inner.width)),
-            Style::default().fg(crate::alphacode_tui_style::theme::muted_text_color()),
-        )));
-    }
-
     if let Some(line) = telemetry {
         lines.push(line);
     }
 
-    if !data.todos.is_empty() {
-        lines.extend(render_todos_compact(data, inner));
-    }
+    lines.extend(render_todos_compact(data, inner));
 
     // Background tasks info
     if let Some(info) = &data.background_info
@@ -2371,6 +2370,12 @@ fn render_sections(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
         && info.is_interesting()
     {
         lines.extend(render_git_compact(info, inner.width));
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            truncate_smart("Waiting for session details", usize::from(inner.width)),
+            Style::default().fg(crate::alphacode_tui_style::theme::muted_text_color()),
+        )));
     }
 
     lines
@@ -2441,8 +2446,7 @@ mod session_todo_visibility_tests {
             })
             .collect();
         assert!(
-            text.iter()
-                .any(|line| line.contains("Session") && line.contains("login timeout")),
+            text.iter().any(|line| line == "Fix the login timeout"),
             "session title line missing: {text:?}"
         );
         assert!(
@@ -2456,7 +2460,7 @@ mod session_todo_visibility_tests {
     }
 
     #[test]
-    fn long_session_title_wraps_without_dropping_words() {
+    fn long_session_title_uses_at_most_two_rows() {
         let title = "Investigate transcript wrapping without hiding model output";
         let data = InfoWidgetData {
             model: Some("example".into()),
@@ -2476,15 +2480,13 @@ mod session_todo_visibility_tests {
             .collect::<Vec<_>>()
             .join(" ");
 
-        for word in title.split_whitespace() {
-            assert!(rendered.contains(word), "missing {word:?} in {rendered:?}");
-        }
+        assert!(rendered.starts_with("Investigate"), "{rendered:?}");
+        assert!(rendered.ends_with('…'), "{rendered:?}");
         let identity_height = session_identity_height(&data, width as usize);
-        assert!(identity_height > 1);
+        assert_eq!(identity_height, 2);
         assert_eq!(
             compute_page_layout(&data, width as usize, 12).max_page_height,
-            1 + identity_height,
-            "the overview should reserve a row for every wrapped title line"
+            identity_height
         );
     }
 
@@ -2779,10 +2781,14 @@ mod pinned_tests {
 
     #[test]
     fn pinned_column_needs_pinned_mode_and_room_for_the_chat() {
-        let enough = PINNED_COLUMN_WIDTH + PINNED_MIN_CHAT_WIDTH;
+        let enough = PINNED_MIN_COLUMN_WIDTH + PINNED_MIN_CHAT_WIDTH;
+        assert_eq!(
+            pinned_column_width_for(InfoWidgetPosition::Pinned, 120),
+            Some(PINNED_COLUMN_WIDTH)
+        );
         assert_eq!(
             pinned_column_width_for(InfoWidgetPosition::Pinned, enough),
-            Some(PINNED_COLUMN_WIDTH)
+            Some(PINNED_MIN_COLUMN_WIDTH)
         );
         assert_eq!(
             pinned_column_width_for(InfoWidgetPosition::Pinned, enough - 1),
@@ -2820,8 +2826,26 @@ mod pinned_tests {
 
     #[test]
     fn pinned_column_too_short_places_nothing() {
-        let column = Rect::new(0, 0, PINNED_COLUMN_WIDTH, 3);
+        let column = Rect::new(0, 0, PINNED_COLUMN_WIDTH, 2);
         assert!(stack_pinned(column, &session_data()).is_empty());
+    }
+
+    #[test]
+    fn pinned_session_survives_missing_telemetry_and_a_short_viewport() {
+        let data = InfoWidgetData::default();
+        let column = Rect::new(0, 0, PINNED_MIN_COLUMN_WIDTH, 3);
+        let placements = stack_pinned(column, &data);
+        let placement = placements.first().expect("fixed Session placement");
+        assert_eq!(placement.kind, WidgetKind::Overview);
+        let mut terminal = Terminal::new(TestBackend::new(column.width, column.height)).unwrap();
+        terminal
+            .draw(|frame| render_single_widget(frame, placement, &data))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let title: String = (0..column.width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(title.contains("Session"), "{title}");
+        let content: String = (0..column.width).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert!(content.contains("Waiting"), "{content}");
     }
 
     #[test]

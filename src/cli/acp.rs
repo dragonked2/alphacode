@@ -480,6 +480,7 @@ impl AcpRuntime {
                 client_instance_id: Some("acp".to_string()),
                 client_has_local_history: false,
                 allow_session_takeover: false,
+                swarm_enabled: None,
                 terminal_env: crate::terminal_launch::snapshot_client_terminal_env(),
             })
             .await?;

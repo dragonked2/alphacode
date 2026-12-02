@@ -58,9 +58,12 @@ fn composer_review_matrix_keeps_caret_and_chrome_inside_the_frame() {
                     .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
                     .collect();
                 assert!(
-                    title.contains(&crate::alphacode_brand::widget_title()),
-                    "brand collided with work ribbon: {title}"
+                    !title.contains(&crate::alphacode_brand::widget_title()),
+                    "composer repeats the workspace brand: {title}"
                 );
+                if name == "streaming" {
+                    assert!(title.contains("Checking"), "missing work state: {title}");
+                }
             }
             export_composer_review_frame(
                 terminal.backend().buffer(),
@@ -142,15 +145,22 @@ fn compact_empty_composer_shows_command_and_file_discovery() {
     use ratatui::{Terminal, backend::TestBackend};
     let mut terminal = Terminal::new(TestBackend::new(50, 3)).unwrap();
     let state = TestState::default();
-    terminal.draw(|frame| {
-        input_ui::draw_input(frame, &state, frame.area(), 1, &mut None);
-    }).unwrap();
-    let footer: String = (0..50).map(|x| terminal.backend().buffer()[(x, 2)].symbol()).collect();
+    terminal
+        .draw(|frame| {
+            input_ui::draw_input(frame, &state, frame.area(), 1, &mut None);
+        })
+        .unwrap();
+    let footer: String = (0..50)
+        .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
+        .collect();
     let prompt: String = (0..50)
         .map(|x| terminal.backend().buffer()[(x, 1)].symbol())
         .collect();
     assert!(prompt.contains("Ask about your project"), "{prompt}");
-    assert!(footer.contains("/ commands") && footer.contains("@ files"), "{footer}");
+    assert!(
+        footer.contains("/ commands") && footer.contains("@ files"),
+        "{footer}"
+    );
 }
 
 #[test]
@@ -248,10 +258,9 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
                 assert!(rendered.contains("◆ AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provider"), "{rendered}");
                 assert!(rendered.contains("-workspace"), "{rendered}");
-                let wordmark = crate::alphacode_brand::WORDMARK_BLOCK;
-                assert_eq!(banner.len(), wordmark.len() + 3);
-                assert_eq!(banner[0].trim(), wordmark[0].trim());
-                assert!(banner[wordmark.len()].contains("AlphaCode"));
+                assert_eq!(banner.len(), 3);
+                assert!(banner[0].contains("AlphaCode"));
+                assert!(banner[2].starts_with('─'));
             } else {
                 assert!(rendered.contains("AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provid…"), "{rendered}");

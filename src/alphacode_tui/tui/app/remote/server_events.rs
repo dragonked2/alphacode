@@ -1360,11 +1360,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
             }
             completed_current_message || auto_poked
         }
-        ServerEvent::Error {
-            id,
-            message,
-            retry_after_secs,
-        } => {
+        ServerEvent::Error { id, message, .. } => {
             if super::super::commands_copy::handle_session_copy_error(app, id, &message) {
                 return true;
             }
@@ -1434,14 +1430,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
             app.batch_progress = None;
             if failover_prompt.is_none() {
                 let content = if provider_busy {
-                    if let Some(seconds) = retry_after_secs.filter(|seconds| *seconds > 0) {
-                        format!(
-                            "Provider is temporarily busy. Try again in {seconds}s or use /model to switch."
-                        )
-                    } else {
-                        "Provider is temporarily busy. Retry later or use /model to switch."
-                            .to_string()
-                    }
+                    "Provider is temporarily busy. Retry or use /model to switch.".to_string()
                 } else {
                     message.clone()
                 };

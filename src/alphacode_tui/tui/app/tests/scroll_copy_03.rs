@@ -108,12 +108,15 @@ fn test_scroll_render_bottom() {
         text.contains("stretch content"),
         "expected filler content at bottom position"
     );
-    // At bottom in auto-follow the transcript pins to the latest content, so
-    // the scrolled-up overflow indicators (↑ / N›) must not appear. The prompt
-    // preview row was removed, along with those indicators at the bottom.
+    // Look within the transcript. The pinned info panel can show Git arrows.
+    let messages = crate::alphacode_tui::tui::ui::last_layout_snapshot()
+        .expect("terminal layout")
+        .messages_area;
+    let buffer = terminal.backend().buffer();
     assert!(
-        !text.contains('↑'),
-        "no ↑ indicator should render while auto-scroll pins the bottom"
+        (messages.y..messages.bottom())
+            .all(|y| (messages.x..messages.right()).all(|x| buffer[(x, y)].symbol() != "↑")),
+        "no ↑ indicator should render in the transcript:\n{text}"
     );
 }
 
