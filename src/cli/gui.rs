@@ -1400,6 +1400,12 @@ fn compute_session_cost_usd(
 
 fn session_state(processing: bool, status: &str) -> &'static str {
     let status = status.trim().to_ascii_lowercase();
+    // Server member-status vocabulary (see the swarm/server status sets):
+    // terminal failures are "failed" / "stopped" / "crashed", a user-cancelled
+    // turn reports "interrupted" via `turn_terminal_event`, and a live turn
+    // may be "running_stale" / "queued" / "busy". Mapping "crashed" or
+    // "interrupted" to "ready" presented a dead/interrupted session as
+    // normally idle, and "running_stale" / "queued" as not working at all.
     if [
         "error",
         "failed",
@@ -1407,13 +1413,20 @@ fn session_state(processing: bool, status: &str) -> &'static str {
         "waiting",
         "needs_input",
         "cancelled",
+        "interrupted",
+        "crashed",
         "stopped",
         "timeout",
     ]
     .contains(&status.as_str())
     {
         "attention"
-    } else if processing || status == "running" || status == "working" || status == "processing" {
+    } else if processing
+        || matches!(
+            status.as_str(),
+            "running" | "working" | "processing" | "running_stale" | "queued" | "busy"
+        )
+    {
         "working"
     } else {
         "ready"
@@ -4156,15 +4169,26 @@ impl Bridge {
             }
         }
 
-        if let Some(model) = runtime_model {
-            let _ = self
+        // Runtime application failures were previously discarded (`let _ =`),
+        // so `config_set` reported success even when the live session rejected
+        // the new model/effort/tier/transport and kept running with the old
+        // one. Collect them and surface them as a structured failure instead:
+        // the persisted config changed, but the user must know the live
+        // session did not.
+        let mut runtime_failures: Vec<String> = Vec::new();
+        if let Some(model) = runtime_model
+            && let Err(error) = self
                 .submit_model(request.session_id.as_deref(), &model)
-                .await;
+                .await
+        {
+            runtime_failures.push(format!("model: {error:#}"));
         }
-        if let Some(effort) = runtime_effort {
-            let _ = self
+        if let Some(effort) = runtime_effort
+            && let Err(error) = self
                 .submit_effort(request.session_id.as_deref(), &effort)
-                .await;
+                .await
+        {
+            runtime_failures.push(format!("effort: {error:#}"));
         }
         if let Some(tier) = runtime_tier
             && let Some(tx) = self.control_tx.as_ref().filter(|tx| !tx.is_closed())
@@ -4178,7 +4202,21 @@ impl Bridge {
                 .await
                 .is_ok()
             {
-                let _ = tokio::time::timeout(Duration::from_secs(2), reply_rx).await;
+                match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
+                    Ok(Ok(Err(error))) => {
+                        runtime_failures.push(format!("service tier: {error}"));
+                    }
+                    Ok(Err(_)) => {
+                        runtime_failures.push(
+                            "service tier: the chat connection closed before confirming"
+                                .to_string(),
+                        );
+                    }
+                    Err(_) => {
+                        runtime_failures.push("service tier: confirmation timed out".to_string());
+                    }
+                    Ok(Ok(Ok(_))) => {}
+                }
             }
         }
         if let Some(transport) = runtime_transport
@@ -4193,8 +4231,31 @@ impl Bridge {
                 .await
                 .is_ok()
             {
-                let _ = tokio::time::timeout(Duration::from_secs(2), reply_rx).await;
+                match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
+                    Ok(Ok(Err(error))) => {
+                        runtime_failures.push(format!("transport: {error}"));
+                    }
+                    Ok(Err(_)) => {
+                        runtime_failures.push(
+                            "transport: the chat connection closed before confirming".to_string(),
+                        );
+                    }
+                    Err(_) => {
+                        runtime_failures.push("transport: confirmation timed out".to_string());
+                    }
+                    Ok(Ok(Ok(_))) => {}
+                }
             }
+        }
+        if !runtime_failures.is_empty() {
+            return json!({
+                "ok": false,
+                "action": "config_set",
+                "error": format!(
+                    "Saved to config, but the live session did not apply: {}",
+                    runtime_failures.join("; ")
+                ),
+            });
         }
 
         let mut updated = self.config_get().await;
@@ -5389,10 +5450,7 @@ impl Bridge {
                 self.owned
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .finish_turn(
-                        "Could not send prompt",
-                        Some("AlphaCode GUI connection unavailable".into()),
-                    );
+                    .fail_prompt_delivery("AlphaCode GUI connection unavailable".into());
                 bail!("AlphaCode GUI connection unavailable");
             };
             if sender
@@ -5407,7 +5465,9 @@ impl Bridge {
                 self.owned
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .busy = false;
+                    .fail_prompt_delivery(
+                        "AlphaCode GUI connection closed; your prompt was not sent".into(),
+                    );
                 bail!("AlphaCode GUI connection closed; your prompt was not sent");
             }
             match confirmation.await {
@@ -5416,14 +5476,17 @@ impl Bridge {
                     self.owned
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .busy = false;
+                        .fail_prompt_delivery(error.clone());
                     bail!(error)
                 }
                 Err(_) => {
                     self.owned
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .busy = false;
+                        .fail_prompt_delivery(
+                            "Connection closed before prompt delivery could be confirmed; check the chat before retrying"
+                                .into(),
+                        );
                     bail!(
                         "Connection closed before prompt delivery could be confirmed; check the chat before retrying"
                     )
@@ -5717,6 +5780,17 @@ fn apply_owned_server_event(
             guard.live_tools.clear();
             guard.api_call_started_at = Some(Instant::now());
             guard.detail = format!("Retrying attempt {attempt}/{max}…");
+            None
+        }
+        ServerEvent::SessionBookmark {
+            session_id, saved, ..
+        } => {
+            // Another attached client bookmarking/unbookmarking this session
+            // previously fell through and was dropped, so the GUI kept
+            // showing the stale saved state until a restart.
+            if guard.session_id.as_deref() == Some(session_id.as_str()) {
+                guard.saved = saved;
+            }
             None
         }
         ServerEvent::SessionRenamed {
@@ -6355,17 +6429,28 @@ async fn run_owned_chat(
                         break;
                     }
                     ServerEvent::Error {
+                        id,
                         message,
                         retry_after_secs,
-                        ..
                     } => {
-                        if retry_after_secs.is_some() {
-                            state.detail = format!("Retrying: {message}");
-                            state.notify_live_change();
-                        } else {
-                            state.finish_turn("Response failed", Some(message));
+                        if turn_state::error_ends_turn(id, request_id) {
+                            // Terminal for this turn (see `turn_terminal_event`
+                            // on the server): no `Done` follows, even when the
+                            // provider supplied a retry-after hint. Keeping the
+                            // turn busy here spun the GUI forever on rate-limit
+                            // failures; the hint is recovery detail instead.
+                            state.finish_turn(
+                                "Response failed",
+                                Some(turn_state::turn_error_message(&message, retry_after_secs)),
+                            );
                             break;
                         }
+                        // Another request's error (e.g. a control request) is
+                        // not this turn's outcome — the TUI leaves the active
+                        // turn running for it. Surface it without ending or
+                        // failing the live turn.
+                        state.detail = format!("Another request failed: {message}");
+                        state.notify_live_change();
                     }
                     ServerEvent::SessionCloseRequested { reason } => bail!("{reason}"),
                     _ => {}
@@ -6446,8 +6531,18 @@ impl Bridge {
                                 .await
                                 .is_ok()
                             {
-                                let _ =
-                                    tokio::time::timeout(Duration::from_secs(2), reply_rx).await;
+                                // The owned chat can refuse the switch (e.g.
+                                // "Session is busy"); discarding that reply
+                                // reported a switch that never happened.
+                                match tokio::time::timeout(Duration::from_secs(2), reply_rx).await {
+                                    Ok(Ok(Ok(()))) => {}
+                                    Ok(Ok(Err(error))) => {
+                                        return json!({"ok": false, "action": "account_switch", "error": error});
+                                    }
+                                    Ok(Err(_)) | Err(_) => {
+                                        return json!({"ok": false, "action": "account_switch", "error": "The chat connection did not confirm the account switch"});
+                                    }
+                                }
                             }
                         }
                         payload
@@ -7124,6 +7219,48 @@ mod tests {
         assert_eq!(session_state(false, "waiting"), "attention");
         assert_eq!(session_state(false, "ready"), "ready");
         assert_eq!(session_state(true, "error"), "attention");
+        // Terminal failure / interruption states from the server must never
+        // collapse into the success-like "ready" state.
+        assert_eq!(session_state(false, "crashed"), "attention");
+        assert_eq!(session_state(false, "interrupted"), "attention");
+        assert_eq!(session_state(false, "failed"), "attention");
+        assert_eq!(session_state(false, "stopped"), "attention");
+        // Live-but-not-yet-streaming states are working, not idle.
+        assert_eq!(session_state(false, "running_stale"), "working");
+        assert_eq!(session_state(false, "queued"), "working");
+        assert_eq!(session_state(false, "busy"), "working");
+        // A genuinely finished session is idle.
+        assert_eq!(session_state(false, "completed"), "ready");
+    }
+
+    #[test]
+    fn session_bookmark_from_another_client_updates_owned_saved_state() {
+        let state = Arc::new(Mutex::new(OwnedChat {
+            session_id: Some("sess-1".to_string()),
+            saved: false,
+            ..Default::default()
+        }));
+        let returned = apply_owned_server_event(
+            &state,
+            ServerEvent::SessionBookmark {
+                session_id: "sess-1".to_string(),
+                saved: true,
+                label: None,
+            },
+        );
+        assert!(returned.is_none());
+        assert!(state.lock().unwrap().saved);
+        // A bookmark for a different session must not touch this chat.
+        let returned = apply_owned_server_event(
+            &state,
+            ServerEvent::SessionBookmark {
+                session_id: "sess-2".to_string(),
+                saved: false,
+                label: None,
+            },
+        );
+        assert!(returned.is_none());
+        assert!(state.lock().unwrap().saved);
     }
 
     #[test]

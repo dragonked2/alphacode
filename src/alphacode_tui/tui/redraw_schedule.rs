@@ -301,7 +301,12 @@ fn session_picker_spinner_redraw_active(state: &dyn TuiState) -> bool {
 }
 
 fn fps_to_duration(fps: u32) -> Duration {
-    Duration::from_millis((1000 / fps.max(1)) as u64)
+    // Clamp the result to at least 1ms: above 1000 fps the integer division
+    // yields 0, and a zero tick interval would spin the redraw loop at full
+    // CPU instead of pacing it. The policy builder clamps fps to 1..=120
+    // today, but this function is the scheduling floor and policy values can
+    // also be constructed directly (tests, future callers).
+    Duration::from_millis((1000 / fps.max(1)).max(1) as u64)
 }
 
 /// Frame rate cap for the purely decorative idle animation.
@@ -742,5 +747,17 @@ mod tests {
             REDRAW_IDLE >= fps_to_duration(60) * 4,
             "static chrome must cost far fewer frames than animation cadence"
         );
+    }
+
+    /// A tick interval of zero would spin the redraw loop at full CPU.
+    /// The policy builder clamps fps to 1..=120, but the conversion itself
+    /// must never hand back a zero duration for an out-of-range value.
+    #[test]
+    fn fps_to_duration_never_returns_zero() {
+        assert_eq!(fps_to_duration(0), Duration::from_millis(1000));
+        assert_eq!(fps_to_duration(60), Duration::from_millis(16));
+        assert!(fps_to_duration(1000) >= Duration::from_millis(1));
+        assert!(fps_to_duration(2000) >= Duration::from_millis(1));
+        assert!(fps_to_duration(u32::MAX) >= Duration::from_millis(1));
     }
 }

@@ -2632,12 +2632,13 @@ async fn handle_remote_key_internal(
                 .map(|p| p.preview)
                 .unwrap_or(false)
             {
+                // Close only this layer; a second Esc reaches the clear-draft
+                // branch below. Clearing here too would eat the draft in the
+                // same keypress (matches the local fix in app/input.rs).
                 app.inline_interactive_state = None;
                 app.inline_view_state = None;
-                input::clear_input_for_escape(app);
             } else if app.inline_view_state.is_some() {
                 app.inline_view_state = None;
-                input::clear_input_for_escape(app);
             } else if app.is_processing {
                 let disabled_auto_poke = app.auto_poke_incomplete_todos
                     || app

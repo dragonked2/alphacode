@@ -301,9 +301,10 @@ export function SwarmVisualizer({
           <div className="flex items-center gap-2 w-full max-w-lg">
             <input
               type="text"
+              aria-label={isAr ? 'مهمة السرب' : 'Swarm task'}
               value={swarmTaskInput}
               onChange={e => setSwarmTaskInput(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && handleStartSwarm()}
+              onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && handleStartSwarm()}
               placeholder={isAr ? 'مثال: راجع الأمان وأصلح الاختبارات عبر السرب…' : 'e.g. Audit security and fix failing tests across modules…'}
               className="flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-xl px-3.5 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
             />
@@ -512,9 +513,10 @@ export function SwarmVisualizer({
             <div className="p-3 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] flex items-center gap-2 shrink-0">
               <input
                 type="text"
+                aria-label={isAr ? 'رسالة إلى السرب' : 'Message to the swarm'}
                 value={boardInput}
                 onChange={e => setBoardInput(e.target.value)}
-                onKeyDown={e => e.key === 'Enter' && handleSend()}
+                onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && handleSend()}
                 placeholder={
                   isAr
                     ? "أرسل توجيهاً أو أمراً للجلسة/السرب (مثال: '/swarm status' أو '@agent ...')"

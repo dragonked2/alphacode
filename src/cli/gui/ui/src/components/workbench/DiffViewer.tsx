@@ -416,6 +416,7 @@ export function DiffViewer({
           <GitCommit className="w-4 h-4 text-[#F1C86A] shrink-0" />
           <input
             type="text"
+            aria-label={isAr ? 'رسالة الالتزام' : 'Commit message'}
             value={commitMessage}
             onChange={e => setCommitMessage(e.target.value)}
             onKeyDown={e => {
@@ -543,6 +544,7 @@ export function DiffViewer({
                 <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
                 <input
                   type="text"
+                  aria-label={isAr ? 'تصفية الملفات' : 'Filter files'}
                   value={fileFilter}
                   onChange={e => { setFileFilter(e.target.value); setSelectedFileIdx(0); }}
                   placeholder={isAr ? 'تصفية الملفات...' : 'Filter files...'}

@@ -24,6 +24,7 @@ import { useApp } from '../../context/AppContext';
 import { cn, isRTLText } from '../../utils/helpers';
 import { SlashCommandsMenu, type SlashCommand } from '../workbench/SlashCommandsMenu';
 import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge';
+import { loadDrafts, saveDrafts, sessionDraftStorage, setDraft } from '../../utils/draftStore';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
@@ -87,16 +88,16 @@ export function Composer({
 
   const [connection, setConnection] = useState(() => bridge.getStatus());
   const draftKey = JSON.stringify([activeWorkspacePath, chatId]);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  // Drafts survive unmounts and webview reloads via sessionStorage; without
+  // this, switching views or a reload silently destroyed unsent messages.
+  const [drafts, setDrafts] = useState<Record<string, string>>(() =>
+    loadDrafts(sessionDraftStorage()),
+  );
   const text = drafts[draftKey] || '';
   const setText = useCallback((value: string) => {
     setDrafts(previous => {
-      if ((previous[draftKey] || '') === value) return previous;
-      const next = { ...previous };
-      delete next[draftKey];
-      if (value) next[draftKey] = value;
-      const keys = Object.keys(next);
-      if (keys.length > 50) delete next[keys[0]];
+      const next = setDraft(previous, draftKey, value);
+      if (next !== previous) saveDrafts(sessionDraftStorage(), next);
       return next;
     });
   }, [draftKey]);
@@ -839,6 +840,11 @@ ${detail.prompt}` : detail.prompt;
               <li key={file.id} className="flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-control)] ps-2 text-xs text-[var(--ac-text)]">
                 <Paperclip size={12} className="shrink-0" aria-hidden="true" />
                 <span className="truncate" title={file.name}>{file.name}</span>
+                <span className="shrink-0 text-[10px] text-[var(--ac-text-dim)]">
+                  {'image' in file ? (isAr ? 'صورة' : 'Image') : (isAr ? 'نص' : 'Text')}
+                  {' · '}
+                  {file.bytes < 1024 ? `${file.bytes} B` : `${(file.bytes / 1024).toFixed(1)} KiB`}
+                </span>
                 <button
                   type="button"
                   aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
