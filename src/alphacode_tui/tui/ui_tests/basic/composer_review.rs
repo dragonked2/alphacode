@@ -258,14 +258,9 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
                 assert!(rendered.contains("◆ AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provider"), "{rendered}");
                 assert!(rendered.contains("-workspace"), "{rendered}");
-                // The pinned band is the wordmark (block art plus its
-                // separator row) over the three identity rows, and it must
-                // not move when the first prompt lands.
-                let wordmark_rows = crate::alphacode_brand::WORDMARK_BLOCK.len() + 1;
-                assert_eq!(banner.len(), wordmark_rows + 3);
-                assert!(banner[0].contains(crate::alphacode_brand::WORDMARK_BLOCK[0].trim()));
-                assert!(banner[wordmark_rows].contains("AlphaCode"));
-                assert!(banner[wordmark_rows + 2].starts_with('─'));
+                assert_eq!(banner.len(), 3);
+                assert!(banner[0].contains("AlphaCode"));
+                assert!(banner[2].starts_with('─'));
             } else {
                 assert!(rendered.contains("AlphaCode"), "{rendered}");
                 assert!(rendered.contains("Test Provid…"), "{rendered}");

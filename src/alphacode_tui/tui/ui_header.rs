@@ -1431,62 +1431,19 @@ pub(super) fn build_updates_box_lines(width: u16, max_lines: usize) -> Vec<Line<
 // Combined entry point
 // ---------------------------------------------------------------------------
 
-/// Shortest terminal on which the pinned band spends rows on the wordmark.
-///
-/// The band is the first thing on screen and it is pinned, so on a short
-/// terminal every logo row is a transcript row lost for the whole session.
-/// Below this height the band collapses to the compact identity strip; at or
-/// above it the logo is always present (see [`pinned_banner_lines`]).
-const PINNED_BANNER_MIN_HEIGHT: u16 = 24;
-
-/// Rows the pinned band reserves: the identity rows (model, workspace,
-/// divider) plus, on tall enough terminals, the wordmark rows above them.
-///
-/// The wordmark is all-or-nothing: it is only budgeted when the identity
-/// rows fit alongside it in full, so the band never shows a clipped logo.
-/// Keep the same footprint when the first message arrives so the transcript
-/// viewport stays anchored.
+/// Reserve up to two identity rows and a divider. Keep the same footprint
+/// when the first message arrives so the transcript viewport stays anchored.
 pub(super) fn workspace_header_height(width: u16, height: u16, available_rows: u16) -> u16 {
     if width < 12 || height < 6 || available_rows == 0 {
         return 0;
     }
-    let identity_rows = if height >= 18 {
+    available_rows.min(if height >= 18 {
         3
     } else if height >= 12 {
         2
     } else {
         1
-    };
-    let banner_rows = if height >= PINNED_BANNER_MIN_HEIGHT {
-        header_wordmark_rows(width) as u16
-    } else {
-        0
-    };
-    if banner_rows > 0 && available_rows >= identity_rows + banner_rows {
-        return identity_rows + banner_rows;
-    }
-    available_rows.min(identity_rows)
-}
-
-/// The wordmark lines for the pinned band, or none when the band was not
-/// budgeted the rows for them.
-///
-/// [`workspace_header_height`] only ever reserves the compact strip (at most
-/// three rows) or the strip plus the full wordmark, so a band taller than
-/// the strip means the wordmark was budgeted; the height check below is the
-/// same arithmetic from the draw side, keeping the two in agreement without
-/// threading the terminal height through. The art is the shared
-/// [`build_alpha_banner`] output — the same rows the splash and the in-scroll
-/// header build — centred like the splash centres it.
-fn pinned_banner_lines(area: Rect) -> Vec<Line<'static>> {
-    let banner = build_alpha_banner(usize::from(area.width));
-    if banner.is_empty() || usize::from(area.height) < banner.len() + 3 {
-        return Vec::new();
-    }
-    banner
-        .into_iter()
-        .map(|line| line.alignment(Alignment::Center))
-        .collect()
+    })
 }
 
 fn model_identity(app: &dyn TuiState, width: usize) -> Line<'static> {
@@ -1656,29 +1613,6 @@ pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area:
     if area.is_empty() {
         return;
     }
-    // The pinned wordmark occupies the top of the band when the layout
-    // budgeted it rows; the identity strip renders below it. The band is a
-    // fixed chunk above the transcript, so the logo stays on screen no
-    // matter how far the transcript scrolls.
-    let banner = pinned_banner_lines(area);
-    let banner_rows = banner.len() as u16;
-    if banner_rows > 0 {
-        frame.render_widget(
-            Paragraph::new(banner),
-            Rect {
-                height: banner_rows,
-                ..area
-            },
-        );
-    }
-    let area = Rect {
-        y: area.y.saturating_add(banner_rows),
-        height: area.height.saturating_sub(banner_rows),
-        ..area
-    };
-    if area.is_empty() {
-        return;
-    }
     let pad = u16::from(area.width >= 36);
     let width = usize::from(area.width - pad * 2);
     let paused = app.auto_scroll_paused() && !app.swarm_panel_full_page();
@@ -1795,30 +1729,14 @@ mod tests {
     }
 
     #[test]
-    fn workspace_header_reserves_the_pinned_banner_on_tall_terminals() {
-        // At or above the banner threshold the band is the identity strip
-        // plus the full wordmark (block art + separator row at these
-        // widths), never a clipped logo.
+    fn workspace_header_stays_compact_with_spare_rows() {
         for (width, height, available) in [(100, 48, 40), (100, 24, 16), (120, 30, 20)] {
             assert_eq!(
                 workspace_header_height(width, height, available),
-                3 + header_wordmark_rows(width) as u16,
+                3,
                 "header at {width}x{height}"
             );
         }
-        // Below the threshold the band stays the compact identity strip,
-        // however many spare rows the layout offers.
-        for (width, height, available) in [(100, 23, 40), (100, 18, 16), (120, 20, 20)] {
-            assert_eq!(
-                workspace_header_height(width, height, available),
-                3.min(available),
-                "header at {width}x{height}"
-            );
-        }
-        // A tall terminal whose spare rows cannot hold identity + wordmark
-        // falls back to the compact strip rather than clipping the logo.
-        assert_eq!(workspace_header_height(100, 30, 9), 3);
-        assert_eq!(workspace_header_height(100, 30, 10), 10);
     }
 
     #[test]
