@@ -30,8 +30,6 @@ mod startup;
 mod state;
 mod stream_timeout;
 
-#[cfg(test)]
-use crate::alphacode_provider_core::FailoverDecision;
 use crate::auth;
 use crate::message::{Message, ToolDefinition};
 use account_failover::{
