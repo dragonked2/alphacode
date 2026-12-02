@@ -397,7 +397,8 @@ pub(crate) fn decide_hunt_finding(
         review.attempted_disproof.clone(),
     );
     validation.adversarial_review = Some(review);
-    let severity_assessment = SeverityAssessment::assess(&severity_input(state, finding, policy));
+    let severity_assessment =
+        SeverityAssessment::assess(&severity_input(state, finding, policy, &validation));
     Ok(FindingDecision {
         validation,
         arbitration,
@@ -519,6 +520,7 @@ fn severity_input(
     state: &EngagementRuntime,
     finding: &crate::alphacode_security_core::Finding,
     policy: &crate::alphacode_security_core::ScopePolicy,
+    validation: &crate::alphacode_security_core::validation::ValidationResult,
 ) -> crate::alphacode_security_core::SeverityAssessmentInput {
     use crate::alphacode_security_core::{
         ProgramPolicy, SeverityAssessmentInput, SeverityEvidenceTier, category_natural_severity,
@@ -572,12 +574,36 @@ fn severity_input(
             .map(|proof| proof.observed_behavior.clone())
             .unwrap_or_default(),
         demonstrated_impact,
-        hypothetical_impacts: Vec::new(),
-        mitigations: Vec::new(),
-        rationale_basis:
-            "Assessed on the engagement decision path from the recorded proof, the validation \
-             gates and the adversarial review."
-                .to_string(),
+        // Unverified consequences and mitigations ride on the finding's
+        // notes under explicit prefixes — the same notes convention
+        // `FindingReport::from_finding` already uses for "remediation:".
+        // Notes without a prefix are observations, not chains, and are
+        // never promoted into the assessment.
+        hypothetical_impacts: finding
+            .notes
+            .iter()
+            .filter_map(|note| {
+                note.strip_prefix("chain:")
+                    .or_else(|| note.strip_prefix("hypothetical:"))
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+            })
+            .collect(),
+        mitigations: finding
+            .notes
+            .iter()
+            .filter_map(|note| {
+                note.strip_prefix("mitigation:")
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+            })
+            .collect(),
+        rationale_basis: format!(
+            "Assessed on the engagement decision path from the recorded proof; validation \
+             gates {}/7 passed, final confidence {} after adversarial review.",
+            validation.gates.iter().filter(|gate| gate.passed).count(),
+            validation.final_confidence.as_str(),
+        ),
         cvss: None,
         program_policy_context: None,
         candidate_title: Some(finding.title.clone()),
@@ -875,12 +901,22 @@ pub fn publish_hunt_phase(
                 // the evidence actually recorded — not the severity the
                 // finding was filed with.
                 let assessment = &decision.severity_assessment;
+                // The engagement report leads with the structured
+                // analysis and the quality review, not a raw JSON dump:
+                // a reader should learn what was demonstrated, how the
+                // severity was reached, and whether the report passed
+                // review without parsing the finding record. The record
+                // itself is preserved as a machine artifact alongside
+                // the per-finding report.
+                let analysis =
+                    crate::alphacode_security_core::FindingAnalysis::build(finding, assessment);
                 report.push_str(&format!(
                     "## {} ({})\n\nEndpoint: {}\n\n",
                     finding.title,
                     assessment.proposed.as_str(),
                     finding.endpoint.as_deref().unwrap_or("unknown")
                 ));
+                report.push_str(&format!("{}\n\n", analysis.headline()));
                 report.push_str(&format!(
                     "Arbitration: {:?}\n\nSeverity rationale: {}\n\n",
                     decision.arbitration.final_verdict, assessment.rationale
@@ -891,8 +927,6 @@ pub fn publish_hunt_phase(
                         assessment.evidence_needed_for_higher.join("; ")
                     ));
                 }
-                report.push_str(&serde_json::to_string_pretty(finding)?);
-                report.push_str("\n\n");
                 let id = format!("{:x}", Sha256::digest(finding.id.as_bytes()));
                 let evidence_and_logs = state
                     .proofs
@@ -911,9 +945,33 @@ pub fn publish_hunt_phase(
                     finding.title.clone(),
                     evidence_and_logs,
                 );
+                let review = crate::alphacode_security_core::ReportReview::review_report(
+                    &finding_report,
+                    &analysis,
+                );
+                report.push_str(&format!(
+                    "Report quality review: {:?} ({} issue(s)). Full review in the \
+                     per-finding report.\n\n",
+                    review.readiness,
+                    review.issues.len()
+                ));
+                let mut per_finding = finding_report.render_adaptive();
+                per_finding.push_str(&review.render_markdown());
                 crate::alphacode_security_core::research_session::write_private_atomic(
-                    &phase.root().join("findings").join(id).join("report.md"),
-                    finding_report.render().as_bytes(),
+                    &phase.root().join("findings").join(&id).join("report.md"),
+                    per_finding.as_bytes(),
+                )?;
+                crate::alphacode_security_core::research_session::write_private_atomic(
+                    &phase.root().join("findings").join(&id).join("finding.json"),
+                    &serde_json::to_vec_pretty(finding)?,
+                )?;
+                crate::alphacode_security_core::research_session::write_private_atomic(
+                    &phase
+                        .root()
+                        .join("findings")
+                        .join(&id)
+                        .join("analysis.json"),
+                    &serde_json::to_vec_pretty(&analysis)?,
                 )?;
             }
             report.push_str(&gaps);
