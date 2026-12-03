@@ -57,8 +57,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - **Closing Alphacode no longer leaves a daemon behind.** A client-spawned
-  server now records its owner and shuts itself down ten seconds after that
-  process exits, whether it was a closed terminal window, a quit GUI, or a
+  server now records its owner and becomes eligible for cleanup ten seconds
+  after detecting that process's exit, once no clients remain connected.
+  This covers a closed terminal window, a quit GUI, or a
   Task Manager kill. Previously the server was detached and unowned on
   Windows, so it kept running invisibly until killed by hand; the owner check
   there was a stub that always reported "alive". The TUI and the `--gui --web`

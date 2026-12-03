@@ -17,9 +17,19 @@ const TEMP_SERVER_EXIT_CODE: i32 = super::EXIT_IDLE_TIMEOUT;
 /// spawned it exits. The owner can vanish by closing a terminal window,
 /// quitting the GUI, or being killed from Task Manager; the server is a
 /// detached background child of a process the user believes is gone, so it
-/// must not linger. Ten seconds leaves room to hand a session to a
-/// replacement client without leaving an invisible daemon behind.
+/// must not linger once no clients remain. Ten seconds after detection leaves
+/// room to hand a session to a replacement client without interrupting other
+/// clients that have adopted the server.
 pub(crate) const OWNER_EXIT_GRACE_SECS: u64 = 10;
+
+fn owner_exit_should_shutdown(
+    since: Instant,
+    now: Instant,
+    clients: usize,
+    grace_secs: u64,
+) -> bool {
+    clients == 0 && now.saturating_duration_since(since) >= Duration::from_secs(grace_secs)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TemporaryServerPolicy {
@@ -167,13 +177,15 @@ pub(crate) fn spawn_temporary_lifecycle_monitor(
 
         loop {
             check_interval.tick().await;
+            let count = *client_count.read().await;
 
             // A client-spawned server must not outlive the process that started
             // it. Closing a terminal, quitting the GUI, or killing the client
             // from Task Manager all leave this daemon behind; it is invisible
             // and the user expects it gone. Shut down once the owner has been
             // gone for the grace period, so a quick restart can still reuse the
-            // running server instead of racing a death.
+            // running server instead of racing a death. Other attached clients
+            // may have adopted the shared server; never interrupt their work.
             let owner_gone = policy.owner_pid.is_some_and(|owner_pid| {
                 owner_pid != std::process::id() && !process_alive(owner_pid)
             });
@@ -182,12 +194,19 @@ pub(crate) fn spawn_temporary_lifecycle_monitor(
                     None => {
                         owner_gone_since = Some(Instant::now());
                         crate::logging::info(&format!(
-                            "Temporary server owner pid {} exited. Shutting down in {} seconds.",
+                            "Temporary server owner pid {} exited. Cleanup eligible after {} seconds when no clients remain.",
                             policy.owner_pid.unwrap_or_default(),
                             policy.owner_exit_grace_secs
                         ));
                     }
-                    Some(since) if since.elapsed().as_secs() >= policy.owner_exit_grace_secs => {
+                    Some(since)
+                        if owner_exit_should_shutdown(
+                            since,
+                            Instant::now(),
+                            count,
+                            policy.owner_exit_grace_secs,
+                        ) =>
+                    {
                         crate::logging::info(&format!(
                             "Temporary server owner has been gone for {} seconds. Shutting down.",
                             since.elapsed().as_secs()
@@ -203,7 +222,6 @@ pub(crate) fn spawn_temporary_lifecycle_monitor(
                 );
             }
 
-            let count = *client_count.read().await;
             if count == 0 {
                 if idle_since.is_none() {
                     idle_since = Some(Instant::now());
@@ -334,10 +352,33 @@ mod tests {
     }
 
     #[test]
-    fn temporary_policy_shuts_down_ten_seconds_after_its_owner_exits() {
-        // The published contract: a client-spawned server must not outlive the
-        // process that started it by more than ten seconds.
-        assert_eq!(OWNER_EXIT_GRACE_SECS, 10);
+    fn owner_exit_cleanup_preserves_attached_clients_and_honors_grace() {
+        let since = Instant::now();
+        let deadline = since + Duration::from_secs(OWNER_EXIT_GRACE_SECS);
+        assert!(!owner_exit_should_shutdown(
+            since,
+            since,
+            0,
+            OWNER_EXIT_GRACE_SECS
+        ));
+        assert!(!owner_exit_should_shutdown(
+            since,
+            deadline,
+            1,
+            OWNER_EXIT_GRACE_SECS
+        ));
+        assert!(!owner_exit_should_shutdown(
+            since,
+            deadline + Duration::from_secs(60),
+            2,
+            OWNER_EXIT_GRACE_SECS
+        ));
+        assert!(owner_exit_should_shutdown(
+            since,
+            deadline,
+            0,
+            OWNER_EXIT_GRACE_SECS
+        ));
     }
 
     #[test]
