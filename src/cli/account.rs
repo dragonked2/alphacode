@@ -108,7 +108,7 @@ fn public_manage_url(candidate: Option<&str>) -> &str {
                 reqwest::Url::parse(url),
                 Ok(parsed)
                     if parsed.scheme() == "https"
-                        && matches!(parsed.host_str(), Some("alphacode.sh" | "www.alphacode.sh" | "solosystems.dev"))
+                        && matches!(parsed.host_str(), Some("alphacode.sh" | "www.alphacode.sh"))
                         && parsed.username().is_empty()
                         && parsed.password().is_none()
             )
@@ -128,6 +128,12 @@ mod tests {
         );
         assert_eq!(
             public_manage_url(Some("https://evil.example/?key=jck_live_secret")),
+            crate::subscription_catalog::ALPHACODE_ACCOUNT_URL
+        );
+        // The legacy discovery-era host is not an account origin: a manage
+        // URL pointing there falls back to the AlphaCode account page.
+        assert_eq!(
+            public_manage_url(Some("https://solosystems.dev/account")),
             crate::subscription_catalog::ALPHACODE_ACCOUNT_URL
         );
         assert_eq!(
