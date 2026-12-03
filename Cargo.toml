@@ -261,7 +261,7 @@ wry = "0.47"
 # Other targets never pull these in because every consumer is gated behind
 # `cfg(target_os)`.
 [target.'cfg(target_os = "macos")'.dependencies]
-core-graphics = { version = "0.23", features = ["highsierra"] }
+core-graphics = { version = "0.24", features = ["highsierra"] }
 global-hotkey = "0.7"
 objc2 = "0.6"
 block2 = "0.6"
