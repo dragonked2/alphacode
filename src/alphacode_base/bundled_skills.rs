@@ -544,6 +544,27 @@ mod tests {
         }
     }
 
+    /// The `craft` skill must ship in the packed corpus with its method and
+    /// attribution intact. The markers are checked against the *served* data
+    /// (post-decode), not the source file, so a packing or manifest slip that
+    /// dropped the skill would fail here instead of shipping silently.
+    #[test]
+    fn bundled_craft_skill_is_registered_with_method_and_attribution() {
+        let craft = bundled_skill("craft").expect("bundled craft skill must be registered");
+        for marker in [
+            "auto-invoke: true",
+            "Study → Build → Check → Refine",
+            "unknowns ledger",
+            "Clean room",
+            "Craft Anything",
+            "ArtCraft Team",
+            "https://github.com/storytold/craft-anything",
+            "MIT License or the Apache License, Version 2.0",
+        ] {
+            assert!(craft.body.contains(marker), "craft body lost: {marker}");
+        }
+    }
+
     #[test]
     fn bundled_skill_names_are_unique_and_lowercase() {
         let mut seen = std::collections::HashSet::new();

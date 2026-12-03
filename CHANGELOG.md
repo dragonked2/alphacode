@@ -4,6 +4,18 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Bundled `craft` skill (`/craft`).** A new bundled skill distilled from
+  the Craft Anything method (ArtCraft Team, MIT OR Apache-2.0): study any
+  website, webpage, app, or game with real inspection, build a clean-room
+  version of it, compare the result against the original, and refine until
+  the remaining differences are measured and named. It auto-invokes on
+  craft/create/build/clone/recreate-style requests and can be run manually
+  with `/craft`.
+
 ## [1.1.32]
 
 - Improved desktop chat readiness, photo submission and retry, small-window layout, and terminal panel focus.

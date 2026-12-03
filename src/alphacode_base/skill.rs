@@ -2697,6 +2697,116 @@ mod tests {
         );
     }
 
+    /// The bundled `craft` skill must opt into auto-activation and declare
+    /// the outcome vocabulary users reach for (clone / recreate / remake /
+    /// rebuild / replicate), for the same reason as the bugbounty guard
+    /// above: a frontmatter typo would leave `/craft` working while plain
+    /// "build me a version of…" requests never load the method.
+    #[test]
+    fn bundled_craft_opts_into_auto_invoke_with_triggers() {
+        use crate::alphacode_base::bundled_skills::BUNDLED_SKILLS;
+
+        let entry = BUNDLED_SKILLS
+            .iter()
+            .find(|skill| skill.name == "craft")
+            .expect("craft must be bundled");
+        let parsed = SkillRegistry::parse_embedded_skill(entry.name, entry.body, entry.references)
+            .expect("bundled craft SKILL.md must parse cleanly");
+
+        assert_eq!(parsed.name, "craft");
+        assert!(
+            parsed.auto_invoke,
+            "craft must declare `auto-invoke: true`, otherwise describing a \
+             clone/recreate task never loads the skill"
+        );
+        for trigger in [
+            "craft",
+            "clone",
+            "recreate",
+            "remake",
+            "rebuild",
+            "replicate",
+        ] {
+            assert!(
+                parsed.triggers.iter().any(|t| t == trigger),
+                "craft must declare trigger `{trigger}`; got {:?}",
+                parsed.triggers
+            );
+        }
+        assert!(
+            parsed.description.contains("website"),
+            "craft description must name its distinguishing targets; got {:?}",
+            parsed.description
+        );
+    }
+
+    /// `/craft` must resolve through the same invocation path as every other
+    /// bundled skill: the parser extracts the name and the loaded registry
+    /// contains it.
+    #[test]
+    fn bundled_craft_resolves_as_a_slash_command() {
+        let registry = SkillRegistry::load().expect("load skills");
+        assert!(
+            registry.contains("craft"),
+            "the loaded registry must contain the bundled craft skill"
+        );
+        let invocation = registry
+            .resolve_invocation("/craft remake this landing page")
+            .expect("/craft must resolve as a skill invocation");
+        assert_eq!(invocation.name, "craft");
+        assert_eq!(invocation.prompt, Some("remake this landing page"));
+        assert!(registry.contains(invocation.name));
+    }
+
+    /// Craft-style requests — an explicit mention, and plain descriptions
+    /// naming no skill at all — must auto-activate the bundled craft skill.
+    #[test]
+    fn bundled_craft_auto_activates_from_task_descriptions() {
+        let registry = SkillRegistry::load().expect("load skills");
+        for message in [
+            "craft me a landing page for my bakery",
+            "build a clone of this portfolio site",
+            "create a website like stripe for selling courses",
+            "remake our snake game in rust",
+            "recreate this pricing page with our branding",
+        ] {
+            assert_eq!(
+                registry.find_auto_invoke_match(message),
+                Some("craft".to_string()),
+                "a craft/clone/recreate task must auto-activate the craft skill: {message}"
+            );
+        }
+    }
+
+    /// Craft's broad build vocabulary must not steal other skills' tasks or
+    /// fire on unrelated conversation. The security tasks keep routing to
+    /// `bugbounty` (its explicit aliases and vocabulary outrank craft's
+    /// generic overlap), and small talk stays unrouted.
+    #[test]
+    fn bundled_craft_does_not_steal_other_skills_or_fire_on_small_talk() {
+        let registry = SkillRegistry::load().expect("load skills");
+        for (message, expected) in [
+            (
+                "hunt for vulnerabilities in this trading platform API",
+                Some("bugbounty".to_string()),
+            ),
+            (
+                "do a security audit of this web app and report findings",
+                Some("bugbounty".to_string()),
+            ),
+            ("thanks, that worked", None),
+            ("fix the failing test in the parser", None),
+            ("what time is it", None),
+            ("rename this variable to userId", None),
+        ] {
+            assert_eq!(
+                registry.find_auto_invoke_match(message),
+                expected,
+                "message must not route to craft: {message}"
+            );
+        }
+    }
+
     // --- Regression tests: ensure every alphacode binary ships with the
     // bundled `/bugbounty` skill embedded at compile time. These guard against
     // future drift where a contributor deletes the `bundled_skills/bugbounty/`
