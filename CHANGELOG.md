@@ -4,24 +4,101 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.32]
 
 ### Added
 
-- **Bundled `craft` skill (`/craft`).** A new bundled skill distilled from
-  the Craft Anything method (ArtCraft Team, MIT OR Apache-2.0): study any
-  website, webpage, app, or game with real inspection, build a clean-room
-  version of it, compare the result against the original, and refine until
-  the remaining differences are measured and named. It auto-invokes on
-  craft/create/build/clone/recreate-style requests and can be run manually
-  with `/craft`.
+- **Restored the pinned ALPHACODE wordmark in the TUI.** The block-letter
+  banner is back above the identity strip and stays pinned while the
+  transcript scrolls. The band budgets the wordmark rows all-or-nothing on
+  terminals at least 24 rows tall; shorter terminals keep the compact
+  identity strip instead of a clipped logo. Fresh installs now see the logo
+  on the home screen too (the free route previously auto-selected past the
+  only screen that had it). Regression of the v1.1.26 fix.
+- **Bundled `craft` skill (`/craft`).** Clean-room recreation method
+  (Study → Build → Check → Refine) for websites, pages, apps, and games,
+  distilled from Craft Anything by the ArtCraft Team (MIT OR Apache-2.0),
+  with attribution in the skill body. Auto-invokes on
+  craft/clone/recreate/remake/rebuild/replicate requests and resolves as a
+  slash command.
+- **Bundled `design-director` skill (`/design-director`).** Provider-neutral
+  design-direction method distilled from design-director by
+  3bdulrahmanOthman (MIT): infer intent, set a Visual World and creative
+  direction, critique through independent design/UX/production lenses and
+  the Craft Floor, then hand off a Design Package. Auto-invokes on
+  design-intent requests.
+- **Project APEX interface work.** Visible keyboard focus across the desktop
+  dialogs and the bundled Firefox extension; searchable dialogs expose their
+  active result to assistive tech and keep it scrolled into view; dialogs
+  stay usable and scrollable in small windows.
+- **Four integration suites now run in CI** (`phase2_proof`,
+  `reporting_eval`, `ui_consistency`, `agent_eval`, 342 lines of new
+  evaluation scenarios), which previously only compiled.
 
-## [1.1.32]
+### Changed
 
-- Improved desktop chat readiness, photo submission and retry, small-window layout, and terminal panel focus.
-- Fixed provider sign-in errors that could leave Settings stuck on Connecting. Doctor and Usage now show recorded requests by provider and model and use the public model name for the default route.
-- Restored Muse prompt delivery with live replies, history recovery, and local tool calls. Clear conversation resets the session title, and the terminal distinguishes local request deferrals from provider HTTP 429 responses.
-- Improved turn recovery for unfinished monitoring requests and reduced avoidable build work in local development and CI.
+- On Linux, `alphacode gui` and `alphacode --gui` open the workbench in the
+  default browser without requiring GTK/WebKit development packages. Browser
+  mode exits cleanly on Ctrl+C.
+- Desktop reconnects use capped exponential backoff with jitter and reset
+  after a successful connection. Streaming transcript following is scheduled
+  with the browser's animation frames and respects scrolling away.
+- Shared text wrapping tokenizes without allocating a temporary token list
+  and keeps emoji sequences and combining marks intact when splitting long
+  words.
+- Turn-recovery classification now also treats a promise to *keep
+  monitoring after the turn ends* as remaining work, so those turns no
+  longer close at a checkpoint.
+- Heuristic loop detection catches period-2 and period-3 tool cycles
+  (A,B,A,B and A,B,C,A,B,C), not only repeated same-tool calls.
+- Desktop settings, clipboard, Git, and swarm failures are now reported in
+  the UI instead of failing silently.
+
+### Fixed
+
+- **Closing Alphacode no longer leaves a daemon behind.** A client-spawned
+  server now records its owner and becomes eligible for cleanup ten seconds
+  after detecting that process's exit, once no clients remain connected.
+  This covers a closed terminal window, a quit GUI, or a
+  Task Manager kill. Previously the server was detached and unowned on
+  Windows, so it kept running invisibly until killed by hand; the owner check
+  there was a stub that always reported "alive". The TUI and the `--gui --web`
+  bridge also exit when their console window is closed and no longer render
+  into an invisible window.
+- **Secret redaction is wired into the log path.** Every free-form log line
+  passes the redaction engine at the single write funnel, with an
+  allocation-free fast path for clean lines. Two engine defects found on the
+  way: the 40-character heuristic no longer redacts git SHAs in log scope,
+  and `RedactionScope::Minimal` now carries the high-confidence patterns its
+  documentation promised.
+- **Bounded client event pump.** Coalesced streaming deltas are capped at
+  1 MiB; past the cap the pump applies the existing blocked-event disconnect
+  policy instead of buffering without bound. A pending tail also no longer
+  strands when the writer recovers.
+- **Capped the last unbounded response-body reads** (provider retry error
+  body, release-info JSON) and the gateway bind check no longer refuses a
+  loopback address written with a port (`127.0.0.1:8765`).
+- **Usage ledger writes are lock-guarded and re-merge on contention**, so
+  two processes recording usage no longer drop each other's counts.
+- **TUI polish from the v1.1.31 run review:** the session panel `[x]` keeps a
+  one-cell margin off the corner with a matching hit-test rect; the stray
+  right-edge bar on user prompt rows is gone; the composer footer label pads
+  like the top title; the right fact stack drops the redundant
+  "Alphax Free"/"Free" pair; diff-pane shortcuts stay visible at exact title
+  width; and file previews bound how much working-file text they read.
+- **Terminal permission prompts keep the request visible** when saving a
+  decision fails, and report the save error instead of silently dropping it.
+- **Fixed provider sign-in errors** that could leave Settings stuck on
+  Connecting. Doctor and Usage show recorded requests by provider and model
+  and use the public model name for the default route.
+- **Restored Muse prompt delivery** with live replies, history recovery, and
+  local tool calls. Clear conversation resets the session title, and the
+  terminal distinguishes local request deferrals from provider HTTP 429
+  responses.
+- **Improved desktop chat readiness**, photo submission and retry,
+  small-window layout, and terminal panel focus; compaction topic hashing no
+  longer overflows.
+- Prevented avoidable build work in local development and CI.
 - Includes the GUI accessibility and TUI fixes from PRs #72 and #74.
 
 ## [1.1.31]

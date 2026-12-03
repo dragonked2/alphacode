@@ -4,17 +4,39 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-const TEMP_SERVER_ENV: &str = "ALPHACODE_TEMP_SERVER";
+/// Env marker that turns the raw serve loop into a client-spawned daemon with
+/// an owner and a bounded lifetime. Set by the spawning client.
+pub const TEMPORARY_SERVER_ENV_KEY: &str = "ALPHACODE_TEMP_SERVER";
 const SERVER_SCOPE_ENV: &str = "ALPHACODE_SERVER_SCOPE";
 const OWNER_PID_ENV: &str = "ALPHACODE_SERVER_OWNER_PID";
 const TEMP_IDLE_SECS_ENV: &str = "ALPHACODE_TEMP_SERVER_IDLE_SECS";
 const DEFAULT_TEMP_IDLE_SECS: u64 = 30 * 60;
 const TEMP_SERVER_EXIT_CODE: i32 = super::EXIT_IDLE_TIMEOUT;
 
+/// How long a client-spawned server keeps running after the process that
+/// spawned it exits. The owner can vanish by closing a terminal window,
+/// quitting the GUI, or being killed from Task Manager; the server is a
+/// detached background child of a process the user believes is gone, so it
+/// must not linger once no clients remain. Ten seconds after detection leaves
+/// room to hand a session to a replacement client without interrupting other
+/// clients that have adopted the server.
+pub(crate) const OWNER_EXIT_GRACE_SECS: u64 = 10;
+
+fn owner_exit_should_shutdown(
+    since: Instant,
+    now: Instant,
+    clients: usize,
+    grace_secs: u64,
+) -> bool {
+    clients == 0 && now.saturating_duration_since(since) >= Duration::from_secs(grace_secs)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TemporaryServerPolicy {
     pub(crate) owner_pid: Option<u32>,
     pub(crate) idle_timeout_secs: u64,
+    /// Grace period after `owner_pid` exits before the server shuts down.
+    pub(crate) owner_exit_grace_secs: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,7 +54,7 @@ struct TemporaryServerMetadata {
 }
 
 pub fn configure_temporary_server(owner_pid: Option<u32>, idle_timeout_secs: Option<u64>) {
-    crate::alphacode_core::env::set_var(TEMP_SERVER_ENV, "1");
+    crate::alphacode_core::env::set_var(TEMPORARY_SERVER_ENV_KEY, "1");
     crate::alphacode_core::env::set_var(SERVER_SCOPE_ENV, "temporary");
     if let Some(owner_pid) = owner_pid {
         crate::alphacode_core::env::set_var(OWNER_PID_ENV, owner_pid.to_string());
@@ -43,28 +65,34 @@ pub fn configure_temporary_server(owner_pid: Option<u32>, idle_timeout_secs: Opt
 }
 
 pub(crate) fn temporary_server_policy_from_env() -> Option<TemporaryServerPolicy> {
+    // Only a client-spawned daemon passes the marker (see `spawn_server`).
+    // `alphacode serve` typed by hand stays a plain server with the normal
+    // idle monitor: its lifetime is the user's business.
     if !temporary_server_env_enabled() {
         return None;
     }
-
-    let owner_pid = std::env::var(OWNER_PID_ENV)
+    let inherited_owner = std::env::var(OWNER_PID_ENV)
         .ok()
         .and_then(|value| value.parse::<u32>().ok())
         .filter(|pid| *pid > 0);
+    // `spawn_server` always passes `--owner-pid`. Fall back to the live parent
+    // only for a marked server that was started without it, so a marked daemon
+    // can never end up with no owner and outlive its client.
+    let owner_pid = inherited_owner.or_else(crate::platform::parent_process_id);
     let idle_timeout_secs = std::env::var(TEMP_IDLE_SECS_ENV)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_TEMP_IDLE_SECS);
-
     Some(TemporaryServerPolicy {
         owner_pid,
         idle_timeout_secs,
+        owner_exit_grace_secs: OWNER_EXIT_GRACE_SECS,
     })
 }
 
 fn temporary_server_env_enabled() -> bool {
-    env_truthy(TEMP_SERVER_ENV)
+    env_truthy(TEMPORARY_SERVER_ENV_KEY)
         || std::env::var(SERVER_SCOPE_ENV)
             .ok()
             .map(|value| value.eq_ignore_ascii_case("temporary"))
@@ -144,23 +172,56 @@ pub(crate) fn spawn_temporary_lifecycle_monitor(
 ) {
     tokio::spawn(async move {
         let mut idle_since: Option<Instant> = None;
+        let mut owner_gone_since: Option<Instant> = None;
         let mut check_interval = tokio::time::interval(Duration::from_secs(10));
 
         loop {
             check_interval.tick().await;
+            let count = *client_count.read().await;
 
-            if let Some(owner_pid) = policy.owner_pid
-                && owner_pid != std::process::id()
-                && !process_alive(owner_pid)
-            {
-                crate::logging::info(&format!(
-                    "Temporary server owner pid {} is gone. Shutting down.",
-                    owner_pid
-                ));
-                shutdown_temporary_server(&server_name, &socket_path, &debug_socket_path).await;
+            // A client-spawned server must not outlive the process that started
+            // it. Closing a terminal, quitting the GUI, or killing the client
+            // from Task Manager all leave this daemon behind; it is invisible
+            // and the user expects it gone. Shut down once the owner has been
+            // gone for the grace period, so a quick restart can still reuse the
+            // running server instead of racing a death. Other attached clients
+            // may have adopted the shared server; never interrupt their work.
+            let owner_gone = policy.owner_pid.is_some_and(|owner_pid| {
+                owner_pid != std::process::id() && !process_alive(owner_pid)
+            });
+            if owner_gone {
+                match owner_gone_since {
+                    None => {
+                        owner_gone_since = Some(Instant::now());
+                        crate::logging::info(&format!(
+                            "Temporary server owner pid {} exited. Cleanup eligible after {} seconds when no clients remain.",
+                            policy.owner_pid.unwrap_or_default(),
+                            policy.owner_exit_grace_secs
+                        ));
+                    }
+                    Some(since)
+                        if owner_exit_should_shutdown(
+                            since,
+                            Instant::now(),
+                            count,
+                            policy.owner_exit_grace_secs,
+                        ) =>
+                    {
+                        crate::logging::info(&format!(
+                            "Temporary server owner has been gone for {} seconds. Shutting down.",
+                            since.elapsed().as_secs()
+                        ));
+                        shutdown_temporary_server(&server_name, &socket_path, &debug_socket_path)
+                            .await;
+                    }
+                    Some(_) => {}
+                }
+            } else if owner_gone_since.take().is_some() {
+                crate::logging::info(
+                    "Temporary server owner is alive again. Owner-exit shutdown cancelled.",
+                );
             }
 
-            let count = *client_count.read().await;
             if count == 0 {
                 if idle_since.is_none() {
                     idle_since = Some(Instant::now());
@@ -214,14 +275,13 @@ fn parent_pid() -> Option<u32> {
     None
 }
 
-#[cfg(unix)]
+/// Liveness probe for an owner pid, on every platform.
+///
+/// The previous non-Unix stub returned `true` unconditionally, so the
+/// owner-exit shutdown never fired on Windows — the exact case where the
+/// daemon is detached and has no console tying its lifetime to the user's.
 pub(crate) fn process_alive(pid: u32) -> bool {
     crate::platform::is_process_running(pid)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn process_alive(_pid: u32) -> bool {
-    true
 }
 
 #[cfg(test)]
@@ -260,8 +320,9 @@ mod tests {
 
     #[test]
     fn temporary_policy_requires_explicit_marker() {
-        let _guard = EnvGuard::capture(&[TEMP_SERVER_ENV, SERVER_SCOPE_ENV, OWNER_PID_ENV]);
-        crate::alphacode_core::env::remove_var(TEMP_SERVER_ENV);
+        let _guard =
+            EnvGuard::capture(&[TEMPORARY_SERVER_ENV_KEY, SERVER_SCOPE_ENV, OWNER_PID_ENV]);
+        crate::alphacode_core::env::remove_var(TEMPORARY_SERVER_ENV_KEY);
         crate::alphacode_core::env::remove_var(SERVER_SCOPE_ENV);
         crate::alphacode_core::env::set_var(OWNER_PID_ENV, "123");
 
@@ -271,7 +332,7 @@ mod tests {
     #[test]
     fn temporary_policy_reads_owner_and_timeout() {
         let _guard = EnvGuard::capture(&[
-            TEMP_SERVER_ENV,
+            TEMPORARY_SERVER_ENV_KEY,
             SERVER_SCOPE_ENV,
             OWNER_PID_ENV,
             TEMP_IDLE_SECS_ENV,
@@ -285,8 +346,39 @@ mod tests {
             Some(TemporaryServerPolicy {
                 owner_pid: Some(123),
                 idle_timeout_secs: 42,
+                owner_exit_grace_secs: OWNER_EXIT_GRACE_SECS,
             })
         );
+    }
+
+    #[test]
+    fn owner_exit_cleanup_preserves_attached_clients_and_honors_grace() {
+        let since = Instant::now();
+        let deadline = since + Duration::from_secs(OWNER_EXIT_GRACE_SECS);
+        assert!(!owner_exit_should_shutdown(
+            since,
+            since,
+            0,
+            OWNER_EXIT_GRACE_SECS
+        ));
+        assert!(!owner_exit_should_shutdown(
+            since,
+            deadline,
+            1,
+            OWNER_EXIT_GRACE_SECS
+        ));
+        assert!(!owner_exit_should_shutdown(
+            since,
+            deadline + Duration::from_secs(60),
+            2,
+            OWNER_EXIT_GRACE_SECS
+        ));
+        assert!(owner_exit_should_shutdown(
+            since,
+            deadline,
+            0,
+            OWNER_EXIT_GRACE_SECS
+        ));
     }
 
     #[test]

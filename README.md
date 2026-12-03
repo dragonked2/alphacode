@@ -78,7 +78,7 @@ alphacode doctor   # check your setup
 alphacode          # launch the terminal UI in your project folder
 ```
 
-Run `alphacode --gui` to open the native desktop workbench on Windows and macOS, or `alphacode gui --web` on any platform (including Linux). Release binaries ship with the GUI pre-built and require no Node.js installation.
+Run `alphacode --gui` or `alphacode gui` to open the workbench: a native desktop window on Windows and macOS, or your default browser on Ubuntu and other Linux desktops. Use `alphacode gui --web` to choose browser mode on any platform. Release binaries ship with the GUI pre-built and require no Node.js installation. See [the desktop guide](docs/gui.md) for Linux requirements and shutdown behavior.
 
 > [!TIP]
 > Want to read the script first, pin a version, or build from source? See [Installation options](#installation-options).
@@ -1399,6 +1399,7 @@ Thanks to everyone who has contributed code, tests, or reviews.
 - [@mharsikarim](https://github.com/mharsikarim): reported the Kaspersky `Trojan-Spy.Win32.Stealer.fxcr` false positive ([#36](https://github.com/dragonked2/alphacode/issues/36)) with the exact hash, engine version, and VirusTotal link. That report led us to the root cause — security-methodology documentation shipping as plaintext inside the binary — and to the fix and release guard in 1.1.21.
 - [@Ahmed-Makled](https://github.com/Ahmed-Makled): fixed a macOS/iTerm2 input freeze caused by mouse-move event floods ([#39](https://github.com/dragonked2/alphacode/pull/39)).
 - [@Ahmedfahmy8308](https://github.com/Ahmedfahmy8308): cross-platform native GUI (loopback WebSocket bridge with CSWSH origin checks + React workbench), Arabic BiDi/RTL shaping across CLI/TUI/markdown, Gemini/Antigravity schema normalization and failover diagnostics, unified OAuth account visibility, and reliable conversation auto-titling ([#41](https://github.com/dragonked2/alphacode/pull/41)).
+- [@3bdulrahmanOthman](https://github.com/3bdulrahmanOthman): created [design-director](https://github.com/3bdulrahmanOthman/design-director) (MIT), the provider-neutral design-direction system that AlphaCode's bundled `design-director` skill (`/design-director`) is based on. Thank you!
 
 ## Sponsors and partners
 

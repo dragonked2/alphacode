@@ -13,6 +13,30 @@ async function loadBridge(testName) {
   return (await import(url + '#' + testName)).bridge;
 }
 
+test('reconnect backs off, caps delays, and cancels on explicit disconnect', async t => {
+  const bridge = await loadBridge('reconnect-backoff');
+  const delays = [];
+  t.mock.method(globalThis, 'setTimeout', (_callback, delay) => {
+    delays.push(delay);
+    return 123;
+  });
+  const cleared = [];
+  t.mock.method(globalThis, 'clearTimeout', timer => cleared.push(timer));
+  for (let attempt = 0; attempt < 10; attempt++) {
+    bridge.scheduleReconnect('ws://localhost/ws');
+    bridge.scheduleReconnect('ws://localhost/ws');
+    assert.equal(delays.length, attempt + 1, 'only one reconnect timer is queued');
+    const base = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5));
+    assert.ok(delays[attempt] >= base && delays[attempt] < base * 1.2);
+    bridge.reconnectTimer = null;
+  }
+  bridge.scheduleReconnect('ws://localhost/ws');
+  bridge.disconnect();
+  assert.deepEqual(cleared, [123]);
+  assert.equal(bridge.reconnectTimer, null);
+  assert.equal(bridge.reconnectAttempts, 0);
+});
+
 test('a slow status response does not queue additional polls', async t => {
   const bridge = await loadBridge('polling');
   t.after(() => bridge.stopPolling());

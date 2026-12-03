@@ -803,6 +803,13 @@ impl App {
         }
 
         loop {
+            // Checked every iteration, not only when input reports EOF: a
+            // console window closed on Windows can leave the reader with no
+            // events to deliver, and the client then renders into a console
+            // nobody can see. Quit instead of running invisibly.
+            if quit_if_terminal_abandoned(&mut self) {
+                break;
+            }
             self.sync_sleep_guard();
             let desired_redraw = crate::alphacode_tui::tui::redraw_interval(&self);
             if desired_redraw != redraw_period {
@@ -956,6 +963,12 @@ impl App {
         let mut remote_state = remote::RemoteRunState::default();
 
         'outer: loop {
+            // Same guard as the local loop: a closed Windows console leaves the
+            // remote client rendering into an invisible window, and it must not
+            // keep the server connection (and this process) alive.
+            if quit_if_terminal_abandoned(&mut self) {
+                break 'outer;
+            }
             if self.display_messages.is_empty() {
                 if self.server_spawning {
                     self.set_remote_startup_phase(super::RemoteStartupPhase::StartingServer);

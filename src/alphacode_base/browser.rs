@@ -542,10 +542,13 @@ async fn download_browser_binary() -> Result<()> {
     let response = request.send().await?;
     let status = response.status();
     let release_info: serde_json::Value = if status.is_success() {
-        response
-            .json()
+        // Capped read (W-08 residual): `.json()` would buffer the whole
+        // body before parsing; the release-info document is small, and
+        // 8 MiB matches the other API reads in provider_core callers.
+        let body = crate::alphacode_provider_core::read_body_capped_text(response, 8 * 1024 * 1024)
             .await
-            .context("Failed to fetch latest release info")?
+            .context("Failed to fetch latest release info")?;
+        serde_json::from_str(&body).context("Failed to parse latest release info")?
     } else if status.as_u16() == 404 {
         anyhow::bail!(
             "Browser bridge GitHub release not found (HTTP 404). The Firefox extension can be installed from Firefox Add-ons: {FIREFOX_ADDON_PAGE_URL}. Native bridge binaries must be installed separately in {}.",

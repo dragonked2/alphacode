@@ -73,13 +73,31 @@ impl Default for GatewayConfig {
 /// wildcards, LAN addresses, other hostnames, and unparseable values — is
 /// treated as non-loopback (fail closed).
 pub fn is_loopback_bind(bind_addr: &str) -> bool {
+    // Accept both a bare host ("127.0.0.1") and a socket address with a port
+    // ("127.0.0.1:8765", "[::1]:8765"). The port is irrelevant to the
+    // loopback question, but parsing the whole string as an `IpAddr` fails on
+    // the `:port` form, which would otherwise classify every ported loopback
+    // bind as non-loopback and refuse a perfectly safe local gateway.
+    if let Ok(addr) = bind_addr.trim().parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
     let addr = bind_addr.trim().trim_matches(|c| c == '[' || c == ']');
     if addr.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    addr.parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+    if let Ok(ip) = addr.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    // `localhost:8765` — a ported name form `SocketAddr` cannot parse.
+    if let Some((host, port)) = addr.rsplit_once(':')
+        && !host.is_empty()
+        && port.parse::<u16>().is_ok()
+    {
+        return host
+            .trim_matches(|c| c == '[' || c == ']')
+            .eq_ignore_ascii_case("localhost");
+    }
+    false
 }
 
 /// Validate a gateway bind before any socket is opened.
@@ -885,6 +903,32 @@ mod tests {
                 "loopback bind {addr} must be allowed"
             );
             assert!(is_loopback_bind(addr), "{addr}");
+        }
+    }
+
+    #[test]
+    fn gateway_bind_validation_accepts_loopback_with_port() {
+        // A socket-address form ("host:port") is what `bind_hint` and most
+        // operators write; the port must not turn a loopback bind into a
+        // refused one. Both bare-IP and bracketed-IPv6 forms are covered.
+        for addr in [
+            "127.0.0.1:8765",
+            "127.0.0.53:7643",
+            "[::1]:8765",
+            "localhost:8765",
+        ] {
+            assert!(
+                validate_gateway_bind(addr, false).is_ok(),
+                "loopback bind with port {addr} must be allowed"
+            );
+            assert!(is_loopback_bind(addr), "{addr}");
+        }
+        for addr in ["0.0.0.0:8765", "[::]:8765", "192.168.1.10:8765"] {
+            assert!(
+                validate_gateway_bind(addr, false).is_err(),
+                "non-loopback bind with port {addr} must fail closed"
+            );
+            assert!(!is_loopback_bind(addr), "{addr}");
         }
     }
 

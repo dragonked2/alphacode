@@ -215,8 +215,11 @@ jobs:
             cargo-test-${{ matrix.os }}-
       - run: cargo check --workspace --all-targets --locked
       - run: cargo test --lib --locked -- --test-threads=4
-      - name: Run provider and accessibility integration tests
-        run: cargo test --locked --test llamacpp_compat --test provider_request_audit --test render_preferences
+      - name: Run provider, accessibility, and orchestration integration tests
+        run: >
+          cargo test --locked
+          --test llamacpp_compat --test provider_request_audit --test render_preferences
+          --test phase2_proof --test reporting_eval --test ui_consistency --test agent_eval
       # `alphagrep` is its own workspace member, so root-package commands
       # never run its tests; gate them here.
       - run: cargo test -p alphagrep --locked

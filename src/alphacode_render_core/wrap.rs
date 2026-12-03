@@ -6,6 +6,7 @@
 //! algorithm itself is shared.
 
 use crate::alphacode_render_core::model::{StyledLine, StyledSpan};
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Measures the display width of text in a backend's units.
 pub trait WidthMeasure {
@@ -99,18 +100,18 @@ pub fn wrap_line<M: WidthMeasure>(
                 push_token(&mut cur, span, token);
                 cur_width += tok_width;
             } else {
-                // Hard-split an over-long word by char width.
+                // Keep emoji sequences and combining marks together.
                 let mut chunk = String::new();
                 let mut chunk_w = 0usize;
-                for ch in token.chars() {
-                    let cw = measure.measure_char(ch);
+                for grapheme in token.graphemes(true) {
+                    let cw = measure.measure(grapheme);
                     if chunk_w + cw > max_width && !chunk.is_empty() {
                         push_token(&mut cur, span, &chunk);
                         push_line(&mut out, std::mem::take(&mut cur));
                         chunk.clear();
                         chunk_w = 0;
                     }
-                    chunk.push(ch);
+                    chunk.push_str(grapheme);
                     chunk_w += cw;
                 }
                 if !chunk.is_empty() {
@@ -165,23 +166,16 @@ fn push_token(cur: &mut Vec<StyledSpan>, src: &StyledSpan, text: &str) {
 }
 
 /// Split text into alternating non-whitespace / whitespace runs.
-fn tokenize(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut prev_ws: Option<bool> = None;
-    for (idx, ch) in text.char_indices() {
-        let is_ws = ch.is_whitespace();
-        match prev_ws {
-            Some(p) if p != is_ws => {
-                out.push(&text[start..idx]);
-                start = idx;
-            }
-            _ => {}
-        }
-        prev_ws = Some(is_ws);
-    }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
+fn tokenize(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        let first = text.chars().next()?;
+        let whitespace = first.is_whitespace();
+        let end = text
+            .char_indices()
+            .find(|(_, ch)| ch.is_whitespace() != whitespace)
+            .map_or(text.len(), |(index, _)| index);
+        let (token, rest) = text.split_at(end);
+        text = rest;
+        Some(token)
+    })
 }

@@ -399,7 +399,20 @@ async fn background_task_files_are_owner_only() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let status = std::fs::read_to_string(&info.status_file).unwrap_or_default();
-        if status.contains("completed") || status.contains("failed") {
+        // Match the `"status"` *field*, not a substring of the whole document:
+        // the initial Running record already contains `"completed_at": null`,
+        // so a bare `contains("completed")` succeeds on the first read and the
+        // assertions below run before the monitor has written the output file.
+        let is_terminal = serde_json::from_str::<serde_json::Value>(&status)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|status| matches!(status, "completed" | "failed" | "superseded"))
+            })
+            .unwrap_or(false);
+        if is_terminal {
             break;
         }
         assert!(

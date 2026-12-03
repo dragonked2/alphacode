@@ -41,10 +41,14 @@ fn terminal_attached() -> Option<bool> {
 #[cfg(windows)]
 fn terminal_attached() -> Option<bool> {
     use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
-    use windows_sys::Win32::System::Console::GetConsoleCP;
+    use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleWindow};
 
     if unsafe { GetConsoleCP() } != 0 {
-        return Some(true);
+        // `GetConsoleCP` stays valid for a process whose console window was
+        // closed: the console host can outlive the window that presented it,
+        // and the process then keeps running with no visible UI. The window
+        // handle is the direct signal for "the user closed the terminal".
+        return Some(!unsafe { GetConsoleWindow() }.is_null());
     }
     (std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_HANDLE as i32))
         .then_some(false)

@@ -192,14 +192,65 @@ fn diff_lines_for_message(msg: Option<&DisplayMessage>) -> Vec<ParsedDiffLine> {
     }
 }
 
+fn read_diff_preview(file_path: &str) -> Result<String, &'static str> {
+    use std::io::Read;
+
+    const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+    const MAX_PREVIEW_LINES: usize = 12_000;
+    const UNREADABLE: &str = "Preview unavailable: could not read the file.";
+
+    let metadata = std::fs::metadata(file_path).map_err(|_| UNREADABLE)?;
+    if !metadata.is_file() {
+        return Err("Preview unavailable: this path is not a regular file.");
+    }
+    let too_large = "Preview unavailable: file exceeds 512 KiB or 12,000 lines.";
+    if metadata.len() > MAX_PREVIEW_BYTES as u64 {
+        return Err(too_large);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(file_path)
+        .map_err(|_| UNREADABLE)?
+        .take(MAX_PREVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNREADABLE)?;
+    if bytes.len() > MAX_PREVIEW_BYTES {
+        return Err(too_large);
+    }
+    let binary = "Preview unavailable: file is not UTF-8 text.";
+    if bytes.contains(&0) {
+        return Err(binary);
+    }
+    let content = String::from_utf8(bytes).map_err(|_| binary)?;
+    if content.lines().nth(MAX_PREVIEW_LINES).is_some() {
+        return Err(too_large);
+    }
+    Ok(content)
+}
+
 fn build_file_diff_cache_entry(
     file_path: &str,
     msg: Option<&DisplayMessage>,
     file_sig: Option<FileContentSignature>,
 ) -> FileDiffViewCacheEntry {
+    let file_content = match read_diff_preview(file_path) {
+        Ok(content) => content,
+        Err(message) => {
+            return FileDiffViewCacheEntry {
+                file_sig,
+                rows: vec![FileDiffDisplayRow {
+                    prefix: String::new(),
+                    text: message.to_string(),
+                    kind: FileDiffDisplayRowKind::Placeholder,
+                }],
+                rendered_rows: vec![None],
+                first_change_line: usize::MAX,
+                additions: 0,
+                deletions: 0,
+                file_ext: None,
+            };
+        }
+    };
     let diff_lines = diff_lines_for_message(msg);
-    let file_content =
-        std::fs::read_to_string(file_path).unwrap_or_else(|e| format!("[Error reading file: {e}]"));
     let file_ext = std::path::Path::new(file_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -336,7 +387,7 @@ fn build_file_diff_cache_entry(
     if rows.is_empty() {
         rows.push(FileDiffDisplayRow {
             prefix: String::new(),
-            text: "File not found or empty".to_string(),
+            text: "File is empty".to_string(),
             kind: FileDiffDisplayRowKind::Placeholder,
         });
     }

@@ -800,6 +800,34 @@ fn is_ws_upgrade_preview(header_preview: &str) -> bool {
     is_ws_path && has_upgrade
 }
 
+/// Resolve once the console this process was started from is gone.
+///
+/// A closed Windows console sends no signal, so a `--gui --web` process left
+/// running past its window becomes invisible and has to be killed by hand.
+/// This polls (four times a second, cheap) so it never needs a console read to
+/// complete while the window is alive. On Unix a closed terminal delivers
+/// SIGHUP to the foreground group, which already terminates the process, so
+/// this resolves never and the Ctrl+C arm drives shutdown.
+async fn wait_for_console_close() {
+    #[cfg(windows)]
+    {
+        let mut ticks = tokio::time::interval(std::time::Duration::from_millis(250));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            // A null window handle means the console host has detached (the
+            // window was closed, or the process outlived `conhost`).
+            if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+                return;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     disk_dist: Option<Arc<PathBuf>>,
@@ -900,6 +928,9 @@ async fn bind_gui_listener() -> Result<TcpListener> {
 }
 
 pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
+    // Linux uses the same local workbench in the system browser without
+    // requiring GTK/WebKit development packages in CLI installations.
+    let open_browser = open_browser || cfg!(target_os = "linux");
     if !open_browser {
         crate::cli::gui::desktop::hide_console_if_standalone();
     }
@@ -962,9 +993,19 @@ pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
             eprintln!("Could not open browser automatically: {e}");
             eprintln!("Open manually: {url}");
         }
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        // Ctrl+C is the intended way out, but closing a terminal window sends
+        // no signal on Windows: the process would keep serving with no visible
+        // window until the user kills it from Task Manager. Watch the console
+        // as well, and exit like Ctrl+C once it is gone.
+        let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+        let mut console_gone = std::pin::pin!(wait_for_console_close());
+        tokio::select! {
+            result = &mut ctrl_c => result?,
+            () = &mut console_gone => {
+                eprintln!("Console window closed; stopping the GUI bridge.");
+            }
         }
+        Ok(())
     } else {
         println!("Launching AlphaCode Native Desktop Window...");
         tokio::task::block_in_place(|| crate::cli::gui::desktop::run_desktop_window(&url))

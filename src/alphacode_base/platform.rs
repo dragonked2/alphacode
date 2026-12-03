@@ -363,6 +363,69 @@ pub fn is_process_running(pid: u32) -> bool {
     }
 }
 
+/// Parent process id, used by detached helpers to notice that whoever spawned
+/// them has gone away.
+///
+/// On Unix this is `getppid()`. A dead parent re-parents the child, so
+/// `getppid()` changing (or pointing at PID 1 / a reaper) is the signal.
+///
+/// On Windows there is no `getppid()`. The parent's PID is read once from a
+/// process snapshot (`th32ParentProcessID` of our own entry) and the caller is
+/// expected to remember it: Windows never re-parents, so the recorded value
+/// stays authoritative and the parent is gone once that PID is not running.
+#[cfg(unix)]
+pub fn parent_process_id() -> Option<u32> {
+    let ppid = unsafe { libc::getppid() };
+    (ppid > 0).then_some(ppid as u32)
+}
+
+/// Parent process id (see the Unix variant for the contract).
+#[cfg(windows)]
+pub fn parent_process_id() -> Option<u32> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot.is_null() || snapshot == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let self_pid = std::process::id();
+        let mut parent = None;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                if entry.th32ProcessID == self_pid {
+                    parent = (entry.th32ParentProcessID > 0).then_some(entry.th32ParentProcessID);
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        windows_sys::Win32::Foundation::CloseHandle(snapshot);
+        parent
+    }
+}
+
+/// True when the process recorded by [`parent_process_id`] has exited.
+///
+/// `spawner_pid` is the value captured while that process was still alive, so
+/// this never consults the *current* parent (Unix re-parents, Windows does
+/// not). `None` means the pid was never known and nothing can be concluded.
+pub fn spawner_is_gone(spawner_pid: Option<u32>) -> bool {
+    match spawner_pid {
+        // Never treat "unknown" as "gone": a detached helper with no recorded
+        // owner must fall back to its own idle policy, not exit immediately.
+        None => false,
+        Some(pid) if pid == std::process::id() => false,
+        Some(pid) => !is_process_running(pid),
+    }
+}
+
 /// Send a signal to an entire detached process group/session led by `pid`.
 ///
 /// On Unix, detached tasks are spawned with `setsid()`, so the leader PID is
@@ -718,6 +781,31 @@ mod process_id_tests {
     use super::is_process_running;
     #[cfg(unix)]
     use super::try_reap_child_process;
+
+    /// The owner-exit contract: an unknown owner pid is never "gone" (so a
+    /// daemon with no recorded owner falls back to its idle policy rather than
+    /// exiting instantly), and the server's own pid is never "gone".
+    #[test]
+    fn spawner_gone_is_false_for_unknown_and_self() {
+        assert!(!super::spawner_is_gone(None));
+        assert!(!super::spawner_is_gone(Some(std::process::id())));
+    }
+
+    /// `parent_process_id` must identify a live process while that parent is
+    /// still running; the test harness itself is the parent of the test binary
+    /// on every platform except a bare init/reaper.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn parent_process_id_is_live_when_a_parent_exists() {
+        if let Some(parent) = super::parent_process_id()
+            && parent != std::process::id()
+        {
+            assert!(
+                is_process_running(parent),
+                "recorded parent {parent} should still be running"
+            );
+        }
+    }
 
     #[test]
     fn invalid_process_ids_are_not_treated_as_live_processes() {

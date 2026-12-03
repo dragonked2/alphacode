@@ -29,6 +29,7 @@ import {
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, formatTime, copyTextToClipboard } from '../../utils/helpers';
+import { copySessionMarkdown } from '../../utils/sessionExport';
 import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge';
 import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
 import { BrandMark } from '../layout/BrandMark';
@@ -130,6 +131,7 @@ export function ConversationView({
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleInput, setTitleInput] = useState('');
   const [copiedSession, setCopiedSession] = useState(false);
+  const [copySessionError, setCopySessionError] = useState('');
   const [msgContextMenu, setMsgContextMenu] = useState<{
     x: number;
     y: number;
@@ -173,24 +175,25 @@ export function ConversationView({
   }, [msgContextMenu]);
 
   const handleCopyMarkdown = useCallback(async () => {
-    try {
-      let markdown = '';
-      if (typeof (bridge as unknown as { copySession?: () => Promise<string> }).copySession === 'function') {
-        markdown = await (bridge as unknown as { copySession: () => Promise<string> }).copySession();
-      }
-      if (!markdown) {
-        markdown = messages
-          .map(m => `## ${m.role === 'user' ? 'You' : 'AlphaCode'}\n\n${m.content}`)
-          .join('\n\n---\n\n');
-      }
-      if (markdown && (await copyTextToClipboard(markdown))) {
-        setCopiedSession(true);
-        window.setTimeout(() => setCopiedSession(false), 2000);
-      }
-    } catch (err) {
-      console.warn('Copy session markdown failed:', err);
+    setCopiedSession(false);
+    setCopySessionError('');
+    const result = await copySessionMarkdown(async () => {
+      const markdown = await bridge.copySession();
+      return markdown || messages
+        .map(m => `## ${m.role === 'user' ? 'You' : 'AlphaCode'}\n\n${m.content}`)
+        .join('\n\n---\n\n');
+    }, copyTextToClipboard);
+    if (result === 'copied') {
+      setCopiedSession(true);
+      window.setTimeout(() => setCopiedSession(false), 2000);
+      return;
     }
-  }, [messages]);
+    setCopySessionError(result === 'empty'
+      ? (isAr ? 'لا توجد رسائل لنسخها بعد.' : 'There are no messages to copy yet.')
+      : result === 'clipboard-failed'
+        ? (isAr ? 'تعذر النسخ إلى الحافظة. تحقق من أذونات الحافظة ثم حاول مجددًا.' : 'Could not copy to the clipboard. Check clipboard permissions and try again.')
+        : (isAr ? 'تعذر تصدير المحادثة. حاول النسخ مجددًا.' : 'Could not export the conversation. Try copying again.'));
+  }, [messages, isAr]);
 
   useEffect(() => {
     scrollToLatest();
@@ -198,7 +201,10 @@ export function ConversationView({
 
   useEffect(() => {
     if (activeTab === 'chat' && !searchOpen && followLatest.current && messages.length > 0) {
-      scrollToLatest();
+      const frame = window.requestAnimationFrame(() => {
+        if (followLatest.current) scrollToLatest();
+      });
+      return () => window.cancelAnimationFrame(frame);
     }
   }, [activeTab, messages, searchOpen, scrollToLatest]);
 
@@ -612,6 +618,12 @@ export function ConversationView({
         </div>
       )}
 
+      {copySessionError && (
+        <div role="alert" className="shrink-0 px-4 py-2 text-sm text-[var(--ac-danger)]">
+          {copySessionError}
+        </div>
+      )}
+
       {/* Messages Scroll Area */}
       <div
         ref={transcriptRef}
@@ -933,9 +945,9 @@ function ThinkingProcessCard({
   thinking: string;
   isThinking?: boolean;
 }) {
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
   const [copiedThinking, setCopiedThinking] = useState(false);
-  const stepCount = thinking.split('\n').filter(line => line.trim()).length;
+  const lineCount = thinking.split('\n').filter(line => line.trim()).length;
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -987,7 +999,7 @@ function ThinkingProcessCard({
                 color: 'var(--ac-text-muted)',
               }}
             >
-              {stepCount} {isAr ? 'خطوة' : stepCount === 1 ? 'step' : 'steps'}
+              {lineCount} {isAr ? 'أسطر' : lineCount === 1 ? 'line' : 'lines'}
             </span>
           )}
           <button

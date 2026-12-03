@@ -459,6 +459,7 @@ class BridgeService {
   private statusSeq = 0;
   private minValidStatusSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
 
   private pendingRequests = new Map<
     string,
@@ -553,6 +554,7 @@ class BridgeService {
 
       socket.onopen = () => {
         if (this.ws !== socket) return;
+        this.reconnectAttempts = 0;
         this.lastOwnedSnapshot = 0;
         this.liveUpdatesSupported = false;
         this.submittedPromptId = undefined;
@@ -657,10 +659,11 @@ class BridgeService {
 
   private scheduleReconnect(url: string) {
     if (this.reconnectTimer) return;
+    const delay = Math.min(30000, 1000 * 2 ** Math.min(this.reconnectAttempts++, 5));
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect(url);
-    }, 2500);
+    }, delay + Math.floor(Math.random() * delay * 0.2));
   }
 
   private setStatus(s: ConnectionStatus) {
@@ -2304,6 +2307,7 @@ class BridgeService {
   }
 
   disconnect() {
+    this.reconnectAttempts = 0;
     this.workspaceFileCache = undefined;
     this.stopPolling();
     if (this.reconnectTimer) {

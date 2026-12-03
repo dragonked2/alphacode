@@ -98,9 +98,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   // Config State (/config + /agents)
   const [configState, setConfigState] = useState<ConfigPayload>({});
   const [configSaving, setConfigSaving] = useState(false);
-  const [configMsg, setConfigMsg] = useState<string | null>(null);
+  const [configMsg, setConfigMsg] = useState<{ text: string; error: boolean } | null>(null);
+  const [configLoadFailed, setConfigLoadFailed] = useState(false);
 
   // Doctor & Usage State (/doctor, /usage, /info)
+  const [diagnosticsFailed, setDiagnosticsFailed] = useState({ doctor: false, usage: false });
   const [doctorData, setDoctorData] = useState<DoctorResult | null>(null);
   const [usageData, setUsageData] = useState<UsageResult | null>(null);
   const [loadingDiag, setLoadingDiag] = useState(false);
@@ -142,8 +144,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     try {
       const cfg = await bridge.configGet();
       setConfigState(cfg);
-    } catch (err) {
-      console.warn('Failed to fetch config:', err);
+      setConfigLoadFailed(false);
+    } catch {
+      setConfigLoadFailed(true);
     }
   }, []);
 
@@ -151,6 +154,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     setLoadingDiag(true);
     try {
       const [doc, usg] = await Promise.allSettled([bridge.runDoctor(), bridge.fetchUsage()]);
+      setDiagnosticsFailed({ doctor: doc.status === 'rejected', usage: usg.status === 'rejected' });
       setDoctorData(doc.status === 'fulfilled' ? doc.value : null);
       setUsageData(usg.status === 'fulfilled' ? usg.value : null);
     } finally {
@@ -299,10 +303,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     try {
       const updated = await bridge.configSet(updates);
       setConfigState(updated);
-      setConfigMsg(isAr ? 'تم حفظ الإعدادات' : 'Saved');
-      window.setTimeout(() => setConfigMsg(null), 2000);
+      setConfigMsg({ text: isAr ? 'تم حفظ الإعدادات' : 'Saved', error: false });
     } catch (err) {
-      setConfigMsg(err instanceof Error ? err.message : String(err));
+      setConfigMsg({ text: err instanceof Error ? err.message : String(err), error: true });
     } finally {
       setConfigSaving(false);
     }
@@ -932,9 +935,16 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       {isAr ? 'اختر النموذج الأساسي ومستوى التفكير ونماذج الأدوار المتخصصة' : 'Configure primary model, reasoning effort, and per-role models'}
                     </p>
                   </div>
+                  {configLoadFailed && (
+                    <div role="alert" className="text-xs text-[var(--ac-danger)]">
+                      {isAr ? 'تعذر تحميل الإعدادات.' : 'Could not load settings.'}{' '}
+                      <button type="button" className="underline" onClick={loadConfig}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
+                    </div>
+                  )}
                   {configMsg && (
-                    <span className="text-xs font-mono px-2.5 py-1 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                      {configMsg}
+                    <span role={configMsg.error ? 'alert' : 'status'} className="text-xs break-words"
+                      style={{ color: configMsg.error ? 'var(--ac-danger)' : 'var(--ac-success)' }}>
+                      {configMsg.text}
                     </span>
                   )}
                 </div>
@@ -1072,9 +1082,16 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       {isAr ? 'حفظ التفضيلات مباشرة في ملف إعدادات AlphaCode' : 'Inspect and persist live CLI/Engine preferences'}
                     </p>
                   </div>
+                  {configLoadFailed && (
+                    <div role="alert" className="text-xs text-[var(--ac-danger)]">
+                      {isAr ? 'تعذر تحميل الإعدادات.' : 'Could not load settings.'}{' '}
+                      <button type="button" className="underline" onClick={loadConfig}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
+                    </div>
+                  )}
                   {configMsg && (
-                    <span className="text-xs font-mono px-2.5 py-1 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                      {configMsg}
+                    <span role={configMsg.error ? 'alert' : 'status'} className="text-xs break-words"
+                      style={{ color: configMsg.error ? 'var(--ac-danger)' : 'var(--ac-success)' }}>
+                      {configMsg.text}
                     </span>
                   )}
                 </div>
@@ -1328,7 +1345,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </div>
                   ) : (
                     <div className="text-xs text-[var(--ac-text-dim)] font-mono">
-                      {loadingDiag ? 'Loading usage…' : 'No usage data returned yet.'}
+                      {loadingDiag ? 'Loading usage…' : diagnosticsFailed.usage ? <span role="alert" className="text-[var(--ac-danger)]">{isAr ? 'تعذر تحميل بيانات الاستخدام.' : 'Could not load usage.'}</span> : 'No usage data returned yet.'}
                     </div>
                   )}
                 </div>
@@ -1393,7 +1410,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </div>
                   ) : (
                     <div className="text-xs text-[var(--ac-text-dim)] font-mono">
-                      {loadingDiag ? 'Running diagnostics…' : 'No doctor output returned yet.'}
+                      {loadingDiag ? 'Running diagnostics…' : diagnosticsFailed.doctor ? <span role="alert" className="text-[var(--ac-danger)]">{isAr ? 'تعذر تشغيل التشخيص.' : 'Could not run diagnostics.'}</span> : 'No doctor output returned yet.'}
                     </div>
                   )}
                 </div>

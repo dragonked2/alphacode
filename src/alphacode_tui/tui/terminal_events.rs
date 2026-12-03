@@ -119,7 +119,18 @@ impl QueuedInput {
             let mut pending_drag: Option<ReadEvent> = None;
             while !sender.is_closed() {
                 match event::poll(poll_timeout) {
-                    Ok(false) => continue,
+                    Ok(false) => {
+                        // A poll timeout is the cheapest place to notice that
+                        // the console window was closed: no input will ever
+                        // arrive again, and crossterm keeps reporting "no
+                        // events" until the console host goes away. Without
+                        // this the reader thread (and the client) spins
+                        // forever with no window and has to be killed.
+                        if terminal_liveness::terminal_abandoned() {
+                            break;
+                        }
+                        continue;
+                    }
                     Ok(true) if sender.is_closed() => break,
                     Ok(true) => {}
                     Err(error) => {

@@ -17,7 +17,7 @@ export function useDialogA11y(onClose: () => void) {
     const previous = document.activeElement as HTMLElement | null;
     const focusable = () =>
       Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        el => el.offsetParent !== null,
+        el => el.tabIndex >= 0 && el.offsetParent !== null,
       );
     if (!node.contains(document.activeElement)) {
       (focusable()[0] ?? node).focus();

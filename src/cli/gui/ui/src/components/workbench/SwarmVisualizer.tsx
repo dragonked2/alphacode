@@ -19,7 +19,7 @@ import { cn, formatTime } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus, TodoItem } from '../../services/bridge';
 
-export type AgentState = 'working' | 'waiting' | 'done' | 'killed';
+export type AgentState = 'working' | 'waiting' | 'done' | 'killed' | 'failed';
 
 export interface SwarmAgent {
   id: string;
@@ -67,7 +67,7 @@ function mapAgentStatusToSwarmAgent(a: AgentStatus, idx: number): SwarmAgent {
       : a.status === 'done'
         ? 'done'
         : a.status === 'error'
-          ? 'killed'
+          ? 'failed'
           : 'waiting';
   return {
     id: a.id || `agent-${idx}`,
@@ -185,8 +185,8 @@ export function SwarmVisualizer({
 
   const handleStartSwarm = () => {
     const trimmed = swarmTaskInput.trim();
-    if (!trimmed) return;
-    onLaunchSwarm?.(trimmed);
+    if (!trimmed || !connected || !onLaunchSwarm) return;
+    onLaunchSwarm(trimmed);
     setSwarmTaskInput('');
   };
 
@@ -211,6 +211,13 @@ export function SwarmVisualizer({
           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30">
             <CheckCircle2 className="w-3 h-3 text-sky-400" />
             {isAr ? 'مكتمل' : 'Done'}
+          </span>
+        );
+      case 'failed':
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[var(--ac-danger-bg)] text-[var(--ac-danger)]">
+            <AlertCircle className="w-3 h-3" />
+            {isAr ? 'فشل' : 'Failed'}
           </span>
         );
       case 'killed':
@@ -286,7 +293,7 @@ export function SwarmVisualizer({
           <div className="w-16 h-16 rounded-2xl bg-[#F1C86A]/10 border border-[#F1C86A]/25 flex items-center justify-center mb-4">
             <Users className="w-8 h-8 text-[#F1C86A]" />
           </div>
-          <h3 className="text-base font-bold text-white mb-1">
+          <h3 role="status" className="text-base font-bold text-[var(--ac-text)] mb-1">
             {unavailable
               ? (isAr ? 'بيانات العمل غير متاحة' : 'Workflow data unavailable')
               : waiting ? (isAr ? 'جارٍ تحميل النشاط' : 'Loading workflow activity')
@@ -304,13 +311,13 @@ export function SwarmVisualizer({
               aria-label={isAr ? 'مهمة السرب' : 'Swarm task'}
               value={swarmTaskInput}
               onChange={e => setSwarmTaskInput(e.target.value)}
-              onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && handleStartSwarm()}
-              placeholder={isAr ? 'مثال: راجع الأمان وأصلح الاختبارات عبر السرب…' : 'e.g. Audit security and fix failing tests across modules…'}
+              onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleStartSwarm()}
+              placeholder={isAr ? 'مثال: راجع الاختبارات الفاشلة في الوحدات…' : 'e.g. Review failing tests across modules…'}
               className="flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-xl px-3.5 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
             />
             <button
               onClick={handleStartSwarm}
-              disabled={!swarmTaskInput.trim()}
+              disabled={!connected || !onLaunchSwarm || !swarmTaskInput.trim()}
               className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-[#F1C86A] hover:bg-[#FFD34D] text-[#211909] shadow-md disabled:opacity-40 cursor-pointer transition-all"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
@@ -344,7 +351,15 @@ export function SwarmVisualizer({
                   return (
                     <div
                       key={agent.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={isSelected}
                       onClick={() => setActiveFilterAgent(isSelected ? null : agent.name)}
+                      onKeyDown={event => {
+                        if (event.key !== 'Enter' && event.key !== ' ') return;
+                        event.preventDefault();
+                        if (!event.repeat) setActiveFilterAgent(isSelected ? null : agent.name);
+                      }}
                       className={cn(
                         'p-3 rounded-xl border transition-all cursor-pointer flex flex-col justify-between group relative overflow-hidden',
                         isSelected
@@ -363,7 +378,7 @@ export function SwarmVisualizer({
                             >
                               {agent.name.charAt(0).toUpperCase()}
                             </div>
-                            <span className="text-xs font-mono font-bold text-white truncate">
+                            <span className="text-xs font-mono font-bold text-[var(--ac-text)] truncate">
                               @{agent.name}
                             </span>
                           </div>

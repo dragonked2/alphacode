@@ -1105,11 +1105,17 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
     );
     let diagram_bottom = diagram.y + diagram.height;
     assert!(messages.y >= diagram_bottom, "transcript overlaps diagram");
-    let expected_header_rows = 3;
+    // This fixture leaves a tall chat pane below the diagram, so the pinned
+    // header must include the complete canonical wordmark, its separator,
+    // and all three identity rows. Derive the art footprint from the same
+    // brand source rather than retaining the old compact-only height.
+    let wordmark = crate::alphacode_brand::wordmark_for(usize::from(diagram.width.saturating_sub(4)))
+        .expect("wide wordmark");
+    let expected_header_rows = wordmark.len() as u16 + 1 + 3;
     assert_eq!(
         messages.y - diagram_bottom,
         expected_header_rows,
-        "only the workspace header should separate the diagram and transcript"
+        "the full pinned wordmark and identity should separate the diagram and transcript"
     );
     let rendered = buffer_to_text(&terminal);
     let banner = rendered
@@ -1119,6 +1125,12 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(banner.contains(crate::alphacode_brand::DISPLAY_NAME));
+    for row in wordmark {
+        assert!(
+            banner.contains(row.trim()),
+            "pinned wordmark row was clipped: {row}"
+        );
+    }
     assert!(
         frame
             .render_order
