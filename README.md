@@ -78,7 +78,7 @@ alphacode doctor   # check your setup
 alphacode          # launch the terminal UI in your project folder
 ```
 
-Run `alphacode --gui` to open the native desktop workbench on Windows and macOS, or `alphacode gui --web` on any platform (including Linux). Release binaries ship with the GUI pre-built and require no Node.js installation.
+Run `alphacode --gui` or `alphacode gui` to open the workbench: a native desktop window on Windows and macOS, or your default browser on Ubuntu and other Linux desktops. Use `alphacode gui --web` to choose browser mode on any platform. Release binaries ship with the GUI pre-built and require no Node.js installation. See [the desktop guide](docs/gui.md) for Linux requirements and shutdown behavior.
 
 > [!TIP]
 > Want to read the script first, pin a version, or build from source? See [Installation options](#installation-options).
