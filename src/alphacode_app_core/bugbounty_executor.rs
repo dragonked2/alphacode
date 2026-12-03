@@ -26,8 +26,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::alphacode_app_core::bugbounty_error::BountyError;
+use crate::alphacode_app_core::bugbounty_metrics::{MetricsInputs, compute_metrics};
 use crate::alphacode_app_core::bugbounty_orchestrator::{
     BountyPhase, BountyTask, BugBountyOrchestrator, StopReason, TaskCoverage,
+};
+use crate::alphacode_app_core::bugbounty_program::{BountyProgram, ScopeDecisionLog};
+use crate::alphacode_app_core::bugbounty_summary::ToolRunSummary;
+use crate::alphacode_app_core::bugbounty_tool_compat::{
+    ClassifiedFailure, ExecutionErrorCode, FailedSignatureLedger, ProbeCache,
+    classify_bounty_error, validate_invocation,
 };
 use crate::alphacode_app_core::tool::bounty_bridge::run_task_tool;
 use crate::alphacode_tool_core::{ToolContext, ToolExecutionMode};
@@ -275,10 +282,12 @@ fn scope_allows(policy: &crate::alphacode_security_core::ScopePolicy, candidate:
     )
 }
 
-fn workflow_context_fingerprint(target: &str) -> Result<String> {
+fn workflow_context_fingerprint(
+    policy: &crate::alphacode_security_core::ScopePolicy,
+) -> Result<String> {
     use sha2::{Digest, Sha256};
 
-    let context = serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), workflow_scope(target)))?;
+    let context = serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), policy))?;
     Ok(format!("{:x}", Sha256::digest(context)))
 }
 
@@ -307,8 +316,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Serialize the orchestrator's accumulators and task graph to `dir/state.json`.
 pub async fn save_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Result<()> {
+    let policy = workflow_scope(&orchestrator.target);
+    save_state_with_policy(orchestrator, dir, &policy).await
+}
+
+/// [`save_state`] with an explicit scope policy, so a run governed by a
+/// loaded [`BountyProgram`] fingerprints its checkpoints against the
+/// program's rules: resuming under a different program is refused, the
+/// same protection the target-derived policy always had.
+pub async fn save_state_with_policy(
+    orchestrator: &BugBountyOrchestrator,
+    dir: &Path,
+    policy: &crate::alphacode_security_core::ScopePolicy,
+) -> Result<()> {
     let snapshot = OrchestratorSnapshot {
-        context_fingerprint: Some(workflow_context_fingerprint(&orchestrator.target)?),
+        context_fingerprint: Some(workflow_context_fingerprint(policy)?),
         intelligence: orchestrator.intelligence.read().await.clone(),
         target: orchestrator.target.clone(),
         current_phase: orchestrator.get_current_phase().await,
@@ -358,6 +380,17 @@ pub async fn save_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Res
 /// when one was loaded. A state file belonging to a different target is
 /// refused rather than merged silently.
 pub async fn load_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Result<bool> {
+    let policy = workflow_scope(&orchestrator.target);
+    load_state_with_policy(orchestrator, dir, &policy).await
+}
+
+/// [`load_state`] with an explicit scope policy (see
+/// [`save_state_with_policy`]).
+pub async fn load_state_with_policy(
+    orchestrator: &BugBountyOrchestrator,
+    dir: &Path,
+    policy: &crate::alphacode_security_core::ScopePolicy,
+) -> Result<bool> {
     let path = dir.join(STATE_FILE);
     if !path.exists() {
         return Ok(false);
@@ -374,7 +407,7 @@ pub async fn load_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Res
         ));
     }
     if let Some(fingerprint) = &snapshot.context_fingerprint
-        && fingerprint != &workflow_context_fingerprint(&orchestrator.target)?
+        && fingerprint != &workflow_context_fingerprint(policy)?
     {
         return Err(anyhow!(
             "checkpoint scope or workflow version changed; preserve the old directory for review and start in a fresh directory"
@@ -401,6 +434,166 @@ pub async fn load_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Res
     audit.plan_surface(&orchestrator.target);
     *orchestrator.gap_audit.write().await = audit;
     Ok(true)
+}
+
+/// Per-run reliability context: the effective scope policy, the loaded
+/// program (if any), and the persistent memories the reliability core
+/// maintains — scope decisions, tool probes, and permanently failed
+/// invocation signatures.
+///
+/// One instance is built per `run_workflow` call and shared by every
+/// task, so a decision or a failure recorded by one wave governs all
+/// later waves, and `flush` persists the memories next to `state.json`
+/// at each phase boundary.
+pub struct WorkflowRun {
+    /// The policy every seed and target is filtered through: the
+    /// program's, when a program was loaded, else the target-derived one.
+    pub policy: crate::alphacode_security_core::ScopePolicy,
+    /// The loaded program, when `program.json` was present.
+    pub program: Option<BountyProgram>,
+    decisions: std::sync::Mutex<ScopeDecisionLog>,
+    probes: tokio::sync::Mutex<ProbeCache>,
+    failed_signatures: std::sync::Mutex<FailedSignatureLedger>,
+    task_stats: std::sync::Mutex<std::collections::HashMap<String, TaskRunStats>>,
+}
+
+/// What the executor learned about one task's execution, for the
+/// structured summary: observation lines ingested and the taxonomy codes
+/// of its failures.
+#[derive(Debug, Default, Clone)]
+pub struct TaskRunStats {
+    /// Lines the task's output contributed to the orchestrator's ingest.
+    pub ingested_lines: usize,
+    /// Taxonomy codes of classified failures, in order.
+    pub error_codes: Vec<String>,
+    /// Inputs skipped because a prior permanent failure was on record.
+    pub skipped_duplicates: usize,
+}
+
+impl WorkflowRun {
+    /// Build the run context for a workflow in `dir`.
+    ///
+    /// A `program.json` in the directory governs the run when present;
+    /// its absence keeps the historical target-derived behavior. Corrupt
+    /// program/ledger files are errors, never silent drops: forgetting
+    /// an exclusion or a permanent failure is how both get replayed.
+    pub fn load(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Result<Self> {
+        let program = BountyProgram::load_from_dir(dir)?;
+        let policy = match &program {
+            Some(program) => program.scope.clone(),
+            None => workflow_scope(&orchestrator.target),
+        };
+        let run = Self {
+            policy,
+            program,
+            decisions: std::sync::Mutex::new(ScopeDecisionLog::load(dir)?),
+            probes: tokio::sync::Mutex::new(ProbeCache::new()),
+            failed_signatures: std::sync::Mutex::new(FailedSignatureLedger::load(dir)?),
+            task_stats: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        // The workflow target itself gets the first recorded decision:
+        // no testing happens before scope is established for it.
+        run.record_decision(&orchestrator.target);
+        Ok(run)
+    }
+
+    /// Evaluate a target against the effective policy and, when a
+    /// program governs the run, record the decision in the log.
+    pub fn record_decision(&self, target: &str) {
+        if let Some(program) = &self.program {
+            let decision = crate::alphacode_security_core::decide(&self.policy, target);
+            if let Ok(mut log) = self.decisions.lock() {
+                log.record(program, target, &decision);
+            }
+        }
+    }
+
+    /// Probe a tool once per run and share the verdict.
+    pub async fn probe(
+        &self,
+        tool: &str,
+    ) -> crate::alphacode_app_core::bugbounty_tool_compat::ToolProbe {
+        self.probes.lock().await.get(tool).await
+    }
+
+    /// The recorded permanent failure for an invocation, if any.
+    pub fn prior_failure(
+        &self,
+        tool: &str,
+        input: &Value,
+    ) -> Option<crate::alphacode_app_core::bugbounty_tool_compat::FailedSignature> {
+        self.failed_signatures
+            .lock()
+            .ok()
+            .and_then(|ledger| ledger.lookup(tool, input).cloned())
+    }
+
+    /// Remember a classified failure (the ledger keeps only permanent
+    /// ones) and note its code against the task's stats.
+    pub fn record_failure(
+        &self,
+        task_id: &str,
+        tool: &str,
+        input: &Value,
+        failure: &ClassifiedFailure,
+    ) {
+        if let Ok(mut ledger) = self.failed_signatures.lock() {
+            ledger.record(tool, input, failure);
+        }
+        if let Ok(mut stats) = self.task_stats.lock() {
+            stats
+                .entry(task_id.to_string())
+                .or_default()
+                .error_codes
+                .push(failure.code.as_str().to_string());
+        }
+    }
+
+    /// Note a skipped duplicate input against the task's stats.
+    pub fn record_skip(&self, task_id: &str) {
+        if let Ok(mut stats) = self.task_stats.lock() {
+            let entry = stats.entry(task_id.to_string()).or_default();
+            entry.skipped_duplicates += 1;
+            entry
+                .error_codes
+                .push(ExecutionErrorCode::DuplicateAction.as_str().to_string());
+        }
+    }
+
+    /// Note how many lines a task ingested.
+    pub fn record_ingest(&self, task_id: &str, lines: usize) {
+        if let Ok(mut stats) = self.task_stats.lock() {
+            stats.entry(task_id.to_string()).or_default().ingested_lines = lines;
+        }
+    }
+
+    /// The stats recorded for one task.
+    pub fn stats_for(&self, task_id: &str) -> TaskRunStats {
+        self.task_stats
+            .lock()
+            .ok()
+            .and_then(|stats| stats.get(task_id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// A snapshot of the recorded scope decisions (for metrics).
+    pub fn decisions_snapshot(&self) -> Option<ScopeDecisionLog> {
+        self.decisions.lock().ok().map(|log| log.clone())
+    }
+
+    /// Persist the decision log and the failed-signature ledger.
+    pub fn flush(&self, dir: &Path) -> Result<()> {
+        // The scope-decision log is the audit trail for every run, with
+        // or without a program file: "which rule decided this target"
+        // must be answerable after the fact.
+        if let Ok(log) = self.decisions.lock() {
+            log.save(dir)?;
+        }
+        if let Ok(ledger) = self.failed_signatures.lock() {
+            ledger.save(dir)?;
+        }
+        Ok(())
+    }
 }
 
 /// Reconcile per-call crash journals with the last phase snapshot. Disk
@@ -534,7 +727,7 @@ struct Seeds {
 }
 
 /// Build the seed set from completed task results and the URL accumulator.
-async fn collect_seeds(orchestrator: &BugBountyOrchestrator) -> Seeds {
+async fn collect_seeds(orchestrator: &BugBountyOrchestrator, run: &WorkflowRun) -> Seeds {
     let mut live = Vec::new();
     let mut with_params = Vec::new();
     let mut all_urls = Vec::new();
@@ -589,10 +782,23 @@ async fn collect_seeds(orchestrator: &BugBountyOrchestrator) -> Seeds {
     // Seeds are harvested from tool output and shared accumulators, which
     // can contain out-of-scope hosts; only the dnsx branch filtered them
     // before, leaving nuclei/sqlmap/dalfox/ffuf hydration unfiltered.
-    let policy = workflow_scope(&orchestrator.target);
-    live.retain(|url| scope_allows(&policy, url));
-    with_params.retain(|url| scope_allows(&policy, url));
-    all_urls.retain(|url| scope_allows(&policy, url));
+    // The effective policy is the program's when one governs the run.
+    // Every distinct seed host gets its decision recorded first, so the
+    // run can prove afterwards that nothing was tested undecided.
+    {
+        let mut decided_hosts = HashSet::new();
+        for url in all_urls.iter().chain(live.iter()).chain(with_params.iter()) {
+            if let Some(host) = crate::alphacode_security_core::scope_gate::normalize_host(url)
+                && decided_hosts.insert(host.clone())
+            {
+                run.record_decision(&host);
+            }
+        }
+    }
+    let policy = &run.policy;
+    live.retain(|url| scope_allows(policy, url));
+    with_params.retain(|url| scope_allows(policy, url));
+    all_urls.retain(|url| scope_allows(policy, url));
     if all_urls.is_empty() {
         all_urls.push(target_root(&orchestrator.target));
     }
@@ -685,6 +891,7 @@ async fn build_tool_inputs(
     orchestrator: &BugBountyOrchestrator,
     dir: &Path,
     seeds: &Seeds,
+    run: &WorkflowRun,
 ) -> Result<Vec<Value>> {
     let target = orchestrator.target.trim().to_string();
     let root = target_root(&target);
@@ -704,17 +911,17 @@ async fn build_tool_inputs(
     match (task.tool.as_str(), task.id.as_str()) {
         ("dnsx", _) => {
             let mut targets = if task.id == "surface_dns_watch" {
-                substrate_subdomains(orchestrator).await
+                substrate_subdomains(orchestrator, run).await
             } else {
                 vec![target.clone()]
             };
             if targets.is_empty() {
                 targets.push(target.clone());
             }
-            let policy = workflow_scope(&target);
+            let policy = &run.policy;
             targets.retain(|host| {
                 matches!(
-                    crate::alphacode_security_core::decide(&policy, host),
+                    crate::alphacode_security_core::decide(policy, host),
                     crate::alphacode_security_core::ScopeDecision::Allowed { .. }
                 )
             });
@@ -767,7 +974,7 @@ async fn build_tool_inputs(
         ("httpx", _) => {
             // httpx is the task that produces the live list. Seed it with the
             // discovered subdomains so the probe is not a one-URL stub.
-            let mut listed = substrate_subdomains(orchestrator).await;
+            let mut listed = substrate_subdomains(orchestrator, run).await;
             listed.extend(seeds.live.iter().cloned());
             let listed = cap_strings(listed, HTTPX_TARGET_CAP);
             if listed.is_empty() {
@@ -791,7 +998,7 @@ async fn build_tool_inputs(
                 obj.insert(
                     "targets".to_string(),
                     Value::Array(
-                        substrate_subdomains(orchestrator)
+                        substrate_subdomains(orchestrator, run)
                             .await
                             .into_iter()
                             .map(Value::String)
@@ -1081,9 +1288,12 @@ fn collect_all_urls(seeds: &Seeds) -> Vec<String> {
 /// Deterministic fallback seed selection. Discovery does not establish
 /// scope, so every discovered subdomain is checked against the session
 /// policy before it may become a target.
-async fn substrate_subdomains(orchestrator: &BugBountyOrchestrator) -> Vec<String> {
+async fn substrate_subdomains(
+    orchestrator: &BugBountyOrchestrator,
+    run: &WorkflowRun,
+) -> Vec<String> {
     let root = target_root(&orchestrator.target);
-    let policy = workflow_scope(&orchestrator.target);
+    let policy = &run.policy;
     let mut out = vec![root.clone()];
     let mut seen = HashSet::from([root]);
     let mut subs: Vec<_> = orchestrator
@@ -1125,6 +1335,10 @@ pub struct TaskOutcome {
     /// Surfaced in the report and the CLI JSON so a failure can be
     /// triaged without re-parsing the note.
     pub error_category: Option<String>,
+    /// The structured summary of the task's tool run (counts, taxonomy
+    /// error codes, artifact paths), built from its coverage audit. This
+    /// is what reports and reasoning consume instead of raw tool output.
+    pub summary: Option<ToolRunSummary>,
 }
 
 fn truncate_utf8_bytes(text: &mut String, max_bytes: usize) {
@@ -1177,6 +1391,7 @@ async fn execute_task(
     orchestrator: &BugBountyOrchestrator,
     ctx: &ToolContext,
     dir: &Path,
+    run: &WorkflowRun,
 ) -> Result<String> {
     let interrupted = {
         let coverage = orchestrator.execution_coverage.read().await;
@@ -1238,8 +1453,19 @@ async fn execute_task(
         );
     }
 
-    let seeds = collect_seeds(orchestrator).await;
-    let inputs = build_tool_inputs(task, orchestrator, dir, &seeds).await?;
+    // Compatibility preflight: probe the resolved binary once per run
+    // and refuse to execute against a tool that is not the tool the
+    // pipeline expects (the Python/ProjectDiscovery `httpx` mix-up) or
+    // is too old for its parameter set. This runs before any input is
+    // hydrated, so an incompatible tool fails once, typed, instead of
+    // failing every call with an unsupported-flag error.
+    let probe = run.probe(&tool).await;
+    if let Some(failure) = probe.failure() {
+        return Err(anyhow::Error::new(failure.into_bounty_error(&tool)));
+    }
+
+    let seeds = collect_seeds(orchestrator, run).await;
+    let inputs = build_tool_inputs(task, orchestrator, dir, &seeds, run).await?;
     if inputs.is_empty() {
         return Err(anyhow::Error::new(BountyError::prerequisite_not_met(
             task.id.clone(),
@@ -1303,8 +1529,41 @@ async fn execute_task(
     let mut first_error: Option<anyhow::Error> = None;
     for (i, input) in inputs.iter().enumerate() {
         coverage.inputs_attempted = i + 1;
-        coverage.in_flight_input_index = Some(i);
         coverage.deferred_input_indices = (i + 1..inputs.len()).collect();
+        // Never replay a permanently failed invocation: the ledger is
+        // consulted before the call, so a resumed run — or a later wave
+        // of this one — does not re-send traffic that already failed for
+        // a reason a retry cannot fix.
+        if let Some(prior) = run.prior_failure(&tool, input) {
+            coverage.failed_input_indices.push(i);
+            run.record_skip(&task.id);
+            if first_error.is_none() {
+                first_error = Some(anyhow!(
+                    "{}: input {i} not re-attempted; it failed permanently in a prior run ({}: {})",
+                    tool,
+                    prior.code,
+                    prior.detail
+                ));
+            }
+            atomic_write(&audit_path, &serde_json::to_vec_pretty(&coverage)?)?;
+            continue;
+        }
+        // Validate the invocation against the probed tool before it
+        // runs: an unsupported parameter fails here, once, typed as
+        // INVALID_ARGUMENT / UNSUPPORTED_OPERATION, and is remembered.
+        if let Some(cap) = crate::alphacode_app_core::bugbounty_tool_compat::capability(&tool) {
+            let failures = validate_invocation(&cap, probe.version, input);
+            if let Some(failure) = failures.into_iter().next() {
+                coverage.failed_input_indices.push(i);
+                run.record_failure(&task.id, &tool, input, &failure);
+                if first_error.is_none() {
+                    first_error = Some(anyhow::Error::new(failure.into_bounty_error(&tool)));
+                }
+                atomic_write(&audit_path, &serde_json::to_vec_pretty(&coverage)?)?;
+                continue;
+            }
+        }
+        coverage.in_flight_input_index = Some(i);
         atomic_write(&audit_path, &serde_json::to_vec_pretty(&coverage)?)?;
         let call_ctx = ToolContext {
             session_id: ctx.session_id.clone(),
@@ -1369,6 +1628,17 @@ async fn execute_task(
         raw_text.push('\n');
         if failed {
             coverage.failed_input_indices.push(i);
+            // Classify the failure into the execution taxonomy and let
+            // the ledger remember it when it is permanent, so neither
+            // this run nor a resumed one replays the same invocation.
+            if let Some(err) = &call_error {
+                let code = err
+                    .downcast_ref::<BountyError>()
+                    .map(classify_bounty_error)
+                    .unwrap_or(ExecutionErrorCode::UnknownError);
+                let failure = ClassifiedFailure::new(code, err.to_string());
+                run.record_failure(&task.id, &tool, input, &failure);
+            }
             consecutive_failures += 1;
         } else {
             coverage.successful_calls += 1;
@@ -1455,6 +1725,7 @@ async fn execute_task(
             audit_path.display()
         ));
     }
+    run.record_ingest(&task.id, lines.len());
     let ingest_text = lines.join("\n");
     let notice = if partial {
         format!(
@@ -1497,8 +1768,11 @@ pub async fn run_workflow(
         )));
     }
 
+    // The reliability core loads before state: the program (if any)
+    // determines the policy the snapshot fingerprint is checked against.
+    let run = WorkflowRun::load(orchestrator, dir)?;
     if resume {
-        match load_state(orchestrator, dir).await {
+        match load_state_with_policy(orchestrator, dir, &run.policy).await {
             Ok(true) => {}
             Ok(false) => {
                 // No prior state: initialize from the task graph below.
@@ -1530,7 +1804,7 @@ pub async fn run_workflow(
         }
     }
     write_workflow_receipt(orchestrator, dir, "running", None).await?;
-    let result = execute_workflow(orchestrator, dir).await;
+    let result = execute_workflow(orchestrator, dir, &run).await;
     match result {
         Ok(outcomes) => {
             let disposition = workflow_disposition(orchestrator).await;
@@ -1553,6 +1827,7 @@ pub async fn run_workflow(
 async fn execute_workflow(
     orchestrator: &BugBountyOrchestrator,
     dir: &Path,
+    run: &WorkflowRun,
 ) -> Result<Vec<TaskOutcome>> {
     // Every later phase re-reads live state; a restored run simply sees most
     // tasks already completed and executes only what remains.
@@ -1570,7 +1845,7 @@ async fn execute_workflow(
         &session_id,
         &format!("Assess {}", orchestrator.target),
     )?;
-    let mut policy = workflow_scope(&orchestrator.target);
+    let mut policy = run.policy.clone();
     let mut policy_text = String::new();
     for filename in ["program-policy.md", "policy.md", "scope.md"] {
         let path = dir.join(filename);
@@ -1613,12 +1888,41 @@ async fn execute_workflow(
             |task: &BountyTask| {
                 let task = task.clone();
                 let ctx = base_ctx.clone();
-                async move { execute_task(&task, orchestrator, &ctx, dir).await }
+                async move { execute_task(&task, orchestrator, &ctx, dir, run).await }
             },
-            || save_state(orchestrator, dir),
+            || save_state_with_policy(orchestrator, dir, &run.policy),
         )
         .await;
     for (id, result) in wave_results {
+        // The structured summary is built from the task's own
+        // coverage audit and executor stats, and persisted as an
+        // artifact: downstream consumers (report, CLI, reasoning)
+        // read counts and codes, never the raw transcript.
+        let stats = run.stats_for(&id);
+        let summary = {
+            let coverage = orchestrator.execution_coverage.read().await;
+            coverage
+                .iter()
+                .rev()
+                .find(|attempt| attempt.task_id == id)
+                .map(|attempt| {
+                    let mut summary = ToolRunSummary::from_coverage(
+                        attempt,
+                        stats.error_codes.clone(),
+                        stats.ingested_lines,
+                    );
+                    summary.duplicates = stats.skipped_duplicates;
+                    summary
+                })
+        };
+        if let Some(summary) = &summary {
+            let summaries_dir = dir.join("summaries");
+            std::fs::create_dir_all(&summaries_dir)?;
+            atomic_write(
+                &summaries_dir.join(format!("{}.json", summary.task_id)),
+                &serde_json::to_vec_pretty(&summary.to_json())?,
+            )?;
+        }
         match result {
             Ok(result_text) => {
                 let note = result_text
@@ -1633,18 +1937,27 @@ async fn execute_workflow(
                     task_id: id,
                     ok: true,
                     partial,
-                    note,
+                    // Outcome notes are operator-facing output: any
+                    // credential a tool echoed is masked before the
+                    // note can reach a console, a report, or a log.
+                    note: crate::alphacode_app_core::secret_management::redact_for_logs(&note)
+                        .redacted,
                     error_category: None,
+                    summary,
                 });
             }
             Err(err) => outcomes.push(TaskOutcome {
-                task_id: id,
+                task_id: id.clone(),
                 ok: false,
                 partial: false,
                 error_category: err
                     .downcast_ref::<BountyError>()
                     .map(|bounty| bounty.category().to_string()),
-                note: err.to_string(),
+                note: crate::alphacode_app_core::secret_management::redact_for_logs(
+                    &err.to_string(),
+                )
+                .redacted,
+                summary,
             }),
         }
     }
@@ -1655,10 +1968,15 @@ async fn execute_workflow(
         Ok(())
     })?;
     *orchestrator.current_phase.write().await = BountyPhase::Reporting;
-    save_state(orchestrator, dir).await?;
+    save_state_with_policy(orchestrator, dir, &run.policy).await?;
+    run.flush(dir)?;
     write_workflow_receipt(orchestrator, dir, "running", None).await?;
 
-    write_report(orchestrator, dir, &outcomes).await?;
+    let summaries: Vec<ToolRunSummary> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.summary.clone())
+        .collect();
+    write_report(orchestrator, dir, &outcomes, &summaries, run).await?;
     if let Some(state) = crate::engagement_runtime::read(&session_id)? {
         atomic_write(
             &dir.join("engagement.json"),
@@ -1670,7 +1988,8 @@ async fn execute_workflow(
     // a fully successful run was snapshotted as Reporting forever, and
     // the summary, snapshot and CLI disagreed about whether it finished.
     orchestrator.advance_phase().await?;
-    save_state(orchestrator, dir).await?;
+    save_state_with_policy(orchestrator, dir, &run.policy).await?;
+    run.flush(dir)?;
     Ok(outcomes)
 }
 
@@ -1728,6 +2047,8 @@ async fn write_report(
     orchestrator: &BugBountyOrchestrator,
     dir: &Path,
     outcomes: &[TaskOutcome],
+    summaries: &[ToolRunSummary],
+    run: &WorkflowRun,
 ) -> Result<()> {
     // Audit is written before report finalization, including unresolved mapped cells.
     let gaps = orchestrator.gap_audit.read().await.clone();
@@ -1854,8 +2175,93 @@ async fn write_report(
         ));
     }
 
+    // Structured tool summaries: the machine-readable shape of the run.
+    // Reports and reasoning consume these counts and artifact paths;
+    // the raw transcripts stay on disk as evidence.
+    if !summaries.is_empty() {
+        md.push_str("\n## Structured tool summaries\n\n");
+        for summary in summaries {
+            md.push_str(&format!("- {}\n", summary.one_line()));
+        }
+        let aggregate = crate::alphacode_app_core::bugbounty_summary::aggregate_run(
+            summaries,
+            summary.verified_findings_found,
+        );
+        md.push_str(&format!(
+            "\n```json\n{}\n```\n",
+            serde_json::to_string_pretty(&aggregate)?
+        ));
+        atomic_write(
+            &dir.join("summaries.json"),
+            &serde_json::to_vec_pretty(&aggregate)?,
+        )?;
+    }
+
+    // The quality scoreboard, computed from this run's own records:
+    // coverage audits, the scope decision log, and the submission
+    // ledger. Rates with no denominator are reported as absent.
+    {
+        let coverage = orchestrator.execution_coverage.read().await.clone();
+        let mut tested_targets: Vec<String> = coverage
+            .iter()
+            .flat_map(|attempt| attempt.input_endpoints.iter().flatten().cloned())
+            .filter_map(|endpoint| {
+                crate::alphacode_security_core::scope_gate::normalize_host(&endpoint)
+            })
+            .collect();
+        tested_targets.sort();
+        tested_targets.dedup();
+        let decisions = run.decisions_snapshot().unwrap_or_default();
+        let ledger = crate::alphacode_app_core::bugbounty_submission::SubmissionLedger::load(dir)
+            .unwrap_or_default();
+        let inputs = MetricsInputs {
+            tested_targets,
+            candidates: summary.vulnerabilities_found,
+            validated: summary.verified_findings_found,
+            // False-positive and duplicate assessments are tracked by
+            // the validation/dedup engines in the engagement runtime,
+            // not by this workflow; leaving them untracked keeps the
+            // rates absent instead of fabricating a perfect 0.0.
+            false_positives: None,
+            duplicates: None,
+            interrupted_attempts: coverage
+                .iter()
+                .filter(|attempt| attempt.in_flight_input_index.is_some())
+                .count(),
+            recovered_attempts: 0,
+        };
+        let metrics = compute_metrics(&inputs, &coverage, &decisions, &[], &ledger);
+        md.push_str("\n## Quality metrics\n\n");
+        md.push_str(&format!(
+            "```json\n{}\n```\n",
+            serde_json::to_string_pretty(&metrics.to_json())?
+        ));
+        atomic_write(
+            &dir.join("metrics.json"),
+            &serde_json::to_vec_pretty(&metrics.to_json())?,
+        )?;
+    }
+
     md.push_str("\n## Raw output files\n\n");
     md.push_str("One bounded `<task_id>.txt` per task, `state.json` for `--resume`, `coverage.json` for attempt coverage, and `coverage/` for input manifests, per-call returned output and interruption journals. Tool-internal output limits still apply. Manifests and raw transcripts may contain sensitive target data; handle them like the engagement evidence.\n");
+    // The report is a shared artifact: credentials a tool echoed into
+    // its output are masked before the report is written. The raw
+    // evidence files stay unmodified, on disk, local.
+    let redacted = crate::alphacode_app_core::secret_management::global_redaction_engine().redact(
+        &md,
+        crate::alphacode_app_core::secret_management::RedactionContext {
+            scope: crate::alphacode_app_core::secret_management::RedactionScope::SessionExport,
+            ..Default::default()
+        },
+    );
+    if redacted.has_redactions {
+        let mut text = redacted.redacted;
+        text.push_str(&format!(
+            "\n_Redaction: {} secret(s) masked in this report by the secret-management engine._\n",
+            redacted.count
+        ));
+        return atomic_write(&dir.join("report.md"), text.as_bytes());
+    }
     atomic_write(&dir.join("report.md"), md.as_bytes())
 }
 
@@ -1930,7 +2336,61 @@ mod tests {
             retry_count: 0,
             max_retries: 1,
         };
-        build_tool_inputs(&task, &orchestrator, dir, seeds).await
+        let run = WorkflowRun::load(&orchestrator, dir)?;
+        build_tool_inputs(&task, &orchestrator, dir, seeds, &run).await
+    }
+
+    #[tokio::test]
+    async fn workflow_run_records_a_scope_decision_for_the_target() {
+        // Spec Phase 2: every target gets a recorded scope decision
+        // before testing, and the decision log persists to the run dir.
+        let dir = tempfile::tempdir().unwrap();
+        let orch = BugBountyOrchestrator::new("owned.example");
+        let run = WorkflowRun::load(&orch, dir.path()).unwrap();
+        run.flush(dir.path()).unwrap();
+        let decisions: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("scope-decisions.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decisions["records"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            decisions["records"][0]["target"],
+            serde_json::json!("owned.example")
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_run_uses_the_program_scope_when_present() {
+        // A program.json in the run dir replaces the permissive default
+        // policy: out-of-program assets are excluded before any test.
+        let dir = tempfile::tempdir().unwrap();
+        let mut program = crate::alphacode_app_core::bugbounty_program::BountyProgram::template(
+            crate::alphacode_app_core::bugbounty_program::Platform::HackerOne,
+        );
+        program.name = "fixture program".into();
+        program.scope.in_scope = vec![crate::alphacode_security_core::ScopePattern::Domain(
+            "only.example".into(),
+        )];
+        program.scope.fail_closed = true;
+        std::fs::write(
+            dir.path().join("program.json"),
+            serde_json::to_string(&program).unwrap(),
+        )
+        .unwrap();
+        let orch = BugBountyOrchestrator::new("other.example");
+        let run = WorkflowRun::load(&orch, dir.path()).unwrap();
+        assert!(run.program.is_some());
+        let log = run.decisions_snapshot().expect("decision log");
+        assert_eq!(log.records.len(), 1);
+        assert_eq!(log.records[0].decision, "denied");
+    }
+
+    #[tokio::test]
+    async fn workflow_run_fails_loud_on_a_corrupt_persisted_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("failed-signatures.json"), "{not json").unwrap();
+        let orch = BugBountyOrchestrator::new("owned.example");
+        assert!(WorkflowRun::load(&orch, dir.path()).is_err());
     }
 
     fn seeds_with_params_and_urls() -> Seeds {
@@ -1965,7 +2425,10 @@ mod tests {
         let revived = BugBountyOrchestrator::new("owned.example");
         load_state(&revived, dir.path()).await.unwrap();
         assert_eq!(revived.control_ledger.read().await.invalid().len(), 1);
-        write_report(&revived, dir.path(), &[]).await.unwrap();
+        let run = WorkflowRun::load(&revived, dir.path()).unwrap();
+        write_report(&revived, dir.path(), &[], &[], &run)
+            .await
+            .unwrap();
         let gaps = std::fs::read_to_string(dir.path().join("gaps.md")).unwrap();
         assert!(gaps.contains("two_account_idor_a_to_b"));
         assert!(gaps.contains("invalid"));

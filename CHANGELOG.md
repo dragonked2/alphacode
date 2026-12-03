@@ -26,9 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 - **Faster read-only tool fan-out.** Parallel read-only tool execution per
   batch raised from 4 to 10 concurrent calls
-  (`PARALLEL_READ_ONLY_CAP` and `MAX_CONCURRENT_READ_ONLY`), matching ~10-way
-  parallelism on read-heavy turns while still bounded by the global concurrency
-  budget. Release builds remain maxed (`opt-level=3`, thin LTO, stripped,
+  (`PARALLEL_READ_ONLY_CAP` and `MAX_CONCURRENT_READ_ONLY`), reducing latency on read-heavy turns. Release builds remain maxed (`opt-level=3`, thin LTO, stripped,
   `panic="unwind"`, per-package codegen-units=1).
 
 ### Dependencies
