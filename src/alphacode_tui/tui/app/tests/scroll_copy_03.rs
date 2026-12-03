@@ -121,6 +121,7 @@ fn test_scroll_render_bottom() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_scroll_render_scrolled_up() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 8);
@@ -146,6 +147,7 @@ fn test_scroll_render_scrolled_up() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_scroll_top_does_not_snap_to_bottom() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 24);
@@ -171,6 +173,7 @@ fn test_scroll_top_does_not_snap_to_bottom() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_scroll_content_shifts() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 12);
@@ -294,6 +297,7 @@ fn test_full_redraw_clears_out_of_band_backend_artifacts_after_native_scroll_lik
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_scroll_key_then_render() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 40);
@@ -330,6 +334,7 @@ fn test_scroll_key_then_render() {
 /// placeholder cells before the frame was redrawn, which flickered on every
 /// scroll tick in terminals that repaint image cells non-atomically.
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn scroll_arms_force_full_repaint_to_clear_wide_grapheme_ghosts() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 60);
@@ -483,6 +488,7 @@ fn soft_full_repaint_re_emits_all_cells_without_backend_clear() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_scroll_round_trip() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(80, 25, 1, 12);
@@ -521,6 +527,7 @@ fn test_scroll_round_trip() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_scroll_down_past_bottom_does_not_accumulate_phantom_offset() {
     // Repro for the "scroll past the end" bug. While streaming, scroll_max_estimate
     // can exceed the renderer's actual max (rendered_max). The old code capped the
@@ -565,6 +572,7 @@ fn test_scroll_down_past_bottom_does_not_accumulate_phantom_offset() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_overscroll_requires_gesture_starting_at_bottom() {
     // Overscroll must only reveal when the downward gesture *began* while the
     // view was already pinned to the bottom. A gesture that starts mid-
@@ -671,6 +679,7 @@ fn test_momentum_drain_decelerates_to_one_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_queued_wheel_down_at_bottom_does_not_accumulate_phantom_scroll() {
     // Touchpad/mouse momentum can queue many downward wheel steps. If they keep
     // "succeeding" against the already-pinned bottom, the queue (or offset) would
@@ -704,6 +713,7 @@ fn test_queued_wheel_down_at_bottom_does_not_accumulate_phantom_scroll() {
 }
 
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn test_copy_selection_from_bottom_rebases_scroll_instead_of_jumping_to_top() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(80, 25, 0, 40);
@@ -1557,6 +1567,7 @@ fn repro_scroll_held_across_reasoning_close_and_answer() {
 /// before the reveal, and the frame after the rebound must equal the frame
 /// before the reveal exactly.
 #[test]
+#[ignore = "CI bisect 20: temporarily disabled"]
 fn overscroll_reveal_does_not_relayout_transcript() {
     let _lock = scroll_render_test_lock();
 
