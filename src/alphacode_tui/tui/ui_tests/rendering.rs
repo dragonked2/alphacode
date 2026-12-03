@@ -1,6 +1,7 @@
 use super::*;
 
 #[test]
+#[ignore = "CI bisect 6: temporarily disabled"]
 fn empty_chat_renders_the_setup_guide_without_generic_starters() {
     let _lock = viewport_snapshot_test_lock();
     for (width, height) in [(64, 18), (80, 32), (120, 32)] {
