@@ -14,6 +14,7 @@ use ratatui::{
 use serde_json::{Map, Value};
 use std::io::IsTerminal;
 use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
 
 struct PermissionsApp {
     requests: Vec<PermissionRequest>,
@@ -22,6 +23,7 @@ struct PermissionsApp {
     denied_count: usize,
     deny_input: Option<String>,
     done: bool,
+    decision_error: Option<String>,
 }
 
 impl PermissionsApp {
@@ -33,6 +35,7 @@ impl PermissionsApp {
             denied_count: 0,
             deny_input: None,
             done: false,
+            decision_error: None,
         }
     }
 
@@ -50,56 +53,45 @@ impl PermissionsApp {
         self.selected = self.selected.saturating_sub(1);
     }
 
-    fn approve_selected(&mut self) {
-        if let Some(req) = self.requests.get(self.selected) {
-            let id = req.id.clone();
-            let _ = safety::record_permission_via_file(&id, true, "permissions_tui", None);
-            self.requests.remove(self.selected);
-            self.approved_count += 1;
-            if self.selected >= self.requests.len() && self.selected > 0 {
-                self.selected -= 1;
-            }
-            if self.requests.is_empty() {
-                self.done = true;
-            }
+    fn record_decision(&mut self, index: usize, approved: bool, reason: Option<String>) -> bool {
+        let Some(request) = self.requests.get(index) else {
+            return false;
+        };
+        if let Err(error) =
+            safety::record_permission_via_file(&request.id, approved, "permissions_tui", reason)
+        {
+            self.decision_error = Some(format!("Could not save decision. Retry: {error}"));
+            return false;
         }
+
+        self.decision_error = None;
+        self.requests.remove(index);
+        if approved {
+            self.approved_count += 1;
+        } else {
+            self.denied_count += 1;
+        }
+        self.selected = self.selected.min(self.requests.len().saturating_sub(1));
+        self.done = self.requests.is_empty();
+        true
+    }
+
+    fn approve_selected(&mut self) {
+        self.record_decision(self.selected, true, None);
     }
 
     fn deny_selected(&mut self, reason: Option<String>) {
-        if let Some(req) = self.requests.get(self.selected) {
-            let id = req.id.clone();
-            let _ = safety::record_permission_via_file(&id, false, "permissions_tui", reason);
-            self.requests.remove(self.selected);
-            self.denied_count += 1;
-            if self.selected >= self.requests.len() && self.selected > 0 {
-                self.selected -= 1;
-            }
-            if self.requests.is_empty() {
-                self.done = true;
-            }
-        }
+        self.record_decision(self.selected, false, reason);
     }
 
     fn approve_all(&mut self) {
-        while !self.requests.is_empty() {
-            let id = self.requests[0].id.clone();
-            let _ = safety::record_permission_via_file(&id, true, "permissions_tui", None);
-            self.requests.remove(0);
-            self.approved_count += 1;
-        }
         self.selected = 0;
-        self.done = true;
+        while self.record_decision(0, true, None) {}
     }
 
     fn deny_all(&mut self) {
-        while !self.requests.is_empty() {
-            let id = self.requests[0].id.clone();
-            let _ = safety::record_permission_via_file(&id, false, "permissions_tui", None);
-            self.requests.remove(0);
-            self.denied_count += 1;
-        }
         self.selected = 0;
-        self.done = true;
+        while self.record_decision(0, false, None) {}
     }
 
     fn render(&self, frame: &mut Frame) {
@@ -142,7 +134,14 @@ impl PermissionsApp {
         self.render_list(frame, chunks[0]);
         self.render_separator(frame, chunks[1]);
         self.render_detail(frame, chunks[2]);
-        self.render_separator(frame, chunks[3]);
+        if let Some(error) = &self.decision_error {
+            frame.render_widget(
+                Paragraph::new(error.as_str()).style(Style::default().fg(rgb(255, 100, 100))),
+                chunks[3],
+            );
+        } else {
+            self.render_separator(frame, chunks[3]);
+        }
         self.render_help(frame, chunks[4]);
     }
 
@@ -151,9 +150,20 @@ impl PermissionsApp {
             return;
         }
         let now = Utc::now();
-        let mut lines: Vec<Line> = Vec::new();
+        // Each item occupies two content rows and one spacer. Keep the
+        // selected action visible even when the list has only one row.
+        let height = usize::from(area.height);
+        let complete_items = ((height + 1) / 3).max(1);
+        let first = (self.selected + 1).saturating_sub(complete_items);
+        let mut lines = Vec::with_capacity(height);
 
-        for (i, req) in self.requests.iter().enumerate() {
+        for (i, req) in self
+            .requests
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(height.div_ceil(3))
+        {
             let is_selected = i == self.selected;
             let cursor = if is_selected { "❯" } else { " " };
 
@@ -187,10 +197,9 @@ impl PermissionsApp {
 
             let action_text = format!(" [{}] {}", urgency_label, req.action);
 
-            let remaining = area
-                .width
-                .saturating_sub(action_text.len() as u16 + age.len() as u16 + 6);
-            let padding = " ".repeat(remaining as usize);
+            let remaining =
+                usize::from(area.width).saturating_sub(action_text.width() + age.width() + 6);
+            let padding = " ".repeat(remaining);
 
             lines.push(Line::from(vec![
                 Span::styled(
@@ -221,17 +230,7 @@ impl PermissionsApp {
             }
         }
 
-        let visible_height = area.height as usize;
-        let lines_per_item = 3;
-        let selected_start = self.selected * lines_per_item;
-        let scroll = if selected_start + lines_per_item > visible_height {
-            (selected_start + lines_per_item).saturating_sub(visible_height)
-        } else {
-            0
-        };
-
-        let para = Paragraph::new(lines).scroll((scroll as u16, 0));
-        frame.render_widget(para, area);
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     fn render_separator(&self, frame: &mut Frame, area: Rect) {

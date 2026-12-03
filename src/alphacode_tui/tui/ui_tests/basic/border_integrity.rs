@@ -61,11 +61,25 @@ fn assert_composer_border_intact(
         bottom_row.starts_with("──") && bottom_row.ends_with("──"),
         "{state_name}: missing rule around footer: {bottom_row:?}"
     );
+    // The bottom label is inset like the padded top title: two rule cells,
+    // one blank, then the first footer glyph — never hard against the rule.
+    assert_eq!(
+        symbol(left + 3, bottom),
+        " ",
+        "{state_name}: footer label must be inset from the corner rule: {bottom_row:?}"
+    );
+    assert_eq!(
+        symbol(left + 4, bottom),
+        if streaming { "E" } else { "/" },
+        "{state_name}: footer label must start one cell after the inset: {bottom_row:?}"
+    );
     let idle_footer = "/ commands · @ files · F1 help · Ctrl+F find · Ctrl+R history";
+    // The footer label is inset by one cell from the rule, matching the
+    // padded top title (" Message "): the trimmed row keeps that space.
     let expected = if streaming {
-        format!("Esc stop · {idle_footer}")
+        format!(" Esc stop · {idle_footer}")
     } else {
-        idle_footer.to_owned()
+        format!(" {idle_footer}")
     };
     assert_eq!(
         bottom_row.trim_matches('─'),

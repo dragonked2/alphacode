@@ -412,25 +412,27 @@ export function DiffViewer({
 
       {/* Commit Bar */}
       {files.length > 0 && (
-        <div className="flex flex-wrap items-center gap-2 px-4 py-2 bg-[#0E131D] border-b border-white/5">
-          <GitCommit className="w-4 h-4 text-[#F1C86A] shrink-0" />
+        <div className="flex flex-wrap items-center gap-2 px-4 py-2 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)]">
+          <GitCommit className="w-4 h-4 text-[var(--ac-gold)] shrink-0" />
           <input
             type="text"
             aria-label={isAr ? 'رسالة الالتزام' : 'Commit message'}
             value={commitMessage}
             onChange={e => setCommitMessage(e.target.value)}
             onKeyDown={e => {
-              if (e.key === 'Enter' && commitMessage.trim()) {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229
+                && !gitBusy && stagedCount > 0 && commitMessage.trim()) {
+                e.preventDefault();
                 runGitAction('commit', undefined, commitMessage.trim());
               }
             }}
             placeholder={isAr ? 'رسالة الالتزام (Commit message)…' : 'Commit message for staged changes…'}
-            className="flex-1 min-w-[200px] bg-[#161B28] border border-white/10 rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 outline-none focus:border-[#F1C86A]"
+            className="flex-1 min-w-0 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none focus:border-[var(--ac-gold)]"
           />
           <button
             onClick={() => commitMessage.trim() && runGitAction('commit', undefined, commitMessage.trim())}
             disabled={gitBusy || !commitMessage.trim() || stagedCount === 0}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[#F1C86A] hover:bg-[#FFD34D] text-[#211909] disabled:opacity-40 cursor-pointer transition-all"
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold bg-[var(--ac-gold)] hover:bg-[var(--ac-gold-bright)] text-[var(--ac-gold-text)] disabled:opacity-40 cursor-pointer transition-all"
             title={stagedCount === 0 ? (isAr ? 'جهّز ملفاً واحداً على الأقل أولاً' : 'Stage at least one file first') : undefined}
           >
             {gitBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
@@ -442,18 +444,19 @@ export function DiffViewer({
       {/* Real Git Feedback Banner */}
       {gitFeedback && (
         <div
+          role={gitFeedback.ok ? 'status' : 'alert'}
           className={cn(
             'px-4 py-2 border-b flex items-center justify-between gap-2 text-xs font-mono',
             gitFeedback.ok
-              ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
-              : 'bg-rose-500/10 border-rose-500/20 text-rose-300',
+              ? 'bg-emerald-500/10 border-emerald-500/20 text-[var(--ac-success)]'
+              : 'bg-rose-500/10 border-rose-500/20 text-[var(--ac-danger)]',
           )}
         >
           <div className="flex items-center gap-2 min-w-0">
             {gitFeedback.ok ? <Check className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
-            <span className="truncate">{gitFeedback.text}</span>
+            <span className="min-w-0 break-words whitespace-pre-wrap">{gitFeedback.text}</span>
           </div>
-          <button onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-white text-xs">
+          <button aria-label={isAr ? 'إغلاق الرسالة' : 'Dismiss Git message'} onClick={() => setGitFeedback(null)} className="text-[var(--ac-text-muted)] hover:text-white text-xs">
             ×
           </button>
         </div>

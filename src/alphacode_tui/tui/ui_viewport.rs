@@ -1199,23 +1199,6 @@ pub(super) fn draw_messages(
         }
     }
 
-    let right_x = render_area.x + render_area.width.saturating_sub(1);
-    for &line_idx in &wrapped_user_indices[visible_user_start..visible_user_end] {
-        if line_idx >= scroll && line_idx < scroll + visible_height {
-            let screen_y = content_area.y + (line_idx - scroll) as u16;
-            let bar_area = Rect {
-                x: right_x,
-                y: screen_y,
-                width: 1,
-                height: 1,
-            };
-            // Subtle edge tick for user rows: dim so it never reads as a
-            // second scrollbar next to the native "|" thumb.
-            let bar = Paragraph::new(Span::styled("│", Style::default().fg(dim_color())));
-            frame.render_widget(bar, bar_area);
-        }
-    }
-
     if pinned_todo_lines > 0 {
         let band_area = Rect {
             x: content_area.x,

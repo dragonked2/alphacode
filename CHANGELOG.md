@@ -23,6 +23,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   the Craft Floor, and hand off a Design Package for implementation. It
   auto-invokes on design-intent requests (design, redesign, branding, logo,
   art direction, …) and can be run manually with `/design-director`.
+- **Interface interaction and accessibility (Project APEX).** Keyboard focus is
+  visible across the desktop dialogs and the bundled Firefox extension;
+  terminal permission prompts keep the request visible after a save failure
+  and file previews bound how much text they read; small-window layouts keep
+  the composer and workbench usable. CI now runs the `phase2_proof`,
+  `reporting_eval`, `ui_consistency`, and `agent_eval` integration suites that
+  previously only compiled. See `docs/engineering/project-apex-scorecard.md`.
 
 ## [1.1.32]
 

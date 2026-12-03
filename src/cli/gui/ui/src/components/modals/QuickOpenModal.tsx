@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, useId } from 'react';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { Search, File, FileCode, FileJson, FileText, FileType, X, CornerDownLeft } from 'lucide-react';
 import { cn } from '../../utils/helpers';
@@ -20,6 +20,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<string[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const resultsId = useId();
   const listRef = useRef<HTMLDivElement>(null);
 
   const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
@@ -63,16 +64,11 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 
   // Scroll active item into view
   useEffect(() => {
-    if (listRef.current) {
-      const activeElem = listRef.current.children[selectedIndex] as HTMLElement | undefined;
-      if (activeElem) {
-        activeElem.scrollIntoView({ block: 'nearest' });
-      }
-    }
-  }, [selectedIndex]);
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex, filtered]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIndex(prev => (filtered.length > 0 ? (prev + 1) % filtered.length : 0));
@@ -92,18 +88,23 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-16 sm:pt-24 px-4 bg-black/60 backdrop-blur-sm animate-fadeIn"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-4 sm:pt-12 px-4 bg-black/60 backdrop-blur-sm animate-fadeIn"
       onClick={e => {
         if (e.target === e.currentTarget) onClose();
       }}
       dir={dir}
     >
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="w-full max-w-2xl bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleIn">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleIn">
         {/* Search Input Bar */}
         <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[var(--ac-bg-code)]">
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
           <input
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={resultsId}
+            aria-autocomplete="list"
+            aria-activedescendant={filtered[selectedIndex] ? `${resultsId}-${selectedIndex}` : undefined}
             aria-label={isAr ? 'البحث عن ملف' : 'Search for a file'}
             value={query}
             onChange={e => setQuery(e.target.value)}
@@ -127,7 +128,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
         </div>
 
         {/* Results List */}
-        <div ref={listRef} className="max-h-[380px] overflow-y-auto p-2 space-y-1">
+        <div ref={listRef} id={resultsId} role="listbox" aria-label={isAr ? 'الملفات' : 'Files'} className="min-h-0 max-h-[380px] overflow-y-auto p-2 space-y-1">
           {filtered.length === 0 ? (
             <div className="p-8 text-center text-xs text-[var(--ac-text-dim)] font-mono italic">
               {!workingDir ? (isAr ? 'افتح مساحة عمل أولًا.' : 'Open a workspace to search its files.')
@@ -147,6 +148,10 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                 <button
                   type="button"
                   key={filePath}
+                  id={`${resultsId}-${idx}`}
+                  role="option"
+                  aria-selected={isSelected}
+                  tabIndex={-1}
                   onClick={() => {
                     onClose();
                     onOpenFile(filePath);
@@ -184,7 +189,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
         </div>
 
         {/* Modal Footer Key Hints */}
-        <div className="px-4 py-2 border-t border-[var(--ac-border)] bg-[var(--ac-bg-code)] flex items-center justify-between text-[11px] text-[var(--ac-text-dim)] select-none">
+        <div className="px-4 py-2 border-t border-[var(--ac-border)] bg-[var(--ac-bg-code)] flex flex-wrap shrink-0 gap-2 items-center justify-between text-[11px] text-[var(--ac-text-dim)] select-none">
           <div className="flex items-center gap-4">
             <span className="flex items-center gap-1">
               <kbd className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px]">↑</kbd>

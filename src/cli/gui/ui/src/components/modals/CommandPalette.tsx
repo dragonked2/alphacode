@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, useId } from 'react';
 import {
   Search,
   Command,
@@ -40,7 +40,8 @@ import {
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { bridge } from '../../services/bridge';
-import { cn } from '../../utils/helpers';
+import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { copySessionMarkdown } from '../../utils/sessionExport';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 
 export type CommandCategory = 'All' | 'Slash Commands' | 'Navigation' | 'System' | 'Tools';
@@ -87,6 +88,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
   } = useApp();
 
   const [query, setQuery] = useState('');
+  const [copyError, setCopyError] = useState('');
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const resultsId = useId();
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [activeCategory, setActiveCategory] = useState<CommandCategory>('All');
 
@@ -156,13 +160,19 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         category: 'Slash Commands',
         icon: <FileDown size={15} className="text-[#F1C86A]" />,
         action: async () => {
-          try {
-            const md = await bridge.copySession();
-            if (md) await navigator.clipboard.writeText(md);
-          } catch (err) {
-            console.warn('Copy session failed:', err);
+          setCopyError('');
+          const result = await copySessionMarkdown(() => bridge.copySession(), copyTextToClipboard);
+          if (result === 'copied') {
+            onClose();
+          } else {
+            const message = result === 'empty'
+              ? (isAr ? 'لا توجد محادثة لنسخها بعد.' : 'There is no conversation to copy yet.')
+              : result === 'export-failed'
+                ? (isAr ? 'تعذر تصدير المحادثة. تحقق من الاتصال وحاول مجددًا.' : 'Could not export the conversation. Check the connection and try again.')
+                : (isAr ? 'تعذر النسخ إلى الحافظة. تحقق من أذونات الحافظة وحاول مجددًا.' : 'Could not copy to the clipboard. Check clipboard permissions and try again.');
+            setCopyError(message);
+            onError(message);
           }
-          onClose();
         },
       },
       {
@@ -687,6 +697,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     setSelectedIdx(0);
   }, [query, activeCategory]);
 
+  useEffect(() => {
+    resultsRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIdx, filtered]);
+
   const handleExecuteSelected = useCallback(() => {
     const trimmed = query.trim();
     if (trimmed.startsWith('/')) {
@@ -714,6 +728,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setSelectedIdx(i => Math.min(i + 1, Math.max(0, filtered.length - 1)));
@@ -730,7 +745,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-16 md:pt-24 p-4"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-4 sm:pt-16 md:pt-24 p-3 sm:p-4"
       style={{ background: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(6px)' }}
       dir={dir}
       onClick={e => e.target === e.currentTarget && onClose()}
@@ -741,7 +756,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         aria-modal="true"
         aria-label={lang === 'ar' ? 'لوحة الأوامر' : 'Command palette'}
         tabIndex={-1}
-        className="w-full max-w-2xl rounded-2xl overflow-hidden flex flex-col shadow-2xl animate-scaleIn"
+        className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-5rem)] md:max-h-[calc(100dvh-7rem)] rounded-2xl overflow-hidden flex flex-col shadow-2xl animate-scaleIn"
         style={{
           background: 'var(--ac-bg-elevated)',
           border: '1px solid var(--ac-border)',
@@ -757,6 +772,11 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           </div>
           <input
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={resultsId}
+            aria-autocomplete="list"
+            aria-activedescendant={filtered[selectedIdx] ? `${resultsId}-${filtered[selectedIdx].id}` : undefined}
             aria-label={lang === 'ar' ? 'بحث في الأوامر' : 'Search commands'}
             value={query}
             onChange={e => setQuery(e.target.value)}
@@ -766,12 +786,12 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                 ? 'ابحث عن أمر أو لوحة (/doctor, /usage, /memory, /config, /agents)...'
                 : 'Type a command or panel (/doctor, /usage, /memory, /config, /agents, /copy)...'
             }
-            className="flex-1 bg-transparent text-sm outline-none font-medium placeholder:text-zinc-500"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none font-medium placeholder:text-zinc-500"
             style={{ color: 'var(--ac-text)' }}
           />
           {query ? (
-            <button onClick={() => setQuery('')} className="text-xs px-2 py-0.5 rounded text-zinc-400 hover:text-zinc-200">
-              Esc
+            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => setQuery('')} className="text-xs px-2 py-0.5 rounded text-zinc-400 hover:text-zinc-200">
+              {isAr ? 'مسح' : 'Clear'}
             </button>
           ) : (
             <Search size={16} style={{ color: 'var(--ac-text-dim)' }} />
@@ -785,6 +805,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           {(['All', 'Slash Commands', 'Navigation', 'System', 'Tools'] as const).map(cat => (
             <button
               key={cat}
+              aria-pressed={activeCategory === cat}
               onClick={() => setActiveCategory(cat)}
               className={cn(
                 'px-2.5 py-1 rounded-lg font-medium transition-all text-xs shrink-0 cursor-pointer',
@@ -806,7 +827,8 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           ))}
         </div>
 
-        <div className="max-h-80 overflow-y-auto p-1.5 space-y-0.5">
+        {copyError && <p role="alert" className="px-4 py-2 text-sm shrink-0" style={{ color: 'var(--ac-danger)' }}>{copyError}</p>}
+        <div ref={resultsRef} id={resultsId} role="listbox" aria-label={isAr ? 'الأوامر' : 'Commands'} className="min-h-0 max-h-80 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="px-4 py-8 text-center" style={{ color: 'var(--ac-text-dim)' }}>
               <p className="text-sm font-medium">{isAr ? 'لم يتم العثور على أوامر مطابقة' : 'No matching commands found'}</p>
@@ -817,6 +839,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
               return (
                 <button
                   key={cmd.id}
+                  id={`${resultsId}-${cmd.id}`}
+                  role="option"
+                  aria-selected={isSelected}
+                  tabIndex={-1}
                   onClick={() => {
                     const parts = query.trim().split(/\s+/);
                     const arg = parts.length > 1 ? parts.slice(1).join(' ') : undefined;
@@ -875,7 +901,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         </div>
 
         <div
-          className="flex items-center justify-between px-4 py-2.5 text-xs text-zinc-400 select-none"
+          className="flex flex-wrap shrink-0 gap-2 items-center justify-between px-4 py-2.5 text-xs text-zinc-400 select-none"
           style={{ borderTop: '1px solid var(--ac-border)', background: 'var(--ac-bg-surface)' }}
         >
           <div className="flex items-center gap-3">
@@ -895,7 +921,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
           <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 font-mono">
             <Sparkles size={12} className="text-[var(--ac-gold)]" />
-            <span>AlphaCode CLI Palette</span>
+            <span>Alphacode</span>
           </div>
         </div>
       </div>
