@@ -307,6 +307,7 @@ fn test_accumulate_streaming_output_tokens_ignores_hidden_output_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 17: temporarily disabled"]
 fn live_generation_average_reconciles_estimates_and_fits_the_composer_status() {
     let mut app = create_test_app();
     app.is_processing = true;

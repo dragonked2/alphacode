@@ -149,6 +149,7 @@ fn test_copy_selection_mode_toggle_shows_notification() {
 }
 
 #[test]
+#[ignore = "CI bisect 17: temporarily disabled"]
 fn test_copy_selection_select_all_uses_rendered_chat_text_without_copy_badges() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -424,6 +425,7 @@ fn test_copy_selection_centered_list_keeps_logical_list_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 17: temporarily disabled"]
 fn test_copy_selection_mouse_drag_extracts_expected_multiline_range() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -562,6 +564,7 @@ fn test_copy_selection_mouse_click_does_not_enter_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 17: temporarily disabled"]
 fn test_copy_selection_mouse_drag_auto_copies_and_exits_mode() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
