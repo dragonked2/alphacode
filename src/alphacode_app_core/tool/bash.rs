@@ -1261,8 +1261,7 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
 }
 
 #[cfg(test)]
-#[path = "bash/utf8_truncation_tests.rs"]
-mod utf8_truncation_tests;
+#[path = "bash/utf8_truncation_tests.rs"]`nmod utf8_truncation_tests;
 
 pub struct BashTool;
 
