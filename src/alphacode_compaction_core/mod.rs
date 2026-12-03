@@ -425,7 +425,7 @@ impl TopicDetector {
             return 0;
         }
         let recent = &self.recent_hashes[self.recent_hashes.len().saturating_sub(3)..];
-        recent.iter().sum::<u64>() / recent.len() as u64
+        (recent.iter().copied().map(u128::from).sum::<u128>() / recent.len() as u128) as u64
     }
 
     fn average_older_hash(&self) -> u64 {
@@ -436,7 +436,7 @@ impl TopicDetector {
         if older.is_empty() {
             return 0;
         }
-        older.iter().sum::<u64>() / older.len() as u64
+        (older.iter().copied().map(u128::from).sum::<u128>() / older.len() as u128) as u64
     }
 }
 
