@@ -310,7 +310,8 @@ fn eval_compaction_hard_topic_change_is_detected() {
 
 #[test]
 fn eval_suite_summary_deterministic_scenarios() {
-    let scenarios: &[(&str, fn() -> bool)] = &[
+    type DeterministicScenario = (&'static str, fn() -> bool);
+    let scenarios: &[DeterministicScenario] = &[
         (
             "plan.valid_dag_schedules_in_dependency_order",
             scenario_valid_dag_schedules_in_dependency_order,

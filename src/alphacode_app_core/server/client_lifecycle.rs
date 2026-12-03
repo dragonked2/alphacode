@@ -169,26 +169,19 @@ async fn send_client_event_blocking(
     }
 }
 
-/// Try to flush one coalesced delta buffer into the writer queue. Returns
-/// `false` only when the queue is closed (the writer task is gone).
+/// Try to flush the contiguous pending delta. A full queue retains it for
+/// coalescing; a closed queue disconnects the pump.
 fn try_flush_pending_delta(
     event_tx: &mpsc::Sender<ServerEvent>,
-    pending: &mut String,
-    mut wrap: impl FnMut(String) -> ServerEvent,
+    pending: &mut Option<ServerEvent>,
 ) -> bool {
-    if pending.is_empty() {
+    let Some(event) = pending.take() else {
         return true;
-    }
-    match event_tx.try_send(wrap(std::mem::take(pending))) {
+    };
+    match event_tx.try_send(event) {
         Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(returned)) => {
-            // Still full: keep the text coalesced for the next attempt.
-            match returned {
-                ServerEvent::TextDelta { text } | ServerEvent::ReasoningDelta { text } => {
-                    *pending = text;
-                }
-                _ => {}
-            }
+        Err(mpsc::error::TrySendError::Full(event)) => {
+            *pending = Some(event);
             true
         }
         Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -197,7 +190,9 @@ fn try_flush_pending_delta(
 
 /// Pump task between the unbounded producer inbox and the bounded writer
 /// queue; implements the policy documented at
-/// [`CLIENT_EVENT_QUEUE_CAPACITY`].
+/// [`CLIENT_EVENT_QUEUE_CAPACITY`]. Only adjacent deltas of the same kind
+/// coalesce: a reasoning/text transition or significant event is an ordering
+/// boundary, so later activity can never overtake buffered output.
 fn spawn_client_event_pump(
     mut inbox_rx: mpsc::UnboundedReceiver<ServerEvent>,
     event_tx: mpsc::Sender<ServerEvent>,
@@ -205,72 +200,133 @@ fn spawn_client_event_pump(
     blocked_timeout: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut pending_text = String::new();
-        let mut pending_reasoning = String::new();
+        let mut pending: Option<ServerEvent> = None;
         let mut dropped: u64 = 0;
-        while let Some(event) = inbox_rx.recv().await {
-            // Coalesce token deltas into the pending buffers first; they
-            // are flushed below, in order, ahead of any other event.
-            let event = match event {
-                ServerEvent::TextDelta { text } => {
-                    pending_text.push_str(&text);
-                    None
+        loop {
+            let event = if pending.is_some() {
+                // A pending tail must wake when the writer recovers even if
+                // the producer sends nothing else. Waiting only on inbox_rx
+                // strands the final delta until the next provider event.
+                tokio::select! {
+                    permit = event_tx.reserve() => {
+                        match permit {
+                            Ok(permit) => permit.send(pending.take().expect("pending delta")),
+                            Err(_) => break,
+                        }
+                        continue;
+                    }
+                    event = inbox_rx.recv() => event,
                 }
-                ServerEvent::ReasoningDelta { text } => {
-                    pending_reasoning.push_str(&text);
-                    None
-                }
-                other => Some(other),
+            } else {
+                inbox_rx.recv().await
             };
-            // W-05 residual: coalescing must not trade the bounded queue
-            // for an unbounded buffer. A delta buffer past its cap means
-            // the writer is not keeping up: deliver the accumulated
-            // chunk with the same bounded wait a non-droppable event
-            // gets, and disconnect the stream if the queue stays full.
-            if pending_text.len() > MAX_COALESCED_DELTA_BYTES
-                && !send_client_event_blocking(
-                    &event_tx,
-                    ServerEvent::TextDelta {
-                        text: std::mem::take(&mut pending_text),
-                    },
-                    &client_connection_id,
-                    blocked_timeout,
-                )
-                .await
-            {
-                break;
-            }
-            if pending_reasoning.len() > MAX_COALESCED_DELTA_BYTES
-                && !send_client_event_blocking(
-                    &event_tx,
-                    ServerEvent::ReasoningDelta {
-                        text: std::mem::take(&mut pending_reasoning),
-                    },
-                    &client_connection_id,
-                    blocked_timeout,
-                )
-                .await
-            {
-                break;
-            }
-            if !try_flush_pending_delta(&event_tx, &mut pending_text, |text| {
-                ServerEvent::TextDelta { text }
-            }) {
-                break;
-            }
-            if !try_flush_pending_delta(&event_tx, &mut pending_reasoning, |text| {
-                ServerEvent::ReasoningDelta { text }
-            }) {
-                break;
-            }
             let Some(event) = event else {
-                continue;
+                // Producer shutdown is not permission to discard the tail.
+                // Give the live writer the same bounded recovery window as
+                // every other non-droppable event before disconnecting.
+                if let Some(tail) = pending.take() {
+                    let _ = send_client_event_blocking(
+                        &event_tx,
+                        tail,
+                        &client_connection_id,
+                        blocked_timeout,
+                    )
+                    .await;
+                }
+                break;
             };
-            match event_tx.try_send(event) {
-                Ok(()) => {}
+
+            if matches!(
+                event,
+                ServerEvent::TextDelta { .. } | ServerEvent::ReasoningDelta { .. }
+            ) {
+                let same_kind = matches!(
+                    (&pending, &event),
+                    (
+                        Some(ServerEvent::TextDelta { .. }),
+                        ServerEvent::TextDelta { .. }
+                    ) | (
+                        Some(ServerEvent::ReasoningDelta { .. }),
+                        ServerEvent::ReasoningDelta { .. }
+                    )
+                );
+                if same_kind {
+                    match (&mut pending, event) {
+                        (
+                            Some(ServerEvent::TextDelta { text: buffered }),
+                            ServerEvent::TextDelta { text },
+                        )
+                        | (
+                            Some(ServerEvent::ReasoningDelta { text: buffered }),
+                            ServerEvent::ReasoningDelta { text },
+                        ) => {
+                            buffered.push_str(&text);
+                        }
+                        _ => unreachable!("same-kind delta"),
+                    }
+                } else {
+                    if let Some(previous) = pending.take()
+                        && !send_client_event_blocking(
+                            &event_tx,
+                            previous,
+                            &client_connection_id,
+                            blocked_timeout,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                    pending = Some(event);
+                }
+                let pending_bytes = match &pending {
+                    Some(
+                        ServerEvent::TextDelta { text } | ServerEvent::ReasoningDelta { text },
+                    ) => text.len(),
+                    _ => 0,
+                };
+                if pending_bytes > MAX_COALESCED_DELTA_BYTES {
+                    if !send_client_event_blocking(
+                        &event_tx,
+                        pending.take().expect("over-cap delta"),
+                        &client_connection_id,
+                        blocked_timeout,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                } else if !try_flush_pending_delta(&event_tx, &mut pending) {
+                    break;
+                }
+                continue;
+            }
+
+            if !try_flush_pending_delta(&event_tx, &mut pending) {
+                break;
+            }
+            let droppable = is_droppable_client_event(&event);
+            if !droppable
+                && let Some(previous) = pending.take()
+                && !send_client_event_blocking(
+                    &event_tx,
+                    previous,
+                    &client_connection_id,
+                    blocked_timeout,
+                )
+                .await
+            {
+                break;
+            }
+            // A supersedable event behind pending output is dropped rather
+            // than allowed to overtake that output if a slot opens mid-step.
+            let sent = if pending.is_some() {
                 Err(mpsc::error::TrySendError::Full(event))
-                    if is_droppable_client_event(&event) =>
-                {
+            } else {
+                event_tx.try_send(event)
+            };
+            match sent {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) if droppable => {
                     dropped += 1;
                     if dropped % 100 == 1 {
                         crate::logging::warn(&format!(
@@ -280,36 +336,6 @@ fn spawn_client_event_pump(
                     }
                 }
                 Err(mpsc::error::TrySendError::Full(event)) => {
-                    // Non-droppable: coalesced deltas are delivered first
-                    // (order), then the event itself, each with the
-                    // bounded wait. A queue that stays full disconnects
-                    // the client's event stream.
-                    if !pending_text.is_empty()
-                        && !send_client_event_blocking(
-                            &event_tx,
-                            ServerEvent::TextDelta {
-                                text: std::mem::take(&mut pending_text),
-                            },
-                            &client_connection_id,
-                            blocked_timeout,
-                        )
-                        .await
-                    {
-                        break;
-                    }
-                    if !pending_reasoning.is_empty()
-                        && !send_client_event_blocking(
-                            &event_tx,
-                            ServerEvent::ReasoningDelta {
-                                text: std::mem::take(&mut pending_reasoning),
-                            },
-                            &client_connection_id,
-                            blocked_timeout,
-                        )
-                        .await
-                    {
-                        break;
-                    }
                     if !send_client_event_blocking(
                         &event_tx,
                         event,
@@ -324,14 +350,6 @@ fn spawn_client_event_pump(
                 Err(mpsc::error::TrySendError::Closed(_)) => break,
             }
         }
-        // Best effort: producers are gone, but coalesced text should still
-        // reach a live writer if there is room for it.
-        let _ = try_flush_pending_delta(&event_tx, &mut pending_text, |text| {
-            ServerEvent::TextDelta { text }
-        });
-        let _ = try_flush_pending_delta(&event_tx, &mut pending_reasoning, |text| {
-            ServerEvent::ReasoningDelta { text }
-        });
     })
 }
 

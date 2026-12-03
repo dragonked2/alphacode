@@ -1795,7 +1795,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "CI bisect 6: temporarily disabled"]
     fn workspace_header_reserves_the_pinned_banner_on_tall_terminals() {
         // At or above the banner threshold the band is the identity strip
         // plus the full wordmark (block art + separator row at these

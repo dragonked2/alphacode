@@ -1309,7 +1309,6 @@ fn test_copy_selection_drag_below_last_line_fully_selects_last_line() {
 }
 
 #[test]
-#[ignore = "CI bisect 12: temporarily disabled"]
 fn test_alt_a_copies_chat_viewport_with_context_when_input_empty() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1345,7 +1344,6 @@ fn test_alt_a_copies_chat_viewport_with_context_when_input_empty() {
 }
 
 #[test]
-#[ignore = "CI bisect 12: temporarily disabled"]
 fn test_changelog_overlay_supports_drag_select_and_copy() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1387,7 +1385,6 @@ fn test_changelog_overlay_supports_drag_select_and_copy() {
 }
 
 #[test]
-#[ignore = "CI bisect 12: temporarily disabled"]
 fn test_changelog_overlay_mouse_drag_release_copies_text() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();

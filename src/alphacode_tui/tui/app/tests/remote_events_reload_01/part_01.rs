@@ -1,5 +1,4 @@
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_local_bus_dictation_completion_ignores_other_session() {
     let mut app = create_test_app();
     let session_id = app.session.id.clone();
@@ -25,7 +24,6 @@ fn test_local_bus_dictation_completion_ignores_other_session() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_remote_bus_dictation_completion_ignores_other_session() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -52,7 +50,6 @@ fn test_remote_bus_dictation_completion_ignores_other_session() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_transcript_send_prefixes_user_message() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -85,7 +82,6 @@ fn test_handle_server_event_transcript_send_prefixes_user_message() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_session_close_requested_quits_client() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -112,7 +108,6 @@ fn test_handle_server_event_session_close_requested_quits_client() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_session_renamed_updates_remote_title() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -145,7 +140,6 @@ fn test_handle_server_event_session_renamed_updates_remote_title() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_history_clears_connection_type_on_session_change_when_missing() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -199,7 +193,6 @@ fn test_handle_server_event_history_clears_connection_type_on_session_change_whe
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_history_preserves_connection_type_for_same_session_when_missing() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -253,7 +246,6 @@ fn test_handle_server_event_history_preserves_connection_type_for_same_session_w
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_history_session_change_clears_streaming_preview_diagram() {
     // Regression pin: a mermaid preview registered mid-stream (via
     // set_streaming_preview_diagram from the streaming markdown render) must
@@ -344,7 +336,6 @@ fn test_handle_server_event_history_session_change_clears_streaming_preview_diag
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_history_same_session_rewind_reapply_clears_streaming_preview_diagram() {
     // Regression pin: a remote /rewind (or /rewind undo) triggers a History
     // redelivery for the SAME session id, so the session_changed branch of the
@@ -458,7 +449,6 @@ fn test_handle_server_event_history_same_session_rewind_reapply_clears_streaming
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_history_same_session_midstream_duplicate_is_dropped_and_keeps_preview() {
     // Multi-client rewind fan-out pin (server side has NO fan-out: a /rewind
     // History redelivery is written only to the rewinding connection's socket,
@@ -638,7 +628,6 @@ fn test_handle_server_event_history_same_session_midstream_duplicate_is_dropped_
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_history_same_session_rewind_then_late_done_does_not_resurrect_content()
 {
     // Regression pin for the Done-vs-History writer ordering race: a remote
@@ -763,7 +752,6 @@ fn test_handle_server_event_history_same_session_rewind_then_late_done_does_not_
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_history_session_change_clears_pending_interleaves() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -823,7 +811,6 @@ fn test_handle_server_event_history_session_change_clears_pending_interleaves() 
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_post_connect_marker_without_reload_context_does_not_queue_selfdev_continuation() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
@@ -883,7 +870,6 @@ fn test_handle_post_connect_marker_without_reload_context_does_not_queue_selfdev
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_post_connect_defers_reload_followup_to_server_history_payload() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
@@ -940,7 +926,6 @@ fn test_handle_post_connect_defers_reload_followup_to_server_history_payload() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_post_connect_clears_deferred_dispatch_before_reload_followup() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
@@ -1006,7 +991,6 @@ fn test_handle_post_connect_clears_deferred_dispatch_before_reload_followup() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_post_connect_requests_client_reload_after_server_reload_even_without_newer_binary() {
     use std::time::{Duration, SystemTime};
 
@@ -1056,7 +1040,6 @@ fn test_handle_post_connect_requests_client_reload_after_server_reload_even_with
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_token_usage_uses_per_call_deltas() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1100,7 +1083,6 @@ fn test_handle_server_event_token_usage_uses_per_call_deltas() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_tool_exec_pauses_tps_but_collects_final_tool_usage() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1159,7 +1141,6 @@ fn test_handle_server_event_tool_exec_pauses_tps_but_collects_final_tool_usage()
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_kv_cache_request_resets_tps_output_watermark_for_next_api_call() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1222,7 +1203,6 @@ fn test_handle_server_event_kv_cache_request_resets_tps_output_watermark_for_nex
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_message_end_marks_stream_as_finalizing_without_stall_mode() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1243,7 +1223,6 @@ fn test_handle_server_event_message_end_marks_stream_as_finalizing_without_stall
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_remote_done_waits_for_paced_backlog_and_one_live_frame() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1300,7 +1279,6 @@ fn test_remote_done_waits_for_paced_backlog_and_one_live_frame() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_tps_connection_phase_streaming_starts_collection_only_for_streaming() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1330,7 +1308,6 @@ fn test_handle_server_event_tps_connection_phase_streaming_starts_collection_onl
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_connection_phase_elapsed_resets_per_attempt_not_per_turn() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1389,7 +1366,6 @@ fn test_connection_phase_elapsed_resets_per_attempt_not_per_turn() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_tps_message_end_counts_late_usage_without_timer_running() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1427,7 +1403,6 @@ fn test_handle_server_event_tps_message_end_counts_late_usage_without_timer_runn
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_tps_redundant_late_usage_after_message_end_does_not_double_count() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1477,7 +1452,6 @@ fn test_handle_server_event_tps_redundant_late_usage_after_message_end_does_not_
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_interrupted_clears_stream_state_and_sets_idle() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1529,7 +1503,6 @@ fn test_handle_server_event_interrupted_clears_stream_state_and_sets_idle() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_remote_interrupted_defers_queued_followup_dispatch_by_one_cycle() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1561,7 +1534,6 @@ fn test_remote_interrupted_defers_queued_followup_dispatch_by_one_cycle() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_remote_interrupted_recovers_pending_interleaves_in_order() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1617,7 +1589,6 @@ fn test_remote_interrupted_recovers_pending_interleaves_in_order() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_remote_done_recovers_stranded_soft_interrupt_as_queued_followup() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1661,7 +1632,6 @@ fn test_remote_done_recovers_stranded_soft_interrupt_as_queued_followup() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_remote_done_auto_pokes_again_when_todos_remain() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -1703,7 +1673,6 @@ fn test_remote_done_auto_pokes_again_when_todos_remain() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_side_pane_images_populates_pane_live() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1741,7 +1710,6 @@ fn test_handle_server_event_side_pane_images_populates_pane_live() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_native_generated_image_renders_inline_without_opening_side_panel() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1804,7 +1772,6 @@ fn test_native_generated_image_renders_inline_without_opening_side_panel() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_side_pane_images_ignores_inactive_session() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1835,7 +1802,6 @@ fn test_handle_server_event_side_pane_images_ignores_inactive_session() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_mcp_status_updates_tools_without_status_notice() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1854,7 +1820,6 @@ fn test_handle_server_event_mcp_status_updates_tools_without_status_notice() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_reasoning_delta_shows_thinking_status() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1887,7 +1852,6 @@ fn test_handle_server_event_reasoning_delta_shows_thinking_status() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_handle_server_event_reasoning_delta_keeps_tool_status() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1909,7 +1873,6 @@ fn test_handle_server_event_reasoning_delta_keeps_tool_status() {
 }
 
 #[test]
-#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_pending_startup_notice_survives_history_bootstrap_for_fresh_session() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();

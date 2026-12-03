@@ -1,7 +1,6 @@
 use super::*;
 
 #[test]
-#[ignore = "CI bisect 6: temporarily disabled"]
 fn empty_chat_renders_the_setup_guide_without_generic_starters() {
     let _lock = viewport_snapshot_test_lock();
     for (width, height) in [(64, 18), (80, 32), (120, 32)] {
@@ -45,7 +44,6 @@ fn empty_chat_renders_the_setup_guide_without_generic_starters() {
 }
 
 #[test]
-#[ignore = "CI bisect 5: temporarily disabled"]
 fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
     let _lock = viewport_snapshot_test_lock();
     for (count, session_name, expected_identity) in [
@@ -120,7 +118,6 @@ fn workspace_identity_stays_visible_when_the_transcript_scrolls() {
 }
 
 #[test]
-#[ignore = "CI bisect 4: temporarily disabled"]
 fn user_prompt_rows_have_no_stray_bar_on_the_right_edge() {
     let _lock = viewport_snapshot_test_lock();
     crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
@@ -167,7 +164,6 @@ fn user_prompt_rows_have_no_stray_bar_on_the_right_edge() {
 }
 
 #[test]
-#[ignore = "CI bisect 13: temporarily disabled"]
 fn paused_workspace_header_has_a_precise_latest_reply_control() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {
@@ -209,7 +205,6 @@ fn paused_workspace_header_has_a_precise_latest_reply_control() {
 }
 
 #[test]
-#[ignore = "CI bisect 13: temporarily disabled"]
 fn compact_header_shows_the_provider_when_the_short_model_leaves_room() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {
@@ -226,7 +221,6 @@ fn compact_header_shows_the_provider_when_the_short_model_leaves_room() {
 }
 
 #[test]
-#[ignore = "CI bisect 13: temporarily disabled"]
 fn short_workspace_keeps_notice_and_pending_prompt_visible() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {
@@ -258,7 +252,6 @@ fn short_workspace_keeps_notice_and_pending_prompt_visible() {
 }
 
 #[test]
-#[ignore = "CI bisect 13: temporarily disabled"]
 fn scrollback_explains_how_to_return_to_the_live_tail() {
     let _lock = viewport_snapshot_test_lock();
     let mut state = TestState {
