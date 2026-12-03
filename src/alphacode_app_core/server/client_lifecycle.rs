@@ -3637,6 +3637,17 @@ mod tests {
         (tx, rx)
     }
 
+    /// Receive with a hard timeout: a pump regression must fail this
+    /// test in seconds, never hang the suite until a job-level timeout.
+    async fn recv_writer_event(
+        writer_rx: &mut tokio::sync::mpsc::Receiver<ServerEvent>,
+    ) -> ServerEvent {
+        tokio::time::timeout(Duration::from_secs(5), writer_rx.recv())
+            .await
+            .expect("writer event must arrive within 5s")
+            .expect("writer channel must stay open while the pump is alive")
+    }
+
     #[tokio::test]
     async fn pump_coalesces_deltas_behind_a_full_queue_without_losing_text() {
         let (inbox_tx, inbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
@@ -3652,14 +3663,17 @@ mod tests {
         // Give the pump time to consume both deltas into its coalescing
         // buffer (the writer queue is full, so they cannot flush yet).
         tokio::time::sleep(Duration::from_millis(200)).await;
-        // Free the single writer slot: the coalesced buffer must arrive
-        // as ONE delta, in order, with nothing lost.
-        match writer_rx.recv().await {
-            Some(ServerEvent::Ack { id: 0 }) => {}
+        // Free the single writer slot. The pump is inbox-driven: it
+        // retries the flush when the next event arrives, so send one
+        // more delta as the trigger. The whole buffer must then arrive
+        // as ONE coalesced delta, in order, with nothing lost.
+        match recv_writer_event(&mut writer_rx).await {
+            ServerEvent::Ack { id: 0 } => {}
             other => panic!("expected the filler Ack, got {other:?}"),
         }
-        match writer_rx.recv().await {
-            Some(ServerEvent::TextDelta { text }) => assert_eq!(text, "ab"),
+        inbox_tx.send(text_delta("c")).expect("inbox open");
+        match recv_writer_event(&mut writer_rx).await {
+            ServerEvent::TextDelta { text } => assert_eq!(text, "abc"),
             other => panic!("expected one coalesced TextDelta, got {other:?}"),
         }
         drop(inbox_tx);
@@ -3689,12 +3703,14 @@ mod tests {
             !pump.is_finished(),
             "pump must wait, not disconnect, while under the coalescing cap"
         );
-        match writer_rx.recv().await {
-            Some(ServerEvent::Ack { id: 0 }) => {}
+        match recv_writer_event(&mut writer_rx).await {
+            ServerEvent::Ack { id: 0 } => {}
             other => panic!("expected the filler Ack, got {other:?}"),
         }
-        match writer_rx.recv().await {
-            Some(ServerEvent::TextDelta { text }) => assert_eq!(text, "xy"),
+        // As above: one more delta triggers the flush of the held text.
+        inbox_tx.send(text_delta("z")).expect("inbox open");
+        match recv_writer_event(&mut writer_rx).await {
+            ServerEvent::TextDelta { text } => assert_eq!(text, "xyz"),
             other => panic!("expected the held coalesced TextDelta, got {other:?}"),
         }
         drop(inbox_tx);
