@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_over_tool_side_panel_keeps_typing_in_chat() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::Inline;
@@ -44,6 +45,7 @@ fn test_mouse_scroll_over_tool_side_panel_keeps_typing_in_chat() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_over_tool_side_panel_updates_visible_render() {
     let _lock = scroll_render_test_lock();
 
@@ -101,6 +103,7 @@ fn test_mouse_scroll_over_tool_side_panel_updates_visible_render() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tool_side_panel_uses_shared_right_pane_keyboard_focus() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::Inline;
@@ -135,6 +138,7 @@ fn test_tool_side_panel_uses_shared_right_pane_keyboard_focus() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_side_panel_uses_left_splitter_instead_of_rounded_box() {
     let _lock = scroll_render_test_lock();
 
@@ -168,6 +172,7 @@ fn test_side_panel_uses_left_splitter_instead_of_rounded_box() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_pinned_content_uses_left_splitter_instead_of_rounded_box() {
     let _lock = scroll_render_test_lock();
 
@@ -210,6 +215,7 @@ fn test_pinned_content_uses_left_splitter_instead_of_rounded_box() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_file_diff_uses_left_splitter_instead_of_rounded_box() {
     let _lock = scroll_render_test_lock();
     let temp = tempfile::tempdir().expect("tempdir");

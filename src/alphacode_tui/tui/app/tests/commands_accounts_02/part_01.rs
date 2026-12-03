@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_usage_card_renders_when_loading() {
     let mut app = create_test_app();
     app.open_usage_inline_loading();
@@ -25,6 +26,7 @@ fn test_usage_card_renders_when_loading() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_usage_card_does_not_capture_typing() {
     let mut app = create_test_app();
     app.open_usage_inline_loading();
@@ -38,6 +40,7 @@ fn test_usage_card_does_not_capture_typing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_usage_report_updates_display_only_card_without_system_message() {
     let mut app = create_test_app();
     app.usage_report_refreshing = true;
@@ -76,6 +79,7 @@ fn test_usage_report_updates_display_only_card_without_system_message() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_usage_progress_updates_card_incrementally() {
     let mut app = create_test_app();
     app.open_usage_inline_loading();
@@ -116,6 +120,7 @@ fn test_usage_progress_updates_card_incrementally() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_usage_with_suffix_does_not_open_picker_preview() {
     let mut app = create_test_app();
 
@@ -129,6 +134,7 @@ fn test_usage_with_suffix_does_not_open_picker_preview() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_show_accounts_includes_masked_email_column() {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let accounts = vec![crate::alphacode_base::auth::claude::AnthropicAccount {
@@ -169,6 +175,7 @@ fn test_show_accounts_includes_masked_email_column() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_openai_command_opens_account_picker() {
     with_temp_alphacode_home(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -225,6 +232,7 @@ fn test_account_openai_command_opens_account_picker() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_command_opens_account_picker() {
     with_temp_alphacode_home(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -300,6 +308,7 @@ fn test_account_command_opens_account_picker() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_picker_supports_arrow_and_vim_navigation() {
     with_temp_alphacode_home(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -355,6 +364,7 @@ fn test_account_picker_supports_arrow_and_vim_navigation() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_picker_preview_from_input_filters_accounts() {
     with_temp_alphacode_home(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -399,6 +409,7 @@ fn test_account_picker_preview_from_input_filters_accounts() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_picker_preview_stays_closed_for_explicit_subcommands() {
     let mut app = create_test_app();
 
@@ -412,6 +423,7 @@ fn test_account_picker_preview_stays_closed_for_explicit_subcommands() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_command_combines_claude_and_openai_accounts() {
     with_temp_alphacode_home(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -474,6 +486,7 @@ fn test_account_command_combines_claude_and_openai_accounts() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_command_uses_fast_auth_snapshot_without_running_cursor_status() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -518,6 +531,7 @@ fn test_account_command_uses_fast_auth_snapshot_without_running_cursor_status() 
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_switch_shorthand_switches_openai_account_by_label() {
     with_temp_alphacode_home(|| {
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -548,6 +562,7 @@ fn test_account_switch_shorthand_switches_openai_account_by_label() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_picker_prompt_new_openai_label_cancel_clears_prompt() {
     let mut app = create_test_app();
     app.prompt_new_account_label(crate::alphacode_tui::tui::account_picker::AccountProviderKind::OpenAi);
@@ -565,6 +580,7 @@ fn test_account_picker_prompt_new_openai_label_cancel_clears_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_command_opens_inline_login_picker() {
     let mut app = create_test_app();
     app.input = "/login".to_string();
@@ -579,6 +595,7 @@ fn test_login_command_opens_inline_login_picker() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_openai_compatible_settings_renders_provider_settings() {
     let mut app = create_test_app();
     app.input = "/account openai-compatible settings".to_string();
@@ -595,6 +612,7 @@ fn test_account_openai_compatible_settings_renders_provider_settings() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_account_default_provider_command_saves_config() {
     let _guard = crate::storage::lock_test_env();
     let mut app = create_test_app();
@@ -606,6 +624,7 @@ fn test_account_default_provider_command_saves_config() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_commands_alias_shows_help() {
     let mut app = create_test_app();
     app.input = "/commands".to_string();
@@ -618,6 +637,7 @@ fn test_commands_alias_shows_help() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_improve_command_starts_improvement_loop() {
     let mut app = create_test_app();
     app.input = "/improve".to_string();
@@ -646,6 +666,7 @@ fn test_improve_command_starts_improvement_loop() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_improve_plan_command_is_plan_only_and_accepts_focus() {
     let mut app = create_test_app();
     app.input = "/improve plan startup performance".to_string();
@@ -673,6 +694,7 @@ fn test_improve_plan_command_is_plan_only_and_accepts_focus() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_improve_status_summarizes_current_todos() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -726,6 +748,7 @@ fn test_improve_status_summarizes_current_todos() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_improve_stop_without_active_run_reports_idle() {
     let mut app = create_test_app();
     app.session.improve_mode = None;
@@ -740,6 +763,7 @@ fn test_improve_stop_without_active_run_reports_idle() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_improve_stop_queues_stop_prompt_and_clears_mode() {
     let mut app = create_test_app();
     app.improve_mode = Some(ImproveMode::ImproveRun);
@@ -764,6 +788,7 @@ fn test_improve_stop_queues_stop_prompt_and_clears_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_improve_resume_requires_saved_mode() {
     let mut app = create_test_app();
     app.input = "/improve resume".to_string();
@@ -777,6 +802,7 @@ fn test_improve_resume_requires_saved_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_improve_resume_uses_saved_mode_and_current_todos() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();

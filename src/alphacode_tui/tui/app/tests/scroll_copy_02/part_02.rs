@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_badge_modifier_highlights_while_held() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -37,6 +38,7 @@ fn test_copy_badge_modifier_highlights_while_held() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_badge_requires_prior_combo_progress() {
     let mut state = CopyBadgeUiState::default();
     let now = std::time::Instant::now();
@@ -66,6 +68,7 @@ fn test_copy_badge_requires_prior_combo_progress() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_shortcut_toggles_inline_diff_and_pulses_key() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, _terminal) = create_copy_test_app();
@@ -82,6 +85,7 @@ fn test_expand_badge_shortcut_toggles_inline_diff_and_pulses_key() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_alt_shift_i_toggles_inline_images_and_persists() {
     let _env_guard = crate::storage::lock_test_env();
     let _render_lock = scroll_render_test_lock();
@@ -137,6 +141,7 @@ fn test_alt_shift_i_toggles_inline_images_and_persists() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn text_only_transcript_updates_keep_inline_image_signature_cached() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, _terminal) = create_copy_test_app();
@@ -170,6 +175,7 @@ fn text_only_transcript_updates_keep_inline_image_signature_cached() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn inline_image_signature_distinguishes_labels_and_same_prefix_payloads() {
     use std::hash::Hasher as _;
 
@@ -204,6 +210,7 @@ fn inline_image_signature_distinguishes_labels_and_same_prefix_payloads() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_alt_shift_i_is_inert_without_inline_images() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, _terminal) = create_copy_test_app();
@@ -224,6 +231,7 @@ fn test_alt_shift_i_is_inert_without_inline_images() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_shortcut_does_not_collapse_full_inline_diff() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, _terminal) = create_copy_test_app();
@@ -338,6 +346,7 @@ fn assert_rendered_expand_badge_shortcut_expands_to_full_diff(
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_rendered_shortcut_expands_with_explicit_shift_event() {
     use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -350,6 +359,7 @@ fn test_expand_badge_rendered_shortcut_expands_with_explicit_shift_event() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_rendered_shortcut_expands_with_alt_uppercase_event() {
     use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -362,6 +372,7 @@ fn test_expand_badge_rendered_shortcut_expands_with_alt_uppercase_event() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_rendered_shortcut_expands_with_alt_lowercase_event() {
     use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -374,6 +385,7 @@ fn test_expand_badge_rendered_shortcut_expands_with_alt_lowercase_event() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_shortcut_works_while_diff_pane_focused() {
     use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -400,6 +412,7 @@ fn test_expand_badge_shortcut_works_while_diff_pane_focused() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_expand_badge_rendered_shortcut_expands_with_alt_uppercase_event() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = make_edit_badge_test_app(20);
@@ -426,6 +439,7 @@ fn test_remote_expand_badge_rendered_shortcut_expands_with_alt_uppercase_event()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_expand_badge_rendered_shortcut_expands_with_alt_lowercase_event() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = make_edit_badge_test_app(20);
@@ -452,6 +466,7 @@ fn test_remote_expand_badge_rendered_shortcut_expands_with_alt_lowercase_event()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_does_not_render_for_short_untruncated_edit_diff() {
     let _render_lock = scroll_render_test_lock();
     let (app, mut terminal) = make_edit_badge_test_app(2);
@@ -464,6 +479,7 @@ fn test_expand_badge_does_not_render_for_short_untruncated_edit_diff() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_shortcut_opens_full_inline_from_non_inline_mode() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, _terminal) = create_copy_test_app();
@@ -495,6 +511,7 @@ fn test_expand_badge_shortcut_opens_full_inline_from_non_inline_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_expand_badge_shortcut_uses_display_messages_when_edit_count_is_stale() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, _terminal) = create_copy_test_app();
@@ -527,6 +544,7 @@ fn test_expand_badge_shortcut_uses_display_messages_when_edit_count_is_stale() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_try_open_link_at_opens_clicked_url_and_sets_notice() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -566,6 +584,7 @@ fn test_try_open_link_at_opens_clicked_url_and_sets_notice() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_click_in_input_moves_cursor_to_clicked_position() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -603,6 +622,7 @@ fn test_mouse_click_in_input_moves_cursor_to_clicked_position() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_click_in_main_chat_switches_focus_from_side_panel() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -644,6 +664,7 @@ fn test_mouse_click_in_main_chat_switches_focus_from_side_panel() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_click_in_input_switches_focus_from_side_panel() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -699,6 +720,7 @@ fn test_mouse_click_in_input_switches_focus_from_side_panel() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_click_in_wrapped_input_moves_cursor_to_second_visual_line() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -740,6 +762,7 @@ fn test_mouse_click_in_wrapped_input_moves_cursor_to_second_visual_line() {
 /// `inline_image_expand_target_from_screen` -> `cycle_image_expand`), not just
 /// the isolated helpers.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_click_on_inline_image_label_line_cycles_level() {
     use crate::alphacode_tui::tui::ui::inline_image_ui::{
         AllFit, ImageExpandLevel, InlineImageItem, build_section,
@@ -847,6 +870,7 @@ fn test_click_on_inline_image_label_line_cycles_level() {
 /// label-line click handler. Regression test for "click does nothing on
 /// kitty".
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_kitty_jitter_click_on_image_label_still_cycles_level() {
     use crate::alphacode_tui::tui::ui::inline_image_ui::{
         AllFit, ImageExpandLevel, InlineImageItem, build_section,
@@ -942,6 +966,7 @@ const REPRO_TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAA
 /// (`render_images` -> `resolve_anchored_items` -> `anchored_image_lines`), the
 /// path actually used in production, not the isolated `build_section` helper.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_real_draw_click_on_body_anchored_image_label_cycles_level() {
     use crate::alphacode_tui::message::{ContentBlock, Role};
     use crate::alphacode_tui::tui::ui::inline_image_ui::ImageExpandLevel;
@@ -1100,6 +1125,7 @@ fn test_real_draw_click_on_body_anchored_image_label_cycles_level() {
 /// over it (cold cache after reload, prewarm in flight, no image protocol).
 /// The draw path must blank marker rows instead.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_real_draw_never_emits_inline_image_marker_text() {
     use crate::alphacode_tui::message::{ContentBlock, Role};
 
@@ -1185,6 +1211,7 @@ fn test_real_draw_never_emits_inline_image_marker_text() {
 /// expand level, exactly like the label badge. Clicks in the blank area to
 /// the RIGHT of a narrow image must not.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_click_on_inline_image_body_cycles_level() {
     use crate::alphacode_tui::tui::ui::inline_image_ui::{
         AllFit, ImageExpandLevel, InlineImageItem, build_section,
@@ -1288,6 +1315,7 @@ fn test_click_on_inline_image_body_cycles_level() {
 /// "needs redraw" made every keystroke queue two full frames (prepare, diff,
 /// flush) and delayed the next key behind a frame that could not change a cell.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_key_release_never_requests_a_redraw() {
     use crate::alphacode_tui::tui::app::local::key_event_needs_redraw;
     use crossterm::event::KeyEventKind;

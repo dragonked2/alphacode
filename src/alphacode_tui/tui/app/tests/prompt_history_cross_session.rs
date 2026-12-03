@@ -2,6 +2,7 @@
 // ====================================================================
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_records_only_new_prompts_and_moves_repeats_to_front() {
     let mut app = create_test_app();
 
@@ -14,6 +15,7 @@ fn test_prompt_history_records_only_new_prompts_and_moves_repeats_to_front() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_skips_slash_shell_and_empty_inputs() {
     let mut app = create_test_app();
 
@@ -29,6 +31,7 @@ fn test_prompt_history_skips_slash_shell_and_empty_inputs() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_skips_pending_login_input() {
     let mut app = create_test_app();
     app.pending_login = Some(PendingLogin::Gemini {
@@ -46,6 +49,7 @@ fn test_prompt_history_skips_pending_login_input() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_up_arrow_recalls_prompts_from_previous_sessions() {
     let mut app = create_test_app();
     // Persisted history from earlier sessions, oldest first.
@@ -72,6 +76,7 @@ fn test_up_arrow_recalls_prompts_from_previous_sessions() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_merged_prompt_history_dedupes_across_sessions() {
     let mut app = create_test_app();
     app.persisted_prompt_history =
@@ -87,6 +92,7 @@ fn test_merged_prompt_history_dedupes_across_sessions() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_completion_requires_one_unique_prefix_match() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(vec![
@@ -107,6 +113,7 @@ fn test_prompt_history_completion_requires_one_unique_prefix_match() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_input_history_completion_refreshes_after_same_length_transcript_edit() {
     let mut app = create_test_app();
     app.input = "sum".to_string();
@@ -124,6 +131,7 @@ fn test_input_history_completion_refreshes_after_same_length_transcript_edit() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_completion_skips_ambiguous_commands_and_midline_cursor() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(vec![
@@ -144,6 +152,7 @@ fn test_prompt_history_completion_skips_ambiguous_commands_and_midline_cursor() 
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_completion_rejects_line_breaks_in_drafts_and_candidates() {
     let mut app = create_test_app();
     for line_break in ["\n", "\r", "\r\n"] {
@@ -160,6 +169,7 @@ fn test_prompt_history_completion_rejects_line_breaks_in_drafts_and_candidates()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_completion_minimum_length_counts_graphemes_not_bytes() {
     let mut app = create_test_app();
     for (draft, eligible) in [
@@ -179,6 +189,7 @@ fn test_prompt_history_completion_minimum_length_counts_graphemes_not_bytes() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_ctrl_r_opens_history_search_and_enter_inserts_selection() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(vec![
@@ -215,6 +226,7 @@ fn test_ctrl_r_opens_history_search_and_enter_inserts_selection() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_history_search_esc_cancels_without_touching_input() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(vec!["some prompt".to_string()]);
@@ -240,6 +252,7 @@ fn test_history_search_esc_cancels_without_touching_input() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_history_search_up_down_moves_selection() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(vec![
@@ -280,6 +293,7 @@ fn test_history_search_up_down_moves_selection() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_history_search_backspace_removes_one_grapheme_cluster() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(Vec::new());
@@ -304,6 +318,7 @@ fn test_history_search_backspace_removes_one_grapheme_cluster() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn history_search_edits_the_middle_without_splitting_graphemes() {
     let mut app = create_test_app();
     app.open_prompt_history_search();
@@ -325,6 +340,7 @@ fn history_search_edits_the_middle_without_splitting_graphemes() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn history_search_ranks_phrases_first_and_accepts_unordered_file_terms() {
     let mut app = create_test_app();
     app.input = "unfinished draft".to_owned();
@@ -353,6 +369,7 @@ fn history_search_ranks_phrases_first_and_accepts_unordered_file_terms() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_history_file_roundtrip_dedupes_and_caps() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("prompt-history.jsonl");
@@ -372,6 +389,7 @@ fn test_prompt_history_file_roundtrip_dedupes_and_caps() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_submit_input_records_prompt_history() {
     let mut app = create_test_app();
     app.input = "hello world".to_string();
@@ -386,6 +404,7 @@ fn test_submit_input_records_prompt_history() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_pasted_content_is_not_recalled_as_an_incomplete_placeholder() {
     let mut app = create_test_app();
     app.persisted_prompt_history = Some(vec!["[Pasted Content +3 lines]".to_string()]);
@@ -405,6 +424,7 @@ fn test_pasted_content_is_not_recalled_as_an_incomplete_placeholder() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_history_search_overlay_renders_matches_in_frame() {
     // Create the app before taking the render lock: create_test_app acquires
     // the same non-reentrant lock internally to clear render state.

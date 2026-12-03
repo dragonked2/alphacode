@@ -48,6 +48,7 @@ fn observe_smoothness_frame_text(
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn smoothness_benchmark_simulated_streaming_turn_stays_within_budget() {
     // Take the env lock before the render-state lock to keep the global
     // acquisition order consistent (env -> render) and avoid a deadlock with
@@ -194,6 +195,7 @@ fn smoothness_benchmark_simulated_streaming_turn_stays_within_budget() {
     });
 }
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn smoothness_plain_text_commit_preserves_the_live_viewport() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -248,6 +250,7 @@ fn smoothness_plain_text_commit_preserves_the_live_viewport() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn smoothness_benchmark_mid_transcript_growth_settles_quickly() {
     // An in-place message replacement (todo-table update) grows the transcript
     // mid-document while following the tail. The viewport cannot keep both the

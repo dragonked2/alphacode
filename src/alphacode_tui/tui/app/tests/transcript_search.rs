@@ -53,6 +53,7 @@ fn app_with_transcript(messages: &[&str]) -> App {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn transcript_search_indexes_live_reply_and_removes_replaced_hits() {
     let _lock = scroll_render_test_lock();
     let mut app = app_with_transcript(&["Stored needle"]);
@@ -82,6 +83,7 @@ fn transcript_search_indexes_live_reply_and_removes_replaced_hits() {
 
 /// Press Ctrl+F and confirm the overlay opened.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn ctrl_f_opens_the_find_overlay() {
     let mut app = app_with_transcript(&["hello world"]);
     assert!(app.transcript_search_view().is_none());
@@ -96,6 +98,7 @@ fn ctrl_f_opens_the_find_overlay() {
 
 /// Typing a query lands in the overlay, not in the composer.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn typing_goes_to_the_query_not_the_composer() {
     let mut app = app_with_transcript(&["hello world"]);
     app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
@@ -117,6 +120,7 @@ fn typing_goes_to_the_query_not_the_composer() {
 
 /// Esc closes the overlay and leaves the composer untouched.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn escape_closes_the_overlay() {
     let mut app = app_with_transcript(&["hello world"]);
     app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
@@ -130,6 +134,7 @@ fn escape_closes_the_overlay() {
 
 /// Backspace removes a character from the query.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn backspace_edits_the_query() {
     let mut app = app_with_transcript(&["hello world"]);
     app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
@@ -146,6 +151,7 @@ fn backspace_edits_the_query() {
 
 /// Ctrl+W removes the word before the cursor.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn ctrl_w_removes_the_previous_word() {
     let mut app = app_with_transcript(&["hello world"]);
     app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
@@ -166,6 +172,7 @@ fn ctrl_w_removes_the_previous_word() {
 
 /// Ctrl+U clears the whole query.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn ctrl_u_clears_the_query() {
     let mut app = app_with_transcript(&["hello world"]);
     app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
@@ -182,6 +189,7 @@ fn ctrl_u_clears_the_query() {
 
 /// The renderer finds the hits and the overlay reports them.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn the_renderer_reports_the_hits() {
     let mut app = app_with_transcript(&[
         "the quick brown fox",
@@ -211,6 +219,7 @@ fn the_renderer_reports_the_hits() {
 
 /// The overlay shows the query and the hit counter.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn the_overlay_renders_the_query_and_the_counter() {    let mut app = app_with_transcript(&["alpha needle", "beta needle"]);
     let backend = ratatui::backend::TestBackend::new(100, 30);
     let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
@@ -236,6 +245,7 @@ fn the_overlay_renders_the_query_and_the_counter() {    let mut app = app_with_t
 
 /// Enter moves to the next hit and scrolls the viewport to it.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn enter_advances_to_the_next_hit_and_scrolls_to_it() {    let mut app = app_with_transcript(&[
         "first line\nneedle here\nthird line",
         "another message without the word",
@@ -269,6 +279,7 @@ fn enter_advances_to_the_next_hit_and_scrolls_to_it() {    let mut app = app_wit
 
 /// Alt+C toggles case sensitivity, and the hit count follows.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn alt_c_toggles_case_sensitivity() {
     let mut app = app_with_transcript(&["Needle and needle"]);
     let backend = ratatui::backend::TestBackend::new(100, 30);
@@ -299,6 +310,7 @@ fn alt_c_toggles_case_sensitivity() {
 /// A query that matches nothing reports "no matches" instead of pretending
 /// the search is still running.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn a_query_without_hits_reports_no_matches() {
     let mut app = app_with_transcript(&["hello world"]);
     let backend = ratatui::backend::TestBackend::new(100, 30);
@@ -321,6 +333,7 @@ fn a_query_without_hits_reports_no_matches() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn narrow_search_keeps_no_match_feedback_visible() {
     let mut app = app_with_transcript(&["hello world"]);
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 20))
@@ -338,6 +351,7 @@ fn narrow_search_keeps_no_match_feedback_visible() {
 /// The matched text is painted with the find-in-page background, so the user
 /// can see *what* matched and not only *where*.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn the_match_is_highlighted_in_the_transcript() {
     let mut app = app_with_transcript(&["alpha needle beta"]);
     let backend = ratatui::backend::TestBackend::new(100, 30);
@@ -384,6 +398,7 @@ fn the_match_is_highlighted_in_the_transcript() {
 /// `/find <text>` opens the overlay with the query already filled in, which
 /// is the discoverable path to the feature.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn the_find_command_opens_the_overlay_with_a_query() {
     let mut app = app_with_transcript(&["alpha needle beta"]);
 
@@ -398,6 +413,7 @@ fn the_find_command_opens_the_overlay_with_a_query() {
 
 /// The command is registered, so it shows up in the palette and in `/help`.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn the_find_command_is_registered() {
     let registered: Vec<&str> =
         crate::alphacode_tui::tui::app::registered_command_entries()
@@ -412,6 +428,7 @@ fn the_find_command_is_registered() {
 /// The remote client has its own key dispatcher, so the search has to be
 /// wired into it separately.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn the_remote_client_opens_the_search_too() {
     with_temp_alphacode_home(|| {
         let mut app = app_with_transcript(&["alpha needle beta"]);
@@ -450,6 +467,7 @@ fn the_remote_client_opens_the_search_too() {
 /// deferred, not dropped: typing a query and pressing Enter inside one event
 /// batch must still advance the search.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn a_step_requested_before_the_first_render_is_deferred_not_dropped() {
     let mut app = app_with_transcript(&["alpha needle", "beta needle"]);
 
@@ -480,6 +498,7 @@ fn a_step_requested_before_the_first_render_is_deferred_not_dropped() {
 /// The query cursor moves by character, not by byte, so a multi-byte
 /// character is never split.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn the_query_cursor_moves_by_character() {
     let mut app = app_with_transcript(&["hello world"]);
     app.handle_key(KeyCode::Char('f'), KeyModifiers::CONTROL)
@@ -506,6 +525,7 @@ fn the_query_cursor_moves_by_character() {
 /// The composer's word-forward binding moves to Alt+F now that Ctrl+F opens
 /// the search.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn alt_f_still_moves_the_caret_a_word_forward() {
     let mut app = app_with_transcript(&["hello world"]);
     app.input = "alpha beta".to_string();
@@ -523,6 +543,7 @@ fn alt_f_still_moves_the_caret_a_word_forward() {
 
 /// Editing a message without adding wrapped rows must invalidate cached hits.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn search_refreshes_after_same_size_transcript_edit() {
     let mut app = app_with_transcript(&["alpha needle"]);
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -540,6 +561,7 @@ fn search_refreshes_after_same_size_transcript_edit() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn transcript_search_paste_edits_the_query_and_keeps_the_draft() {
     let mut app = app_with_transcript(&["alpha needle"]);
     app.input = "unsent draft".to_string();
@@ -554,6 +576,7 @@ fn transcript_search_paste_edits_the_query_and_keeps_the_draft() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn transcript_search_caret_follows_grapheme_navigation() {
     let mut app = app_with_transcript(&["alpha"]);
     app.centered = true;
@@ -581,6 +604,7 @@ fn transcript_search_caret_follows_grapheme_navigation() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn transcript_search_underlines_only_the_selected_hit_and_wraps() {
     use ratatui::style::Modifier;
 

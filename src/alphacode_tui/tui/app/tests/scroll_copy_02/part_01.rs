@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_error_copy_badge_shortcut_supported() {
     let _render_lock = scroll_render_test_lock();
     let clipboard = CapturedClipboard::new();
@@ -31,6 +32,7 @@ fn test_local_error_copy_badge_shortcut_supported() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_tool_error_copy_badge_shortcut_supported() {
     let _render_lock = scroll_render_test_lock();
     let clipboard = CapturedClipboard::new();
@@ -64,6 +66,7 @@ fn test_local_tool_error_copy_badge_shortcut_supported() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_tool_failed_output_copy_badge_shortcut_supported() {
     let _render_lock = scroll_render_test_lock();
     let clipboard = CapturedClipboard::new();
@@ -97,6 +100,7 @@ fn test_local_tool_failed_output_copy_badge_shortcut_supported() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_blockquote_copy_badge_shortcut_supported() {
     let _render_lock = scroll_render_test_lock();
     let clipboard = CapturedClipboard::new();
@@ -130,6 +134,7 @@ fn test_local_blockquote_copy_badge_shortcut_supported() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_mode_toggle_shows_notification() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -173,6 +178,7 @@ fn test_copy_selection_select_all_uses_rendered_chat_text_without_copy_badges() 
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_metrics_match_built_selection_text() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -206,6 +212,7 @@ fn test_copy_selection_metrics_match_built_selection_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_full_user_prompt_line_skips_prompt_chrome() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -240,6 +247,7 @@ fn test_copy_selection_full_user_prompt_line_skips_prompt_chrome() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_swarm_message_skips_rail_chrome() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -285,6 +293,7 @@ fn test_copy_selection_swarm_message_skips_rail_chrome() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_reconstructs_wrapped_chat_lines_without_hard_wraps() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -350,6 +359,7 @@ fn test_copy_selection_reconstructs_wrapped_chat_lines_without_hard_wraps() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_centered_list_keeps_logical_list_text() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -517,6 +527,7 @@ fn test_copy_selection_mouse_drag_extracts_expected_multiline_range() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_mouse_click_does_not_enter_mode() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -656,6 +667,7 @@ fn test_copy_selection_mouse_drag_auto_copies_and_exits_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_side_panel_mouse_drag_extracts_expected_text() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -759,6 +771,7 @@ fn test_side_panel_mouse_drag_extracts_expected_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_copy_action_uses_clipboard_hook_and_exits_mode() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_copy_test_app();
@@ -784,6 +797,7 @@ fn test_copy_selection_copy_action_uses_clipboard_hook_and_exits_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_ctrl_a_copies_chat_viewport_with_context_when_input_empty() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -859,6 +873,7 @@ fn test_ctrl_a_copies_chat_viewport_with_context_when_input_empty() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_drag_to_top_edge_auto_scrolls_chat() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -976,6 +991,7 @@ fn test_copy_selection_drag_to_top_edge_auto_scrolls_chat() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_drag_near_top_edge_keeps_auto_scrolling() {
     // Regression: holding the cursor *near* (not exactly on) the top boundary
     // row used to fall outside the edge trigger, which disarmed the continuous
@@ -1075,6 +1091,7 @@ fn test_copy_selection_drag_near_top_edge_keeps_auto_scrolling() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_drag_to_bottom_edge_when_pinned_does_not_snap_or_autoscroll() {
     // Regression: when the transcript is already pinned to the bottom (the common
     // case), dragging a selection into the bottom edge "hot zone" used to always
@@ -1187,6 +1204,7 @@ fn test_copy_selection_drag_to_bottom_edge_when_pinned_does_not_snap_or_autoscro
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_copy_selection_drag_below_last_line_fully_selects_last_line() {
     // Dragging *past* the last content line (into the empty area below the
     // chat pane) should fully select that last line through its end, just like

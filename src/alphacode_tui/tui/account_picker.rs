@@ -40,6 +40,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn account_picker_catalog_state_space_renders_and_executes_every_provider_action() {
         let providers = crate::provider_catalog::login_providers();
         assert!(

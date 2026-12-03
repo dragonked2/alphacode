@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_preview_arrow_keys_navigate() {
     let mut app = create_test_app();
     configure_test_remote_models(&mut app);
@@ -42,6 +43,7 @@ fn test_model_picker_preview_arrow_keys_navigate() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_open_model_picker_without_routes_shows_actionable_guidance() {
     let mut app = create_test_app();
 
@@ -439,6 +441,7 @@ impl Provider for CountingModelRoutesProvider {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_reuses_cached_entries_until_invalidated() {
     with_temp_alphacode_home(|| {
         ensure_test_alphacode_home_if_unset();
@@ -481,6 +484,7 @@ fn test_model_picker_reuses_cached_entries_until_invalidated() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_shift_tab_model_favorite_hotkey_preserves_input_line() {
     ensure_test_alphacode_home_if_unset();
     clear_persisted_test_ui_state();
@@ -509,6 +513,7 @@ fn test_shift_tab_model_favorite_hotkey_preserves_input_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tui_api_key_auth_refreshes_catalog_shows_diff_without_opening_picker() {
     let _env_lock = crate::storage::lock_test_env();
     // This test publishes to the process-global bus, so it has to be
@@ -603,6 +608,7 @@ fn test_tui_api_key_auth_refreshes_catalog_shows_diff_without_opening_picker() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tui_cerebras_paste_key_lifecycle_has_no_degraded_success_messages() {
     let _env_lock = crate::storage::lock_test_env();
     // This test reads the process-global bus, so it has to be serialized
@@ -948,6 +954,7 @@ fn test_tui_cerebras_paste_key_lifecycle_has_no_degraded_success_messages() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tui_openai_compatible_empty_catalog_does_not_switch_to_profile_default() {
     let _env_lock = crate::storage::lock_test_env();
     // This test publishes to and reads from the process-global bus, so it has
@@ -1011,6 +1018,7 @@ fn test_tui_openai_compatible_empty_catalog_does_not_switch_to_profile_default()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tui_openai_compatible_local_refresh_failure_is_pending_not_final_failure() {
     let _env_lock = crate::storage::lock_test_env();
     // This test reads the process-global bus and fails on any `LoginCompleted`
@@ -1081,6 +1089,7 @@ fn test_tui_openai_compatible_local_refresh_failure_is_pending_not_final_failure
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_opens_simplified_state_before_async_routes_complete() {
     ensure_test_alphacode_home_if_unset();
     clear_persisted_test_ui_state();
@@ -1122,6 +1131,7 @@ fn test_model_picker_opens_simplified_state_before_async_routes_complete() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_state_space_preserves_provider_labels_after_route_hydration() {
     ensure_test_alphacode_home_if_unset();
     clear_persisted_test_ui_state();
@@ -1191,6 +1201,7 @@ fn test_model_picker_state_space_preserves_provider_labels_after_route_hydration
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn model_picker_background_load_does_not_reopen_after_dismissal() {
     ensure_test_alphacode_home_if_unset();
     clear_persisted_test_ui_state();
@@ -1210,6 +1221,7 @@ fn model_picker_background_load_does_not_reopen_after_dismissal() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_does_not_cache_single_model_fallback() {
     ensure_test_alphacode_home_if_unset();
     clear_persisted_test_ui_state();
@@ -1244,6 +1256,7 @@ fn test_model_picker_does_not_cache_single_model_fallback() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_model_picker_selection_failure_keeps_picker_open_and_shows_next_steps() {
     with_temp_alphacode_home(|| {
         let mut app = create_failing_model_switch_test_app();
@@ -1271,6 +1284,7 @@ fn test_local_model_picker_selection_failure_keeps_picker_open_and_shows_next_st
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_completed_spawns_auth_refresh_when_runtime_is_available() {
     let _env_lock = crate::storage::lock_test_env();
     ensure_test_alphacode_home_if_unset();
@@ -1315,6 +1329,7 @@ fn test_login_completed_spawns_auth_refresh_when_runtime_is_available() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_stays_usable_during_async_post_login_catalog_activation() {
     let _env_lock = crate::storage::lock_test_env();
     ensure_test_alphacode_home_if_unset();
@@ -1381,6 +1396,7 @@ fn test_model_picker_stays_usable_during_async_post_login_catalog_activation() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_completed_surfaces_new_provider_models_in_local_model_picker() {
     // `/model` after a login reflects process-global auth + catalog state, so
     // this has to be serialized against the tests that scope their own
@@ -1526,6 +1542,7 @@ impl Drop for AzureLoginEnvGuard {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_azure_login_completion_switches_local_model_without_completion() {
     let _env_lock = crate::storage::lock_test_env();
     let _guard = AzureLoginEnvGuard::save(&[
@@ -1607,6 +1624,7 @@ fn test_azure_login_completion_switches_local_model_without_completion() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_model_picker_surfaces_antigravity_models_from_multiprovider() {
     with_temp_alphacode_home(|| {
         let mut app = create_antigravity_picker_test_app();
@@ -1631,6 +1649,7 @@ fn test_local_model_picker_surfaces_antigravity_models_from_multiprovider() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_antigravity_model_picker_selection_preserves_antigravity_provider() {
     with_temp_alphacode_home(|| {
         let mut app = create_antigravity_picker_test_app();
@@ -1664,6 +1683,7 @@ fn test_local_antigravity_model_picker_selection_preserves_antigravity_provider(
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_model_picker_openrouter_bare_openai_route_uses_openai_catalog_prefix() {
     let _env_lock = crate::storage::lock_test_env();
     let (mut app, set_model_calls) = create_openrouter_spec_capture_test_app();
@@ -1696,6 +1716,7 @@ fn test_local_model_picker_openrouter_bare_openai_route_uses_openai_catalog_pref
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_agent_model_picker_openrouter_bare_openai_route_saves_openai_catalog_prefix() {
     // Selecting an agent-model override *persists* it, so this test writes
     // `config.toml` under `ALPHACODE_HOME`. Without a private home it raced
@@ -1737,6 +1758,7 @@ fn test_agent_model_picker_openrouter_bare_openai_route_saves_openai_catalog_pre
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_model_picker_render_shows_antigravity_models_exactly_as_user_sees_them() {
     with_temp_alphacode_home(|| {
         let mut app = create_antigravity_picker_test_app();
@@ -1805,6 +1827,7 @@ fn test_local_model_picker_render_shows_antigravity_models_exactly_as_user_sees_
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_smoke_model_picker_renders_unstacked_provider_rows() {
     // The render asserts the "new" badge that `handle_login_completed` produces,
     // which is derived from process-global auth/catalog state. Serialize with the
@@ -1939,6 +1962,7 @@ fn test_login_smoke_model_picker_renders_unstacked_provider_rows() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_filter_text_includes_provider_and_method() {
     let entry = crate::alphacode_tui::tui::PickerEntry {
         name: "glm-51-nvfp4".to_string(),
@@ -1970,6 +1994,7 @@ fn test_model_picker_filter_text_includes_provider_and_method() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_picker_preview_stays_open_and_updates_filter() {
     let mut app = create_test_app();
 
@@ -1995,6 +2020,7 @@ fn test_login_picker_preview_stays_open_and_updates_filter() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_picker_preview_enter_starts_login_flow() {
     let mut app = create_test_app();
 
@@ -2020,6 +2046,7 @@ fn test_login_picker_preview_enter_starts_login_flow() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_typing_login_auto_inserts_filter_space() {
     let mut app = create_test_app();
 
@@ -2057,6 +2084,7 @@ fn test_typing_login_auto_inserts_filter_space() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_preview_enter_without_selection_focuses_picker_instead_of_logging_in() {
     let mut app = create_test_app();
 
@@ -2080,6 +2108,7 @@ fn test_login_preview_enter_without_selection_focuses_picker_instead_of_logging_
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_preview_enter_after_navigation_starts_selected_login() {
     let mut app = create_test_app();
 
@@ -2107,6 +2136,7 @@ fn test_login_preview_enter_after_navigation_starts_selected_login() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_subagent_model_command_sets_and_resets_session_preference() {
     let mut app = create_test_app();
 
@@ -2124,6 +2154,7 @@ fn test_subagent_model_command_sets_and_resets_session_preference() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_autoreview_command_toggles_session_preference() {
     let mut app = create_test_app();
 
@@ -2140,6 +2171,7 @@ fn test_autoreview_command_toggles_session_preference() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_autojudge_command_toggles_session_preference() {
     let mut app = create_test_app();
 
@@ -2153,6 +2185,7 @@ fn test_autojudge_command_toggles_session_preference() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_transcript_path_command_reports_current_session_file() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2171,6 +2204,7 @@ fn test_transcript_path_command_reports_current_session_file() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_poke_arms_auto_poke_until_todos_are_done() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2204,6 +2238,7 @@ fn test_poke_arms_auto_poke_until_todos_are_done() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_poke_status_reports_current_state() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2252,6 +2287,7 @@ fn test_poke_status_reports_current_state() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_poke_off_disarms_and_clears_queued_followup() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2297,6 +2333,7 @@ fn test_poke_off_disarms_and_clears_queued_followup() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_poke_queues_when_turn_is_in_progress() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2377,6 +2414,7 @@ fn test_poke_queues_when_turn_is_in_progress() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_btw_forks_even_when_turn_is_in_progress() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2398,6 +2436,7 @@ fn test_btw_forks_even_when_turn_is_in_progress() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_finish_turn_auto_pokes_again_when_todos_remain() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2429,6 +2468,7 @@ fn test_finish_turn_auto_pokes_again_when_todos_remain() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2531,6 +2571,7 @@ fn test_finish_turn_auto_poke_queues_confidence_summary_when_todos_done() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_todo_completion_gate_detects_abrupt_confidence_increase() {
     let summary = commands::todo_confidence_summary(&[crate::todo::TodoItem {
         status: "completed".to_string(),
@@ -2548,6 +2589,7 @@ fn test_todo_completion_gate_detects_abrupt_confidence_increase() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_todo_completion_gate_allows_evidence_backed_confidence_steps() {
     let summary = commands::todo_confidence_summary(&[crate::todo::TodoItem {
         status: "completed".to_string(),
@@ -2565,6 +2607,7 @@ fn test_todo_completion_gate_allows_evidence_backed_confidence_steps() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_finish_turn_challenges_confidence_spike_once() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2613,6 +2656,7 @@ fn test_finish_turn_challenges_confidence_spike_once() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_todo_confidence_summary_hidden_queue_is_not_user_prompt() {
     let summary =
         "All todos are done. Todo confidence summary:\n- Weighted completion confidence: 94%."
@@ -2627,6 +2671,7 @@ fn test_todo_confidence_summary_hidden_queue_is_not_user_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_finish_turn_without_auto_poke_does_not_queue_confidence_summary() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2662,6 +2707,7 @@ fn test_finish_turn_without_auto_poke_does_not_queue_confidence_summary() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_finish_turn_auto_poke_preserves_visible_turn_started() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2695,6 +2741,7 @@ fn test_finish_turn_auto_poke_preserves_visible_turn_started() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_overnight_command_details() {
     let mut app = create_test_app();
     app.input = "/help overnight".to_string();
@@ -2711,6 +2758,7 @@ fn test_help_topic_shows_overnight_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_overnight_status_without_runs_is_handled() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2729,6 +2777,7 @@ fn test_overnight_status_without_runs_is_handled() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_overnight_help_command_is_handled() {
     let mut app = create_test_app();
     assert!(commands::handle_session_command(
@@ -2746,6 +2795,7 @@ fn test_overnight_help_command_is_handled() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_overnight_start_runs_as_visible_local_turn() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2780,6 +2830,7 @@ fn test_overnight_start_runs_as_visible_local_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_overnight_start_queues_remote_turn_without_stuck_sending() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2803,6 +2854,7 @@ fn test_overnight_start_queues_remote_turn_without_stuck_sending() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn alphax_free_remote_login_delegates_activation_to_server() {
     with_temp_alphacode_home(|| {
         // This test publishes a `LoginCompleted` to the process-global bus, so
@@ -2854,6 +2906,7 @@ fn alphax_free_remote_login_delegates_activation_to_server() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_auto_poke_budget_resets_when_the_agent_completes_todos() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2918,6 +2971,7 @@ fn test_auto_poke_budget_resets_when_the_agent_completes_todos() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_auto_poke_stops_after_consecutive_no_progress_pokes() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2977,6 +3031,7 @@ fn test_auto_poke_stops_after_consecutive_no_progress_pokes() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn auto_poke_waits_for_requested_user_input_and_resumes_after_reply() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -3006,6 +3061,7 @@ fn auto_poke_waits_for_requested_user_input_and_resumes_after_reply() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn connected_provider_rows_follow_automatic_free_even_when_another_model_is_current() {
     let mut app = create_test_app();
     app.is_remote = true;

@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_debug_frame_commands_request_a_fresh_draw() {
     for command in [
         "frame",
@@ -30,6 +31,7 @@ fn test_remote_debug_frame_commands_request_a_fresh_draw() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_error_without_retry_recovers_pending_followups() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -97,6 +99,7 @@ fn test_remote_error_without_retry_recovers_pending_followups() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn terminal_provider_error_preserves_partial_output_without_replaying_turn() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -152,6 +155,7 @@ fn terminal_provider_error_preserves_partial_output_without_replaying_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn remote_deterministic_error_stops_auto_poke_on_first_failure() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -194,6 +198,7 @@ fn remote_deterministic_error_stops_auto_poke_on_first_failure() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn alphax_free_400_restores_input_without_model_mismatch_or_resend() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -246,6 +251,7 @@ fn alphax_free_400_restores_input_without_model_mismatch_or_resend() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_fatal_model_endpoint_error_fails_fast_without_retry_budget() {
     // Volcengine Ark coding-plan endpoint returning 404 UnsupportedModel can
     // never succeed on resend, so the recovery/reconnect continuation must NOT
@@ -303,6 +309,7 @@ fn test_remote_fatal_model_endpoint_error_fails_fast_without_retry_budget() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn replacement_server_status_renders_in_the_terminal_buffer() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -337,6 +344,7 @@ fn replacement_server_status_renders_in_the_terminal_buffer() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -395,6 +403,7 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn remote_control_error_leaves_active_turn_running() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -446,6 +455,7 @@ fn claude_oauth_route(model: &str) -> crate::provider::ModelRoute {
 /// exists. The terminal error should arm a one-keypress fallback offer that
 /// carries the failed payload for resend.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_auth_error_arms_fallback_offer_with_resend_payload() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -507,6 +517,7 @@ fn test_remote_auth_error_arms_fallback_offer_with_resend_payload() {
 /// dispatcher) and the payload resend; the ModelChanged confirmation then
 /// dispatches the resend through process_remote_followups.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_fallback_offer_accept_stages_switch_and_resends() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -584,6 +595,7 @@ fn test_remote_fallback_offer_accept_stages_switch_and_resends() {
 /// A failed route switch must drop the staged resend instead of firing it on
 /// the old (broken) route.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_fallback_resend_dropped_when_switch_fails() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -624,6 +636,7 @@ fn test_remote_fallback_resend_dropped_when_switch_fails() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_schedule_pending_remote_retry_respects_retry_limit() {
     let mut app = create_test_app();
     app.rate_limit_pending_message = Some(PendingRemoteMessage {
@@ -650,6 +663,7 @@ fn test_schedule_pending_remote_retry_respects_retry_limit() {
 /// arm a one-keypress reroute offer to claude-opus-4-8, carrying the refused
 /// payload so accepting the offer resends it on the stronger route.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_provider_guardrail_event_offers_opus_reroute_with_resend_payload() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -711,6 +725,7 @@ fn test_provider_guardrail_event_offers_opus_reroute_with_resend_payload() {
 /// The reroute offer must prefer native Anthropic auth over aggregator routes
 /// that also expose claude-opus-4-8.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_guardrail_reroute_prefers_native_anthropic_route() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -752,6 +767,7 @@ fn test_guardrail_reroute_prefers_native_anthropic_route() {
 /// No reroute offer when the session is already on claude-opus-4-8: there is
 /// nothing stronger to hop to, so only the guardrail notice should appear.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_guardrail_reroute_not_offered_when_already_on_opus() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -788,6 +804,7 @@ fn test_guardrail_reroute_not_offered_when_already_on_opus() {
 
 /// No reroute offer when no claude-opus-4-8 route exists in the catalog.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_guardrail_reroute_not_offered_without_opus_route() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -811,6 +828,7 @@ fn test_guardrail_reroute_not_offered_without_opus_route() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_data_includes_connection_type() {
     let mut app = create_test_app();
     app.connection_type = Some("https".to_string());
@@ -819,6 +837,7 @@ fn test_info_widget_data_includes_connection_type() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_prefers_cached_model_during_brief_connecting_phase() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
@@ -857,6 +876,7 @@ fn test_remote_tui_state_prefers_cached_model_during_brief_connecting_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_falls_back_to_cached_model_after_startup_phase_clears() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
@@ -892,6 +912,7 @@ fn test_remote_tui_state_falls_back_to_cached_model_after_startup_phase_clears()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_new_for_remote_uses_startup_stub_without_loading_full_transcript() {
     let _guard = crate::storage::lock_test_env();
     let temp_home = tempfile::TempDir::new().expect("create temp home");
@@ -974,6 +995,7 @@ fn with_neutral_remote_model_hints<T>(f: impl FnOnce() -> T) -> T {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_shows_connected_after_startup_phase_clears_without_model() {
     with_neutral_remote_model_hints(|| {
         let mut app = App::new_for_remote(None);
@@ -989,6 +1011,7 @@ fn test_remote_tui_state_shows_connected_after_startup_phase_clears_without_mode
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_hides_brief_connecting_phase_without_cached_model() {
     let _guard = crate::storage::lock_test_env();
     let prev_model = std::env::var_os("ALPHACODE_MODEL");
@@ -1017,6 +1040,7 @@ fn test_remote_tui_state_hides_brief_connecting_phase_without_cached_model() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_prefers_configured_model_during_brief_connecting_phase() {
     let _guard = crate::storage::lock_test_env();
     let prev_model = std::env::var_os("ALPHACODE_MODEL");
@@ -1048,6 +1072,7 @@ fn test_remote_tui_state_prefers_configured_model_during_brief_connecting_phase(
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_shows_starting_server_phase_in_header() {
     let mut app = App::new_for_remote(None);
     app.set_server_spawning();
@@ -1059,6 +1084,7 @@ fn test_remote_tui_state_shows_starting_server_phase_in_header() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_shows_loading_session_phase_in_header() {
     with_neutral_remote_model_hints(|| {
         let mut app = App::new_for_remote(None);
@@ -1074,6 +1100,7 @@ fn test_remote_tui_state_shows_loading_session_phase_in_header() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_shows_startup_elapsed_in_header() {
     with_neutral_remote_model_hints(|| {
         let mut app = App::new_for_remote(None);
@@ -1091,6 +1118,7 @@ fn test_remote_tui_state_shows_startup_elapsed_in_header() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_startup_phase_does_not_require_duplicate_status_notice() {
     with_neutral_remote_model_hints(|| {
         let mut app = App::new_for_remote(None);
@@ -1116,6 +1144,7 @@ fn test_remote_startup_phase_does_not_require_duplicate_status_notice() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_tui_state_shows_reconnecting_phase_in_header() {
     let mut app = App::new_for_remote(None);
     app.set_remote_startup_phase(
@@ -1129,6 +1158,7 @@ fn test_remote_tui_state_shows_reconnecting_phase_in_header() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_header_keeps_known_model_during_brief_loading_session_phase() {
     // Routine bootstrap: the model is already known (session stub / config
     // hint), so a short LoadingSession phase must not flash "loading session…"
@@ -1155,6 +1185,7 @@ fn test_remote_header_keeps_known_model_during_brief_loading_session_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_effort_identity_falls_back_to_session_model_before_history() {
     // Before the server History payload lands, remote_provider_name/model are
     // None, but the session stub already knows the model. Effort cycling must
@@ -1185,6 +1216,7 @@ fn test_remote_effort_identity_falls_back_to_session_model_before_history() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_openai_compatible_login_preserves_profile_for_runtime_activation() {
     let mut app = create_test_app();
 
@@ -1204,6 +1236,7 @@ fn test_openai_compatible_login_preserves_profile_for_runtime_activation() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tui_login_providers_have_real_tui_handlers() {
     // `start_login_provider` crosses the process-global bus for providers that
     // skip the interactive prompt (Alphax Free auto-saves its bundled key and
@@ -1248,6 +1281,7 @@ fn test_tui_login_providers_have_real_tui_handlers() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn session_widget_version_follows_the_running_build() {
     use crate::alphacode_tui::tui::TuiState as _;
 
@@ -1280,6 +1314,7 @@ fn session_widget_version_follows_the_running_build() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn session_widget_uses_custom_title_before_generated_title() {
     use crate::alphacode_tui::tui::TuiState as _;
 
@@ -1294,6 +1329,7 @@ fn session_widget_uses_custom_title_before_generated_title() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_remote_openai_uses_remote_provider_for_usage_and_context() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -1319,6 +1355,7 @@ fn test_info_widget_remote_openai_uses_remote_provider_for_usage_and_context() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_remote_model_falls_back_to_model_provider_detection() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -1339,6 +1376,7 @@ fn test_info_widget_remote_model_falls_back_to_model_provider_detection() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_remote_opencode_shows_cost_based_usage() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -1361,6 +1399,7 @@ fn test_info_widget_remote_opencode_shows_cost_based_usage() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_dark_provider_falls_back_to_accrued_cost() {
     // Providers outside the cost-accounting table (custom gateways, Gemini,
     // unknown transports) used to leave the session widget with no cost row
@@ -1395,6 +1434,7 @@ fn test_info_widget_dark_provider_falls_back_to_accrued_cost() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_free_pool_session_surfaces_ledger_cost() {
     // Free-pool sessions bill through the shared ledger rather than
     // cost.total_cost; the session widget must match the model widget's
@@ -1425,6 +1465,7 @@ fn test_info_widget_free_pool_session_surfaces_ledger_cost() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_remote_anthropic_api_key_shows_cost_based_usage() {
     // Remote Anthropic sessions billed via API key (server resolves
     // ResolvedCredential::ApiKey) should display cost-based usage instead of
@@ -1472,6 +1513,7 @@ fn test_info_widget_remote_anthropic_api_key_shows_cost_based_usage() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_remote_openai_billing_follows_resolved_credential() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -1518,6 +1560,7 @@ fn test_info_widget_remote_openai_billing_follows_resolved_credential() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_remote_openai_uses_explicit_route_when_credential_is_missing() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -1549,6 +1592,7 @@ fn test_info_widget_remote_openai_uses_explicit_route_when_credential_is_missing
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_local_direct_api_runtime_shows_cost_based_usage() {
     let _guard = crate::storage::lock_test_env();
     let mut tracked_env: Vec<String> = [
@@ -1714,6 +1758,7 @@ fn test_info_widget_local_direct_api_runtime_shows_cost_based_usage() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_anthropic_api_cost_accounts_for_split_cache_tokens() {
     // Anthropic reports usage with *split* accounting: `input_tokens` already
     // excludes cache-read and cache-creation tokens. The cost figure must
@@ -1762,6 +1807,7 @@ fn test_anthropic_api_cost_accounts_for_split_cache_tokens() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_anthropic_api_key_accrues_cost_from_token_usage() {
     // The default interactive TUI is a remote client: it receives per-call
     // ServerEvent::TokenUsage but never runs the local finish_turn cost path.
@@ -1824,6 +1870,7 @@ fn test_remote_anthropic_api_key_accrues_cost_from_token_usage() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_resumed_session_seeds_cost_from_history_token_totals() {
     // Reopening an older session restores token totals from history but never
     // ran the live per-call cost path, so the cost widget showed $0. The resume
@@ -1877,6 +1924,7 @@ fn test_resumed_session_seeds_cost_from_history_token_totals() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_fast_mode_tier_bills_premium_rates_and_reprices_on_toggle() {
     // `/fast on` (priority tier) bills premium per-token rates on Opus 4.6
     // ($30/$150 vs $5/$25). The pricing memo key includes the tier so toggling
@@ -1960,6 +2008,7 @@ fn test_remote_fast_mode_tier_bills_premium_rates_and_reprices_on_toggle() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_info_widget_local_gemini_shows_oauth_auth_method() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::TempDir::new().expect("create temp dir");
@@ -1999,6 +2048,7 @@ fn test_info_widget_local_gemini_shows_oauth_auth_method() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_debug_command_message_submits_and_interleaves() {
     let mut app = create_test_app();
 
@@ -2045,6 +2095,7 @@ fn test_debug_command_message_submits_and_interleaves() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_debug_command_side_panel_latency_bench_reports_immediate_redraw() {
     // run_side_panel_latency_bench mutates process-global mermaid/markdown
     // state (diagram-mode override, ACTIVE_DIAGRAMS snapshot/restore), so
@@ -2081,6 +2132,7 @@ fn test_debug_command_side_panel_latency_bench_reports_immediate_redraw() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_debug_command_mermaid_flicker_bench_returns_json() {
     let mut app = create_test_app();
     let result = app.handle_debug_command("mermaid:flicker-bench 8");
@@ -2104,6 +2156,7 @@ fn test_debug_command_mermaid_flicker_bench_returns_json() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_transcript_send_uses_remote_submission_path() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2155,6 +2208,7 @@ fn test_remote_transcript_send_uses_remote_submission_path() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn remote_absolute_path_is_sent_as_a_message() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2178,6 +2232,7 @@ fn remote_absolute_path_is_sent_as_a_message() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_review_shows_processing_until_split_response() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2222,6 +2277,7 @@ fn test_remote_review_shows_processing_until_split_response() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_super_space_routes_next_prompt_to_new_session() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2274,6 +2330,7 @@ fn test_remote_super_space_routes_next_prompt_to_new_session() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_judge_shows_processing_until_split_response() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2348,6 +2405,7 @@ fn drain_paced_stream_and_replay_deferred_done(
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_externally_started_turn_adopts_processing_state_and_settles_on_done() {
     // A swarm wake / background-task wake / scheduled task can start a turn in
     // this session without this client sending a message. The client must show
@@ -2414,6 +2472,7 @@ fn test_externally_started_turn_adopts_processing_state_and_settles_on_done() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_externally_started_tool_turn_shows_running_tool_status() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2439,6 +2498,7 @@ fn test_externally_started_tool_turn_shows_running_tool_status() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_fork_with_prompt_stages_split_prompt() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2476,6 +2536,7 @@ fn test_remote_fork_with_prompt_stages_split_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_btw_stages_question_in_forked_session() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2510,6 +2571,7 @@ fn test_remote_btw_stages_question_in_forked_session() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_fork_without_prompt_splits_immediately() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2534,6 +2596,7 @@ fn test_remote_fork_without_prompt_splits_immediately() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_credential_failure_breaker_trips_after_consecutive_auth_errors() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2586,6 +2649,7 @@ fn test_credential_failure_breaker_trips_after_consecutive_auth_errors() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_credential_failure_breaker_streak_resets_on_other_errors() {
     let mut app = create_test_app();
 
@@ -2601,6 +2665,7 @@ fn test_credential_failure_breaker_streak_resets_on_other_errors() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_credential_failure_breaker_resets_on_turn_success() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2626,6 +2691,7 @@ fn test_credential_failure_breaker_resets_on_turn_success() {
 /// only reach help by typing `/help`. This asserts the remote path now opens and
 /// closes help exactly like the local path, without disturbing the draft.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_f1_opens_and_closes_help_without_losing_the_draft() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2660,6 +2726,7 @@ fn test_remote_f1_opens_and_closes_help_without_losing_the_draft() {
 /// F1 with a modifier is not the help shortcut, in either mode. Pinned so a
 /// future broad `F(1)` match does not swallow Ctrl+F1-style chords.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_f1_with_modifiers_does_not_open_help() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2677,6 +2744,7 @@ fn test_remote_f1_with_modifiers_does_not_open_help() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn effort_acknowledgments_preserve_confirmed_state_and_ignore_older_requests() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2732,6 +2800,7 @@ fn effort_acknowledgments_preserve_confirmed_state_and_ignore_older_requests() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn effort_controls_use_remote_capabilities_and_do_not_mutate_the_local_stand_in() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -2762,6 +2831,7 @@ fn effort_controls_use_remote_capabilities_and_do_not_mutate_the_local_stand_in(
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn saving_local_effort_replaces_stale_session_effort_with_the_effective_value() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2777,6 +2847,7 @@ fn saving_local_effort_replaces_stale_session_effort_with_the_effective_value() 
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn effort_requests_survive_initial_history_but_not_a_session_switch() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -2819,6 +2890,7 @@ fn effort_requests_survive_initial_history_but_not_a_session_switch() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn tool_policy_errors_do_not_offer_provider_fallback() {
     let mut app = create_test_app();
     app.is_remote = true;

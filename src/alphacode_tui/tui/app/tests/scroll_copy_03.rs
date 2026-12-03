@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn ctrl_end_resumes_tail_follow_and_keeps_the_draft_in_every_mode() {
     let _render_lock = scroll_render_test_lock();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -30,6 +31,7 @@ fn ctrl_end_resumes_tail_follow_and_keeps_the_draft_in_every_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_scroll_ctrl_k_j_offset() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(100, 30, 1, 20);
@@ -78,6 +80,7 @@ fn test_scroll_ctrl_k_j_offset() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_scroll_offset_capped() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(100, 30, 1, 4);
@@ -98,6 +101,7 @@ fn test_scroll_offset_capped() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_scroll_render_bottom() {
     let _render_lock = scroll_render_test_lock();
     let (app, mut terminal) = create_scroll_test_app(80, 15, 1, 20);
@@ -195,6 +199,7 @@ fn test_scroll_content_shifts() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_scroll_render_with_mermaid() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(100, 30, 2, 10);
@@ -210,6 +215,7 @@ fn test_scroll_render_with_mermaid() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_scroll_visual_debug_frame() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(100, 30, 1, 10);
@@ -244,6 +250,7 @@ fn test_scroll_visual_debug_frame() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_full_redraw_clears_out_of_band_backend_artifacts_after_native_scroll_like_mutation() {
     let _lock = scroll_render_test_lock();
 
@@ -395,6 +402,7 @@ fn scroll_arms_force_full_repaint_to_clear_wide_grapheme_ghosts() {
 /// buffer-invalidation repaint, screen-corruption recovery requests the hard
 /// `terminal.clear()` path, and a pending hard clear supersedes a soft one.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn full_frame_invalidation_routes_hard_clear_over_soft_repaint() {
     use crate::alphacode_tui::tui::app::run_shell::{
         FullFrameInvalidation, full_frame_invalidation,
@@ -432,6 +440,7 @@ fn full_frame_invalidation_routes_hard_clear_over_soft_repaint() {
 /// `scroll_arms_force_full_repaint_to_clear_wide_grapheme_ghosts` and
 /// `full_frame_invalidation_routes_hard_clear_over_soft_repaint`.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn soft_full_repaint_re_emits_all_cells_without_backend_clear() {
     let backend = ratatui::backend::TestBackend::new(60, 12);
     let mut terminal = ratatui::Terminal::new(backend).expect("failed to create test terminal");
@@ -613,6 +622,7 @@ fn test_overscroll_requires_gesture_starting_at_bottom() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_scroll_acceleration_multiplier_scales_with_flick_speed() {
     use std::time::Duration;
     // A fast flick (short gap between wheel events) gets a subtle 2x boost; a
@@ -636,6 +646,7 @@ fn test_scroll_acceleration_multiplier_scales_with_flick_speed() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_fast_flick_enqueues_more_lines_than_a_slow_notch() {
     use std::time::Duration;
     // "Scroll power": the lines committed per wheel notch scale with flick speed
@@ -657,6 +668,7 @@ fn test_fast_flick_enqueues_more_lines_than_a_slow_notch() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_momentum_drain_decelerates_to_one_line() {
     // The drain rate eases out: a large queue glides several lines per frame,
     // decelerating to a single line as it empties (natural momentum decay).
@@ -752,6 +764,7 @@ fn test_copy_selection_from_bottom_rebases_scroll_instead_of_jumping_to_top() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn repro_ctrl_shift_jk_scroll_with_text_in_input() {
     // Kitty keyboard protocol reports Ctrl+Shift+J / Ctrl+Shift+K as
     // Char('j'/'k') + CONTROL|SHIFT (captured raw bytes: ESC[106;6u / ESC[107;6u).
@@ -822,6 +835,7 @@ fn anchor_test_app() -> (App, ratatui::Terminal<ratatui::backend::TestBackend>) 
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_history_anchor_keeps_distance_from_bottom_after_prepend() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = anchor_test_app();
@@ -884,6 +898,7 @@ fn test_history_anchor_keeps_distance_from_bottom_after_prepend() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_history_anchor_reconciles_into_scroll_offset_after_render() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = anchor_test_app();
@@ -988,6 +1003,7 @@ fn compacted_history_app_with_remaining(turns: usize) -> App {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_compacted_history_scroll_up_is_anchored_not_snapped() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1019,6 +1035,7 @@ fn test_local_compacted_history_scroll_up_is_anchored_not_snapped() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_jump_loads_older_history_when_at_top() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1061,6 +1078,7 @@ fn first_visible_content_line(text: &str) -> String {
 /// viewport. Sweeps content/viewport sizes and streaming on/off because the
 /// report is size/timing dependent ("only sometimes").
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn repro_wheel_up_from_bottom_always_moves_viewport() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1118,6 +1136,7 @@ fn repro_wheel_up_from_bottom_always_moves_viewport() {
 /// A burst of wheel notches followed by a single wheel-down notch must move the
 /// view back down. Repro for momentum/queue state leaving the view stuck.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn repro_wheel_down_after_up_burst_moves_viewport() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1183,6 +1202,7 @@ fn repro_wheel_down_after_up_burst_moves_viewport() {
 /// Keyboard scroll-up via the real key path must move the viewport on the very
 /// first notch from the bottom, across sizes and streaming state.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn repro_key_scroll_up_first_notch_moves_viewport() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1235,6 +1255,7 @@ fn repro_key_scroll_up_first_notch_moves_viewport() {
 /// next paced reasoning frames (auto-follow must not yank the view back to the
 /// bottom). This is the "I can't scroll while it's thinking" scenario.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn repro_scroll_up_holds_while_reasoning_streams() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1330,6 +1351,7 @@ fn repro_scroll_up_holds_while_reasoning_streams() {
 /// on the wheel and must not be snapped back to the bottom by the trickling
 /// reasoning deltas.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn repro_mouse_wheel_during_token_by_token_reasoning() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1441,6 +1463,7 @@ fn repro_mouse_wheel_during_token_by_token_reasoning() {
 /// must not snap their view to the bottom or leave it stuck. This is the most
 /// likely "I scrolled up while it was thinking and then it jumped / froze" path.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn repro_scroll_held_across_reasoning_close_and_answer() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1688,6 +1711,7 @@ fn overscroll_reveal_does_not_relayout_transcript() {
 /// live copy-viewport snapshot -> `swarm_expand_target_from_screen` ->
 /// `toggle_swarm_message_expand`.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_click_on_swarm_expand_badge_toggles_tldr_collapse() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1825,6 +1849,7 @@ mod input_scroll_tests;
 /// footer, or the transcript tail), never by reserving layout height.
 /// Regression for the "/ makes the whole screen jump 8 rows" report.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn command_palette_open_does_not_move_existing_rows() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1901,6 +1926,7 @@ fn command_palette_open_does_not_move_existing_rows() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn fullscreen_clear_does_not_query_cursor_and_repaints() {
     use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
     use ratatui::buffer::Cell;

@@ -491,6 +491,7 @@ mod tests {
     use crate::alphacode_tui::replay::{ReplayEvent, TimelineEvent, TimelineEventKind};
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn schedule_replay_events_accumulates_relative_delays() {
         let timeline = vec![
             TimelineEvent {

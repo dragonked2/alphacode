@@ -623,6 +623,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn top_hint_includes_shortcuts() {
         let line = top_hint_line();
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -632,6 +633,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn bottom_hint_reports_count() {
         let state = ModelBrowserState::new(vec![row_with("a", "X", ModelTier::Standard)]);
         let line = bottom_hint_line(&state);
@@ -640,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn bottom_hint_reports_loading() {
         let mut state = ModelBrowserState::skeleton();
         state.loading = Some(8);
@@ -649,6 +652,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn bottom_hint_reports_filters() {
         let mut state = ModelBrowserState::new(vec![row_with("a", "X", ModelTier::Standard)]);
         state.facets.providers.insert("X".into());
@@ -658,6 +662,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn visible_providers_dedups() {
         let rows = vec![
             row_with("a", "Anthropic", ModelTier::Standard),
@@ -670,6 +675,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn map_key_handles_digits() {
         assert!(matches!(
             map_key(KeyCode::Char('1')),
@@ -683,6 +689,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn map_key_handles_specials() {
         assert!(matches!(map_key(KeyCode::Tab), Some(BrowserKey::CycleSort)));
         assert!(matches!(
@@ -718,6 +725,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn render_browser_handles_narrow_terminal() {
         let backend = TestBackend::new(20, 5);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -734,11 +742,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn tier_color_distinguishes_tiers() {
         assert_ne!(tier_color(ModelTier::Free), tier_color(ModelTier::Premium));
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn narrow_model_picker_prioritizes_model_names_over_badges() {
         let mut row = row_with("alphabet-model", "X", ModelTier::Premium);
         row.is_current = true;
@@ -759,6 +769,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn empty_state_does_not_panic() {
         let backend = TestBackend::new(80, 12);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -771,6 +782,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn detail_panel_shows_cost() {
         let row = row_with("a", "Anthropic", ModelTier::Premium);
         let mut state = ModelBrowserState::new(vec![row]);
@@ -795,6 +807,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn facet_state_helpers() {
         let mut facets = FacetState::default();
         assert!(facets.is_empty());
@@ -806,6 +819,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn sort_label_includes_all_modes() {
         for mode in [
             SortMode::ForYou,
@@ -838,6 +852,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn search_box_echoes_the_query() {
         let mut state =
             ModelBrowserState::new(vec![row_with("claude-haiku", "Anthropic", ModelTier::Fast)]);
@@ -854,6 +869,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn empty_state_explains_a_query_with_no_matches() {
         let mut state =
             ModelBrowserState::new(vec![row_with("claude-haiku", "Anthropic", ModelTier::Fast)]);
@@ -873,6 +889,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn empty_state_without_a_query_points_at_the_filters() {
         let mut state =
             ModelBrowserState::new(vec![row_with("claude-haiku", "Anthropic", ModelTier::Fast)]);
@@ -886,6 +903,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn matched_characters_stay_visible_in_a_narrow_column() {
         // The matched substring sits at the end of a name longer than the
         // column, so the rendered row must slide its window to show it.

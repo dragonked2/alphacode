@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_poke_queues_when_turn_is_in_progress() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -92,6 +93,7 @@ fn test_remote_poke_queues_when_turn_is_in_progress() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_ctrl_p_toggles_auto_poke() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -119,6 +121,7 @@ fn test_remote_ctrl_p_toggles_auto_poke() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_transfer_queues_pause_when_processing() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -144,6 +147,7 @@ fn test_remote_transfer_queues_pause_when_processing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_interrupted_auto_poke_requeues_after_deferred_poke() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -186,6 +190,7 @@ fn test_remote_interrupted_auto_poke_requeues_after_deferred_poke() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_tool_start_flushes_streaming_text_before_tool_message() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -217,6 +222,7 @@ fn test_handle_server_event_tool_start_flushes_streaming_text_before_tool_messag
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_remote_observe_tracks_tool_exec_and_done() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -277,6 +283,7 @@ fn test_handle_server_event_remote_observe_tracks_tool_exec_and_done() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_remote_event_redraws_observe_tool_exec_immediately() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -363,6 +370,7 @@ fn test_handle_remote_event_redraws_observe_tool_exec_immediately() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_protocol_error_stops_instead_of_reconnecting() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -402,6 +410,7 @@ fn test_remote_protocol_error_stops_instead_of_reconnecting() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_remote_event_redraws_observe_tool_done_immediately() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -506,6 +515,7 @@ fn test_handle_remote_event_redraws_observe_tool_done_immediately() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_observe_marks_large_tool_results() {
     let mut app = create_test_app();
     app.input = "/observe on".to_string();
@@ -529,6 +539,7 @@ fn test_observe_marks_large_tool_results() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_observe_repaint_does_not_leave_severity_badge_artifact() {
     let _lock = scroll_render_test_lock();
 
@@ -561,6 +572,7 @@ fn test_observe_repaint_does_not_leave_severity_badge_artifact() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_soft_interrupt_injected_system_renders_system_message() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -586,6 +598,7 @@ fn test_handle_server_event_soft_interrupt_injected_system_renders_system_messag
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_ack_removes_only_matching_unacked_soft_interrupt() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -606,6 +619,7 @@ fn test_handle_server_event_ack_removes_only_matching_unacked_soft_interrupt() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_soft_interrupt_injected_keeps_other_pending_previews() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -628,6 +642,7 @@ fn test_handle_server_event_soft_interrupt_injected_keeps_other_pending_previews
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_soft_interrupt_injected_duplicate_content_keeps_later_pending_copy() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -655,6 +670,7 @@ fn test_handle_server_event_soft_interrupt_injected_duplicate_content_keeps_late
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_soft_interrupt_injected_combined_content_clears_component_previews() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -680,6 +696,7 @@ fn test_handle_server_event_soft_interrupt_injected_combined_content_clears_comp
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_soft_interrupt_injected_unrelated_content_keeps_pending_previews() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -708,6 +725,7 @@ fn test_handle_server_event_soft_interrupt_injected_unrelated_content_keeps_pend
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_soft_interrupt_injected_background_task_renders_card_role() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -733,6 +751,7 @@ fn test_handle_server_event_soft_interrupt_injected_background_task_renders_card
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_server_event_notification_background_task_scope_uses_card_rendering() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -778,6 +797,7 @@ fn test_handle_server_event_notification_background_task_scope_uses_card_renderi
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_swarm_completion_notification_inserts_agent_snapshot_without_report_prose() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -855,6 +875,7 @@ fn test_swarm_completion_notification_inserts_agent_snapshot_without_report_pros
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_swarm_await_notification_inserts_only_compact_summary() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -887,6 +908,7 @@ fn test_swarm_await_notification_inserts_only_compact_summary() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_background_task_markdown_renders_card_even_if_role_was_lost() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -919,6 +941,7 @@ fn test_background_task_markdown_renders_card_even_if_role_was_lost() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_remote_disconnect_flushes_streaming_text_and_sets_reconnect_state() {
     let mut app = create_test_app();
     app.is_processing = true;

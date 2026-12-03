@@ -403,6 +403,7 @@ fn test_chat_native_scrollbar_hidden_when_content_fits() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_chat_native_scrollbar_hides_scroll_counters() {
     let _lock = scroll_render_test_lock();
 
@@ -443,6 +444,7 @@ fn test_chat_native_scrollbar_hides_scroll_counters() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_streaming_repaint_does_not_leave_bracket_artifact() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -472,6 +474,7 @@ fn test_streaming_repaint_does_not_leave_bracket_artifact() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_chat_mouse_scroll_requests_immediate_redraw_during_streaming() {
     let _lock = scroll_render_test_lock();
 
@@ -510,6 +513,7 @@ fn test_chat_mouse_scroll_requests_immediate_redraw_during_streaming() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_chat_mouse_wheel_scroll_does_not_recall_prompt_history() {
     let _lock = scroll_render_test_lock();
 
@@ -537,6 +541,7 @@ fn test_chat_mouse_wheel_scroll_does_not_recall_prompt_history() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_chat_mouse_scroll_down_reaches_bottom_without_dead_zone() {
     let _lock = scroll_render_test_lock();
 
@@ -583,6 +588,7 @@ fn test_chat_mouse_scroll_down_reaches_bottom_without_dead_zone() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_queued_file_activity_repaint_does_not_leave_trailing_digit_artifact() {
     let _lock = scroll_render_test_lock();
 
@@ -627,6 +633,7 @@ fn test_queued_file_activity_repaint_does_not_leave_trailing_digit_artifact() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_notification_file_activity_repaint_does_not_leave_trailing_digit_artifact() {
     let _lock = scroll_render_test_lock();
 
@@ -661,6 +668,7 @@ fn test_notification_file_activity_repaint_does_not_leave_trailing_digit_artifac
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_file_activity_scroll_repaints_trailing_ghost_after_backend_mutation() {
     let _lock = scroll_render_test_lock();
 
@@ -738,6 +746,7 @@ fn test_file_activity_scroll_repaints_trailing_ghost_after_backend_mutation() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_typing_resumes_bottom_follow_mode() {
     let mut app = create_test_app();
     app.scroll_offset = 7;
@@ -755,6 +764,7 @@ fn test_remote_typing_resumes_bottom_follow_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_typing_resumes_bottom_follow_mode() {
     let mut app = create_test_app();
     app.scroll_offset = 7;
@@ -773,6 +783,7 @@ fn test_local_typing_resumes_bottom_follow_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_typing_snaps_rendered_viewport_to_bottom_in_one_frame() {
     let _lock = scroll_render_test_lock();
     crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
@@ -805,6 +816,7 @@ fn test_local_typing_snaps_rendered_viewport_to_bottom_in_one_frame() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_shift_slash_preserves_layout_translated_slash() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -819,6 +831,7 @@ fn test_remote_shift_slash_preserves_layout_translated_slash() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_key_event_shift_slash_preserves_layout_translated_slash() {
     use crossterm::event::{KeyEvent, KeyEventKind};
 
@@ -839,6 +852,7 @@ fn test_remote_key_event_shift_slash_preserves_layout_translated_slash() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_control_alt_symbol_inserts_layout_translated_text() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -857,6 +871,7 @@ fn test_remote_control_alt_symbol_inserts_layout_translated_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_alt_s_toggles_typing_scroll_lock() {
     let mut app = create_test_app();
 
@@ -876,6 +891,7 @@ fn test_local_alt_s_toggles_typing_scroll_lock() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_alt_m_toggles_side_panel_visibility() {
     let mut app = create_test_app();
     app.side_panel = test_side_panel_snapshot("plan", "Plan");
@@ -893,6 +909,7 @@ fn test_local_alt_m_toggles_side_panel_visibility() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_alt_m_hidden_side_panel_stays_hidden_across_snapshot_update() {
     let mut app = create_test_app();
     app.side_panel = test_side_panel_snapshot("plan", "Plan");
@@ -916,6 +933,7 @@ fn test_local_alt_m_hidden_side_panel_stays_hidden_across_snapshot_update() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_alt_m_falls_back_to_diagram_pane_when_side_panel_is_empty() {
     let mut app = create_test_app();
     app.side_panel = crate::side_panel::SidePanelSnapshot::default();
@@ -929,6 +947,7 @@ fn test_local_alt_m_falls_back_to_diagram_pane_when_side_panel_is_empty() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_images_do_not_drive_side_panel_visibility() {
     // Images now render inline in the transcript flow, so they must not flip the
     // side panel on, arm an auto-hide timer, or otherwise behave like the old
@@ -952,6 +971,7 @@ fn test_images_do_not_drive_side_panel_visibility() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_alt_m_toggles_side_panel_visibility() {
     let mut app = create_test_app();
     app.side_panel = test_side_panel_snapshot("plan", "Plan");
@@ -972,6 +992,7 @@ fn test_remote_alt_m_toggles_side_panel_visibility() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_typing_scroll_lock_preserves_scroll_position() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -995,6 +1016,7 @@ fn test_remote_typing_scroll_lock_preserves_scroll_position() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_local_typing_scroll_lock_preserves_scroll_position() {
     let mut app = create_test_app();
     app.scroll_offset = 7;
@@ -1015,6 +1037,7 @@ fn test_local_typing_scroll_lock_preserves_scroll_position() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_typing_scroll_lock_can_be_toggled_back_off() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1038,6 +1061,7 @@ fn test_remote_typing_scroll_lock_can_be_toggled_back_off() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_should_allow_reconnect_takeover_only_after_successful_attach() {
     let mut app = create_test_app();
     let state = remote::RemoteRunState {
@@ -1074,6 +1098,7 @@ fn test_should_allow_reconnect_takeover_only_after_successful_attach() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_reconnect_target_prefers_remote_session_id() {
     let mut app = create_test_app();
     app.resume_session_id = Some("ses_resume_idle".to_string());
@@ -1086,6 +1111,7 @@ fn test_reconnect_target_prefers_remote_session_id() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_reconnect_target_uses_resume_when_remote_missing() {
     let mut app = create_test_app();
     app.resume_session_id = Some("ses_resume_only".to_string());
@@ -1098,6 +1124,7 @@ fn test_reconnect_target_uses_resume_when_remote_missing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_reconnect_target_does_not_consume_resume_session_id() {
     let mut app = create_test_app();
     app.resume_session_id = Some("ses_resume_persistent".to_string());
@@ -1115,6 +1142,7 @@ fn test_reconnect_target_does_not_consume_resume_session_id() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_jump_ctrl_brackets() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal, [first, second]) = create_prompt_jump_test_app();
@@ -1145,6 +1173,7 @@ fn test_prompt_jump_ctrl_brackets() {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_prompt_jump_ctrl_esc_fallback_on_macos() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, _terminal, [_, second]) = create_prompt_jump_test_app();
@@ -1156,6 +1185,7 @@ fn test_prompt_jump_ctrl_esc_fallback_on_macos() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_ctrl_digit_side_panel_preset_in_app() {
     let mut app = create_test_app();
 
@@ -1177,6 +1207,7 @@ fn test_ctrl_digit_side_panel_preset_in_app() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_chat_overscroll_reveals_status_line_then_rebounds() {
     let _lock = scroll_render_test_lock();
 

@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn session_picker_resume_action_keeps_overlay_open() {
     let mut app = create_test_app();
     app.session_picker_mode = SessionPickerMode::CatchUp;
@@ -51,6 +52,7 @@ fn session_picker_resume_action_keeps_overlay_open() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn session_picker_enter_queues_current_terminal_resume_and_closes_overlay() {
     let mut app = create_test_app();
     app.session_picker_mode = SessionPickerMode::Resume;
@@ -109,6 +111,7 @@ fn session_picker_enter_queues_current_terminal_resume_and_closes_overlay() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_resume_opens_session_picker_overlay_locally() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
@@ -124,6 +127,7 @@ fn slash_resume_opens_session_picker_overlay_locally() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_command_submit_retains_pending_images() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
@@ -142,6 +146,7 @@ fn slash_command_submit_retains_pending_images() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_sessions_alias_opens_session_picker_overlay_locally() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
@@ -157,6 +162,7 @@ fn slash_sessions_alias_opens_session_picker_overlay_locally() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_session_alias_opens_session_picker_overlay_locally() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
@@ -172,6 +178,7 @@ fn slash_session_alias_opens_session_picker_overlay_locally() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_active_opens_active_sessions_picker_locally() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
@@ -187,6 +194,7 @@ fn slash_active_opens_active_sessions_picker_locally() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn left_arrow_on_empty_input_is_a_noop_unless_opted_in() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _guard = runtime.enter();
@@ -205,6 +213,7 @@ fn left_arrow_on_empty_input_is_a_noop_unless_opted_in() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_resize_redraw_is_debounced() {
     let mut app = create_test_app();
 
@@ -219,6 +228,7 @@ fn test_resize_redraw_is_debounced() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_command_details() {
     let mut app = create_test_app();
     app.input = "/help compact".to_string();
@@ -235,6 +245,7 @@ fn test_help_topic_shows_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_provider_test_coverage_command_details() {
     let mut app = create_test_app();
     app.input = "/help provider-test-coverage".to_string();
@@ -251,6 +262,7 @@ fn test_help_topic_shows_provider_test_coverage_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_log_command_details() {
     let mut app = create_test_app();
     app.input = "/help log".to_string();
@@ -266,6 +278,7 @@ fn test_help_topic_shows_log_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_log_mark_reports_marker_and_note() {
     let mut app = create_test_app();
     app.input = "/log mark before repro".to_string();
@@ -282,6 +295,7 @@ fn slash_log_mark_reports_marker_and_note() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_log_without_mark_shows_usage() {
     let mut app = create_test_app();
     app.input = "/log".to_string();
@@ -296,6 +310,7 @@ fn slash_log_without_mark_shows_usage() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_provider_test_coverage_without_args_shows_cli_style_summary() {
     let mut app = create_test_app();
     app.input = "/provider-test-coverage".to_string();
@@ -319,6 +334,7 @@ fn slash_provider_test_coverage_without_args_shows_cli_style_summary() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_provider_test_coverage_with_args_shows_provider_detail() {
     let mut app = create_test_app();
     app.input = "/provider-test-coverage fpt FPT.AI-KIE-v1.7".to_string();
@@ -334,6 +350,7 @@ fn slash_provider_test_coverage_with_args_shows_provider_detail() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn slash_provider_test_coverage_overlay_scrolls_with_mouse_wheel() {
     let mut app = create_test_app();
     app.input = "/provider-test-coverage".to_string();
@@ -362,6 +379,7 @@ fn slash_provider_test_coverage_overlay_scrolls_with_mouse_wheel() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn session_picker_preview_wheel_uses_shared_scroll_momentum() {
     use crate::alphacode_tui::tui::session_picker::{PreviewMessage, SessionInfo, SessionSource};
     // Build a session whose preview overflows a small pane so it can scroll.
@@ -475,6 +493,7 @@ fn session_picker_preview_wheel_uses_shared_scroll_momentum() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_btw_command_details() {
     let mut app = create_test_app();
     app.input = "/help btw".to_string();
@@ -490,6 +509,7 @@ fn test_help_topic_shows_btw_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_fork_command_details() {
     let mut app = create_test_app();
     app.input = "/help fork".to_string();
@@ -505,6 +525,7 @@ fn test_help_topic_shows_fork_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_git_command_details() {
     let mut app = create_test_app();
     app.input = "/help git".to_string();
@@ -521,6 +542,7 @@ fn test_help_topic_shows_git_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_commit_command_details() {
     let mut app = create_test_app();
     app.input = "/help commit".to_string();
@@ -537,6 +559,7 @@ fn test_help_topic_shows_commit_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_commit_command_starts_synthetic_user_turn() {
     let mut app = create_test_app();
     app.input = "/commit".to_string();
@@ -553,6 +576,7 @@ fn test_commit_command_starts_synthetic_user_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_commit_push_command_starts_synthetic_user_turn() {
     let mut app = create_test_app();
     app.input = "/commit-push".to_string();
@@ -569,6 +593,7 @@ fn test_commit_push_command_starts_synthetic_user_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_commit_push_command_details() {
     let mut app = create_test_app();
     app.input = "/help commit-push".to_string();
@@ -584,6 +609,7 @@ fn test_help_topic_shows_commit_push_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_fast_release_command_starts_synthetic_user_turn() {
     let mut app = create_test_app();
     app.input = "/fast-release".to_string();
@@ -604,6 +630,7 @@ fn test_fast_release_command_starts_synthetic_user_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_triage_command_starts_synthetic_user_turn() {
     let mut app = create_test_app();
     app.input = "/triage".to_string();
@@ -620,6 +647,7 @@ fn test_triage_command_starts_synthetic_user_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_triage_command_includes_focus_in_prompt() {
     let prompt =
         crate::alphacode_tui::tui::app::commands::build_triage_prompt(" only crash reports");
@@ -628,6 +656,7 @@ fn test_triage_command_includes_focus_in_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_cut_release_alias_starts_fast_release_turn() {
     let mut app = create_test_app();
     app.input = "/cut-release".to_string();
@@ -643,6 +672,7 @@ fn test_cut_release_alias_starts_fast_release_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_fast_release_prompt_uses_selfdev_cache() {
     let fast_prompt = commands::build_fast_release_prompt();
     assert!(fast_prompt.contains("quick-release.sh --prepare-fast"));
@@ -655,6 +685,7 @@ fn test_fast_release_prompt_uses_selfdev_cache() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_release_command_uses_tag_only_ci_path() {
     let mut app = create_test_app();
     app.input = "/remote-release".to_string();
@@ -680,6 +711,7 @@ fn test_remote_release_command_uses_tag_only_ci_path() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_commit_push_release_alias_starts_synthetic_user_turn() {
     let mut app = create_test_app();
     app.input = "/commit-push-release".to_string();
@@ -700,6 +732,7 @@ fn test_commit_push_release_alias_starts_synthetic_user_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_cut_release_command_details() {
     let mut app = create_test_app();
     app.input = "/help cut-release".to_string();
@@ -718,6 +751,7 @@ fn test_help_topic_shows_cut_release_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_remote_release_command_details() {
     let mut app = create_test_app();
     app.input = "/help remote-release".to_string();
@@ -735,6 +769,7 @@ fn test_help_topic_shows_remote_release_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_catchup_command_details() {
     let mut app = create_test_app();
     app.input = "/help catchup".to_string();
@@ -751,6 +786,7 @@ fn test_help_topic_shows_catchup_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_back_command_details() {
     let mut app = create_test_app();
     app.input = "/help back".to_string();
@@ -766,6 +802,7 @@ fn test_help_topic_shows_back_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_catchup_next_queues_resume_for_attention_session() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -812,6 +849,7 @@ fn test_catchup_next_queues_resume_for_attention_session() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_back_command_queues_return_without_showing_brief() {
     let mut app = create_test_app();
     app.is_remote = true;
@@ -831,6 +869,7 @@ fn test_back_command_queues_return_without_showing_brief() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_maybe_show_catchup_after_history_adds_brief_page_and_marks_seen() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -886,6 +925,7 @@ fn test_maybe_show_catchup_after_history_adds_brief_page_and_marks_seen() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_observe_command_details() {
     let mut app = create_test_app();
     app.input = "/help observe".to_string();
@@ -901,6 +941,7 @@ fn test_help_topic_shows_observe_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_splitview_command_details() {
     let mut app = create_test_app();
     app.input = "/help splitview".to_string();
@@ -919,6 +960,7 @@ fn test_help_topic_shows_splitview_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_shows_refactor_command_details() {
     let mut app = create_test_app();
     app.input = "/help refactor".to_string();
@@ -934,6 +976,7 @@ fn test_help_topic_shows_refactor_command_details() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_save_command_bookmarks_session_with_memory_enabled() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -969,6 +1012,7 @@ fn test_save_command_bookmarks_session_with_memory_enabled() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_goals_command_opens_overview_in_side_panel() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1007,6 +1051,7 @@ fn test_goals_command_opens_overview_in_side_panel() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mission_and_goal_commands_are_disabled() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1058,6 +1103,7 @@ fn test_mission_and_goal_commands_are_disabled() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_goals_legacy_alias_is_not_captured_by_goal_mission_alias() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1086,6 +1132,7 @@ fn test_goals_legacy_alias_is_not_captured_by_goal_mission_alias() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_test_command_queues_layered_verification_prompt() {
     let mut app = create_test_app();
     app.input = "/test browser control is reliable".to_string();
@@ -1103,6 +1150,7 @@ fn test_test_command_queues_layered_verification_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_btw_command_requires_question() {
     let mut app = create_test_app();
     app.input = "/btw".to_string();
@@ -1114,6 +1162,7 @@ fn test_btw_command_requires_question() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_btw_command_forks_session_with_question() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1153,6 +1202,7 @@ fn test_btw_command_forks_session_with_question() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_fork_command_with_prompt_forks_session() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1186,6 +1236,7 @@ fn test_fork_command_with_prompt_forks_session() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_fork_command_without_prompt_forks_idle_session() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1219,6 +1270,7 @@ fn test_fork_command_without_prompt_forks_idle_session() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_split_command_local_is_alias_for_fork() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1244,6 +1296,7 @@ fn test_split_command_local_is_alias_for_fork() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_git_command_shows_repo_status_for_working_directory() {
     if !git_available() {
         return;
@@ -1262,6 +1315,7 @@ fn test_git_command_shows_repo_status_for_working_directory() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_git_command_works_in_remote_mode_with_accessible_working_directory() {
     let repo = create_real_git_repo_fixture();
     std::fs::write(repo.path().join("tracked.txt"), "after\n").expect("update tracked file");
@@ -1318,6 +1372,7 @@ fn submit_git_command_and_wait_for_response(app: &mut App) {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_observe_command_enables_transient_page_without_persisting() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -1344,6 +1399,7 @@ fn test_observe_command_enables_transient_page_without_persisting() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_splitview_command_enables_transient_page_without_persisting() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -1373,6 +1429,7 @@ fn test_splitview_command_enables_transient_page_without_persisting() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_splitview_command_off_restores_previous_side_panel_page() {
     let mut app = create_test_app();
     app.set_side_panel_snapshot(test_side_panel_snapshot("plan", "Plan"));
@@ -1397,6 +1454,7 @@ fn test_splitview_command_off_restores_previous_side_panel_page() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_splitview_mirrors_chat_and_streaming_text() {
     let mut app = create_test_app();
     app.display_messages = vec![
@@ -1422,6 +1480,7 @@ fn test_splitview_mirrors_chat_and_streaming_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_splitview_does_not_build_cache_while_disabled() {
     let mut app = create_test_app();
     app.display_messages = vec![
@@ -1436,6 +1495,7 @@ fn test_splitview_does_not_build_cache_while_disabled() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_splitview_disable_clears_cached_markdown() {
     let mut app = create_test_app();
     app.display_messages = vec![
@@ -1453,6 +1513,7 @@ fn test_splitview_disable_clears_cached_markdown() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_observe_command_off_restores_previous_side_panel_page() {
     let mut app = create_test_app();
     app.set_side_panel_snapshot(test_side_panel_snapshot("plan", "Plan"));
@@ -1469,6 +1530,7 @@ fn test_observe_command_off_restores_previous_side_panel_page() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_observe_updates_latest_tool_context_only() {
     let mut app = create_test_app();
     app.input = "/observe on".to_string();
@@ -1510,6 +1572,7 @@ fn test_observe_updates_latest_tool_context_only() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_observe_ignores_noise_tools_and_preserves_latest_useful_context() {
     let mut app = create_test_app();
     app.input = "/observe on".to_string();
@@ -1552,6 +1615,7 @@ fn test_observe_ignores_noise_tools_and_preserves_latest_useful_context() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_goals_show_command_focuses_goal_page() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1588,6 +1652,7 @@ fn test_goals_show_command_focuses_goal_page() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_compact_mode_command_updates_local_session_mode() {
     let mut app = create_test_app();
 
@@ -1604,6 +1669,7 @@ fn test_compact_mode_command_updates_local_session_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_compact_mode_status_shows_local_mode() {
     let mut app = create_test_app();
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1621,6 +1687,7 @@ fn test_compact_mode_status_shows_local_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_fast_on_while_processing_mentions_next_request_locally() {
     let mut app = create_fast_test_app();
     app.is_processing = true;

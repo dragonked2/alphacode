@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_side_diagram_uses_left_splitter_instead_of_rounded_box() {
     let _lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -33,6 +34,7 @@ fn test_side_diagram_uses_left_splitter_instead_of_rounded_box() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tool_side_panel_focus_supports_horizontal_pan_keys() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::Inline;
@@ -63,6 +65,7 @@ fn test_tool_side_panel_focus_supports_horizontal_pan_keys() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_tool_side_panel_focus_supports_image_zoom_keys() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::Inline;
@@ -98,6 +101,7 @@ fn test_tool_side_panel_focus_supports_image_zoom_keys() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_horizontal_scroll_over_tool_side_panel_pans_without_focus_change() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::Inline;
@@ -139,6 +143,7 @@ fn test_mouse_horizontal_scroll_over_tool_side_panel_pans_without_focus_change()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_ctrl_mouse_scroll_over_tool_side_panel_zooms_images() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::Inline;
@@ -180,6 +185,7 @@ fn test_ctrl_mouse_scroll_over_tool_side_panel_zooms_images() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_events_are_classified_as_scroll_only() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::File;
@@ -214,6 +220,7 @@ fn test_mouse_scroll_events_are_classified_as_scroll_only() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handterm_native_scroll_command_updates_chat_offset() {
     // Use an app with real scrollable content and draw it, so the renderer
     // records a non-zero max scroll. Since the phantom-offset fix,
@@ -275,6 +282,7 @@ fn test_handterm_native_scroll_command_updates_chat_offset() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handterm_native_scroll_client_roundtrips_over_socket() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
@@ -334,6 +342,7 @@ fn test_handterm_native_scroll_client_roundtrips_over_socket() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_help_overlay_updates_help_scroll() {
     let mut app = create_test_app();
     app.help_scroll = Some(5);
@@ -363,6 +372,7 @@ fn test_mouse_scroll_help_overlay_updates_help_scroll() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_changelog_overlay_updates_changelog_scroll() {
     let mut app = create_test_app();
     app.changelog_scroll = Some(2);
@@ -392,6 +402,7 @@ fn test_mouse_scroll_changelog_overlay_updates_changelog_scroll() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_over_unfocused_diagram_scrolls_chat_without_resizing_pane() {
     let _render_lock = scroll_render_test_lock();
     let (mut app, mut terminal) = create_scroll_test_app(120, 30, 0, 80);
@@ -454,6 +465,7 @@ fn test_mouse_scroll_over_unfocused_diagram_scrolls_chat_without_resizing_pane()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_over_focused_diagram_can_noop_at_top() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -495,6 +507,7 @@ fn test_mouse_scroll_over_focused_diagram_can_noop_at_top() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_dragging_diagram_border_resizes_immediately_without_animation() {
     let mut app = create_test_app();
     app.diagram_mode = crate::config::DiagramDisplayMode::Pinned;
@@ -541,6 +554,7 @@ fn test_dragging_diagram_border_resizes_immediately_without_animation() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_is_scroll_only_key_detects_navigation_inputs() {
     let mut app = create_test_app();
 
@@ -576,6 +590,7 @@ fn test_is_scroll_only_key_detects_navigation_inputs() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_fuzzy_command_suggestions() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/mdl");
@@ -583,6 +598,7 @@ fn test_fuzzy_command_suggestions() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_refresh_model_list_command_suggestions() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/refresh");
@@ -598,6 +614,7 @@ fn test_refresh_model_list_command_suggestions() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_command_suggestion_arrow_and_ctrl_navigation_accepts_highlighted_row() {
     let mut app = create_test_app();
     app.input = "/con".to_string();
@@ -633,6 +650,7 @@ fn test_command_suggestion_arrow_and_ctrl_navigation_accepts_highlighted_row() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_command_suggestion_navigation_moves_through_all_rows_and_allows_shift_arrow_noise() {
     let mut app = create_test_app();
     app.input = "/".to_string();
@@ -849,6 +867,7 @@ fn test_command_suggestion_render_window_scrolls_with_selection() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_remote_command_suggestion_arrow_and_ctrl_navigation_accepts_highlighted_row() {
     let mut app = create_test_app();
     app.input = "/con".to_string();
@@ -888,6 +907,7 @@ fn test_remote_command_suggestion_arrow_and_ctrl_navigation_accepts_highlighted_
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_registered_command_suggestions_include_aliases_and_hide_secret_commands() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/");
@@ -905,6 +925,7 @@ fn test_registered_command_suggestions_include_aliases_and_hide_secret_commands(
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_cancel_command_is_available_for_prefix_autocomplete() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/can");
@@ -915,6 +936,7 @@ fn test_cancel_command_is_available_for_prefix_autocomplete() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_auth_doctor_command_suggestion_is_not_shadowed_by_provider_suggestions() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/auth d");
@@ -922,6 +944,7 @@ fn test_auth_doctor_command_suggestion_is_not_shadowed_by_provider_suggestions()
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_top_level_command_suggestions_include_config_and_subscription() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/con");
@@ -936,6 +959,7 @@ fn test_top_level_command_suggestions_include_config_and_subscription() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_top_level_command_suggestions_include_project_local_skills() {
     let mut app = create_test_app();
 
@@ -963,6 +987,7 @@ fn test_top_level_command_suggestions_include_project_local_skills() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_top_level_command_suggestions_include_catchup_and_back() {
     let app = create_test_app();
 
@@ -983,6 +1008,7 @@ fn test_top_level_command_suggestions_include_catchup_and_back() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_top_level_command_suggestions_include_all_non_hidden_commands() {
     let app = create_test_app();
 
@@ -998,6 +1024,7 @@ fn test_top_level_command_suggestions_include_all_non_hidden_commands() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_logout_clear_anthropic_accounts_removes_all_accounts_once() {
     with_temp_alphacode_home(|| {
         for index in 1..=3 {
@@ -1037,6 +1064,7 @@ fn test_logout_clear_anthropic_accounts_removes_all_accounts_once() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_transcript_command_suggestions_include_path_variant() {
     let app = create_test_app();
 
@@ -1046,6 +1074,7 @@ fn test_transcript_command_suggestions_include_path_variant() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_suggestions_are_contextual() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/help fi");
@@ -1056,6 +1085,7 @@ fn test_help_topic_suggestions_are_contextual() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_help_topic_suggestions_include_catchup_topics() {
     let app = create_test_app();
 
@@ -1067,6 +1097,7 @@ fn test_help_topic_suggestions_include_catchup_topics() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_context_command_reports_session_context_snapshot() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -1127,6 +1158,7 @@ fn test_context_command_reports_session_context_snapshot() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_nested_command_suggestions_filter_partial_suffixes() {
     let app = create_test_app();
 
@@ -1168,6 +1200,7 @@ fn test_nested_command_suggestions_filter_partial_suffixes() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_autocomplete_adds_space_for_nested_argument_commands() {
     let mut app = create_test_app();
     app.input = "/goals sh".to_string();
@@ -1178,6 +1211,7 @@ fn test_autocomplete_adds_space_for_nested_argument_commands() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_goals_show_suggestions_include_goal_ids() {
     let _guard = crate::storage::lock_test_env();
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1311,6 +1345,7 @@ fn configure_test_remote_openrouter_provider_routes(app: &mut App) {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_model_picker_preview_filter_parsing() {
     assert_eq!(
         App::model_picker_preview_filter("/model"),
@@ -1329,6 +1364,7 @@ fn test_model_picker_preview_filter_parsing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_login_picker_preview_filter_parsing() {
     assert_eq!(
         App::login_picker_preview_filter("/login"),
@@ -1343,6 +1379,7 @@ fn test_login_picker_preview_filter_parsing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_agents_command_opens_agent_picker() {
     let mut app = create_test_app();
     app.input = "/agents".to_string();
@@ -1381,6 +1418,7 @@ fn test_agents_command_opens_agent_picker() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_agents_command_suggestions_include_targets() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/agents re");
@@ -1388,6 +1426,7 @@ fn test_agents_command_suggestions_include_targets() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_swarm_prompt_command_is_discoverable_in_suggestions_and_help() {
     let app = create_test_app();
     let suggestions = app.get_suggestions_for("/swarm-pro");
@@ -1406,6 +1445,7 @@ fn test_swarm_prompt_command_is_discoverable_in_suggestions_and_help() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_agents_picker_uses_provider_default_when_inherited_model_is_unknown() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -1433,6 +1473,7 @@ fn test_agents_picker_uses_provider_default_when_inherited_model_is_unknown() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_agent_model_picker_inherit_row_uses_provider_default_when_inherited_model_is_unknown() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();

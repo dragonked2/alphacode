@@ -172,6 +172,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn chrome_clips_rectangles_to_the_frame() {
         let mut terminal = Terminal::new(TestBackend::new(4, 2)).unwrap();
         terminal

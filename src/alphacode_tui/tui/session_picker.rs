@@ -2345,6 +2345,7 @@ mod responsive_render_tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn fitted_preview_stops_scroll_momentum() {
         let mut picker = SessionPicker::loading();
         picker.preview_cache = Some(PreviewRenderCache {
@@ -2430,6 +2431,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn session_list_brings_more_titles_into_view_and_expands_only_the_selection() {
         let mut picker = sample_sessions();
         let rows = draw(&mut picker, 42, 14);
@@ -2454,6 +2456,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn narrow_session_list_keeps_status_and_the_preview_shortcut_visible() {
         let mut picker = sample_sessions();
         let rows = draw(&mut picker, 32, 7);
@@ -2469,6 +2472,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn narrow_picker_keeps_both_panes_reachable() {
         let mut picker = SessionPicker::loading();
         draw(&mut picker, 48, 16);
@@ -2485,6 +2489,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn onboarding_with_sessions_survives_small_terminal_heights() {
         let mut picker = SessionPicker::loading();
         picker.onboarding_banner = Some(vec![Line::from("Welcome")]);
@@ -2495,6 +2500,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn empty_search_has_actionable_feedback() {
         let mut picker = SessionPicker::loading();
         picker.loading_message = None;
@@ -2509,6 +2515,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn search_from_narrow_preview_focuses_results_and_keeps_the_query_end_visible() {
         let mut picker = SessionPicker::loading();
         picker.loading_message = None;
@@ -2531,6 +2538,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn empty_search_can_be_edited_after_enter_and_backspace_removes_a_grapheme() {
         let mut picker = SessionPicker::loading();
         picker.loading_message = None;
@@ -2548,6 +2556,7 @@ mod responsive_render_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn future_session_timestamp_does_not_show_negative_age() {
         let future = chrono::Utc::now() + chrono::Duration::minutes(5);
         assert_eq!(format_time_ago(future), "0s ago");

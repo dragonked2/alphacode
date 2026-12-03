@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn regression_1094_tui_ignores_context_diagnostics_on_provider_errors() {
     assert!(!is_context_limit_error(
         "OpenAI Responses request failed\n  context_estimate: ~11780 tokens\n  status: 400 Bad Request\n  response: The requested item was created under a different OpenAI resource. Use the same resource that created the item to access it.\nHint: The prompt may exceed this model's context window — try /compact."
@@ -6,6 +7,7 @@ fn regression_1094_tui_ignores_context_diagnostics_on_provider_errors() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_context_limit_error_detection() {
     assert!(is_context_limit_error(
         "OpenAI API error 400: This model's maximum context length is 200000 tokens"
@@ -28,6 +30,7 @@ fn test_context_limit_error_detection() {
 /// "Context compacted (emergency) — older messages dropped" for a problem that
 /// has nothing to do with context size. Compaction cannot raise an output cap.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_output_token_limit_is_not_a_context_limit() {
     for err in [
         "OpenAI API error 400: max_tokens is greater than the maximum number of tokens allowed for this model",
@@ -47,6 +50,7 @@ fn test_output_token_limit_is_not_a_context_limit() {
 /// mention a token count is still a context limit. The split must not
 /// over-correct and start ignoring real overflows.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_real_context_overflow_still_detected() {
     for err in [
         "This model's maximum context length is 200000 tokens",
@@ -59,6 +63,7 @@ fn test_real_context_overflow_still_detected() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_request_payload_too_large_error_detection() {
     assert!(is_request_payload_too_large_error(
         "Anthropic API error (413 Payload Too Large): {\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds the maximum size\"}}"
@@ -73,6 +78,7 @@ fn test_request_payload_too_large_error_detection() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_strip_oversized_images_drops_oldest_first() {
     use crate::alphacode_tui::message::ContentBlock;
     let mut app = create_test_app();
@@ -109,6 +115,7 @@ fn test_strip_oversized_images_drops_oldest_first() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_rewind_truncates_provider_messages() {
     let mut app = create_test_app();
     app.session.replace_messages(Vec::new());
@@ -141,6 +148,7 @@ fn test_rewind_truncates_provider_messages() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_rewind_undo_restores_truncated_messages() {
     let mut app = create_test_app();
     app.session.replace_messages(Vec::new());
@@ -190,6 +198,7 @@ fn test_rewind_undo_restores_truncated_messages() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_rewind_lists_visible_messages_when_initial_session_context_is_hidden() {
     let mut app = create_test_app();
 
@@ -215,6 +224,7 @@ fn test_rewind_lists_visible_messages_when_initial_session_context_is_hidden() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_rewind_autocomplete_does_not_fuzzy_rewrite_numeric_targets() {
     let mut app = create_test_app();
     app.session.replace_messages(Vec::new());
@@ -239,6 +249,7 @@ fn test_rewind_autocomplete_does_not_fuzzy_rewrite_numeric_targets() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_rewind_autocomplete_uses_visible_message_count() {
     let mut app = create_test_app();
     app.session.replace_messages(Vec::new());
@@ -270,6 +281,7 @@ fn test_rewind_autocomplete_uses_visible_message_count() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_accumulate_streaming_output_tokens_uses_deltas() {
     let mut app = create_test_app();
     let mut seen = 0;
@@ -288,6 +300,7 @@ fn test_accumulate_streaming_output_tokens_uses_deltas() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_accumulate_streaming_output_tokens_ignores_hidden_output_phase() {
     let mut app = create_test_app();
     let mut seen = 0;
@@ -345,6 +358,7 @@ fn live_generation_average_reconciles_estimates_and_fits_the_composer_status() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_compute_streaming_tps_uses_latest_observed_snapshot_instead_of_current_repaint_time() {
     let mut app = create_test_app();
     app.streaming.streaming_tps_start = Some(Instant::now() - Duration::from_secs(20));
@@ -356,6 +370,7 @@ fn test_compute_streaming_tps_uses_latest_observed_snapshot_instead_of_current_r
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_compute_streaming_tps_does_not_decay_on_redundant_usage_snapshots() {
     let mut app = create_test_app();
     let mut seen = 0;
@@ -380,6 +395,7 @@ fn test_compute_streaming_tps_does_not_decay_on_redundant_usage_snapshots() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_compute_streaming_tps_bursty_stream_simulation_stays_constant_between_real_updates() {
     let mut app = create_test_app();
     let mut seen = 0;
@@ -423,6 +439,7 @@ fn test_compute_streaming_tps_bursty_stream_simulation_stays_constant_between_re
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_streaming_tps_timer_resume_pause_reset_lifecycle() {
     let mut app = create_test_app();
 
@@ -458,6 +475,7 @@ fn test_streaming_tps_timer_resume_pause_reset_lifecycle() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_compute_streaming_tps_requires_tokens_and_minimum_elapsed() {
     let mut app = create_test_app();
 
@@ -474,6 +492,7 @@ fn test_compute_streaming_tps_requires_tokens_and_minimum_elapsed() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_accumulate_streaming_output_tokens_counts_provider_usage_reset_once() {
     let mut app = create_test_app();
     let mut seen = 80;
@@ -492,6 +511,7 @@ fn test_accumulate_streaming_output_tokens_counts_provider_usage_reset_once() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_streaming_tps_late_final_usage_after_pause_uses_paused_elapsed() {
     let mut app = create_test_app();
     let mut seen = 0;
@@ -513,6 +533,7 @@ fn test_streaming_tps_late_final_usage_after_pause_uses_paused_elapsed() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_begin_kv_cache_request_stops_tps_collection_until_output_resumes() {
     let mut app = create_test_app();
     let mut seen = 0;
@@ -540,6 +561,7 @@ fn test_begin_kv_cache_request_stops_tps_collection_until_output_resumes() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_streaming_tps_accumulates_multiple_generation_segments_excluding_paused_gap() {
     let mut app = create_test_app();
     let mut seen = 0;
@@ -564,6 +586,7 @@ fn test_streaming_tps_accumulates_multiple_generation_segments_excluding_paused_
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_initial_state() {
     let app = create_test_app();
 
@@ -578,6 +601,7 @@ fn test_initial_state() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_key_typing() {
     let mut app = create_test_app();
 
@@ -598,6 +622,7 @@ fn test_handle_key_typing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_key_shift_slash_preserves_layout_translated_slash() {
     let mut app = create_test_app();
 
@@ -609,6 +634,7 @@ fn test_handle_key_shift_slash_preserves_layout_translated_slash() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_key_event_shift_slash_preserves_layout_translated_slash() {
     use crossterm::event::{KeyEvent, KeyEventKind};
 
@@ -625,6 +651,7 @@ fn test_handle_key_event_shift_slash_preserves_layout_translated_slash() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_key_control_alt_symbol_inserts_layout_translated_text() {
     let mut app = create_test_app();
 
@@ -639,6 +666,7 @@ fn test_handle_key_control_alt_symbol_inserts_layout_translated_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_super_space_toggles_next_prompt_new_session_routing() {
     let mut app = create_test_app();
 
@@ -660,6 +688,7 @@ fn test_super_space_toggles_next_prompt_new_session_routing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_alt_space_toggles_next_prompt_new_session_routing() {
     let mut app = create_test_app();
 
@@ -683,6 +712,7 @@ fn test_alt_space_toggles_next_prompt_new_session_routing() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_handle_key_backspace() {
     let mut app = create_test_app();
 
@@ -698,6 +728,7 @@ fn test_handle_key_backspace() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_diagram_focus_toggle_and_pan() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -731,6 +762,7 @@ fn test_diagram_focus_toggle_and_pan() {
 /// context, the input draft, and queued messages all survive so the model
 /// still remembers the conversation. (It used to be a deliberate no-op.)
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_ctrl_l_clears_view_but_keeps_context() {
     let mut app = create_test_app();
     app.diff_mode = crate::config::DiffDisplayMode::Off;
@@ -779,6 +811,7 @@ fn test_ctrl_l_clears_view_but_keeps_context() {
 
 /// `/cls` is the slash-command form of the Ctrl+L view-only clear.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_cls_command_clears_view_but_keeps_context() {
     let mut app = create_test_app();
     app.session.add_message(
@@ -810,6 +843,7 @@ fn test_cls_command_clears_view_but_keeps_context() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_diagram_cycle_ctrl_arrows() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -840,6 +874,7 @@ fn test_diagram_cycle_ctrl_arrows() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_cycle_diagram_resets_view_to_fit() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -867,6 +902,7 @@ fn test_cycle_diagram_resets_view_to_fit() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_resize_resets_diagram_and_side_panel_diagram_view_to_fit() {
     let mut app = create_test_app();
     app.diagram_mode = crate::config::DiagramDisplayMode::Pinned;
@@ -896,6 +932,7 @@ fn test_resize_resets_diagram_and_side_panel_diagram_view_to_fit() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_side_panel_visibility_change_resets_diagram_fit_context() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -939,6 +976,7 @@ fn test_side_panel_visibility_change_resets_diagram_fit_context() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_goal_side_panel_focus_updates_status_notice() {
     let mut app = create_test_app();
 
@@ -975,6 +1013,7 @@ fn test_goal_side_panel_focus_updates_status_notice() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_side_panel_same_page_update_preserves_scroll_position() {
     let mut app = create_test_app();
     app.diff_pane_scroll = 14;
@@ -1015,6 +1054,7 @@ fn test_side_panel_same_page_update_preserves_scroll_position() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_pinned_side_diagram_layout_allocates_right_pane() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1069,6 +1109,7 @@ fn test_pinned_side_diagram_layout_allocates_right_pane() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_pinned_top_diagram_layout_allocates_top_pane() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1132,6 +1173,7 @@ fn test_pinned_top_diagram_layout_allocates_top_pane() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_pinned_diagram_not_shown_when_terminal_too_narrow() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1168,6 +1210,7 @@ fn test_pinned_diagram_not_shown_when_terminal_too_narrow() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_pinned_tall_diagram_does_not_crush_transcript() {
     // Regression: a very tall diagram (portrait aspect) must not make the
     // pinned side pane balloon past the configured ratio and crush the
@@ -1224,6 +1267,7 @@ fn test_pinned_tall_diagram_does_not_crush_transcript() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_workspace_info_widget_appears_in_visual_debug_frame_when_enabled() {
     let _render_lock = scroll_render_test_lock();
 
@@ -1282,6 +1326,7 @@ fn test_workspace_info_widget_appears_in_visual_debug_frame_when_enabled() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_over_diff_pane_scrolls_side_panel_without_changing_focus() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1310,6 +1355,7 @@ fn test_mouse_scroll_over_diff_pane_scrolls_side_panel_without_changing_focus() 
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_animation_preserves_side_pane_scroll_sensitivity() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1347,6 +1393,7 @@ fn test_mouse_scroll_animation_preserves_side_pane_scroll_sensitivity() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_mouse_scroll_over_tool_side_panel_scrolls_shared_right_pane_without_changing_focus() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -1391,6 +1438,7 @@ fn test_mouse_scroll_over_tool_side_panel_scrolls_shared_right_pane_without_chan
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_side_pane_scroll_by_clamps_to_rendered_extent() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();

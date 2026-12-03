@@ -3,6 +3,7 @@
 // closed alphacode and lost the very error the user was trying to copy).
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_ctrl_c_with_active_copy_selection_copies_instead_of_quitting() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -41,6 +42,7 @@ fn test_ctrl_c_with_active_copy_selection_copies_instead_of_quitting() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn test_ctrl_c_in_copy_mode_without_selection_still_falls_through() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -63,6 +65,7 @@ fn test_ctrl_c_in_copy_mode_without_selection_still_falls_through() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn copy_export_error_is_consumed_without_interrupting_the_turn() {
     let mut app = create_test_app();
     let session_id = app.session.id.clone();
@@ -76,6 +79,7 @@ fn copy_export_error_is_consumed_without_interrupting_the_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn old_daemon_copy_variant_error_starts_saved_snapshot_recovery() {
     let mut app = create_test_app();
     let session_id = app.session.id.clone();

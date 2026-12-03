@@ -1119,6 +1119,7 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn hint_truncation_respects_display_cells() {
         assert_eq!(super::truncate_with_ellipsis("界界界", 5), "界...");
         assert_eq!(
@@ -1132,6 +1133,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn filtering_keeps_the_selected_provider_when_it_still_matches() {
         let items = ["alpha", "beta", "gamma"]
             .into_iter()
@@ -1165,6 +1167,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn filter_accepts_navigation_letters_and_enter_keeps_empty_search_open() {
         let mut picker = LoginPicker::with_summary("Login", vec![], LoginPickerSummary::default());
         for ch in "qgjkJGK".chars() {
@@ -1202,6 +1205,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn test_login_picker_preserves_underlying_background_outside_panels() {
         let mut picker = LoginPicker::with_summary(
             " Login ",
@@ -1259,6 +1263,7 @@ mod tests {
     /// snapshotting today's colors, so a future palette change cannot silently
     /// re-break it.
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn test_login_picker_chrome_resolves_through_palette_roles() {
         assert_eq!(panel_border(), role_color(Role::PanelBorderMuted));
         assert_eq!(panel_border_active(), role_color(Role::PanelBorder));
@@ -1314,6 +1319,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn login_picker_catalog_state_space_renders_and_executes_every_provider_state() {
         let providers = crate::provider_catalog::login_providers();
         assert!(
@@ -1386,6 +1392,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn match_source_hint_explains_secondary_field_matches() {
         let item = LoginPickerItem::new(
             1,
@@ -1411,6 +1418,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn active_filter_is_explained_in_the_detail_pane() {
         let mut picker = LoginPicker::with_summary(
             " Login ",

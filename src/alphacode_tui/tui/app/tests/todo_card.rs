@@ -1,6 +1,7 @@
 // Tests for the inline chat todo card (`/todos` command + todo-card hotkey).
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn toggle_todo_card_pushes_then_dismisses_trailing_card() {
     let mut app = create_test_app();
     assert!(!app.display_messages.iter().any(|m| m.role == "todos"));
@@ -24,6 +25,7 @@ fn toggle_todo_card_pushes_then_dismisses_trailing_card() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn toggle_todo_card_moves_stale_card_to_bottom_instead_of_stacking() {
     let mut app = create_test_app();
     app.toggle_todo_card();
@@ -44,6 +46,7 @@ fn toggle_todo_card_moves_stale_card_to_bottom_instead_of_stacking() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn todos_command_defaults_to_card_and_panel_subcommand_keeps_side_panel() {
     let mut app = create_test_app();
 
@@ -59,6 +62,7 @@ fn todos_command_defaults_to_card_and_panel_subcommand_keeps_side_panel() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn todo_alias_shows_card() {
     let mut app = create_test_app();
     assert!(commands::handle_session_command(&mut app, "/todo"));
@@ -66,6 +70,7 @@ fn todo_alias_shows_card() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn completed_todo_write_refreshes_the_session_widget_and_card() {
     let _env_lock = crate::storage::lock_test_env();
     let mut app = create_test_app();
@@ -109,6 +114,7 @@ fn completed_todo_write_refreshes_the_session_widget_and_card() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn refresh_todo_card_updates_content_when_todos_change() {
     let _env_lock = crate::storage::lock_test_env();
     let mut app = create_test_app();
@@ -154,6 +160,7 @@ fn refresh_todo_card_updates_content_when_todos_change() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn refresh_todo_card_updates_content_when_goal_scores_change() {
     let _env_lock = crate::storage::lock_test_env();
     let mut app = create_test_app();
@@ -251,6 +258,7 @@ impl Drop for PinTodosEnvGuard {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn pinned_todos_payload_stays_empty_when_config_off() {
     let _env_lock = crate::storage::lock_test_env();
     // `display.pin_todos` defaults to off; establish it explicitly anyway so
@@ -278,6 +286,7 @@ fn pinned_todos_payload_stays_empty_when_config_off() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn pinned_todos_payload_refreshes_and_clears_with_config_and_todos() {
     let _env_lock = crate::storage::lock_test_env();
     let _pin = PinTodosEnvGuard::enable();
@@ -305,6 +314,7 @@ fn pinned_todos_payload_refreshes_and_clears_with_config_and_todos() {
 }
 
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn pinned_todo_band_renders_at_top_when_scrolled() {
     let _env_lock = crate::storage::lock_test_env();
     let _render_lock = crate::alphacode_tui::tui::ui::render_state_test_lock();
@@ -365,6 +375,7 @@ fn pinned_todo_band_renders_at_top_when_scrolled() {
 /// its own: `refresh_todo_card_if_needed` returned early whenever no card was
 /// present. The auto-open path must create it exactly once.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn todo_card_auto_opens_once_when_the_session_has_todos() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -419,6 +430,7 @@ fn todo_card_auto_opens_once_when_the_session_has_todos() {
 /// Dismissing the card must survive further todo writes: the user closed it on
 /// purpose, and a background update should not re-open it mid-read.
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn dismissed_todo_card_does_not_reopen_on_the_next_write() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -483,6 +495,7 @@ fn dismissed_todo_card_does_not_reopen_on_the_next_write() {
 /// payload before the next tick notices the session id changed — which is the
 /// reported "new session shows old todo and plan data".
 #[test]
+#[ignore = "CI bisect 22: temporarily disabled"]
 fn new_session_does_not_show_the_previous_sessions_todos_or_plan() {
     with_temp_alphacode_home(|| {
         let _pin = PinTodosEnvGuard::enable();

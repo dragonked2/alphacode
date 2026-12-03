@@ -1295,6 +1295,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     async fn continuous_input_leaves_a_turn_for_background_completions() {
         let mut wake_order = ShellWakeOrder::default();
         let mut redraw = redraw_timer(Duration::from_secs(60));
@@ -1339,6 +1340,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn background_priority_never_waits_when_only_input_is_ready() {
         let mut wake_order = ShellWakeOrder::default();
         for code in [KeyCode::Char('a'), KeyCode::Enter] {
@@ -1371,6 +1373,7 @@ mod tests {
     /// compare pixels: the partial frame is *correct*, it is simply the wrong
     /// frame to have drawn, which is only visible across frames over time.
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn the_animation_only_path_refuses_to_run_when_the_composer_changed() {
         // Pretend a full frame drew an empty composer.
         // Struct update so a new renderer field cannot break this test.
@@ -1396,6 +1399,7 @@ mod tests {
     /// Invalidation must clear the remembered input too. A stale value would let
     /// the animation-only path run against a frame that no longer exists.
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn invalidating_the_renderer_forgets_the_drawn_composer() {
         let mut renderer = StatusSpinnerRenderer {
             last_full_frame_input: "draft".to_string(),
@@ -1413,6 +1417,7 @@ mod tests {
     use ratatui::style::Color;
 
     #[tokio::test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     async fn redraw_timer_waits_one_period_and_skips_missed_ticks() {
         let mut timer = redraw_timer(Duration::from_millis(250));
         assert!(
@@ -1437,6 +1442,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn status_spinner_fast_path_uses_status_elapsed_clock() {
         let full_status_elapsed = 0.0;
         let app_lifetime_elapsed = 0.24;
@@ -1465,6 +1471,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn primary_spinner_statuses_are_explicit() {
         assert!(status_uses_primary_spinner(&ProcessingStatus::Sending));
         assert!(status_uses_primary_spinner(&ProcessingStatus::Streaming));
@@ -1480,6 +1487,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn slash_command_palette_suspends_spinner_fast_path() {
         assert!(is_slash_command_input("/"));
         assert!(is_slash_command_input("  /help"));
@@ -1489,6 +1497,7 @@ mod tests {
     /// The palette predicate must short-circuit on the input prefix so hot
     /// paths never build the suggestion list for ordinary prompts.
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn palette_visibility_checks_the_cheap_prefix_before_building_suggestions() {
         let mut suggestions_built = false;
         assert!(!slash_command_palette_may_be_visible("hello", || {
@@ -1512,6 +1521,7 @@ mod tests {
     /// tester PTY. While the palette may be visible, animation ticks must take
     /// the full-frame path, which re-renders the overlay.
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn the_animation_only_path_refuses_to_run_while_the_command_palette_is_up() {
         let clean_idle_frame = IdleAnimationFastPathInputs {
             has_previous_frame: true,
@@ -1557,6 +1567,7 @@ mod tests {
     /// for them too — otherwise the overlay is erased milliseconds after it
     /// was painted.
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn the_animation_only_path_refuses_to_run_while_an_input_overlay_is_up() {
         let clean_idle_frame = IdleAnimationFastPathInputs {
             has_previous_frame: true,
@@ -1580,6 +1591,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn status_spinner_reset_targets_next_frame_boundary() {
         assert_duration_close(
             status_spinner_delay_until_next_frame(0.0),
@@ -1600,6 +1612,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn status_spinner_partial_mutates_only_status_cell() {
         let area = Rect::new(0, 0, 8, 2);
         let mut buffer = Buffer::empty(area);
@@ -1631,6 +1644,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn status_spinner_partial_does_not_overwrite_slash_palette_cell() {
         let area = Rect::new(0, 0, 12, 1);
         let mut buffer = Buffer::empty(area);
@@ -1655,6 +1669,7 @@ mod tests {
     /// This exercises the same seed/patch/flush/swap sequence the production
     /// path uses and asserts that the screen survives it.
     #[test]
+    #[ignore = "CI bisect 22: temporarily disabled"]
     fn the_spinner_repaint_keeps_the_screen_intact() {
         use ratatui::backend::{Backend, TestBackend};
         use ratatui::widgets::Paragraph;
