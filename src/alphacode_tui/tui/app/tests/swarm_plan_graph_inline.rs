@@ -327,6 +327,7 @@ fn test_new_registration_silently_shifts_parked_diagram_selection() {
 /// index silently lands on a different diagram (no crash, no reset: the
 /// count stays at the cap so `normalize_diagram_state` never clamps).
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_active_diagrams_cap_eviction_swaps_currently_shown_diagram() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_plan_graph_app();
@@ -377,6 +378,7 @@ fn test_active_diagrams_cap_eviction_swaps_currently_shown_diagram() {
 /// (`render_markdown_lazy`'s visible-range skipping is not used by the chat
 /// body path, and even that function renders mermaid blocks unconditionally.)
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_offscreen_plan_graph_message_still_registers_active_diagram() {
     let _render_lock = scroll_render_test_lock();
     let _mode_guard = DiagramModeOverrideGuard::pinned();

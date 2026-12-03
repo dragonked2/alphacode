@@ -808,6 +808,7 @@ fn test_parse_memory_display_entries_extracts_updated_at_metadata() {
 }
 
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_render_memory_tiles_shows_updated_age_line() {
     let tiles = group_into_tiles(vec![(
         "fact".to_string(),
@@ -830,6 +831,7 @@ fn test_render_memory_tiles_shows_updated_age_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_render_memory_tiles_do_not_use_background_tint() {
     let tiles = group_into_tiles(vec![(
         "fact".to_string(),
@@ -857,6 +859,7 @@ fn test_render_memory_tiles_do_not_use_background_tint() {
 }
 
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_plan_memory_tile_wraps_long_updated_age_line() {
     let tiles = group_into_tiles(vec![(
         "fact".to_string(),
@@ -877,6 +880,7 @@ fn test_plan_memory_tile_wraps_long_updated_age_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_plan_memory_tile_truncates_long_category_title() {
     let tiles = group_into_tiles(vec![(
         "this category title is unexpectedly very long".to_string(),

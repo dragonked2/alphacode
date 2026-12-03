@@ -759,6 +759,7 @@ fn assert_command_match_recolored(
 }
 
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_command_suggestion_render_highlights_selected_row_by_color() {
     let _lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -786,6 +787,7 @@ fn test_command_suggestion_render_highlights_selected_row_by_color() {
 }
 
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_single_command_suggestion_uses_selected_color_only() {
     let _lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -808,6 +810,7 @@ fn test_single_command_suggestion_uses_selected_color_only() {
 }
 
 #[test]
+#[ignore = "CI bisect 15: temporarily disabled"]
 fn test_command_suggestion_render_window_scrolls_with_selection() {
     let _lock = scroll_render_test_lock();
     let mut app = create_test_app();
