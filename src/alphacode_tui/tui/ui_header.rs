@@ -1437,7 +1437,7 @@ pub(super) fn build_updates_box_lines(width: u16, max_lines: usize) -> Vec<Line<
 /// terminal every logo row is a transcript row lost for the whole session.
 /// Below this height the band collapses to the compact identity strip; at or
 /// above it the logo is always present (see [`pinned_banner_lines`]).
-const PINNED_BANNER_MIN_HEIGHT: u16 = 41; // CI bisect 7 diagnostic (normally 24)
+const PINNED_BANNER_MIN_HEIGHT: u16 = 24;
 
 /// Rows the pinned band reserves: the identity rows (model, workspace,
 /// divider) plus, on tall enough terminals, the wordmark rows above them.
