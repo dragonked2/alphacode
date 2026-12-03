@@ -1242,5 +1242,10 @@
   "name": "craft",
   "body": "bundled_skills/craft/SKILL.md",
   "references": []
+ },
+ {
+  "name": "design-director",
+  "body": "bundled_skills/design-director/SKILL.md",
+  "references": []
  }
 ]

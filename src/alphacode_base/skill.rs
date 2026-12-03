@@ -2807,6 +2807,130 @@ mod tests {
         }
     }
 
+    /// The bundled `design-director` skill must opt into auto-activation and
+    /// declare the design-intent vocabulary users reach for (design /
+    /// redesign / branding / logo / art direction), for the same reason as
+    /// the bugbounty guard above: a frontmatter typo would leave
+    /// `/design-director` working while plain "design a logo…" requests
+    /// never load the method.
+    #[test]
+    fn bundled_design_director_opts_into_auto_invoke_with_triggers() {
+        use crate::alphacode_base::bundled_skills::BUNDLED_SKILLS;
+
+        let entry = BUNDLED_SKILLS
+            .iter()
+            .find(|skill| skill.name == "design-director")
+            .expect("design-director must be bundled");
+        let parsed = SkillRegistry::parse_embedded_skill(entry.name, entry.body, entry.references)
+            .expect("bundled design-director SKILL.md must parse cleanly");
+
+        assert_eq!(parsed.name, "design-director");
+        assert!(
+            parsed.auto_invoke,
+            "design-director must declare `auto-invoke: true`, otherwise \
+             describing a design task never loads the skill"
+        );
+        for trigger in [
+            "design",
+            "redesign",
+            "visual design",
+            "branding",
+            "logo",
+            "design system",
+            "art direction",
+        ] {
+            assert!(
+                parsed.triggers.iter().any(|t| t == trigger),
+                "design-director must declare trigger `{trigger}`; got {:?}",
+                parsed.triggers
+            );
+        }
+        assert!(
+            parsed.description.contains("design package"),
+            "design-director description must name its terminal deliverable; got {:?}",
+            parsed.description
+        );
+    }
+
+    /// `/design-director` must resolve through the same invocation path as
+    /// every other bundled skill: the parser extracts the name and the
+    /// loaded registry contains it.
+    #[test]
+    fn bundled_design_director_resolves_as_a_slash_command() {
+        let registry = SkillRegistry::load().expect("load skills");
+        assert!(
+            registry.contains("design-director"),
+            "the loaded registry must contain the bundled design-director skill"
+        );
+        let invocation = registry
+            .resolve_invocation("/design-director redesign our marketing site")
+            .expect("/design-director must resolve as a skill invocation");
+        assert_eq!(invocation.name, "design-director");
+        assert_eq!(invocation.prompt, Some("redesign our marketing site"));
+        assert!(registry.contains(invocation.name));
+    }
+
+    /// Design-intent requests — plain descriptions naming no skill at all —
+    /// must auto-activate the bundled design-director skill.
+    #[test]
+    fn bundled_design_director_auto_activates_from_design_intent() {
+        let registry = SkillRegistry::load().expect("load skills");
+        for message in [
+            "design a logo for my coffee brand",
+            "redesign our marketing website",
+            "create a poster for our concert",
+            "i need art direction for this campaign",
+            "give this landing page a visual redesign",
+            "design a brand identity for a bakery",
+            "make the ui design more distinctive",
+        ] {
+            assert_eq!(
+                registry.find_auto_invoke_match(message),
+                Some("design-director".to_string()),
+                "a design-intent task must auto-activate design-director: {message}"
+            );
+        }
+    }
+
+    /// Design-director's vocabulary must not steal other skills' tasks or
+    /// fire on unrelated conversation. Security work keeps routing to
+    /// `bugbounty`; implementation requests and small talk stay unrouted —
+    /// implementation belongs to the manual `/frontend-design` and
+    /// `/frontend-dev` skills, whose slash commands design-director must
+    /// not shadow.
+    #[test]
+    fn bundled_design_director_does_not_steal_other_skills_or_fire_on_small_talk() {
+        let registry = SkillRegistry::load().expect("load skills");
+        for (message, expected) in [
+            (
+                "hunt for vulnerabilities in this trading platform API",
+                Some("bugbounty".to_string()),
+            ),
+            (
+                "do a security audit of this web app and report findings",
+                Some("bugbounty".to_string()),
+            ),
+            ("implement the login form in react", None),
+            ("write the frontend code for this dashboard", None),
+            ("thanks, that worked", None),
+            ("fix the failing test in the parser", None),
+            ("what time is it", None),
+            ("rename this variable to userId", None),
+        ] {
+            assert_eq!(
+                registry.find_auto_invoke_match(message),
+                expected,
+                "message must not route to design-director: {message}"
+            );
+        }
+        assert!(registry.contains("frontend-design"));
+        assert!(registry.contains("frontend-dev"));
+        let invocation = registry
+            .resolve_invocation("/frontend-design build this settings page")
+            .expect("/frontend-design must still resolve to itself");
+        assert_eq!(invocation.name, "frontend-design");
+    }
+
     // --- Regression tests: ensure every alphacode binary ships with the
     // bundled `/bugbounty` skill embedded at compile time. These guard against
     // future drift where a contributor deletes the `bundled_skills/bugbounty/`
