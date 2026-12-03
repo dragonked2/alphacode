@@ -1237,5 +1237,10 @@
     "path": "bundled_skills/web3-security-research/finding-templates/SKILL.md"
    }
   ]
+ },
+ {
+  "name": "design-director",
+  "body": "bundled_skills/design-director/SKILL.md",
+  "references": []
  }
 ]

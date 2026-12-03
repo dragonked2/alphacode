@@ -4,6 +4,19 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Bundled `design-director` skill (`/design-director`).** A new bundled
+  skill distilled from design-director by 3bdulrahmanOthman (MIT): a
+  provider-neutral design-direction method — infer intent, research only
+  material questions, set a Visual World and creative direction, route by
+  capability, critique through independent design/UX/production lenses and
+  the Craft Floor, and hand off a Design Package for implementation. It
+  auto-invokes on design-intent requests (design, redesign, branding, logo,
+  art direction, …) and can be run manually with `/design-director`.
+
 ## [1.1.32]
 
 - Improved desktop chat readiness, photo submission and retry, small-window layout, and terminal panel focus.
