@@ -1237,5 +1237,10 @@
     "path": "bundled_skills/web3-security-research/finding-templates/SKILL.md"
    }
   ]
+ },
+ {
+  "name": "craft",
+  "body": "bundled_skills/craft/SKILL.md",
+  "references": []
  }
 ]
