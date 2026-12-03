@@ -1,0 +1,210 @@
+//! Readiness and cookies regression scenarios.
+use super::*;
+
+#[test]
+fn wait_rejects_an_unknown_position() {
+    let input = browser_input(json!({"action": "wait", "position": "dom-stabel"}));
+    let error = bridge_request("wait", &input).expect_err("typo'd position");
+    assert!(error.to_string().contains("dom-stabel"), "{error}");
+}
+
+/// `wait` with nothing but `timeout_ms` must be honored locally: the
+/// extension's `waitFor` resolves a targetless request against
+/// `document.readyState`, which is already true, so it returned instantly.
+#[test]
+fn bare_timeout_wait_is_detected_as_a_fixed_delay() {
+    let delay = browser_input(json!({"action": "wait", "timeout_ms": 750}));
+    assert!(is_fixed_delay_wait(&delay));
+    for action in [
+        "reload",
+        "new_tab",
+        "eval",
+        "wait_for_load",
+        "wait_for_network_idle",
+        "wait_for_selector",
+    ] {
+        let input = browser_input(json!({"action": action, "timeout_ms": 750}));
+        assert!(!is_fixed_delay_wait(&input), "{action}");
+    }
+
+    // A target means it is a real bridge wait.
+    for extra in [
+        json!({"selector": "#done"}),
+        json!({"text": "Done"}),
+        json!({"contains": "Done"}),
+        json!({"position": "dom-stable"}),
+    ] {
+        let mut value = json!({"action": "wait", "timeout_ms": 750});
+        value
+            .as_object_mut()
+            .expect("object")
+            .extend(extra.as_object().expect("object").clone());
+        let input = browser_input(value);
+        assert!(
+            !is_fixed_delay_wait(&input),
+            "{extra} should not be a bare delay"
+        );
+    }
+}
+
+/// An explicit target still wins over the default.
+#[test]
+fn wait_with_a_target_keeps_the_target() {
+    let input = browser_input(json!({"action": "wait", "selector": "#done"}));
+    let (bridge_action, _params, _) =
+        bridge_request(normalize_action("wait"), &input).expect("targeted wait");
+    assert_eq!(bridge_action, "waitFor");
+}
+
+/// A bare timeout is a plain delay and must not be turned into a
+/// stability wait, which would ignore the requested duration.
+#[test]
+fn wait_with_only_a_timeout_stays_a_plain_delay() {
+    let input = browser_input(json!({"action": "wait", "timeout_ms": 500}));
+    let (_bridge_action, params, _) =
+        bridge_request(normalize_action("wait"), &input).expect("timed wait");
+    assert!(
+        params.get("position").is_none(),
+        "an explicit delay must not gain a stability mode"
+    );
+}
+
+#[test]
+fn network_idle_alias_preserves_network_idle_mode_and_timeout() {
+    let input = browser_input(json!({
+        "action": "wait_for_network_idle",
+        "timeout_ms": 1500
+    }));
+    let (bridge_action, params, _) = bridge_request("wait", &input).expect("network idle");
+    assert_eq!(bridge_action, "waitForStable");
+    assert_eq!(params["position"], "network-idle");
+    assert_eq!(params["timeoutMs"], 1500);
+}
+
+#[test]
+fn selector_wait_alias_requires_and_uses_its_selector() {
+    let missing = browser_input(json!({"action": "wait_for_selector"}));
+    assert!(
+        bridge_request("wait", &missing)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a selector")
+    );
+
+    let input = browser_input(json!({
+        "action": "wait_for_selector",
+        "selector": "#ready"
+    }));
+    let (bridge_action, params, _) = bridge_request("wait", &input).expect("selector wait");
+    assert_eq!(bridge_action, "waitFor");
+    assert_eq!(params["selector"], "#ready");
+}
+
+#[test]
+fn timeout_wait_alias_requires_a_duration() {
+    let input = browser_input(json!({"action": "wait_for_timeout"}));
+    assert!(
+        bridge_request("wait", &input)
+            .unwrap_err()
+            .to_string()
+            .contains("requires timeout_ms")
+    );
+}
+
+#[test]
+fn wait_uses_extension_timeout_key_and_text_alias() {
+    let input = browser_input(json!({
+        "action": "wait",
+        "timeout_ms": 500,
+        "contains": "loaded",
+    }));
+    let (_, params, _) = bridge_request("wait", &input).expect("bridge request");
+    assert_eq!(params["timeoutMs"], 500);
+    assert_eq!(params["text"], "loaded");
+    assert!(params.get("timeout").is_none());
+}
+
+#[test]
+fn set_cookie_params_require_a_url_or_domain() {
+    let cookie = CookieInput {
+        name: "sid".to_string(),
+        value: "abc".to_string(),
+        domain: Some("example.com".to_string()),
+        path: Some("/app".to_string()),
+        secure: None,
+        http_only: Some(true),
+        expires: Some(1_700_000_000.0),
+    };
+    let params = set_cookie_params(&cookie, None).expect("cookie params");
+    assert_eq!(params["url"], "https://example.com/app");
+    assert_eq!(params["httpOnly"], true);
+    assert_eq!(params["expirationDate"], 1_700_000_000.0);
+
+    let bare = CookieInput {
+        name: "x".to_string(),
+        value: "y".to_string(),
+        domain: None,
+        path: None,
+        secure: None,
+        http_only: None,
+        expires: None,
+    };
+    assert!(set_cookie_params(&bare, None).is_err());
+    let with_url = set_cookie_params(&bare, Some("https://example.com/")).expect("url params");
+    assert_eq!(with_url["url"], "https://example.com/");
+}
+
+#[test]
+fn cookie_action_url_prefers_explicit_url() {
+    assert_eq!(
+        cookie_action_url(Some("https://a.test/x"), Some("b.test"), None).as_deref(),
+        Some("https://a.test/x")
+    );
+    assert_eq!(
+        cookie_action_url(None, Some(".example.com"), Some("/sub")).as_deref(),
+        Some("https://example.com/sub")
+    );
+    assert_eq!(cookie_action_url(None, None, None), None);
+}
+
+/// pwnfox isolates its tabs by Firefox container (contextual identity), so
+/// the bridge call must carry the container's cookie store: filtering
+/// `list_tabs` to one profile, and opening a new tab inside it.
+#[test]
+fn container_cookie_store_reaches_the_bridge() {
+    let listed = browser_input(json!({
+        "action": "list_tabs",
+        "cookie_store_id": "firefox-container-3",
+    }));
+    let (_, params, _) = bridge_request("list_tabs", &listed).expect("bridge request");
+    assert_eq!(params["cookieStoreId"], json!("firefox-container-3"));
+
+    // A container-scoped new tab: `new_tab` maps to the extension's
+    // `newSession`/`createTab`, which honours `cookieStoreId`.
+    let opened = browser_input(json!({
+        "action": "new_tab",
+        "url": "https://target.example",
+        "cookie_store_id": "firefox-container-3",
+    }));
+    let (action, params, _) = bridge_request("new_tab", &opened).expect("bridge request");
+    assert_eq!(action, "newSession");
+    assert_eq!(params["cookieStoreId"], json!("firefox-container-3"));
+
+    // Absent unless asked for, so default (uncontained) behaviour is
+    // unchanged.
+    let plain = browser_input(json!({"action": "list_tabs"}));
+    let (_, params, _) = bridge_request("list_tabs", &plain).expect("bridge request");
+    assert!(params.get("cookieStoreId").is_none());
+}
+
+#[test]
+fn list_cookies_explains_that_the_cookies_parameter_is_an_array() {
+    let bad = json!({"action": "list_cookies", "cookies": ""});
+    let error = serde_json::from_value::<BrowserInput>(bad.clone()).unwrap_err();
+    assert!(
+        invalid_input_error(&bad, &error)
+            .to_string()
+            .contains("Pass []")
+    );
+    browser_input(json!({"action": "list_cookies", "cookies": []}));
+}

@@ -59,6 +59,7 @@ mod httpflow;
 mod httprobe;
 mod httpx;
 mod hunt_reasoning;
+mod image_generation;
 mod invalid;
 mod investigation;
 mod jwt;
@@ -1101,6 +1102,12 @@ impl Registry {
             Self::insert_tool_timed(&mut m, &mut timings, "browser", browser::BrowserTool::new);
             Self::insert_tool(&mut m, "ctf_web_recon", ctf_web_recon::CtfWebReconTool);
             Self::insert_tool_timed(&mut m, &mut timings, "open", open::OpenTool::new);
+            Self::insert_tool_timed(
+                &mut m,
+                &mut timings,
+                "image_generation",
+                image_generation::ImageGenerationTool::new,
+            );
             #[cfg(target_os = "macos")]
             Self::insert_tool_timed(
                 &mut m,

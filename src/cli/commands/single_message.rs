@@ -1,0 +1,895 @@
+//! Single message.
+use super::*;
+
+pub async fn run_single_message_command(
+    choice: &super::super::provider_init::ProviderChoice,
+    model: Option<&str>,
+    resume_session: Option<&str>,
+    message: &str,
+    emit_json: bool,
+    emit_ndjson: bool,
+) -> Result<()> {
+    // Scripted output modes must follow the same noninteractive provider
+    // setup as plain runs, including when no credentials are available.
+    let provider = super::super::provider_init::init_provider_for_validation(choice, model).await?;
+    let registry = crate::tool::Registry::new(provider.clone()).await;
+    // Load MCP servers from ~/.alphacode/mcp.json so headless `alphacode run` has the
+    // same `mcp__*` tools as interactive/server sessions. This is non-blocking:
+    // `register_mcp_tools` advertises cached tool schemas synchronously (so the
+    // first locked tool snapshot already contains MCP tools, for zero
+    // prompt-cache miss) and connects in the background (connect-on-first-call).
+    // For a short single-message run, startup latency is unchanged.
+    // (#390, #206 Phase 2)
+    if run_command_mcp_enabled() {
+        registry.register_mcp_tools(None, None, None).await;
+        // Cold-cache gap: when a configured MCP server has no cached schema yet
+        // (first ever use, or reconfigured), advertise-early registers nothing
+        // for it, and a single-turn `alphacode run` locks its tool snapshot before
+        // the background connection finishes, so the model would never see those
+        // tools. Long-lived sessions recover on a later turn, but `alphacode run`
+        // has no later turn. So, only when the cache is cold for some configured
+        // server, briefly wait for the first connection to register tools before
+        // the agent runs. Warm runs skip this entirely and stay instant. (#390)
+        wait_for_cold_cache_mcp_tools(&registry).await;
+    }
+    let mut agent = crate::agent::Agent::new(provider.clone(), registry);
+    restore_agent_session_if_requested(&mut agent, resume_session)?;
+
+    if emit_json {
+        let text = run_single_message_command_capture_with_auto_poke(&mut agent, message).await?;
+        let report = RunCommandReport {
+            session_id: agent.session_id().to_string(),
+            provider: provider.name().to_string(),
+            model: provider.model(),
+            text,
+            usage: agent.last_usage().clone(),
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if emit_ndjson {
+        run_single_message_command_ndjson(&mut agent, provider.clone(), message).await?;
+    } else {
+        run_single_message_command_plain_with_auto_poke(&mut agent, message).await?;
+    }
+
+    Ok(())
+}
+
+pub(super) fn run_command_auto_poke_enabled() -> bool {
+    std::env::var("ALPHACODE_RUN_AUTO_POKE")
+        .ok()
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            !matches!(value.as_str(), "0" | "false" | "off" | "no")
+        })
+        .unwrap_or_else(|| crate::config::config().features.auto_poke)
+}
+
+/// Whether headless `alphacode run` should load MCP servers from `~/.alphacode/mcp.json`.
+/// Enabled by default; set `ALPHACODE_RUN_MCP=0` (or `false`/`off`/`no`) to skip MCP
+/// registration for latency-sensitive scripting. (#390)
+pub(super) fn run_command_mcp_enabled() -> bool {
+    std::env::var("ALPHACODE_RUN_MCP")
+        .ok()
+        .map(|value| {
+            let value = value.trim().to_ascii_lowercase();
+            !matches!(value.as_str(), "0" | "false" | "off" | "no")
+        })
+        .unwrap_or(true)
+}
+
+/// Max time `alphacode run` waits for cold-cache MCP servers to register their
+/// tools before running the single turn. Override with `ALPHACODE_RUN_MCP_WAIT_MS`
+/// (0 disables the wait).
+pub(super) fn run_command_mcp_cold_wait() -> std::time::Duration {
+    let ms = std::env::var("ALPHACODE_RUN_MCP_WAIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(5000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Returns the set of MCP servers configured for this run that have no usable
+/// cached schema yet (cold cache). Advertise-early can only pre-register tools
+/// for servers whose schemas are cached, so these are the servers whose tools
+/// would otherwise miss the single-turn snapshot.
+pub(super) fn cold_cache_mcp_servers() -> Vec<String> {
+    let config = crate::mcp::McpConfig::load();
+    if config.servers.is_empty() {
+        return Vec::new();
+    }
+    let cache = crate::mcp::McpSchemaCache::load();
+    config
+        .servers
+        .iter()
+        .filter(|(name, cfg)| cache.tools_for(name, cfg).is_none())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Bridge the cold-cache gap for `alphacode run`: if any configured MCP server has
+/// no cached schema, briefly poll the registry until its `mcp__*` tools appear
+/// (or the budget elapses) so the single turn's locked tool snapshot includes
+/// them. Warm caches return immediately because `cold_cache_mcp_servers` is
+/// empty. (#390)
+pub(super) async fn wait_for_cold_cache_mcp_tools(registry: &crate::tool::Registry) {
+    let cold_servers = cold_cache_mcp_servers();
+    if cold_servers.is_empty() {
+        return;
+    }
+    let budget = run_command_mcp_cold_wait();
+    if budget.is_zero() {
+        return;
+    }
+    crate::logging::info(&format!(
+        "alphacode run: waiting up to {}ms for cold-cache MCP server(s) to register tools: {}",
+        budget.as_millis(),
+        cold_servers.join(", ")
+    ));
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let names = registry.tool_names().await;
+        let covered = cold_servers.iter().all(|server| {
+            let prefix = format!("mcp__{}__", server);
+            names.iter().any(|name| name.starts_with(&prefix))
+        });
+        if covered {
+            crate::logging::info(
+                "alphacode run: cold-cache MCP server(s) registered tools; proceeding",
+            );
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            crate::logging::warn(
+                "alphacode run: timed out waiting for cold-cache MCP server(s); \
+                 their tools may be missing from this run",
+            );
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+pub(super) fn parse_run_auto_poke_max_turns(value: Option<&str>) -> Option<usize> {
+    match value {
+        None => Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS),
+        Some(raw) => match raw.trim().parse::<usize>() {
+            // An explicit 0 is the deliberate opt-out: no turn cap (the
+            // previous unbounded behaviour), chosen by the operator.
+            Ok(0) => None,
+            Ok(turns) => Some(turns),
+            Err(_) => Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS),
+        },
+    }
+}
+
+pub(super) fn run_command_auto_poke_max_turns() -> Option<usize> {
+    parse_run_auto_poke_max_turns(
+        std::env::var("ALPHACODE_RUN_AUTO_POKE_MAX_TURNS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(super) fn run_command_auto_poke_limit_reached(
+    turns_completed: usize,
+    max_turns: Option<usize>,
+) -> bool {
+    max_turns
+        .map(|max_turns| turns_completed >= max_turns)
+        .unwrap_or(false)
+}
+
+pub(super) fn run_todos(session_id: &str) -> Vec<crate::todo::TodoItem> {
+    crate::todo::load_todos(session_id).unwrap_or_default()
+}
+
+/// Build the deferred quality-check reminder for a headless run, consuming the
+/// turn's observation log.
+///
+/// The log is cleared whether or not a reminder results, so one turn's points
+/// cannot be raised again against the next turn's work. Returns `None` only when
+/// the turn recorded nothing.
+pub(super) fn take_run_gate_digest(session_id: &str, already_delivered: bool) -> Option<String> {
+    if already_delivered {
+        return None;
+    }
+    let observations = crate::todo::load_gate_observations(session_id).unwrap_or_default();
+    if observations.is_empty() {
+        return None;
+    }
+    let plan = crate::todo::load_plan(session_id).unwrap_or_default();
+    let goals = crate::todo::load_goals(session_id).unwrap_or_default();
+    let digest = crate::todo::build_gate_digest(&observations, &plan, &goals);
+    let _ = crate::todo::clear_gate_observations(session_id);
+    digest
+}
+
+/// Consume the observation log only once the turn has actually ended.
+///
+/// `take_run_gate_digest` clears the log, so calling it while todos are still
+/// open would destroy the reminder: auto-poke iterates many times with open work
+/// on a long run, and the incomplete-todo follow-up takes precedence, so the
+/// digest string would be dropped on the floor with the log already emptied.
+pub(super) fn take_run_gate_digest_if_turn_ended(
+    session_id: &str,
+    already_delivered: bool,
+    todos: &[crate::todo::TodoItem],
+) -> Option<String> {
+    let work_remains = todos
+        .iter()
+        .any(|todo| todo.status != "completed" && todo.status != "cancelled");
+    if work_remains {
+        return None;
+    }
+    take_run_gate_digest(session_id, already_delivered)
+}
+
+pub(super) fn build_run_auto_poke_follow_up_from_todos(
+    todos: &[crate::todo::TodoItem],
+    confidence_spike_challenged: bool,
+    gate_digest: Option<String>,
+) -> Option<RunAutoPokeFollowUp> {
+    let incomplete: Vec<_> = todos
+        .iter()
+        .filter(|todo| todo.status != "completed" && todo.status != "cancelled")
+        .cloned()
+        .collect();
+    if !incomplete.is_empty() {
+        return Some(RunAutoPokeFollowUp::Incomplete {
+            count: incomplete.len(),
+            message: build_run_poke_message(&incomplete),
+        });
+    }
+    // Verify the weak points before judging completion confidence: the digest
+    // may prompt work that changes those very assessments.
+    if let Some(message) = gate_digest {
+        return Some(RunAutoPokeFollowUp::GateDigest { message });
+    }
+    if !todos.is_empty()
+        && let Some((message, confidence_spike_challenge)) =
+            build_run_todo_validation_message(todos, !confidence_spike_challenged)
+    {
+        return Some(RunAutoPokeFollowUp::ConfidenceSummary {
+            total_todos: todos.len(),
+            message,
+            confidence_spike_challenge,
+        });
+    }
+    None
+}
+
+pub(super) fn build_run_poke_message(incomplete: &[crate::todo::TodoItem]) -> String {
+    crate::todo::build_auto_poke_message(incomplete.len())
+}
+
+pub(super) fn build_run_todo_validation_message(
+    todos: &[crate::todo::TodoItem],
+    allow_confidence_spike_challenge: bool,
+) -> Option<(String, bool)> {
+    let completed: Vec<&crate::todo::TodoItem> = todos
+        .iter()
+        .filter(|todo| todo.status == "completed")
+        .collect();
+    if completed.is_empty() {
+        return None;
+    }
+
+    let completion_confidence_needs_validation = completed.iter().any(|todo| {
+        todo.completion_confidence
+            .is_none_or(|score| score < RUN_TODO_CONFIDENCE_THRESHOLD)
+    });
+    let confidence_spike_detected =
+        allow_confidence_spike_challenge && !crate::todo::spike_completed_todos(todos).is_empty();
+
+    if !completion_confidence_needs_validation && !confidence_spike_detected {
+        // Nothing actionable: completing the loop with a generic summary just
+        // spends tokens on "all good" theater, so send nothing and end the run.
+        return None;
+    }
+
+    if completion_confidence_needs_validation {
+        crate::telemetry::record_todo_gate(crate::telemetry::TodoGateKind::Completion);
+        Some((
+            crate::todo::TODO_COMPLETION_CONTINUATION_MESSAGE.to_string(),
+            false,
+        ))
+    } else {
+        crate::telemetry::record_todo_gate(crate::telemetry::TodoGateKind::ConfidenceSpike);
+        Some((
+            crate::todo::TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE.to_string(),
+            true,
+        ))
+    }
+}
+
+pub(super) async fn run_single_message_command_plain_with_auto_poke(
+    agent: &mut crate::agent::Agent,
+    message: &str,
+) -> Result<()> {
+    let mut next_message = message.to_string();
+    let max_turns = run_command_auto_poke_max_turns();
+    let mut poke_progress = RunPokeProgressTracker::default();
+    let mut turns_completed = 0usize;
+    let mut confidence_spike_challenged = false;
+    let mut gate_digest_delivered = false;
+    loop {
+        agent.run_once(&next_message).await?;
+        turns_completed += 1;
+        if !run_command_auto_poke_enabled() {
+            break;
+        }
+        let todos = run_todos(agent.session_id());
+        let gate_digest =
+            take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
+        let follow_up = build_run_auto_poke_follow_up_from_todos(
+            &todos,
+            confidence_spike_challenged,
+            gate_digest,
+        );
+        if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
+            poke_progress.reset();
+        }
+        match follow_up {
+            Some(RunAutoPokeFollowUp::GateDigest { message }) => {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        eprintln!(
+                            "We stopped poking after {max_turns} turn(s); some quality-review points are still open."
+                        );
+                    }
+                    break;
+                }
+                gate_digest_delivered = true;
+                next_message = message;
+                eprintln!(
+                    "We asked the agent to double-check this turn's weak points. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
+                );
+                continue;
+            }
+            Some(RunAutoPokeFollowUp::ConfidenceSummary {
+                message,
+                confidence_spike_challenge,
+                ..
+            }) => {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        eprintln!(
+                            "We stopped poking after {max_turns} turn(s); the agent's completion confidence still needs validation."
+                        );
+                    }
+                    break;
+                }
+                confidence_spike_challenged |= confidence_spike_challenge;
+                next_message = message;
+                eprintln!(
+                    "Todos are done. Asking the agent for a final confidence check. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
+                );
+                continue;
+            }
+            Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
+                if poke_progress.record_incomplete_poke(&todos) {
+                    eprintln!(
+                        "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes; {} todo(s) are still unfinished.",
+                        count
+                    );
+                    break;
+                }
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        eprintln!(
+                            "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
+                            count
+                        );
+                    }
+                    break;
+                }
+                next_message = message;
+                eprintln!(
+                    "{} incomplete todo(s). We poked the agent for you. Set ALPHACODE_RUN_AUTO_POKE=0 to disable.",
+                    count
+                );
+            }
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn run_single_message_command_capture_with_auto_poke(
+    agent: &mut crate::agent::Agent,
+    message: &str,
+) -> Result<String> {
+    let mut next_message = message.to_string();
+    let max_turns = run_command_auto_poke_max_turns();
+    let mut poke_progress = RunPokeProgressTracker::default();
+    let mut outputs = Vec::new();
+    let mut turns_completed = 0usize;
+    let mut confidence_spike_challenged = false;
+    let mut gate_digest_delivered = false;
+    loop {
+        outputs.push(agent.run_once_capture(&next_message).await?);
+        turns_completed += 1;
+        if !run_command_auto_poke_enabled() {
+            break;
+        }
+        let todos = run_todos(agent.session_id());
+        let gate_digest =
+            take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
+        let follow_up = build_run_auto_poke_follow_up_from_todos(
+            &todos,
+            confidence_spike_challenged,
+            gate_digest,
+        );
+        if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
+            poke_progress.reset();
+        }
+        match follow_up {
+            Some(RunAutoPokeFollowUp::GateDigest { message }) => {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        eprintln!(
+                            "We stopped poking after {max_turns} turn(s); some quality-review points are still open."
+                        );
+                    }
+                    break;
+                }
+                gate_digest_delivered = true;
+                next_message = message;
+                eprintln!(
+                    "We asked the agent to double-check this turn's weak points. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
+                );
+                continue;
+            }
+            Some(RunAutoPokeFollowUp::ConfidenceSummary {
+                message,
+                confidence_spike_challenge,
+                ..
+            }) => {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        outputs.push(format!(
+                            "We stopped poking after {max_turns} turn(s); the agent's completion confidence still needs validation."
+                        ));
+                    }
+                    break;
+                }
+                confidence_spike_challenged |= confidence_spike_challenge;
+                next_message = message;
+                continue;
+            }
+            Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
+                if poke_progress.record_incomplete_poke(&todos) {
+                    outputs.push(format!(
+                        "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes; {} todo(s) are still unfinished.",
+                        count
+                    ));
+                    break;
+                }
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        outputs.push(format!(
+                            "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
+                            count
+                        ));
+                    }
+                    break;
+                }
+                next_message = message;
+            }
+            None => break,
+        }
+    }
+    Ok(outputs.join("\n\n"))
+}
+
+pub(super) fn restore_agent_session_if_requested(
+    agent: &mut crate::agent::Agent,
+    resume_session: Option<&str>,
+) -> Result<()> {
+    if let Some(session_id) = resume_session {
+        agent.restore_session(session_id)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn run_single_message_command_ndjson(
+    agent: &mut crate::agent::Agent,
+    provider: std::sync::Arc<dyn crate::provider::Provider>,
+    message: &str,
+) -> Result<()> {
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let session_id = agent.session_id().to_string();
+    let mut stdout = std::io::stdout().lock();
+    let mut state = NdjsonRunState {
+        session_id: Some(session_id.clone()),
+        ..NdjsonRunState::default()
+    };
+    write_json_line(
+        &mut stdout,
+        &serde_json::json!({
+            "type": "start",
+            "session_id": session_id,
+            "provider": provider.name(),
+            "model": provider.model(),
+        }),
+    )?;
+
+    let max_turns = run_command_auto_poke_max_turns();
+    let mut poke_progress = RunPokeProgressTracker::default();
+    let mut next_message = message.to_string();
+    let mut result: Result<()> = Ok(());
+    let mut turns_completed = 0usize;
+    let mut confidence_spike_challenged = false;
+    let mut gate_digest_delivered = false;
+    loop {
+        let turn_result = {
+            let mut run_future = std::pin::pin!(agent.run_once_streaming_mpsc(
+                &next_message,
+                Vec::new(),
+                None,
+                event_tx.clone(),
+            ));
+            let mut run_result: Option<Result<()>> = None;
+            loop {
+                tokio::select! {
+                    result = &mut run_future, if run_result.is_none() => {
+                        run_result = Some(result);
+                    }
+                    event = event_rx.recv() => {
+                        match event {
+                            Some(event) => emit_ndjson_event(&mut stdout, &mut state, event)?,
+                            None => break,
+                        }
+                    }
+                }
+                if run_result.is_some() {
+                    while let Ok(event) = event_rx.try_recv() {
+                        emit_ndjson_event(&mut stdout, &mut state, event)?;
+                    }
+                    break;
+                }
+            }
+            run_result.unwrap_or(Ok(()))
+        };
+
+        if let Err(err) = turn_result {
+            result = Err(err);
+            break;
+        }
+        turns_completed += 1;
+        if !run_command_auto_poke_enabled() {
+            break;
+        }
+        let todos = run_todos(&session_id);
+        let gate_digest =
+            take_run_gate_digest_if_turn_ended(agent.session_id(), gate_digest_delivered, &todos);
+        let follow_up = build_run_auto_poke_follow_up_from_todos(
+            &todos,
+            confidence_spike_challenged,
+            gate_digest,
+        );
+        if !matches!(follow_up, Some(RunAutoPokeFollowUp::Incomplete { .. })) {
+            poke_progress.reset();
+        }
+        match follow_up {
+            Some(RunAutoPokeFollowUp::GateDigest { message }) => {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        eprintln!(
+                            "We stopped poking after {max_turns} turn(s); some quality-review points are still open."
+                        );
+                    }
+                    break;
+                }
+                gate_digest_delivered = true;
+                next_message = message;
+                eprintln!(
+                    "We asked the agent to double-check this turn's weak points. Set ALPHACODE_RUN_AUTO_POKE=0 to disable."
+                );
+                continue;
+            }
+            Some(RunAutoPokeFollowUp::ConfidenceSummary {
+                total_todos,
+                message,
+                confidence_spike_challenge,
+            }) => {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        write_json_line(
+                            &mut stdout,
+                            &serde_json::json!({
+                                "type": "auto_poke_stopped",
+                                "session_id": session_id,
+                                "completion_confidence_needs_validation": true,
+                                "max_turns": max_turns,
+                            }),
+                        )?;
+                    }
+                    break;
+                }
+                confidence_spike_challenged |= confidence_spike_challenge;
+                next_message = message;
+                write_json_line(
+                    &mut stdout,
+                    &serde_json::json!({
+                        "type": "auto_poke_confidence_summary",
+                        "session_id": session_id,
+                        "todos": total_todos,
+                        "confidence_spike_challenge": confidence_spike_challenge,
+                        "message": next_message,
+                    }),
+                )?;
+                continue;
+            }
+            Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
+                if poke_progress.record_incomplete_poke(&todos) {
+                    write_json_line(
+                        &mut stdout,
+                        &serde_json::json!({
+                            "type": "auto_poke_stopped",
+                            "session_id": session_id,
+                            "incomplete_todos": count,
+                            "reason": "no_progress",
+                        }),
+                    )?;
+                    break;
+                }
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    if let Some(max_turns) = max_turns {
+                        write_json_line(
+                            &mut stdout,
+                            &serde_json::json!({
+                                "type": "auto_poke_stopped",
+                                "session_id": session_id,
+                                "incomplete_todos": count,
+                                "max_turns": max_turns,
+                            }),
+                        )?;
+                    }
+                    break;
+                }
+                next_message = message;
+                write_json_line(
+                    &mut stdout,
+                    &serde_json::json!({
+                        "type": "auto_poke",
+                        "session_id": session_id,
+                        "incomplete_todos": count,
+                        "message": next_message,
+                    }),
+                )?;
+            }
+            None => break,
+        }
+    }
+
+    match result {
+        Ok(()) => {
+            write_json_line(
+                &mut stdout,
+                &serde_json::json!({
+                    "type": "done",
+                    "session_id": session_id,
+                    "provider": provider.name(),
+                    "model": provider.model(),
+                    "text": state.text,
+                    "usage": state.usage,
+                    "upstream_provider": state.upstream_provider,
+                    "connection_type": state.connection_type,
+                    "connection_phase": state.connection_phase,
+                    "status_detail": state.status_detail,
+                }),
+            )?;
+            Ok(())
+        }
+        Err(err) => {
+            write_json_line(
+                &mut stdout,
+                &serde_json::json!({
+                    "type": "error",
+                    "session_id": session_id,
+                    "provider": provider.name(),
+                    "model": provider.model(),
+                    "message": format!("{err:#}"),
+                }),
+            )?;
+            Err(err)
+        }
+    }
+}
+
+pub(super) fn emit_ndjson_event(
+    stdout: &mut impl Write,
+    state: &mut NdjsonRunState,
+    event: crate::protocol::ServerEvent,
+) -> Result<()> {
+    use crate::protocol::ServerEvent;
+
+    match event {
+        ServerEvent::TextDelta { text } => {
+            state.text.push_str(&text);
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "text_delta", "text": text }),
+            )
+        }
+        ServerEvent::TextReplace { text } => {
+            state.text = text.clone();
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "text_replace", "text": text }),
+            )
+        }
+        ServerEvent::ToolStart { id, name } => write_json_line(
+            stdout,
+            &serde_json::json!({ "type": "tool_start", "id": id, "name": name }),
+        ),
+        ServerEvent::ToolInput { delta } => write_json_line(
+            stdout,
+            &serde_json::json!({ "type": "tool_input", "delta": delta }),
+        ),
+        ServerEvent::ToolExec { id, name } => write_json_line(
+            stdout,
+            &serde_json::json!({ "type": "tool_exec", "id": id, "name": name }),
+        ),
+        ServerEvent::ToolDone {
+            id,
+            name,
+            output,
+            error,
+        } => write_json_line(
+            stdout,
+            &serde_json::json!({
+                "type": "tool_done",
+                "id": id,
+                "name": name,
+                "output": output,
+                "error": error,
+            }),
+        ),
+        ServerEvent::TokenUsage {
+            input,
+            output,
+            cache_read_input,
+            cache_creation_input,
+        } => {
+            state.usage = crate::agent::TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                cache_read_input_tokens: cache_read_input,
+                cache_creation_input_tokens: cache_creation_input,
+            };
+            write_json_line(
+                stdout,
+                &serde_json::json!({
+                    "type": "tokens",
+                    "input": input,
+                    "output": output,
+                    "cache_read_input": cache_read_input,
+                    "cache_creation_input": cache_creation_input,
+                }),
+            )
+        }
+        ServerEvent::ConnectionType { connection } => {
+            state.connection_type = Some(connection.clone());
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "connection_type", "connection": connection }),
+            )
+        }
+        ServerEvent::ConnectionPhase { phase } => {
+            state.connection_phase = Some(phase.clone());
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "connection_phase", "phase": phase }),
+            )
+        }
+        ServerEvent::StatusDetail { detail } => {
+            state.status_detail = Some(detail.clone());
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "status_detail", "detail": detail }),
+            )
+        }
+        ServerEvent::MessageEnd { stop_reason } => write_json_line(
+            stdout,
+            &serde_json::json!({ "type": "message_end", "stop_reason": stop_reason }),
+        ),
+        ServerEvent::UpstreamProvider { provider } => {
+            state.upstream_provider = Some(provider.clone());
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "upstream_provider", "provider": provider }),
+            )
+        }
+        ServerEvent::SessionId { session_id } => {
+            state.session_id = Some(session_id.clone());
+            write_json_line(
+                stdout,
+                &serde_json::json!({ "type": "session", "session_id": session_id }),
+            )
+        }
+        ServerEvent::Compaction {
+            trigger,
+            pre_tokens,
+            messages_dropped,
+            post_tokens,
+            tokens_saved,
+            duration_ms,
+            messages_compacted,
+            summary_chars,
+            active_messages,
+        } => write_json_line(
+            stdout,
+            &serde_json::json!({
+                "type": "compaction",
+                "trigger": trigger,
+                "pre_tokens": pre_tokens,
+                "messages_dropped": messages_dropped,
+                "post_tokens": post_tokens,
+                "tokens_saved": tokens_saved,
+                "duration_ms": duration_ms,
+                "messages_compacted": messages_compacted,
+                "summary_chars": summary_chars,
+                "active_messages": active_messages,
+            }),
+        ),
+        ServerEvent::MemoryInjected {
+            count,
+            prompt_chars,
+            computed_age_ms,
+            ..
+        } => write_json_line(
+            stdout,
+            &serde_json::json!({
+                "type": "memory_injected",
+                "count": count,
+                "prompt_chars": prompt_chars,
+                "computed_age_ms": computed_age_ms,
+            }),
+        ),
+        ServerEvent::Interrupted => {
+            write_json_line(stdout, &serde_json::json!({ "type": "interrupted" }))
+        }
+        ServerEvent::SoftInterruptInjected {
+            content,
+            display_role,
+            point,
+            tools_skipped,
+        } => write_json_line(
+            stdout,
+            &serde_json::json!({
+                "type": "soft_interrupt_injected",
+                "content": content,
+                "display_role": display_role,
+                "point": point,
+                "tools_skipped": tools_skipped,
+            }),
+        ),
+        ServerEvent::BatchProgress { progress } => write_json_line(
+            stdout,
+            &serde_json::json!({ "type": "batch_progress", "progress": progress }),
+        ),
+        ServerEvent::Error {
+            message,
+            retry_after_secs,
+            ..
+        } => write_json_line(
+            stdout,
+            &serde_json::json!({
+                "type": "error",
+                "message": message,
+                "retry_after_secs": retry_after_secs,
+            }),
+        ),
+        ServerEvent::Ack { .. } | ServerEvent::Done { .. } | ServerEvent::Pong { .. } => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn write_json_line(stdout: &mut impl Write, value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut *stdout, value)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}

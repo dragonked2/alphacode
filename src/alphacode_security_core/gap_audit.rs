@@ -301,39 +301,32 @@ impl GapAudit {
     }
 
     pub fn insert(&mut self, cell: AuditCell) -> &mut Self {
+        self.insert_cell(cell);
+        self
+    }
+
+    fn insert_cell(&mut self, cell: AuditCell) -> &AuditCell {
         self.surfaces.insert(cell.surface.clone());
         self.classes.insert(cell.class.clone());
-        let key = cell.key();
-        // A later clean read cannot erase an observed security failure, and
-        // a non-test (unreached / inspected / invalid) can never downgrade a
-        // cell that was actually exercised, in either direction: an invalid
-        // retry says nothing about the target, so it must not erase a
-        // `TestedHolds` any more than a clean read erases a `TestedFails`.
-        if self.cells.get(&key).is_some_and(|existing| {
-            existing.state == CellState::TestedFails && cell.state != CellState::TestedFails
-        }) {
-            return self;
+        match self.cells.entry(cell.key()) {
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(cell),
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let existing = entry.get();
+                // Preserve demonstrated failures, exercised coverage, and the
+                // reason a measurement was invalid against weaker updates.
+                let preserve = (existing.state == CellState::TestedFails
+                    && cell.state != CellState::TestedFails)
+                    || (existing.state.counts_as_coverage() && !cell.state.counts_as_coverage())
+                    || (existing.state == CellState::Invalid
+                        && existing.blocker.is_some()
+                        && cell.state != CellState::Invalid
+                        && !cell.state.counts_as_coverage());
+                if !preserve {
+                    *entry.get_mut() = cell;
+                }
+                entry.into_mut()
+            }
         }
-        if self.cells.get(&key).is_some_and(|existing| {
-            existing.state.counts_as_coverage() && !cell.state.counts_as_coverage()
-        }) {
-            return self;
-        }
-        // An Invalid cell's blocker ("session canary failed") is the
-        // reason the cell could not be tested; a later non-test insert
-        // must not silently drop it — the limitations paragraph exists
-        // to surface exactly that text. A real test (coverage) or a
-        // fresh Invalid verdict may still replace it.
-        if self.cells.get(&key).is_some_and(|existing| {
-            existing.state == CellState::Invalid
-                && existing.blocker.is_some()
-                && cell.state != CellState::Invalid
-                && !cell.state.counts_as_coverage()
-        }) {
-            return self;
-        }
-        self.cells.insert(key, cell);
-        self
     }
 
     /// Mark a cell from a control-ledger verdict, keeping both views consistent.
@@ -358,12 +351,7 @@ impl GapAudit {
         };
         cell.state = state;
         cell.evidence = evidence;
-        let surface = cell.surface.clone();
-        let class = cell.class.clone();
-        self.insert(cell);
-        self.get(&surface, &class)
-            .expect("inserted audit cell")
-            .state
+        self.insert_cell(cell).state
     }
 
     /// Emit every outstanding planned cell, without truncating the audit.

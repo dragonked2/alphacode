@@ -45,6 +45,7 @@ use crate::alphacode_security_core::finding::VulnerabilityClass;
 use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy, decide};
 
 pub mod fixtures;
+pub mod local_targets;
 
 /// Which side of the tuning/evaluation boundary a fixture is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -391,11 +391,10 @@ async fn recover_reloading_server(
         if !task.is_finished() {
             return Ok(false);
         }
-        let result = state
-            .reload_recovery_in_flight
-            .take()
-            .expect("checked above")
-            .await;
+        let Some(task) = state.reload_recovery_in_flight.take() else {
+            return Ok(false);
+        };
+        let result = task.await;
         match result {
             Ok(Ok(())) => {
                 state.initial_server_start = true;

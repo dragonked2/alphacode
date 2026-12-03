@@ -81,7 +81,8 @@ fn authorize_url_carries_only_the_challenge_and_state() {
         "https://www.orcarouter.ai",
         "http://127.0.0.1:51733/cb",
         &attempt,
-    );
+    )
+    .unwrap();
     assert!(url.starts_with("https://www.orcarouter.ai/auth?"));
     assert!(url.contains("code_challenge_method=S256"));
     assert!(url.contains(&format!("code_challenge={}", attempt.challenge)));
@@ -352,4 +353,10 @@ fn exchange_error_is_actionable_and_hides_the_verifier() {
         !message.contains(&attempt.verifier),
         "verifier leaked into the error: {message}"
     );
+}
+
+#[test]
+fn malformed_authorization_base_is_reported_without_fallback() {
+    let (attempt, _) = begin_attempt();
+    assert!(authorize_url("not a URL", "http://127.0.0.1/cb", &attempt).is_err());
 }

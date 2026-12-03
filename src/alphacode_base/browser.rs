@@ -648,21 +648,21 @@ fn rename_with_retry(from: &std::path::Path, to: &std::path::Path) -> std::io::R
     {
         const ATTEMPTS: u32 = 10;
         const BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
-        let mut last = None;
         for attempt in 0..ATTEMPTS {
             match std::fs::rename(from, to) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     let transient = matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33));
-                    last = Some(error);
                     if !transient || attempt + 1 == ATTEMPTS {
-                        break;
+                        return Err(error);
                     }
                     std::thread::sleep(BACKOFF);
                 }
             }
         }
-        Err(last.expect("the loop always runs at least one attempt"))
+        Err(std::io::Error::other(
+            "Browser bridge rename exhausted its retry budget",
+        ))
     }
     #[cfg(not(windows))]
     {

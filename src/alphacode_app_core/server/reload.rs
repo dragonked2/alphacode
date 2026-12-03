@@ -36,7 +36,16 @@ fn replace_server_process(binary: &std::path::Path, socket: &std::path::Path) ->
     #[cfg(unix)]
     {
         let mut cmd = std::process::Command::new(binary);
-        cmd.arg("serve").arg("--socket").arg(socket.as_os_str());
+        let argv = match (crate::cli::server_spawn::ServerSpawnArgs {
+            socket: Some(socket),
+            ..Default::default()
+        })
+        .argv()
+        {
+            Ok(argv) => argv,
+            Err(error) => return std::io::Error::other(error.to_string()),
+        };
+        cmd.args(argv);
         prepare_server_exec(&mut cmd, socket);
         crate::platform::replace_process(&mut cmd)
     }
@@ -47,15 +56,17 @@ fn replace_server_process(binary: &std::path::Path, socket: &std::path::Path) ->
             Err(error) => return error,
         };
         let mut helper = std::process::Command::new(current_exe);
-        helper
-            .arg("--internal-reload-helper")
-            .arg("--reload-target")
-            .arg(binary)
-            .arg("--parent-pid")
-            .arg(std::process::id().to_string())
-            .arg("--socket")
-            .arg(socket.as_os_str())
-            .arg("serve");
+        let argv = match (crate::cli::server_spawn::ServerSpawnArgs {
+            socket: Some(socket),
+            reload_helper: Some((binary, std::process::id())),
+            ..Default::default()
+        })
+        .argv()
+        {
+            Ok(argv) => argv,
+            Err(error) => return std::io::Error::other(error.to_string()),
+        };
+        helper.args(argv);
         prepare_server_exec(&mut helper, socket);
         match crate::platform::spawn_detached_process(&mut helper) {
             Ok(_) => std::process::exit(0),

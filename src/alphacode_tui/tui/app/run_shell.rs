@@ -66,11 +66,17 @@ async fn next_background_event(
     // Let Tokio vary the polling order so a busy daemon can't hide paste or
     // model refresh completions behind its stream of events.
     tokio::select! {
-        _ = async { spinner.unwrap().tick().await }, if spinner.is_some() => ShellEvent::Spinner,
+        _ = async {
+            match spinner { Some(spinner) => { spinner.tick().await; }, None => std::future::pending().await }
+        } => ShellEvent::Spinner,
         _ = redraw.tick() => ShellEvent::Redraw,
-        event = async { native_scroll.unwrap().recv().await }, if native_scroll.is_some() => ShellEvent::NativeScroll(event),
+        event = async {
+            match native_scroll { Some(client) => client.recv().await, None => std::future::pending().await }
+        } => ShellEvent::NativeScroll(event),
         event = bus.recv() => ShellEvent::Bus(event),
-        event = async { remote.unwrap().next_event().await }, if remote.is_some() => ShellEvent::Server(event),
+        event = async {
+            match remote { Some(remote) => remote.next_event().await, None => std::future::pending().await }
+        } => ShellEvent::Server(event),
     }
 }
 
@@ -1715,3 +1721,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod panic_regressions;

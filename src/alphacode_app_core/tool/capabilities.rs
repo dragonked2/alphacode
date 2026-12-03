@@ -24,6 +24,7 @@ pub(crate) fn family(name: &str) -> &'static str {
         | "grep" | "file_grep" | "alphagrep" => "Workspace files and search",
         "bash" | "bg" | "batch" => "Commands and parallel execution",
         "webfetch" | "websearch" | "browser" | "scrapling" => "Web research and browser",
+        "image_generation" => "Image creation",
         "desktop" | "macos_computer_use" | "clipboard" | "open" => "Desktop interaction",
         "memory" | "session_search" | "conversation_search" | "skill_manage" => "Memory and skills",
         "swarm" | "communicate" | "todo" | "plan" | "cron" | "schedule" => {

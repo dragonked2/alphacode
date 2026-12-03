@@ -1,0 +1,190 @@
+//! Script execution regression scenarios.
+use super::*;
+
+#[test]
+fn bare_eval_expression_is_auto_returned_for_legacy_bridges() {
+    let script = bridge_compatible_eval_script("document.title");
+    assert!(script.starts_with("(async () => {"));
+    assert!(script.contains("return (\ndocument.title\n);"));
+}
+
+#[test]
+fn eval_return_statement_is_preserved_inside_async_iife() {
+    let script = bridge_compatible_eval_script("return 1 + 1");
+    assert!(script.contains("return 1 + 1"));
+    assert!(!script.contains("return (return 1 + 1)"));
+}
+
+#[test]
+fn eval_top_level_await_is_preserved() {
+    let script = bridge_compatible_eval_script(
+        "const response = await fetch('/health'); return await response.text();",
+    );
+    assert!(script.contains("const response = await fetch('/health')"));
+    assert!(script.contains("return await response.text()"));
+}
+
+/// A bare `await expr` must produce the awaited value.
+///
+/// As a statement the value is discarded, so every
+/// `await fetch(u).then(r => r.text())` script silently returned `null`.
+#[test]
+fn eval_bare_await_returns_its_value() {
+    let script = bridge_compatible_eval_script("await fetch('/v1/me').then(r => r.json())");
+    assert!(
+        script.contains("return (await (fetch('/v1/me').then(r => r.json())));"),
+        "bare await must be returned: {script}"
+    );
+}
+
+/// Explicit control flow must not be rewritten.
+#[test]
+fn eval_await_with_semicolon_keeps_the_author_s_flow() {
+    let script = bridge_compatible_eval_script("await setup(); return state.ready");
+    assert!(
+        script.contains("await setup(); return state.ready"),
+        "{script}"
+    );
+    assert!(!script.contains("return (await ("), "{script}");
+}
+
+/// `awaitSomething` is an identifier, not the `await` operator.
+#[test]
+fn eval_await_prefixed_identifier_is_not_treated_as_bare_await() {
+    let script = bridge_compatible_eval_script("awaitAll(items)");
+    assert!(
+        script.contains(
+            "return (
+awaitAll(items)
+);"
+        ),
+        "{script}"
+    );
+}
+
+#[test]
+fn eval_javascript_url_prefix_is_accepted() {
+    let script = bridge_compatible_eval_script("JavaScript: return document.readyState");
+    assert!(script.contains("return document.readyState"));
+    assert!(!script.contains("javascript:"));
+}
+
+#[test]
+fn bridge_request_wraps_eval_script_and_preserves_targeting() {
+    let input = browser_input(json!({
+        "action": "eval",
+        "script": "return document.title",
+        "page_world": true,
+        "tab_id": 42,
+        "frame_id": 3
+    }));
+    let (action, params, _) = bridge_request("eval", &input).expect("bridge request");
+    assert_eq!(action, "evaluate");
+    assert_eq!(params["tabId"], 42);
+    assert_eq!(params["frameId"], 3);
+    assert_eq!(params["pageWorld"], true);
+    assert!(
+        params["script"]
+            .as_str()
+            .expect("serialized script")
+            .starts_with("(async () => {")
+    );
+}
+
+#[test]
+fn bridge_request_rejects_empty_eval_script() {
+    let input = browser_input(json!({"action": "eval", "script": "  \n"}));
+    let error = bridge_request("eval", &input).expect_err("empty script");
+    assert!(error.to_string().contains("non-empty script"));
+}
+
+#[test]
+fn eval_timeout_is_forwarded_with_extension_bounds() {
+    for (requested, expected) in [(1, 100), (25_000, 25_000), (200_000, 120_000)] {
+        let input = browser_input(
+            json!({"action": "eval", "script": "document.title", "timeout_ms": requested}),
+        );
+        let (_, params, _) = bridge_request("eval", &input).unwrap();
+        assert_eq!(params["timeoutMs"], expected);
+    }
+    let input = browser_input(json!({"action": "eval", "script": "document.title"}));
+    let (_, params, _) = bridge_request("eval", &input).unwrap();
+    assert_eq!(params["timeoutMs"], 10_000);
+}
+
+#[test]
+fn eval_failures_explain_url_permissions_and_timeout_without_retrying() {
+    let url = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!("Evaluate error: TypeError: /api is not a valid URL"),
+    )
+    .to_string();
+    assert!(url.contains("new URL(path, location.href).href"));
+    let permission = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!("Missing host permission for the tab"),
+    )
+    .to_string();
+    assert!(permission.contains("site permissions"));
+    let timeout = enrich_browser_error("eval", anyhow::anyhow!("Evaluate timed out after 10000ms"))
+        .to_string();
+    assert!(timeout.contains("may still have performed actions"));
+    assert!(!missing_tab_error("Evaluate error: Error: no tab"));
+    assert!(!missing_tab_error(
+        "Browser bridge action 'evaluate' failed: Error: Evaluate error: Error: tab not found"
+    ));
+}
+
+/// `press` used to be routed to `evaluate` with a hand-rolled script,
+/// which assigned `el.value` directly — invisible to React-controlled
+/// inputs — and could not move focus (Tab) or close a dialog (Escape).
+/// The extension ships a native `press` action; use it.
+#[test]
+fn press_uses_the_native_key_action_not_eval() {
+    let input = browser_input(json!({
+        "action": "press",
+        "key": "Enter",
+        "selector": "#submit",
+        "submit": true,
+    }));
+    let (action, params, _) = bridge_request("press", &input).expect("bridge request");
+    assert_eq!(action, "press");
+    assert_eq!(params["key"], "Enter");
+    assert_eq!(params["submit"], true);
+    assert_eq!(params["selector"], "#submit");
+    assert!(
+        params.get("script").is_none(),
+        "press must not be smuggled through evaluate"
+    );
+}
+
+#[test]
+fn provider_command_forwards_the_callers_wire_action() {
+    let input = browser_input(json!({
+        "action": "provider_command",
+        "provider_action": "saveAsPDF",
+        "params": {"landscape": true},
+    }));
+    let (action, params, _) = bridge_request("provider_command", &input).expect("bridge request");
+    assert_eq!(action, "saveAsPDF");
+    assert_eq!(params, json!({"landscape": true}));
+
+    let missing = browser_input(json!({"action": "provider_command"}));
+    let error = bridge_request("provider_command", &missing).expect_err("no provider action");
+    assert!(
+        error.to_string().contains("provider_action is required"),
+        "{error}"
+    );
+}
+
+#[test]
+fn eval_not_defined_suggests_page_world() {
+    let error = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!(
+            "Browser bridge action 'evaluate' failed: ReferenceError: submitImport is not defined"
+        ),
+    );
+    let message = error.to_string();
+    assert!(message.contains("page_world"));
+}

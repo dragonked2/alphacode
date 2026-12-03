@@ -199,11 +199,10 @@ impl Evidence {
             let mut rebuilt = String::with_capacity(out.len());
             for line in out.split_inclusive('\n') {
                 let trimmed = line.trim_end_matches(['\r', '\n']);
-                let is_header = trimmed
+                if let Some((name, _)) = trimmed
                     .split_once(':')
-                    .is_some_and(|(name, _)| is_sensitive_header(name));
-                if is_header {
-                    let (name, _) = trimmed.split_once(':').expect("checked above");
+                    .filter(|(name, _)| is_sensitive_header(name))
+                {
                     rebuilt.push_str(name);
                     rebuilt.push_str(": [REDACTED]");
                     if line.ends_with('\n') {

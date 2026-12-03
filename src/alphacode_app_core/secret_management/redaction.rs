@@ -566,7 +566,10 @@ mod tests {
         let engine = RedactionEngine::new(RedactionScope::Full);
         let engine_patterns: Vec<&str> =
             engine.patterns.iter().map(|p| p.pattern.as_str()).collect();
-        let shared_patterns: Vec<&str> = DIRECT_PATTERN_SPECS.iter().map(|s| s.pattern).collect();
+        let shared_patterns: Vec<&str> = DIRECT_PATTERN_SPECS
+            .iter()
+            .map(|s| (s.matcher)().as_str())
+            .collect();
         assert_eq!(engine_patterns, shared_patterns);
 
         let classifier = SecretClassifier::new();

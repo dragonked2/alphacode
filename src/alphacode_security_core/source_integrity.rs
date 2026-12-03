@@ -318,7 +318,15 @@ impl SourceEvidenceManifest {
         if self.state == SourceValidationState::Validated {
             // Hash a canonical copy without a marker; callers cannot forge this
             // by supplying a serialized marker because it was cleared above.
-            let encoded = serde_json::to_vec(self).expect("manifest is serializable");
+            let encoded = match serde_json::to_vec(&*self) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.defects
+                        .push(format!("cannot serialize source provenance: {error}"));
+                    self.state = SourceValidationState::Pending;
+                    return self.state;
+                }
+            };
             self.marker = Some(ValidationMarker {
                 finding_id: self.finding_id.clone(),
                 manifest_sha256: format!("{:x}", Sha256::digest(encoded)),

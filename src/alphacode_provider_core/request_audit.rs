@@ -18,7 +18,10 @@ fn audit_session_id(session: &str) -> String {
 
     static KEY: OnceLock<[u8; 16]> = OnceLock::new();
     let key = KEY.get_or_init(|| *uuid::Uuid::new_v4().as_bytes());
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
+    // A fixed block-sized key makes HMAC initialization infallible.
+    let mut block_key = hmac::digest::Key::<HmacSha256>::default();
+    block_key[..key.len()].copy_from_slice(key);
+    let mut mac = <HmacSha256 as hmac::digest::KeyInit>::new(&block_key);
     mac.update(session.as_bytes());
     format!("{:x}", mac.finalize().into_bytes())
 }
@@ -250,3 +253,6 @@ mod tests {
         assert!(!json.contains("/v1"));
     }
 }
+
+#[cfg(test)]
+mod panic_regressions;

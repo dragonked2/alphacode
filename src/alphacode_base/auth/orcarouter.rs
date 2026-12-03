@@ -170,13 +170,13 @@ pub fn begin_attempt() -> (PkceAttempt, String) {
 
 /// Build the consent URL. Only the S256 challenge and the opaque state travel
 /// here; the verifier is presented only to the exchange endpoint.
-pub fn authorize_url(auth_base: &str, redirect_uri: &str, attempt: &PkceAttempt) -> String {
+pub fn authorize_url(auth_base: &str, redirect_uri: &str, attempt: &PkceAttempt) -> Result<String> {
     let mut url = url::Url::parse(&format!(
         "{}{}",
         auth_base.trim_end_matches('/'),
         AUTHORIZE_PATH
     ))
-    .unwrap_or_else(|_| url::Url::parse("https://www.orcarouter.ai/auth").expect("static URL"));
+    .context("Invalid OrcaRouter authorization base URL")?;
     url.query_pairs_mut()
         .append_pair("callback_url", redirect_uri)
         .append_pair("code_challenge", &attempt.challenge)
@@ -184,7 +184,7 @@ pub fn authorize_url(auth_base: &str, redirect_uri: &str, attempt: &PkceAttempt)
         .append_pair("state", &attempt.state)
         .append_pair("app_name", APP_NAME)
         .append_pair("scope", SCOPE);
-    url.to_string()
+    Ok(url.to_string())
 }
 
 /// The key returned by a successful exchange.

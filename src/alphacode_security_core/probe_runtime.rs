@@ -94,10 +94,19 @@ pub struct ProbePermit {
     _resource: Option<OwnedMutexGuard<()>>,
 }
 
+impl Default for ProbePool {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(6)),
+            resources: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
 impl ProbePool {
     pub fn new(concurrency: usize) -> Result<Self, &'static str> {
-        if concurrency == 0 {
-            return Err("probe concurrency must be positive");
+        if concurrency == 0 || concurrency > Semaphore::MAX_PERMITS {
+            return Err("probe concurrency must be positive and within the semaphore limit");
         }
         Ok(Self {
             slots: Arc::new(Semaphore::new(concurrency)),
@@ -222,7 +231,14 @@ pub struct HostRateLimiter {
 
 impl Default for HostRateLimiter {
     fn default() -> Self {
-        Self::new(1).expect("positive host rate")
+        Self {
+            default_profile: HostPacingProfile {
+                requests_per_second: 1,
+                burst: 1,
+            },
+            profiles: StdMutex::new(BTreeMap::new()),
+            buckets: StdMutex::new(BTreeMap::new()),
+        }
     }
 }
 

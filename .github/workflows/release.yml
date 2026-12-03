@@ -677,9 +677,48 @@ jobs:
     uses: ./.github/workflows/build-alpine.yml
     secrets: inherit
 
+  clean-install:
+    name: packaged clean install (${{ matrix.archive }})
+    needs: [build, alpine]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-22.04, archive: alphacode-linux-x86_64}
+          - {os: ubuntu-22.04-arm, archive: alphacode-linux-arm64}
+          - {os: ubuntu-22.04, archive: alphacode-linux-musl-x86_64}
+          - {os: ubuntu-22.04-arm, archive: alphacode-linux-musl-aarch64}
+          - {os: macos-15-intel, archive: alphacode-macos-x86_64}
+          - {os: macos-15, archive: alphacode-macos-arm64}
+          - {os: windows-latest, archive: alphacode-windows-x86_64}
+          - {os: windows-11-arm, archive: alphacode-windows-arm64}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.archive }}
+          path: package
+      - name: Verify checksum and run packaged client in empty home
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir extracted
+          cp package/*.sha256 SHA256SUMS
+          ARCHIVE="$(find package -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print -quit)"
+          test -n "$ARCHIVE"
+          if [[ "$ARCHIVE" == *.zip ]]; then
+            unzip -q "$ARCHIVE" -d extracted
+          else
+            tar -xzf "$ARCHIVE" -C extracted
+          fi
+          BIN="$(find extracted -type f \( -name alphacode -o -name alphacode.exe \) -print -quit)"
+          test -n "$BIN"
+          python scripts/smoke-clean-install.py "$BIN" --archive "$ARCHIVE" --sha256sums SHA256SUMS --expected-version "${{ github.ref_name }}"
+
   release:
     name: publish release
-    needs: [build, alpine]
+    needs: [build, alpine, clean-install]
     runs-on: ubuntu-24.04
     # The build job already uploaded the archive assets directly to the
     # release. Here we only need to merge the per-asset .sha256 files into

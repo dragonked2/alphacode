@@ -90,10 +90,10 @@ fn unpack() -> Result<Unpacked, String> {
         return Err("bad magic; rebuild so build.rs regenerates the corpus".to_string());
     }
     let header = &PACKED[MAGIC.len()..header_len];
-    let index_len = u32::from_le_bytes(header[..4].try_into().expect("index length")) as usize;
-    let data_len = u32::from_le_bytes(header[4..8].try_into().expect("data length")) as usize;
+    let index_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let data_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
     let compressed_len =
-        u32::from_le_bytes(header[8..12].try_into().expect("compressed length")) as usize;
+        u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
     let index_start = header_len;
     let data_start = index_start
         .checked_add(index_len)

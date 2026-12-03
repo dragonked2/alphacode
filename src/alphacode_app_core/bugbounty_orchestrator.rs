@@ -522,6 +522,16 @@ pub struct BugBountyOrchestrator {
         Arc<RwLock<crate::alphacode_security_core::investigation::InvestigationIntelligence>>,
     /// The target domain or URL
     pub target: String,
+    /// Durable experiment outcomes prevent replaying a dead end on unchanged evidence.
+    pub hypothesis_trials: Arc<
+        RwLock<
+            std::collections::BTreeMap<
+                String,
+                crate::alphacode_security_core::hunt_strategy::HypothesisTrial,
+            >,
+        >,
+    >,
+    pub program_rules: Arc<RwLock<crate::alphacode_security_core::hunt_strategy::ProgramRules>>,
     /// Current phase
     pub current_phase: Arc<RwLock<BountyPhase>>,
     /// All tasks in the workflow
@@ -603,6 +613,8 @@ impl BugBountyOrchestrator {
         let target: String = target.into();
         Self {
             target: target.clone(),
+            hypothesis_trials: Arc::new(RwLock::new(Default::default())),
+            program_rules: Arc::new(RwLock::new(Default::default())),
             intelligence: Arc::new(RwLock::new(Default::default())),
             current_phase: Arc::new(RwLock::new(BountyPhase::Reconnaissance)),
             tasks: Arc::new(RwLock::new(HashMap::new())),
@@ -621,8 +633,7 @@ impl BugBountyOrchestrator {
             tool_outcomes: Arc::new(RwLock::new(HashMap::new())),
             base_priorities: Arc::new(RwLock::new(HashMap::new())),
             task_pool: Arc::new(
-                crate::alphacode_security_core::probe_runtime::ProbePool::new(6)
-                    .expect("positive concurrency"),
+                crate::alphacode_security_core::probe_runtime::ProbePool::default(),
             ),
             cycle: Arc::new(RwLock::new(
                 crate::alphacode_security_core::AdaptiveCycle::new(target),
@@ -2708,49 +2719,22 @@ impl BugBountyOrchestrator {
             .collect()
     }
 
-    /// Run the complete workflow with parallel execution.
-    ///
-    /// This is the main entry point for automated bug bounty assessments.
-    /// It processes all phases in order, running independent tasks in parallel.
+    /// Run evidence-ranked questions across the dependency graph. Phases remain
+    /// display metadata and do not delay a promising ready hypothesis.
     pub async fn run_parallel_workflow<F, Fut>(&self, executor: F) -> Result<()>
     where
         F: Fn(&BountyTask) -> Fut,
         Fut: std::future::Future<Output = Result<String>>,
     {
-        let phases = [
-            BountyPhase::Reconnaissance,
-            BountyPhase::AttackSurfaceMapping,
-            BountyPhase::VulnerabilityDiscovery,
-            BountyPhase::Exploitation,
-            BountyPhase::Reporting,
-        ];
-
-        for phase in &phases {
-            tracing::info!("Starting phase: {:?}", phase);
-            // `execute_phase_tasks` already collapses to the final result
-            // per task; apply the same collapse here so the tally can
-            // never count a superseded first `Err` from a task that
-            // retried and succeeded.
-            let results = final_results_by_task(self.execute_phase_tasks(*phase, &executor).await);
-            let success = results.iter().filter(|(_, r)| r.is_ok()).count();
-            let failed = results.len() - success;
-            tracing::info!(
-                "Phase {:?} complete: {} succeeded, {} failed",
-                phase,
-                success,
-                failed
-            );
-            if failed > 0 {
-                return Err(anyhow::Error::new(BountyError::internal(
-                    format!("phase {phase:?}"),
-                    format!(
-                        "{failed} failed, blocked, or exhausted task(s); inspect task and coverage state before continuing"
-                    ),
-                )));
-            }
-            self.advance_phase().await?;
+        let results = self.execute_hypothesis_tasks(executor).await;
+        let failed = results.iter().filter(|(_, result)| result.is_err()).count();
+        if failed != 0 {
+            return Err(anyhow::Error::new(BountyError::internal(
+                "hypothesis workflow",
+                format!("{failed} hypotheses could not be tested; retained in experiment history"),
+            )));
         }
-
+        *self.current_phase.write().await = BountyPhase::Complete;
         Ok(())
     }
 }
@@ -4346,3 +4330,6 @@ mod tests {
         assert_eq!(orchestrator.verified_finding_count().await, 0);
     }
 }
+
+#[path = "bugbounty_orchestrator/adaptive_hunt.rs"]
+mod adaptive_hunt;

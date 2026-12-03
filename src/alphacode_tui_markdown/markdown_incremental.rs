@@ -177,11 +177,7 @@ impl IncrementalMarkdownRenderer {
             };
 
         let (lines, new_prefix_lines, new_prefix_checkpoint, new_prefix_text, new_prefix_separator) =
-            if can_reuse_prefix {
-                let prefix = self
-                    .prefix_lines
-                    .as_ref()
-                    .expect("prefix_lines present when can_reuse_prefix");
+            if let Some(prefix) = self.prefix_lines.as_ref().filter(|_| can_reuse_prefix) {
                 let prefix_len = self.prefix_checkpoint;
                 // Re-render only the tail after the cached prefix.
                 let tail = &full_text[prefix_len..];

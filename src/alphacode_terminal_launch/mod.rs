@@ -597,7 +597,7 @@ pub fn build_hook_spawn_command(
     let parts = parse_hook_command(hook)?;
     let (program, prefix_args) = parts
         .split_first()
-        .expect("parse_hook_command guarantees at least one part");
+        .ok_or_else(|| anyhow::anyhow!("Hook command must name an executable"))?;
 
     let mut cmd = Command::new(expand_home(program));
     cmd.args(prefix_args)

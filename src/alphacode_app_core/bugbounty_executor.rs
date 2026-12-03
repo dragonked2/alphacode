@@ -241,6 +241,11 @@ pub struct OrchestratorSnapshot {
     pub control_ledger: crate::alphacode_security_core::control_ledger::ControlLedger,
     #[serde(default)]
     pub gap_audit: crate::alphacode_security_core::gap_audit::GapAudit,
+    #[serde(default)]
+    pub hypothesis_trials:
+        BTreeMap<String, crate::alphacode_security_core::hunt_strategy::HypothesisTrial>,
+    #[serde(default)]
+    pub program_rules: crate::alphacode_security_core::hunt_strategy::ProgramRules,
 }
 
 const STATE_FILE: &str = "state.json";
@@ -333,6 +338,8 @@ pub async fn save_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Res
         execution_coverage: orchestrator.execution_coverage.read().await.clone(),
         control_ledger: orchestrator.control_ledger.read().await.clone(),
         gap_audit: orchestrator.gap_audit.read().await.clone(),
+        hypothesis_trials: orchestrator.hypothesis_trials.read().await.clone(),
+        program_rules: orchestrator.program_rules.read().await.clone(),
         vulnerabilities: orchestrator
             .vulnerabilities
             .read()
@@ -388,6 +395,8 @@ pub async fn load_state(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Res
     *orchestrator.vulnerabilities.write().await = snapshot.vulnerabilities.into_iter().collect();
     *orchestrator.execution_coverage.write().await = snapshot.execution_coverage;
     *orchestrator.control_ledger.write().await = snapshot.control_ledger;
+    *orchestrator.hypothesis_trials.write().await = snapshot.hypothesis_trials;
+    *orchestrator.program_rules.write().await = snapshot.program_rules;
     let mut audit = snapshot.gap_audit;
     audit.plan_surface(&orchestrator.target);
     *orchestrator.gap_audit.write().await = audit;
@@ -1561,7 +1570,27 @@ async fn execute_workflow(
         &session_id,
         &format!("Assess {}", orchestrator.target),
     )?;
-    let policy = workflow_scope(&orchestrator.target);
+    let mut policy = workflow_scope(&orchestrator.target);
+    let mut policy_text = String::new();
+    for filename in ["program-policy.md", "policy.md", "scope.md"] {
+        let path = dir.join(filename);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                policy_text.push_str(&text);
+                policy_text.push('\n');
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => anyhow::bail!("Reading program policy {}: {error}", path.display()),
+        }
+    }
+    if !policy_text.is_empty() {
+        let rules =
+            crate::alphacode_security_core::hunt_strategy::ProgramRules::parse(&policy_text);
+        if let Some(rate) = rules.max_rate_rps {
+            policy.max_rate_rps = rate;
+        }
+        *orchestrator.program_rules.write().await = rules;
+    }
     crate::engagement_runtime::update(&session_id, |state| {
         state.policy = Some(policy.clone());
         state.research.scope = vec![orchestrator.target.clone()];
@@ -1578,78 +1607,56 @@ async fn execute_workflow(
         execution_mode: ToolExecutionMode::Direct,
     };
 
-    let phases = [
-        BountyPhase::Reconnaissance,
-        BountyPhase::AttackSurfaceMapping,
-        BountyPhase::VulnerabilityDiscovery,
-        BountyPhase::Exploitation,
-    ];
-
     let mut outcomes: Vec<TaskOutcome> = Vec::new();
-    for phase in phases {
-        let wave_results = orchestrator
-            .execute_phase_tasks(phase, |task: &BountyTask| {
+    let wave_results = orchestrator
+        .execute_hypothesis_tasks_checkpointed(
+            |task: &BountyTask| {
                 let task = task.clone();
                 let ctx = base_ctx.clone();
-                async move {
-                    let result = execute_task(&task, orchestrator, &ctx, dir).await;
-                    if result.is_ok() {
-                        // Checkpoint per task, not only per phase: state
-                        // was previously saved only at phase boundaries,
-                        // so a crash mid-phase lost every completion the
-                        // phase had already banked. This save captures
-                        // all waves completed before the current one.
-                        let _ = save_state(orchestrator, dir).await;
-                    }
-                    result
-                }
-            })
-            .await;
-
-        for (id, result) in wave_results {
-            match result {
-                Ok(result_text) => {
-                    let note = result_text
-                        .lines()
-                        .rfind(|l| !l.trim().is_empty())
-                        .unwrap_or("")
-                        .to_string();
-                    let partial = note.contains(
-                        crate::alphacode_app_core::bugbounty_orchestrator::PARTIAL_COVERAGE_MARKER,
-                    );
-                    outcomes.push(TaskOutcome {
-                        task_id: id,
-                        ok: true,
-                        partial,
-                        note,
-                        error_category: None,
-                    });
-                }
-                Err(err) => outcomes.push(TaskOutcome {
+                async move { execute_task(&task, orchestrator, &ctx, dir).await }
+            },
+            || save_state(orchestrator, dir),
+        )
+        .await;
+    for (id, result) in wave_results {
+        match result {
+            Ok(result_text) => {
+                let note = result_text
+                    .lines()
+                    .rfind(|l| !l.trim().is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let partial = note.contains(
+                    crate::alphacode_app_core::bugbounty_orchestrator::PARTIAL_COVERAGE_MARKER,
+                );
+                outcomes.push(TaskOutcome {
                     task_id: id,
-                    ok: false,
-                    partial: false,
-                    error_category: err
-                        .downcast_ref::<BountyError>()
-                        .map(|bounty| bounty.category().to_string()),
-                    note: err.to_string(),
-                }),
+                    ok: true,
+                    partial,
+                    note,
+                    error_category: None,
+                });
             }
+            Err(err) => outcomes.push(TaskOutcome {
+                task_id: id,
+                ok: false,
+                partial: false,
+                error_category: err
+                    .downcast_ref::<BountyError>()
+                    .map(|bounty| bounty.category().to_string()),
+                note: err.to_string(),
+            }),
         }
-
-        // The scanner graph publishes its discovery view into the same durable
-        // engagement used by the agent, proof reviewer and exports. It never
-        // promotes keyword candidates into verified findings.
-        let intelligence = orchestrator.intelligence.read().await.clone();
-        crate::engagement_runtime::update(&session_id, |state| {
-            state.research.investigation = intelligence;
-            Ok(())
-        })?;
-
-        orchestrator.advance_phase().await?;
-        save_state(orchestrator, dir).await?;
-        write_workflow_receipt(orchestrator, dir, "running", Some(phase)).await?;
     }
+
+    let intelligence = orchestrator.intelligence.read().await.clone();
+    crate::engagement_runtime::update(&session_id, |state| {
+        state.research.investigation = intelligence;
+        Ok(())
+    })?;
+    *orchestrator.current_phase.write().await = BountyPhase::Reporting;
+    save_state(orchestrator, dir).await?;
+    write_workflow_receipt(orchestrator, dir, "running", None).await?;
 
     write_report(orchestrator, dir, &outcomes).await?;
     if let Some(state) = crate::engagement_runtime::read(&session_id)? {

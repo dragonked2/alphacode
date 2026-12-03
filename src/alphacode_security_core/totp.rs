@@ -41,11 +41,12 @@ impl TotpRefresh {
         mac.update(&(unix_seconds / self.period_seconds).to_be_bytes());
         let digest = mac.finalize().into_bytes();
         let offset = usize::from(digest[19] & 15);
-        let value = u32::from_be_bytes(
-            digest[offset..offset + 4]
-                .try_into()
-                .expect("bounded dynamic truncation"),
-        ) & 0x7fff_ffff;
+        let value = u32::from_be_bytes([
+            digest[offset],
+            digest[offset + 1],
+            digest[offset + 2],
+            digest[offset + 3],
+        ]) & 0x7fff_ffff;
         Ok(format!(
             "{:0width$}",
             value % 10u32.pow(self.digits),

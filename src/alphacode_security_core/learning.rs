@@ -128,7 +128,9 @@ pub(crate) fn stable_hash64(parts: &[&str]) -> u64 {
         hasher.update(part.as_bytes());
     }
     let digest = hasher.finalize();
-    u64::from_le_bytes(digest[..8].try_into().expect("sha256 prefix"))
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
 }
 
 impl Lesson {

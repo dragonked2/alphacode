@@ -127,7 +127,9 @@ pub(super) fn wrap_tip_text(text: &str, width: usize) -> Vec<String> {
         if end == 0 {
             // A wide grapheme cannot fit in a one-cell column. Consume it so
             // narrow terminals cannot trap the renderer in an infinite loop.
-            let grapheme = remaining.graphemes(true).next().unwrap();
+            let Some(grapheme) = remaining.graphemes(true).next() else {
+                break;
+            };
             lines.push("�".to_string());
             remaining = remaining[grapheme.len()..].trim_start();
             continue;

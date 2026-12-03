@@ -18,6 +18,7 @@ pub mod engagement;
 pub mod evidence;
 pub mod finding;
 pub mod gap_audit;
+pub mod hunt_strategy;
 pub mod hypothesis;
 pub mod hypothesis_set;
 pub mod investigation;

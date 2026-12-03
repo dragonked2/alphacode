@@ -28,10 +28,15 @@ pub fn prev_grapheme_boundary(s: &str, pos: usize) -> usize {
     // Seek from the caret, not from byte zero. Providing the complete string
     // preserves context for regional indicators, Indic and ZWJ sequences.
     let pos = ceil_char_boundary(s, pos);
-    GraphemeCursor::new(pos, s.len(), true)
-        .prev_boundary(s, 0)
-        .expect("the complete string supplies all grapheme context")
-        .unwrap_or(0)
+    match GraphemeCursor::new(pos, s.len(), true).prev_boundary(s, 0) {
+        Ok(boundary) => boundary.unwrap_or(0),
+        Err(_) => s
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .take_while(|index| *index < pos)
+            .last()
+            .unwrap_or(0),
+    }
 }
 
 /// Find the byte offset of the next extended grapheme boundary after `pos`.
@@ -41,10 +46,14 @@ pub fn next_grapheme_boundary(s: &str, pos: usize) -> usize {
     while !s.is_char_boundary(pos) {
         pos -= 1;
     }
-    GraphemeCursor::new(pos, s.len(), true)
-        .next_boundary(s, 0)
-        .expect("the complete string supplies all grapheme context")
-        .unwrap_or(s.len())
+    match GraphemeCursor::new(pos, s.len(), true).next_boundary(s, 0) {
+        Ok(boundary) => boundary.unwrap_or(s.len()),
+        Err(_) => s
+            .grapheme_indices(true)
+            .map(|(index, _)| index)
+            .find(|index| *index > pos)
+            .unwrap_or(s.len()),
+    }
 }
 
 /// Preserve a valid caret or move it past a grapheme joined by an edit.

@@ -134,7 +134,15 @@ fn list_themes(app: &mut App) {
         active: active_id,
         rows,
     };
-    let json = serde_json::to_string(&payload).expect("serialize theme listing");
+    let json = match serde_json::to_string(&payload) {
+        Ok(json) => json,
+        Err(error) => {
+            app.push_display_message(DisplayMessage::error(format!(
+                "Could not show themes: {error}"
+            )));
+            return;
+        }
+    };
     app.push_display_message(DisplayMessage {
         role: "system".to_string(),
         content: json,

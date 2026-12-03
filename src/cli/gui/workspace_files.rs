@@ -1,0 +1,1096 @@
+//! Workspace files.
+use super::*;
+
+pub(super) async fn git_current_branch(directory: &std::path::Path) -> String {
+    let output = tokio::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(directory)
+        .output()
+        .await;
+    match output {
+        Ok(out) if out.status.success() => {
+            let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !branch.is_empty() {
+                branch
+            } else {
+                "main".to_string()
+            }
+        }
+        _ => "main".to_string(),
+    }
+}
+
+pub(super) async fn pick_folder() -> Value {
+    #[cfg(windows)]
+    {
+        // The modal COM dialog needs its own STA thread. Using a dedicated
+        // thread also lets the bridge shut down if the picker is still open.
+        let (tx, rx) = oneshot::channel();
+        let worker = std::thread::Builder::new()
+            .name("alphacode-folder-picker".into())
+            .spawn(move || {
+                let _ = tx.send(pick_folder_windows());
+            });
+        let result = match worker {
+            Ok(_) => rx
+                .await
+                .context("Folder picker closed unexpectedly")
+                .and_then(|result| result),
+            Err(error) => Err(error).context("Could not open the folder picker"),
+        };
+        match result {
+            Ok(Some(path)) => {
+                json!({"ok": true, "action": "pick_folder", "path": path, "cancelled": false})
+            }
+            Ok(None) => json!({"ok": true, "action": "pick_folder", "cancelled": true}),
+            Err(error) => {
+                json!({"ok": false, "action": "pick_folder", "error": format!("{error:#}")})
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        json!({"ok": false, "action": "pick_folder", "error": "Folder picker is only supported on Windows"})
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn pick_folder_windows() -> Result<Option<String>> {
+    use windows::Win32::Foundation::ERROR_CANCELLED;
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    use windows::core::{HRESULT, w};
+
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            // This guard is created and dropped on the picker thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    // The dialog and its returned COM object are confined to this STA. The
+    // shell allocates the displayed path, which we copy before freeing it.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = ComApartment;
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.SetTitle(w!("Select AlphaCode Workspace Folder"))?;
+        match dialog.Show(None) {
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
+                return Ok(None);
+            }
+            result => result?,
+        }
+        let item = dialog.GetResult()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(Some(path?))
+    }
+}
+
+pub(super) fn lexically_normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    normalized
+}
+
+pub(super) fn canonicalize_workspace_root(workspace: &Path) -> Result<PathBuf> {
+    if !workspace.is_dir() {
+        bail!("Workspace directory not found: {}", workspace.display());
+    }
+    workspace.canonicalize().with_context(|| {
+        format!(
+            "Cannot resolve workspace directory: {}",
+            workspace.display()
+        )
+    })
+}
+
+pub(super) fn validate_requested_rel_or_abs(requested: &str) -> Result<&str> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        bail!("File path is required");
+    }
+    if trimmed.contains('\0') {
+        bail!("Invalid path: NUL byte is not allowed");
+    }
+    Ok(trimmed)
+}
+
+pub(super) fn resolve_existing_in_workspace(workspace: &Path, requested: &str) -> Result<PathBuf> {
+    let requested = validate_requested_rel_or_abs(requested)?;
+    let canonical_dir = canonicalize_workspace_root(workspace)?;
+    let target_path = if Path::new(requested).is_absolute() {
+        PathBuf::from(requested)
+    } else {
+        canonical_dir.join(requested)
+    };
+    let canonical_target = target_path
+        .canonicalize()
+        .map_err(|_| anyhow::anyhow!("Path not found: {}", target_path.display()))?;
+    if !canonical_target.starts_with(&canonical_dir) {
+        bail!("Access denied: path is outside the active workspace");
+    }
+    Ok(canonical_target)
+}
+
+pub(super) fn resolve_target_in_workspace(
+    workspace: &Path,
+    requested: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    let requested = validate_requested_rel_or_abs(requested)?;
+    let canonical_dir = canonicalize_workspace_root(workspace)?;
+    let raw_target = if Path::new(requested).is_absolute() {
+        PathBuf::from(requested)
+    } else {
+        canonical_dir.join(requested)
+    };
+    let normalized = lexically_normalize_path(&raw_target);
+    if !normalized.starts_with(&canonical_dir) {
+        bail!("Access denied: path is outside the active workspace");
+    }
+
+    // Walk up to the deepest existing ancestor so symlinked directories cannot escape.
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => bail!("Access denied: path has no valid workspace ancestor"),
+        }
+    }
+    let canonical_ancestor = existing
+        .canonicalize()
+        .with_context(|| format!("Cannot resolve ancestor directory: {}", existing.display()))?;
+    if !canonical_ancestor.starts_with(&canonical_dir) {
+        bail!("Access denied: path resolves outside the active workspace");
+    }
+    let mut resolved = canonical_ancestor;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(&canonical_dir) {
+        bail!("Access denied: path is outside the active workspace");
+    }
+    Ok((canonical_dir, resolved))
+}
+
+pub(super) fn write_file_in_workspace(
+    workspace: &Path,
+    requested: &str,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<Value> {
+    let limit = if expected.is_some() {
+        MAX_FILE_READ_BYTES
+    } else {
+        MAX_FILE_WRITE_BYTES
+    };
+    if content.len() > limit || expected.is_some_and(|text| text.len() > limit) {
+        bail!("File content exceeds maximum allowed size of {limit} bytes");
+    }
+    let (canonical_dir, target) = resolve_target_in_workspace(workspace, requested)?;
+    if target == canonical_dir || target.is_dir() {
+        bail!("Target path is a directory, not a file");
+    }
+    if let Some(expected) = expected {
+        save_workspace_edit(&target, expected.as_bytes(), content.as_bytes())?;
+    } else {
+        if let Some(parent) = target.parent()
+            && !parent.exists()
+        {
+            if !parent.starts_with(&canonical_dir) {
+                bail!("Access denied: parent directory is outside the active workspace");
+            }
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create parent directory: {}", parent.display())
+            })?;
+        }
+        std::fs::write(&target, content.as_bytes())
+            .with_context(|| format!("Failed to write file: {}", target.display()))?;
+    }
+    Ok(json!({
+        "ok": true,
+        "action": "write_file",
+        "path": requested.trim(),
+        "bytes_written": content.len(),
+    }))
+}
+
+/// Compare against the reviewed version on the bridge and publish a complete
+/// replacement. A failed write leaves the existing file in place.
+pub(super) fn save_workspace_edit(target: &Path, expected: &[u8], content: &[u8]) -> Result<()> {
+    use std::io::{Read, Write};
+
+    const CONFLICT: &str =
+        "This file changed on disk. Copy your edits and reopen the file before saving.";
+    let parent = target.parent().context("File has no parent directory")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("Could not prepare a save in {}", parent.display()))?;
+    temporary.write_all(content)?;
+    temporary.as_file().sync_all()?;
+
+    let current = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(target)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(CONFLICT)
+            } else {
+                anyhow::Error::new(error).context("Could not open the file for saving")
+            }
+        })?;
+    let metadata = current.metadata()?;
+    let cap = expected.len().max(content.len());
+    if !metadata.is_file() || metadata.len() > cap as u64 {
+        bail!(CONFLICT);
+    }
+    let mut bytes = Vec::new();
+    current.take((cap + 1) as u64).read_to_end(&mut bytes)?;
+    // A response lost after a successful save can be retried safely.
+    if bytes.as_slice() == content {
+        return Ok(());
+    }
+    if bytes.as_slice() != expected {
+        bail!(CONFLICT);
+    }
+    std::fs::set_permissions(temporary.path(), metadata.permissions())?;
+    temporary
+        .persist(target)
+        .map_err(|error| error.error)
+        .with_context(|| format!("Could not replace {}", target.display()))?;
+    Ok(())
+}
+
+pub(super) fn create_file_in_workspace(
+    workspace: &Path,
+    requested: &str,
+    content: &str,
+) -> Result<Value> {
+    if content.len() > MAX_FILE_WRITE_BYTES {
+        bail!(
+            "File content exceeds maximum allowed size of {} bytes",
+            MAX_FILE_WRITE_BYTES
+        );
+    }
+    let (canonical_dir, target) = resolve_target_in_workspace(workspace, requested)?;
+    if target == canonical_dir {
+        bail!("Cannot overwrite workspace root");
+    }
+    if target.exists() {
+        bail!("Path already exists: {}", requested.trim());
+    }
+    if let Some(parent) = target.parent()
+        && !parent.exists()
+    {
+        if !parent.starts_with(&canonical_dir) {
+            bail!("Access denied: parent directory is outside the active workspace");
+        }
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create parent directory: {}", parent.display()))?;
+    }
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .with_context(|| format!("Failed to create file: {}", target.display()))?;
+    file.write_all(content.as_bytes())
+        .with_context(|| format!("Failed to write file: {}", target.display()))?;
+    Ok(json!({
+        "ok": true,
+        "action": "create_file",
+        "path": requested.trim(),
+        "bytes_written": content.len(),
+    }))
+}
+
+pub(super) fn create_dir_in_workspace(workspace: &Path, requested: &str) -> Result<Value> {
+    let (canonical_dir, target) = resolve_target_in_workspace(workspace, requested)?;
+    if target == canonical_dir {
+        bail!("Directory already exists");
+    }
+    if target.exists() {
+        bail!("Path already exists: {}", requested.trim());
+    }
+    std::fs::create_dir_all(&target)
+        .with_context(|| format!("Failed to create directory: {}", target.display()))?;
+    Ok(json!({
+        "ok": true,
+        "action": "create_dir",
+        "path": requested.trim(),
+    }))
+}
+
+pub(super) fn delete_path_in_workspace(workspace: &Path, requested: &str) -> Result<Value> {
+    let canonical_dir = canonicalize_workspace_root(workspace)?;
+    let target = resolve_existing_in_workspace(workspace, requested)?;
+    if target == canonical_dir {
+        bail!("Access denied: cannot delete the workspace root");
+    }
+    let kind = if target.is_dir() {
+        std::fs::remove_dir_all(&target)
+            .with_context(|| format!("Failed to delete directory: {}", target.display()))?;
+        "dir"
+    } else {
+        std::fs::remove_file(&target)
+            .with_context(|| format!("Failed to delete file: {}", target.display()))?;
+        "file"
+    };
+    Ok(json!({
+        "ok": true,
+        "action": "delete_path",
+        "path": requested.trim(),
+        "kind": kind,
+    }))
+}
+
+pub(super) fn rename_path_in_workspace(
+    workspace: &Path,
+    old_requested: &str,
+    new_requested: &str,
+) -> Result<Value> {
+    let canonical_dir = canonicalize_workspace_root(workspace)?;
+    let old_target = resolve_existing_in_workspace(workspace, old_requested)?;
+    if old_target == canonical_dir {
+        bail!("Access denied: cannot rename the workspace root");
+    }
+    let (_, new_target) = resolve_target_in_workspace(workspace, new_requested)?;
+    if new_target == canonical_dir {
+        bail!("Access denied: destination cannot be the workspace root");
+    }
+    if new_target.exists() {
+        bail!("Destination already exists: {}", new_requested.trim());
+    }
+    if let Some(parent) = new_target.parent()
+        && !parent.exists()
+    {
+        if !parent.starts_with(&canonical_dir) {
+            bail!("Access denied: destination parent is outside the active workspace");
+        }
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create destination parent: {}", parent.display())
+        })?;
+    }
+    std::fs::rename(&old_target, &new_target).with_context(|| {
+        format!(
+            "Failed to rename {} -> {}",
+            old_target.display(),
+            new_target.display()
+        )
+    })?;
+    Ok(json!({
+        "ok": true,
+        "action": "rename_path",
+        "path": old_requested.trim(),
+        "new_path": new_requested.trim(),
+    }))
+}
+
+pub(super) fn cap_utf8_bytes(bytes: &[u8], cap: usize) -> (String, bool) {
+    if bytes.len() <= cap {
+        return (String::from_utf8_lossy(bytes).into_owned(), false);
+    }
+    let mut text = String::from_utf8_lossy(&bytes[..cap]).into_owned();
+    text.push_str("\n…[output truncated]");
+    (text, true)
+}
+
+pub(super) async fn shell_exec_in_workspace(
+    workspace: &Path,
+    command: &str,
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<usize>,
+) -> Result<Value> {
+    let command = command.trim();
+    if command.is_empty() {
+        bail!("Command is required");
+    }
+    if command.len() > 32 * 1024 {
+        bail!("Command exceeds 32KB limit");
+    }
+    let canonical_dir = canonicalize_workspace_root(workspace)?;
+    let timeout_ms = timeout_ms
+        .unwrap_or(DEFAULT_SHELL_TIMEOUT_MS)
+        .clamp(500, MAX_SHELL_TIMEOUT_MS);
+    let max_output = max_output_bytes
+        .unwrap_or(DEFAULT_SHELL_OUTPUT_BYTES)
+        .clamp(1024, MAX_SHELL_OUTPUT_BYTES);
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+
+    cmd.current_dir(&canonical_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    crate::alphacode_core::env::strip_internal_env(&mut cmd);
+
+    let started = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn shell in {}", canonical_dir.display()))?;
+
+    let mut stdout_pipe = child.stdout.take().context("Missing stdout pipe")?;
+    let mut stderr_pipe = child.stderr.take().context("Missing stderr pipe")?;
+
+    let stdout_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stdout_pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            if buf.len() <= max_output {
+                let take = (max_output + 1).saturating_sub(buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        buf
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stderr_pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            if buf.len() <= max_output {
+                let take = (max_output + 1).saturating_sub(buf.len()).min(n);
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        buf
+    });
+
+    let wait_res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    let (exit_code, timed_out) = match wait_res {
+        Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
+        Ok(Err(err)) => bail!("Failed waiting for command: {err}"),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (-1, true)
+        }
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    let raw_stdout = stdout_task.await.unwrap_or_default();
+    let raw_stderr = stderr_task.await.unwrap_or_default();
+    let (stdout, out_trunc) = cap_utf8_bytes(&raw_stdout, max_output);
+    let (stderr, err_trunc) = cap_utf8_bytes(&raw_stderr, max_output);
+
+    Ok(json!({
+        "ok": !timed_out && exit_code == 0,
+        "action": "shell_exec",
+        "command": command,
+        "working_dir": canonical_dir.display().to_string(),
+        "exit_code": exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "duration_ms": duration_ms,
+        "timed_out": timed_out,
+        "truncated": out_trunc || err_trunc,
+    }))
+}
+
+pub(super) fn validate_git_pathspec(workspace: &Path, raw: &str) -> Result<String> {
+    let trimmed = validate_requested_rel_or_abs(raw)?;
+    if trimmed.starts_with('-') {
+        bail!("Invalid git pathspec");
+    }
+    let (canonical_dir, target) = resolve_target_in_workspace(workspace, trimmed)?;
+    let rel = target
+        .strip_prefix(&canonical_dir)
+        .context("Path is outside workspace")?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() || rel_str.starts_with('-') {
+        bail!("Invalid git pathspec");
+    }
+    Ok(rel_str)
+}
+
+pub(super) async fn git_action_in_workspace(
+    workspace: &Path,
+    op: &str,
+    path: Option<&str>,
+    message: Option<&str>,
+) -> Result<Value> {
+    let canonical_dir = canonicalize_workspace_root(workspace)?;
+    let op = op.trim().to_ascii_lowercase();
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(&canonical_dir);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    match op.as_str() {
+        "stage" => {
+            if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
+                let rel = validate_git_pathspec(&canonical_dir, p)?;
+                cmd.args(["add", "--", &rel]);
+            } else {
+                cmd.args(["add", "-A"]);
+            }
+        }
+        "unstage" => {
+            if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
+                let rel = validate_git_pathspec(&canonical_dir, p)?;
+                cmd.args(["reset", "-q", "HEAD", "--", &rel]);
+            } else {
+                cmd.args(["reset", "-q", "HEAD"]);
+            }
+        }
+        "discard" => {
+            let p = path
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .context("File path is required for git discard")?;
+            let rel = validate_git_pathspec(&canonical_dir, p)?;
+            // Check if the path is untracked; if so, remove it safely within workspace.
+            let untracked = tokio::process::Command::new("git")
+                .args(["ls-files", "--others", "--exclude-standard", "--", &rel])
+                .current_dir(&canonical_dir)
+                .output()
+                .await
+                .ok()
+                .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+            if untracked {
+                let _ = delete_path_in_workspace(&canonical_dir, &rel)?;
+                let diff_out = tokio::process::Command::new("git")
+                    .args(["diff", "HEAD"])
+                    .current_dir(&canonical_dir)
+                    .output()
+                    .await
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let status_out = tokio::process::Command::new("git")
+                    .args(["status", "--porcelain"])
+                    .current_dir(&canonical_dir)
+                    .output()
+                    .await
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let git_branch = git_current_branch(&canonical_dir).await;
+                return Ok(json!({
+                    "ok": true,
+                    "action": "git_action",
+                    "git_op": op,
+                    "working_dir": canonical_dir.display().to_string(),
+                    "stdout": format!("Removed untracked {rel}"),
+                    "stderr": "",
+                    "diff": diff_out,
+                    "status": status_out,
+                    "git_branch": git_branch,
+                }));
+            }
+            cmd.args(["checkout", "--", &rel]);
+        }
+        "commit" => {
+            let msg = message
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .context("Commit message is required")?;
+            if msg.len() > 4096 {
+                bail!("Commit message must be 4096 characters or fewer");
+            }
+            cmd.args(["commit", "-m", msg]);
+        }
+        other => bail!("Unsupported git_op `{other}`; expected stage, unstage, discard, or commit"),
+    }
+
+    let out = cmd.output().await.context("Failed to execute git")?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if !out.status.success() {
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
+        } else {
+            format!("git {op} failed with exit code {:?}", out.status.code())
+        };
+        bail!("{detail}");
+    }
+
+    let diff_out = tokio::process::Command::new("git")
+        .args(["diff", "HEAD"])
+        .current_dir(&canonical_dir)
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let status_out = tokio::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&canonical_dir)
+        .output()
+        .await
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let git_branch = git_current_branch(&canonical_dir).await;
+
+    Ok(json!({
+        "ok": true,
+        "action": "git_action",
+        "git_op": op,
+        "working_dir": canonical_dir.display().to_string(),
+        "stdout": stdout,
+        "stderr": stderr,
+        "diff": diff_out,
+        "status": status_out,
+        "git_branch": git_branch,
+    }))
+}
+
+impl Bridge {
+    pub(super) async fn diff(&self, custom_dir: Option<&str>, selected: Option<&str>) -> Value {
+        let directory = self.resolve_workspace_dir(custom_dir, selected);
+        let git = |args: &[&str]| {
+            let mut command = tokio::process::Command::new("git");
+            command
+                .args(["-c", "core.quotepath=false"])
+                .args(args)
+                .current_dir(&directory);
+            command
+        };
+        let (diff_out, status_out) = tokio::join!(
+            git(&["diff", "--no-ext-diff", "HEAD"]).output(),
+            git(&["status", "--porcelain=v1", "-z", "--untracked-files=all"]).output()
+        );
+        let status = match status_out {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                return json!({"ok": false, "action": "diff", "error": error.trim()});
+            }
+            Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
+        };
+        let diff_out = match diff_out {
+            Ok(output) if output.status.success() => Ok(output),
+            Ok(output) => match git(&["rev-parse", "--verify", "HEAD"]).output().await {
+                Ok(head) if !head.status.success() => {
+                    git(&["diff", "--no-ext-diff", "--cached"]).output().await
+                }
+                _ => Ok(output),
+            },
+            Err(error) => Err(error),
+        };
+        let diff = match diff_out {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr);
+                return json!({"ok": false, "action": "diff", "error": error.trim()});
+            }
+            Err(error) => return json!({"ok": false, "action": "diff", "error": error.to_string()}),
+        };
+
+        let git_branch = git_current_branch(&directory).await;
+        json!({
+            "ok": true,
+            "action": "diff",
+            "working_dir": directory.display().to_string(),
+            "diff": String::from_utf8_lossy(&diff),
+            "status": String::from_utf8_lossy(&status),
+            "git_branch": git_branch,
+        })
+    }
+}
+
+impl Bridge {
+    pub(super) async fn list_files(
+        &self,
+        custom_dir: Option<&str>,
+        selected: Option<&str>,
+    ) -> Value {
+        let directory = self.resolve_workspace_dir(custom_dir, selected);
+
+        if !directory.is_dir() {
+            return json!({
+                "ok": false,
+                "action": "files",
+                "error": format!("Directory not found: {}", directory.display()),
+                "files": []
+            });
+        }
+
+        let dir_clone = directory.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            let mut files = Vec::new();
+            let mut folders = Vec::new();
+            let walker = walkdir::WalkDir::new(&dir_clone)
+                .sort_by_file_name()
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|entry| {
+                    let file_name = entry.file_name().to_string_lossy();
+                    !(entry.file_type().is_dir()
+                        && (file_name == ".git"
+                            || file_name == "target"
+                            || file_name == "node_modules"
+                            || file_name == ".next"
+                            || file_name == "dist"
+                            || file_name == ".turbo"
+                            || file_name == ".cache"
+                            || file_name == ".system_generated"))
+                });
+
+            for entry in walker.into_iter().skip(1) {
+                let entry = entry?;
+                let Ok(relative) = entry.path().strip_prefix(&dir_clone) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                if entry.file_type().is_file() {
+                    files.push(relative);
+                } else if entry.file_type().is_dir() {
+                    folders.push(relative);
+                }
+                if files.len() + folders.len() >= 1000 {
+                    return Ok::<_, walkdir::Error>((files, folders, true));
+                }
+            }
+            Ok((files, folders, false))
+        })
+        .await;
+        let (files, folders, limited) = match entries {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(error)) => {
+                return json!({"ok": false, "action": "files", "error": error.to_string()});
+            }
+            Err(error) => {
+                return json!({"ok": false, "action": "files", "error": error.to_string()});
+            }
+        };
+
+        json!({
+            "ok": true,
+            "action": "files",
+            "working_dir": directory.display().to_string(),
+            "files": files,
+            "folders": folders,
+            "limited": limited,
+        })
+    }
+}
+
+impl Bridge {
+    pub(super) async fn read_file(
+        &self,
+        path: Option<&str>,
+        custom_dir: Option<&str>,
+        selected: Option<&str>,
+    ) -> Value {
+        let requested = match path.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => p,
+            None => {
+                return json!({
+                    "ok": false,
+                    "action": "read_file",
+                    "error": "File path is required"
+                });
+            }
+        };
+
+        let directory = self.resolve_workspace_dir(custom_dir, selected);
+        let canonical_target = match resolve_existing_in_workspace(&directory, requested) {
+            Ok(path) => path,
+            Err(err) => {
+                return json!({
+                    "ok": false,
+                    "action": "read_file",
+                    "path": requested,
+                    "error": format!("{err:#}")
+                });
+            }
+        };
+
+        if !canonical_target.is_file() {
+            return json!({
+                "ok": false,
+                "action": "read_file",
+                "path": requested,
+                "error": format!("File not found: {}", canonical_target.display())
+            });
+        }
+
+        let read = async {
+            use tokio::io::AsyncReadExt;
+            let file = tokio::fs::File::open(&canonical_target).await?;
+            let mut bytes = Vec::new();
+            file.take((MAX_FILE_READ_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await?;
+            anyhow::ensure!(
+                bytes.len() <= MAX_FILE_READ_BYTES,
+                "File exceeds the desktop editor's {} KiB limit",
+                MAX_FILE_READ_BYTES / 1024
+            );
+            anyhow::ensure!(
+                !bytes.contains(&0),
+                "The desktop editor only opens UTF-8 text files"
+            );
+            String::from_utf8(bytes).context("The desktop editor only opens UTF-8 text files")
+        }
+        .await;
+        match read {
+            Ok(content) => {
+                json!({"ok": true, "action": "read_file", "path": requested, "content": content})
+            }
+            Err(error) => {
+                json!({"ok": false, "action": "read_file", "path": requested, "error": error.to_string()})
+            }
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) async fn preview_media(&self, request: &BridgeRequest) -> Value {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use tokio::io::AsyncReadExt;
+
+        const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+        let result = async {
+            let requested = request.path.as_deref().context("File path is required")?;
+            let workspace = self.resolve_workspace_dir(
+                request.working_dir.as_deref(),
+                request.session_id.as_deref(),
+            );
+            let path = resolve_existing_in_workspace(&workspace, requested)?;
+            anyhow::ensure!(path.is_file(), "Choose a regular file to preview");
+            let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+            let mime = match extension.to_ascii_lowercase().as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                "avif" => "image/avif",
+                "mp4" | "m4v" => "video/mp4",
+                "webm" => "video/webm",
+                "ogv" => "video/ogg",
+                "pdf" => "application/pdf",
+                _ => bail!("This file format does not have a media preview"),
+            };
+            let file = tokio::fs::File::open(path).await?;
+            anyhow::ensure!(
+                file.metadata().await?.len() <= MAX_MEDIA_BYTES as u64,
+                "This file exceeds the 16 MiB preview limit"
+            );
+            let mut bytes = Vec::new();
+            file.take((MAX_MEDIA_BYTES + 1) as u64).read_to_end(&mut bytes).await?;
+            anyhow::ensure!(bytes.len() <= MAX_MEDIA_BYTES, "This file exceeds the 16 MiB preview limit");
+            anyhow::ensure!(!bytes.is_empty(), "This file is empty");
+            anyhow::ensure!(mime != "application/pdf" || bytes.starts_with(b"%PDF-"), "This file does not contain a PDF");
+            Ok::<_, anyhow::Error>(json!({"ok": true, "action": "preview_media", "mime": mime, "data": STANDARD.encode(bytes)}))
+        }.await;
+        result.unwrap_or_else(
+            |error| json!({"ok": false, "action": "preview_media", "error": format!("{error:#}")}),
+        )
+    }
+}
+
+impl Bridge {
+    pub(super) async fn write_file(&self, request: &BridgeRequest) -> Value {
+        let workspace = self.resolve_workspace_dir(
+            request.working_dir.as_deref(),
+            request.session_id.as_deref(),
+        );
+        let path = request.path.clone().unwrap_or_default();
+        let content = request.content.clone().unwrap_or_default();
+        let expected = request.expected_content.clone();
+        match tokio::task::spawn_blocking(move || {
+            write_file_in_workspace(&workspace, &path, &content, expected.as_deref())
+        })
+        .await
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                json!({"ok": false, "action": "write_file", "error": format!("{err:#}")})
+            }
+            Err(err) => json!({"ok": false, "action": "write_file", "error": format!("{err}")}),
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) async fn create_file(&self, request: &BridgeRequest) -> Value {
+        let workspace = self.resolve_workspace_dir(
+            request.working_dir.as_deref(),
+            request.session_id.as_deref(),
+        );
+        let path = request.path.clone().unwrap_or_default();
+        let content = request.content.clone().unwrap_or_default();
+        match tokio::task::spawn_blocking(move || {
+            create_file_in_workspace(&workspace, &path, &content)
+        })
+        .await
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                json!({"ok": false, "action": "create_file", "error": format!("{err:#}")})
+            }
+            Err(err) => json!({"ok": false, "action": "create_file", "error": format!("{err}")}),
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) async fn create_dir(&self, request: &BridgeRequest) -> Value {
+        let workspace = self.resolve_workspace_dir(
+            request.working_dir.as_deref(),
+            request.session_id.as_deref(),
+        );
+        let path = request.path.clone().unwrap_or_default();
+        match tokio::task::spawn_blocking(move || create_dir_in_workspace(&workspace, &path)).await
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                json!({"ok": false, "action": "create_dir", "error": format!("{err:#}")})
+            }
+            Err(err) => json!({"ok": false, "action": "create_dir", "error": format!("{err}")}),
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) async fn delete_path(&self, request: &BridgeRequest) -> Value {
+        let workspace = self.resolve_workspace_dir(
+            request.working_dir.as_deref(),
+            request.session_id.as_deref(),
+        );
+        let path = request.path.clone().unwrap_or_default();
+        match tokio::task::spawn_blocking(move || delete_path_in_workspace(&workspace, &path)).await
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                json!({"ok": false, "action": "delete_path", "error": format!("{err:#}")})
+            }
+            Err(err) => json!({"ok": false, "action": "delete_path", "error": format!("{err}")}),
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) async fn rename_path(&self, request: &BridgeRequest) -> Value {
+        let workspace = self.resolve_workspace_dir(
+            request.working_dir.as_deref(),
+            request.session_id.as_deref(),
+        );
+        let old_path = request.path.clone().unwrap_or_default();
+        let new_path = request.new_path.clone().unwrap_or_default();
+        match tokio::task::spawn_blocking(move || {
+            rename_path_in_workspace(&workspace, &old_path, &new_path)
+        })
+        .await
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(err)) => {
+                json!({"ok": false, "action": "rename_path", "error": format!("{err:#}")})
+            }
+            Err(err) => json!({"ok": false, "action": "rename_path", "error": format!("{err}")}),
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) async fn git_action(&self, request: &BridgeRequest) -> Value {
+        let workspace = self.resolve_workspace_dir(
+            request.working_dir.as_deref(),
+            request.session_id.as_deref(),
+        );
+        let op = request
+            .git_op
+            .as_deref()
+            .or(request.op.as_deref())
+            .unwrap_or("");
+        let msg = request
+            .message
+            .as_deref()
+            .or(request.title.as_deref())
+            .or(request.prompt.as_deref());
+        match git_action_in_workspace(&workspace, op, request.path.as_deref(), msg).await {
+            Ok(val) => val,
+            Err(err) => json!({
+                "ok": false,
+                "action": "git_action",
+                "git_op": op,
+                "error": format!("{err:#}"),
+            }),
+        }
+    }
+}
+
+impl Bridge {
+    pub(super) async fn shell_exec(&self, request: &BridgeRequest) -> Value {
+        let workspace = self.resolve_workspace_dir(
+            request.working_dir.as_deref(),
+            request.session_id.as_deref(),
+        );
+        let command = request
+            .command
+            .as_deref()
+            .or(request.prompt.as_deref())
+            .unwrap_or("");
+        match shell_exec_in_workspace(
+            &workspace,
+            command,
+            request.timeout_ms,
+            request.max_output_bytes,
+        )
+        .await
+        {
+            Ok(val) => val,
+            Err(err) => json!({
+                "ok": false,
+                "action": "shell_exec",
+                "error": format!("{err:#}"),
+            }),
+        }
+    }
+}

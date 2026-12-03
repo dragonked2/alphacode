@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use anyhow::Result;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

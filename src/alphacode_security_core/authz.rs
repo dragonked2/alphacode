@@ -953,9 +953,10 @@ pub fn analyze_graphql(accesses: &[GraphQlFieldAccess]) -> GraphQlAssessment {
         };
     }
     // One field: the per-field verdict is the whole answer, verbatim.
-    if by_field.len() == 1 {
-        let (_, group) = by_field.into_iter().next().expect("one field");
-        return analyze_graphql_field(&group);
+    if by_field.len() == 1
+        && let Some(group) = by_field.values().next()
+    {
+        return analyze_graphql_field(group);
     }
     // Split fields into independently reportable leaks and everything else.
     // A pending field's unmet requirements never block a reportable field:

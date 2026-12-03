@@ -13,7 +13,7 @@ fn command_path(input: &str) -> Option<&str> {
 
 fn resolve_path(rest: &str, working_dir: &Path) -> Result<PathBuf> {
     let rest = if rest.starts_with(['\'', '"']) {
-        let quote = rest.chars().next().unwrap();
+        let quote = rest.chars().next().context("Path quote is missing")?;
         rest.strip_prefix(quote)
             .and_then(|s| s.strip_suffix(quote))
             .context("Close the quote around the path")?
@@ -132,7 +132,9 @@ pub(super) fn poll_add(app: &mut App) -> bool {
         Err(TryRecvError::Empty) => return false,
         Err(TryRecvError::Disconnected) => Err("File selection worker stopped unexpectedly".into()),
     };
-    let pending = app.pending_add.take().expect("pending selection");
+    let Some(pending) = app.pending_add.take() else {
+        return false;
+    };
     let same_session =
         app.active_client_session_id().unwrap_or(&app.session.id) == pending.session_id;
     let visible = same_session

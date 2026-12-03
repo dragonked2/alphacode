@@ -35,7 +35,9 @@ impl AccountPicker {
     }
 
     pub(super) fn render_file_browser(&mut self, frame: &mut Frame) {
-        let browser = self.file_browser.as_ref().expect("file browser mode");
+        let Some(browser) = self.file_browser.as_ref() else {
+            return;
+        };
         let area = centered_rect(92, 84, frame.area());
         let footer = if area.width >= 76 {
             " ↑↓ select · Enter open / import · type to filter · Esc clear / close "

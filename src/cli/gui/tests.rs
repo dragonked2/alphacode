@@ -1,0 +1,1137 @@
+use super::*;
+
+/// The shortcut launcher is built and installed beside `alphacode.exe`.
+/// That name also appears in `build.rs` (what gets compiled and staged) and
+/// in `scripts/install.ps1` (what gets copied). If the three drift apart,
+/// `alphacode gui` reports "host not found" for every packaged user while
+/// the build stays green — so this test reads the other two files and fails
+/// on divergence instead of restating the constant.
+#[cfg(windows)]
+#[test]
+fn desktop_host_filename_matches_build_and_installer() {
+    const DESKTOP_HOST_FILENAME: &str = "AlphaCode.Desktop.exe";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let build_rs = std::fs::read_to_string(root.join("build.rs"))
+        .expect("build.rs is part of the source tree");
+    assert!(
+        build_rs.contains(DESKTOP_HOST_FILENAME),
+        "build.rs no longer produces {DESKTOP_HOST_FILENAME}; the GUI host \
+             would not be staged beside the binary"
+    );
+
+    let installer = std::fs::read_to_string(root.join("scripts").join("install.ps1"))
+        .expect("scripts/install.ps1 is part of the source tree");
+    assert!(
+        installer.contains(DESKTOP_HOST_FILENAME),
+        "scripts/install.ps1 no longer installs {DESKTOP_HOST_FILENAME}; \
+             an installed CLI would not find its GUI host"
+    );
+
+    // The release archive must include it too, or the packaged user hits the
+    // same missing-host path.
+    let workflow =
+        std::fs::read_to_string(root.join(".github").join("workflows").join("release.yml"))
+            .expect("release.yml is part of the source tree");
+    assert!(
+        workflow.contains(DESKTOP_HOST_FILENAME),
+        "release.yml does not package {DESKTOP_HOST_FILENAME}"
+    );
+}
+
+/// The GUI host is its own PE, so it needs its own structural checks.
+///
+/// The 1.1.21 host (`AlphaCode.Desktop.exe`, sha256 `f61b747a…`) was
+/// reported malicious by 11 engines and tagged `overlay`: `build.rs`
+/// appended a compiled VERSIONINFO `.res` after the last section, which left
+/// a PE overlay *and* made Windows read ProductName/CompanyName/
+/// LegalCopyright as empty. The guard that catches that shape —
+/// `scripts/verify-pe-metadata.py` — plus the AV-trigger scan now have to run
+/// against the host, not only the CLI. This test fails if either wiring is
+/// dropped, so the check cannot silently regress to covering one binary.
+#[cfg(windows)]
+#[test]
+fn release_guards_cover_the_gui_host_too() {
+    const DESKTOP_HOST_FILENAME: &str = "AlphaCode.Desktop.exe";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(
+        root.join("scripts").join("verify-pe-metadata.py").is_file(),
+        "scripts/verify-pe-metadata.py is missing; nothing enforces the \
+             zero-overlay and complete-VERSIONINFO contract"
+    );
+
+    for entry in [
+        root.join(".github").join("workflows").join("release.yml"),
+        root.join("scripts").join("release-build.sh"),
+    ] {
+        let text = std::fs::read_to_string(&entry)
+            .unwrap_or_else(|_| panic!("{} is part of the source tree", entry.display()));
+
+        // `release.yml` names the host file literally; `release-build.sh`
+        // assigns it to a shell variable (HOST=.../AlphaCode.Desktop.exe)
+        // and passes "$HOST". Both are valid as long as the variable really
+        // resolves to the host, so collect the variable names whose
+        // assignment mentions the filename and accept either form.
+        let mut host_tokens = vec![DESKTOP_HOST_FILENAME.to_string()];
+        for line in text.lines() {
+            let Some((name, value)) = line.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if value.contains(DESKTOP_HOST_FILENAME)
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_uppercase() || c == '_')
+            {
+                host_tokens.push(format!("${{{name}}}"));
+                host_tokens.push(format!("${name}"));
+            }
+        }
+
+        for script in ["verify-pe-metadata.py", "verify-no-av-triggers.py"] {
+            // Each guard must be invoked against the host, not just the CLI:
+            // the same line has to name both the script and the host file.
+            let covered = text.lines().any(|line| {
+                line.contains(script) && host_tokens.iter().any(|token| line.contains(token))
+            });
+            assert!(
+                covered,
+                "{} runs {} on alphacode.exe but not on {} (tokens: {:?})",
+                entry.display(),
+                script,
+                DESKTOP_HOST_FILENAME,
+                host_tokens
+            );
+        }
+    }
+}
+
+/// Acceptance criterion from the GUI audit: no internal gateway name may
+/// reach the desktop surfaces.
+///
+/// The concrete pool ids are deliberately obfuscated in the binary, so the
+/// test drives the real resolver rather than hard-coding a name: whatever
+/// the pool currently contains must present as the product label.
+#[test]
+fn gui_model_list_never_exposes_internal_gateway_names() {
+    use crate::alphacode_app_core::agent::free_pool_rotation::effective_free_pool;
+
+    let pool = effective_free_pool();
+    assert!(!pool.is_empty(), "the curated free pool must not be empty");
+
+    let mut models: Vec<String> = vec![
+        "openai/gpt-5.5".to_string(),
+        "anthropic/claude-sonnet-4".to_string(),
+    ];
+    models.extend(pool.iter().cloned());
+
+    let display = hidden_pool_models_to_display_names(models);
+    let joined = display.join(",");
+
+    // No raw pool member may survive into the picker.
+    for member in &pool {
+        assert!(
+            !display.contains(member),
+            "internal pool id `{member}` reached the GUI: {joined}"
+        );
+    }
+    let label =
+        crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(&pool[0])
+            .expect("a pool member must resolve to a display name");
+    assert!(!label.is_empty());
+    assert!(
+        display.contains(&label.to_string()) || pool.len() > 1,
+        "pool members should surface under the product label: {joined}"
+    );
+
+    // Real models keep their honest names.
+    assert!(display.contains(&"openai/gpt-5.5".to_string()));
+    // Pool members collapse to one product row, not duplicates.
+    assert!(
+        display.iter().filter(|m| m.as_str() == label).count() <= 1,
+        "pool members must collapse to a single product label: {joined}"
+    );
+}
+
+#[test]
+fn gui_selected_model_is_mapped_and_round_trips() {
+    use crate::alphacode_app_core::agent::free_pool_rotation::{
+        effective_free_pool, resolve_free_pool_model_selection,
+    };
+
+    let pool = effective_free_pool();
+    let alias = pool.first().cloned().expect("pool has a floor");
+
+    // The selected model goes through the same mapping as the list, so the
+    // picker's current row never shows the raw internal id.
+    let selected = hidden_pool_models_to_display_names(vec![alias.clone()]);
+    let label = selected.first().cloned().expect("one label");
+    assert_ne!(label, alias, "the raw pool id must not be the shown label");
+
+    // Feeding the shown label back — which is what the picker does on a
+    // selection — must resolve to a routable id, not to the label itself.
+    let resolved = resolve_free_pool_model_selection(&label)
+        .expect("the product label must resolve back to a model id");
+    assert_eq!(resolved, alias.as_str());
+}
+
+#[test]
+fn gui_model_list_preserves_order_and_deduplicates() {
+    let display = hidden_pool_models_to_display_names(vec![
+        "b/model".to_string(),
+        "a/model".to_string(),
+        "b/model".to_string(),
+    ]);
+    assert_eq!(display, vec!["b/model".to_string(), "a/model".to_string()]);
+}
+
+#[test]
+fn gui_distinguishes_busy_attention_and_idle() {
+    assert_eq!(session_state(true, "running"), "working");
+    assert_eq!(session_state(false, "waiting"), "attention");
+    assert_eq!(session_state(false, "ready"), "ready");
+    assert_eq!(session_state(true, "error"), "attention");
+    // Terminal failure / interruption states from the server must never
+    // collapse into the success-like "ready" state.
+    assert_eq!(session_state(false, "crashed"), "attention");
+    assert_eq!(session_state(false, "interrupted"), "attention");
+    assert_eq!(session_state(false, "failed"), "attention");
+    assert_eq!(session_state(false, "stopped"), "attention");
+    // Live-but-not-yet-streaming states are working, not idle.
+    assert_eq!(session_state(false, "running_stale"), "working");
+    assert_eq!(session_state(false, "queued"), "working");
+    assert_eq!(session_state(false, "busy"), "working");
+    // A genuinely finished session is idle.
+    assert_eq!(session_state(false, "completed"), "ready");
+}
+
+#[test]
+fn session_bookmark_from_another_client_updates_owned_saved_state() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        session_id: Some("sess-1".to_string()),
+        saved: false,
+        ..Default::default()
+    }));
+    let returned = apply_owned_server_event(
+        &state,
+        ServerEvent::SessionBookmark {
+            session_id: "sess-1".to_string(),
+            saved: true,
+            label: None,
+        },
+    );
+    assert!(returned.is_none());
+    assert!(state.lock().unwrap().saved);
+    // A bookmark for a different session must not touch this chat.
+    let returned = apply_owned_server_event(
+        &state,
+        ServerEvent::SessionBookmark {
+            session_id: "sess-2".to_string(),
+            saved: false,
+            label: None,
+        },
+    );
+    assert!(returned.is_none());
+    assert!(state.lock().unwrap().saved);
+}
+
+#[test]
+fn bounded_reply_keeps_unicode_and_latest_result() {
+    let mut reply = "ç•Œ".repeat(MAX_REPLY_BYTES);
+    append_reply(&mut reply, "\nLatest result");
+    assert!(reply.len() <= MAX_REPLY_BYTES);
+    assert!(reply.ends_with("Latest result"));
+    assert_eq!(display_text("\x1b[31mfailed\x1b[0m\x07", 100), "failed");
+}
+
+#[test]
+fn gui_display_limits_are_bytes_and_preserve_valid_unicode() {
+    for limit in 0..=20 {
+        let output = display_text("\x1b[31m界éhello\x07\nworld\x1b[0m", limit);
+        assert!(output.len() <= limit);
+        assert!(!output.contains('\x1b'));
+        assert!(!output.contains('\x07'));
+    }
+    assert_eq!(display_text("界é", 4), "界");
+    assert_eq!(display_text("界é", 5), "界é");
+}
+
+#[tokio::test]
+async fn rename_rejects_overlong_titles_before_any_io() {
+    let mut bridge = Bridge::default();
+    // An over-long title is rejected locally, so no socket is ever opened.
+    assert!(
+        bridge
+            .submit_rename(Some("missing-session"), Some(&"t".repeat(121)))
+            .await
+            .is_err()
+    );
+    // A 120-character title passes validation and then fails for a real
+    // reason: the target session does not exist.
+    assert!(
+        bridge
+            .submit_rename(Some("missing-session"), Some(&"t".repeat(120)))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn new_chat_resets_the_owned_chat_and_rejects_busy() {
+    let mut bridge = Bridge::default();
+    {
+        let mut state = bridge.owned.lock().unwrap();
+        state.session_id = Some("session_stale".to_string());
+        state.reply = "previous answer".to_string();
+        state.transcript = "previous chat".to_string();
+        state.error = Some("previous failure".to_string());
+    }
+    let value = bridge.submit_new_chat(Some("C:/work")).await.unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["new_chat"], true);
+    assert_eq!(value["working_dir"], "C:/work");
+    {
+        let state = bridge.owned.lock().unwrap();
+        assert!(state.session_id.is_none());
+        assert!(state.reply.is_empty());
+        assert!(state.transcript.is_empty());
+        assert!(state.error.is_none());
+        assert_eq!(state.working_dir.as_deref(), Some("C:/work"));
+    }
+    // A running turn must not be silently discarded by "New chat". The
+    // guard is dropped at the end of the block above so the lock is not
+    // held across the await below (clippy::await_holding_lock).
+    bridge.owned.lock().unwrap().busy = true;
+    assert!(bridge.submit_new_chat(None).await.is_err());
+}
+
+#[tokio::test]
+async fn archive_requires_a_live_or_owned_session_and_a_short_label() {
+    let mut bridge = Bridge::default();
+    // No owned session yet, so there is nothing to archive.
+    assert!(bridge.submit_archive(None, None, true).await.is_err());
+    assert!(
+        bridge
+            .submit_archive(Some("missing-session"), Some(&"l".repeat(61)), true)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn cancel_without_an_owned_session_reports_nothing_to_cancel() {
+    let mut bridge = Bridge::default();
+    let value = bridge.submit_cancel(Some(OWN_CHAT)).await.unwrap();
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["cancelled"], false);
+}
+
+#[tokio::test]
+async fn transcript_is_only_available_for_server_sessions() {
+    let bridge = Bridge::default();
+    let value = bridge.transcript(Some(OWN_CHAT)).await;
+    assert_eq!(value["ok"], false);
+    assert_eq!(
+        value["error"],
+        "Transcript is only available for server sessions"
+    );
+}
+
+#[tokio::test]
+async fn gui_rejects_empty_oversized_and_unknown_targets_without_connecting() {
+    let mut bridge = Bridge::default();
+    assert!(bridge.submit(OWN_CHAT, " ", None).await.is_err());
+    assert!(
+        bridge
+            .submit(OWN_CHAT, &"x".repeat(MAX_PROMPT_BYTES + 1), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        bridge
+            .submit("missing-session", "hello", None)
+            .await
+            .is_err()
+    );
+    assert!(!bridge.owned.lock().unwrap().busy);
+}
+
+#[tokio::test]
+async fn command_input_accepts_empty_line_without_replacing_chat_draft_or_reply() {
+    let mut bridge = Bridge::default();
+    let (tx, mut rx) = mpsc::channel(1);
+    bridge.input_tx = Some(tx);
+    {
+        let mut state = bridge.owned.lock().unwrap();
+        state.busy = true;
+        state.reply = "Previous response".into();
+        state.input_request = Some(CommandInput {
+            request_id: "input-1".into(),
+            prompt: "Press Enter".into(),
+            is_password: false,
+        });
+    }
+    assert!(
+        bridge
+            .submit_input("expired", "do not reinterpret as a prompt")
+            .await
+            .is_err()
+    );
+    let receiver = tokio::spawn(async move {
+        let input: DesktopCommandAnswer = rx.recv().await.unwrap();
+        assert_eq!(input.request_id, "input-1");
+        assert_eq!(input.content, "");
+        let _ = input.accepted.send(Ok(()));
+        assert!(rx.try_recv().is_err());
+    });
+    bridge.submit_input("input-1", "").await.unwrap();
+    receiver.await.unwrap();
+    assert!(
+        bridge
+            .submit_input("input-1", "do not duplicate")
+            .await
+            .is_err()
+    );
+    assert_eq!(bridge.owned.lock().unwrap().reply, "Previous response");
+}
+
+#[tokio::test]
+async fn gui_reports_missing_external_sessions() {
+    let mut bridge = Bridge::default();
+    assert!(bridge.submit("other-session", "hello", None).await.is_err());
+}
+
+#[test]
+fn workspace_path_sandbox_blocks_traversal_on_write_create_delete_and_rename() {
+    let outer = tempfile::tempdir().unwrap();
+    let workspace = outer.path().join("workspace");
+    let outside = outer.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, "top secret").unwrap();
+
+    // Direct parent traversal & nested non-existent ancestor traversal
+    assert!(write_file_in_workspace(&workspace, "../outside/secret.txt", "pwn", None).is_err());
+    assert!(
+        write_file_in_workspace(
+            &workspace,
+            "sub/missing/../../../outside/pwn.txt",
+            "pwn",
+            None
+        )
+        .is_err()
+    );
+    assert!(create_file_in_workspace(&workspace, "../outside/new.txt", "pwn").is_err());
+    assert!(create_dir_in_workspace(&workspace, "../outside/evil_dir").is_err());
+    assert!(delete_path_in_workspace(&workspace, "../outside/secret.txt").is_err());
+    assert!(delete_path_in_workspace(&workspace, ".").is_err());
+    assert!(rename_path_in_workspace(&workspace, "../outside/secret.txt", "stolen.txt").is_err());
+    // Valid inside-workspace file operations succeed and respect boundaries
+    let created = create_file_in_workspace(&workspace, "src/main.rs", "fn main() {}\n").unwrap();
+    assert_eq!(created["ok"], true);
+    // Creating an already existing file fails
+    assert!(create_file_in_workspace(&workspace, "src/main.rs", "dup").is_err());
+    // Cannot move inside-workspace file outside workspace
+    assert!(rename_path_in_workspace(&workspace, "src/main.rs", "../outside/escaped.rs").is_err());
+    assert!(workspace.join("src/main.rs").is_file());
+    // Valid write, rename, create_dir, and delete
+    let written =
+        write_file_in_workspace(&workspace, "src/main.rs", "fn main() { 1; }\n", None).unwrap();
+    assert_eq!(written["ok"], true);
+    let dir_res = create_dir_in_workspace(&workspace, "nested/dir").unwrap();
+    assert_eq!(dir_res["ok"], true);
+    assert!(workspace.join("nested/dir").is_dir());
+    let renamed = rename_path_in_workspace(&workspace, "src/main.rs", "nested/dir/app.rs").unwrap();
+    assert_eq!(renamed["ok"], true);
+    assert!(!workspace.join("src/main.rs").exists());
+    assert!(workspace.join("nested/dir/app.rs").is_file());
+    let deleted = delete_path_in_workspace(&workspace, "nested/dir/app.rs").unwrap();
+    assert_eq!(deleted["kind"], "file");
+    assert!(!workspace.join("nested/dir/app.rs").exists());
+
+    // Absolute outside path & NUL byte are blocked
+    assert!(
+        write_file_in_workspace(&workspace, &secret.to_string_lossy(), "overwrite", None).is_err()
+    );
+    assert!(write_file_in_workspace(&workspace, "bad\0name.txt", "x", None).is_err());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "top secret");
+}
+
+#[test]
+fn editor_save_checks_the_reviewed_contents_and_accepts_a_retry() {
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("note.txt");
+    std::fs::write(&file, "on disk").unwrap();
+    let conflict =
+        write_file_in_workspace(workspace.path(), "note.txt", "my changes", Some("old text"));
+    assert!(
+        conflict
+            .unwrap_err()
+            .to_string()
+            .contains("changed on disk")
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "on disk");
+
+    for _ in 0..2 {
+        write_file_in_workspace(workspace.path(), "note.txt", "my changes", Some("on disk"))
+            .unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "my changes");
+}
+
+#[tokio::test]
+async fn shell_exec_respects_workspace_bounds_output_cap_and_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path();
+
+    assert!(
+        shell_exec_in_workspace(workspace, "   ", None, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        shell_exec_in_workspace(workspace, &"a".repeat(32 * 1024 + 1), None, None)
+            .await
+            .is_err()
+    );
+
+    let res = shell_exec_in_workspace(workspace, "echo hello-bridge", None, None)
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["exit_code"], 0);
+    assert!(
+        res["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("hello-bridge")
+    );
+
+    // Output cap truncation
+    #[cfg(windows)]
+    let spam_cmd = "1..400 | ForEach-Object { '0123456789ABCDEF' }";
+    #[cfg(not(windows))]
+    let spam_cmd = "i=0; while [ $i -lt 400 ]; do echo 0123456789ABCDEF; i=$((i+1)); done";
+    let capped = shell_exec_in_workspace(workspace, spam_cmd, Some(10_000), Some(1024))
+        .await
+        .unwrap();
+    assert_eq!(capped["truncated"], true);
+    assert!(capped["stdout"].as_str().unwrap().len() <= 1100);
+
+    // Timeout enforcement (clamped floor 500ms)
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 3";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 3";
+    let timed_out = shell_exec_in_workspace(workspace, sleep_cmd, Some(500), None)
+        .await
+        .unwrap();
+    assert_eq!(timed_out["timed_out"], true);
+    assert_eq!(timed_out["ok"], false);
+}
+
+#[test]
+fn real_metrics_and_structured_live_events_are_tracked_without_fakes() {
+    assert_eq!(compute_tokens_per_sec(0, Duration::from_secs(2)), 0.0);
+    assert_eq!(compute_tokens_per_sec(100, Duration::from_millis(0)), 0.0);
+    let rate = compute_tokens_per_sec(125, Duration::from_millis(2500));
+    assert!((rate - 50.0).abs() < 0.01);
+
+    assert_eq!(
+        resolve_context_max("claude-opus-4-8", "claude"),
+        Some(1_000_000)
+    );
+    assert_eq!(resolve_context_max("gpt-5.4", "openai"), Some(1_000_000));
+    assert_eq!(resolve_context_max("", ""), None);
+
+    let state = Arc::new(Mutex::new(OwnedChat {
+        turn_started_at: Some(Instant::now() - Duration::from_secs(2)),
+        api_call_started_at: Some(Instant::now() - Duration::from_secs(2)),
+        ..OwnedChat::default()
+    }));
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ReasoningDelta {
+            text: "Checking files".into(),
+        },
+    );
+    assert!(state.lock().unwrap().live_thinking.active);
+    assert_eq!(state.lock().unwrap().live_thinking.text, "Checking files");
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ReasoningDone {
+            duration_secs: Some(1.2),
+        },
+    );
+    assert!(!state.lock().unwrap().live_thinking.active);
+    assert_eq!(state.lock().unwrap().live_thinking.duration_secs, Some(1.2));
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolStart {
+            id: "call_1".into(),
+            name: "read".into(),
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolInput {
+            delta: "{\"path\":\"src/lib.rs\"}".into(),
+        },
+    );
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolExec {
+            id: "call_1".into(),
+            name: "read".into(),
+        },
+    );
+    assert_eq!(state.lock().unwrap().live_tools[0].status, "running");
+    assert_eq!(
+        state.lock().unwrap().live_tools[0]
+            .args
+            .as_ref()
+            .and_then(|v| v.get("path"))
+            .and_then(Value::as_str),
+        Some("src/lib.rs")
+    );
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::ToolDone {
+            id: "call_1".into(),
+            name: "read".into(),
+            output: "pub fn run()".into(),
+            error: None,
+        },
+    );
+    assert_eq!(state.lock().unwrap().live_tools[0].status, "done");
+    assert_eq!(state.lock().unwrap().live_tools[0].output, "pub fn run()");
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::GeneratedImage {
+            id: "img_1".into(),
+            path: "/tmp/out.png".into(),
+            metadata_path: None,
+            output_format: "png".into(),
+            revised_prompt: Some("diagram".into()),
+        },
+    );
+    assert_eq!(state.lock().unwrap().generated_images.len(), 1);
+
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TokenUsage {
+            input: 1200,
+            output: 100,
+            cache_read_input: Some(300),
+            cache_creation_input: None,
+        },
+    );
+    {
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.session_input_tokens, 1200);
+        assert_eq!(guard.session_output_tokens, 100);
+        assert_eq!(guard.session_cache_read_tokens, 300);
+        assert_eq!(guard.last_context_tokens, 1600);
+        assert!(guard.tokens_per_sec > 0.0);
+    }
+}
+
+#[test]
+fn git_pathspec_rejects_flag_injection_and_slash_commands_list_populated() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(validate_git_pathspec(temp.path(), "--exec=evil").is_err());
+    assert!(validate_git_pathspec(temp.path(), "../outside").is_err());
+    let bridge = Bridge::default();
+    let list = bridge.slash_commands_list();
+    assert_eq!(list["ok"], true);
+    let cmds = list["commands"].as_array().unwrap();
+    assert!(cmds.iter().any(|c| c["name"] == "/compact"));
+    assert!(cmds.iter().any(|c| c["name"] == "/doctor"));
+}
+
+#[tokio::test]
+async fn snapshot_exposes_owned_error_when_set() {
+    let mut bridge = Bridge::default();
+    {
+        let mut state = bridge.owned.lock().unwrap();
+        state.error = Some("HTTP 400: invalid request".to_string());
+    }
+    let snap = bridge.snapshot(Some(OWN_CHAT)).await;
+    assert_eq!(snap["owned_error"], "HTTP 400: invalid request");
+    assert_eq!(snap["sessions"][0]["state"], "attention");
+
+    {
+        let mut state = bridge.owned.lock().unwrap();
+        state.error = None;
+    }
+    let cleared = bridge.snapshot(Some(OWN_CHAT)).await;
+    assert!(cleared["owned_error"].is_null());
+}
+
+#[tokio::test]
+async fn gui_state_persists_preferences_workspaces_and_deletes_stored_chat() {
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("my_project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let prev = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    let mut bridge = Bridge::default();
+    let ws_str = workspace.to_string_lossy().into_owned();
+    let req = BridgeRequest {
+        action: "gui_state_set".into(),
+        provider: None,
+        auth_method: None,
+        api_key: None,
+        api_base: None,
+        setup_value: None,
+        request_id: None,
+        session_id: None,
+        prompt: None,
+        model: None,
+        effort: None,
+        title: None,
+        working_dir: None,
+        saved: None,
+        limit: None,
+        include_workflow: false,
+        path: None,
+        new_path: None,
+        content: None,
+        git_op: None,
+        message: None,
+        command: None,
+        timeout_ms: None,
+        max_output_bytes: None,
+        tool: None,
+        args: None,
+        target: None,
+        op: None,
+        id: None,
+        category: None,
+        tags: None,
+        scope: None,
+        key: None,
+        value: None,
+        updates: Some(json!({
+            "last_working_dir": ws_str,
+            "theme": "light",
+            "lang": "ar",
+            "font_size": 16,
+            "sidebar_open": false,
+            "pinned_workspaces": [workspace.to_string_lossy()],
+        })),
+        ..BridgeRequest::default()
+    };
+    let saved_resp = bridge.gui_state_set(&req);
+    assert_eq!(saved_resp["ok"], true);
+    let reloaded = super::workspace_state::load_gui_state();
+    assert_eq!(reloaded.theme.as_deref(), Some("light"));
+    assert_eq!(reloaded.lang.as_deref(), Some("ar"));
+    assert_eq!(reloaded.font_size, Some(16));
+    assert_eq!(reloaded.sidebar_open, Some(false));
+    assert!(resolve_default_startup_working_dir(&reloaded, None).is_some());
+
+    let fake_session_id = "test_delete_session_123";
+    let spath = crate::session::session_path(fake_session_id).unwrap();
+    std::fs::create_dir_all(spath.parent().unwrap()).unwrap();
+    std::fs::write(&spath, "{}").unwrap();
+    assert!(spath.exists());
+    let del_resp = bridge.delete_stored_chat(fake_session_id).await.unwrap();
+    assert_eq!(del_resp["ok"], true);
+    assert_eq!(del_resp["deleted"], true);
+    assert!(!spath.exists());
+
+    let mut sess = crate::session::Session::create(None, Some("Thinking Test".into()));
+    sess.add_message(
+        crate::message::Role::User,
+        vec![crate::message::ContentBlock::Text {
+            text: "Solve 2+2".into(),
+            cache_control: None,
+        }],
+    );
+    sess.add_message(
+        crate::message::Role::Assistant,
+        vec![
+            crate::message::ContentBlock::ReasoningTrace {
+                text: "Step 1: add 2 and 2".into(),
+            },
+            crate::message::ContentBlock::Text {
+                text: "4".into(),
+                cache_control: None,
+            },
+        ],
+    );
+    let transcript = build_stored_transcript_json(&sess);
+    let msgs = transcript["messages"].as_array().unwrap();
+    let last = msgs.last().unwrap();
+    assert_eq!(last["text"], "4");
+    assert_eq!(last["thinking"], "Step 1: add 2 and 2");
+
+    sess.save().unwrap();
+    let sess_id = sess.id.clone();
+    bridge
+        .submit_rename(Some(&sess_id), Some("Smart Renamed Chat"))
+        .await
+        .unwrap();
+    bridge
+        .submit_archive(Some(&sess_id), None, true)
+        .await
+        .unwrap();
+    let reloaded_sess = crate::session::Session::load(&sess_id).unwrap();
+    assert_eq!(reloaded_sess.display_title_or_name(), "Smart Renamed Chat");
+    assert!(reloaded_sess.saved);
+    let _ = bridge.delete_stored_chat(&sess_id).await;
+
+    if let Some(prev) = prev {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+}
+
+#[tokio::test]
+async fn owned_turns_rotate_reply_immediately_and_match_resumed_session_id() {
+    let temp_ws = tempfile::tempdir().unwrap();
+    let mut bridge = Bridge::default();
+    let (prompt_tx, mut prompt_rx) = mpsc::channel(4);
+    bridge.prompt_tx = Some(prompt_tx);
+    {
+        let mut state = bridge.owned.lock().unwrap();
+        state.session_id = Some("resumed-session-uuid".to_string());
+        state.working_dir = Some(temp_ws.path().to_string_lossy().into_owned());
+        state.reply = "First turn answer".to_string();
+        state.transcript = "You\nFirst prompt\n\nAlphaCode\n".to_string();
+    }
+    assert!(bridge.is_owned_selected(Some(OWN_CHAT)));
+    assert!(bridge.is_owned_selected(Some("resumed-session-uuid")));
+    assert!(!bridge.is_owned_selected(Some("other-session-uuid")));
+
+    let responder = tokio::spawn(async move {
+        if let Some(input) = prompt_rx.recv().await {
+            assert_eq!(input.content, "Second prompt");
+            let _ = input.accepted.send(Ok(()));
+        }
+    });
+
+    bridge
+        .submit("resumed-session-uuid", "Second prompt", None)
+        .await
+        .unwrap();
+    responder.await.unwrap();
+
+    let state = bridge.owned.lock().unwrap();
+    assert!(state.busy);
+    assert!(state.reply.is_empty());
+    assert_eq!(state.turn_seq, 1);
+    assert!(state.prompt_pre_recorded);
+    assert!(state.transcript.contains("First turn answer"));
+    assert!(
+        state
+            .transcript
+            .ends_with("You\nSecond prompt\n\nAlphaCode\n")
+    );
+    assert_eq!(display_text_tail("abcdef", 3), "def");
+}
+
+#[test]
+fn startup_prefers_launch_folder_and_skips_stale_saved_workspace() {
+    let launch = tempfile::tempdir().unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    let state = GuiPersistentState {
+        active_workspace: Some(saved.path().join("missing").display().to_string()),
+        last_working_dir: Some(saved.path().display().to_string()),
+        ..GuiPersistentState::default()
+    };
+    assert_eq!(
+        resolve_default_startup_working_dir(&state, Some(launch.path())),
+        normalize_existing_dir(launch.path().to_str().unwrap())
+    );
+    assert_eq!(
+        resolve_default_startup_working_dir(&state, None),
+        normalize_existing_dir(saved.path().to_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn clean_startup_never_auto_inserts_home_or_install_dir_and_defaults_dark_theme() {
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ALPHACODE_HOME");
+    let prev_cwd = std::env::current_dir().unwrap();
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    // Move cwd to USERPROFILE / HOME if available
+    let home_dir = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+    if let Some(ref home) = home_dir {
+        let _ = std::env::set_current_dir(home);
+    }
+
+    let bridge = Bridge::with_saved_state();
+    assert!(bridge.gui_state.workspaces.is_empty());
+    assert_eq!(bridge.gui_state.theme.as_deref(), Some("dark"));
+    if home_dir.is_some() {
+        assert!(bridge.owned.lock().unwrap().working_dir.is_none());
+    }
+    let state_resp = bridge.gui_state_get();
+    assert_eq!(state_resp["ok"], true);
+    assert_eq!(state_resp["state"]["theme"], "dark");
+    assert_eq!(state_resp["state"]["workspaces"], json!([]));
+
+    let _ = std::env::set_current_dir(prev_cwd);
+    if let Some(prev) = prev_home {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+}
+
+#[tokio::test]
+async fn workspace_actions_and_new_chat_turn_isolation_work_with_sqlite() {
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    let ws_a = temp.path().join("project_a");
+    let ws_b = temp.path().join("project_b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let ws_a_str = normalize_existing_dir(&ws_a.to_string_lossy()).unwrap();
+    let ws_b_str = normalize_existing_dir(&ws_b.to_string_lossy()).unwrap();
+
+    let mut bridge = Bridge::with_saved_state();
+
+    // Add workspaces
+    let add_a = bridge.workspace_add(&BridgeRequest {
+        action: "workspace_add".into(),
+        working_dir: Some(ws_a_str.clone()),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(add_a["ok"], true);
+    let add_b = bridge.workspace_add(&BridgeRequest {
+        action: "workspace_add".into(),
+        working_dir: Some(ws_b_str.clone()),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(add_b["ok"], true);
+
+    // Select workspace_a without creating or resetting a chat
+    {
+        let mut owned = bridge.owned.lock().unwrap();
+        owned.session_id = Some("existing-sess".into());
+        owned.transcript = "keep me".into();
+    }
+    let sel = bridge.workspace_select(&BridgeRequest {
+        action: "workspace_select".into(),
+        working_dir: Some(ws_a_str.clone()),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(sel["ok"], true);
+    assert_eq!(sel["active_workspace"], ws_a_str);
+    assert_eq!(
+        bridge.owned.lock().unwrap().session_id.as_deref(),
+        Some("existing-sess")
+    );
+    assert_eq!(bridge.owned.lock().unwrap().transcript, "keep me");
+
+    // Pin & collapse
+    let pin = bridge.workspace_pin(&BridgeRequest {
+        action: "workspace_pin".into(),
+        working_dir: Some(ws_a_str.clone()),
+        pinned: Some(true),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(pin["ok"], true);
+    assert_eq!(pin["pinned"], true);
+
+    let col = bridge.workspace_collapse(&BridgeRequest {
+        action: "workspace_collapse".into(),
+        working_dir: Some(ws_b_str.clone()),
+        collapsed: Some(true),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(col["ok"], true);
+    assert_eq!(col["collapsed"], true);
+
+    // Remove workspace_b
+    let rem = bridge.workspace_remove(&BridgeRequest {
+        action: "workspace_remove".into(),
+        working_dir: Some(ws_b_str.clone()),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(rem["ok"], true);
+    assert_eq!(rem["removed"], true);
+    assert!(!bridge.gui_state.workspaces.iter().any(|w| w == &ws_b_str));
+
+    // new_chat returns __companion__ and preserves active workspace when working_dir is None
+    let nc = bridge.submit_new_chat(None).await.unwrap();
+    assert_eq!(nc["ok"], true);
+    assert_eq!(nc["action"], "new_chat");
+    assert_eq!(nc["new_chat"], true);
+    assert_eq!(nc["session_id"], OWN_CHAT);
+    assert_eq!(nc["working_dir"], ws_a_str);
+
+    // Turn isolation: new_chat -> submit -> reply -> next submit -> snapshot live_reply
+    let (prompt_tx, mut prompt_rx) = mpsc::channel(4);
+    bridge.prompt_tx = Some(prompt_tx);
+    let owned_ref = Arc::clone(&bridge.owned);
+    let responder = tokio::spawn(async move {
+        let p1 = prompt_rx.recv().await.unwrap();
+        assert_eq!(p1.content, "Turn 1");
+        let _ = p1.accepted.send(Ok(()));
+        {
+            let mut g = owned_ref.lock().unwrap();
+            g.reply = "Answer 1".into();
+            g.busy = false;
+        }
+        let p2 = prompt_rx.recv().await.unwrap();
+        assert_eq!(p2.content, "Turn 2");
+        let _ = p2.accepted.send(Ok(()));
+    });
+
+    bridge.submit(OWN_CHAT, "Turn 1", None).await.unwrap();
+    tokio::task::yield_now().await;
+    while bridge.owned.lock().unwrap().busy {
+        tokio::task::yield_now().await;
+    }
+    let snap1 = bridge.snapshot(Some(OWN_CHAT)).await;
+    assert_eq!(snap1["live_reply"], "Answer 1");
+
+    bridge.submit(OWN_CHAT, "Turn 2", None).await.unwrap();
+    let snap2 = bridge.snapshot(Some(OWN_CHAT)).await;
+    // live_reply must be current turn only (empty before Turn 2 streams), never "Answer 1"
+    assert_eq!(snap2["live_reply"], "");
+    assert!(snap2["reply"].as_str().unwrap().contains("Answer 1"));
+    responder.await.unwrap();
+
+    if let Some(prev) = prev_home {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+}
+
+#[tokio::test]
+async fn submit_requires_open_workspace_folder_and_new_chat_keeps_none_without_workspace() {
+    let mut bridge = Bridge::default();
+    // No workspace opened yet -> new_chat(None) keeps working_dir as None
+    let nc = bridge.submit_new_chat(None).await.unwrap();
+    assert!(nc["working_dir"].is_null());
+    assert!(bridge.owned.lock().unwrap().working_dir.is_none());
+
+    // submit without open workspace fails with exact message
+    let err_none = bridge.submit(OWN_CHAT, "Fix bug", None).await.unwrap_err();
+    assert!(
+        err_none
+            .to_string()
+            .contains("Open a project folder first before sending a message"),
+        "unexpected error: {err_none:#}"
+    );
+
+    // Non-existent directory also rejected
+    bridge.owned.lock().unwrap().working_dir = Some("Z:/does_not_exist_12345".into());
+    let err_missing = bridge.submit(OWN_CHAT, "Fix bug", None).await.unwrap_err();
+    assert!(
+        err_missing
+            .to_string()
+            .contains("Open a project folder first before sending a message"),
+        "unexpected error: {err_missing:#}"
+    );
+
+    // ensure_owned_chat and new_chat without a valid workspace must not spawn a daemon session
+    bridge.owned.lock().unwrap().working_dir = None;
+    bridge.ensure_owned_chat();
+    assert!(bridge.prompt_tx.is_none());
+    let nc_resp = bridge
+        .handle_bridge_request(BridgeRequest {
+            action: "new_chat".into(),
+            ..BridgeRequest::default()
+        })
+        .await;
+    assert_eq!(nc_resp["ok"], true);
+    assert!(nc_resp["working_dir"].is_null());
+    assert!(bridge.prompt_tx.is_none());
+    assert!(connect_owned_chat(None, None).await.is_err());
+}
+
+#[tokio::test]
+async fn transcript_loads_stored_session_fast_from_disk_and_session_renamed_syncs_db() {
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    let ws = temp.path().join("demo_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_norm = db::normalize_workspace_path(&ws.to_string_lossy()).unwrap();
+
+    let mut sess =
+        crate::session::Session::create_with_id("sess_fast_load_1".to_string(), None, None);
+    sess.working_dir = Some(ws_norm.clone());
+    sess.add_message(
+        crate::message::Role::User,
+        vec![crate::message::ContentBlock::Text {
+            text: "Explain WAL mode".into(),
+            cache_control: None,
+        }],
+    );
+    sess.add_message(
+        crate::message::Role::Assistant,
+        vec![crate::message::ContentBlock::Text {
+            text: "WAL keeps readers non-blocking.".into(),
+            cache_control: None,
+        }],
+    );
+    sess.save().unwrap();
+
+    // Even before `sessions` or `resume_chat`, `transcript` loads directly from disk
+    let mut bridge = Bridge::default();
+    let tr = bridge.transcript(Some("sess_fast_load_1")).await;
+    assert_eq!(tr["ok"], true);
+    assert_eq!(tr["transcript"]["message_count"], 2);
+    assert_eq!(
+        tr["transcript"]["messages"][1]["text"],
+        "WAL keeps readers non-blocking."
+    );
+
+    // SessionRenamed updates owned.title, snapshot sessions[0].title, and alphacode.db
+    {
+        let mut owned = bridge.owned.lock().unwrap();
+        owned.session_id = Some("sess_fast_load_1".into());
+    }
+    apply_owned_server_event(
+        &bridge.owned,
+        ServerEvent::SessionRenamed {
+            session_id: "sess_fast_load_1".into(),
+            title: None,
+            display_title: "SQLite WAL Mode".into(),
+        },
+    );
+    assert_eq!(
+        bridge.owned.lock().unwrap().title.as_deref(),
+        Some("SQLite WAL Mode")
+    );
+    let snap = bridge.snapshot(Some(OWN_CHAT)).await;
+    assert_eq!(snap["sessions"][0]["title"], "SQLite WAL Mode");
+
+    let db = db::GuiDb::open_default().unwrap();
+    let row = db.get_chat("sess_fast_load_1").unwrap().unwrap();
+    assert_eq!(row.title.as_deref(), Some("SQLite WAL Mode"));
+    assert_eq!(row.workspace_path.as_deref(), Some(ws_norm.as_str()));
+
+    if let Some(prev) = prev_home {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+}

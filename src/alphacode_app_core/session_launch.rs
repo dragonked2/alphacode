@@ -148,9 +148,12 @@ pub fn focus_session_via_hook_with_env(
             return false;
         }
     };
-    let (program, args) = parts
-        .split_first()
-        .expect("parse_hook_command guarantees at least one part");
+    let Some((program, args)) = parts.split_first() else {
+        crate::logging::warn(&format!(
+            "Focus hook '{hook}' named no executable; skipping"
+        ));
+        return false;
+    };
 
     let mut cmd = std::process::Command::new(crate::terminal_launch::expand_home(program));
     cmd.args(args)

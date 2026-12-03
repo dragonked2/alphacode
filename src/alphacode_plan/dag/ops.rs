@@ -48,8 +48,8 @@ pub fn seed(graph: &mut TaskGraph, specs: Vec<NodeSpec>) -> Result<(), DagError>
     // Apply onto a clone, verify acyclicity, then commit.
     let mut staged = graph.clone();
     for spec in unique_specs {
-        let id = spec.id.as_deref().expect("seed ids were validated above");
-        if let Some(existing) = graph.get(id) {
+        let id = validated_spec_id(&spec, "seed")?;
+        if let Some(existing) = graph.get(&id) {
             if !seed_spec_matches_existing(graph, existing, &spec) {
                 return Err(DagError::DuplicateNode(id.to_string()));
             }

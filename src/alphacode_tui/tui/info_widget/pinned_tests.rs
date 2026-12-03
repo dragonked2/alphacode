@@ -1,0 +1,218 @@
+use super::*;
+use crate::config::InfoWidgetPosition;
+use ratatui::{Terminal, backend::TestBackend};
+
+fn session_data() -> InfoWidgetData {
+    InfoWidgetData {
+        model: Some("alphax-free".to_string()),
+        context_limit: Some(256_000),
+        observed_context_tokens: Some(90_000),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn pinned_column_needs_pinned_mode_and_room_for_the_chat() {
+    let enough = PINNED_MIN_COLUMN_WIDTH + PINNED_MIN_CHAT_WIDTH;
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 120),
+        Some(PINNED_COLUMN_WIDTH)
+    );
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Pinned, enough),
+        Some(PINNED_MIN_COLUMN_WIDTH)
+    );
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Pinned, enough - 1),
+        None
+    );
+    assert_eq!(pinned_column_width_for(InfoWidgetPosition::Flow, 300), None);
+}
+
+#[test]
+fn pinned_widgets_stack_from_the_top_of_the_column() {
+    let column = Rect::new(80, 2, PINNED_COLUMN_WIDTH, 30);
+    let placements = stack_pinned(column, &session_data());
+
+    let first = placements.first().expect("overview placed");
+    assert_eq!(first.kind, WidgetKind::Overview);
+    assert_eq!(first.rect.x, column.x + 1, "one-cell gutter on the left");
+    assert_eq!(first.rect.width, column.width - 1);
+    assert_eq!(first.rect.y, column.y);
+    assert!(
+        placements.iter().all(|p| !is_overview_mergeable(p.kind)),
+        "Overview absorbs mergeable widgets: {placements:?}"
+    );
+    for pair in placements.windows(2) {
+        assert!(
+            pair[1].rect.y > pair[0].rect.bottom(),
+            "gap between widgets"
+        );
+    }
+    assert!(
+        placements
+            .iter()
+            .all(|p| p.rect.bottom() <= column.bottom())
+    );
+}
+
+#[test]
+fn pinned_column_too_short_places_nothing() {
+    let column = Rect::new(0, 0, PINNED_COLUMN_WIDTH, 2);
+    assert!(stack_pinned(column, &session_data()).is_empty());
+}
+
+#[test]
+fn pinned_session_survives_missing_telemetry_and_a_short_viewport() {
+    let data = InfoWidgetData::default();
+    let column = Rect::new(0, 0, PINNED_MIN_COLUMN_WIDTH, 3);
+    let placements = stack_pinned(column, &data);
+    let placement = placements.first().expect("fixed Session placement");
+    assert_eq!(placement.kind, WidgetKind::Overview);
+    let mut terminal = Terminal::new(TestBackend::new(column.width, column.height)).unwrap();
+    terminal
+        .draw(|frame| render_single_widget(frame, placement, &data))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let title: String = (0..column.width).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert!(title.contains("Session"), "{title}");
+    let content: String = (0..column.width).map(|x| buffer[(x, 1)].symbol()).collect();
+    assert!(content.contains("Waiting"), "{content}");
+}
+
+#[test]
+fn close_button_sits_inside_the_top_right_corner() {
+    let widget = Rect::new(10, 5, 40, 8);
+    // One margin cell between the `]` and the corner at column 49.
+    assert_eq!(close_button_rect(widget), Some(Rect::new(45, 5, 3, 1)));
+    assert_eq!(close_button_rect(Rect::new(0, 0, 7, 8)), None);
+    assert_eq!(close_button_rect(Rect::new(0, 0, 40, 2)), None);
+
+    let targets = [Rect::new(45, 5, 3, 1)];
+    assert!(point_hits(&targets, 45, 5));
+    assert!(point_hits(&targets, 47, 5));
+    assert!(!point_hits(&targets, 44, 5));
+    assert!(!point_hits(&targets, 48, 5));
+    assert!(!point_hits(&targets, 45, 6));
+}
+
+#[test]
+fn rendered_widget_draws_the_close_button_where_it_is_hit_tested() {
+    let mut data = session_data();
+    data.session_version = Some("v1.2.3-dev".into());
+    let placements = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 20), &data);
+    let first = placements.first().expect("overview placed").rect;
+    let button = close_button_rect(first).expect("wide enough for [x]");
+
+    let mut terminal = Terminal::new(TestBackend::new(PINNED_COLUMN_WIDTH, 20)).unwrap();
+    terminal
+        .draw(|frame| {
+            for placement in &placements {
+                render_single_widget(frame, placement, &data);
+            }
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let title: String = (first.x..button.x)
+        .map(|x| buffer[(x, first.y)].symbol())
+        .collect();
+    assert!(title.contains("Session · v1.2.3-dev"), "{title}");
+    let drawn: String = (button.x..button.right())
+        .map(|x| buffer[(x, button.y)].symbol().to_string())
+        .collect();
+    assert_eq!(drawn, CLOSE_BUTTON);
+    // One margin cell separates the `]` from the corner glyph: the cell
+    // after the button is a blank, and the corner itself is intact.
+    assert_eq!(buffer[(button.right(), button.y)].symbol(), " ");
+    assert_eq!(
+        buffer[(first.right() - 1, first.y)].symbol(),
+        "\u{256e}",
+        "corner must survive next to the close button"
+    );
+}
+
+#[test]
+fn narrow_session_widget_preserves_the_version_in_its_title() {
+    let mut data = session_data();
+    data.session_version = Some("v1.2.3-dev".into());
+    let placement = WidgetPlacement {
+        kind: WidgetKind::Overview,
+        rect: Rect::new(0, 0, 20, 8),
+        side: Side::Right,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(20, 8)).unwrap();
+    terminal
+        .draw(|frame| render_single_widget(frame, &placement, &data))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let title: String = (0..20).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert!(title.contains("v1.2.3-dev"), "{title}");
+    assert!(title.contains(CLOSE_BUTTON), "{title}");
+}
+
+#[test]
+fn session_widget_draws_named_tabs_on_the_footer_at_pinned_width() {
+    let mut data = session_data();
+    data.todos_are_swarm_plan = true;
+    data.todos.push(TodoItem {
+        content: "Prepare release".into(),
+        status: "pending".into(),
+        ..Default::default()
+    });
+    data.memory_info = Some(MemoryInfo {
+        total_count: 3,
+        ..Default::default()
+    });
+    let placement = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 6), &data)
+        .into_iter()
+        .next()
+        .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(PINNED_COLUMN_WIDTH, 6)).unwrap();
+    terminal
+        .draw(|frame| render_single_widget(frame, &placement, &data))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let bottom = placement.rect.bottom() - 1;
+    let row: String = (placement.rect.x..placement.rect.right())
+        .map(|x| buffer[(x, bottom)].symbol())
+        .collect();
+    for label in ["Summary", "Plan", "Memory", "Alt+PgUp/Dn"] {
+        assert!(row.contains(label), "{row}");
+    }
+}
+
+#[test]
+fn overview_shows_absolute_usage_for_an_unknown_context_window() {
+    let mut data = session_data();
+    data.context_limit = Some(crate::provider::DEFAULT_CONTEXT_LIMIT);
+    let line = render_overview_telemetry(&data, 80).expect("context telemetry");
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(text.contains("Context 90k tokens"), "{text}");
+    assert!(!text.contains("2000"), "{text}");
+}
+
+#[test]
+fn short_session_summary_keeps_reported_context_visible_during_snapshot_refresh() {
+    let mut data = session_data();
+    data.context_info_stale = true;
+    data.session_title = Some("A long title that cannot fit above the live context".into());
+    let lines = render_sections(&data, Rect::new(0, 0, 23, 2));
+    let context = &lines[1];
+    assert_eq!(context.spans[0].content, "Context 90k/256k");
+
+    data.observed_context_tokens = None;
+    let lines = render_sections(&data, Rect::new(0, 0, 23, 2));
+    assert_eq!(lines[1].spans[0].content, "Context updating");
+
+    data.context_info_stale = false;
+    data.context_info = Some(ContextInfo {
+        total_chars: 1200,
+        ..Default::default()
+    });
+    let lines = render_sections(&data, Rect::new(0, 0, 23, 2));
+    assert!(lines[1].spans[0].content.starts_with("Context ≈"));
+}

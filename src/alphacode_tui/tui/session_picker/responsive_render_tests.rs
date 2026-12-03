@@ -1,0 +1,211 @@
+use super::*;
+use ratatui::{Terminal, backend::TestBackend};
+
+#[test]
+fn fitted_preview_stops_scroll_momentum() {
+    let mut picker = SessionPicker::loading();
+    picker.preview_cache = Some(PreviewRenderCache {
+        key: PreviewCacheKey {
+            content_hash: 0,
+            inner_width: 40,
+            inner_height: 10,
+            centered: false,
+            diff_mode: crate::config::config().display.diff_mode,
+            search_query: String::new(),
+            palette: crate::alphacode_tui_style::palette::palette(),
+        },
+        wrapped_lines: vec![Line::from("short preview")],
+        show_scrollbar: false,
+        first_match_line: None,
+    });
+    assert!(!picker.scroll_preview_down(3));
+    assert_eq!(picker.scroll_offset, 0);
+    picker.preview_max_scroll = 8;
+    assert!(picker.scroll_preview_down(20));
+    assert_eq!(picker.scroll_offset, 8);
+    assert!(!picker.scroll_preview_down(3));
+}
+
+fn draw(picker: &mut SessionPicker, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+    terminal.draw(|frame| picker.render(frame)).expect("render");
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect()
+}
+
+fn sample_sessions() -> SessionPicker {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    let now = chrono::Utc::now();
+    picker.all_sessions = (0..8)
+        .map(|index| {
+            let id = format!("session-{index}");
+            let time = now - chrono::Duration::minutes(index + 1);
+            SessionInfo {
+                id: id.clone(),
+                parent_id: None,
+                short_name: id.clone(),
+                icon: "◆".into(),
+                title: format!("Session {index} 確認👩‍💻 with a long title"),
+                message_count: 2,
+                user_message_count: 1,
+                assistant_message_count: 1,
+                created_at: time,
+                last_message_time: time,
+                last_active_at: None,
+                working_dir: None,
+                model: None,
+                provider_key: None,
+                is_canary: false,
+                is_debug: false,
+                saved: false,
+                save_label: None,
+                status: SessionStatus::Closed,
+                needs_catchup: false,
+                estimated_tokens: 123,
+                first_user_prompt: Some(format!("Prompt {index}")),
+                messages_preview: vec![PreviewMessage {
+                    role: "user".into(),
+                    content: format!("Prompt {index}"),
+                    tool_calls: vec![],
+                    tool_data: None,
+                    timestamp: Some(time),
+                }],
+                search_index: String::new(),
+                server_name: None,
+                server_icon: None,
+                source: SessionSource::Alphacode,
+                resume_target: ResumeTarget::AlphacodeSession { session_id: id },
+                external_path: None,
+            }
+        })
+        .collect();
+    picker.rebuild_items();
+    picker
+}
+
+#[test]
+fn session_list_brings_more_titles_into_view_and_expands_only_the_selection() {
+    let mut picker = sample_sessions();
+    let rows = draw(&mut picker, 42, 14);
+    assert!(rows[0].contains("› Sessions · 8"), "{rows:?}");
+    for index in 0..8 {
+        let title = format!("Session {index}");
+        let row = rows.iter().find(|row| row.contains(&title)).expect(&title);
+        assert!(row.contains("closed"), "{row}");
+    }
+    assert!(rows.iter().any(|row| row.contains("Prompt 0")));
+    assert!(!rows.iter().any(|row| row.contains("Prompt 1")));
+    assert!(rows.last().unwrap().contains("Tab preview"));
+
+    picker.handle_focus_navigation_key(KeyCode::Down, KeyModifiers::NONE);
+    let rows = draw(&mut picker, 42, 14);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains('›') && row.contains("Session 1"))
+    );
+    assert!(rows.iter().any(|row| row.contains("Prompt 1")));
+    assert!(!rows.iter().any(|row| row.contains("Prompt 0")));
+}
+
+#[test]
+fn narrow_session_list_keeps_status_and_the_preview_shortcut_visible() {
+    let mut picker = sample_sessions();
+    let rows = draw(&mut picker, 32, 7);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Session 0") && row.contains("closed"))
+    );
+    assert!(rows.last().unwrap().contains("Tab preview"), "{rows:?}");
+    picker.handle_focus_navigation_key(KeyCode::Tab, KeyModifiers::NONE);
+    let rows = draw(&mut picker, 32, 7);
+    assert!(rows[0].contains("› Preview"));
+    assert!(rows.last().unwrap().contains("Tab sessions"));
+}
+
+#[test]
+fn narrow_picker_keeps_both_panes_reachable() {
+    let mut picker = SessionPicker::loading();
+    draw(&mut picker, 48, 16);
+    assert_eq!(picker.last_list_area, Some(Rect::new(0, 0, 48, 16)));
+    assert_eq!(picker.last_preview_area, None);
+    picker.handle_focus_navigation_key(KeyCode::Tab, KeyModifiers::NONE);
+    let rows = draw(&mut picker, 48, 16);
+    assert_eq!(picker.last_list_area, None);
+    assert_eq!(picker.last_preview_area, Some(Rect::new(0, 0, 48, 16)));
+    assert!(rows.iter().any(|row| row.contains("Tab sessions")));
+    draw(&mut picker, 100, 24);
+    assert!(picker.last_list_area.is_some());
+    assert!(picker.last_preview_area.is_some());
+}
+
+#[test]
+fn onboarding_with_sessions_survives_small_terminal_heights() {
+    let mut picker = SessionPicker::loading();
+    picker.onboarding_banner = Some(vec![Line::from("Welcome")]);
+    picker.visible_sessions.push(SessionRef::Flat(0));
+    for height in 1..16 {
+        draw(&mut picker, 40, height);
+    }
+}
+
+#[test]
+fn empty_search_has_actionable_feedback() {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    picker.filter_mode = SessionFilterMode::Active;
+    picker.search_active = true;
+    picker.search_query = "missing".to_string();
+    let rows = draw(&mut picker, 32, 15);
+    assert!(rows.iter().any(|row| row.contains("No matching sessions")));
+    assert!(rows.iter().any(|row| row.contains("Edit or clear")));
+    assert!(rows.last().unwrap().contains("Esc clear"));
+    assert!(!rows.iter().any(|row| row.contains("Esc close")));
+}
+
+#[test]
+fn search_from_narrow_preview_focuses_results_and_keeps_the_query_end_visible() {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    picker.focus = PaneFocus::Preview;
+    picker
+        .handle_overlay_key(KeyCode::Char('/'), KeyModifiers::NONE)
+        .unwrap();
+    for character in "長い名前を検索するための照合文字列e\u{301}".chars() {
+        picker
+            .handle_overlay_key(KeyCode::Char(character), KeyModifiers::NONE)
+            .unwrap();
+    }
+    let rows = draw(&mut picker, 32, 10);
+    assert!(rows[0].contains("…"));
+    assert!(rows[0].contains("列 e\u{301}▎"), "{rows:?}");
+    assert!(rows[0].contains("Esc clear"));
+    assert!(rows.iter().any(|row| row.contains("No matching sessions")));
+    assert!(picker.last_list_area.is_some());
+    assert!(picker.last_preview_area.is_none());
+}
+
+#[test]
+fn empty_search_can_be_edited_after_enter_and_backspace_removes_a_grapheme() {
+    let mut picker = SessionPicker::loading();
+    picker.loading_message = None;
+    picker.search_active = true;
+    picker.search_query = "missinge\u{301}".to_string();
+    picker
+        .handle_search_key(KeyCode::Backspace, KeyModifiers::NONE)
+        .unwrap();
+    assert_eq!(picker.search_query, "missing");
+    picker
+        .handle_search_key(KeyCode::Enter, KeyModifiers::NONE)
+        .unwrap();
+    assert!(picker.search_active);
+    assert_eq!(picker.search_query, "missing");
+}
+
+#[test]
+fn future_session_timestamp_does_not_show_negative_age() {
+    let future = chrono::Utc::now() + chrono::Duration::minutes(5);
+    assert_eq!(format_time_ago(future), "0s ago");
+}

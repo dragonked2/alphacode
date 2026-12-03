@@ -28,11 +28,15 @@ pub struct ToolDefinition {
 impl ToolDefinition {
     /// Serialized size of the full tool definition payload sent to providers.
     pub fn prompt_chars(&self) -> usize {
-        // Serialize directly from the borrowed fields. Building a Value first
-        // duplicates every nested schema for an estimate used on each round.
-        serde_json::to_vec(self)
-            .expect("tool definitions contain only JSON-serializable fields")
-            .len()
+        // Value's display is infallible. Borrow the potentially large schema;
+        // only the two small strings need wrappers for JSON escaping.
+        format!(
+            "{{\"name\":{},\"description\":{},\"input_schema\":{}}}",
+            serde_json::Value::String(self.name.clone()),
+            serde_json::Value::String(self.description.clone()),
+            self.input_schema,
+        )
+        .len()
     }
 
     /// Approximate prompt-token cost of this tool's top-level description.
@@ -768,8 +772,9 @@ impl ToolCall {
             // mistake (e.g. `[{"action": "request", ...}]`). Unwrap it so the
             // call still executes instead of failing validation.
             serde_json::Value::Array(mut arr) => {
-                if arr.len() == 1 {
-                    let inner = arr.pop().expect("len checked");
+                if arr.len() == 1
+                    && let Some(inner) = arr.pop()
+                {
                     return Self::normalize_input_to_object(inner);
                 }
                 serde_json::Value::Object(serde_json::Map::new())
@@ -1370,3 +1375,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod panic_regressions;

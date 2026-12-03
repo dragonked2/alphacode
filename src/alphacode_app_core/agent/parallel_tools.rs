@@ -27,26 +27,42 @@ pub const PARALLEL_READ_ONLY_CAP: usize = 4;
 /// transferred to the background runner. Dropping a plain JoinHandle would
 /// detach it, allowing cancelled turns to leave untracked tool work behind.
 pub(super) struct OwnedToolTask<T> {
-    handle: Option<tokio::task::JoinHandle<T>>,
+    handle: tokio::task::JoinHandle<T>,
+    guard: AbortToolTask,
+}
+
+struct AbortToolTask {
+    handle: tokio::task::AbortHandle,
+    armed: bool,
+}
+
+impl Drop for AbortToolTask {
+    fn drop(&mut self) {
+        if self.armed {
+            self.handle.abort();
+        }
+    }
 }
 
 impl<T> OwnedToolTask<T> {
     pub(super) fn new(handle: tokio::task::JoinHandle<T>) -> Self {
         Self {
-            handle: Some(handle),
+            guard: AbortToolTask {
+                handle: handle.abort_handle(),
+                armed: true,
+            },
+            handle,
         }
     }
 
     pub(super) fn abort(&self) {
-        if let Some(handle) = &self.handle {
-            handle.abort();
-        }
+        self.handle.abort();
     }
 
     pub(super) fn into_inner(mut self) -> tokio::task::JoinHandle<T> {
+        // Disarm cancellation before transferring the always-present handle.
+        self.guard.armed = false;
         self.handle
-            .take()
-            .expect("tool task ownership transfers once")
     }
 }
 
@@ -57,21 +73,7 @@ impl<T> std::future::Future for OwnedToolTask<T> {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        std::future::Future::poll(
-            std::pin::Pin::new(
-                self.get_mut()
-                    .handle
-                    .as_mut()
-                    .expect("transferred tool task cannot be polled"),
-            ),
-            cx,
-        )
-    }
-}
-
-impl<T> Drop for OwnedToolTask<T> {
-    fn drop(&mut self) {
-        self.abort();
+        std::future::Future::poll(std::pin::Pin::new(&mut self.get_mut().handle), cx)
     }
 }
 

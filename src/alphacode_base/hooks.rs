@@ -246,7 +246,7 @@ fn build_hook_process(
     let parts = crate::terminal_launch::parse_hook_command(command_line)?;
     let (program, args) = parts
         .split_first()
-        .expect("parse_hook_command guarantees at least one part");
+        .ok_or_else(|| anyhow::anyhow!("Hook command must name an executable"))?;
     let mut cmd = crate::alphacode_base::platform::helper_command(expand_home(program));
     cmd.args(args);
     if let Some(cwd) = event.cwd.as_deref().filter(|cwd| !cwd.is_empty())

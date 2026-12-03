@@ -425,7 +425,10 @@ fn shell_write(path: &Path, content: &str) -> std::io::Result<()> {
 
     {
         use std::io::Write;
-        let stdin = child.stdin.as_mut().expect("stdin was piped");
+        let stdin = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("Shell write child has no piped stdin"))?;
         stdin.write_all(content.as_bytes())?;
     }
     let status = child.wait()?;

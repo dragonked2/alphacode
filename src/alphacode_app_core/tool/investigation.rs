@@ -26,7 +26,7 @@ fn normalized_headers(input: &Value) -> serde_json::Map<String, Value> {
 
 static HUNT_POOL: std::sync::LazyLock<crate::alphacode_security_core::probe_runtime::ProbePool> =
     std::sync::LazyLock::new(|| {
-        crate::alphacode_security_core::probe_runtime::ProbePool::new(6).expect("positive limit")
+        crate::alphacode_security_core::probe_runtime::ProbePool::default()
     });
 
 pub struct InvestigationTool {

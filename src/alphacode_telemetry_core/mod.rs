@@ -33,7 +33,7 @@ const TELEMETRY_SCHEMA_VERSION: u32 = 6;
 const DEFAULT_DISCOVERY_ENDPOINT: &str = "https://api.alphacode.sh/v1/discovery";
 static TELEMETRY_PERMANENTLY_REJECTED: AtomicBool = AtomicBool::new(false);
 static TELEMETRY_QUEUE_OVERFLOW_WARNED: AtomicBool = AtomicBool::new(false);
-static TELEMETRY_BACKGROUND_SENDER: OnceLock<SyncSender<Value>> = OnceLock::new();
+static TELEMETRY_BACKGROUND_SENDER: Mutex<Option<SyncSender<Value>>> = Mutex::new(None);
 static TELEMETRY_HTTP_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
 
 #[derive(Debug, Clone)]
@@ -1043,12 +1043,24 @@ fn post_payload(payload: serde_json::Value, timeout: Duration) -> bool {
     if TELEMETRY_PERMANENTLY_REJECTED.load(Ordering::Relaxed) {
         return false;
     }
-    let client = TELEMETRY_HTTP_CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
+    let client = match TELEMETRY_HTTP_CLIENT.get() {
+        Some(client) => client.clone(),
+        None => match reqwest::blocking::Client::builder()
             .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
             .build()
-            .expect("telemetry HTTP client should build")
-    });
+        {
+            Ok(client) => {
+                let _ = TELEMETRY_HTTP_CLIENT.set(client.clone());
+                client
+            }
+            Err(error) => {
+                logging::warn(&format!(
+                    "telemetry HTTP client initialization failed: {error}"
+                ));
+                return false;
+            }
+        },
+    };
     match client
         .post(TELEMETRY_ENDPOINT)
         .timeout(timeout)
@@ -1096,13 +1108,18 @@ where
     Ok(sender)
 }
 
-fn background_sender() -> &'static SyncSender<Value> {
-    TELEMETRY_BACKGROUND_SENDER.get_or_init(|| {
-        spawn_background_worker(BACKGROUND_QUEUE_CAPACITY, |payload| {
-            let _ = post_payload(payload, ASYNC_SEND_TIMEOUT);
-        })
-        .expect("telemetry background worker should start")
-    })
+fn background_sender() -> std::io::Result<SyncSender<Value>> {
+    let mut cached = TELEMETRY_BACKGROUND_SENDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sender) = &*cached {
+        return Ok(sender.clone());
+    }
+    let sender = spawn_background_worker(BACKGROUND_QUEUE_CAPACITY, |payload| {
+        let _ = post_payload(payload, ASYNC_SEND_TIMEOUT);
+    })?;
+    *cached = Some(sender.clone());
+    Ok(sender)
 }
 
 fn send_payload(payload: serde_json::Value, mode: DeliveryMode) -> bool {
@@ -1112,7 +1129,16 @@ fn send_payload(payload: serde_json::Value, mode: DeliveryMode) -> bool {
                 return false;
             }
             logging::debug("queueing telemetry payload for background delivery");
-            match background_sender().try_send(payload) {
+            let sender = match background_sender() {
+                Ok(sender) => sender,
+                Err(error) => {
+                    logging::warn(&format!(
+                        "telemetry background worker failed to start: {error}"
+                    ));
+                    return false;
+                }
+            };
+            match sender.try_send(payload) {
                 Ok(()) => {
                     TELEMETRY_QUEUE_OVERFLOW_WARNED.store(false, Ordering::Relaxed);
                     true

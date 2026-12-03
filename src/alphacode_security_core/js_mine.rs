@@ -1,7 +1,6 @@
 //! Passive bundle inventory. Extracted strings are leads, not verified routes.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BundleInventory {
@@ -13,14 +12,8 @@ pub struct BundleInventory {
 }
 
 pub fn mine(source: &str) -> BundleInventory {
-    static STRINGS: OnceLock<regex::Regex> = OnceLock::new();
-    static PARAMS: OnceLock<regex::Regex> = OnceLock::new();
-    let strings = STRINGS.get_or_init(|| {
-        regex::Regex::new(r#"["'`]([^"'`\s]{1,2048})["'`]"#).expect("static string regex")
-    });
-    let params = PARAMS.get_or_init(|| {
-        regex::Regex::new(r"[?&]([A-Za-z_][A-Za-z0-9_-]*)=").expect("static parameter regex")
-    });
+    let strings = lazy_regex::regex!(r#"["'`]([^"'`\s]{1,2048})["'`]"#);
+    let params = lazy_regex::regex!(r"[?&]([A-Za-z_][A-Za-z0-9_-]*)=");
     let mut out = BundleInventory::default();
     for captures in strings.captures_iter(source) {
         let value = &captures[1];

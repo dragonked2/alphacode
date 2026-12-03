@@ -666,9 +666,14 @@ pub fn smoke_test_server_binary(binary: &Path) -> Result<()> {
     let stderr = File::create(&stderr_path)?;
 
     let mut child = Command::new(binary)
-        .arg("serve")
-        .arg("--socket")
-        .arg(&socket_path)
+        .args(
+            crate::cli::server_spawn::ServerSpawnArgs {
+                socket: Some(&socket_path),
+                owner_pid: Some(std::process::id()),
+                ..Default::default()
+            }
+            .argv()?,
+        )
         .env("ALPHACODE_NON_INTERACTIVE", "1")
         .env("ALPHACODE_RUNTIME_DIR", &runtime_dir)
         .env("ALPHACODE_GATEWAY_ENABLED", "0")

@@ -508,11 +508,12 @@ async fn connect_agent_h2(host: &str) -> Result<AgentSendRequest> {
 /// Returns a connection to the pool when the guard is dropped for any
 /// reason. `ready()` is re-probed by the next borrower, so a server-closed
 /// connection costs one failed probe, not one full reconnect per dead turn.
-struct H2Guard(Option<AgentSendRequest>);
+struct H2Guard(AgentSendRequest);
 
 impl Drop for H2Guard {
     fn drop(&mut self) {
-        if let Some(send) = self.0.take() {
+        {
+            let send = self.0.clone();
             let pool = agent_h2_pool();
             tokio::spawn(async move {
                 pool.lock().await.push(send);
@@ -524,17 +525,13 @@ impl Drop for H2Guard {
 impl std::ops::Deref for H2Guard {
     type Target = AgentSendRequest;
     fn deref(&self) -> &Self::Target {
-        self.0
-            .as_ref()
-            .expect("connection not returned before drop")
+        &self.0
     }
 }
 
 impl std::ops::DerefMut for H2Guard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0
-            .as_mut()
-            .expect("connection not returned before drop")
+        &mut self.0
     }
 }
 
@@ -572,7 +569,7 @@ pub async fn run_agent_turn(
         },
         None => connect_agent_h2(&host).await?,
     };
-    let mut h2 = H2Guard(Some(h2));
+    let mut h2 = H2Guard(h2);
 
     let request_id = Uuid::new_v4().to_string();
     let request = Request::builder()

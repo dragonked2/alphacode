@@ -535,9 +535,7 @@ fn detect_anti_bot_headers(headers: &reqwest::header::HeaderMap) -> Option<&'sta
     None
 }
 
-pub struct WebFetchTool {
-    client: reqwest::Client,
-}
+pub struct WebFetchTool;
 
 /// Client for user-supplied fetches.
 ///
@@ -548,38 +546,31 @@ pub struct WebFetchTool {
 /// guarded fetch into an open proxy to the cloud metadata service, and a
 /// browser-as-a-service endpoint for anything listening on loopback. Redirects
 /// are followed by hand in `execute`, re-validating every hop.
-fn fetch_client() -> reqwest::Client {
+fn fetch_client() -> Result<reqwest::Client> {
     use std::sync::OnceLock;
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(20))
-                .tcp_keepalive(Some(Duration::from_secs(30)))
-                .http2_keep_alive_interval(Some(Duration::from_secs(25)))
-                .http2_keep_alive_timeout(Duration::from_secs(20))
-                .http2_keep_alive_while_idle(true)
-                .pool_idle_timeout(Duration::from_secs(120))
-                .pool_max_idle_per_host(4)
-                .build()
-                .unwrap_or_else(|err| {
-                    crate::logging::warn(&format!("webfetch: failed to build HTTP client: {err}"));
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .expect("webfetch requires a client with automatic redirects disabled")
-                })
-        })
-        .clone()
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .user_agent(crate::alphacode_provider_core::ALPHACODE_USER_AGENT)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_keep_alive_interval(Some(Duration::from_secs(25)))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(Duration::from_secs(120))
+        .pool_max_idle_per_host(4)
+        .build()
+        .context("webfetch could not initialize its redirect-safe HTTP client")?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
 }
 
 impl WebFetchTool {
     pub fn new() -> Self {
-        Self {
-            client: fetch_client(),
-        }
+        Self
     }
 }
 
@@ -887,7 +878,7 @@ impl WebFetchTool {
         hops: usize,
     ) -> Result<Attempt> {
         let mut last_err: Option<anyhow::Error> = None;
-        let client = self.client.clone();
+        let client = fetch_client()?;
 
         for (attempt, &ua) in USER_AGENTS.iter().enumerate() {
             let custom_user_agent = params.headers.as_ref().and_then(|headers| {
@@ -1054,8 +1045,7 @@ impl WebFetchTool {
         let method_ = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|_| anyhow::anyhow!("unsupported HTTP method `{method}`"))?;
         let bodyless = drop_body || matches!(method_, reqwest::Method::GET | reqwest::Method::HEAD);
-        let mut builder = self
-            .client
+        let mut builder = fetch_client()?
             .request(method_, url)
             .header(reqwest::header::USER_AGENT, user_agent)
             .timeout(Duration::from_secs(timeout));

@@ -932,7 +932,12 @@ fn parse_key_chord(chord: &str) -> Result<Vec<xa11y::Key>> {
             "f10" => xa11y::Key::F(10),
             "f11" => xa11y::Key::F(11),
             "f12" => xa11y::Key::F(12),
-            s if s.len() == 1 => xa11y::Key::Char(s.chars().next().unwrap()),
+            s if s.chars().count() == 1 => {
+                let Some(ch) = s.chars().next() else {
+                    bail!("Key must not be empty");
+                };
+                xa11y::Key::Char(ch)
+            }
             other => bail!(
                 "Unknown key: '{other}'. Valid keys: ctrl, alt, shift, meta, enter, tab, escape, backspace, delete, arrows, f1-f12, or a single character."
             ),

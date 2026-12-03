@@ -3,8 +3,11 @@ name: bugbounty
 description: "Security assessment, vulnerability hunting, and code security audit — differential testing, 7-gate validation, hypothesis-driven, evidence-first. Covers OWASP Top 10, CWE mapping, SAST/DAST, CVSS scoring, injection (SQLi, XSS, SSTI, SSRF), auth bypass, IDOR, JWT, OAuth, API and GraphQL security, deserialization, and PoC reporting. Verifies whether something is genuinely a vulnerability and reports only what survives. Use when the user mentions bug bounty, security review, security audit, vulnerability hunting, pentest, authorized pentesting, vulnerability research, recon, or defensive security testing."
 auto-invoke: true
 triggers:
-  - bug
-  - bugs
+  # `bug`/`bugs` are deliberately absent: they are ordinary English in any
+  # software request ("no bugs", "everything is green and bug-free"), and they
+  # pulled this ~43 KB playbook into release and refactor turns. Security
+  # phrasing routes on the terms below; a complaint about a parser bug is not
+  # a security engagement.
   - vulnerability
   - vulnerabilities
   - vulnerable

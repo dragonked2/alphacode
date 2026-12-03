@@ -134,6 +134,13 @@ jobs:
           fi
           cargo build --release --locked --target ${{ matrix.target }} --bin alphacode
 
+      - name: Clean-install client spawn and owner lifecycle
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/alphacode"
+          [ -f "${BIN}.exe" ] && BIN="${BIN}.exe"
+          python scripts/smoke-clean-install.py "$BIN"
+
       - name: Verify embedded GUI assets are present in release binary
         shell: bash
         run: |

@@ -155,10 +155,9 @@ pub(super) fn handle_session_copy_error(app: &mut App, id: u64, message: &str) -
     if id != pending.request_id && !(id == 0 && legacy) {
         return false;
     }
-    let pending = app
-        .pending_session_copy
-        .take()
-        .expect("checked pending copy");
+    let Some(pending) = app.pending_session_copy.take() else {
+        return false;
+    };
     if current_session_id(app) != pending.session_id {
         return true;
     }

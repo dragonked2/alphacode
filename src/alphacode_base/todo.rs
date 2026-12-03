@@ -413,147 +413,9 @@ pub fn build_auto_poke_message(incomplete_count: usize) -> String {
 /// renderer treats it like every other synthetic continuation.
 pub const DEFERRED_WORK_CONTINUATION_MESSAGE: &str = "Your last message reported the task as partial or listed steps as not done, then stopped. Continue now with the next unfinished step and keep working until the task is complete. Do not end with another checkpoint summary, status report, or an offer to continue.";
 
-/// Whether a line is a trailing-section heading that names work the reply did
-/// not do — a markdown heading or an emphasized line whose label is one of the
-/// deferral headings below.
-///
-/// This is the marker the plain phrase list kept missing. A model that ends a
-/// turn with
-///
-/// ```text
-/// ## Next steps
-/// 1. Wire the catalog entries
-/// 2. Register the provider factory
-/// ```
-///
-/// reports the task as unfinished in its own structure, but the old phrase
-/// list matched only inline prose ("next steps (not done):") and the final
-/// line here is an ordinary list item with no announcement punctuation — so
-/// both detectors declined and the turn ended at a checkpoint. The heading is
-/// language-independent markdown structure, like the unchecked task item and
-/// the trailing colon already used by the announce detector.
-///
-/// Deliberately narrow: the heading must be a whole line (after list/emphasis
-/// markers are stripped) and a short label, so a sentence that merely mentions
-/// the phrase does not match.
-pub fn line_is_deferral_heading(line: &str) -> bool {
-    let trimmed = line.trim();
-    // Strip markdown noise that wraps a heading label: ATX hashes, list
-    // bullets, emphasis, blockquote markers, and the closing hashes ATX allows.
-    let label = trimmed
-        .trim_start_matches(['#', '>', '-', '*', '+', '_', '~'])
-        .trim_start_matches(char::is_whitespace)
-        .trim_end_matches('#')
-        .trim()
-        .trim_end_matches(['*', '_', '~', ':', '\u{ff1a}'])
-        .trim();
-    if label.is_empty() {
-        return false;
-    }
-    // A heading is at most a short label; a sentence that merely mentions the
-    // phrase is not the structural signal this detector keys on.
-    if label.chars().count() > 60 {
-        return false;
-    }
-    let lower = label.to_lowercase();
-    const DEFERRAL_HEADINGS: &[&str] = &[
-        "next step",
-        "next steps",
-        "remaining step",
-        "remaining steps",
-        "remaining work",
-        "still to do",
-        "to do",
-        "todo",
-        "to-do",
-        "not done",
-        "not yet done",
-        "pending work",
-        "left to do",
-    ];
-    // Exact, or a prefix followed by a boundary. The boundary matters: a bare
-    // `starts_with` would match "Todoist integration shipped" and re-poke a
-    // finished turn. "Follow-up" is exact-only for the same reason; unlike the
-    // others its plural carries no additional deferral meaning.
-    if lower == "follow-up" || lower == "follow up" || lower == "followups" {
-        return true;
-    }
-    DEFERRAL_HEADINGS.iter().any(|heading| {
-        lower == *heading
-            || lower
-                .strip_prefix(heading)
-                .is_some_and(|rest| rest.starts_with([' ', ':', '-', '\u{2014}', '\u{2013}', '(']))
-    })
-}
-
-/// Whether a visible assistant reply reports the task as unfinished and
-/// defers the rest — a checkpoint summary ("Status: PARTIAL", "next steps
-/// (not done): ...", "I'm pausing there", "let me know if you'd like me to
-/// continue with ...") or promises to keep monitoring after the turn ends.
-///
-/// The markers are deliberately concrete-work signals, not closing
-/// pleasantries: a bare "let me know if you want me to keep going" does not
-/// match, while the same offer naming the deferred work ("...continue with
-/// the catalog/login wiring") does. The scan covers the whole reply, not
-/// just the last line, because deferral markers live mid-summary (the
-/// status label, the not-done list) while the last line is often a generic
-/// sign-off. Shared by the turn loops (in-turn recovery) and the TUI
-/// auto-poke decision (turn-end recovery) so the two cannot drift.
+/// Explicit unfinished work in the reply's own Markdown task state.
+/// Quoted examples and code fences are data, not the assistant's task state.
 pub fn text_defers_remaining_work(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    const DEFERRAL_MARKERS: &[&str] = &[
-        // The prompt's own outcome labels, reported as the turn's status.
-        "status: partial",
-        "status: in_progress",
-        "status: in progress",
-        // Work the reply itself lists as unfinished.
-        "not done",
-        "not yet done",
-        "not yet complete",
-        "not yet completed",
-        "not yet implemented",
-        "not yet wired",
-        "remains to be",
-        "still needs to",
-        "still need to",
-        "work remaining",
-        "remaining work",
-        // Checkpoint-and-stop phrasing.
-        "i'm pausing",
-        "i am pausing",
-        "pausing there",
-        "pausing here",
-        "i'm stopping here",
-        "stopping here",
-        "from this checkpoint",
-        "continue in a follow-up",
-        "continue in a follow up",
-        // Announces a later turn instead of acting now ("I will proceed ...",
-        // "Now I'll ..."). A model that plans aloud and stops has said the
-        // same thing as "next steps" without naming a heading.
-        "i will now",
-        "i'll now",
-        "i am going to",
-        "i'm going to",
-        // Offers to continue that name the deferred work as the next step.
-        "if you'd like me to continue",
-        "if you would like me to continue",
-        "if you want me to continue",
-        "if you'd like me to proceed",
-        "if you want me to proceed",
-    ];
-    if DEFERRAL_MARKERS.iter().any(|marker| lower.contains(marker)) {
-        return true;
-    }
-    // The reply's own section heading reporting unfinished work ("## Next
-    // steps" followed by ordinary list items) has no inline marker and no
-    // announcement punctuation, which is the shape that ended turns at a
-    // checkpoint. `line_is_deferral_heading` strips ATX hashes and emphasis
-    // first, so it also covers headings the string list above cannot.
-    text.lines().any(line_is_deferral_heading) || text_promises_ongoing_monitoring(text)
-}
-
-fn text_promises_ongoing_monitoring(text: &str) -> bool {
     let mut fence = None;
     for line in text.lines().map(str::trim) {
         if let Some(delimiter) = ["```", "~~~"]
@@ -570,33 +432,28 @@ fn text_promises_ongoing_monitoring(text: &str) -> bool {
         if fence.is_some() || line.starts_with(['>', '"', '\'', '“', '‘']) {
             continue;
         }
-        let lower = line.to_lowercase().replace('’', "'");
-        let sentence = lower
-            .split_once(". ")
-            .map_or(lower.as_str(), |(first, _)| first);
-        let promise = sentence
-            .trim_start_matches(['*', '_'])
-            .trim_end_matches(['.', '!', '*', '_']);
-        if [
-            "i'll keep monitoring",
-            "i will keep monitoring",
-            "i'll continue monitoring",
-            "i will continue monitoring",
-            "i'll keep watching",
-            "i will keep watching",
-        ]
-        .iter()
-        .any(|prefix| {
-            promise == *prefix
-                || promise
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with(" until "))
-                    && !promise.ends_with(['?', '؟'])
-        }) {
+        let item = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "));
+        if item.is_some_and(|item| item.starts_with("[ ]") || item.starts_with("[]")) {
             return true;
         }
     }
     false
+}
+
+/// Called after a terminal provider response with no executable tool calls.
+/// Actionable task state establishes unfinished work independently of language.
+pub fn turn_needs_continuation(text: &str, actionable_tasks: bool) -> bool {
+    let last = text.lines().map(str::trim).rfind(|line| !line.is_empty());
+    let Some(last) = last else {
+        return false;
+    };
+    if last.ends_with(['?', '؟', '？']) {
+        return false;
+    }
+    actionable_tasks || text_defers_remaining_work(text)
 }
 
 /// Longest list of named todos a gate continuation will spell out, so a big
@@ -1372,46 +1229,6 @@ fn gate_observations_path(session_id: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The report that ended live sessions: the reply finishes an
-    /// investigation and closes with a section heading naming the steps it
-    /// did not take. No inline marker, no announcement punctuation — the old
-    /// detector declined and the turn stopped at a checkpoint.
-    #[test]
-    fn deferral_section_headings_are_detected() {
-        for text in [
-            "I read the files and the design is clear.\n\n## Next steps\n1. Wire the catalog entries\n2. Register the provider factory\n3. Add tests",
-            "Investigated the failing job.\n\n**Next Steps**\n- Wire the catalog\n- Add tests",
-            "Work completed for the first half.\n\n### Remaining work:\n- Registry\n- CLI surface",
-            "Foundation is in.\n\n#### Todo\n1. Catalog\n2. Login",
-            "Done with discovery.\n\n## Still to do\n- Verify the gate",
-            "Status below.\n\n*Next steps:*\n- Run the full suite",
-        ] {
-            assert!(
-                text_defers_remaining_work(text),
-                "a deferral heading must count as deferred work: {text:?}"
-            );
-        }
-    }
-
-    /// The heading detector must not fire on a completed answer that merely
-    /// contains the word, nor on a heading whose next word changes its
-    /// meaning ("Todoist integration shipped").
-    #[test]
-    fn completed_answers_with_incidental_headings_are_not_deferred_work() {
-        for text in [
-            "All tests pass and the PR is open.\n\n## Summary\n- Catalog wired\n- Tests added",
-            "Shipped.\n\n## Todoist integration\n- Imports run on demand",
-            "Done.\n\nThe next steps are documented in the README, which now exists.",
-            "Fixed.\n\n## Results\nAll green.",
-            "Done — nothing left to do here.",
-        ] {
-            assert!(
-                !text_defers_remaining_work(text),
-                "a completed answer must not be re-poked: {text:?}"
-            );
-        }
-    }
 
     #[test]
     fn inline_next_steps_marker_still_matches() {
@@ -2528,5 +2345,29 @@ mod tests {
             derive_session_title(&todos, &TodoPlan::default()).as_deref(),
             Some("Run tests")
         );
+    }
+
+    #[test]
+    fn continuation_uses_task_state_and_ignores_reply_language() {
+        for text in [
+            "سأواصل مراقبة المهمة.",
+            "我会继续监控任务。",
+            "Continuaré supervisando la tarea.",
+        ] {
+            assert!(turn_needs_continuation(text, true));
+            assert!(!turn_needs_continuation(text, false));
+        }
+    }
+
+    #[test]
+    fn markdown_task_state_excludes_examples_and_completed_items() {
+        assert!(text_defers_remaining_work("- [ ] Review result"));
+        assert!(!text_defers_remaining_work("- [x] Review result"));
+        assert!(!text_defers_remaining_work("> - [ ] Quoted task"));
+        assert!(!text_defers_remaining_work(
+            "```markdown\n- [ ] Example\n```"
+        ));
+        assert!(!turn_needs_continuation("هل تريد المتابعة؟", true));
+        assert!(!turn_needs_continuation("是否继续？", true));
     }
 }

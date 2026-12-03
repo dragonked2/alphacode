@@ -440,8 +440,10 @@ mod macos {
     }
 
     pub(super) fn run_status_item_app() {
-        let mtm = MainThreadMarker::new()
-            .expect("alphacode menubar must run on the main thread (the process entry point)");
+        let Some(mtm) = MainThreadMarker::new() else {
+            crate::logging::error("The menu bar must start on the process main thread");
+            return;
+        };
 
         // Defense in depth: a process running under an explicit test/temp marker
         // must never paint into the real user's menu bar. The real protection

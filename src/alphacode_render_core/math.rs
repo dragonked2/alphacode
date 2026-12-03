@@ -661,7 +661,8 @@ fn strip_leading_braced_group(source: &str) -> Option<&str> {
 }
 
 fn split_matrix(source: &str) -> Vec<Vec<&str>> {
-    let mut rows = vec![Vec::new()];
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
     let mut environment_depth = 0usize;
@@ -687,7 +688,7 @@ fn split_matrix(source: &str) -> Vec<Vec<&str>> {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
             b'&' if depth == 0 && environment_depth == 0 => {
-                rows.last_mut().unwrap().push(&source[start..pos]);
+                row.push(&source[start..pos]);
                 start = pos + 1;
             }
             b'\\'
@@ -696,8 +697,8 @@ fn split_matrix(source: &str) -> Vec<Vec<&str>> {
                     && pos + 1 < bytes.len()
                     && bytes[pos + 1] == b'\\' =>
             {
-                rows.last_mut().unwrap().push(&source[start..pos]);
-                rows.push(Vec::new());
+                row.push(&source[start..pos]);
+                rows.push(std::mem::take(&mut row));
                 pos += 1;
                 start = pos + 1;
                 if source[start..].starts_with('[')
@@ -711,7 +712,8 @@ fn split_matrix(source: &str) -> Vec<Vec<&str>> {
         }
         pos += 1;
     }
-    rows.last_mut().unwrap().push(&source[start..]);
+    row.push(&source[start..]);
+    rows.push(row);
     if rows.len() > 1
         && rows
             .last()

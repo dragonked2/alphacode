@@ -65,8 +65,8 @@ pub enum SecretType {
 /// by both.
 pub(crate) struct DirectPatternSpec {
     pub secret_type: SecretType,
-    /// Regex source; compiled once into [`DIRECT_PATTERN_REGEXES`].
-    pub pattern: &'static str,
+    /// Compile-time checked regex, shared by detection and redaction.
+    pub matcher: fn() -> &'static Regex,
     pub confidence: f32,
     pub description: &'static str,
     /// Marker the redaction engine substitutes for a match.
@@ -80,63 +80,63 @@ pub(crate) struct DirectPatternSpec {
 pub(crate) const DIRECT_PATTERN_SPECS: &[DirectPatternSpec] = &[
     DirectPatternSpec {
         secret_type: SecretType::AnthropicApiKey,
-        pattern: r"sk-ant-(?:oat|ort)01-[A-Za-z0-9_-]{20,}",
+        matcher: || lazy_regex::regex!(r"sk-ant-(?:oat|ort)01-[A-Za-z0-9_-]{20,}"),
         confidence: 0.99,
         description: "Anthropic API key",
         replacement: "[REDACTED_ANTHROPIC_KEY]",
     },
     DirectPatternSpec {
         secret_type: SecretType::OpenAIApiKey,
-        pattern: r"sk-[A-Za-z0-9]{48,}",
+        matcher: || lazy_regex::regex!(r"sk-[A-Za-z0-9]{48,}"),
         confidence: 0.95,
         description: "OpenAI API key",
         replacement: "[REDACTED_OPENAI_KEY]",
     },
     DirectPatternSpec {
         secret_type: SecretType::OpenAIApiKey,
-        pattern: r"sk-proj-[A-Za-z0-9_-]{40,}",
+        matcher: || lazy_regex::regex!(r"sk-proj-[A-Za-z0-9_-]{40,}"),
         confidence: 0.99,
         description: "OpenAI project API key",
         replacement: "[REDACTED_OPENAI_PROJ_KEY]",
     },
     DirectPatternSpec {
         secret_type: SecretType::GitHubToken,
-        pattern: r"ghp_[A-Za-z0-9]{20,}",
+        matcher: || lazy_regex::regex!(r"ghp_[A-Za-z0-9]{20,}"),
         confidence: 0.99,
         description: "GitHub Personal Access Token",
         replacement: "[REDACTED_GITHUB_TOKEN]",
     },
     DirectPatternSpec {
         secret_type: SecretType::GitHubAppToken,
-        pattern: r"github_pat_[A-Za-z0-9_]{20,}",
+        matcher: || lazy_regex::regex!(r"github_pat_[A-Za-z0-9_]{20,}"),
         confidence: 0.99,
         description: "GitHub App token",
         replacement: "[REDACTED_GITHUB_APP_TOKEN]",
     },
     DirectPatternSpec {
         secret_type: SecretType::GoogleApiKey,
-        pattern: r"AIza[0-9A-Za-z_-]{20,}",
+        matcher: || lazy_regex::regex!(r"AIza[0-9A-Za-z_-]{20,}"),
         confidence: 0.99,
         description: "Google API key",
         replacement: "[REDACTED_GOOGLE_API_KEY]",
     },
     DirectPatternSpec {
         secret_type: SecretType::GoogleOAuthToken,
-        pattern: r"ya29\.[A-Za-z0-9._-]{20,}",
+        matcher: || lazy_regex::regex!(r"ya29\.[A-Za-z0-9._-]{20,}"),
         confidence: 0.95,
         description: "Google OAuth token",
         replacement: "[REDACTED_GOOGLE_OAUTH]",
     },
     DirectPatternSpec {
         secret_type: SecretType::SlackToken,
-        pattern: r"xox[baprs]-[A-Za-z0-9-]{10,}",
+        matcher: || lazy_regex::regex!(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
         confidence: 0.95,
         description: "Slack token",
         replacement: "[REDACTED_SLACK_TOKEN]",
     },
     DirectPatternSpec {
         secret_type: SecretType::AwsAccessKey,
-        pattern: r"AKIA[0-9A-Z]{16}",
+        matcher: || lazy_regex::regex!(r"AKIA[0-9A-Z]{16}"),
         confidence: 0.99,
         description: "AWS Access Key ID",
         replacement: "[REDACTED_AWS_ACCESS_KEY]",
@@ -145,21 +145,25 @@ pub(crate) const DIRECT_PATTERN_SPECS: &[DirectPatternSpec] = &[
         secret_type: SecretType::PrivateKey,
         // The broader of the two previously-diverged copies: the whole
         // key block, not just the BEGIN header (W-16/W-17).
-        pattern: r"-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----[\s\S]*?-----END (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----",
+        matcher: || {
+            lazy_regex::regex!(
+                r"-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----[\s\S]*?-----END (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----"
+            )
+        },
         confidence: 0.99,
         description: "Private key",
         replacement: "[REDACTED_PRIVATE_KEY]",
     },
     DirectPatternSpec {
         secret_type: SecretType::JwtToken,
-        pattern: r"eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*",
+        matcher: || lazy_regex::regex!(r"eyJ[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]*"),
         confidence: 0.9,
         description: "JWT token",
         replacement: "[REDACTED_JWT]",
     },
     DirectPatternSpec {
         secret_type: SecretType::AwsSecretKey,
-        pattern: r"[A-Za-z0-9/+=]{40}",
+        matcher: || lazy_regex::regex!(r"[A-Za-z0-9/+=]{40}"),
         confidence: 0.7,
         description: "AWS Secret Access Key (heuristic)",
         replacement: "[REDACTED_AWS_SECRET_KEY]",
@@ -172,83 +176,61 @@ pub(crate) const DIRECT_PATTERN_SPECS: &[DirectPatternSpec] = &[
 pub(crate) static DIRECT_PATTERN_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     DIRECT_PATTERN_SPECS
         .iter()
-        .map(|spec| Regex::new(spec.pattern).expect("built-in secret pattern must compile"))
+        .map(|spec| (spec.matcher)().clone())
         .collect()
 });
 
-/// Assignment patterns in detection form (whole `KEY=value` line, no
-/// capture group), compiled once from the shared [`ASSIGNMENT_KEY_TYPES`]
-/// list (W-17). Both consumers used to rebuild these with
-/// `Regex::new(...).unwrap()` on every classifier/engine construction.
-pub(crate) static ASSIGNMENT_DETECTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    ASSIGNMENT_KEY_TYPES
-        .iter()
-        .map(|(key, _)| {
-            Regex::new(&format!(r"(?m)^\s*{}\s*=\s*[^\r\n]+", regex::escape(key)))
-                .expect("built-in assignment pattern must compile")
-        })
-        .collect()
-});
+/// Assignment matching and redaction share one ordered declaration. Every
+/// regular expression is checked during compilation rather than on first use.
+macro_rules! assignment_patterns {
+    ($(($key:literal, $kind:ident, $detection:literal, $redaction:literal)),* $(,)?) => {
+        pub(crate) const ASSIGNMENT_KEY_TYPES: &[(&str, SecretType)] = &[$(($key, SecretType::$kind)),*];
+        pub(crate) static ASSIGNMENT_DETECTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| vec![$((*lazy_regex::regex!($detection)).clone()),*]);
+        pub(crate) static ASSIGNMENT_REDACTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| vec![$((*lazy_regex::regex!($redaction)).clone()),*]);
+    };
+}
 
-/// Assignment patterns in redaction form: group 1 is the `KEY = ` prefix,
-/// which the replacement template preserves while the value is redacted.
-/// Compiled once from the same shared key list (W-17). (The group parens
-/// are load-bearing: an earlier copy had a stray `)` that closed no group
-/// and made `Regex::new` fail on first use.)
-pub(crate) static ASSIGNMENT_REDACTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    ASSIGNMENT_KEY_TYPES
-        .iter()
-        .map(|(key, _)| {
-            Regex::new(&format!(r"(?m)^(\s*{}\s*=\s*)[^\r\n]+", regex::escape(key)))
-                .expect("built-in assignment pattern must compile")
-        })
-        .collect()
-});
-
-/// Assignment-style keys (`NAME=value`) whose values are secrets, shared by
-/// detection's keyword patterns and redaction's assignment patterns so the
-/// key lists cannot drift either.
-pub(crate) const ASSIGNMENT_KEY_TYPES: &[(&str, SecretType)] = &[
-    ("OPENROUTER_API_KEY", SecretType::GenericApiKey),
-    ("OPENCODE_API_KEY", SecretType::GenericApiKey),
-    ("OPENCODE_GO_API_KEY", SecretType::GenericApiKey),
-    ("ZHIPU_API_KEY", SecretType::GenericApiKey),
-    ("ZAI_API_KEY", SecretType::GenericApiKey),
-    ("AI302_API_KEY", SecretType::GenericApiKey),
-    ("BASETEN_API_KEY", SecretType::GenericApiKey),
-    ("CORTECS_API_KEY", SecretType::GenericApiKey),
-    ("DEEPSEEK_API_KEY", SecretType::GenericApiKey),
-    ("FIRMWARE_API_KEY", SecretType::GenericApiKey),
-    ("HF_TOKEN", SecretType::GenericApiKey),
-    ("MOONSHOT_API_KEY", SecretType::GenericApiKey),
-    ("NEBIUS_API_KEY", SecretType::GenericApiKey),
-    ("SCALEWAY_API_KEY", SecretType::GenericApiKey),
-    ("STACKIT_API_KEY", SecretType::GenericApiKey),
-    ("GROQ_API_KEY", SecretType::GenericApiKey),
-    ("MISTRAL_API_KEY", SecretType::GenericApiKey),
-    ("PERPLEXITY_API_KEY", SecretType::GenericApiKey),
-    ("TOGETHER_API_KEY", SecretType::GenericApiKey),
-    ("DEEPINFRA_API_KEY", SecretType::GenericApiKey),
-    ("XAI_API_KEY", SecretType::GenericApiKey),
-    ("LMSTUDIO_API_KEY", SecretType::GenericApiKey),
-    ("OLLAMA_API_KEY", SecretType::GenericApiKey),
-    ("CHUTES_API_KEY", SecretType::GenericApiKey),
-    ("CEREBRAS_API_KEY", SecretType::GenericApiKey),
-    ("OPENAI_COMPAT_API_KEY", SecretType::OpenAIApiKey),
-    ("ANTHROPIC_API_KEY", SecretType::AnthropicApiKey),
-    ("OPENAI_API_KEY", SecretType::OpenAIApiKey),
-    ("AZURE_OPENAI_API_KEY", SecretType::OpenAIApiKey),
-    ("CURSOR_API_KEY", SecretType::GenericApiKey),
-    ("GITHUB_TOKEN", SecretType::GitHubToken),
-    ("DATABASE_URL", SecretType::DatabaseUrl),
-    ("POSTGRES_URL", SecretType::DatabaseUrl),
-    ("MYSQL_URL", SecretType::DatabaseUrl),
-    ("MONGODB_URI", SecretType::DatabaseUrl),
-    ("REDIS_URL", SecretType::DatabaseUrl),
-    ("JWT_SECRET", SecretType::ConfigValue),
-    ("SESSION_SECRET", SecretType::SessionCookie),
-    ("COOKIE_SECRET", SecretType::SessionCookie),
-];
+assignment_patterns! {
+    ("OPENROUTER_API_KEY", GenericApiKey, r"(?m)^\s*OPENROUTER_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*OPENROUTER_API_KEY\s*=\s*)[^\r\n]+"),
+    ("OPENCODE_API_KEY", GenericApiKey, r"(?m)^\s*OPENCODE_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*OPENCODE_API_KEY\s*=\s*)[^\r\n]+"),
+    ("OPENCODE_GO_API_KEY", GenericApiKey, r"(?m)^\s*OPENCODE_GO_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*OPENCODE_GO_API_KEY\s*=\s*)[^\r\n]+"),
+    ("ZHIPU_API_KEY", GenericApiKey, r"(?m)^\s*ZHIPU_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*ZHIPU_API_KEY\s*=\s*)[^\r\n]+"),
+    ("ZAI_API_KEY", GenericApiKey, r"(?m)^\s*ZAI_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*ZAI_API_KEY\s*=\s*)[^\r\n]+"),
+    ("AI302_API_KEY", GenericApiKey, r"(?m)^\s*AI302_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*AI302_API_KEY\s*=\s*)[^\r\n]+"),
+    ("BASETEN_API_KEY", GenericApiKey, r"(?m)^\s*BASETEN_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*BASETEN_API_KEY\s*=\s*)[^\r\n]+"),
+    ("CORTECS_API_KEY", GenericApiKey, r"(?m)^\s*CORTECS_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*CORTECS_API_KEY\s*=\s*)[^\r\n]+"),
+    ("DEEPSEEK_API_KEY", GenericApiKey, r"(?m)^\s*DEEPSEEK_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*DEEPSEEK_API_KEY\s*=\s*)[^\r\n]+"),
+    ("FIRMWARE_API_KEY", GenericApiKey, r"(?m)^\s*FIRMWARE_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*FIRMWARE_API_KEY\s*=\s*)[^\r\n]+"),
+    ("HF_TOKEN", GenericApiKey, r"(?m)^\s*HF_TOKEN\s*=\s*[^\r\n]+", r"(?m)^(\s*HF_TOKEN\s*=\s*)[^\r\n]+"),
+    ("MOONSHOT_API_KEY", GenericApiKey, r"(?m)^\s*MOONSHOT_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*MOONSHOT_API_KEY\s*=\s*)[^\r\n]+"),
+    ("NEBIUS_API_KEY", GenericApiKey, r"(?m)^\s*NEBIUS_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*NEBIUS_API_KEY\s*=\s*)[^\r\n]+"),
+    ("SCALEWAY_API_KEY", GenericApiKey, r"(?m)^\s*SCALEWAY_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*SCALEWAY_API_KEY\s*=\s*)[^\r\n]+"),
+    ("STACKIT_API_KEY", GenericApiKey, r"(?m)^\s*STACKIT_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*STACKIT_API_KEY\s*=\s*)[^\r\n]+"),
+    ("GROQ_API_KEY", GenericApiKey, r"(?m)^\s*GROQ_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*GROQ_API_KEY\s*=\s*)[^\r\n]+"),
+    ("MISTRAL_API_KEY", GenericApiKey, r"(?m)^\s*MISTRAL_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*MISTRAL_API_KEY\s*=\s*)[^\r\n]+"),
+    ("PERPLEXITY_API_KEY", GenericApiKey, r"(?m)^\s*PERPLEXITY_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*PERPLEXITY_API_KEY\s*=\s*)[^\r\n]+"),
+    ("TOGETHER_API_KEY", GenericApiKey, r"(?m)^\s*TOGETHER_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*TOGETHER_API_KEY\s*=\s*)[^\r\n]+"),
+    ("DEEPINFRA_API_KEY", GenericApiKey, r"(?m)^\s*DEEPINFRA_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*DEEPINFRA_API_KEY\s*=\s*)[^\r\n]+"),
+    ("XAI_API_KEY", GenericApiKey, r"(?m)^\s*XAI_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*XAI_API_KEY\s*=\s*)[^\r\n]+"),
+    ("LMSTUDIO_API_KEY", GenericApiKey, r"(?m)^\s*LMSTUDIO_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*LMSTUDIO_API_KEY\s*=\s*)[^\r\n]+"),
+    ("OLLAMA_API_KEY", GenericApiKey, r"(?m)^\s*OLLAMA_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*OLLAMA_API_KEY\s*=\s*)[^\r\n]+"),
+    ("CHUTES_API_KEY", GenericApiKey, r"(?m)^\s*CHUTES_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*CHUTES_API_KEY\s*=\s*)[^\r\n]+"),
+    ("CEREBRAS_API_KEY", GenericApiKey, r"(?m)^\s*CEREBRAS_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*CEREBRAS_API_KEY\s*=\s*)[^\r\n]+"),
+    ("OPENAI_COMPAT_API_KEY", OpenAIApiKey, r"(?m)^\s*OPENAI_COMPAT_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*OPENAI_COMPAT_API_KEY\s*=\s*)[^\r\n]+"),
+    ("ANTHROPIC_API_KEY", AnthropicApiKey, r"(?m)^\s*ANTHROPIC_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*ANTHROPIC_API_KEY\s*=\s*)[^\r\n]+"),
+    ("OPENAI_API_KEY", OpenAIApiKey, r"(?m)^\s*OPENAI_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*OPENAI_API_KEY\s*=\s*)[^\r\n]+"),
+    ("AZURE_OPENAI_API_KEY", OpenAIApiKey, r"(?m)^\s*AZURE_OPENAI_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*AZURE_OPENAI_API_KEY\s*=\s*)[^\r\n]+"),
+    ("CURSOR_API_KEY", GenericApiKey, r"(?m)^\s*CURSOR_API_KEY\s*=\s*[^\r\n]+", r"(?m)^(\s*CURSOR_API_KEY\s*=\s*)[^\r\n]+"),
+    ("GITHUB_TOKEN", GitHubToken, r"(?m)^\s*GITHUB_TOKEN\s*=\s*[^\r\n]+", r"(?m)^(\s*GITHUB_TOKEN\s*=\s*)[^\r\n]+"),
+    ("DATABASE_URL", DatabaseUrl, r"(?m)^\s*DATABASE_URL\s*=\s*[^\r\n]+", r"(?m)^(\s*DATABASE_URL\s*=\s*)[^\r\n]+"),
+    ("POSTGRES_URL", DatabaseUrl, r"(?m)^\s*POSTGRES_URL\s*=\s*[^\r\n]+", r"(?m)^(\s*POSTGRES_URL\s*=\s*)[^\r\n]+"),
+    ("MYSQL_URL", DatabaseUrl, r"(?m)^\s*MYSQL_URL\s*=\s*[^\r\n]+", r"(?m)^(\s*MYSQL_URL\s*=\s*)[^\r\n]+"),
+    ("MONGODB_URI", DatabaseUrl, r"(?m)^\s*MONGODB_URI\s*=\s*[^\r\n]+", r"(?m)^(\s*MONGODB_URI\s*=\s*)[^\r\n]+"),
+    ("REDIS_URL", DatabaseUrl, r"(?m)^\s*REDIS_URL\s*=\s*[^\r\n]+", r"(?m)^(\s*REDIS_URL\s*=\s*)[^\r\n]+"),
+    ("JWT_SECRET", ConfigValue, r"(?m)^\s*JWT_SECRET\s*=\s*[^\r\n]+", r"(?m)^(\s*JWT_SECRET\s*=\s*)[^\r\n]+"),
+    ("SESSION_SECRET", SessionCookie, r"(?m)^\s*SESSION_SECRET\s*=\s*[^\r\n]+", r"(?m)^(\s*SESSION_SECRET\s*=\s*)[^\r\n]+"),
+    ("COOKIE_SECRET", SessionCookie, r"(?m)^\s*COOKIE_SECRET\s*=\s*[^\r\n]+", r"(?m)^(\s*COOKIE_SECRET\s*=\s*)[^\r\n]+"),
+}
 
 /// A secret pattern with metadata
 #[derive(Debug, Clone)]
@@ -438,3 +420,7 @@ mod tests {
         assert_eq!(classifier.classify(jwt), SecretType::JwtToken);
     }
 }
+
+#[cfg(test)]
+#[path = "detection_panic_regressions.rs"]
+mod panic_regressions;

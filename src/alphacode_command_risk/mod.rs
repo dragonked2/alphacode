@@ -549,7 +549,9 @@ fn is_assignment(text: &str) -> bool {
         return false;
     }
     let mut chars = name.chars();
-    let first = chars.next().expect("name is non-empty");
+    let Some(first) = chars.next() else {
+        return false;
+    };
     if !(first.is_ascii_alphabetic() || first == '_') {
         return false;
     }
@@ -1051,3 +1053,6 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         }
     }
 }
+
+#[cfg(test)]
+mod table_ownership_tests;

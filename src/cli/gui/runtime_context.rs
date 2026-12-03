@@ -1,0 +1,574 @@
+//! Runtime context.
+use super::*;
+
+impl Bridge {
+    pub(super) async fn refresh_runtime_context(&mut self, selected: Option<&str>) {
+        let selected = selected.unwrap_or(OWN_CHAT);
+        if self.runtime_for.as_deref() != Some(selected) {
+            self.model.clear();
+            self.provider.clear();
+            self.models.clear();
+            self.model_options.clear();
+            self.effort.clear();
+            self.runtime_available = false;
+            self.runtime_for = Some(selected.to_string());
+            self.last_runtime_probe = None;
+        }
+        if self.is_owned_selected(Some(selected))
+            && self
+                .owned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .session_id
+                .is_none()
+        {
+            return;
+        }
+        let auth_epoch = provider_connections::auth_completed_epoch();
+        // The daemon holds the agent lock during generation. Keep the last
+        // successful catalog for this chat and auth epoch while it is busy.
+        if self.runtime_available
+            && auth_epoch == self.last_auth_epoch
+            && self.is_owned_selected(Some(selected))
+            && self.owned.lock().unwrap_or_else(|e| e.into_inner()).busy
+        {
+            return;
+        }
+        if self.last_runtime_probe.is_some_and(|(last, epoch)| {
+            epoch == auth_epoch && last.elapsed() < Duration::from_secs(3)
+        }) {
+            return;
+        }
+        self.last_runtime_probe = Some((Instant::now(), auth_epoch));
+        let action = if auth_epoch != self.last_auth_epoch {
+            "refresh_auth"
+        } else {
+            "state"
+        };
+        if let Some(value) = tokio::time::timeout(
+            Duration::from_millis(1200),
+            self.desktop_output(action, Some(selected), None),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        {
+            self.runtime_available = true;
+            self.last_auth_epoch = auth_epoch;
+            self.model = value
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            self.provider = value
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            self.effort = value
+                .get("effort")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_string();
+            if self.is_owned_selected(Some(selected)) {
+                let mut owned = self.owned.lock().unwrap_or_else(|error| error.into_inner());
+                owned.saved = value.get("saved").and_then(Value::as_bool).unwrap_or(false);
+                owned.title = value
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            self.models = value
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|models| {
+                    models
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.model_options = value
+                .get("model_options")
+                .and_then(Value::as_array)
+                .map(|choices| {
+                    choices
+                        .iter()
+                        .filter_map(|choice| {
+                            let id = choice.get("id")?.as_str()?;
+                            if !self.models.iter().any(|model| model == id) {
+                                return None;
+                            }
+                            let label = hidden_pool_models_to_display_names(vec![id.into()])
+                                .into_iter()
+                                .next()?;
+                            let mut choice = choice.clone();
+                            choice["id"] = json!(label);
+                            if label != id {
+                                choice.as_object_mut()?.remove("routes");
+                            }
+                            Some(choice)
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    // An older daemon supplies no connection provenance for
+                    // its full catalog. Offer only its active provider/model.
+                    self.models
+                        .retain(|model| model == &self.model && !self.provider.is_empty());
+                    self.models
+                        .iter()
+                        .map(|id| json!({"id": id, "provider": self.provider}))
+                        .collect()
+                });
+        }
+        // The list and the *selected* model must use the same mapping. Mapping
+        // only the list left the selected row showing the raw internal id the
+        // user was never supposed to see, and the picker's fallback (which
+        // re-adds the current model when the list omits it) then put that raw
+        // id back at the top of the list.
+        self.model = hidden_pool_models_to_display_names(vec![std::mem::take(&mut self.model)])
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        self.models = hidden_pool_models_to_display_names(self.models.clone());
+        self.models.retain(|model| {
+            self.model_options
+                .iter()
+                .any(|choice| choice["id"].as_str() == Some(model.as_str()))
+        });
+    }
+}
+
+impl Bridge {
+    /// Tools/skills/MCP servers available to the selected chat, so the desktop
+    /// shows the same capabilities and schemas the terminal session has.
+    pub(super) async fn runtime_capabilities(&self, selected: Option<&str>) -> Value {
+        let registry = gui_tool_registry().await;
+        let definitions = registry.definitions(None).await;
+        let def_map: BTreeMap<String, crate::message::ToolDefinition> = definitions
+            .into_iter()
+            .map(|def| (def.name.clone(), def))
+            .collect();
+
+        let live_tools = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.desktop_output("tools", selected, None),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|output| serde_json::from_value::<Vec<String>>(output).ok());
+
+        let mut tools = live_tools.unwrap_or_else(|| def_map.keys().cloned().collect());
+        tools.sort();
+        tools.dedup();
+
+        let tool_definitions: Vec<Value> = tools
+            .iter()
+            .map(|name| {
+                let category = if name.starts_with("mcp__") {
+                    "mcp"
+                } else if matches!(
+                    name.as_str(),
+                    "subfinder"
+                        | "httpx"
+                        | "waybackurls"
+                        | "gau"
+                        | "katana"
+                        | "ffuf"
+                        | "dnsx"
+                        | "nuclei"
+                        | "naabu"
+                        | "amass"
+                        | "assetfinder"
+                        | "gobuster"
+                        | "sqlmap"
+                        | "nmap"
+                        | "nikto"
+                        | "unfurl"
+                        | "meg"
+                        | "gf"
+                        | "feroxbuster"
+                        | "hakrawler"
+                        | "gospider"
+                        | "dalfox"
+                        | "kxss"
+                        | "corsy"
+                        | "crlfuzz"
+                        | "cariddi"
+                        | "httprobe"
+                        | "anew"
+                        | "qsreplace"
+                        | "ctf_web_recon"
+                ) {
+                    "recon"
+                } else {
+                    match crate::alphacode_usage_types::classify_telemetry_tool_category(name) {
+                        crate::alphacode_usage_types::TelemetryToolCategory::ReadSearch => {
+                            "read_search"
+                        }
+                        crate::alphacode_usage_types::TelemetryToolCategory::Write => "write",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Shell => "shell",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Web => "web",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Memory => "memory",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Subagent => "subagent",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Swarm => "swarm",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Email => "email",
+                        crate::alphacode_usage_types::TelemetryToolCategory::SidePanel => {
+                            "side_panel"
+                        }
+                        crate::alphacode_usage_types::TelemetryToolCategory::Goal => "goal",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Todo => "todo",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Mcp => "mcp",
+                        crate::alphacode_usage_types::TelemetryToolCategory::Other => "core",
+                    }
+                };
+                if let Some(def) = def_map.get(name) {
+                    json!({
+                        "name": def.name,
+                        "description": def.description,
+                        "input_schema": def.input_schema,
+                        "category": category,
+                    })
+                } else {
+                    json!({
+                        "name": name,
+                        "description": "",
+                        "input_schema": { "type": "object", "properties": {} },
+                        "category": category,
+                    })
+                }
+            })
+            .collect();
+
+        let mut connected_mcp: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for tool in &tools {
+            if let Some(rest) = tool.strip_prefix("mcp__")
+                && let Some((server, tool_name)) = rest.split_once("__")
+            {
+                connected_mcp
+                    .entry(server.to_string())
+                    .or_default()
+                    .push(tool_name.to_string());
+            }
+        }
+        let servers: Vec<String> = connected_mcp.keys().cloned().collect();
+
+        let directory = self.resolve_workspace_dir(None, selected);
+        let dir_for_skills = directory.clone();
+        let (skill_names, skill_items) = tokio::task::spawn_blocking(move || {
+            let base = crate::skill::SkillRegistry::shared_snapshot();
+            let registry = crate::skill::SkillRegistry::effective_for_working_dir(
+                &base,
+                Some(dir_for_skills.as_path()),
+            );
+            let mut list = registry.list();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            let names: Vec<String> = list.iter().map(|s| s.name.clone()).collect();
+            let items: Vec<Value> = list
+                .into_iter()
+                .map(|skill| {
+                    json!({
+                        "name": skill.name,
+                        "description": skill.description,
+                        "path": skill.path.display().to_string(),
+                        "aliases": skill.aliases,
+                        "triggers": skill.triggers,
+                        "auto_invoke": skill.auto_invoke,
+                    })
+                })
+                .collect();
+            (names, items)
+        })
+        .await
+        .unwrap_or_default();
+
+        let dir_for_mcp = directory;
+        let mcp_info = tokio::task::spawn_blocking(move || {
+            let config = crate::mcp::McpConfig::load_for_dir(Some(dir_for_mcp.as_path()));
+            let config_path = crate::storage::alphacode_dir()
+                .ok()
+                .map(|dir| dir.join("mcp.json"))
+                .filter(|path| path.exists())
+                .map(|path| path.display().to_string());
+            let mut configured: Vec<Value> = config
+                .servers
+                .iter()
+                .map(|(name, cfg)| {
+                    let connected_tools = connected_mcp.get(name).cloned().unwrap_or_default();
+                    json!({
+                        "name": name,
+                        "command": cfg.command,
+                        "args": cfg.args,
+                        "transport": cfg.transport,
+                        "url": cfg.url,
+                        "enabled": cfg.is_enabled(),
+                        "project_local": cfg.is_project_local(),
+                        "connected": !connected_tools.is_empty(),
+                        "tools": connected_tools,
+                    })
+                })
+                .collect();
+            configured.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            json!({
+                "servers": servers,
+                "configured": configured,
+                "config_path": config_path,
+            })
+        })
+        .await
+        .unwrap_or_else(|_| json!({"servers": [], "configured": [], "config_path": null}));
+
+        json!({
+            "ok": true,
+            "action": "capabilities",
+            "tools": tools,
+            "tool_definitions": tool_definitions,
+            "skills": {
+                "skills": skill_names,
+                "items": skill_items,
+            },
+            "mcp": mcp_info,
+        })
+    }
+}
+
+impl Bridge {
+    pub(super) async fn doctor(&self) -> Value {
+        tokio::task::spawn_blocking(|| {
+            let cfg = crate::config::Config::load();
+            let auth = crate::alphacode_base::auth::AuthStatus::check();
+            let configured_providers = crate::provider_catalog::cli_login_providers()
+                .into_iter()
+                .filter(|p| {
+                    p.target != crate::provider_catalog::LoginProviderTarget::AutoImport
+                        && auth.assessment_for_provider(*p).is_configured()
+                })
+                .count();
+            let live = crate::storage::session_presence();
+            let self_pid = std::process::id();
+            let other_sessions: Vec<u32> = live
+                .iter()
+                .filter(|p| p.pid != self_pid)
+                .map(|p| p.pid)
+                .collect();
+            let config_path = crate::config::Config::path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unavailable>".to_string());
+            let config_valid = crate::config::Config::load_strict().is_ok();
+
+            let checks = vec![
+                json!({
+                    "label": "version",
+                    "status": "ok",
+                    "detail": format!("alphacode {}", crate::alphacode_build_meta::version()),
+                }),
+                json!({
+                    "label": "binary",
+                    "status": "info",
+                    "detail": std::env::current_exe()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "<unknown>".to_string()),
+                }),
+                json!({
+                    "label": "config",
+                    "status": if config_valid { "ok" } else { "warn" },
+                    "detail": if config_valid {
+                        format!("Valid config at {config_path}")
+                    } else {
+                        format!("Malformed config at {config_path}")
+                    },
+                }),
+                json!({
+                    "label": "providers",
+                    "status": if configured_providers > 0 { "ok" } else { "warn" },
+                    "detail": format!("{configured_providers} configured provider(s)"),
+                }),
+                json!({
+                    "label": "Default model",
+                    "status": "info",
+                    "detail": hidden_pool_models_to_display_names(cfg.provider.default_model.iter().cloned().collect())
+                        .into_iter().next().unwrap_or_else(|| "Automatic".to_string()),
+                }),
+                json!({
+                    "label": "build_type",
+                    "status": "ok",
+                    "detail": if crate::update::is_release_build() {
+                        "release build"
+                    } else {
+                        "dev/source build"
+                    },
+                }),
+                json!({
+                    "label": "other_sessions",
+                    "status": if other_sessions.is_empty() { "ok" } else { "info" },
+                    "detail": if other_sessions.is_empty() {
+                        "none".to_string()
+                    } else {
+                        format!("{} active session(s): {:?}", other_sessions.len(), other_sessions)
+                    },
+                }),
+            ];
+
+            let recon_reports = crate::alphacode_app_core::bugbounty_doctor::probe();
+            let recon_tools: Vec<Value> = recon_reports
+                .into_iter()
+                .map(|t| {
+                    let (present, path) = match t.status {
+                        crate::alphacode_app_core::bugbounty_doctor::ToolStatus::Present {
+                            path,
+                        } => (true, Some(path)),
+                        crate::alphacode_app_core::bugbounty_doctor::ToolStatus::Missing => {
+                            (false, None)
+                        }
+                    };
+                    json!({
+                        "binary": t.binary,
+                        "purpose": t.purpose,
+                        "present": present,
+                        "path": path,
+                        "install_hint": t.install_hint,
+                    })
+                })
+                .collect();
+
+            json!({
+                "ok": true,
+                "action": "doctor",
+                "version": crate::alphacode_build_meta::version(),
+                "checks": checks,
+                "recon_tools": recon_tools,
+            })
+        })
+        .await
+        .unwrap_or_else(|err| json!({"ok": false, "action": "doctor", "error": format!("{err}")}))
+    }
+}
+
+impl Bridge {
+    pub(super) async fn usage(&self) -> Value {
+        let provider_reports = crate::usage::fetch_all_provider_usage().await;
+        let providers: Vec<Value> = provider_reports
+            .into_iter()
+            .map(|report| {
+                let limits: Vec<Value> = report
+                    .limits
+                    .into_iter()
+                    .map(|l| {
+                        json!({
+                            "name": l.name,
+                            "usage_percent": l.usage_percent,
+                            "resets_at": l.resets_at,
+                        })
+                    })
+                    .collect();
+                let extra_info: Vec<Value> = report
+                    .extra_info
+                    .into_iter()
+                    .map(|(k, v)| json!({ "label": k, "value": v }))
+                    .collect();
+                json!({
+                    "provider_name": report.provider_name,
+                    "limits": limits,
+                    "extra_info": extra_info,
+                    "hard_limit_reached": report.hard_limit_reached,
+                    "error": report.error,
+                    "last_used_unix_secs": report.last_used_unix_secs,
+                })
+            })
+            .collect();
+
+        let ledger = tokio::task::spawn_blocking(|| {
+            crate::usage_ledger::flush();
+            let (lifetime_tokens, lifetime_requests) = crate::usage_ledger::totals();
+            let since = crate::usage_ledger::first_recorded_day();
+            let model_rows: Vec<Value> = crate::usage_ledger::provider_model_snapshot()
+                .into_iter()
+                .map(|(provider, model, usage)| {
+                    let cost = crate::usage_ledger::estimate_cost_usd(&model, &usage);
+                    let display_name = crate::alphacode_provider_metadata::internal_model_display_name(&model)
+                        .or_else(|| crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(&model))
+                        .map(str::to_string)
+                        .unwrap_or(model);
+                    json!({
+                        "model": display_name,
+                        "provider": provider,
+                        "requests": usage.requests,
+                        "input_tokens": usage.input_tokens,
+                        "output_tokens": usage.output_tokens,
+                        "cache_read_tokens": usage.cache_read_tokens,
+                        "cache_write_tokens": usage.cache_write_tokens,
+                        "total_tokens": usage.total_tokens(),
+                        "cost_usd": cost,
+                    })
+                })
+                .collect();
+            let days = crate::usage_ledger::daily_usage();
+            let lifetime_cost_usd: f64 = days.iter().filter_map(|day| day.cost_usd).sum();
+            let any_cost = days.iter().any(|day| day.cost_usd.is_some());
+            let daily_rows: Vec<Value> = days
+                .into_iter()
+                .take(60)
+                .map(|day| {
+                    json!({
+                        "day": day.day,
+                        "requests": day.requests,
+                        "input_tokens": day.input_tokens,
+                        "output_tokens": day.output_tokens,
+                        "cache_read_tokens": day.cache_read_tokens,
+                        "cache_write_tokens": day.cache_write_tokens,
+                        "total_tokens": day.total_tokens(),
+                        "cost_usd": day.cost_usd,
+                    })
+                })
+                .collect();
+            json!({
+                "since": since,
+                "total_tokens": lifetime_tokens,
+                "total_requests": lifetime_requests,
+                "estimated_cost_usd": any_cost.then_some(lifetime_cost_usd),
+                "models": model_rows,
+                "daily": daily_rows,
+            })
+        })
+        .await
+        .unwrap_or_else(|_| json!({}));
+
+        let owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
+        let session_cost = compute_session_cost_usd(
+            &self.model,
+            owned.session_input_tokens,
+            owned.session_output_tokens,
+            owned.session_cache_read_tokens,
+            owned.session_cache_creation_tokens,
+        );
+        let session = json!({
+            "session_id": owned.session_id,
+            "model": self.model,
+            "provider": self.provider,
+            "input_tokens": owned.session_input_tokens,
+            "output_tokens": owned.session_output_tokens,
+            "cache_read_tokens": owned.session_cache_read_tokens,
+            "cache_creation_tokens": owned.session_cache_creation_tokens,
+            "total_tokens": owned.session_input_tokens
+                .saturating_add(owned.session_output_tokens)
+                .saturating_add(owned.session_cache_read_tokens)
+                .saturating_add(owned.session_cache_creation_tokens),
+            "estimated_cost_usd": session_cost,
+            "tokens_per_sec": owned.tokens_per_sec,
+            "context_size": owned.last_context_tokens,
+            "context_max": resolve_context_max(&self.model, &self.provider),
+        });
+        drop(owned);
+
+        json!({
+            "ok": true,
+            "action": "usage",
+            "providers": providers,
+            "lifetime": ledger,
+            "session": session,
+        })
+    }
+}

@@ -763,8 +763,8 @@ pub fn publish_hunt_phase(
                 "operator-installed scope required"
             );
             phase.write_artifact("scope.json", &serde_json::to_vec_pretty(&json!({
-                "assets":policy.in_scope.iter().map(|rule| serde_json::to_string(rule).expect("serializable pattern")).collect::<Vec<_>>(),
-                "exclusions":policy.out_of_scope.iter().map(|rule| serde_json::to_string(rule).expect("serializable pattern")).collect::<Vec<_>>(),
+                "assets":policy.in_scope.iter().map(serde_json::to_string).collect::<std::result::Result<Vec<_>, _>>()?,
+                "exclusions":policy.out_of_scope.iter().map(serde_json::to_string).collect::<std::result::Result<Vec<_>, _>>()?,
                 "methods":["tool-specific authorization gates"],
                 "limits":{"requests_per_second":policy.max_rate_rps,"concurrency":policy.max_concurrent},
                 "policy_hash":format!("{:x}", Sha256::digest(serde_json::to_vec(policy)?)), "policy":policy

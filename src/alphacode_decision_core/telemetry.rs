@@ -159,7 +159,10 @@ impl DecisionTrace {
 
     /// Generate a summary from recorded events.
     pub fn summarize(&self) -> DecisionTelemetrySummary {
-        let events = self.events.lock().unwrap();
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if events.is_empty() {
             return DecisionTelemetrySummary::default();
         }

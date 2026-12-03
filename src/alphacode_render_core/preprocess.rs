@@ -89,16 +89,20 @@ fn promote_standalone_inline_math(text: &str) -> String {
             continue;
         };
 
-        let Some(close_offset) = lines[index + 1..].iter().position(|candidate| {
-            let candidate = candidate
-                .strip_suffix('\n')
-                .unwrap_or(candidate)
-                .trim_end_matches('\r');
-            prefix
-                .strip_continuation(candidate)
-                .and_then(|rest| math_line_prefix(rest, "$"))
-                .is_some()
-        }) else {
+        let Some((close_offset, close_start)) =
+            lines[index + 1..]
+                .iter()
+                .enumerate()
+                .find_map(|(offset, candidate)| {
+                    let candidate = candidate
+                        .strip_suffix('\n')
+                        .unwrap_or(candidate)
+                        .trim_end_matches('\r');
+                    let rest = prefix.strip_continuation(candidate)?;
+                    let (_, marker) = math_line_prefix(rest, "$")?;
+                    Some((offset, candidate.len() - rest.len() + marker))
+                })
+        else {
             out.push_str(line);
             index += 1;
             continue;
@@ -111,11 +115,6 @@ fn promote_standalone_inline_math(text: &str) -> String {
             out.push_str(body_line);
         }
         let close = lines[close_index];
-        let close_logical = close
-            .strip_suffix('\n')
-            .unwrap_or(close)
-            .trim_end_matches('\r');
-        let close_start = close_logical.rfind('$').expect("matched closing marker");
         out.push_str(&close[..close_start]);
         out.push_str("$$");
         out.push_str(&close[close_start + 1..]);
@@ -427,7 +426,9 @@ fn normalize_latex_delimiters_and_environments(text: &str) -> String {
 
     while index < text.len() {
         let rest = &text[index..];
-        let ch = rest.chars().next().expect("index stays on a char boundary");
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
 
         if ch == '\n' {
             out.push(ch);

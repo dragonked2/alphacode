@@ -200,7 +200,7 @@ pub fn hash_bytes(body: &[u8]) -> u64 {
 /// output body.
 pub fn should_dedup(tool_name: &str, body: &str) -> Option<String> {
     let mut g = cache();
-    let cache = g.as_mut().unwrap();
+    let cache = g.get_or_insert_with(Cache::new);
     cache.should_dedup(tool_name, body)
 }
 

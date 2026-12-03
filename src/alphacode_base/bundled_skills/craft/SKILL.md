@@ -8,6 +8,15 @@ triggers:
   - create
   - build
   - make
+  # The description names websites, webpages, apps, and games as the things
+  # this method applies to; without these triggers a plain "create a website
+  # like stripe" request has no declared term to route on.
+  - website
+  - websites
+  - webpage
+  - web page
+  - game
+  - games
   - clone
   - cloning
   - recreate
