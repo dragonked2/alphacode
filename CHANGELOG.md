@@ -4,6 +4,43 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.33]
+
+### Fixed
+
+- **Server startup: `serve --temporary-server`.** `ServerSpawnArgs::argv` now
+  launches the daemon with the `serve` subcommand before `--temporary-server`,
+  so `alphacode` no longer exits with `unexpected argument '--temporary-server'
+  found` (`exit code: 2`, `Usage: alphacode.exe --provider <PROVIDER>`) when
+  starting its temporary server. Fixes the `1.1.32` startup regression.
+- **In-flight refactor repaired.** Completed the in-progress file-split
+  refactor in `alphacode_tui`/`cli` (`ui_input`, `inline_interactive`, `helpers`,
+  `workspace_state`, `client_lifecycle`, `server_events`, `turn_streaming_mpsc`),
+  fixing module-name clashes, corrupted `#[cfg]`, `#[cfg(test)]`-gated items
+  used in non-test code, and incomplete renames. The workspace is clean,
+  `cargo clippy --lib -- -D warnings` passes, and all in-flight changes land in
+  this release.
+- Removed `unused`/`dead_code` and other clippy warnings across the workspace.
+
+### Changed
+
+- **Faster read-only tool fan-out.** Parallel read-only tool execution per
+  batch raised from 4 to 10 concurrent calls
+  (`PARALLEL_READ_ONLY_CAP` and `MAX_CONCURRENT_READ_ONLY`), matching ~10-way
+  parallelism on read-heavy turns while still bounded by the global concurrency
+  budget. Release builds remain maxed (`opt-level=3`, thin LTO, stripped,
+  `panic="unwind"`, per-package codegen-units=1).
+
+### Dependencies
+
+- Merged open PRs #106 (cargo patch+minor group), #107 (base64 0.23.1), #108
+  (core-graphics 0.24.0), #109 (resvg 0.47.0 + usvg 0.47.0), #111
+  (independence/attribution audit); synced `origin/main`.
+- PR #110 (sha1 0.10.7 → 0.11.0) **not** taken: sha1 0.11 uses `digest 0.11`
+  while `hmac 0.12` uses `digest 0.10`, breaking `Hmac::<sha1::Sha1>` in
+  `alphacode_security_core::totp` and not being green on its own; needs a
+  coordinated `hmac`→0.13 / `sha2`→0.11 migration.
+
 ## [1.1.32]
 
 ### Added

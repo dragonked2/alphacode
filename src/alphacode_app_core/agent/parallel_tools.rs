@@ -19,9 +19,10 @@ use crate::alphacode_message_types::ToolCall;
 use crate::alphacode_tool_core::ToolExecutionClass;
 
 /// Maximum number of read-only tools that may execute concurrently within a
-/// single batch. Conservative default; the `batch` tool already caps its own
-/// fan-out at 4 (`MAX_CONCURRENT_READ_ONLY` in `tool/batch.rs`).
-pub const PARALLEL_READ_ONLY_CAP: usize = 4;
+/// single batch. Bounded fan-out reduces latency on read-heavy turns while
+/// preserving result order. The `batch` tool uses the same cap
+/// (`MAX_CONCURRENT_READ_ONLY` in `tool/batch.rs`).
+pub const PARALLEL_READ_ONLY_CAP: usize = 10;
 
 /// A tool task belongs to its awaiting turn until ownership is explicitly
 /// transferred to the background runner. Dropping a plain JoinHandle would

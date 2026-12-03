@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const MAX_PARALLEL: usize = 20;
-const MAX_CONCURRENT_READ_ONLY: usize = 4;
+const MAX_CONCURRENT_READ_ONLY: usize = 10;
 
 pub(crate) fn generic_batch_schema() -> Value {
     json!({
