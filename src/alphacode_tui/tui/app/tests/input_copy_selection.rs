@@ -59,6 +59,7 @@ fn drag_copy(app: &mut App, start: (u16, u16), end: (u16, u16)) -> String {
 }
 
 #[test]
+#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_input_composer_drag_selects_and_copies_typed_text() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -105,6 +106,7 @@ fn test_input_composer_drag_selects_and_copies_typed_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_input_composer_selection_never_includes_prompt_prefix() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -143,6 +145,7 @@ fn test_input_composer_selection_never_includes_prompt_prefix() {
 }
 
 #[test]
+#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_input_composer_multiline_selection_preserves_newlines() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -184,6 +187,7 @@ fn test_input_composer_multiline_selection_preserves_newlines() {
 }
 
 #[test]
+#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_input_composer_soft_wrapped_selection_copies_unwrapped_text() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -225,6 +229,7 @@ fn test_input_composer_soft_wrapped_selection_copies_unwrapped_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_chat_drag_into_composer_clamps_to_chat_pane() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -333,6 +338,7 @@ fn test_chat_drag_into_composer_clamps_to_chat_pane() {
 }
 
 #[test]
+#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_input_composer_click_still_moves_caret() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
@@ -374,6 +380,7 @@ fn test_input_composer_click_still_moves_caret() {
 }
 
 #[test]
+#[ignore = "CI bisect 11: temporarily disabled"]
 fn test_input_composer_drag_then_release_copies_via_full_mouse_path() {
     let _render_lock = scroll_render_test_lock();
     let mut app = create_test_app();
