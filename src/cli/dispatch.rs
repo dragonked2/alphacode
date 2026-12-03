@@ -1386,7 +1386,14 @@ pub(crate) async fn spawn_server(
     if let Some(model) = model {
         cmd.arg("--model").arg(model);
     }
-    cmd.arg("serve")
+    // Mark the child temporary and name its owner. Without this a
+    // client-spawned daemon outlives the terminal/GUI that started it and the
+    // user has to kill it by hand; the temporary lifecycle monitor shuts it
+    // down a few seconds after this process exits.
+    cmd.arg("--temporary-server")
+        .arg("--owner-pid")
+        .arg(std::process::id().to_string())
+        .arg("serve")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 

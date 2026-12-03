@@ -56,6 +56,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Closing Alphacode no longer leaves a daemon behind.** A client-spawned
+  server now records its owner and shuts itself down ten seconds after that
+  process exits, whether it was a closed terminal window, a quit GUI, or a
+  Task Manager kill. Previously the server was detached and unowned on
+  Windows, so it kept running invisibly until killed by hand; the owner check
+  there was a stub that always reported "alive". The TUI and the `--gui --web`
+  bridge also exit when their console window is closed and no longer render
+  into an invisible window.
 - **Secret redaction is wired into the log path.** Every free-form log line
   passes the redaction engine at the single write funnel, with an
   allocation-free fast path for clean lines. Two engine defects found on the

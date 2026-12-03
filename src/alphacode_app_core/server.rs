@@ -666,6 +666,7 @@ pub use self::reload_state::{
 };
 
 pub use self::lifecycle::configure_temporary_server;
+pub use self::lifecycle::TEMPORARY_SERVER_ENV_KEY;
 #[cfg(unix)]
 pub use self::socket::spawn_server_notify;
 #[cfg(unix)]
