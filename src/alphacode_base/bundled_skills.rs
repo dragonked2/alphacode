@@ -565,7 +565,32 @@ mod tests {
         }
     }
 
-! parent skill while pres    #[test]
+    /// The `design-director` skill must ship in the packed corpus with its
+    /// method and attribution intact. The markers are checked against the
+    /// *served* data (post-decode), not the source file, so a packing or
+    /// manifest slip that dropped the skill would fail here instead of
+    /// shipping silently.
+    #[test]
+    fn bundled_design_director_skill_is_registered_with_method_and_attribution() {
+        let director = bundled_skill("design-director")
+            .expect("bundled design-director skill must be registered");
+        for marker in [
+            "auto-invoke: true",
+            "Visual World",
+            "Craft Floor",
+            "Design Package",
+            "3bdulrahmanOthman",
+            "https://github.com/3bdulrahmanOthman/design-director",
+            "MIT License",
+        ] {
+            assert!(
+                director.body.contains(marker),
+                "design-director body lost: {marker}"
+            );
+        }
+    }
+
+    #[test]
     fn bundled_skill_names_are_unique_and_lowercase() {
         let mut seen = std::collections::HashSet::new();
         for name in bundled_skill_names() {
