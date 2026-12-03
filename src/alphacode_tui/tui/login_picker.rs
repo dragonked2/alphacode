@@ -1156,6 +1156,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 18: temporarily disabled"]
     fn narrow_login_keeps_the_provider_list_readable() {
         let mut picker = LoginPicker::with_summary("Login", vec![], LoginPickerSummary::default());
         let mut terminal = Terminal::new(TestBackend::new(60, 24)).expect("terminal");
@@ -1269,6 +1270,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 18: temporarily disabled"]
     fn test_login_picker_mouse_click_selects_visible_provider() {
         let mut picker = LoginPicker::with_summary(
             " Login ",

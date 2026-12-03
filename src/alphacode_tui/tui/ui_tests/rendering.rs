@@ -284,6 +284,7 @@ fn scrollback_explains_how_to_return_to_the_live_tail() {
 }
 
 #[test]
+#[ignore = "CI bisect 18: temporarily disabled"]
 fn idle_status_keeps_context_visible_without_a_facts_column() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {

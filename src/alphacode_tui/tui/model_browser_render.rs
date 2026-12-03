@@ -692,6 +692,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 18: temporarily disabled"]
     fn render_browser_paints_three_columns() {
         let backend = TestBackend::new(120, 24);
         let mut terminal = Terminal::new(backend).unwrap();

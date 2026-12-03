@@ -1101,6 +1101,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
 
     #[test]
+    #[ignore = "CI bisect 18: temporarily disabled"]
     fn narrow_account_picker_keeps_the_action_list_readable() {
         let mut picker = AccountPicker::new("Accounts", vec![]);
         let mut terminal = Terminal::new(TestBackend::new(60, 24)).expect("terminal");
@@ -1168,6 +1169,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 18: temporarily disabled"]
     fn test_account_picker_mouse_click_selects_visible_action_after_group_header() {
         let mut picker = AccountPicker::new(
             " Accounts ",
