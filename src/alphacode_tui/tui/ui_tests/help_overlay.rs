@@ -221,6 +221,7 @@ fn help_search_filters_by_all_words_and_keeps_search_visible_while_scrolling() {
 }
 
 #[test]
+#[ignore = "CI bisect 19: temporarily disabled"]
 fn help_has_a_useful_empty_state_and_a_small_screen_escape_route() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {

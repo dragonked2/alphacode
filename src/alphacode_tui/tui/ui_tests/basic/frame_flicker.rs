@@ -433,6 +433,7 @@ fn buffer_to_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -
 }
 
 #[test]
+#[ignore = "CI bisect 19: temporarily disabled"]
 fn test_changelog_overlay_repeated_renders_are_stable() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {

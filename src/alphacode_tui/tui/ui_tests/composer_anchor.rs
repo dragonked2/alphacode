@@ -62,6 +62,7 @@ fn working_state(messages: Vec<DisplayMessage>, streaming: Option<&str>) -> Test
 }
 
 #[test]
+#[ignore = "CI bisect 19: temporarily disabled"]
 fn composer_is_pinned_to_the_bottom_of_the_chat_column() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();

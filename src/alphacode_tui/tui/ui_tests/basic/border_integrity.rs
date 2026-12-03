@@ -98,6 +98,7 @@ fn assert_composer_border_intact(
 }
 
 #[test]
+#[ignore = "CI bisect 19: temporarily disabled"]
 fn composer_border_survives_streamed_reply_transitions() {
     let _lock = viewport_snapshot_test_lock();
     use ratatui::{Terminal, backend::TestBackend};

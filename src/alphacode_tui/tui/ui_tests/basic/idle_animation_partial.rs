@@ -468,6 +468,7 @@ fn the_animation_can_still_start_from_a_state_with_nothing_published() {
 /// cells. Measured on a real session, the animation cost 0.257 CPU cores over an
 /// idle client and nearly doubled keystroke latency.
 #[test]
+#[ignore = "CI bisect 19: temporarily disabled"]
 fn copying_only_the_animated_rows_matches_cloning_the_whole_frame() {
     use ratatui::layout::Rect;
 

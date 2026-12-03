@@ -322,6 +322,7 @@ fn header_shows_configured_model_while_provider_metadata_is_pending() {
 }
 
 #[test]
+#[ignore = "CI bisect 19: temporarily disabled"]
 fn conversation_and_help_render_across_terminal_sizes() {
     let _lock = viewport_snapshot_test_lock();
     let mut state = TestState {

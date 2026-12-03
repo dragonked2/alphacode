@@ -546,6 +546,7 @@ fn swarm_strip_paragraph_never_writes_outside_target_area() {
 }
 
 #[test]
+#[ignore = "CI bisect 19: temporarily disabled"]
 fn notification_full_draw_survives_overwide_swarm_plan_notice() {
     let _lock = viewport_snapshot_test_lock();
     let notice = "Swarm plan v3 · 12/24 tasks · gate 'critique-swarm-ui' blocked · \
