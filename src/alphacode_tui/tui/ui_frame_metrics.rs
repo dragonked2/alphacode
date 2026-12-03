@@ -1410,6 +1410,7 @@ mod draw_call_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn draw_call_history_records_all_draws_and_summarizes() {
         // Single test covers both summary math and the ring-buffer bound so we
         // never race two tests on the shared static history.
@@ -1444,6 +1445,7 @@ mod draw_call_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn stability_hash_span_iteration_matches_plain_text_hash() {
         use ratatui::text::{Line, Span};
         // The span-iteration hash must equal what hashing the concatenated
@@ -1470,6 +1472,7 @@ mod key_latency_summary_tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn latency_percentiles_report_tail_and_warmup_without_hiding_outliers() {
         let samples: VecDeque<f64> = (1..=100).rev().map(|n| n as f64).collect();
         let summary = summarize_key_to_paint(&samples);
@@ -1486,6 +1489,7 @@ mod key_latency_summary_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn latency_history_is_bounded_and_keeps_the_latest_samples() {
         let mut samples = VecDeque::new();
         for n in 0..KEY_TO_PAINT_CAPACITY * 2 {

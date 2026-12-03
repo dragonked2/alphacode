@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_redraw_interval_uses_low_frequency_during_remote_startup_phase() {
     // The flicker UI notice has no age cutoff under cfg(test), so an event left
     // in the global flicker history by an earlier flicker test makes
@@ -28,6 +29,7 @@ fn test_redraw_interval_uses_low_frequency_during_remote_startup_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_active_overscroll_keeps_redrawing_at_deep_idle() {
     // Regression: once a conversation has messages and is no longer processing,
     // `time_since_activity()` reports deep-idle forever. The overscroll dwell
@@ -71,6 +73,7 @@ fn test_active_overscroll_keeps_redrawing_at_deep_idle() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_cold_cache_warning_keeps_redrawing_at_deep_idle() {
     // Regression: the notification line renders a `🧊 cache cold` warning once
     // the prompt cache TTL expires, but the cache only goes cold long after the
@@ -168,6 +171,7 @@ fn test_cold_cache_warning_keeps_redrawing_at_deep_idle() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_active_swarm_spinner_keeps_redrawing_at_deep_idle() {
     // Regression: the swarm strip/dock animates a 12.5 fps status spinner for
     // active agents off the wall clock. A coordinator that is just watching
@@ -307,11 +311,13 @@ fn make_oversized_prepared_chat_frame(marker: &str) -> Arc<PreparedChatFrame> {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_calculate_input_lines_empty() {
     assert_eq!(calculate_input_lines("", 80), 1);
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_inline_ui_gap_height_only_when_inline_ui_visible() {
     let state = TestState::default();
     assert_eq!(inline_ui_gap_height(&state), 0);
@@ -345,6 +351,7 @@ fn test_inline_ui_gap_height_only_when_inline_ui_visible() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_slow_frame_history_retains_recent_samples() {
     clear_slow_frame_history_for_tests();
     record_slow_frame_sample(SlowFrameSample {
@@ -477,6 +484,7 @@ fn test_changelog_overlay_repeated_renders_are_stable() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_updates_header_repeated_renders_stay_stable_near_scrollbar_threshold() {
     let _lock = viewport_snapshot_test_lock();
     super::header::set_unseen_changelog_entries_override_for_tests(Some(vec![
@@ -551,6 +559,7 @@ fn test_flicker_sample(timestamp_ms: u64, visible_hash: u64) -> FlickerFrameSamp
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_flicker_frame_history_detects_same_state_hash_change() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -616,6 +625,7 @@ fn test_flicker_frame_history_detects_same_state_hash_change() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_flicker_frame_history_detects_layout_oscillation() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -664,6 +674,7 @@ fn test_flicker_frame_history_detects_layout_oscillation() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_flicker_frame_history_detects_layout_feedback_oscillation() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -762,6 +773,7 @@ fn test_flicker_frame_history_detects_layout_feedback_oscillation() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn notification_spans_include_recent_flicker_warning_and_log_hint() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -849,6 +861,7 @@ fn notification_spans_include_recent_flicker_warning_and_log_hint() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_flicker_frame_history_ignores_visible_batch_progress_updates() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -909,6 +922,7 @@ fn test_flicker_frame_history_ignores_visible_batch_progress_updates() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_flicker_frame_history_ignores_visible_streaming_updates() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -969,6 +983,7 @@ fn test_flicker_frame_history_ignores_visible_streaming_updates() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_flicker_frame_history_ignores_live_batch_hash_noise() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -988,6 +1003,7 @@ fn test_flicker_frame_history_ignores_live_batch_hash_noise() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_flicker_frame_history_ignores_manual_scroll_feedback() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();

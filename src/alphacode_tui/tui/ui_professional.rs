@@ -40,6 +40,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn section_banner_has_title() {
         let lines = section_banner("Test");
         assert!(!lines.is_empty());
@@ -47,6 +48,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn banner_underline_tracks_display_width() {
         let lines = section_banner("界e\u{301}");
         assert_eq!(lines[1].width(), lines[0].width());

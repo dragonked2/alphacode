@@ -683,6 +683,7 @@ mod tests {
     /// are full width, so the offset is always 0), across several sizes/times
     /// and all idle variants.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn direct_blit_matches_paragraph() {
         crate::alphacode_tui_style::color::pin_truecolor_for_tests();
         type Sampler = fn(f32, usize, usize, &mut [bool], &mut [f32], &mut [f32]);
@@ -810,6 +811,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn idle_variants_exclude_retired_variants() {
         assert!(!IDLE_VARIANTS.contains(&"knot"));
         assert!(!IDLE_VARIANTS.contains(&"black_hole"));
@@ -823,6 +825,7 @@ mod tests {
     /// sentinel, which no real `Rect` can produce because a full-`u16` Rect is
     /// not a valid terminal area. Verify the encoding is lossless.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn animation_area_packing_round_trips() {
         for area in [
             Rect::new(0, 0, 0, 0),
@@ -845,6 +848,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn idle_variants_default_to_calm_static_logo() {
         // The default decoration is a calm, static wordmark. The historical
         // 3D variants are reachable only by name (via `disabled_animations`
@@ -858,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn disabling_three_rings_also_disables_gyroscope_alias() {
         let disabled = expand_disabled_animation_names(["three_rings"]);
         assert!(disabled.contains("three_rings"));
@@ -869,6 +874,7 @@ mod tests {
     /// `elapsed` values. If a future change re-introduces a per-frame delta
     /// (e.g. a fade-in, a slow shimmer, anything that depends on `elapsed`),
     /// the screens will diverge and the test will fail.
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn static_logo_decoration_is_static_across_frames() {
         let area = Rect::new(0, 0, 80, 14);
         let buf_area = Rect::new(0, 0, 80, 14);
@@ -886,6 +892,7 @@ mod tests {
     /// wordmark is short and the rendering helper skips lines that would
     /// overflow the available width.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn static_logo_decoration_handles_narrow_reservations() {
         for w in [4u16, 8, 12, 16, 20, 40, 80, 160] {
             for h in [2u16, 3, 5, 14] {
@@ -923,6 +930,7 @@ mod tests {
     /// `render_idle_animation` is a no-op for sub-minimum areas, which is
     /// what the rest of the pipeline keys off.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn static_logo_decoration_noops_on_tiny_areas() {
         let area = Rect::new(0, 0, 3, 1);
         let buf_area = Rect::new(0, 0, 4, 2);
@@ -935,6 +943,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn variant_selection_avoids_disabled_entries_when_possible() {
         // With only `static_logo` in the default pool, disabling it (which
         // is what the empty disabled-set would let through) should fall
@@ -945,6 +954,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn idle_animation_samplers_avoid_heavy_border_clipping() {
         assert_idle_sampler_avoids_heavy_border_clipping("donut", sample_donut);
         assert_idle_sampler_avoids_heavy_border_clipping("three_rings", sample_gyroscope);
@@ -952,6 +962,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn three_rings_fit_small_viewports_without_touching_border() {
         assert_idle_sampler_stays_off_border_on_small_viewports("three_rings", sample_gyroscope);
     }

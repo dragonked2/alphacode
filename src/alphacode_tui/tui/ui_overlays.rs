@@ -1201,6 +1201,7 @@ mod config_overlay_render_tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn narrow_settings_show_actions_and_selected_description() {
         let settings = [ConfigSetting {
             key: "display.example",

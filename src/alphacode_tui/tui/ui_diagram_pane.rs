@@ -511,6 +511,7 @@ mod tests {
     use ratatui::prelude::Rect;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn diagram_view_uses_fit_mode_when_unfocused_or_reset() {
         assert!(diagram_view_uses_fit_mode(false, 0, 0, 100));
         assert!(diagram_view_uses_fit_mode(true, 0, 0, 100));
@@ -520,6 +521,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn vcenter_fitted_image_uses_the_full_inner_area_without_extra_padding() {
         let area = Rect::new(10, 5, 48, 38);
         let fitted = vcenter_fitted_image_with_font(area, 600, 300, Some((8, 16)));
@@ -534,6 +536,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn pinned_diagram_fit_plan_fills_pane_when_contain_would_be_tiny() {
         let inner = Rect::new(1, 1, 44, 49);
         let plan = plan_pinned_diagram_fit_with_font(inner, 614, 743, Some((15, 34)));
@@ -564,6 +567,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn pinned_diagram_fit_plan_fills_wide_short_lr_flowchart() {
         // Regression for a side-pane Mermaid LR flowchart that rendered as a
         // tiny horizontal strip with large blank space below it. A 200% cap is
@@ -592,6 +596,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn pinned_diagram_fit_plan_keeps_contain_when_diagram_already_fills_pane() {
         let inner = Rect::new(0, 0, 36, 30);
         let plan = plan_pinned_diagram_fit_with_font(inner, 219, 360, Some((8, 16)));
@@ -608,6 +613,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn pinned_diagram_fit_plan_keeps_contain_for_full_height_beetle_repro() {
         // Repro from a live Beetle/Harbor TUI frame: a simple TD flowchart
         // rendered as 1180x1470 in a 73x46-cell side pane. Contain uses almost

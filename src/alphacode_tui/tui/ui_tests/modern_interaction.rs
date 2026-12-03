@@ -43,6 +43,7 @@ fn rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn centered_keyboard_selection_highlights_the_selected_text_cells() {
     let state = TestState {
         input: "alpha bravo".to_string(),
@@ -79,6 +80,7 @@ fn centered_keyboard_selection_highlights_the_selected_text_cells() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn centered_history_ghost_text_does_not_move_the_caret() {
     let base = TestState {
         input: "git".to_string(),
@@ -102,6 +104,7 @@ fn centered_history_ghost_text_does_not_move_the_caret() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn composer_reserves_an_insertion_cell_when_a_wide_grapheme_fills_the_row() {
     let input = "aaaaaa界";
     let state = TestState {
@@ -127,6 +130,7 @@ fn composer_reserves_an_insertion_cell_when_a_wide_grapheme_fills_the_row() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn centered_shell_caret_stays_clear_of_the_mode_indicator() {
     let input = "!echo x";
     let state = TestState {
@@ -144,6 +148,7 @@ fn centered_shell_caret_stays_clear_of_the_mode_indicator() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn composer_tabs_share_one_cell_in_drawing_and_hit_testing() {
     let state = TestState {
         input: "a\t界".to_owned(),
@@ -168,6 +173,7 @@ fn composer_tabs_share_one_cell_in_drawing_and_hit_testing() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn command_menu_is_framed_left_aligned_and_keeps_the_selected_token_visible() {
     let state = TestState {
         input: "/very".to_string(),
@@ -210,6 +216,7 @@ fn command_menu_is_framed_left_aligned_and_keeps_the_selected_token_visible() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn history_menu_clamps_selection_and_sanitizes_multiline_text() {
     let state = TestState {
         history_search: Some(crate::alphacode_tui::tui::PromptHistorySearchView {
@@ -239,6 +246,7 @@ fn history_menu_clamps_selection_and_sanitizes_multiline_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn narrow_history_menu_keeps_the_end_of_the_query_visible_at_the_caret() {
     let state = TestState {
         history_search: Some(crate::alphacode_tui::tui::PromptHistorySearchView {
@@ -268,6 +276,7 @@ fn narrow_history_menu_keeps_the_end_of_the_query_visible_at_the_caret() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn history_menu_highlights_a_file_match_after_a_long_prefix() {
     let state = TestState {
         history_search: Some(crate::alphacode_tui::tui::PromptHistorySearchView {

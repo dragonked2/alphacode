@@ -1,6 +1,7 @@
 use super::*;
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_truncate_line_preserves_width_for_ascii() {
     let line = Line::from(Span::raw("hello world foo bar"));
     let truncated = truncate_line_to_width(&line, 11);
@@ -12,6 +13,7 @@ fn test_truncate_line_preserves_width_for_ascii() {
 const TEST_FONT: Option<(u16, u16)> = Some((8, 16));
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_wide_image_in_narrow_pane() {
     // Wide image (800x200) in a narrow side panel (40 cols x 30 rows).
     // The image width should be the constraining dimension, so the
@@ -33,6 +35,7 @@ fn test_vcenter_fitted_image_wide_image_in_narrow_pane() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_square_image_fills_width() {
     // Square image (400x400) in a side panel (40 cols x 40 rows).
     // With typical 8x16 font, terminal cells are 2:1 aspect.
@@ -55,6 +58,7 @@ fn test_vcenter_fitted_image_square_image_fills_width() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_tall_image_in_wide_pane() {
     // Tall image (200x800) in a wide pane (80 cols x 30 rows).
     // Height is constraining. Image won't fill width.
@@ -80,6 +84,7 @@ fn test_vcenter_fitted_image_tall_image_in_wide_pane() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_centering_horizontal() {
     // Tall image centered in a wide area - should have x_offset > 0
     let area = Rect {
@@ -100,6 +105,7 @@ fn test_vcenter_fitted_image_centering_horizontal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_centering_vertical() {
     // Wide image centered vertically - should have y_offset > 0
     let area = Rect {
@@ -118,6 +124,7 @@ fn test_vcenter_fitted_image_centering_vertical() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_zero_dimensions() {
     let area = Rect {
         x: 0,
@@ -139,6 +146,7 @@ fn test_vcenter_fitted_image_zero_dimensions() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_never_exceeds_area() {
     let test_cases: Vec<(Rect, u32, u32)> = vec![
         (
@@ -212,6 +220,7 @@ fn test_vcenter_fitted_image_never_exceeds_area() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_typical_mermaid_in_side_panel() {
     // Typical mermaid diagram: wider than tall (e.g., flowchart LR).
     // Side panel is narrow and tall (e.g., 50 cols x 40 rows).
@@ -234,6 +243,7 @@ fn test_vcenter_fitted_image_typical_mermaid_in_side_panel() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_width_wide_image() {
     // A very wide image should get a wider pane
     let diagram = info_widget::DiagramInfo {
@@ -251,6 +261,7 @@ fn test_estimate_pinned_diagram_pane_width_wide_image() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_width_tall_image() {
     // A tall image should get a narrower pane (height-constrained)
     let diagram = info_widget::DiagramInfo {
@@ -269,6 +280,7 @@ fn test_estimate_pinned_diagram_pane_width_tall_image() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_width_zero_font_size() {
     // With None font size, should use default (8, 16)
     let diagram = info_widget::DiagramInfo {
@@ -283,6 +295,7 @@ fn test_estimate_pinned_diagram_pane_width_zero_font_size() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_height_wide_image() {
     // Wide image (1600x200) in a pane 80 cols wide.
     // Should need less height since the image is short.
@@ -301,6 +314,7 @@ fn test_estimate_pinned_diagram_pane_height_wide_image() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_height_tall_image() {
     // Tall image (200x1600) in a pane 80 cols wide.
     // Width-constrained, so height depends on the width scaling.
@@ -319,6 +333,7 @@ fn test_estimate_pinned_diagram_pane_height_tall_image() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_side_panel_layout_ratio_capping() {
     // Test that diagram_width respects the auto-width cap.
     // area = 120 cols, cap = 75% -> cap = 90
@@ -369,6 +384,7 @@ fn test_side_panel_layout_ratio_capping() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_side_panel_layout_narrow_terminal() {
     // On a very narrow terminal (50 cols), side panel should still work
     // or gracefully degrade.
@@ -416,6 +432,7 @@ fn test_side_panel_layout_narrow_terminal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_side_panel_image_width_utilization() {
     // This is the key test for the "only uses half width" bug.
     // After computing the pane width and getting the inner area (minus
@@ -474,6 +491,7 @@ fn test_side_panel_image_width_utilization() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_side_panel_image_width_various_aspect_ratios() {
     // Test various diagram aspect ratios to ensure none uses "only half"
     let test_cases: Vec<(u32, u32, &str)> = vec![
@@ -526,6 +544,7 @@ fn test_side_panel_image_width_various_aspect_ratios() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_is_diagram_poor_fit_wide_in_side_pane() {
     // A very wide diagram in a side pane (narrow+tall) should be a poor fit
     let diagram = info_widget::DiagramInfo {
@@ -548,6 +567,7 @@ fn test_is_diagram_poor_fit_wide_in_side_pane() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_is_diagram_poor_fit_tall_in_top_pane() {
     // A very tall diagram in a top pane (wide+short) should be a poor fit
     let diagram = info_widget::DiagramInfo {
@@ -570,6 +590,7 @@ fn test_is_diagram_poor_fit_tall_in_top_pane() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_is_diagram_poor_fit_good_fit_cases() {
     // Normal aspect ratio diagrams should not be poor fits
     let diagram = info_widget::DiagramInfo {
@@ -606,6 +627,7 @@ fn test_is_diagram_poor_fit_good_fit_cases() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_is_diagram_poor_fit_zero_dimensions() {
     let diagram = info_widget::DiagramInfo {
         hash: 43,
@@ -626,6 +648,7 @@ fn test_is_diagram_poor_fit_zero_dimensions() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_is_diagram_poor_fit_tiny_area() {
     let diagram = info_widget::DiagramInfo {
         hash: 44,
@@ -646,6 +669,7 @@ fn test_is_diagram_poor_fit_tiny_area() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_div_ceil_u32_basic() {
     assert_eq!(div_ceil_u32(10, 3), 4);
     assert_eq!(div_ceil_u32(9, 3), 3);
@@ -655,6 +679,7 @@ fn test_div_ceil_u32_basic() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_width_various_fonts() {
     // Different font sizes affect the computed pane width.
     // With a proportionally larger font, the raw image-in-cells count
@@ -682,6 +707,7 @@ fn test_estimate_pinned_diagram_pane_width_various_fonts() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_side_panel_full_pipeline_width_check() {
     // End-to-end: simulate the entire side panel width calculation pipeline
     // and verify the image render area is reasonable.

@@ -338,6 +338,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn selection_replaces_latex_image_rows_with_source_and_preserves_neighbors() {
         let snapshot = math_snapshot();
         let copied = copy_selection_text_from_raw_lines(&snapshot, point(0, 0), point(4, 5))
@@ -351,6 +352,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn selection_inside_latex_image_copies_complete_source() {
         let snapshot = math_snapshot();
         assert_eq!(

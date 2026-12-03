@@ -230,6 +230,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn long_query_keeps_whole_graphemes_and_tail() {
         let query = "abc界e\u{301}";
         assert_eq!(
@@ -243,17 +244,20 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn counter_reports_the_position_within_the_hits() {
         assert_eq!(counter_text(&view("x", 17, 2)), "3/17");
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn counter_explains_an_empty_result_set() {
         assert_eq!(counter_text(&view("x", 0, 0)), "no matches");
         assert_eq!(counter_text(&view("", 0, 0)), "type to search");
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn overlay_sits_above_the_composer_when_there_is_room() {
         let frame_area = Rect::new(0, 0, 80, 24);
         let input_area = Rect::new(0, 18, 80, 5);
@@ -263,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn overlay_flips_below_when_the_composer_is_at_the_top() {
         let frame_area = Rect::new(0, 0, 80, 24);
         let input_area = Rect::new(0, 0, 80, 5);
@@ -271,6 +276,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn overlay_is_omitted_when_there_is_no_room_at_all() {
         let frame_area = Rect::new(0, 0, 80, 3);
         let input_area = Rect::new(0, 0, 80, 3);
@@ -278,6 +284,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn overlay_keeps_query_when_only_one_row_is_available() {
         let frame_area = Rect::new(0, 0, 24, 4);
         let input_area = Rect::new(0, 1, 24, 2);

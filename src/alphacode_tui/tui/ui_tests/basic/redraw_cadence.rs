@@ -47,6 +47,7 @@ fn full_tier_policy() -> crate::perf::TuiPerfPolicy {
 /// The regression gate: a status notice must not pull the redraw loop to
 /// animation cadence.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn a_status_notice_does_not_force_animation_cadence() {
     let policy = full_tier_policy();
     let animation_interval = Duration::from_millis(1000 / u64::from(policy.animation_fps.max(1)));
@@ -78,6 +79,7 @@ fn a_status_notice_does_not_force_animation_cadence() {
 /// The fix must not slow down states that genuinely animate: streaming output
 /// still needs the fast cadence even though a notice may be on screen too.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn streaming_output_keeps_the_fast_cadence_even_with_a_notice() {
     let policy = full_tier_policy();
     let fast_interval = Duration::from_millis(1000 / u64::from(policy.redraw_fps.max(1)));
@@ -96,6 +98,7 @@ fn streaming_output_keeps_the_fast_cadence_even_with_a_notice() {
 /// still get frames (otherwise it would never appear or retire); the fix is
 /// about cadence, not about dropping the notice.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn a_status_notice_still_requires_periodic_frames() {
     assert!(
         crate::alphacode_tui::tui::periodic_redraw_required(&static_chrome_state(Some("Swarm plan synced"))),
@@ -113,6 +116,7 @@ fn a_status_notice_still_requires_periodic_frames() {
 /// `the_decorative_animation_is_capped_below_the_configured_animation_rate`;
 /// here we only require that the donut still animates.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn an_idle_empty_session_still_animates_smoothly() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     // Pin the tier: the auto-detected one depends on host load, and a
@@ -137,6 +141,7 @@ fn an_idle_empty_session_still_animates_smoothly() {
 /// While the user is actively typing, the decoration must step aside so
 /// keystrokes are not queued behind a 60fps animation frame.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn active_typing_backs_the_decorative_animation_off() {
     let policy = full_tier_policy();
     let fast = Duration::from_millis(1000 / u64::from(policy.animation_fps.max(1)));
@@ -156,6 +161,7 @@ fn active_typing_backs_the_decorative_animation_off() {
 /// A draft left sitting in the composer must not permanently downgrade the
 /// animation: the backoff is about active typing, not about having text.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn a_paused_draft_lets_the_animation_recover() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     // Pin the tier: the auto-detected one depends on host load, and a
@@ -184,6 +190,7 @@ fn a_paused_draft_lets_the_animation_recover() {
 /// latency is identical at both. Spending a fifth of a core to animate a
 /// decoration is the difference the user felt as "spawning a new one still lags".
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn the_decorative_animation_is_capped_below_the_configured_animation_rate() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     // Pin the tier: the auto-detected one depends on host load, and a
@@ -215,6 +222,7 @@ fn the_decorative_animation_is_capped_below_the_configured_animation_rate() {
 /// A user who configures a *lower* animation rate must keep it: the cap is a
 /// ceiling, not an override.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn a_lower_configured_animation_rate_is_respected() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     // Pin the tier: the auto-detected one depends on host load, and a

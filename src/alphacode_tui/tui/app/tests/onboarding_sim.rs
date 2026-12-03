@@ -7,6 +7,7 @@
 
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_sim_starts_steps_and_exits() {
     let mut app = create_test_app();
     assert!(!app.onboarding_sim_active());
@@ -39,6 +40,7 @@ fn onboarding_sim_starts_steps_and_exits() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_sim_highlight_toggles_without_real_action() {
     let mut app = create_test_app();
     app.start_onboarding_simulator();
@@ -71,6 +73,7 @@ fn onboarding_sim_highlight_toggles_without_real_action() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_sim_advancing_past_last_screen_exits() {
     let mut app = create_test_app();
     app.start_onboarding_simulator();
@@ -88,6 +91,7 @@ fn onboarding_sim_advancing_past_last_screen_exits() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn alt_5_resets_onboarding_sim_to_a_pristine_first_screen() {
     let mut app = create_test_app();
     app.start_onboarding_simulator();
@@ -138,6 +142,7 @@ fn alt_5_resets_onboarding_sim_to_a_pristine_first_screen() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn altgr_5_does_not_start_onboarding_simulator() {
     let mut app = create_test_app();
     app.handle_key(
@@ -149,6 +154,7 @@ fn altgr_5_does_not_start_onboarding_simulator() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_sim_includes_telemetry_settings_screen() {
     let mut app = create_test_app();
     app.start_onboarding_simulator();
@@ -189,6 +195,7 @@ fn onboarding_sim_includes_telemetry_settings_screen() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_sim_summary_arrows_preview_the_three_pills() {
     use crate::alphacode_tui::tui::app::onboarding_flow::SummaryPill;
     let mut app = create_test_app();

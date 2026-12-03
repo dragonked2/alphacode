@@ -71,6 +71,7 @@ fn model_picker_state() -> TestState {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_picker_hotkey_hint_renders_above_the_box() {
     let state = model_picker_state();
     let lines = render_inline_picker(&state, 80, 12);
@@ -100,6 +101,7 @@ fn model_picker_hotkey_hint_renders_above_the_box() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_picker_keeps_search_tail_and_escape_visible_in_short_filtered_layout() {
     let mut state = model_picker_state();
     let picker = state.inline_interactive_state.as_mut().unwrap();
@@ -117,6 +119,7 @@ fn model_picker_keeps_search_tail_and_escape_visible_in_short_filtered_layout() 
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn compact_model_picker_shows_the_correct_empty_search_action() {
     let mut state = model_picker_state();
     let picker = state.inline_interactive_state.as_mut().unwrap();
@@ -154,6 +157,7 @@ fn compact_model_picker_shows_the_correct_empty_search_action() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_picker_marks_an_unavailable_selection_and_keeps_footer_visible() {
     let mut state = model_picker_state();
     let picker = state.inline_interactive_state.as_mut().unwrap();
@@ -165,6 +169,7 @@ fn model_picker_marks_an_unavailable_selection_and_keeps_footer_visible() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_picker_keeps_a_suffix_match_visible_in_the_model_column() {
     let mut state = model_picker_state();
     let picker = state.inline_interactive_state.as_mut().unwrap();

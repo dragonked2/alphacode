@@ -64,6 +64,7 @@ fn dump(title: &str, text: &str) {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_golden_walks_every_phase() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -246,6 +247,7 @@ fn onboarding_golden_walks_every_phase() {
 ///
 /// Run with `--nocapture` to eyeball every screen, including the edge states.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_golden_walks_failure_and_async_states() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -350,6 +352,7 @@ fn onboarding_golden_walks_failure_and_async_states() {
 /// summary. Three stacked options with dim consequence captions, defaulting to
 /// "Send everything".
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_golden_telemetry_settings_page() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;

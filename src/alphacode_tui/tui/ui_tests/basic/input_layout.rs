@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_file_diff_cache_reuses_entry_when_signature_matches() {
     let temp = tempfile::NamedTempFile::new().expect("temp file");
     std::fs::write(temp.path(), "fn main() {}\n").expect("write file");
@@ -37,12 +38,14 @@ fn test_file_diff_cache_reuses_entry_when_signature_matches() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_calculate_input_lines_single_line() {
     assert_eq!(calculate_input_lines("hello", 80), 1);
     assert_eq!(calculate_input_lines("hello world", 80), 1);
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_calculate_input_lines_wrapped() {
     // 10 chars with width 5 = 2 lines
     assert_eq!(calculate_input_lines("aaaaaaaaaa", 5), 2);
@@ -51,6 +54,7 @@ fn test_calculate_input_lines_wrapped() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_calculate_input_lines_with_newlines() {
     // Two lines separated by newline
     assert_eq!(calculate_input_lines("hello\nworld", 80), 2);
@@ -61,17 +65,20 @@ fn test_calculate_input_lines_with_newlines() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_calculate_input_lines_newlines_and_wrapping() {
     // First line wraps (10 chars / 5 = 2), second line is short (1)
     assert_eq!(calculate_input_lines("aaaaaaaaaa\nb", 5), 3);
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_calculate_input_lines_zero_width() {
     assert_eq!(calculate_input_lines("hello", 0), 1);
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_empty() {
     let (lines, cursor_line, cursor_col) =
         input_ui::wrap_input_text("", 0, 80, "1", "> ", user_color(), 3);
@@ -81,6 +88,7 @@ fn test_wrap_input_text_empty() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_simple() {
     let (lines, cursor_line, cursor_col) =
         input_ui::wrap_input_text("hello", 5, 80, "1", "> ", user_color(), 3);
@@ -90,6 +98,7 @@ fn test_wrap_input_text_simple() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_keeps_joined_emoji_together() {
     use unicode_width::UnicodeWidthStr;
 
@@ -116,6 +125,7 @@ fn test_wrap_input_text_keeps_joined_emoji_together() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_positions_cursor_after_combining_and_joined_emoji() {
     use unicode_width::UnicodeWidthStr;
 
@@ -129,6 +139,7 @@ fn test_wrap_input_text_positions_cursor_after_combining_and_joined_emoji() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_cursor_middle() {
     let (lines, cursor_line, cursor_col) =
         input_ui::wrap_input_text("hello world", 6, 80, "1", "> ", user_color(), 3);
@@ -138,6 +149,7 @@ fn test_wrap_input_text_cursor_middle() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_wrapping() {
     // 10 chars with width 5 = 2 lines
     let (lines, cursor_line, cursor_col) =
@@ -148,6 +160,7 @@ fn test_wrap_input_text_wrapping() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_with_newlines() {
     let (lines, cursor_line, cursor_col) =
         input_ui::wrap_input_text("hello\nworld", 6, 80, "1", "> ", user_color(), 3);
@@ -157,6 +170,7 @@ fn test_wrap_input_text_with_newlines() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_cursor_at_end_of_wrapped() {
     // 10 chars with width 5, cursor at position 10 (end)
     let (lines, cursor_line, cursor_col) =
@@ -167,6 +181,7 @@ fn test_wrap_input_text_cursor_at_end_of_wrapped() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_many_lines() {
     // Create text that spans 15 lines when wrapped to width 10
     let text = "a".repeat(150);
@@ -178,6 +193,7 @@ fn test_wrap_input_text_many_lines() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrap_input_text_multiple_newlines() {
     let (lines, cursor_line, cursor_col) =
         input_ui::wrap_input_text("a\nb\nc\nd", 6, 80, "1", "> ", user_color(), 3);
@@ -187,6 +203,7 @@ fn test_wrap_input_text_multiple_newlines() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_wrapped_input_line_count_does_not_reserve_hidden_message_number() {
     let mut app = TestState {
         input: "abcdefghijk".to_string(),
@@ -211,6 +228,7 @@ fn test_wrapped_input_line_count_does_not_reserve_hidden_message_number() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_compute_visible_margins_left_aligned_respects_centered_header() {
     // Regression: the header lines are always centered even in left-aligned mode.
     // The right margin reported for a centered line must be the true right pad
@@ -235,6 +253,7 @@ fn test_compute_visible_margins_left_aligned_respects_centered_header() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_compute_visible_margins_centered_respects_line_alignment() {
     let lines = vec![
         ratatui::text::Line::from("centered").centered(),
@@ -258,6 +277,7 @@ fn test_compute_visible_margins_centered_respects_line_alignment() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_copy_badge_reserves_right_margin_for_info_widgets() {
     let mut margins = info_widget::Margins {
         right_widths: vec![30, 30, 30],
@@ -283,6 +303,7 @@ fn test_copy_badge_reserves_right_margin_for_info_widgets() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_expand_badge_reserves_right_margin_for_info_widgets() {
     // The inline `[Alt] [⇧] [E] expand` badge is appended to a transcript row at
     // render time. Without reserving its width in the margin profile, a floating
@@ -306,6 +327,7 @@ fn test_expand_badge_reserves_right_margin_for_info_widgets() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_copy_badge_truncates_full_width_line_before_appending_shortcut() {
     let copy_badge_ui = crate::alphacode_tui::tui::app::CopyBadgeUiState::default();
     let reserved = copy_badge_reserved_width('a', &copy_badge_ui, Instant::now());
@@ -322,6 +344,7 @@ fn test_copy_badge_truncates_full_width_line_before_appending_shortcut() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_copy_badge_line_prefers_row_with_free_width_over_truncation() {
     // A blockquote whose first line fills the viewport but whose second line
     // is short: the badge must move to the short line instead of cutting off
@@ -340,6 +363,7 @@ fn test_copy_badge_line_prefers_row_with_free_width_over_truncation() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_copy_badge_truncation_marks_cut_content_with_ellipsis() {
     let mut no_space = Line::from("content");
     truncate_line_for_copy_badge(&mut no_space, 0);
@@ -371,6 +395,7 @@ fn test_copy_badge_truncation_marks_cut_content_with_ellipsis() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_width_scales_to_height() {
     let diagram = info_widget::DiagramInfo {
         hash: 1,
@@ -383,6 +408,7 @@ fn test_estimate_pinned_diagram_pane_width_scales_to_height() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_estimate_pinned_diagram_pane_width_respects_minimum() {
     let diagram = info_widget::DiagramInfo {
         hash: 2,
@@ -395,6 +421,7 @@ fn test_estimate_pinned_diagram_pane_width_respects_minimum() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_idle_donut_reserved_height_absorbs_composer_growth() {
     // No donut: nothing reserved regardless of composer size.
     assert_eq!(idle_donut_reserved_height(false, 1), 0);

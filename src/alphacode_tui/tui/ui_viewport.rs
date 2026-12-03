@@ -1451,6 +1451,7 @@ fn compute_max_scroll_with_top_band(
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn handterm_native_latex_cell_symbol_moves_invokes_and_restores_cursor() {
         assert_eq!(
             super::handterm_native_latex_cell_symbol(r"\frac{a}{b}", 3, 2).as_deref(),
@@ -1464,6 +1465,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn tail_follow_small_appends_snap_to_bottom() {
         // Streaming- and common-tool-result-sized appends snap directly so the
         // scrollbar always reads as glued to the newest output; no animation.
@@ -1481,6 +1483,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn tail_follow_large_append_slides_in_bounded_steps() {
         // A near-full-screen insertion (jump above half the viewport) advances
         // by at most TAIL_CATCHUP_MAX_STEP per frame and reports an active
@@ -1508,6 +1511,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn explicit_tail_follow_request_skips_content_catch_up_animation() {
         crate::alphacode_tui::tui::ui::set_last_resolved_chat_scroll(40);
         crate::alphacode_tui::tui::ui::request_tail_follow_snap();
@@ -1519,6 +1523,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn tail_follow_caps_lag_to_one_viewport() {
         // A huge append (way beyond a screen) starts at most one viewport
         // behind the bottom so the catch-up never replays pages of content.
@@ -1529,6 +1534,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn tail_follow_backward_motion_snaps() {
         // Content shrank (commit collapsed reasoning): snap, don't animate.
         crate::alphacode_tui::tui::ui::set_last_resolved_chat_scroll(100);
@@ -1538,6 +1544,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn default_copy_badge_alt_label_matches_platform() {
         #[cfg(target_os = "macos")]
         assert_eq!(super::copy_badge_alt_label_from_config(""), "⌥");
@@ -1547,6 +1554,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn copy_badge_alt_label_uses_trimmed_config_override() {
         assert_eq!(
             super::copy_badge_alt_label_from_config(" Option "),

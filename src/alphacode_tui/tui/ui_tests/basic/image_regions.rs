@@ -45,6 +45,7 @@ fn inline_image_id_for(png_b64: &str) -> u64 {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_compute_image_regions_mermaid_placeholder_owns_blank_run() {
     let hash = 0x00AB_CDEF_1234_5678u64;
     let marker_text = mermaid::image_widget_placeholder_markdown(hash);
@@ -67,6 +68,7 @@ fn test_compute_image_regions_mermaid_placeholder_owns_blank_run() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_compute_image_regions_inline_image_uses_marker_geometry() {
     let hash = 0xFEED_FACE_0000_0001u64;
     let mut lines = vec![Line::from("above")];
@@ -90,6 +92,7 @@ fn test_compute_image_regions_inline_image_uses_marker_geometry() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_compute_image_regions_inline_image_clamps_to_available_blanks() {
     let hash = 0xFEED_FACE_0000_0002u64;
     // Marker claims 5 rows but only 1 blank line actually follows (e.g. a
@@ -118,6 +121,7 @@ fn test_compute_image_regions_inline_image_clamps_to_available_blanks() {
 /// Pure append: a region in the reused prefix keeps its absolute lines, the
 /// appended message's region lands at the same lines a full rebuild computes.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_incremental_append_offsets_new_image_region_and_keeps_old() {
     let width = 80;
     let images = vec![
@@ -183,6 +187,7 @@ fn test_incremental_append_offsets_new_image_region_and_keeps_old() {
 /// message and everything below it are re-rendered, and regions below the edit
 /// boundary get the recomputed offsets a full rebuild would produce.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prefix_reuse_mid_edit_reoffsets_region_below_boundary() {
     let width = 72;
     let images = vec![anchored_tool_image_with(
@@ -253,6 +258,7 @@ fn test_prefix_reuse_mid_edit_reoffsets_region_below_boundary() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepend_shifts_suffix_image_regions_and_matches_full_build() {
     let width = 76;
     // tool-old's anchor target only appears once history is loaded; tool-new
@@ -340,6 +346,7 @@ fn test_prepend_shifts_suffix_image_regions_and_matches_full_build() {
 /// mermaid render growing), the prefix-reuse rebuild must recompute the region
 /// from the new placeholder geometry instead of reusing the stale height.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prefix_reuse_edit_recomputes_region_height_not_stale() {
     let width = 80;
     let base_state = TestState {

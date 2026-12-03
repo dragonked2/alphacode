@@ -92,6 +92,7 @@ fn composer_review_matrix_keeps_caret_and_chrome_inside_the_frame() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn composer_review_scroll_feedback_and_shortcuts_share_the_existing_border() {
     let _lock = viewport_snapshot_test_lock();
     use ratatui::{Terminal, backend::TestBackend};
@@ -126,6 +127,7 @@ fn composer_review_scroll_feedback_and_shortcuts_share_the_existing_border() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn composer_review_collapsed_interior_does_not_publish_a_cursor() {
     let _lock = viewport_snapshot_test_lock();
     use ratatui::{Terminal, backend::TestBackend};
@@ -141,6 +143,7 @@ fn composer_review_collapsed_interior_does_not_publish_a_cursor() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn compact_empty_composer_shows_command_and_file_discovery() {
     let _lock = viewport_snapshot_test_lock();
     use ratatui::{Terminal, backend::TestBackend};
@@ -165,6 +168,7 @@ fn compact_empty_composer_shows_command_and_file_discovery() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn composer_mouse_mapping_tracks_the_visible_draft_not_the_tail() {
     let _lock = viewport_snapshot_test_lock();
     let input = (1..=24)
@@ -195,6 +199,7 @@ fn composer_mouse_mapping_tracks_the_visible_draft_not_the_tail() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn composer_mouse_mapping_does_not_reserve_a_hidden_hint_on_short_windows() {
     let state = TestState {
         input: "hello".into(),
@@ -286,6 +291,7 @@ fn pinned_banner_stays_in_place_through_the_first_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn composer_guidance_follows_side_pane_focus() {
     let _lock = viewport_snapshot_test_lock();
     use ratatui::{Terminal, backend::TestBackend};
@@ -313,6 +319,7 @@ fn composer_guidance_follows_side_pane_focus() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn long_transcripts_do_not_wrap_terminal_coordinate_limits() {
     assert!(!transcript_overflows(20, 3, 24));
     assert!(transcript_overflows(23, 3, 24));

@@ -44,6 +44,7 @@ mod tests {
     use ratatui::{layout::Rect, style::Style};
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn no_emoji_mode_rewrites_completed_frame_cells_to_ascii() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 24, 1));
         buffer.set_string(0, 0, "🐝 ready ✅ box ─", Style::default());

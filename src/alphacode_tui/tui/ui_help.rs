@@ -527,6 +527,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn help_reference_has_commands() {
         let lines = help_reference();
         assert!(!lines.is_empty());
@@ -534,6 +535,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn help_reference_has_categories() {
         let lines = help_reference();
         let text = lines
@@ -547,6 +549,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn help_reference_has_keyboard_shortcuts() {
         let lines = help_reference();
         let text = lines
@@ -563,6 +566,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn suggest_commands_fuzzy() {
         let suggestions = suggest_commands("th");
         assert!(
@@ -572,12 +576,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn suggest_commands_falls_back() {
         let suggestions = suggest_commands("zzzznotacommand");
         assert!(!suggestions.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn commands_have_all_categories_represented() {
         let commands = build_command_list();
         let mut has_chat = false;

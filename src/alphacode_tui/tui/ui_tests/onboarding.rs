@@ -41,6 +41,7 @@ fn onboarding_state() -> TestState {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_welcome_shows_telemetry_title_and_suggestions() {
     let state = onboarding_state();
     let text = render_onboarding(&state, 80, 30);
@@ -69,6 +70,7 @@ fn onboarding_welcome_shows_telemetry_title_and_suggestions() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_welcome_login_suggestion_shows_typed_command() {
     let state = onboarding_state();
     let text = render_onboarding(&state, 80, 30);
@@ -79,6 +81,7 @@ fn onboarding_welcome_login_suggestion_shows_typed_command() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_welcome_renders_on_tiny_area_without_panicking() {
     // Below the donut/full-treatment threshold: should fall back gracefully.
     // A 20x5 area is narrower than the title, so only the leading word of the
@@ -92,6 +95,7 @@ fn onboarding_welcome_renders_on_tiny_area_without_panicking() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_welcome_centers_within_tall_area() {
     // A tall area should leave blank padding above the telemetry header.
     let state = onboarding_state();

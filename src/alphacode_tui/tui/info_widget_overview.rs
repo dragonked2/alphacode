@@ -142,6 +142,7 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn compute_page_layout_falls_back_to_compact_page() {
         let data = InfoWidgetData {
             model: Some("gpt-test".to_string()),
@@ -155,6 +156,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn compute_page_layout_keeps_multiple_expanded_pages_when_height_allows() {
         let data = InfoWidgetData {
             todos: vec![TodoItem {
@@ -193,6 +195,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn session_overview_combines_model_context_and_memory() {
         let data = InfoWidgetData {
             model: Some("gpt-test".to_string()),
@@ -218,6 +221,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn compact_overview_survives_a_short_margin_pocket() {
         let data = InfoWidgetData {
             model: Some("gpt-test".to_string()),

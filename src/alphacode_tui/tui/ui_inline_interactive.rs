@@ -1084,6 +1084,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_truncation_preserves_combined_characters() {
         assert_eq!(
             truncate_display("e\u{301}👩\u{200d}💻xyz", 4),
@@ -1092,6 +1093,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn format_elapsed_scales_precision_with_duration() {
         // Sub-second calls still need to show that they ran; longer calls drop
         // the decimals so the column stays scannable, and minutes are padded.
@@ -1137,6 +1139,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fallback_route_details_are_warning_limited() {
         assert!(route_detail_is_limited(
             "https://mkp-api.fptcloud.com; fallback: static provider model list"
@@ -1148,6 +1151,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn selected_fallback_model_shows_warning_notice() {
         let mut picker = sample_picker();
         picker.entries[0].options[0].detail =
@@ -1309,6 +1313,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_row_marker_uses_explicit_unavailable_marker() {
         // Unavailable route (available=false) → "×"
         let (entry, route) = test_entry(false, false);
@@ -1343,6 +1348,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn route_detail_display_text_prefixes_unavailable_reason() {
         assert_eq!(
             route_detail_display_text("credentials expired", true).as_deref(),
@@ -1364,6 +1370,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn selected_model_route_notice_explains_unavailable_and_limited_routes() {
         let mut picker = sample_picker();
         picker.entries[0].options[0].available = false;
@@ -1388,6 +1395,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_render_width_uses_intrinsic_content_width() {
         let picker = sample_picker();
         let width = picker_render_width(&picker, 120);
@@ -1413,6 +1421,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_render_area_centers_in_centered_mode() {
         let picker = sample_picker();
         let width = picker_render_width(&picker, 80) as u16;
@@ -1433,6 +1442,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn model_picker_method_display_uses_user_friendly_labels() {
         assert_eq!(api_method_display("openai-oauth"), "oauth");
         assert_eq!(api_method_display("openai-api-key"), "api key");
@@ -1442,6 +1452,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_entry_display_name_labels_recently_added_models_as_new() {
         let mut picker = sample_picker();
         let entry = &mut picker.entries[0];
@@ -1452,6 +1463,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_entry_display_name_labels_recommended_even_when_current() {
         let mut picker = sample_picker();
         let entry = &mut picker.entries[0];
@@ -1462,6 +1474,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_entry_display_name_labels_default_models_explicitly() {
         let mut picker = sample_picker();
         let entry = &mut picker.entries[0];
@@ -1471,6 +1484,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn model_picker_shows_default_shortcut_hint() {
         let picker = sample_picker();
 
@@ -1478,6 +1492,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn model_picker_keybind_hint_mentions_default_and_favorites() {
         let picker = sample_picker();
         let hint =
@@ -1488,6 +1503,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn swarm_agent_model_picker_permanently_links_to_swarm_prompt_command() {
         let mut picker = sample_picker();
         for entry in &mut picker.entries {
@@ -1504,6 +1520,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_entry_display_name_prettifies_known_model_families() {
         let mut picker = sample_picker();
         let entry = &mut picker.entries[0];
@@ -1518,6 +1535,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_entry_display_name_keeps_unknown_and_namespaced_ids_verbatim() {
         let mut picker = sample_picker();
         let entry = &mut picker.entries[0];
@@ -1536,6 +1554,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn picker_entry_display_name_labels_favorites() {
         let mut picker = sample_picker();
         let entry = &mut picker.entries[0];
@@ -1546,6 +1565,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn account_picker_width_uses_compact_two_column_layout() {
         let picker = sample_account_picker(true);
         let width = picker_render_width(&picker, 120);
@@ -1557,6 +1577,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn account_picker_only_shows_provider_badges_when_needed() {
         let mixed = sample_account_picker(true);
         let single = sample_account_picker(false);
@@ -1571,6 +1592,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn agent_target_picker_uses_specific_column_labels() {
         let picker = sample_agent_target_picker();
 

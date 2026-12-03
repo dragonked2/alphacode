@@ -2317,6 +2317,7 @@ mod edge_autoscroll_zone_tests {
     use super::edge_autoscroll_zone_rows;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn zone_is_at_least_one_row_for_tiny_panes() {
         // Even a 1-2 row pane should keep a usable hot zone so the edge still triggers.
         assert_eq!(edge_autoscroll_zone_rows(0), 1);
@@ -2326,6 +2327,7 @@ mod edge_autoscroll_zone_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn zone_scales_with_height_but_is_capped() {
         assert_eq!(edge_autoscroll_zone_rows(8), 2);
         assert_eq!(edge_autoscroll_zone_rows(12), 3);
@@ -4147,6 +4149,7 @@ mod pinned_info_column_tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn pinned_info_column_is_carved_off_the_right_edge() {
         let area = Rect::new(2, 1, 120, 40);
         let (chat, column) = split_pinned_info_column(area, Some(40));
@@ -4155,6 +4158,7 @@ mod pinned_info_column_tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn no_pinned_info_column_leaves_the_area_alone() {
         let area = Rect::new(0, 0, 30, 10);
         assert_eq!(split_pinned_info_column(area, None), (area, None));

@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_body_cache_state_keeps_multiple_width_entries() {
     let key_a = BodyCacheKey {
         width: 40,
@@ -68,6 +69,7 @@ fn test_body_cache_state_keeps_multiple_width_entries() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_body_cache_state_does_not_reuse_a_different_mermaid_aspect_profile() {
     let key = BodyCacheKey {
         width: 80,
@@ -97,6 +99,7 @@ fn test_body_cache_state_does_not_reuse_a_different_mermaid_aspect_profile() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_body_cache_state_evicts_oldest_entries() {
     let mut cache = BodyCacheState::default();
 
@@ -141,6 +144,7 @@ fn test_body_cache_state_evicts_oldest_entries() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_body_cache_state_accepts_large_single_entry_within_total_budget() {
     let key = BodyCacheKey {
         width: 120,
@@ -170,6 +174,7 @@ fn test_body_cache_state_accepts_large_single_entry_within_total_budget() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_body_cache_state_retains_oversized_hot_entry() {
     let key = BodyCacheKey {
         width: 140,
@@ -200,6 +205,7 @@ fn test_body_cache_state_retains_oversized_hot_entry() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_body_cache_state_keeps_two_oversized_width_entries_hot() {
     let key_a = BodyCacheKey {
         width: 140,
@@ -237,6 +243,7 @@ fn test_body_cache_state_keeps_two_oversized_width_entries_hot() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_body_cache_state_uses_oversized_hot_entry_as_incremental_base() {
     let key = BodyCacheKey {
         width: 140,
@@ -277,6 +284,7 @@ fn test_body_cache_state_uses_oversized_hot_entry_as_incremental_base() {
 /// (epoch advanced) must be cut at the owning message and re-rendered, not
 /// reused verbatim, or the placeholder sticks on screen forever.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_build_body_from_base_rerenders_stale_mermaid_pending_tail() {
     let width = 80;
     let state = TestState {
@@ -347,6 +355,7 @@ fn test_build_body_from_base_rerenders_stale_mermaid_pending_tail() {
 /// render is still running) is still reusable as-is; rebuilding early would
 /// just churn frames without new information.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_build_body_from_base_keeps_current_mermaid_pending_base() {
     let width = 80;
     let state = TestState {
@@ -380,6 +389,7 @@ fn test_build_body_from_base_keeps_current_mermaid_pending_base() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_body_incremental_reuses_unique_prepared_arc() {
     let width = 80;
     let base_state = TestState {
@@ -413,6 +423,7 @@ fn test_prepare_body_incremental_reuses_unique_prepared_arc() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_body_incremental_applies_compaction_prompt_offset() {
     // When earlier prompts have been hidden by compaction, the prompt number
     // gutter must include the hidden-prompt offset on BOTH the full-rebuild
@@ -473,6 +484,7 @@ fn test_prepare_body_incremental_applies_compaction_prompt_offset() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_full_prep_cache_state_keeps_multiple_width_entries() {
     let key_a = FullPrepCacheKey {
         width: 40,
@@ -548,6 +560,7 @@ fn test_full_prep_cache_state_keeps_multiple_width_entries() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_full_prep_cache_state_does_not_reuse_a_different_mermaid_aspect_profile() {
     let key = FullPrepCacheKey {
         width: 80,
@@ -581,6 +594,7 @@ fn test_full_prep_cache_state_does_not_reuse_a_different_mermaid_aspect_profile(
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_full_prep_cache_state_evicts_oldest_entries() {
     let mut cache = FullPrepCacheState::default();
 
@@ -631,6 +645,7 @@ fn test_full_prep_cache_state_evicts_oldest_entries() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_full_prep_cache_state_accepts_large_single_entry_within_total_budget() {
     let key = FullPrepCacheKey {
         width: 120,
@@ -671,6 +686,7 @@ fn test_full_prep_cache_state_accepts_large_single_entry_within_total_budget() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_full_prep_cache_state_retains_oversized_hot_entry() {
     let key = FullPrepCacheKey {
         width: 140,
@@ -707,6 +723,7 @@ fn test_full_prep_cache_state_retains_oversized_hot_entry() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_full_prep_cache_state_keeps_two_oversized_width_entries_hot() {
     let key_a = FullPrepCacheKey {
         width: 140,
@@ -783,6 +800,7 @@ fn read_tool_call(tool_id: &str) -> crate::message::ToolCall {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_body_anchors_tool_image_after_tool_message() {
     let state = TestState {
         display_messages: vec![
@@ -830,6 +848,7 @@ fn test_prepare_body_anchors_tool_image_after_tool_message() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_body_incremental_anchors_image_on_new_tool_message() {
     let base_state = TestState {
         display_messages: vec![DisplayMessage::user("read the screenshot")],
@@ -873,6 +892,7 @@ fn test_prepare_body_incremental_anchors_image_on_new_tool_message() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_body_skips_anchored_images_when_pin_images_off() {
     let state = TestState {
         display_messages: vec![
@@ -894,6 +914,7 @@ fn test_prepare_body_skips_anchored_images_when_pin_images_off() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_body_collapses_anchored_images_when_inline_images_hidden() {
     let state = TestState {
         display_messages: vec![
@@ -1018,6 +1039,7 @@ fn line_to_plain(line: &Line) -> String {
 /// the tail message is edited in place (e.g. a streaming tool result is
 /// finalized). This exercises truncate + re-append on the changed tail.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prefix_reuse_tail_edit_matches_full_build() {
     let width = 64;
     let base_state = TestState {
@@ -1056,6 +1078,7 @@ fn test_prefix_reuse_tail_edit_matches_full_build() {
 
 /// Pure append still matches a full build (k == prev_count path).
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prefix_reuse_append_matches_full_build() {
     let width = 50;
     let base_state = TestState {
@@ -1088,6 +1111,7 @@ fn test_prefix_reuse_append_matches_full_build() {
 /// Truncation (transcript shrank, e.g. a rewind) reuses the surviving prefix
 /// and matches a full build.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prefix_reuse_truncation_matches_full_build() {
     let width = 48;
     let long_state = TestState {

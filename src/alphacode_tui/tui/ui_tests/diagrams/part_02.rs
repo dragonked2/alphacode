@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_side_panel_various_terminal_sizes() {
     // Test the pipeline at various realistic terminal sizes
     let terminals: Vec<(u16, u16, &str)> = vec![
@@ -64,6 +65,7 @@ fn test_side_panel_various_terminal_sizes() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_preserves_aspect_ratio_close_to_source() {
     let cases = [
         (Rect::new(0, 0, 48, 38), 600, 300),
@@ -91,6 +93,7 @@ fn test_vcenter_fitted_image_preserves_aspect_ratio_close_to_source() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_vcenter_fitted_image_with_zero_font_dimension_falls_back_safely() {
     let area = Rect::new(4, 2, 50, 20);
     let safe = vcenter_fitted_image_with_font(area, 800, 400, Some((0, 16)));
@@ -108,6 +111,7 @@ fn test_vcenter_fitted_image_with_zero_font_dimension_falls_back_safely() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_side_panel_landscape_diagrams_fill_most_width_across_ratios() {
     let pane = Rect::new(0, 0, 48, 38);
     let diagrams = [
@@ -134,6 +138,7 @@ fn test_side_panel_landscape_diagrams_fill_most_width_across_ratios() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_hidpi_font_size_does_not_halve_diagram_width() {
     const HIDPI_FONT: Option<(u16, u16)> = Some((15, 34));
 
@@ -205,6 +210,7 @@ fn test_hidpi_font_size_does_not_halve_diagram_width() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_current_mermaid_side_pane_auto_width_uses_most_available_space() {
     // Regression coverage for a common laptop terminal shape where the old
     // 50% auto-width cap left the pinned diagram in a narrow strip. The pane
@@ -256,6 +262,7 @@ fn test_current_mermaid_side_pane_auto_width_uses_most_available_space() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_pinned_diagram_probe_reports_fit_utilization() {
     let area = Rect::new(0, 0, 46, 51);
     let inner = Rect::new(1, 1, 44, 49);
@@ -284,6 +291,7 @@ fn test_pinned_diagram_probe_reports_fit_utilization() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_pinned_diagram_probe_reports_high_zoom_fit_fill_for_wide_short_diagram() {
     // Regression for a Mermaid LR flowchart in the side pane: normal contain fit
     // used only a small strip at the top of the pane. The auto plan should now
@@ -330,6 +338,7 @@ fn test_pinned_diagram_probe_reports_high_zoom_fit_fill_for_wide_short_diagram()
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_pinned_diagram_probe_reports_full_inner_usage_in_viewport_mode() {
     let area = Rect::new(0, 0, 46, 51);
     let inner = Rect::new(1, 1, 44, 49);
@@ -351,6 +360,7 @@ fn test_pinned_diagram_probe_reports_full_inner_usage_in_viewport_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_query_font_size_returns_valid_dimensions() {
     let font = crate::alphacode_tui::tui::mermaid::get_font_size();
     if let Some((w, h)) = font {

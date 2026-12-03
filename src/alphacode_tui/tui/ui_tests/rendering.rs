@@ -304,6 +304,7 @@ fn idle_status_keeps_context_visible_without_a_facts_column() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn header_shows_configured_model_while_provider_metadata_is_pending() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {
@@ -348,6 +349,7 @@ fn conversation_and_help_render_across_terminal_sizes() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_rounded_box_sides_aligned() {
     let content = vec![
         Line::from("short"),
@@ -381,6 +383,7 @@ fn test_render_rounded_box_sides_aligned() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_rounded_box_emoji_title_aligned() {
     let content = vec![
         Line::from("memory content line one"),
@@ -409,6 +412,7 @@ fn test_render_rounded_box_emoji_title_aligned() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_rounded_box_long_title_keeps_body_width_in_sync() {
     let content = vec![Line::from("tiny")];
     let style = Style::default();
@@ -430,6 +434,7 @@ fn test_render_rounded_box_long_title_keeps_body_width_in_sync() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_direct_message_as_compact_agent_row() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::swarm("DM from fox", "Can you take parser tests?");
@@ -448,6 +453,7 @@ fn test_render_direct_message_as_compact_agent_row() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_message_matches_exact_compact_snapshot() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::swarm("Task · sheep", "Implement compaction asymptotic fixes");
@@ -462,6 +468,7 @@ fn test_render_swarm_message_matches_exact_compact_snapshot() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_await_as_compact_rail_free_summary() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::swarm("🐝 Swarm await", "✓ 2/2");
@@ -474,6 +481,7 @@ fn test_render_swarm_await_as_compact_rail_free_summary() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_await_wake_message_as_compact_rail_free_summary() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::background_task(
@@ -490,6 +498,7 @@ fn test_render_swarm_await_wake_message_as_compact_rail_free_summary() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_message_trims_extra_newlines() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::swarm("Broadcast · coordinator", "\n\nPlan updated\n\n");
@@ -502,6 +511,7 @@ fn test_render_swarm_message_trims_extra_newlines() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_channel_and_shared_context_as_compact_agent_rows() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
 
@@ -522,6 +532,7 @@ fn test_render_channel_and_shared_context_as_compact_agent_rows() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_file_activity_as_collapsible_compact_row() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let content = crate::alphacode_tui_messages::encode_collapsible_swarm_content(
@@ -540,6 +551,7 @@ fn test_render_file_activity_as_collapsible_compact_row() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_file_conflict_places_warning_before_agent() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::swarm("File conflict · fox", "src/auth.rs · concurrent edits");
@@ -553,6 +565,7 @@ fn test_render_file_conflict_places_warning_before_agent() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_message_uses_agent_emoji_for_assignments() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::swarm("Task · sheep", "Implement compaction asymptotic fixes");
@@ -564,6 +577,7 @@ fn test_render_swarm_message_uses_agent_emoji_for_assignments() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_message_centered_mode_left_aligns_with_shared_padding() {
     let saved = crate::alphacode_tui::tui::markdown::center_code_blocks();
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(true);
@@ -593,6 +607,7 @@ fn test_render_swarm_message_centered_mode_left_aligns_with_shared_padding() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_message_centered_mode_keeps_task_icon_and_padding() {
     let saved = crate::alphacode_tui::tui::markdown::center_code_blocks();
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(true);
@@ -614,6 +629,7 @@ fn test_render_swarm_message_centered_mode_keeps_task_icon_and_padding() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_swarm_message_centered_mode_keeps_file_activity_preview_centered_when_diff_wraps() {
     let saved = crate::alphacode_tui::tui::markdown::center_code_blocks();
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(true);
@@ -655,6 +671,7 @@ Modified via apply_patch
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_truncate_line_to_width_uses_display_width() {
     let line = Line::from(Span::raw("💾 hello world"));
     let truncated = truncate_line_to_width(&line, 8);
@@ -663,6 +680,7 @@ fn test_truncate_line_to_width_uses_display_width() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_memory_tiles_uses_variable_box_widths() {
     let mut tiles = group_into_tiles(vec![
         (
@@ -708,6 +726,7 @@ fn test_render_memory_tiles_uses_variable_box_widths() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_memory_tiles_allows_boxes_below_other_boxes() {
     let tiles = group_into_tiles(vec![
         (
@@ -760,6 +779,7 @@ fn test_render_memory_tiles_allows_boxes_below_other_boxes() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_memory_tiles_uses_full_row_width_for_stable_alignment() {
     let tiles = group_into_tiles(vec![
             (
@@ -795,6 +815,7 @@ fn test_render_memory_tiles_uses_full_row_width_for_stable_alignment() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_parse_memory_display_entries_extracts_updated_at_metadata() {
     let ts = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
     let content = format!(

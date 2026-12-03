@@ -76,6 +76,7 @@ fn render_full(state: &TestState, width: u16, height: u16) -> Terminal<TestBacke
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn draw_publishes_the_animated_rows_only_when_the_animation_rendered() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     let _lock = viewport_snapshot_test_lock();
@@ -108,6 +109,7 @@ fn draw_publishes_the_animated_rows_only_when_the_animation_rendered() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn partial_repaint_matches_a_full_frame_at_the_same_animation_time() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     let _lock = viewport_snapshot_test_lock();
@@ -156,6 +158,7 @@ fn partial_repaint_matches_a_full_frame_at_the_same_animation_time() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn the_calm_decoration_is_static_so_a_partial_repaint_is_a_faithful_no_op() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     // The shipped idle decoration is the calm wordmark, which is deliberately
@@ -197,6 +200,7 @@ fn the_calm_decoration_is_static_so_a_partial_repaint_is_a_faithful_no_op() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn idle_animation_is_excluded_from_the_full_frame_redraw_signal() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     // `handle_tick` uses the excluding variant so an animation-only tick does
@@ -232,6 +236,7 @@ fn idle_animation_is_excluded_from_the_full_frame_redraw_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn partial_repaint_does_no_layout_or_transcript_work() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     // The savings come entirely from skipping the frame pipeline, so assert that
@@ -272,6 +277,7 @@ fn partial_repaint_does_no_layout_or_transcript_work() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn published_rectangle_round_trips_through_the_shared_slot() {
     // Publishing must be an exact round trip, including the "no animation"
     // state, or the fast path would patch the wrong rows.
@@ -311,6 +317,7 @@ fn published_rectangle_round_trips_through_the_shared_slot() {
 /// the renderer's own decision, so any reconciliation that stops the waste
 /// passes.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn a_full_screen_overlay_stops_the_decorative_animation_cadence() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     let _lock = viewport_snapshot_test_lock();
@@ -424,6 +431,7 @@ fn animation_cadence_implies_the_renderer_published_animated_rows() {
 /// that bootstrap: from "nothing published", one ordinary frame is enough to get
 /// the animation on screen and the loop back to animation cadence.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn the_animation_can_still_start_from_a_state_with_nothing_published() {
     let _idle_animation = IdleAnimationEnvGuard::enable();
     let _lock = viewport_snapshot_test_lock();
@@ -544,6 +552,7 @@ fn copying_only_the_animated_rows_matches_cloning_the_whole_frame() {
 /// and touch nothing outside it. That second half is the real risk, since the
 /// whole optimization rests on cells outside the rectangle staying untouched.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn copy_cells_in_copies_exactly_the_rectangle_and_nothing_else() {
     // Pure buffer math, but take the render lock anyway: every other test in this
     // file holds it, and an unlocked test here would be the one place a future

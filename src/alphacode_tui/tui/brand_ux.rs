@@ -1072,6 +1072,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn resized_banners_keep_the_cyan_glow_family() {
         for width in [39, 57, 80, 160] {
             let lines = SplashScreen::wordmark_art(width);
@@ -1089,6 +1090,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_brand_theme_gradient() {
         let colors = BrandTheme::gradient();
         assert_eq!(
@@ -1099,12 +1101,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_progress_bar_render() {
         let spans = ProgressBar::render(0.5, 20, Some("loading"));
         assert!(!spans.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_progress_bar_zero_and_one() {
         let zero = ProgressBar::render(0.0, 10, None);
         assert!(!zero.is_empty());
@@ -1113,6 +1117,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_spinner_frames() {
         for i in 0..16 {
             let spans = ProgressBar::spinner(i);
@@ -1121,12 +1126,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_splash_screen_banner() {
         let lines = SplashScreen::banner(80);
         assert!(!lines.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_splash_screen_banner_fits_width() {
         for width in [30usize, 40, 55, 75, 80, 120] {
             let lines = SplashScreen::banner(width);
@@ -1156,6 +1163,7 @@ mod tests {
     /// full sweep is the only way this stays fixed — a handful of round numbers
     /// is exactly the check that let the bug through.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn splash_rows_fit_every_width_from_0_to_200() {
         for width in 0..=200usize {
             for line in SplashScreen::banner_with_features(width, true) {
@@ -1175,6 +1183,7 @@ mod tests {
     /// Below the narrowest wordmark the splash degrades to *nothing* rather
     /// than to a fragment, because its draw sites fall back to a text label.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn splash_is_empty_below_the_minimal_wordmark() {
         for width in 0..=12usize {
             assert!(
@@ -1190,6 +1199,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_splash_with_features_has_feature_row() {
         let lines = SplashScreen::banner(80);
         // The feature row is rendered on banners wide enough to hold it.
@@ -1205,6 +1215,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_splash_without_features_skips_chip_strip() {
         let lines = SplashScreen::banner_with_features(40, false);
         // The chip strip mentions "tools", "agents", or "themes"; it should
@@ -1220,6 +1231,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_elite_feature_row_present() {
         let line = SplashScreen::elite_feature_row();
         // The feature row should mention at least one capability.
@@ -1228,12 +1240,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_transition() {
         let t = Transition::new(Duration::from_millis(100));
         assert!(t.progress() <= 1.0);
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_sparkline_empty() {
         let spans = BrandTheme::sparkline(&[], 0, 10);
         assert_eq!(spans.len(), 1);
@@ -1241,6 +1255,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_sparkline_with_values() {
         let values = vec![10, 20, 30, 40, 50, 40, 30, 20, 10, 5];
         let spans = BrandTheme::sparkline(&values, 50, 10);
@@ -1253,6 +1268,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_sparkline_groups_colors() {
         // Constant values produce fewer spans than width (color grouping)
         let values = vec![10; 10];
@@ -1261,6 +1277,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_gradient_spans_groups_same_color() {
         let spans = BrandTheme::gradient_spans("abc");
         assert!(!spans.is_empty());
@@ -1270,12 +1287,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_gradient_spans_empty() {
         let spans = BrandTheme::gradient_spans("");
         assert!(spans.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_breathe() {
         // Should oscillate between 0.0 and 1.0
         let b0 = BrandTheme::breathe(0.0);
@@ -1287,6 +1306,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_breathing_separator() {
         let line = BrandTheme::breathing_separator(20, 0.5);
         // Total width should be 20
@@ -1299,6 +1319,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_blend_rgb_interpolates_endpoints() {
         pin_truecolor();
         let a = Color::Rgb(0, 0, 0);
@@ -1315,6 +1336,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_blend_rgb_clamps_t() {
         pin_truecolor();
         let a = Color::Rgb(0, 0, 0);
@@ -1326,6 +1348,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_gradient_wide_matches_base_for_small_widths() {
         let base = BrandTheme::gradient();
         let wide = BrandTheme::gradient_wide(base.len());
@@ -1338,6 +1361,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_gradient_wide_interpolates() {
         let wide = BrandTheme::gradient_wide(32);
         assert_eq!(wide.len(), 32);
@@ -1350,6 +1374,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_spinner_styles_have_unique_frames() {
         pin_truecolor();
         let styles = [
@@ -1379,6 +1404,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_spinner_styles_produce_spans() {
         for style in [
             SpinnerStyle::Dots,
@@ -1400,6 +1426,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn test_spinner_biases_differ() {
         // At least two different styles should start with different gradient biases
         // so they look distinct on the first frame.

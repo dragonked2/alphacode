@@ -660,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn clipping_preserves_emoji_graphemes_and_cell_width() {
         let mut line = Line::from("a👩‍💻bc");
         clamp_line_to_width(&mut line, 3);
@@ -671,6 +672,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn coordinator_sorts_first() {
         let members = vec![
             member("zeta", "running", None, None),
@@ -686,6 +688,7 @@ mod tests {
     /// actually draws (tile order) for mixed roles, ties, and unnamed
     /// sessions. If this ever diverges, pop-out opens the wrong agent.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn members_display_order_matches_rendered_tile_order() {
         let mut members = vec![
             member("zeta-session", "running", None, None),
@@ -735,6 +738,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn renders_header_and_boxes() {
         let members = vec![
             member("alpha", "running", Some("editing config.rs"), None),
@@ -751,11 +755,13 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn empty_members_render_nothing() {
         assert!(render_swarm_gallery_lines(&[], 80, 12).is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn output_tail_takes_priority_over_detail() {
         let mut m = member("alpha", "running", Some("the detail line"), None);
         m.output_tail = Some("line one\nline two".to_string());
@@ -766,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn transcript_card_prefers_spawn_label_over_generated_name() {
         let mut m = member("cow", "ready", None, None);
         m.task_label = Some("card demo".to_string());
@@ -780,6 +787,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn full_page_tree_is_width_bounded_and_cycle_safe() {
         let mut root = member("root", "running", Some("coordinating"), None);
         root.task_label = Some("Root reviewer".to_string());

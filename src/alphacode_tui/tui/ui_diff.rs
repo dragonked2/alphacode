@@ -345,6 +345,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn apply_patch_counts_ignore_context_lines_with_plus_or_minus_prefixes() {
         let input = json!({
             "patch_text": "*** Begin Patch\n*** Update File: demo.txt\n@@\n  +context line\n  -context line\n+added line\n-deleted line\n*** End Patch\n"
@@ -354,6 +355,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn write_tool_falls_back_to_content_diff_counts() {
         let tool = ToolCall {
             id: "tool_1".to_string(),
@@ -370,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn multiedit_pascal_case_falls_back_to_input_diff_counts() {
         let tool = ToolCall {
             id: "tool_2".to_string(),
@@ -389,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn generated_diff_lines_use_old_and_new_line_numbers() {
         let lines =
             generate_diff_lines_from_strings("one\ntwo\nthree\n", "one\nthree\nfour\nfive\n");

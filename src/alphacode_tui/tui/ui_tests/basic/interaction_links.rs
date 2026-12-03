@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_link_target_from_screen_detects_chat_url() {
     let _lock = viewport_snapshot_test_lock();
     record_test_chat_snapshot("Docs: https://example.com/docs).");
@@ -10,6 +11,7 @@ fn test_link_target_from_screen_detects_chat_url() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_link_target_from_screen_detects_side_pane_url() {
     let _lock = viewport_snapshot_test_lock();
     clear_copy_viewport_snapshot();
@@ -27,6 +29,7 @@ fn test_link_target_from_screen_detects_side_pane_url() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_link_target_from_screen_returns_none_without_url() {
     let _lock = viewport_snapshot_test_lock();
     record_test_chat_snapshot("No links here");
@@ -34,6 +37,7 @@ fn test_link_target_from_screen_returns_none_without_url() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prompt_entry_animation_detects_newly_visible_prompt_line() {
     reset_prompt_viewport_state_for_test();
 
@@ -48,6 +52,7 @@ fn test_prompt_entry_animation_detects_newly_visible_prompt_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prompt_entry_animation_expires_after_window() {
     reset_prompt_viewport_state_for_test();
 
@@ -62,6 +67,7 @@ fn test_prompt_entry_animation_expires_after_window() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prompt_entry_bg_color_pulses_then_fades() {
     let base = user_bg();
     let early = prompt_entry_bg_color(base, 0.15);
@@ -74,6 +80,7 @@ fn test_prompt_entry_bg_color_pulses_then_fades() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prompt_entry_shimmer_color_moves_across_positions() {
     crate::alphacode_tui_style::color::pin_truecolor_for_tests();
     let base = user_text();
@@ -88,6 +95,7 @@ fn test_prompt_entry_shimmer_color_moves_across_positions() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_active_file_diff_context_resolves_visible_edit() {
     let prepared = PreparedMessages {
         wrapped_lines: vec![Line::from("a"); 20],

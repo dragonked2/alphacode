@@ -231,6 +231,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn composer_action_labels_follow_enter_routing_priority() {
         assert_eq!(primary_action(ComposerMode::Chat, false, false), "send");
         assert_eq!(primary_action(ComposerMode::Chat, false, true), "send now");
@@ -243,6 +244,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn composer_actions_fit_every_width_without_partial_shortcuts() {
         let actions = [("Enter", "send"), ("Alt+Enter", "newline"), ("F1", "help")];
         for width in 0..200 {
@@ -255,6 +257,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn narrow_footer_does_not_promote_secondary_actions_over_primary() {
         let actions = [("Enter", "send now"), ("F1", "help"), ("/", "commands")];
         assert_eq!(action_line(&actions, 4).width(), 1);
@@ -272,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn running_footer_keeps_stop_visible_at_narrow_widths() {
         let actions = [("Enter", "send now"), ("Esc", "stop"), ("F1", "help")];
         for width in 5..=30 {

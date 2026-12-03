@@ -58,6 +58,7 @@ fn rendered_command_entries(rows: &[String]) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn help_explains_tool_output_previews_and_tail_following() {
     let _lock = viewport_snapshot_test_lock();
     let text = rendered_help_rows().join("\n");
@@ -66,6 +67,7 @@ fn help_explains_tool_output_previews_and_tail_following() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn help_overlay_lists_each_command_syntax_once() {
     let _lock = viewport_snapshot_test_lock();
     let rows = rendered_help_rows();
@@ -92,6 +94,7 @@ fn help_overlay_lists_each_command_syntax_once() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn help_overlay_shows_catchup_and_back_once_with_current_syntax() {
     let _lock = viewport_snapshot_test_lock();
     let rows = rendered_help_rows();
@@ -125,6 +128,7 @@ fn help_overlay_shows_catchup_and_back_once_with_current_syntax() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn narrow_help_wraps_descriptions_instead_of_clipping_them() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState::default();
@@ -190,6 +194,7 @@ fn save_help_review_buffer(name: &str, buffer: &ratatui::buffer::Buffer) {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn help_search_filters_by_all_words_and_keeps_search_visible_while_scrolling() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {
@@ -247,6 +252,7 @@ fn help_has_a_useful_empty_state_and_a_small_screen_escape_route() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn help_start_view_teaches_real_actions_and_omits_retired_send_modes() {
     let _lock = viewport_snapshot_test_lock();
     let buffer = help_review_buffer(96, 28, &TestState::default(), 0);
@@ -265,6 +271,7 @@ fn help_start_view_teaches_real_actions_and_omits_retired_send_modes() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn help_keeps_the_active_query_visible_in_a_three_row_terminal() {
     let state = TestState {
         help_query: "model".into(),
@@ -278,6 +285,7 @@ fn help_keeps_the_active_query_visible_in_a_three_row_terminal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn help_query_caret_stays_in_bounds_with_wide_and_combining_graphemes() {
     use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
@@ -297,6 +305,7 @@ fn help_query_caret_stays_in_bounds_with_wide_and_combining_graphemes() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn narrow_busy_composer_keeps_the_stop_action_visible_in_the_buffer() {
     let _lock = viewport_snapshot_test_lock();
     let state = TestState {

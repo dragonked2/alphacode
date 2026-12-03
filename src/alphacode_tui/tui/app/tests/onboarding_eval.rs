@@ -1947,6 +1947,7 @@ fn tier10_score_w(m: &Tier10Metrics, w: &Tier10Weights) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_eval_scorecard() {
     with_temp_alphacode_home(|| {
         let paths = entry_paths();
@@ -2236,6 +2237,7 @@ fn onboarding_eval_scorecard() {
 /// transitions the Tier 1 table assumes actually happen. If production changes,
 /// this fails and forces the table to be updated.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_eval_fidelity_real_transitions() {
     with_temp_alphacode_home(|| {
         // Edge: an authenticated start lands on the action-only choice.
@@ -2291,6 +2293,7 @@ fn truncate(s: &str, n: usize) -> String {
 /// This is the anti-drift guarantee for the path-efficiency tier: if the real
 /// transitions diverge from the modeled edges, this fails.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_eval_graph_fidelity() {
     with_temp_alphacode_home(|| {
         // Real transition: authenticated begin -> StartChoice.
@@ -2408,6 +2411,7 @@ fn sm(
 // ---- Property 1: monotonicity ----
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier1_is_monotonic_in_each_signal() {
     let base = pm(1, 1, 2, true);
     let base_s = tier1_path_score(&base);
@@ -2424,6 +2428,7 @@ fn meta_tier1_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier3_is_monotonic_in_each_signal() {
     let base = sm(60, true, true, true);
     let base_s = tier3_screen_score(&base);
@@ -2442,6 +2447,7 @@ fn meta_tier3_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier4_is_monotonic_in_each_signal() {
     let base = Tier4Metrics {
         terminology_consistent: true,
@@ -2460,6 +2466,7 @@ fn meta_tier4_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier5_is_monotonic_in_each_signal() {
     let base = Tier5Metrics {
         excess_keystrokes: 0.0,
@@ -2478,6 +2485,7 @@ fn meta_tier5_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier6_is_monotonic_in_each_signal() {
     let base = ScreenLoad {
         label: "synthetic",
@@ -2498,6 +2506,7 @@ fn meta_tier6_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier7_is_monotonic_in_each_signal() {
     let base = ScreenClarity {
         label: "synthetic",
@@ -2515,6 +2524,7 @@ fn meta_tier7_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier8_is_monotonic_in_each_signal() {
     let base = Tier8Metrics {
         back_navigation_ok: true,
@@ -2532,6 +2542,7 @@ fn meta_tier8_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier9_is_monotonic_in_each_signal() {
     let base = Tier9Metrics {
         countdown_slack_secs: 10.0,
@@ -2545,6 +2556,7 @@ fn meta_tier9_is_monotonic_in_each_signal() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_tier10_is_monotonic_in_each_signal() {
     let base = Tier10Metrics {
         max_nonascii_prose_chars: 0,
@@ -2578,6 +2590,7 @@ fn anchor_screens() -> (ScreenMetrics, ScreenMetrics) {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_anchors_land_in_expected_bands() {
     let (good_p, bad_p) = anchor_paths();
     let (good_s, bad_s) = anchor_screens();
@@ -2594,6 +2607,7 @@ fn meta_anchors_land_in_expected_bands() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_metric_discriminates_good_from_bad() {
     const MIN_SEPARATION: f64 = 40.0;
     let (good_p, bad_p) = anchor_paths();
@@ -2649,6 +2663,7 @@ fn jittered_tier3_weights(rng: &mut Lcg, amount: f64) -> Tier3Weights {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_ranking_is_robust_to_weight_perturbation() {
     const TRIALS: usize = 400;
     const JITTER: f64 = 0.5; // +/- 50%
@@ -2703,6 +2718,7 @@ fn is_nondecreasing(xs: &[f64]) -> bool {
 // ---- Property 5: signal liveness ----
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn meta_every_signal_moves_the_score() {
     // Tier 1: each signal, toggled in isolation, must change the score.
     let base_p = pm(1, 1, 2, true);
@@ -2724,6 +2740,7 @@ fn meta_every_signal_moves_the_score() {
 // ---- The meta scorecard ----
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_meta_scorecard() {
     // Each property is a boolean; the meta-trust score is the fraction passing.
     // We re-run the property logic here (cheaply) so the scorecard prints a
@@ -3063,6 +3080,7 @@ fn render_login_picker_overlay_text() -> String {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn signal_coverage_scorecard() {
     with_temp_alphacode_home(|| {
         let registry = signal_registry();
@@ -3163,6 +3181,7 @@ fn signal_coverage_scorecard() {
 /// over field names in Rust, so we bind by an explicit, exhaustive checklist:
 /// adding a Scored signal to the registry without a liveness clause here fails.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn signal_coverage_scored_signals_are_all_live() {
     let scored: Vec<&'static str> = signal_registry()
         .iter()

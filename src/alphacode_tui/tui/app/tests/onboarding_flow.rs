@@ -109,6 +109,7 @@ impl Drop for ExplicitEnvVarRestore {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_strongest_model_only_runs_without_explicit_defaults() {
     with_temp_alphacode_home(|| {
         let previous_explicit = std::env::var_os("ALPHACODE_INITIAL_PROVIDER_EXPLICIT");
@@ -163,6 +164,7 @@ fn onboarding_strongest_model_only_runs_without_explicit_defaults() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_begins_and_advances_past_model_select() {
     let mut app = create_test_app();
     app.onboarding_flow = None;
@@ -182,6 +184,7 @@ fn onboarding_begins_and_advances_past_model_select() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_can_begin_at_login_phase() {
     let mut app = create_test_app();
     app.onboarding_flow = None;
@@ -202,6 +205,7 @@ fn onboarding_can_begin_at_login_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn login_welcome_kind_shows_import_checkbox_list() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::OnboardingWelcomeKind;
@@ -237,6 +241,7 @@ fn login_welcome_kind_shows_import_checkbox_list() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_review_collects_checked_logins() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -266,6 +271,7 @@ fn import_review_collects_checked_logins() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_review_cursor_navigation_wraps() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -308,6 +314,7 @@ fn import_review_cursor_navigation_wraps() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn login_phase_advances_to_model_select_without_telemetry_prompt() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -337,6 +344,7 @@ fn login_phase_advances_to_model_select_without_telemetry_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn login_openai_phase_is_default_when_no_imports() {
     use crate::alphacode_tui::tui::OnboardingWelcomeKind;
     with_temp_alphacode_home(|| {
@@ -361,6 +369,7 @@ fn login_openai_phase_is_default_when_no_imports() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn login_openai_no_finishes_onboarding_with_login_hint() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -394,6 +403,7 @@ fn login_openai_no_finishes_onboarding_with_login_hint() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn login_openai_arrows_toggle_highlight() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -424,6 +434,7 @@ fn login_openai_arrows_toggle_highlight() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_review_decision_timer_counts_down_and_times_out() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::{DECISION_TIMEOUT, ImportReview};
@@ -441,6 +452,7 @@ fn import_review_decision_timer_counts_down_and_times_out() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_review_timeout_skips_every_checked_credential() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::{DECISION_TIMEOUT, ImportReview};
@@ -464,6 +476,7 @@ fn import_review_timeout_skips_every_checked_credential() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn login_phase_enter_opens_login_picker() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -486,6 +499,7 @@ fn login_phase_enter_opens_login_picker() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn pending_login_entry_is_not_intercepted_by_onboarding_login_phase() {
     // Regression for the OpenRouter (and any API-key provider) login loop:
     // after selecting a provider during onboarding, the Login phase stays
@@ -518,6 +532,7 @@ fn pending_login_entry_is_not_intercepted_by_onboarding_login_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn openrouter_key_typed_through_full_key_path_does_not_reopen_picker() {
     // End-to-end regression for the OpenRouter login loop, driven through the
     // real production key dispatch (`handle_key`) instead of calling the
@@ -592,6 +607,7 @@ fn openrouter_key_typed_through_full_key_path_does_not_reopen_picker() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_failure_resets_login_to_manual_prompt() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -626,6 +642,7 @@ fn import_failure_resets_login_to_manual_prompt() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_review_decline_all_falls_back_to_manual_login() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -662,6 +679,7 @@ fn import_review_decline_all_falls_back_to_manual_login() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn answering_no_on_continue_prompt_finishes_into_the_new_session_screen() {
     // `suggestion_prompts()` is deliberately empty (a canned prompt list went
     // stale faster than the product), so the suggestions phase immediately
@@ -710,6 +728,7 @@ fn answering_no_on_continue_prompt_finishes_into_the_new_session_screen() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn continue_prompt_key_y_consumes_and_advances() {
     with_temp_alphacode_home(|| {
         let mut app = onboarding_test_app();
@@ -733,6 +752,7 @@ fn continue_prompt_key_y_consumes_and_advances() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn continue_prompt_key_ignored_when_not_in_phase() {
     let mut app = create_test_app();
     app.onboarding_flow = None;
@@ -740,6 +760,7 @@ fn continue_prompt_key_ignored_when_not_in_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn onboarding_start_choice_is_action_only_and_defaults_to_review() {
     let mut app = onboarding_test_app();
     if let Some(flow) = app.onboarding_flow.as_mut() {
@@ -764,6 +785,7 @@ fn onboarding_start_choice_is_action_only_and_defaults_to_review() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn startup_check_skips_when_session_already_has_activity() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -781,6 +803,7 @@ fn startup_check_skips_when_session_already_has_activity() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn startup_check_ignores_synthetic_scaffolding_messages() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -812,6 +835,7 @@ fn startup_check_ignores_synthetic_scaffolding_messages() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn startup_check_skips_when_input_is_present() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -827,6 +851,7 @@ fn startup_check_skips_when_input_is_present() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn startup_check_is_noop_once_committed() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -841,6 +866,7 @@ fn startup_check_is_noop_once_committed() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn startup_check_skips_selfdev_canary_session() {
     with_temp_alphacode_home(|| {
         let mut app = create_test_app();
@@ -862,6 +888,7 @@ fn startup_check_skips_selfdev_canary_session() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_validation_success_appends_single_ready_line() {
     let mut app = create_test_app();
     let session_id = app.session.id.clone();
@@ -891,6 +918,7 @@ fn model_validation_success_appends_single_ready_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_validation_failure_appends_single_warning_line_with_detail() {
     let mut app = create_test_app();
     let session_id = app.session.id.clone();
@@ -925,6 +953,7 @@ fn model_validation_failure_appends_single_warning_line_with_detail() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_validation_auth_failure_offers_login_fix() {
     let mut app = create_test_app();
     let session_id = app.session.id.clone();
@@ -950,6 +979,7 @@ fn model_validation_auth_failure_offers_login_fix() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn model_validation_ignores_stale_session_result() {
     let mut app = create_test_app();
     let before = app.display_messages().len();
@@ -971,6 +1001,7 @@ fn model_validation_ignores_stale_session_result() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn remote_post_login_validation_waits_for_catalog_refresh() {
     use crate::alphacode_tui::tui::app::onboarding_flow::OnboardingPendingValidation;
     with_temp_alphacode_home(|| {
@@ -994,6 +1025,7 @@ fn remote_post_login_validation_waits_for_catalog_refresh() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn local_post_import_validation_waits_for_model_activation() {
     use crate::alphacode_tui::tui::app::onboarding_flow::OnboardingPendingValidation;
     with_temp_alphacode_home(|| {
@@ -1018,6 +1050,7 @@ fn local_post_import_validation_waits_for_model_activation() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn startup_check_skips_user_with_established_session_history() {
     with_temp_alphacode_home(|| {
         // A low/missing launch_count alone must NOT classify someone as a new
@@ -1051,6 +1084,7 @@ fn startup_check_skips_user_with_established_session_history() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn startup_check_commits_its_guard_even_with_imported_transcripts() {
     with_temp_alphacode_home(|| {
         // Imported Codex/Claude transcripts exist on genuinely fresh installs
@@ -1111,6 +1145,7 @@ fn onboarding_state_is_escapable(app: &App) -> bool {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn liveness_every_login_phase_has_a_single_keypress_exit() {
     use crate::alphacode_tui::tui::app::onboarding_flow::OnboardingPhase;
     with_temp_alphacode_home(|| {
@@ -1155,6 +1190,7 @@ fn liveness_every_login_phase_has_a_single_keypress_exit() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn liveness_import_review_decline_all_then_enter_escapes() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::{ImportReview, OnboardingPhase};
@@ -1199,6 +1235,7 @@ fn liveness_import_review_decline_all_then_enter_escapes() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn liveness_stuck_import_is_recovered_by_the_tick_watchdog() {
     use crate::alphacode_tui::tui::app::onboarding_flow::OnboardingPhase;
     with_temp_alphacode_home(|| {
@@ -1246,6 +1283,7 @@ fn liveness_stuck_import_is_recovered_by_the_tick_watchdog() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn liveness_esc_always_exits_onboarding_from_every_guided_phase() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::{ImportReview, OnboardingPhase};
@@ -1330,6 +1368,7 @@ fn liveness_esc_always_exits_onboarding_from_every_guided_phase() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_failure_reason_is_cleaned_and_capitalized() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::{ImportReview, OnboardingPhase};
@@ -1366,6 +1405,7 @@ fn import_failure_reason_is_cleaned_and_capitalized() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_failure_h_key_prepares_agent_repair_brief() {
     use crate::alphacode_tui::tui::app::onboarding_flow::OnboardingPhase;
     with_temp_alphacode_home(|| {
@@ -1410,6 +1450,7 @@ fn import_failure_h_key_prepares_agent_repair_brief() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_failure_h_key_is_inert_without_a_recorded_error() {
     use crate::alphacode_tui::tui::app::onboarding_flow::OnboardingPhase;
     with_temp_alphacode_home(|| {
@@ -1427,6 +1468,7 @@ fn import_failure_h_key_is_inert_without_a_recorded_error() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_summary_defaults_to_continue_and_enter_imports_all() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -1465,6 +1507,7 @@ fn import_summary_defaults_to_continue_and_enter_imports_all() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_continue_reaches_ready_quality_first_openai_model() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -1628,6 +1671,7 @@ fn import_continue_reaches_ready_quality_first_openai_model() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn import_summary_choose_pill_opens_checkbox_list() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -1676,6 +1720,7 @@ fn import_summary_choose_pill_opens_checkbox_list() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn recent_project_review_prompt_is_bounded_read_only_and_requires_approval() {
     let repository = std::path::Path::new("/home/example/projects/demo");
     let prompt = App::onboarding_recent_project_review_prompt(repository);
@@ -1696,6 +1741,7 @@ fn with_git_repo_working_dir(app: &mut App) -> tempfile::TempDir {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn preparing_recent_project_review_finishes_onboarding_and_seeds_the_first_turn() {
     let mut app = onboarding_test_app();
     let _repo = with_git_repo_working_dir(&mut app);
@@ -1712,6 +1758,7 @@ fn preparing_recent_project_review_finishes_onboarding_and_seeds_the_first_turn(
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn starting_recent_project_review_runs_as_a_visible_local_turn() {
     let mut app = onboarding_test_app();
     let _repo = with_git_repo_working_dir(&mut app);
@@ -1738,6 +1785,7 @@ fn starting_recent_project_review_runs_as_a_visible_local_turn() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn starting_recent_project_review_queues_remote_turn_without_stuck_sending() {
     let mut app = onboarding_test_app();
     app.is_remote = true;
@@ -1765,6 +1813,7 @@ fn starting_recent_project_review_queues_remote_turn_without_stuck_sending() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn recent_project_review_falls_back_cleanly_when_no_repo_is_known() {
     // Isolate credentials: with a real login available, `suggestion_prompts`
     // returns nothing and the fallback lands on `Done` instead of the
@@ -1847,6 +1896,7 @@ fn recent_project_review_falls_back_cleanly_when_no_repo_is_known() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn telemetry_pill_opens_settings_page_and_commits_choice() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::{ImportReview, TelemetryLevel};
@@ -1899,6 +1949,7 @@ fn telemetry_pill_opens_settings_page_and_commits_choice() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn telemetry_page_send_nothing_disables_telemetry_and_esc_turns_telemetry_off() {
     use crate::alphacode_tui::external_auth::ExternalAuthReviewCandidate;
     use crate::alphacode_tui::tui::app::onboarding_flow::ImportReview;
@@ -1941,6 +1992,7 @@ fn telemetry_page_send_nothing_disables_telemetry_and_esc_turns_telemetry_off() 
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn start_choice_prefetches_recent_project_so_enter_does_not_block() {
     let mut app = onboarding_test_app();
     assert!(

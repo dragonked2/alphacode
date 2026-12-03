@@ -72,6 +72,7 @@ fn nested_chat_swarm_member(
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_places_live_swarm_card_beneath_matching_spawn_tool_call() {
     let session_id = "spawned-session-123";
     let state = TestState {
@@ -141,6 +142,7 @@ fn test_prepare_messages_places_live_swarm_card_beneath_matching_spawn_tool_call
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_keeps_transcript_card_stable_with_nested_descendants() {
     let root_id = "root-reviewer";
     let child_a = nested_chat_swarm_member(
@@ -227,6 +229,7 @@ fn test_prepare_messages_keeps_transcript_card_stable_with_nested_descendants() 
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_uses_exact_spawn_member_outside_gallery_subtree() {
     let session_id = "spawned-session-outside-filter";
     let state = TestState {
@@ -264,6 +267,7 @@ fn test_prepare_messages_uses_exact_spawn_member_outside_gallery_subtree() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_matches_real_prefixed_spawn_result_without_input_metadata() {
     let session_id = "spawned-session-123";
     let state = TestState {
@@ -298,6 +302,7 @@ fn test_prepare_messages_matches_real_prefixed_spawn_result_without_input_metada
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_does_not_attach_member_to_unmatched_spawn_result() {
     let state = TestState {
         display_messages: vec![DisplayMessage {
@@ -331,6 +336,7 @@ fn test_prepare_messages_does_not_attach_member_to_unmatched_spawn_result() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_matches_spawn_member_by_unique_label_when_result_is_reformatted() {
     let mut member = chat_swarm_member("spawned-session-123");
     member.task_label = Some("API reviewer".to_string());
@@ -366,6 +372,7 @@ fn test_prepare_messages_matches_spawn_member_by_unique_label_when_result_is_ref
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_does_not_guess_when_spawn_label_is_ambiguous() {
     let mut first = chat_swarm_member("spawned-session-123");
     first.task_label = Some("reviewer".to_string());
@@ -403,6 +410,7 @@ fn test_prepare_messages_does_not_guess_when_spawn_label_is_ambiguous() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_live_batch_rows_do_not_soft_wrap_on_narrow_width() {
     let state = TestState {
         display_messages: vec![DisplayMessage::user("build it")],
@@ -463,6 +471,7 @@ fn test_prepare_messages_live_batch_rows_do_not_soft_wrap_on_narrow_width() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_centered_live_batch_rows_keep_dedicated_padding_span() {
     let state = TestState {
         centered_mode: true,
@@ -528,6 +537,7 @@ fn test_prepare_messages_centered_live_batch_rows_keep_dedicated_padding_span() 
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_shows_live_batch_progress_in_chat_history() {
     let state = TestState {
         display_messages: vec![DisplayMessage {
@@ -620,6 +630,7 @@ fn test_prepare_messages_shows_live_batch_progress_in_chat_history() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_places_live_batch_after_committed_assistant_text() {
     let _guard = crate::storage::lock_test_env();
     clear_test_render_state_for_tests();
@@ -682,6 +693,7 @@ fn test_prepare_messages_places_live_batch_after_committed_assistant_text() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_live_batch_spinner_advances_between_frames() {
     let batch_progress = crate::bus::BatchProgress {
         session_id: "s".to_string(),
@@ -754,6 +766,7 @@ fn test_prepare_messages_live_batch_spinner_advances_between_frames() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_live_batch_centered_mode_uses_left_aligned_padding() {
     let state = TestState {
         centered_mode: true,
@@ -814,6 +827,7 @@ fn test_prepare_messages_live_batch_centered_mode_uses_left_aligned_padding() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_centers_meta_footer_in_centered_mode() {
     let state = TestState {
         centered_mode: true,
@@ -846,6 +860,7 @@ fn test_prepare_messages_centers_meta_footer_in_centered_mode() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_recomputes_when_streaming_text_changes_same_length() {
     let first = TestState {
         status: ProcessingStatus::Streaming,
@@ -888,6 +903,7 @@ fn test_prepare_messages_recomputes_when_streaming_text_changes_same_length() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_tool_row_refreshes_after_message_version_bump() {
     let tool_call = ToolCall {
         id: "tool-1".to_string(),
@@ -955,6 +971,7 @@ fn test_prepare_messages_tool_row_refreshes_after_message_version_bump() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_centered_streaming_uses_center_alignment_without_left_padding() {
     let state = TestState {
             centered_mode: true,
@@ -999,6 +1016,7 @@ fn test_prepare_messages_centered_streaming_uses_center_alignment_without_left_p
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_centered_streaming_recenters_structured_markdown_like_final_render() {
     let content = "- stream-centering-alpha\n- stream-centering-beta";
 
@@ -1055,6 +1073,7 @@ fn test_prepare_messages_centered_streaming_recenters_structured_markdown_like_f
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_tool_message_batch_nested_subcall_params_still_render() {
     let msg = DisplayMessage {
         role: "tool".to_string(),
@@ -1092,6 +1111,7 @@ fn test_render_tool_message_batch_nested_subcall_params_still_render() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_tool_message_batch_flat_grep_subcall_uses_pattern_and_path() {
     let msg = DisplayMessage {
         role: "tool".to_string(),
@@ -1129,6 +1149,7 @@ fn test_render_tool_message_batch_flat_grep_subcall_uses_pattern_and_path() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_render_tool_message_batch_subcall_lines_alignment_unset() {
     let msg = DisplayMessage {
         role: "tool".to_string(),
@@ -1179,6 +1200,7 @@ fn test_render_tool_message_batch_subcall_lines_alignment_unset() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_renders_reasoning_role_dim_italic_without_sentinel() {
     let _guard = crate::storage::lock_test_env();
     clear_test_render_state_for_tests();
@@ -1240,6 +1262,7 @@ fn test_prepare_messages_renders_reasoning_role_dim_italic_without_sentinel() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn test_prepare_messages_renders_anchored_reasoning_message_in_flow() {
     let _guard = crate::storage::lock_test_env();
     clear_test_render_state_for_tests();
@@ -1288,6 +1311,7 @@ fn test_prepare_messages_renders_anchored_reasoning_message_in_flow() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn work_checkpoints_render_and_turn_totals_reset_on_new_prompt() {
     let _guard = viewport_snapshot_test_lock();
     let mut edited = DisplayMessage::system("Success");

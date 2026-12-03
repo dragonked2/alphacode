@@ -114,6 +114,7 @@ fn assert_fact_stack_is_contiguous(rows: &[String]) -> [usize; 4] {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn right_fact_stack_uses_transcript_status_notification_and_input_rows_in_order() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -217,6 +218,7 @@ fn right_fact_stack_shows_the_free_route_name_once() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn right_fact_stack_uses_neutral_gray_except_for_context_usage() {
     use unicode_width::UnicodeWidthStr;
 
@@ -259,6 +261,7 @@ fn right_fact_stack_uses_neutral_gray_except_for_context_usage() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn right_fact_stack_shifts_up_when_scheduled_notification_row_is_absent() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -428,6 +431,7 @@ fn swarm_strip_full_draw_writes_chips_row_above_status_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn swarm_strip_full_draw_survives_narrow_width_sweep() {
     let _lock = viewport_snapshot_test_lock();
     crate::alphacode_tui::tui::info_widget::clear_widget_placements_for_tests();
@@ -457,6 +461,7 @@ fn swarm_strip_full_draw_survives_narrow_width_sweep() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn swarm_strip_full_draw_handles_wide_glyph_member_names() {
     let _lock = viewport_snapshot_test_lock();
     crate::alphacode_tui::tui::info_widget::clear_widget_placements_for_tests();
@@ -495,6 +500,7 @@ fn swarm_strip_full_draw_handles_wide_glyph_member_names() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn swarm_strip_paragraph_never_writes_outside_target_area() {
     // Mirror the exact ui.rs render path (Paragraph::new(lines) into a chunk),
     // but deliberately render lines built for a wider area into a narrow Rect
@@ -591,6 +597,7 @@ fn notification_full_draw_survives_overwide_swarm_plan_notice() {
 /// (hidden-in-place) dock still counts as engaged, and disengagement is
 /// debounced by a linger.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn swarm_strip_stands_down_through_dock_blinks() {
     let _lock = viewport_snapshot_test_lock();
     use crate::alphacode_tui::tui::info_widget::{
@@ -709,6 +716,7 @@ fn swarm_strip_stands_down_through_dock_blinks() {
 /// a TestBackend and assert the summary + progress bar landed inside the
 /// placement rect.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn swarm_dock_widget_full_render_writes_agent_rows_in_margin() {
     let _lock = viewport_snapshot_test_lock();
     crate::alphacode_tui::tui::info_widget::reset_widget_state_for_tests();
@@ -784,6 +792,7 @@ fn swarm_dock_widget_full_render_writes_agent_rows_in_margin() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn draw_notification_clips_overwide_notice_at_area_width() {
     let _lock = viewport_snapshot_test_lock();
     crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();

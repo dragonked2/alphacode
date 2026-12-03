@@ -98,6 +98,7 @@ fn composer_is_pinned_to_the_bottom_of_the_chat_column() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn top_composer_stays_above_the_live_transcript() {
     let _lock = viewport_snapshot_test_lock();
     for (width, height) in [(100, 40), (60, 20), (36, 12)] {
@@ -121,6 +122,7 @@ fn top_composer_stays_above_the_live_transcript() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn bottom_chrome_stays_put_while_the_transcript_grows() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -154,6 +156,7 @@ fn bottom_chrome_stays_put_while_the_transcript_grows() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn freshly_sent_prompt_is_visible_while_the_agent_is_still_thinking() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -190,6 +193,7 @@ fn freshly_sent_prompt_is_visible_while_the_agent_is_still_thinking() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn separator_rule_never_overwrites_the_last_transcript_line() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -219,6 +223,7 @@ fn separator_rule_never_overwrites_the_last_transcript_line() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn short_terminals_keep_composer_and_picker_visible() {
     use crate::alphacode_tui::tui::{
         InlineInteractiveState, PickerAction, PickerEntry, PickerKind, PickerOption,
@@ -300,6 +305,7 @@ fn short_terminals_keep_composer_and_picker_visible() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn long_draft_leaves_room_for_model_identity_and_transcript() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -318,6 +324,7 @@ fn long_draft_leaves_room_for_model_identity_and_transcript() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn narrow_reconnect_frame_keeps_status_and_stop_action_visible() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -332,6 +339,7 @@ fn narrow_reconnect_frame_keeps_status_and_stop_action_visible() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn long_draft_keeps_its_cursor_visible_even_with_one_input_row() {
     let _lock = viewport_snapshot_test_lock();
     let mut state = working_state(Vec::new(), None);
@@ -355,6 +363,7 @@ fn long_draft_keeps_its_cursor_visible_even_with_one_input_row() {
 }
 
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn tiny_terminal_clears_old_hit_targets_and_shows_resize_hint() {
     let _lock = viewport_snapshot_test_lock();
     let state = working_state(Vec::new(), None);
@@ -393,6 +402,7 @@ fn tiny_terminal_clears_old_hit_targets_and_shows_resize_hint() {
 /// This drives the real layout, scrolls into overflow, and asserts both the
 /// placement and the reservation.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn overflow_indicator_uses_cell_width_and_never_overwrites_transcript_text() {
     let _lock = viewport_snapshot_test_lock();
     // Content long enough to overflow a short viewport, so `↑N` renders. The

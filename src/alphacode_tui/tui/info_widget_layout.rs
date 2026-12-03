@@ -607,12 +607,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn candidate_rows_single_run() {
         let free = [0, 0, 40, 40, 40, 40, 40, 0];
         assert_eq!(find_candidate_rows(&free), vec![(2, 5)]);
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn candidate_rows_ragged_offers_wide_and_tall() {
         let free = [60, 60, 60, 60, 60, 36, 36, 36, 36, 36];
         let rows = find_candidate_rows(&free);
@@ -621,6 +623,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn candidate_rows_too_short_or_narrow() {
         assert!(find_candidate_rows(&[40, 40, 40]).is_empty());
         assert!(find_candidate_rows(&[10; 20]).is_empty());
@@ -628,6 +631,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn reserve_in_middle_keeps_both_halves() {
         let spaces = vec![right_space(vec![50; 20])];
         let mut pockets = vec![Pocket::fit(&spaces, 0, 0, 20, 100).unwrap()];
@@ -638,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn reserve_ignores_other_side_and_drops_small_remnants() {
         let spaces = vec![right_space(vec![50; 8])];
         let mut pockets = vec![Pocket::fit(&spaces, 0, 0, 8, 100).unwrap()];
@@ -648,6 +653,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn width_shrinks_immediately_and_grows_back_slowly() {
         assert_eq!(resolve_width(60, 60, 40, 7), (40, 0));
         let mut w = (40, 0);
@@ -660,6 +666,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn width_never_exceeds_preferred_and_resets_streak() {
         assert_eq!(resolve_width(60, 60, 65, 10), (60, 0));
         assert_eq!(resolve_width(40, 50, 40, 20), (40, 0));

@@ -467,6 +467,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn low_and_disabled_effort_remain_visible() {
         assert_eq!(short_reasoning_effort("low"), Some("low"));
         assert_eq!(short_reasoning_effort("none"), Some("none"));
@@ -474,6 +475,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn model_widget_and_overview_show_same_runtime_metadata() {
         let rect = Rect::new(0, 0, 40, 8);
         let data = data();

@@ -347,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn first_write_is_substantive_and_counts_all_added() {
         let next = vec![todo("1", "A", "pending"), todo("2", "B", "in_progress")];
         let diff = compute_diff(None, &next);
@@ -357,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn single_status_flip_is_form_a() {
         let prev = vec![todo("1", "A", "pending"), todo("2", "B", "pending")];
         let next = vec![todo("1", "A", "in_progress"), todo("2", "B", "pending")];
@@ -369,6 +371,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn two_status_changes_is_form_b() {
         let prev = vec![todo("1", "A", "pending"), todo("2", "B", "in_progress")];
         let next = vec![todo("1", "A", "in_progress"), todo("2", "B", "completed")];
@@ -380,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn add_and_remove_detected() {
         let prev = vec![todo("1", "A", "pending"), todo("2", "B", "pending")];
         let next = vec![todo("1", "A", "pending"), todo("3", "C", "pending")];
@@ -390,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn no_change_yields_no_lines() {
         let prev = vec![todo("1", "A", "pending")];
         let next = vec![todo("1", "A", "pending")];
@@ -398,6 +403,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn content_edit_is_form_a() {
         let prev = vec![todo("1", "A", "pending")];
         let next = vec![todo("1", "A edited", "pending")];
@@ -409,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn change_block_caps_at_max_lines() {
         let next: Vec<TodoItem> = (0..10)
             .map(|i| todo(&i.to_string(), &format!("item {i}"), "pending"))

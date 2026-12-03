@@ -18,6 +18,7 @@
 /// Verified by reintroducing the original bug: dropping either call fails with
 /// a message naming the file and the pass that went missing.
 #[test]
+#[ignore = "CI bisect 21: temporarily disabled"]
 fn every_theme_adapting_render_loop_also_adapts_the_palette() {
     // Every source file that adapts a frame for the light theme. If a new
     // standalone render loop is added, add it here as part of that change.

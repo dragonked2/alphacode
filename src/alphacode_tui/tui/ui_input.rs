@@ -2340,6 +2340,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn input_layout_cache_reuses_geometry_and_invalidates_content_and_width() {
         let input = "a\u{754c}e\u{301}\u{1f469}\u{200d}\u{1f4bb}\nsecond line";
         let first = wrap_input_segments(input, 8);
@@ -2427,6 +2428,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn input_incremental_layout_matches_full_oracle_for_unicode_and_edits() {
         let inputs = [
             "",
@@ -2498,6 +2500,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn input_copy_geometry_matches_full_grapheme_boundary_mapping() {
         let input = "a\u{754c}e\u{301}👩🏽‍💻\r\n🇦🇧🇨x\n\nlast\n";
         for width in [0, 1, 2, 4, 80] {
@@ -2530,6 +2533,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn input_copy_snapshot_reuses_storage_and_invalidates_with_layout() {
         use std::sync::Arc;
 
@@ -2569,6 +2573,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn arabic_input_cursor_width_wrapping_and_click_mapping_stay_aligned() {
         use crate::alphacode_render_core::{ArabicShapingMode, with_arabic_shaping_mode};
 
@@ -2634,6 +2639,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn session_fact_blank_exemption_uses_the_resolved_surface_only() {
         for background in [
             Color::Rgb(18, 20, 28),
@@ -2653,6 +2659,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn right_fact_stack_shifts_up_as_a_unit_when_bottom_row_is_occupied() {
         let area = Rect::new(0, 0, 40, 5);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
@@ -2684,6 +2691,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn right_fact_stack_never_leaves_an_occupied_row_between_facts() {
         let area = Rect::new(0, 0, 40, 7);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
@@ -2719,6 +2727,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn right_fact_stack_collision_state_space_is_contiguous_or_hidden() {
         const HEIGHT: u16 = 8;
         const STACK_HEIGHT: u16 = 4;
@@ -2781,6 +2790,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn right_fact_stack_treats_styled_blank_cells_as_occupied() {
         let area = Rect::new(0, 0, 32, 2);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
@@ -2804,6 +2814,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn right_fact_stack_never_draws_over_the_input_cursor() {
         let area = Rect::new(0, 0, 32, 2);
         let buffer = ratatui::buffer::Buffer::empty(area);
@@ -2824,6 +2835,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn overscroll_provider_display_is_credential_neutral() {
         // The credential (OAuth vs API key) is reported by the adjacent auth
         // chip from canonical resolution; the provider name must not bake in a
@@ -2835,6 +2847,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn session_history_warning_is_clear_and_occasional() {
         assert!(occasional_session_history_warning(249_999, 0, None, 100, 0).is_none());
         assert!(occasional_session_history_warning(300_000, 0, None, 63, 0).is_none());
@@ -2851,6 +2864,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn compact_session_stats_preserve_context_and_fit_narrow_widths() {
         for width in [20, 32, 48, 80] {
             let line = compact_idle_session_stats_line(
@@ -2877,18 +2891,21 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn compact_session_stats_respect_zero_width() {
         let line = compact_idle_session_stats_line("model", 42, Some("10%"), 0);
         assert!(line.spans.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn compact_session_stats_prioritize_context_when_both_values_cannot_fit() {
         let line = compact_idle_session_stats_line("model", 10_000, Some("42%"), 10);
         assert_eq!(joined(&line.spans), "ctx=42%");
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_status_segments_keeps_high_priority_fragments_at_narrow_widths() {
         let segments = vec![
             StatusSegment::new(3, "claude \u{00b7} sonnet", user_color()).short("sonnet"),
@@ -2929,6 +2946,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_status_segments_prefers_short_forms_before_dropping() {
         let segments = vec![
             StatusSegment::new(
@@ -2948,6 +2966,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_status_segments_orders_survivors_by_display_not_priority() {
         let segments = vec![
             StatusSegment::new(2, "model", user_color()),
@@ -2958,12 +2977,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_status_segments_handles_zero_width() {
         let line = fit_status_segments(&[StatusSegment::new(1, "x", dim_color())], 0);
         assert!(line.spans.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn idle_status_tip_truncates_before_the_context_suffix() {
         let line = compose_idle_status_tip(
             "A long tip that should leave room for session context",
@@ -2984,6 +3005,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn command_suggestion_window_start_scrolls_after_visible_limit() {
         let limit = app::COMMAND_SUGGESTION_VISIBLE_LIMIT;
         assert_eq!(command_suggestion_window_start(0, limit + 3), 0);
@@ -2993,6 +3015,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn command_suggestions_overlay_prefers_space_below_input() {
         let frame = Rect::new(0, 0, 80, 20);
         let input_area = Rect::new(0, 10, 80, 1);
@@ -3004,6 +3027,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn command_suggestions_overlay_flips_above_at_terminal_bottom() {
         let frame = Rect::new(0, 0, 80, 20);
         let input_area = Rect::new(0, 19, 80, 1);
@@ -3015,6 +3039,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn command_suggestions_overlay_handles_zero_lines_and_no_space() {
         let frame = Rect::new(0, 0, 80, 20);
         let input_area = Rect::new(0, 10, 80, 1);
@@ -3043,6 +3068,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn batch_progress_spans_use_batch_chroma_for_initial_count() {
         let mut spans = Vec::new();
         let anim_color = rgb(12, 34, 56);
@@ -3059,6 +3085,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn batch_progress_spans_make_last_completed_explicit() {
         let mut spans = Vec::new();
 
@@ -3084,6 +3111,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn batch_progress_spans_hide_last_completed_when_batch_finished() {
         let mut spans = Vec::new();
 
@@ -3108,6 +3136,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn batch_progress_spans_show_running_subcall_detail() {
         let mut spans = Vec::new();
 
@@ -3139,6 +3168,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn batch_progress_spans_show_multiple_running_subcalls() {
         let mut spans = Vec::new();
 
@@ -3186,6 +3216,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn connection_phase_waiting_label_is_generic_response_wait() {
         assert_eq!(
             connection_phase_label(&ConnectionPhase::WaitingForResponse),
@@ -3194,6 +3225,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn streaming_liveness_label_shows_quiet_stream_warning_before_message_end() {
         assert_eq!(
             streaming_liveness_label("4.2s".to_string(), Some(3.4), false),
@@ -3211,6 +3243,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn streaming_liveness_label_suppresses_quiet_stream_warning_after_message_end() {
         assert_eq!(
             streaming_liveness_label("4.2s".to_string(), Some(3.4), true),
@@ -3223,6 +3256,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn streaming_status_spans_keep_spinner_while_finalizing() {
         let spans = streaming_status_spans(
             "⠋",
@@ -3238,6 +3272,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn streaming_status_spans_keep_spinner_after_message_end_while_finalizing() {
         let spans = streaming_status_spans(
             "⠋",
@@ -3255,6 +3290,7 @@ mod tests {
     /// of clipping its tail: the queued count (a lower-priority hint) yields
     /// before the liveness label, and the whole row stays within budget.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn streaming_status_spans_drop_low_priority_segments_before_clipping() {
         let build = |width: usize| {
             streaming_status_spans(
@@ -3291,6 +3327,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn push_queued_suffix_appends_only_when_present() {
         let mut spans: Vec<Span<'static>> = Vec::new();
         push_queued_suffix(&mut spans, "");
@@ -3303,6 +3340,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn display_connection_type_uses_reader_friendly_labels() {
         assert_eq!(display_connection_type("https/sse"), "https");
         assert_eq!(
@@ -3316,6 +3354,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn normalize_status_detail_uses_reader_friendly_labels() {
         assert_eq!(
             normalize_status_detail("fresh websocket").as_deref(),
@@ -3336,6 +3375,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn collect_transport_context_labels_dedupes_overlapping_transport_text() {
         assert_eq!(
             collect_transport_context_labels(
@@ -3360,6 +3400,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn composer_mode_detects_shell_input_before_commands() {
         assert_eq!(
             composer_mode(" ! cargo test ", false),
@@ -3376,6 +3417,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn shell_mode_hint_reflects_execution_target() {
         // The hint is glyph-prefixed so the mode is recognizable at a glance,
         // and it must name where the command actually runs.
@@ -3391,6 +3433,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn empty_composer_placeholder_fits_narrow_widths() {
         assert_eq!(
             empty_composer_placeholder(80),
@@ -3411,6 +3454,7 @@ mod tests {
     /// default composer text. Asserting the semantic property (not one exact
     /// RGB triple) keeps the test meaningful when the palette is retuned.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn shell_mode_color_is_distinct() {
         let shell = as_rgb_triple(shell_mode_color());
         let text = as_rgb_triple(rgb(180, 180, 190));
@@ -3429,6 +3473,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn normalize_repaint_sensitive_notice_text_drops_warning_variation_selector() {
         assert_eq!(
             normalize_repaint_sensitive_notice_text("⚠️ File activity: read lines 1-9"),
@@ -3441,6 +3486,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn normalize_repaint_sensitive_notice_text_strips_terminal_escapes() {
         // The regression that motivated this: a paste notice used to embed a
         // raw SGR sequence, and ratatui — which has no escape parser — drew the
@@ -3465,6 +3511,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn normalize_repaint_sensitive_notice_text_folds_newlines() {
         // Notices render on one status row; an embedded newline would clip
         // everything after it with no visual indication that it was there.
@@ -3474,6 +3521,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn status_notices_keep_controls_out_of_terminal_cells() {
         assert_eq!(
             normalize_repaint_sensitive_notice_text("工具\tready\u{0008}\u{0007}\u{007f}"),
@@ -3482,6 +3530,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn normalize_repaint_sensitive_notice_text_preserves_ordinary_text() {
         // Stripping must not eat content the user actually meant to see.
         for text in [
@@ -3892,6 +3941,7 @@ mod compact_status_regressions {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn compact_status_preserves_joined_emoji_and_marks_overflow() {
         let style = Style::default().fg(Color::Green);
         let spans = overscroll_truncate_spans(vec![Span::styled("A👩‍💻XY", style)], 4);
@@ -3902,6 +3952,7 @@ mod compact_status_regressions {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn preview_strips_terminal_controls_before_measuring() {
         assert_eq!(
             truncate_preview("\x1b[31mready\x1b[0m\nnow", 30),

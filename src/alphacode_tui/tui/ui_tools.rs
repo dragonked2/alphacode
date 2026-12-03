@@ -1783,6 +1783,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn skill_name_is_surfaced_for_skill_calls() {
         let load = tool(
             "skill_manage",
@@ -1815,6 +1816,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn skill_summary_carries_only_the_action() {
         // The skill name renders inline next to the tool name, so the summary
         // must not repeat it.

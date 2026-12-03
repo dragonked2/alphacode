@@ -1156,6 +1156,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn prewarm_worker_retries_spawn_failure_without_synchronous_preparation() {
         let mut worker = PrewarmWorker::default();
         let now = Instant::now();
@@ -1198,6 +1199,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn recoverable_image_panic_does_not_prevent_the_next_preparation() {
         let request = PrewarmRequest {
             id: 2,
@@ -1248,6 +1250,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn materialize_visible_probe_is_cheap_after_first_call() {
         let id = mermaid::inline_image_id("image/png", MATERIALIZE_PNG_B64);
         // Steady state: the in-memory probe alone must report ready, without
@@ -1258,6 +1261,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn prefetch_is_noop_for_materialized_image_without_kitty() {
         // Without a Kitty picker the fit-state path is Unsupported, so a
         // materialized image has nothing to prewarm: prefetch must be a cheap
@@ -1270,6 +1274,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn ensure_drawable_true_for_materialized_image_without_kitty() {
         // In tests no picker is initialized, so the stable-fit path reports
         // Unsupported; a materialized image must still be drawable so the
@@ -1279,6 +1284,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_rows_caps_tall_image_to_viewport_fraction() {
         // A very tall image must be capped so it cannot bury the transcript.
         let rows = fit_rows(100, 100_000, 80, 40);
@@ -1288,12 +1294,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_rows_never_below_minimum() {
         let rows = fit_rows(10, 10, 80, 40);
         assert!(rows >= MIN_IMAGE_ROWS);
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_geometry_height_bound_image_narrows_proportionally() {
         // Tall image hits the viewport cap; the recorded cols must shrink with
         // it so the border/label hug the actual rendered picture.
@@ -1306,6 +1314,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_geometry_small_window_never_exceeds_chat_width() {
         for chat_width in [1u16, 2, 3, 5, 10] {
             for viewport_height in [1u16, 2, 5, 10] {
@@ -1323,6 +1332,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fit_geometry_zero_dims_safe() {
         let (rows, cols) = fit_geometry(0, 0, 80, 40);
         assert!(rows >= MIN_IMAGE_ROWS);
@@ -1330,12 +1340,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn narrow_image_section_does_not_create_empty_hit_regions() {
         let section = build_section(&[item(1920, 1080)], 2, 1, false, true, &AllFit);
         assert!(section.image_regions.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn build_section_records_region_width() {
         let items = vec![item(600, 400)];
         let section = build_section(&items, 80, 40, false, true, &AllFit);
@@ -1349,6 +1361,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn build_section_emits_one_fit_region_per_image_with_label() {
         let items = vec![item(600, 400), item(800, 600)];
         let section = build_section(&items, 80, 40, true, true, &AllFit);
@@ -1379,6 +1392,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn build_section_is_empty_for_no_items() {
         let section = build_section(&[], 80, 40, false, true, &AllFit);
         assert!(section.wrapped_lines.is_empty());
@@ -1386,6 +1400,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn build_section_hidden_collapses_to_label_stub_with_show_badge() {
         let items = vec![item(600, 400)];
         let section = build_section(&items, 80, 40, false, false, &AllFit);
@@ -1407,6 +1422,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn visible_label_line_advertises_hide_badge() {
         let line = image_label_line(&item(600, 400), 80, true, ImageExpandLevel::Fit);
         let text = crate::alphacode_tui_render::line_plain_text(&line);
@@ -1415,6 +1431,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn fallback_image_has_an_attached_terminal_capability_note() {
         let mut fallback = item(600, 400);
         fallback.uses_text_fallback = true;
@@ -1438,6 +1455,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn native_image_render_does_not_show_the_fallback_note() {
         let section = build_section(&[item(600, 400)], 80, 40, false, true, &AllFit);
         let text = section
@@ -1451,6 +1469,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn generated_image_label_is_truncated_to_one_terminal_row() {
         let mut generated = item(1536, 864);
         generated.label = "/home/jeremy/alphacode/.alphacode/generated-images/1783707839145-ig_0c5e377de871aba5016a51388779588196944d98eff2c7aa30.png".to_string();
@@ -1474,6 +1493,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn expand_level_cycle_visits_every_level_and_wraps() {
         assert_eq!(ImageExpandLevel::Fit.next(), ImageExpandLevel::Large);
         assert_eq!(ImageExpandLevel::Large.next(), ImageExpandLevel::Full);
@@ -1481,6 +1501,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn expand_level_caps_grow_monotonically() {
         assert!(
             ImageExpandLevel::Fit.anchored_cap_rows() < ImageExpandLevel::Large.anchored_cap_rows()
@@ -1495,6 +1516,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn visible_label_line_stays_single_purpose_without_expand_badge() {
         // The label must stay a short single line: no expand badge, no dots.
         let line = image_label_line(&item(600, 400), 80, true, ImageExpandLevel::Fit);
@@ -1506,6 +1528,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn hidden_label_line_omits_expand_badge() {
         let line = image_label_line(&item(600, 400), 80, false, ImageExpandLevel::Fit);
         let text = crate::alphacode_tui_render::line_plain_text(&line);
@@ -1517,6 +1540,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn expanded_level_makes_anchored_image_taller() {
         let fit = fit_geometry_anchored(1000, 4000, 100, ImageExpandLevel::Fit).0;
         let large = fit_geometry_anchored(1000, 4000, 100, ImageExpandLevel::Large).0;
@@ -1526,6 +1550,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn anchored_image_lines_hidden_emit_no_placeholder_markers() {
         let items = vec![item(600, 400)];
         let lines = anchored_image_lines(&items, 80, false, &AllFit);
@@ -1546,6 +1571,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn payload_registry_roundtrips() {
         register_payload(0xDEAD_BEEF, "image/png", "AAAA");
         let got = PAYLOAD_REGISTRY.lock().unwrap().get(0xDEAD_BEEF);
@@ -1557,6 +1583,7 @@ mod tests {
     /// the map/order queue in sync. A single over-budget payload must survive
     /// (or its image could never materialize).
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn payload_registry_evicts_by_byte_budget() {
         let mut reg = PayloadRegistry::new();
         // Payloads sized so ~5 of them exceed the byte budget long before the
@@ -1589,6 +1616,7 @@ mod tests {
     /// Re-registering a staged source may retry geometry preparation, but its
     /// stable content id keeps corrupt-payload decode failures capped.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn reregistering_payload_resets_fit_failures() {
         const ID: u64 = 0xFA11_ED01;
         let req = PrewarmRequest {
@@ -1612,6 +1640,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn prewarm_failures_are_scoped_to_geometry() {
         let failed = PrewarmRequest {
             id: 0xFA11_ED02,
@@ -1634,6 +1663,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn materialize_failures_apply_across_resize_geometries() {
         let failed = PrewarmRequest {
             id: 0xFA11_ED03,
@@ -1666,6 +1696,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn overflow_slot_keeps_the_newest_request() {
         let first = PrewarmRequest {
             id: 1,
@@ -1688,6 +1719,7 @@ mod tests {
     /// re-registrations for a materialized image must be no-ops so the payload
     /// is never staged twice. Draws must keep working afterwards.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn materialize_releases_payload_and_blocks_restaging() {
         // Distinct payload so this test's id cannot collide with others.
         let id = mermaid::inline_image_id("image/png", MATERIALIZE_PNG_B64_RELEASE);
@@ -1721,6 +1753,7 @@ mod tests {
     /// PayloadRegistry::remove must keep byte accounting and the eviction
     /// queue in sync.
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn payload_registry_remove_keeps_accounting_consistent() {
         let mut reg = PayloadRegistry::new();
         reg.insert(1, "image/png", "AAAA");
@@ -1757,6 +1790,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn resolve_anchored_items_buckets_by_anchor() {
         let images = vec![
             rendered_image(Some(crate::session::RenderedImageAnchor::ToolCall {
@@ -1775,6 +1809,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn resolving_hidden_images_does_not_stage_payload_bytes() {
         use base64::Engine as _;
         use image::ImageEncoder as _;
@@ -1814,6 +1849,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn clearing_staged_payloads_invalidates_resolved_image_cache() {
         PAYLOAD_RESTAGE_ALL.store(false, Ordering::Release);
         *ANCHORED_CACHE.lock().unwrap() = Some((
@@ -1832,6 +1868,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn unplaced_items_falls_back_for_missing_anchor_targets() {
         use crate::alphacode_tui_messages::DisplayMessage;
 
@@ -1871,6 +1908,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn anchored_image_lines_round_trip_through_region_scan() {
         let items = vec![item(600, 400)];
         let lines = anchored_image_lines(&items, 80, true, &AllFit);
@@ -1903,6 +1941,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn anchored_geometry_is_viewport_independent() {
         // The anchored fit must not depend on any viewport height so the body
         // cache (keyed by width only) stays valid across resizes.

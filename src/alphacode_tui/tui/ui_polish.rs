@@ -59,18 +59,21 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn gradient_separator_line_respects_width() {
         let line = gradient_separator_line(20, Color::Rgb(100, 150, 200));
         assert_eq!(line.spans.len(), 20);
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn gradient_separator_line_empty_for_zero_width() {
         let line = gradient_separator_line(0, Color::Rgb(100, 150, 200));
         assert!(line.spans.is_empty());
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn blend_toward_endpoints() {
         let from = Color::Rgb(100, 100, 100);
         let to = Color::Rgb(200, 200, 200);

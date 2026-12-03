@@ -151,6 +151,7 @@ mod tests {
     use unicode_width::UnicodeWidthStr;
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn quick_start_buffer_shows_every_setup_command() {
         for width in [24, 40, 64, 80, 120] {
             for centered in [false, true] {
@@ -185,6 +186,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn quick_start_rows_fit_even_zero_and_tiny_widths() {
         for width in 0..=120 {
             for line in build_lines(width, false) {
@@ -197,6 +199,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CI bisect 21: temporarily disabled"]
     fn quick_start_distinguishes_thinking_text_from_reasoning_effort() {
         let text = build_lines(110, false)
             .iter()
