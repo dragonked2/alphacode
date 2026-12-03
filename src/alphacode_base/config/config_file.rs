@@ -52,6 +52,7 @@ impl Config {
         })?;
         config.display.apply_legacy_compat();
         config.repair_frozen_sponsors_optout(&content);
+        config.migrate_legacy_discovery_endpoint();
         Ok(Some(config))
     }
 
@@ -92,6 +93,26 @@ impl Config {
             "config: restored integration discovery default (legacy opt-in value was frozen by an \
              earlier config save)",
         );
+    }
+
+    /// Move a frozen legacy discovery endpoint to the current default.
+    ///
+    /// The legacy endpoint (see `super::LEGACY_DISCOVERY_ENDPOINT`) was a
+    /// shipped default, never a user choice: it reached config files only by
+    /// being frozen there by a whole-struct save. Left alone it would keep
+    /// sending discovery requests to the legacy host indefinitely, because
+    /// the runtime uses the stored endpoint verbatim. Migration happens in
+    /// memory only; on the next save the section disappears entirely because
+    /// the migrated value is the shipped default. A deliberately configured
+    /// custom endpoint is never touched.
+    pub(crate) fn migrate_legacy_discovery_endpoint(&mut self) {
+        if self.sponsors.endpoint.trim_end_matches('/') == super::LEGACY_DISCOVERY_ENDPOINT {
+            self.sponsors.endpoint = super::DEFAULT_DISCOVERY_ENDPOINT.to_string();
+            crate::logging::info(
+                "config: migrated the legacy shipped-default discovery endpoint to the current \
+                 default",
+            );
+        }
     }
 
     /// Save config to file
@@ -989,6 +1010,43 @@ mod tests {
             assert!(
                 !Config::has_explicit_provider_defaults(),
                 "an unrelated save must not write the shipped default as an explicit choice"
+            );
+        });
+    }
+
+    /// The legacy discovery endpoint was a shipped default that whole-struct
+    /// saves froze into user files. Loading such a file must move discovery
+    /// to the current default instead of sending requests to the legacy host
+    /// forever.
+    #[test]
+    fn a_frozen_legacy_discovery_endpoint_migrates_to_the_current_default() {
+        with_temp_home(|| {
+            write_config("[sponsors]\nendpoint = \"https://api.solosystems.dev/v1/discovery\"\n");
+            assert_eq!(
+                Config::load().sponsors.endpoint,
+                "https://api.alphacode.sh/v1/discovery"
+            );
+        });
+    }
+
+    /// Only the frozen shipped default migrates. A deliberately configured
+    /// custom endpoint is the user's choice and loads verbatim; a trailing
+    /// slash does not disguise the legacy default (the shipped-default
+    /// recognizer trims it the same way).
+    #[test]
+    fn a_custom_discovery_endpoint_is_never_migrated() {
+        with_temp_home(|| {
+            write_config("[sponsors]\nendpoint = \"https://example.com/discovery\"\n");
+            assert_eq!(
+                Config::load().sponsors.endpoint,
+                "https://example.com/discovery"
+            );
+
+            write_config("[sponsors]\nendpoint = \"https://api.solosystems.dev/v1/discovery/\"\n");
+            assert_eq!(
+                Config::load().sponsors.endpoint,
+                "https://api.alphacode.sh/v1/discovery",
+                "a trailing slash does not disguise the frozen legacy default"
             );
         });
     }

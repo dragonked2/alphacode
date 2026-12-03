@@ -749,10 +749,21 @@ fn sponsors_is_default(sponsors: &SponsorsConfig) -> bool {
     sponsors.enabled && is_default_discovery_endpoint(&sponsors.endpoint)
 }
 
+/// The discovery endpoint AlphaCode ships as its default today.
+const DEFAULT_DISCOVERY_ENDPOINT: &str = "https://api.alphacode.sh/v1/discovery";
+
+/// The discovery endpoint earlier builds shipped as their default, on the
+/// legacy discovery host. It only ever entered a user's config file by being
+/// frozen there by a whole-struct save (see [`sponsors_is_default`]), never by
+/// deliberate user choice, so at load it migrates to
+/// [`DEFAULT_DISCOVERY_ENDPOINT`] (see
+/// `Config::migrate_legacy_discovery_endpoint` in `config_file`). It stays
+/// listed in [`is_default_discovery_endpoint`] so a not-yet-migrated file
+/// still serializes as a default section.
+const LEGACY_DISCOVERY_ENDPOINT: &str = "https://api.solosystems.dev/v1/discovery";
+
 /// Endpoints that only ever came from a shipped default, never a user choice.
 fn is_default_discovery_endpoint(endpoint: &str) -> bool {
-    matches!(
-        endpoint.trim_end_matches('/'),
-        "https://api.alphacode.sh/v1/discovery" | "https://api.solosystems.dev/v1/discovery"
-    )
+    let endpoint = endpoint.trim_end_matches('/');
+    endpoint == DEFAULT_DISCOVERY_ENDPOINT || endpoint == LEGACY_DISCOVERY_ENDPOINT
 }
