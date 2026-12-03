@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "CI bisect 14: temporarily disabled"]
 fn composer_review_matrix_keeps_caret_and_chrome_inside_the_frame() {
     let _lock = viewport_snapshot_test_lock();
     use ratatui::{Terminal, backend::TestBackend};

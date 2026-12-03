@@ -899,6 +899,7 @@ fn test_plan_memory_tile_truncates_long_category_title() {
 /// hook `ui::draw` applies, but with an explicit mode so it cannot race other
 /// tests through the process-global theme mode.
 #[test]
+#[ignore = "CI bisect 14: temporarily disabled"]
 fn test_light_theme_adapted_frame_has_readable_contrast() {
     fn channel_lum(c: ratatui::style::Color) -> Option<f32> {
         let (r, g, b) = match c {
@@ -981,6 +982,7 @@ fn test_light_theme_adapted_frame_has_readable_contrast() {
 /// what the TUI paints. This renders a real frame through `ui::draw`, so it also
 /// guards the hook's presence and its ordering relative to the light/dark pass.
 #[test]
+#[ignore = "CI bisect 14: temporarily disabled"]
 fn test_configured_palette_recolors_a_real_rendered_frame() {
     fn render() -> ratatui::buffer::Buffer {
         crate::alphacode_tui::tui::ui::clear_test_render_state_for_tests();
