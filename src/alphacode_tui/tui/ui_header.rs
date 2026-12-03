@@ -1660,7 +1660,7 @@ pub(super) fn draw_workspace_header(frame: &mut Frame, app: &dyn TuiState, area:
     // budgeted it rows; the identity strip renders below it. The band is a
     // fixed chunk above the transcript, so the logo stays on screen no
     // matter how far the transcript scrolls.
-    let banner: Vec<Line<'static>> = Vec::new(); // CI bisect 16 diagnostic: was pinned_banner_lines(area)
+    let banner: Vec<Line<'static>> = pinned_banner_lines(area).into_iter().take(0).collect(); // CI bisect 16 diagnostic: art suppressed, rows still reserved
     let banner_rows = banner.len() as u16;
     if banner_rows > 0 {
         frame.render_widget(
