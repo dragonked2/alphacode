@@ -309,7 +309,29 @@ impl AgentDecisionLoop {
             return false;
         }
         let first = recent[0];
-        recent.iter().filter(|&&t| t == first).count() >= 3
+        if recent.iter().filter(|&&t| t == first).count() >= 3 {
+            return true;
+        }
+        // Repeating cycles are the other stuck shape (§7: detect repeated
+        // strategies, not just repeated calls): A,B,A,B or A,B,C,A,B,C
+        // never trips the same-tool count when the window is mixed, so
+        // check the recent sequence for a period-2 or period-3 cycle.
+        let seq: Vec<&str> = self
+            .recent_tools
+            .iter()
+            .rev()
+            .take(6)
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        for period in [2usize, 3] {
+            if seq.len() >= period * 2 && (period..seq.len()).all(|i| seq[i] == seq[i - period]) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -333,6 +355,42 @@ mod tests {
         loop_decision.record_tool("bash");
         loop_decision.record_tool("read");
         loop_decision.record_tool("write");
+        assert!(!loop_decision.heuristic_loop_detected());
+    }
+
+    #[test]
+    fn heuristic_loop_detection_catches_two_tool_cycle() {
+        // A,B,A,B: the same-tool count alone sees only 2 of each in the
+        // last 5, so this pins the cycle check.
+        let mut loop_decision = AgentDecisionLoop::new(DecisionConfig::off());
+        for tool in ["read", "bash", "read", "bash"] {
+            loop_decision.record_tool(tool);
+        }
+        assert!(loop_decision.heuristic_loop_detected());
+    }
+
+    #[test]
+    fn heuristic_loop_detection_catches_three_tool_cycle() {
+        let mut loop_decision = AgentDecisionLoop::new(DecisionConfig::off());
+        for tool in ["read", "grep", "bash", "read", "grep", "bash"] {
+            loop_decision.record_tool(tool);
+        }
+        assert!(loop_decision.heuristic_loop_detected());
+    }
+
+    #[test]
+    fn heuristic_loop_detection_ignores_broken_cycle_and_pairs() {
+        // A broken cycle (period-2 pattern interrupted) is not a loop.
+        let mut loop_decision = AgentDecisionLoop::new(DecisionConfig::off());
+        for tool in ["read", "bash", "read", "write"] {
+            loop_decision.record_tool(tool);
+        }
+        assert!(!loop_decision.heuristic_loop_detected());
+        // Paired batching A,A,B,B is ordinary work, not a loop.
+        let mut loop_decision = AgentDecisionLoop::new(DecisionConfig::off());
+        for tool in ["read", "read", "bash", "bash"] {
+            loop_decision.record_tool(tool);
+        }
         assert!(!loop_decision.heuristic_loop_detected());
     }
 

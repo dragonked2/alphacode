@@ -1,24 +1,33 @@
 //! Centralized Secret Management Architecture
 //!
-//! # Integration status — NOT wired into the agent loop
+//! # Integration status — wired into the log path only
 //!
-//! This module is a self-contained facility with its own unit tests; nothing
-//! in the agent loop calls it yet. Its public surface (redaction entry
-//! points, `SecretReference` resolution, and the storage API) therefore
-//! looks unused to the compiler even though it is the intended integration
-//! point. Do not cite this module as evidence that running sessions are
-//! protected: today, no tool input, tool output, log line, or model context
-//! passes through it.
+//! The redaction engine has exactly one production caller today: the
+//! logging funnel (`alphacode_logging::Logger::write_with_prefix` passes
+//! every file-bound log line through `redact_for_logs`, Ascension fix for
+//! audit W-06). A detected secret in a free-form log message therefore no
+//! longer reaches the on-disk log verbatim. Everything else in this
+//! module — `SecretReference` resolution, the storage API, redaction of
+//! tool inputs/outputs and model context — still has no caller, and its
+//! public surface looks unused to the compiler even though it is the
+//! intended integration point. Do not cite this module as evidence that
+//! running sessions are protected beyond the log file.
 //!
 //! `dead_code` is allowed here for that reason, with two conditions: every
-//! finding is re-checked when the first caller is wired up, and the
+//! finding is re-checked when a new caller is wired up, and the
 //! encryption path fails closed rather than pretending
 //! (`SecretStore::encrypt_value`).
 //!
-//! ## What actually holds today (storage layer only, for direct callers)
+//! ## What actually holds today
 //!
-//! - **Owner-only storage files**: the on-disk store is written with
-//!   owner-only permissions (see `storage.rs`).
+//! - **Log-file redaction**: every line written to the on-disk log file
+//!   passes the redaction engine in LogsAndTelemetry scope (specific
+//!   key/token shapes and `KEY=value` assignments for known keys; the
+//!   broad 40-char heuristic deliberately does not fire in logs, so git
+//!   SHAs and request ids stay readable).
+//! - **Owner-only storage files** (storage layer, for direct callers):
+//!   the on-disk store is written with owner-only permissions (see
+//!   `storage.rs`).
 //! - **Fail-closed encryption**: `SecretStore::encrypt_value` errors rather
 //!   than storing plaintext when encryption is unavailable.
 //! - **Opaque handles**: a caller that stores a secret through
@@ -27,10 +36,10 @@
 //!
 //! ## What does NOT hold yet
 //!
-//! - **No log/telemetry redaction in practice**: the redaction engine
-//!   exists and is unit-tested, but no logging or telemetry path calls it,
-//!   so secrets can still enter logs, telemetry, and crash reports through
-//!   the ordinary code paths.
+//! - **Log redaction is pattern-bound**: the log path redacts what the
+//!   shared pattern table detects. An unrecognized secret format still
+//!   passes through, and telemetry/crash-report content that does not
+//!   flow through the file-log funnel is not covered.
 //! - **No lifecycle coverage**: input → storage → tool use → output →
 //!   persistence protection is the *design goal*, not current behaviour.
 //!   Model context, tool arguments, and tool results are not routed
@@ -69,7 +78,10 @@ pub use detection::{
     SECRET_PATTERNS, SecretClassifier, SecretPattern, SecretType, classify_secret,
 };
 pub use handles::{HandleMetadata, HandlePermissions, SecretHandle, SecretHandleRegistry};
-pub use redaction::{RedactionContext, RedactionEngine, RedactionResult, RedactionScope};
+pub use redaction::{
+    RedactionContext, RedactionEngine, RedactionResult, RedactionScope, global_redaction_engine,
+    redact_for_logs,
+};
 pub use storage::{SecretEntry, SecretStore, StorageConfig, ZeroizingString};
 
 /// Global secret management instance
