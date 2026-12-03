@@ -583,8 +583,11 @@ async fn send_with_retry_impl(
                     return Ok(response);
                 }
 
-                let body_text = response
-                    .text()
+                // Capped like every other error-body read (W-08
+                // residual): an endpoint that answers an error status
+                // with an endless body must not be buffered whole just
+                // to build the retry error message.
+                let body_text = super::read_body_capped_text(response, super::MAX_ERROR_BODY_BYTES)
                     .await
                     .unwrap_or_else(|_| String::from("<unreadable body>"));
                 let combined = format!("HTTP {status}: {body_text}");

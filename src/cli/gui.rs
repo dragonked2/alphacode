@@ -6810,7 +6810,9 @@ impl Bridge {
                             self.record_workspace_visit(&dir, true);
                         }
                         self.gui_state.last_session_id = Some(target_id.to_string());
-                        let _ = save_gui_state(&self.gui_state);
+                        if let Err(err) = save_gui_state(&self.gui_state) {
+                            eprintln!("[gui] failed to save GUI state after chat resume: {err:#}");
+                        }
                         value
                     }
                     Err(error) => {
