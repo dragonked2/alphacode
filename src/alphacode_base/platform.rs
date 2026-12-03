@@ -797,13 +797,13 @@ mod process_id_tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn parent_process_id_is_live_when_a_parent_exists() {
-        if let Some(parent) = super::parent_process_id() {
-            if parent != std::process::id() {
-                assert!(
-                    is_process_running(parent),
-                    "recorded parent {parent} should still be running"
-                );
-            }
+        if let Some(parent) = super::parent_process_id()
+            && parent != std::process::id()
+        {
+            assert!(
+                is_process_running(parent),
+                "recorded parent {parent} should still be running"
+            );
         }
     }
 
