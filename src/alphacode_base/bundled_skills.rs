@@ -565,7 +565,7 @@ mod tests {
         }
     }
 
-    #[test]
+! parent skill while pres    #[test]
     fn bundled_skill_names_are_unique_and_lowercase() {
         let mut seen = std::collections::HashSet::new();
         for name in bundled_skill_names() {

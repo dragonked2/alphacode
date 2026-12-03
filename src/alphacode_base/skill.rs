@@ -2805,7 +2805,12 @@ mod tests {
                 "message must not route to craft: {message}"
             );
         }
-    }
+s/*.md`).
+    /// Keyed by filename relative to the skill directory.
+    pub reference_files: HashMap<String, String>,
+}
+
+#[    }
 
     // --- Regression tests: ensure every alphacode binary ships with the
     // bundled `/bugbounty` skill embedded at compile time. These guard against

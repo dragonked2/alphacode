@@ -15,7 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   the remaining differences are measured and named. It auto-invokes on
   craft/create/build/clone/recreate-style requests and can be run manually
   with `/craft`.
+ngelog
 
+All n
 ## [1.1.32]
 
 - Improved desktop chat readiness, photo submission and retry, small-window layout, and terminal panel focus.
