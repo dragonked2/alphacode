@@ -288,3 +288,32 @@ to reflect a chain you did not execute.
 # Generate report from findings
 /report build
 ```
+
+---
+
+## 8. SUBMISSION TRANSACTIONS (the runtime ledger)
+
+The lifecycle above ends at the report draft. The SUBMISSION itself is
+a transaction owned by the runtime's submission ledger
+(`submissions.json` in the hunt directory), with the state machine:
+
+DISCOVERED → VALIDATING → VALIDATED → REPORT_DRAFTED →
+AWAITING_APPROVAL → SUBMISSION_IN_PROGRESS → SUBMITTED → TRIAGED →
+RESOLVED / CLOSED, with SUBMISSION_UNCERTAIN as the only detour out of
+SUBMISSION_IN_PROGRESS.
+
+Rules that override any instinct to "just submit it again":
+- No transition to SUBMISSION_IN_PROGRESS without a recorded human
+  approval. Approval is a ledger event with a name and a note.
+- Exactly one submission per finding and per root cause — across
+  sessions. The ledger persists; a resumed session sees prior
+  submissions and refuses duplicates (the refusal is itself recorded).
+- Uncertain outcome ⇒ reconcile, never retry. Inspect the platform's
+  actual reports first: found ⇒ record the real report ID and move to
+  SUBMITTED; not found ⇒ return to AWAITING_APPROVAL with the approval
+  voided, so a human decides again.
+- Report IDs are verified against the platform adapter's shape
+  (numeric on HackerOne/Intigriti/YesWeHack, alphanumeric on
+  Bugcrowd). An unverifiable ID does not confirm a submission.
+- Drive it with `alphacode bug-bounty submissions --dir <hunt_dir>
+  <begin|validate|draft|request-approval|approve|start|uncertain|reconcile|confirm|triage|close|list>`.

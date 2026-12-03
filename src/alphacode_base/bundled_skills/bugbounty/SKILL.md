@@ -603,6 +603,64 @@ Fix: 1-2 sentences
 Negative results: exact tested conditions, observation limits, and untested cases
 ```
 
+## RELIABILITY CORE (mandatory — enforced by the runtime, not by goodwill)
+
+The runtime wraps every hunt in controls that exist because real
+sessions failed without them. Work WITH them:
+
+### Tool compatibility gate
+- Before any tool runs, the executor probes the binary's version and
+  identity and validates arguments against what that version supports.
+  An `INVALID_ARGUMENT` or identity failure is permanent: fix the call
+  or drop the technique — never re-run the same command and hope.
+- Failures arrive classified (timeout, missing dependency, permission,
+  output validation, duplicate action…). Permanent failures are
+  recorded in `failed-signatures.json` and are skipped automatically on
+  resume. Transient failures retry with bounded backoff only.
+
+### Program and scope decisions
+- If the hunt directory contains `program.json`, its scope is the law:
+  assets outside it are excluded before testing, and every candidate
+  target gets a recorded decision in `scope-decisions.json`. Uncertain
+  means excluded until the program brief clarifies it.
+- No program file means the permissive default applies to the single
+  workflow target only — do not widen it yourself.
+
+### Structured results
+- Reason from the per-task structured summaries (status, targets
+  tested, observations, potential findings, errors, artifact paths),
+  not from raw tool output. Raw output is evidence in artifacts;
+  request the specific lines you need instead of re-reading dumps.
+
+### Submission transactions (exactly once)
+- A finding becomes a report ONLY through the submission ledger:
+  `alphacode bug-bounty submissions --dir <hunt_dir> begin|validate|draft|request-approval|approve|start|confirm|triage|close`
+- `validate` runs the reportability gate (scope, proof, impact,
+  reproduction, duplicates, program policy). A failing gate ends the
+  matter — fix the finding or drop it; never argue with the gate.
+- `start` requires a recorded human approval (`approve --by <name>`).
+  No approval, no submission. Ever.
+- If a submission attempt's outcome is uncertain (timeout, crash),
+  mark it `uncertain` and RECONCILE against the platform's real state
+  before any further action. A failed confirmation is not proof of
+  failure, and a retry without reconciliation is how duplicate reports
+  happen.
+- The platform report ID is recorded and shape-verified by the
+  platform adapter. "I clicked submit" is not a submission.
+
+### Quality metrics
+- Each run writes `metrics.json` (scope accuracy, validation rate,
+  tool failure/recovery rates, submission duplication rate). Rates the
+  run did not measure are reported as absent — never invent a number.
+- Submission duplication rate must be 0. If it is not, stop and report
+  what happened instead of continuing the hunt.
+
+### The honest negative
+- "No reportable findings" is a valid, respectable conclusion of a
+  hunt. Scanner severity is not vulnerability severity: an alert
+  without demonstrated impact is an observation, not a finding, and
+  must never be inflated into a report.
+
 ## PRIORITIZATION AND SEVERITY
 
 Prioritize tests by reachable consequences, observed prerequisites, a decisive

@@ -1230,6 +1230,148 @@ pub(crate) enum BugBountyCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Print a blank program definition (program.json) for a platform.
+    /// The template contains structure only — no targets; fill in the
+    /// scope from the program brief and place it in the hunt directory.
+    ProgramTemplate {
+        /// Platform: hackerone, bugcrowd, intigriti, yeswehack, or a
+        /// custom label
+        #[arg(long, default_value = "hackerone")]
+        platform: String,
+    },
+    /// Inspect and drive the submission transaction ledger of a hunt
+    /// directory. Submissions are exactly-once, approval-gated, and
+    /// reconciled — never blind-retried.
+    Submissions {
+        /// Hunt directory holding submissions.json (and program.json)
+        #[arg(long, default_value = "bugbounty_output")]
+        dir: String,
+
+        /// Emit JSON output
+        #[arg(long)]
+        json: bool,
+
+        #[command(subcommand)]
+        action: SubmissionCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum SubmissionCommand {
+    /// List all submission records and their states.
+    List,
+    /// Open a submission transaction for a finding (state DISCOVERED).
+    Begin {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+        /// Report title
+        #[arg(long)]
+        title: String,
+        /// Root-cause identity (dedup key across findings and sessions)
+        #[arg(long)]
+        root_cause: Option<String>,
+        /// Platform label (default: the program's, else hackerone)
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Evaluate a finding against the reportability gate (scope, proof,
+    /// impact, reproduction, duplicates, program policy).
+    Validate {
+        /// Finding identifier (must have a submission record)
+        #[arg(long)]
+        finding_id: String,
+        /// Path to the finding JSON
+        #[arg(long)]
+        finding: String,
+        /// Path to observed HTTP exchanges JSON (default: none)
+        #[arg(long)]
+        observed: Option<String>,
+    },
+    /// Mark a validated finding's report as drafted.
+    Draft {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+    },
+    /// Move a drafted report to AWAITING_APPROVAL.
+    RequestApproval {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+    },
+    /// Record the user's explicit approval for a submission.
+    Approve {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+        /// Who approved
+        #[arg(long)]
+        by: String,
+        /// Approval note
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Begin the (single) submission attempt. Requires approval.
+    Start {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+    },
+    /// Mark an in-progress submission's outcome as uncertain. Never
+    /// retry from here — reconcile.
+    Uncertain {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+        /// What happened (timeout, crash, lost session)
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Reconcile an uncertain submission against the platform's actual
+    /// state: with --report-id when the report is found on the platform,
+    /// without when inspection found no submission (voids approval).
+    Reconcile {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+        /// Report id observed on the platform, if any
+        #[arg(long)]
+        report_id: Option<String>,
+        /// Who reconciled
+        #[arg(long, default_value = "operator")]
+        by: String,
+        /// Inspection note
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Confirm an in-progress submission with its platform report id.
+    Confirm {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+        /// Report id issued by the platform
+        #[arg(long)]
+        report_id: String,
+    },
+    /// Mark a submitted report as triaged.
+    Triage {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+    },
+    /// Close a submission record (resolved or closed).
+    Close {
+        /// Finding identifier
+        #[arg(long)]
+        finding: String,
+        /// Close as resolved (default: closed without resolution)
+        #[arg(long)]
+        resolved: bool,
+        /// Closing note
+        #[arg(long, default_value = "")]
+        note: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
