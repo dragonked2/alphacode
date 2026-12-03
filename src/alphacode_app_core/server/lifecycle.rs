@@ -174,9 +174,9 @@ pub(crate) fn spawn_temporary_lifecycle_monitor(
             // and the user expects it gone. Shut down once the owner has been
             // gone for the grace period, so a quick restart can still reuse the
             // running server instead of racing a death.
-            let owner_gone = policy
-                .owner_pid
-                .is_some_and(|owner_pid| owner_pid != std::process::id() && !process_alive(owner_pid));
+            let owner_gone = policy.owner_pid.is_some_and(|owner_pid| {
+                owner_pid != std::process::id() && !process_alive(owner_pid)
+            });
             if owner_gone {
                 match owner_gone_since {
                     None => {
@@ -302,7 +302,8 @@ mod tests {
 
     #[test]
     fn temporary_policy_requires_explicit_marker() {
-        let _guard = EnvGuard::capture(&[TEMPORARY_SERVER_ENV_KEY, SERVER_SCOPE_ENV, OWNER_PID_ENV]);
+        let _guard =
+            EnvGuard::capture(&[TEMPORARY_SERVER_ENV_KEY, SERVER_SCOPE_ENV, OWNER_PID_ENV]);
         crate::alphacode_core::env::remove_var(TEMPORARY_SERVER_ENV_KEY);
         crate::alphacode_core::env::remove_var(SERVER_SCOPE_ENV);
         crate::alphacode_core::env::set_var(OWNER_PID_ENV, "123");
