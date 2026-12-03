@@ -7,6 +7,7 @@
 pub mod watchdog;
 
 use chrono::Local;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -337,6 +338,29 @@ fn log_dir() -> Option<PathBuf> {
     crate::alphacode_storage::logs_dir().ok()
 }
 
+/// Pass a free-form log message through the secret-redaction engine
+/// (audit W-06 — the first production wiring of `secret_management`).
+///
+/// Free-form messages are the log surface structured field redaction
+/// cannot cover: tool errors, provider responses, and command echoes
+/// regularly embed keys, tokens, and `KEY=value` config fragments. Every
+/// file-bound line funnels through `Logger::write_with_prefix`, so
+/// redacting here means no detected secret reaches the on-disk log
+/// verbatim. The engine's `likely_contains_secrets` scan is the fast
+/// path: a message with no pattern match is borrowed unchanged, so
+/// ordinary logging pays only the scan, never an allocation. The
+/// LogsAndTelemetry scope deliberately spares the broad 40-char
+/// heuristic, so git SHAs and request ids survive (see
+/// `secret_management::redaction`).
+fn redact_log_message(message: &str) -> Cow<'_, str> {
+    let engine = crate::alphacode_app_core::secret_management::global_redaction_engine();
+    if engine.likely_contains_secrets(message) {
+        Cow::Owned(crate::alphacode_app_core::secret_management::redact_for_logs(message).redacted)
+    } else {
+        Cow::Borrowed(message)
+    }
+}
+
 impl Logger {
     fn new() -> Option<Self> {
         let log_dir = log_dir()?;
@@ -364,8 +388,13 @@ impl Logger {
     /// shared log-state lock is taken. Rendering it here would re-enter the
     /// lock that owns the task-context map and deadlock, because the logger
     /// and the context map now share a single mutex (audit finding M25).
+    ///
+    /// The message is passed through [`redact_log_message`] first: this is
+    /// the single funnel every file-bound log line traverses, so redacting
+    /// here is what makes the guarantee hold for all of them (W-06).
     fn write_with_prefix(&mut self, level: &str, message: &str, prefix: &str) {
         let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let message = redact_log_message(message);
         let line = format!("[{}] [{}] {}{}\n", timestamp, level, prefix, message);
         if let Err(err) = self.file.write_all(line.as_bytes()) {
             eprintln!("alphacode logger write failed: {err}");
@@ -941,6 +970,53 @@ mod tests {
             sanitize_log_value("failed\nhttps://login.example.com/cb?code=secret&state=abc"),
             "failed https://login.example.com/cb?<redacted>"
         );
+    }
+
+    #[test]
+    fn log_messages_redact_planted_secrets() {
+        // W-06 regression: a detected secret in a free-form log message
+        // must not survive to the log file. Fixtures are the canonical
+        // documentation example shapes the shared pattern table matches.
+        let out = redact_log_message("provider error echoed credentials AKIAIOSFODNN7EXAMPLE");
+        assert!(
+            !out.contains("AKIAIOSFODNN7EXAMPLE"),
+            "secret survived redaction: {out}"
+        );
+        assert!(
+            out.contains("[REDACTED_AWS_ACCESS_KEY]"),
+            "unexpected redaction shape: {out}"
+        );
+
+        let out = redact_log_message("clone failed for token ghp_0123456789abcdefghijklmnopqrstuv");
+        assert!(
+            !out.contains("ghp_0123456789abcdefghijklmnopqrstuv"),
+            "secret survived redaction: {out}"
+        );
+
+        let out = redact_log_message("DEEPSEEK_API_KEY=fixture-value-123");
+        assert!(!out.contains("fixture-value-123"), "got: {out}");
+        assert!(out.contains("DEEPSEEK_API_KEY="), "got: {out}");
+    }
+
+    #[test]
+    fn log_messages_without_secrets_pass_through_borrowed() {
+        // The fast path must not allocate or alter ordinary lines.
+        let msg = "session started for workspace /home/user/project";
+        let out = redact_log_message(msg);
+        assert_eq!(out, msg);
+        assert!(
+            matches!(out, Cow::Borrowed(_)),
+            "clean message should be borrowed, not rebuilt"
+        );
+    }
+
+    #[test]
+    fn log_messages_spare_long_hex_identifiers() {
+        // A 40-char git SHA is not a secret and must stay readable in
+        // logs (the log scope excludes the broad 40-char heuristic).
+        let msg = "checked out c30ed6b86537538b56d9f518162c810bf187837d for workspace";
+        let out = redact_log_message(msg);
+        assert_eq!(out, msg);
     }
 
     #[test]

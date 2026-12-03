@@ -176,6 +176,35 @@ pub(crate) static DIRECT_PATTERN_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|
         .collect()
 });
 
+/// Assignment patterns in detection form (whole `KEY=value` line, no
+/// capture group), compiled once from the shared [`ASSIGNMENT_KEY_TYPES`]
+/// list (W-17). Both consumers used to rebuild these with
+/// `Regex::new(...).unwrap()` on every classifier/engine construction.
+pub(crate) static ASSIGNMENT_DETECTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    ASSIGNMENT_KEY_TYPES
+        .iter()
+        .map(|(key, _)| {
+            Regex::new(&format!(r"(?m)^\s*{}\s*=\s*[^\r\n]+", regex::escape(key)))
+                .expect("built-in assignment pattern must compile")
+        })
+        .collect()
+});
+
+/// Assignment patterns in redaction form: group 1 is the `KEY = ` prefix,
+/// which the replacement template preserves while the value is redacted.
+/// Compiled once from the same shared key list (W-17). (The group parens
+/// are load-bearing: an earlier copy had a stray `)` that closed no group
+/// and made `Regex::new` fail on first use.)
+pub(crate) static ASSIGNMENT_REDACTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    ASSIGNMENT_KEY_TYPES
+        .iter()
+        .map(|(key, _)| {
+            Regex::new(&format!(r"(?m)^(\s*{}\s*=\s*)[^\r\n]+", regex::escape(key)))
+                .expect("built-in assignment pattern must compile")
+        })
+        .collect()
+});
+
 /// Assignment-style keys (`NAME=value`) whose values are secrets, shared by
 /// detection's keyword patterns and redaction's assignment patterns so the
 /// key lists cannot drift either.
@@ -279,11 +308,13 @@ impl SecretClassifier {
 
         // Assignment patterns for environment variables and config. The
         // key list is the shared ASSIGNMENT_KEY_TYPES table, also used by
-        // the redaction engine's assignment patterns.
-        for &(key, secret_type) in ASSIGNMENT_KEY_TYPES {
-            let pattern =
-                Regex::new(&format!(r"(?m)^\s*{}\s*=\s*[^\r\n]+", regex::escape(key))).unwrap();
-            map.entry(secret_type).or_default().push(pattern);
+        // the redaction engine's assignment patterns; the regexes are the
+        // shared once-compiled ASSIGNMENT_DETECTION_REGEXES (W-17).
+        for ((_, secret_type), pattern) in ASSIGNMENT_KEY_TYPES
+            .iter()
+            .zip(ASSIGNMENT_DETECTION_REGEXES.iter())
+        {
+            map.entry(*secret_type).or_default().push(pattern.clone());
         }
 
         map

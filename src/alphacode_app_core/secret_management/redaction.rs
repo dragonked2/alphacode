@@ -3,7 +3,10 @@
 //! Provides structured redaction with provenance tracking for different
 //! output channels (model context, logs, telemetry, session exports, etc.).
 
-use super::detection::{ASSIGNMENT_KEY_TYPES, DIRECT_PATTERN_REGEXES, DIRECT_PATTERN_SPECS};
+use super::detection::{
+    ASSIGNMENT_KEY_TYPES, ASSIGNMENT_REDACTION_REGEXES, DIRECT_PATTERN_REGEXES,
+    DIRECT_PATTERN_SPECS,
+};
 use crate::secret_management::SecretType;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -124,26 +127,46 @@ impl RedactionEngine {
             .iter()
             .zip(DIRECT_PATTERN_REGEXES.iter())
         {
+            let mut scopes = all_scopes.clone();
+            // `Minimal` means what its documentation says — only
+            // high-confidence direct patterns. Previously no pattern
+            // carried Minimal in its scope list, so a Minimal context
+            // silently redacted nothing at all.
+            if spec.confidence >= 0.9 {
+                scopes.push(RedactionScope::Minimal);
+            }
+            // The broad AWS-secret heuristic (any 40-char base64-ish run,
+            // confidence 0.7) must not fire for logs/telemetry: log lines
+            // legitimately carry 40-char git SHAs, request ids, and
+            // content hashes, and redacting them would destroy the log's
+            // diagnostic value. The specific patterns (AKIA ids, tokens,
+            // private keys, assignments below) still protect logs; the
+            // heuristic keeps firing for model context, exports, debug
+            // output, and Full scope.
+            if spec.secret_type == SecretType::AwsSecretKey {
+                scopes.retain(|s| *s != RedactionScope::LogsAndTelemetry);
+            }
             self.patterns.push(RedactionPattern {
                 secret_type: spec.secret_type,
                 pattern: regex.clone(),
                 replacement: spec.replacement.to_string(),
                 confidence: spec.confidence,
-                scopes: all_scopes.clone(),
+                scopes,
             });
         }
 
         // Assignment patterns (environment variables, config files), from
-        // the same shared key list detection uses.
-        for &(key, secret_type) in ASSIGNMENT_KEY_TYPES {
-            // Keep the key (group 1) and redact the value. The previous
-            // pattern had a stray ")" that closed no group, so Regex::new
-            // failed with "unopened group" and .unwrap() panicked on first use.
-            let pattern = Regex::new(&format!(r"(?m)^(\s*{}\s*=\s*)[^\r\n]+", regex::escape(key)))
-                .expect("assignment pattern is a valid literal");
+        // the same shared key list detection uses; the regexes are the
+        // shared once-compiled ASSIGNMENT_REDACTION_REGEXES (W-17).
+        // Group 1 is the `KEY = ` prefix, which the replacement keeps
+        // while the value is redacted.
+        for ((key, secret_type), pattern) in ASSIGNMENT_KEY_TYPES
+            .iter()
+            .zip(ASSIGNMENT_REDACTION_REGEXES.iter())
+        {
             self.assignment_patterns.push(RedactionPattern {
-                secret_type,
-                pattern,
+                secret_type: *secret_type,
+                pattern: pattern.clone(),
                 replacement: format!("${{1}}[REDACTED_{}]", key),
                 confidence: 0.8,
                 scopes: all_scopes.clone(),
@@ -458,6 +481,64 @@ mod tests {
 
         // But if we use a scope that doesn't include model context...
         // (All default patterns include ModelContext, so this would still redact)
+    }
+
+    #[test]
+    fn test_logs_scope_spares_long_hex_identifiers() {
+        // The 40-char AWS-secret heuristic must not fire for logs: a git
+        // SHA is 40 hex chars and appears in log lines constantly, and
+        // redacting it would destroy the log's diagnostic value.
+        let sha = "c30ed6b86537538b56d9f518162c810bf187837d";
+        let text = format!("checked out {sha} for workspace");
+        let result = redact_for_logs(&text);
+        assert!(
+            !result.has_redactions,
+            "log line mangled: {}",
+            result.redacted
+        );
+        assert_eq!(result.redacted, text);
+
+        // The same bare 40-char value in a Full context is still treated
+        // as a possible AWS secret key — the exclusion is log-scoped only.
+        let engine = RedactionEngine::new(RedactionScope::Full);
+        let result = engine.redact(&text, RedactionContext::default());
+        assert!(result.has_redactions);
+    }
+
+    #[test]
+    fn test_logs_scope_still_redacts_specific_secrets() {
+        // Specific, unambiguous patterns keep protecting logs.
+        let result = redact_for_logs("provider echoed key AKIAIOSFODNN7EXAMPLE in error");
+        assert!(result.has_redactions);
+        assert!(!result.redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(result.redacted.contains("[REDACTED_AWS_ACCESS_KEY]"));
+
+        // Assignment rules keep the key name and redact the value.
+        let result = redact_for_logs("DEEPSEEK_API_KEY=fixture-value-123");
+        assert!(result.has_redactions);
+        assert!(!result.redacted.contains("fixture-value-123"));
+        assert!(result.redacted.contains("DEEPSEEK_API_KEY="));
+    }
+
+    #[test]
+    fn test_minimal_scope_redacts_only_high_confidence_direct_patterns() {
+        // Minimal is documented as "only high-confidence direct
+        // patterns"; before the Ascension fix no pattern carried the
+        // Minimal scope, so it silently redacted nothing.
+        let engine = RedactionEngine::new(RedactionScope::Minimal);
+        let ctx = RedactionContext {
+            scope: RedactionScope::Minimal,
+            ..Default::default()
+        };
+        // High-confidence direct pattern: redacted under Minimal.
+        let result = engine.redact("key AKIAIOSFODNN7EXAMPLE", ctx.clone());
+        assert!(result.has_redactions);
+        // Assignment rules are not direct patterns: untouched.
+        let result = engine.redact("DEEPSEEK_API_KEY=fixture-value-123", ctx.clone());
+        assert!(!result.has_redactions, "got: {}", result.redacted);
+        // The 0.7-confidence heuristic is not high-confidence: untouched.
+        let result = engine.redact("c30ed6b86537538b56d9f518162c810bf187837d", ctx);
+        assert!(!result.has_redactions);
     }
 
     #[test]
