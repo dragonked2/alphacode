@@ -3655,6 +3655,26 @@ mod tests {
         (tx, rx)
     }
 
+    /// Run the pump task until it has consumed everything sent so far
+    /// and parked on the full writer queue.
+    ///
+    /// The coalescing assertions below are only meaningful once both
+    /// deltas sit merged in the pump's pending buffer, and the writer
+    /// queue must stay full until that moment: freeing a slot earlier
+    /// lets the pump flush a partial delta, so the test outcome hinged
+    /// on whether a fixed 200 ms sleep happened to cover the pump's
+    /// scheduling latency — a coin flip that fails on a stalled runner.
+    /// These tests run on tokio's current-thread runtime, where each
+    /// yield hands the runtime to the pump until it parks, so the loop
+    /// makes consumption deterministic rather than timed; the short
+    /// sleeps are margin for the pump's own wakeups, not the mechanism.
+    async fn settle_pump() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test]
     async fn pump_coalesces_deltas_behind_a_full_queue_without_losing_text() {
         let (inbox_tx, inbox_rx) = tokio::sync::mpsc::unbounded_channel::<ServerEvent>();
@@ -3667,9 +3687,13 @@ mod tests {
         );
         inbox_tx.send(text_delta("a")).expect("inbox open");
         inbox_tx.send(text_delta("b")).expect("inbox open");
-        // Give the pump time to consume both deltas into its coalescing
-        // buffer (the writer queue is full, so they cannot flush yet).
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Both deltas must be merged into the pending buffer before any
+        // writer slot frees; settle_pump runs the pump to that point.
+        settle_pump().await;
+        // Close the producer side before draining: the only flush paths
+        // left (writer reserve, shutdown tail flush) both send the
+        // single merged pending event, never a partial one.
+        drop(inbox_tx);
         // Free the single writer slot: the coalesced buffer must arrive
         // as ONE delta, in order, with nothing lost.
         match writer_rx.recv().await {
@@ -3680,7 +3704,6 @@ mod tests {
             Some(ServerEvent::TextDelta { text }) => assert_eq!(text, "ab"),
             other => panic!("expected one coalesced TextDelta, got {other:?}"),
         }
-        drop(inbox_tx);
         tokio::time::timeout(Duration::from_secs(5), pump)
             .await
             .expect("pump exits once producers are gone")
@@ -3702,11 +3725,19 @@ mod tests {
         );
         inbox_tx.send(text_delta("x")).expect("inbox open");
         inbox_tx.send(text_delta("y")).expect("inbox open");
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Run the pump until both deltas are merged in its pending
+        // buffer (see settle_pump); with the writer stalled and the
+        // inbox still open it has no exit path, so this is a state
+        // assertion, not a timing one.
+        settle_pump().await;
         assert!(
             !pump.is_finished(),
             "pump must wait, not disconnect, while under the coalescing cap"
         );
+        // Close the producer side before freeing a writer slot, so the
+        // held buffer flushes as the one merged delta (see the
+        // coalescing test above).
+        drop(inbox_tx);
         match writer_rx.recv().await {
             Some(ServerEvent::Ack { id: 0 }) => {}
             other => panic!("expected the filler Ack, got {other:?}"),
@@ -3715,7 +3746,6 @@ mod tests {
             Some(ServerEvent::TextDelta { text }) => assert_eq!(text, "xy"),
             other => panic!("expected the held coalesced TextDelta, got {other:?}"),
         }
-        drop(inbox_tx);
         tokio::time::timeout(Duration::from_secs(5), pump)
             .await
             .expect("pump exits once producers are gone")

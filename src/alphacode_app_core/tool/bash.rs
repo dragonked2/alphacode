@@ -1388,7 +1388,13 @@ mod utf8_truncation_tests {
             status.wake,
             "automatic handoff must wake the originating agent"
         );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        // Completion includes shell startup and scheduling on a shared runner;
+        // this regression checks retained output and wake behavior, not latency.
+        #[cfg(windows)]
+        let completion_budget = Duration::from_secs(120);
+        #[cfg(not(windows))]
+        let completion_budget = Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + completion_budget;
         loop {
             let status = manager
                 .status(task_id)
@@ -1415,7 +1421,8 @@ mod utf8_truncation_tests {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "background task did not finish"
+                "background task {task_id} did not finish within {completion_budget:?}; last status: {:?}",
+                status.status
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
