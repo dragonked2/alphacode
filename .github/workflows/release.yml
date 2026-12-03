@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
+    inputs:
+      announce_discord:
+        description: "Post the published release announcement to Discord"
+        type: boolean
+        default: false
 # Only one release build may publish a given ref at a time. Without this, two
 # runs for the same tag race: moving the tag to a newer commit while the
 # previous run is still uploading starts a second run, and the two then attach
@@ -755,6 +760,7 @@ jobs:
         run: gh release edit "$RELEASE_TAG" --draft=false --latest
 
       - name: Post release announcement to Discord
+        if: github.event_name == 'workflow_dispatch' && inputs.announce_discord
         shell: bash
         env:
           WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}

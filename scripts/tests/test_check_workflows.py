@@ -199,6 +199,26 @@ class RealWorkflowTests(unittest.TestCase):
             "the release job must check out the repo before the Discord step",
         )
 
+    def test_discord_announcement_requires_explicit_dispatch_opt_in(self):
+        document = yaml.safe_load(
+            (_SCRIPT.parents[1] / ".github/workflows/release.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        # PyYAML's YAML 1.1 loader treats the GitHub Actions `on` key as True.
+        triggers = document.get("on", document.get(True))
+        option = triggers["workflow_dispatch"]["inputs"]["announce_discord"]
+        self.assertEqual(option["type"], "boolean")
+        self.assertIs(option["default"], False)
+        announce = next(
+            step for step in document["jobs"]["release"]["steps"]
+            if step.get("name") == "Post release announcement to Discord"
+        )
+        self.assertEqual(
+            announce["if"],
+            "github.event_name == 'workflow_dispatch' && inputs.announce_discord",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
