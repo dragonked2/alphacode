@@ -37,6 +37,15 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- On Linux, `alphacode gui` and `alphacode --gui` open the workbench in the
+  default browser without requiring GTK/WebKit development packages. Browser
+  mode exits cleanly on Ctrl+C.
+- Desktop reconnects use capped exponential backoff with jitter and reset
+  after a successful connection. Streaming transcript following is scheduled
+  with the browser's animation frames and respects scrolling away.
+- Shared text wrapping tokenizes without allocating a temporary token list
+  and keeps emoji sequences and combining marks intact when splitting long
+  words.
 - Turn-recovery classification now also treats a promise to *keep
   monitoring after the turn ends* as remaining work, so those turns no
   longer close at a checkpoint.

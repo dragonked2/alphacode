@@ -2,6 +2,8 @@
 
 Run `alphacode --gui` or `alphacode gui` to open the React desktop workbench. Windows uses Microsoft Edge WebView2 and macOS uses WKWebView. The Windows shortcut starts the same desktop app through the adjacent `alphacode.exe`. Release binaries include the frontend assets.
 
+On Ubuntu and other Linux desktops, both commands open the same workbench in your default browser. No GTK or WebKit development packages are required. Install a browser and `xdg-utils` (`sudo apt install xdg-utils` on Ubuntu), then run `alphacode gui` from your project directory. Keep the launching terminal open; press Ctrl+C there to stop the local server. Closing the browser tab leaves the server running so you can reopen the printed local URL. Linux currently uses a browser window rather than an embedded native webview. Headless machines can use the printed URL from a browser on the same machine; the bridge listens on loopback only.
+
 The desktop opens in the directory you launched it from. If that directory is your home folder, the executable's installation directory, or unavailable, AlphaCode checks your saved workspace. Use **Open Folder** to switch workspaces.
 
 ## Chat and models
@@ -19,6 +21,8 @@ The **Terminal** tab runs shell commands in the selected workspace. If a command
 ## Other launch options
 
 Use `alphacode gui --web` to open the same React interface in your default browser, or `alphacode gui --once` to print the local status as JSON. If the Windows desktop fails during startup, check the Microsoft Edge WebView2 Runtime installation and start AlphaCode again.
+
+The browser server shuts down with Ctrl+C. Interrupted GUI connections retry automatically with increasing delays, up to approximately 36 seconds between attempts, and return to the initial delay after reconnecting.
 
 ## Build and verify
 

@@ -201,7 +201,10 @@ export function ConversationView({
 
   useEffect(() => {
     if (activeTab === 'chat' && !searchOpen && followLatest.current && messages.length > 0) {
-      scrollToLatest();
+      const frame = window.requestAnimationFrame(() => {
+        if (followLatest.current) scrollToLatest();
+      });
+      return () => window.cancelAnimationFrame(frame);
     }
   }, [activeTab, messages, searchOpen, scrollToLatest]);
 

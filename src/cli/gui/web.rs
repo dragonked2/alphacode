@@ -900,6 +900,9 @@ async fn bind_gui_listener() -> Result<TcpListener> {
 }
 
 pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
+    // Linux uses the same local workbench in the system browser without
+    // requiring GTK/WebKit development packages in CLI installations.
+    let open_browser = open_browser || cfg!(target_os = "linux");
     if !open_browser {
         crate::cli::gui::desktop::hide_console_if_standalone();
     }
@@ -962,9 +965,8 @@ pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
             eprintln!("Could not open browser automatically: {e}");
             eprintln!("Open manually: {url}");
         }
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-        }
+        tokio::signal::ctrl_c().await?;
+        Ok(())
     } else {
         println!("Launching AlphaCode Native Desktop Window...");
         tokio::task::block_in_place(|| crate::cli::gui::desktop::run_desktop_window(&url))

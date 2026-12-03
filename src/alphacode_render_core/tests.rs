@@ -217,6 +217,28 @@ fn wrap_hard_splits_overlong_word() {
 }
 
 #[test]
+fn wrap_preserves_emoji_sequences_and_combining_marks() {
+    for text in ["a👩‍💻b👩‍💻c", "ae\u{301}be\u{301}c", "a🇪🇬b🇪🇬c"] {
+        let line = StyledLine::from_spans(vec![StyledSpan::plain(text)]);
+        let wrapped = wrap_line(&line, 2, &ColumnWidth);
+        assert_eq!(
+            wrapped
+                .iter()
+                .map(StyledLine::plain_text)
+                .collect::<String>(),
+            text
+        );
+        for line in wrapped {
+            let text = line.plain_text();
+            assert!(ColumnWidth.measure(&text) <= 2, "{text:?}");
+            assert!(!text.starts_with('\u{301}'));
+            assert!(!text.starts_with('\u{200d}'));
+            assert!(!text.ends_with('\u{200d}'));
+        }
+    }
+}
+
+#[test]
 fn wrap_keeps_alignment() {
     let line = StyledLine::aligned(
         vec![StyledSpan::plain("one two three four five")],
