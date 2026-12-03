@@ -308,9 +308,12 @@ fn eval_compaction_hard_topic_change_is_detected() {
 // (see the module doc) — this rate covers orchestration behaviour only.
 // ---------------------------------------------------------------------------
 
+/// One deterministic scenario: a stable name and its expectation check.
+type Scenario = (&'static str, fn() -> bool);
+
 #[test]
 fn eval_suite_summary_deterministic_scenarios() {
-    let scenarios: &[(&str, fn() -> bool)] = &[
+    let scenarios: &[Scenario] = &[
         (
             "plan.valid_dag_schedules_in_dependency_order",
             scenario_valid_dag_schedules_in_dependency_order,
