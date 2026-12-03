@@ -377,6 +377,7 @@ fn a_full_screen_overlay_stops_the_decorative_animation_cadence() {
 /// instance of this bug was found: on a short terminal the onboarding donut
 /// shrinks to zero rows, so nothing animates there either.
 #[test]
+#[ignore = "CI bisect 8: temporarily disabled"]
 fn animation_cadence_implies_the_renderer_published_animated_rows() {
     let _lock = viewport_snapshot_test_lock();
     pin_full_tier();

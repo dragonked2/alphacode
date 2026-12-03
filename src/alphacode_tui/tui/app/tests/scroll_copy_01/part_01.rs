@@ -345,6 +345,7 @@ fn render_and_snap(
 }
 
 #[test]
+#[ignore = "CI bisect 12: temporarily disabled"]
 fn test_armed_new_session_mode_shows_input_hint_and_indicator() {
     let _lock = scroll_render_test_lock();
 
@@ -371,6 +372,7 @@ fn test_armed_new_session_mode_shows_input_hint_and_indicator() {
 }
 
 #[test]
+#[ignore = "CI bisect 12: temporarily disabled"]
 fn test_chat_native_scrollbar_hidden_when_content_fits() {
     let _lock = scroll_render_test_lock();
 

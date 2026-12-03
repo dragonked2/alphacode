@@ -201,7 +201,13 @@ pub(super) fn draw_footer(
     } else {
         width
     };
-    let line = action_line(&actions, left_width);
+    // The top border's title is padded (" Message "): a blank cell sits
+    // between the corner rule and the first glyph. Give the bottom label
+    // the same convention — one leading blank — so the footer reads
+    // "── / commands" like the top reads "── Message", instead of
+    // "──/ commands" hard against the corner.
+    let mut line = action_line(&actions, left_width.saturating_sub(1));
+    line.spans.insert(0, Span::raw(" "));
     let row = area.bottom().saturating_sub(1);
     frame.render_widget(
         Paragraph::new(line),

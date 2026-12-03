@@ -4197,45 +4197,69 @@ fn right_fact_lines(app: &dyn TuiState) -> Vec<RightFactLine> {
         .clone()
         .filter(|provider| !provider.trim().is_empty())
         .unwrap_or_else(|| app.provider_name());
+    let mut provider_label = String::new();
     if !provider.is_empty() && !overscroll_is_runtime_placeholder(&provider) {
+        provider_label = overscroll_provider_display(&provider);
         access.push(Span::styled(
-            overscroll_provider_display(&provider),
+            provider_label.clone(),
             right_fact_neutral_style(),
         ));
     }
+    let mut access_has_auth = false;
     if let Some((label, _)) = overscroll_auth_label(data.auth_method) {
         if !access.is_empty() {
             access.push(sep());
         }
+        access_has_auth = true;
         access.push(Span::styled(label.to_string(), right_fact_neutral_style()));
     }
-    if let Some(line) = RightFactLine::new(access) {
-        lines.push(line);
-    }
+    let mut access_line = RightFactLine::new(access);
 
     let model = data
         .model
         .clone()
         .filter(|model| !model.trim().is_empty())
         .unwrap_or_else(|| app.provider_model());
+    let mut model_line = None;
     if !model.is_empty() && !overscroll_is_placeholder(&model) {
-        let mut spans = vec![Span::styled(
-            session_facts::pretty_model(&model),
-            right_fact_neutral_style(),
-        )];
-        if let Some(effort) = data
-            .reasoning_effort
-            .as_deref()
-            .and_then(overscroll_short_reasoning)
-        {
-            spans.push(Span::styled(
-                format!(" {effort}"),
-                right_fact_neutral_style(),
-            ));
+        let model_label = session_facts::pretty_model(&model);
+        // A route whose name restates the tier repeats one fact on two
+        // rows: the free route's provider reads "Alphax Free" while its
+        // model reads "Free", and the stack showed both, stacked. When one
+        // label wholly contains the other and the access row carries no
+        // auth chip of its own, keep only the more informative label.
+        let mut suppress_model = false;
+        if !access_has_auth && !provider_label.is_empty() {
+            let provider_text = provider_label.to_lowercase();
+            let model_text = model_label.to_lowercase();
+            if model_text.contains(&provider_text) || provider_text.contains(&model_text) {
+                if provider_label.len() <= model_label.len() {
+                    access_line = None;
+                } else {
+                    suppress_model = true;
+                }
+            }
         }
-        if let Some(line) = RightFactLine::new(spans) {
-            lines.push(line);
+        if !suppress_model {
+            let mut spans = vec![Span::styled(model_label, right_fact_neutral_style())];
+            if let Some(effort) = data
+                .reasoning_effort
+                .as_deref()
+                .and_then(overscroll_short_reasoning)
+            {
+                spans.push(Span::styled(
+                    format!(" {effort}"),
+                    right_fact_neutral_style(),
+                ));
+            }
+            model_line = RightFactLine::new(spans);
         }
+    }
+    if let Some(line) = access_line {
+        lines.push(line);
+    }
+    if let Some(line) = model_line {
+        lines.push(line);
     }
 
     if let Some(dir) = app

@@ -1232,11 +1232,14 @@ fn store_close_targets(targets: &[Rect]) {
     guard.extend_from_slice(targets);
 }
 
-/// The `[x]` sits right-aligned in the top border, just inside the corner.
+/// The `[x]` sits right-aligned in the top border with a one-cell margin
+/// before the corner, so the button never crowds the border's corner glyph.
+/// The drawn title carries a matching trailing space (see
+/// [`render_single_widget`]); this rect covers exactly the `[x]` glyphs.
 fn close_button_rect(widget: Rect) -> Option<Rect> {
     (widget.width >= 8 && widget.height >= 3).then(|| {
         Rect::new(
-            widget.right().saturating_sub(1 + CLOSE_BUTTON.len() as u16),
+            widget.right().saturating_sub(2 + CLOSE_BUTTON.len() as u16),
             widget.y,
             CLOSE_BUTTON.len() as u16,
             1,
@@ -1595,8 +1598,9 @@ fn render_single_widget(frame: &mut Frame, placement: &WidgetPlacement, data: &I
     match placement.kind {
         WidgetKind::Overview => {
             block = block.padding(Padding::horizontal(1));
-            let available = usize::from(rect.width.saturating_sub(2))
-                .saturating_sub(close_button_rect(rect).map_or(0, |button| button.width as usize));
+            let available = usize::from(rect.width.saturating_sub(2)).saturating_sub(
+                close_button_rect(rect).map_or(0, |button| button.width as usize + 1),
+            );
             let title = if let Some(version) = &data.session_version {
                 let compact = format!(" Session · {version} ");
                 if compact.width() <= available {
@@ -1669,8 +1673,15 @@ fn render_single_widget(frame: &mut Frame, placement: &WidgetPlacement, data: &I
         _ => {}
     }
     if close_button_rect(rect).is_some() {
+        // The trailing space is the one-cell margin `close_button_rect`
+        // reserves before the corner: a right-aligned title ends flush with
+        // the corner, so the margin has to be part of the title text.
         block = block.title_top(
-            Line::from(Span::styled(CLOSE_BUTTON, title_style(Role::Dim))).right_aligned(),
+            Line::from(Span::styled(
+                format!("{CLOSE_BUTTON} "),
+                title_style(Role::Dim),
+            ))
+            .right_aligned(),
         );
     }
 
@@ -2851,16 +2862,17 @@ mod pinned_tests {
     #[test]
     fn close_button_sits_inside_the_top_right_corner() {
         let widget = Rect::new(10, 5, 40, 8);
-        assert_eq!(close_button_rect(widget), Some(Rect::new(46, 5, 3, 1)));
+        // One margin cell between the `]` and the corner at column 49.
+        assert_eq!(close_button_rect(widget), Some(Rect::new(45, 5, 3, 1)));
         assert_eq!(close_button_rect(Rect::new(0, 0, 7, 8)), None);
         assert_eq!(close_button_rect(Rect::new(0, 0, 40, 2)), None);
 
-        let targets = [Rect::new(46, 5, 3, 1)];
-        assert!(point_hits(&targets, 46, 5));
-        assert!(point_hits(&targets, 48, 5));
-        assert!(!point_hits(&targets, 45, 5));
-        assert!(!point_hits(&targets, 49, 5));
-        assert!(!point_hits(&targets, 46, 6));
+        let targets = [Rect::new(45, 5, 3, 1)];
+        assert!(point_hits(&targets, 45, 5));
+        assert!(point_hits(&targets, 47, 5));
+        assert!(!point_hits(&targets, 44, 5));
+        assert!(!point_hits(&targets, 48, 5));
+        assert!(!point_hits(&targets, 45, 6));
     }
 
     #[test]
@@ -2888,6 +2900,14 @@ mod pinned_tests {
             .map(|x| buffer[(x, button.y)].symbol().to_string())
             .collect();
         assert_eq!(drawn, CLOSE_BUTTON);
+        // One margin cell separates the `]` from the corner glyph: the cell
+        // after the button is a blank, and the corner itself is intact.
+        assert_eq!(buffer[(button.right(), button.y)].symbol(), " ");
+        assert_eq!(
+            buffer[(first.right() - 1, first.y)].symbol(),
+            "\u{256e}",
+            "corner must survive next to the close button"
+        );
     }
 
     #[test]

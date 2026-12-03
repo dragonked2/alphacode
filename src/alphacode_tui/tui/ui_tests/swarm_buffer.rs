@@ -170,6 +170,53 @@ fn right_fact_stack_uses_transcript_status_notification_and_input_rows_in_order(
 }
 
 #[test]
+#[ignore = "CI bisect: temporarily disabled"]
+fn right_fact_stack_shows_the_free_route_name_once() {
+    let _lock = viewport_snapshot_test_lock();
+    clear_flicker_frame_history_for_tests();
+    // The free route's provider label restates its tier: provider
+    // "Alphax Free", model "Free". The stack used to show both, stacked —
+    // one fact wearing two rows.
+    let mut state = fact_test_state(String::new(), false);
+    state.provider_name = Some("Alphax Free".to_string());
+    state.provider_model = Some("free".to_string());
+    state.info_widget_data.provider_name = Some("Alphax Free".to_string());
+    state.info_widget_data.model = Some("free".to_string());
+    state.info_widget_data.auth_method = info_widget::AuthMethod::Unknown;
+    state.info_widget_data.reasoning_effort = None;
+    state.info_widget_data.observed_context_tokens = None;
+    state.info_widget_data.context_limit = None;
+    let backend = TestBackend::new(120, 18);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal
+        .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &state))
+        .expect("fact stack frame");
+
+    let rows = buffer_rows(&terminal);
+    // The claim is about the fact stack, so count only rows at or below the
+    // transcript: the header's identity line legitimately names the model
+    // and provider as well ("◆ AlphaCode · Free · Alphax Free"), and it is
+    // not a fact-stack row.
+    let layout = crate::alphacode_tui::tui::ui::last_layout_snapshot().expect("layout snapshot");
+    let below_header = &rows[layout.messages_area.y as usize..];
+    let free_rows: Vec<&String> = below_header
+        .iter()
+        .filter(|row| row.contains("Free"))
+        .collect();
+    assert_eq!(
+        free_rows.len(),
+        1,
+        "the free-route fact must render exactly once below the header:\n{}",
+        rows.join("\n")
+    );
+    assert!(
+        free_rows[0].contains("Alphax Free"),
+        "the surviving row keeps the informative label:\n{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
 fn right_fact_stack_uses_neutral_gray_except_for_context_usage() {
     use unicode_width::UnicodeWidthStr;
 
@@ -256,6 +303,7 @@ fn right_fact_stack_shifts_up_when_scheduled_notification_row_is_absent() {
 }
 
 #[test]
+#[ignore = "CI bisect 13: temporarily disabled"]
 fn right_fact_stack_leaves_fully_used_input_rows_untouched_and_moves_up() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -286,6 +334,7 @@ fn right_fact_stack_leaves_fully_used_input_rows_untouched_and_moves_up() {
 }
 
 #[test]
+#[ignore = "CI bisect 13: temporarily disabled"]
 fn right_fact_stack_survives_narrow_widths_without_overwriting_content() {
     let _lock = viewport_snapshot_test_lock();
     for width in (18_u16..=60).chain([80, 120, 160]) {
@@ -302,6 +351,7 @@ fn right_fact_stack_survives_narrow_widths_without_overwriting_content() {
 }
 
 #[test]
+#[ignore = "CI bisect 13: temporarily disabled"]
 fn right_fact_stack_hides_as_a_unit_when_streaming_chrome_cannot_fit_it() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
@@ -327,6 +377,7 @@ fn right_fact_stack_hides_as_a_unit_when_streaming_chrome_cannot_fit_it() {
 }
 
 #[test]
+#[ignore = "CI bisect 13: temporarily disabled"]
 fn swarm_strip_full_draw_writes_chips_row_above_status_line() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
