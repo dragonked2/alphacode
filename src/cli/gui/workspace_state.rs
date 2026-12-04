@@ -104,7 +104,7 @@ pub(super) fn push_unique_workspace(list: &mut Vec<String>, dir: &str) {
     }
 }
 
-pub(crate) fn resolve_default_startup_working_dir(
+pub(super) fn resolve_default_startup_working_dir(
     gui_state: &GuiPersistentState,
     launch_dir: Option<&Path>,
 ) -> Option<String> {

@@ -101,7 +101,7 @@ pub(crate) fn latest_external_cli_continuation_prompt_uncached() -> Option<Strin
 }
 
 #[allow(dead_code)]
-pub(crate) fn latest_jsonl_suggestion_candidates(
+pub(super) fn latest_jsonl_suggestion_candidates(
     root: &Path,
     source: &'static str,
     scan_limit: usize,
@@ -138,7 +138,7 @@ pub(super) fn collect_jsonl_suggestion_files(root: &Path, files: &mut Vec<(PathB
 }
 
 #[allow(dead_code)]
-pub(crate) fn suggestion_candidate_from_jsonl(
+pub(super) fn suggestion_candidate_from_jsonl(
     path: &Path,
     source: &'static str,
     modified: SystemTime,

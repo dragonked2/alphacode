@@ -934,7 +934,7 @@ pub(crate) use external_history::latest_external_cli_continuation_prompt;
 pub(crate) use external_history::latest_external_cli_continuation_prompt_uncached;
 
 #[cfg(test)]
-pub(crate) use external_history::latest_jsonl_suggestion_candidates;
+use external_history::latest_jsonl_suggestion_candidates;
 
 #[cfg(test)]
-pub(crate) use external_history::suggestion_candidate_from_jsonl;
+use external_history::suggestion_candidate_from_jsonl;

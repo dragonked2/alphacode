@@ -1038,7 +1038,7 @@ pub use generic_native::NativeProviderKind;
 pub use generic_native::run_generic_native_e2e;
 
 #[cfg(test)]
-pub(crate) use native_providers::native_antigravity_wiring_contract;
+use native_providers::native_antigravity_wiring_contract;
 
 #[cfg(test)]
 pub(crate) use native_providers::native_antigravity_auth;

@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::TEST_CLIPBOARD;
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(all(not(test), not(any(windows, target_os = "macos"))))]
 use super::clipboard_helper;
 // Clipboard io.
 

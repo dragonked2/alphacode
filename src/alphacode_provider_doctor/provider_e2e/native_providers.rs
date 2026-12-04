@@ -391,7 +391,7 @@ pub(super) async fn run_native_claude_api_checks(
 /// `antigravity:` model-switch prefix; its live-catalog routes carry the
 /// `https` api_method (parsed as [`ModelRouteApiMethod::AntigravityHttps`]) and
 /// the `Antigravity` provider label.
-pub(crate) fn native_antigravity_wiring_contract() -> WiringContract {
+pub(super) fn native_antigravity_wiring_contract() -> WiringContract {
     WiringContract {
         api_method: "https".to_string(),
         route_provider: "Antigravity".to_string(),

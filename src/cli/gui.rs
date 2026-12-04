@@ -1135,7 +1135,7 @@ mod requests;
 mod tests;
 
 #[cfg(test)]
-pub(crate) use owned_events::apply_owned_server_event;
+use owned_events::apply_owned_server_event;
 
 #[cfg(test)]
 pub(crate) use session_operations::session_state;
@@ -1162,4 +1162,4 @@ pub(crate) use workspace_files::shell_exec_in_workspace;
 pub(crate) use workspace_files::validate_git_pathspec;
 
 #[cfg(test)]
-pub(crate) use workspace_state::resolve_default_startup_working_dir;
+use workspace_state::resolve_default_startup_working_dir;

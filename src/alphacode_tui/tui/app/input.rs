@@ -926,13 +926,9 @@ use clipboard::download_image_url_content;
 pub(super) use clipboard::is_clipboard_paste_shortcut;
 pub(super) use clipboard::paste_from_clipboard;
 pub(super) use clipboard::paste_from_clipboard_shortcut;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 use clipboard::preferred_wayland_text_type;
 use clipboard::publish_clipboard_result;
-#[cfg(target_os = "linux")]
-use clipboard::read_clipboard_text;
-#[cfg(target_os = "linux")]
-use clipboard::read_wayland_clipboard_text;
 use clipboard::spawn_blocking_or_thread;
 
 #[path = "input/paste.rs"]
