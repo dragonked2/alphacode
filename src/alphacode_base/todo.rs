@@ -1231,12 +1231,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inline_next_steps_marker_still_matches() {
-        // Regression for the original phrasing: a prose "next steps (not
-        // done):" list must keep matching.
-        assert!(text_defers_remaining_work(
-            "Foundation delivered.\n\nNext steps (not done): catalog/login entries, tests."
-        ));
+    fn unstructured_next_steps_require_actionable_task_state() {
+        let text = "Foundation delivered.\n\nNext steps (not done): catalog/login entries, tests.";
+        assert!(!text_defers_remaining_work(text));
+        assert!(!turn_needs_continuation(text, false));
+        assert!(turn_needs_continuation(text, true));
     }
 
     fn intent_observation(score: Option<u8>) -> GateObservation {

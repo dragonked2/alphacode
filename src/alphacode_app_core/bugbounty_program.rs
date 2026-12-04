@@ -317,6 +317,16 @@ impl ScopeDecisionLog {
         target: &str,
         decision: &ScopeDecision,
     ) -> bool {
+        self.record_for_policy(&program.name, target, decision)
+    }
+
+    /// Record a decision under an explicit program or target-derived policy.
+    pub fn record_for_policy(
+        &mut self,
+        policy_name: &str,
+        target: &str,
+        decision: &ScopeDecision,
+    ) -> bool {
         if self.records.iter().any(|r| r.target == target) {
             return false;
         }
@@ -330,7 +340,7 @@ impl ScopeDecisionLog {
             decision: decision.to_string(),
             matched_rule,
             reason,
-            program: program.name.clone(),
+            program: policy_name.to_string(),
             decided_at: chrono::Utc::now().to_rfc3339(),
         });
         true

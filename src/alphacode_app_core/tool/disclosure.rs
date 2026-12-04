@@ -149,6 +149,7 @@ pub fn tier_for(name: &str) -> ToolTier {
         // Desktop / OS integration.
         "open",
         "clipboard",
+        "image_generation",
         "gmail",
         // Recon / offensive binaries.
         "subfinder",

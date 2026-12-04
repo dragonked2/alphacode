@@ -22,6 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   this release.
 - Restored test helper access and distinct test module names after the file split,
   keeping the existing regression coverage executable.
+- Scope decisions are recorded for target-derived hunts as well as explicit
+  programs; image generation participates in progressive tool disclosure.
+- Exact multiword skill triggers retain short terms such as UI/UX.
 - Removed `unused`/`dead_code` and other clippy warnings across the workspace.
 
 ### Changed

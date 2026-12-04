@@ -497,14 +497,15 @@ impl WorkflowRun {
         Ok(run)
     }
 
-    /// Evaluate a target against the effective policy and, when a
-    /// program governs the run, record the decision in the log.
+    /// Evaluate a target against the effective policy and record its decision.
     pub fn record_decision(&self, target: &str) {
-        if let Some(program) = &self.program {
-            let decision = crate::alphacode_security_core::decide(&self.policy, target);
-            if let Ok(mut log) = self.decisions.lock() {
-                log.record(program, target, &decision);
-            }
+        let decision = crate::alphacode_security_core::decide(&self.policy, target);
+        if let Ok(mut log) = self.decisions.lock() {
+            let policy_name = self
+                .program
+                .as_ref()
+                .map_or("target-derived", |program| program.name.as_str());
+            log.record_for_policy(policy_name, target, &decision);
         }
     }
 

@@ -1731,6 +1731,14 @@ fn skill_mention_tokens(message: &str) -> Vec<String> {
 fn skill_mention_length(tokens: &[String], skill: &Skill) -> Option<usize> {
     std::iter::once(&skill.name)
         .chain(skill.aliases.iter())
+        // Exact multiword triggers preserve short domain terms such as UI/UX
+        // that are intentionally omitted from incidental prose scoring.
+        .chain(
+            skill
+                .triggers
+                .iter()
+                .filter(|trigger| skill.auto_invoke && skill_mention_tokens(trigger).len() >= 2),
+        )
         .filter_map(|raw| {
             let want = skill_mention_tokens(raw);
             // A phrase must be contiguous and ordered: "bug in the bounty

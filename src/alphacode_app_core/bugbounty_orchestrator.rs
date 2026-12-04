@@ -3281,7 +3281,7 @@ mod tests {
             );
             tasks.insert(
                 "later".into(),
-                task("later", BountyPhase::AttackSurfaceMapping, &[]),
+                task("later", BountyPhase::AttackSurfaceMapping, &["first"]),
             );
         }
         let later_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3302,7 +3302,10 @@ mod tests {
             .await;
 
         let error = result.expect_err("failed phase must not report a successful workflow");
-        assert!(error.to_string().contains("failed, blocked"), "{error}");
+        assert!(
+            error.to_string().contains("hypotheses could not be tested"),
+            "{error}"
+        );
         assert!(!later_ran.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(
             orchestrator.get_current_phase().await,
