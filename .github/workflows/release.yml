@@ -725,10 +725,9 @@ jobs:
     name: publish release
     needs: [build, alpine, clean-install]
     runs-on: ubuntu-24.04
-    # The build job already uploaded the archive assets directly to the
-    # release. Here we only need to merge the per-asset .sha256 files into
-    # one combined SHA256SUMS so `sha256sum -c SHA256SUMS` works after
-    # downloading the whole release.
+      # Attach every verified platform artifact here. Non-Windows builds only
+      # produce workflow artifacts, so relying on per-build release uploads
+      # leaves the release without its glibc Linux downloads.
     steps:
       - uses: actions/checkout@v7
         with:
@@ -788,12 +787,16 @@ jobs:
           fi
           gh run watch "$ci_run" --exit-status --interval 30
 
-      - name: Stage combined SHA256SUMS on the draft
+      - name: Stage all verified archives and checksums on the draft
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
-          files: SHA256SUMS
+          files: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.zip
+            artifacts/**/*.sha256
+            SHA256SUMS
           fail_on_unmatched_files: true
       - name: Publish the verified draft
         shell: bash

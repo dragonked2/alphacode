@@ -199,6 +199,20 @@ class RealWorkflowTests(unittest.TestCase):
             "the release job must check out the repo before the Discord step",
         )
 
+    def test_release_stages_every_archive_after_ci_and_before_publication(self):
+        document = yaml.safe_load(
+            (_SCRIPT.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        )
+        steps = document["jobs"]["release"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        stage = names.index("Stage all verified archives and checksums on the draft")
+        self.assertLess(names.index("Require green CI for this source revision"), stage)
+        self.assertLess(stage, names.index("Publish the verified draft"))
+        self.assertIs(steps[stage]["with"]["draft"], True)
+        self.assertEqual(set(steps[stage]["with"]["files"].splitlines()), {
+            "artifacts/**/*.tar.gz", "artifacts/**/*.zip", "artifacts/**/*.sha256", "SHA256SUMS"
+        })
+
     def test_discord_announcement_on_tags_and_opt_in_dispatch(self):
         document = yaml.safe_load(
             (_SCRIPT.parents[1] / ".github/workflows/release.yml").read_text(

@@ -4,6 +4,18 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.35]
+
+### Fixed
+
+- Restored complete release downloads for Linux, Alpine Linux, macOS, and
+  Windows, with a combined checksum file covering all eight archives.
+- Release announcements now reach Discord after verification and publication;
+  delivery is confirmed with a persisted message receipt.
+- Restored the Windows shell instruction to run Git commits separately so
+  automatic co-author attribution can be applied safely.
+- Includes the changes from 1.1.34 in a corrected, verified release.
+
 ## [1.1.34]
 
 ### Security
