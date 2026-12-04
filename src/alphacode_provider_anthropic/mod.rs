@@ -2,6 +2,7 @@ use crate::alphacode_message_types::{
     ContentBlock, Message, Role, ToolDefinition, sanitize_tool_id,
 };
 use crate::alphacode_provider_core::anthropic_map_tool_name_for_oauth as map_tool_name_for_oauth;
+use crate::alphacode_provider_core::tool_description::sanitize_tool_description;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -499,7 +500,11 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
             }
             out.push(ApiTool {
                 name: map_tool_name_for_oauth(&tool.name),
-                description: tool.description.clone(),
+                // Cap over-long descriptions exactly like the OpenAI path:
+                // every retained character is re-sent on EVERY request, so a
+                // 16 KB outlier (e.g. swarm) silently taxes each call. Strings
+                // already under the cap are unchanged. Retry logic untouched.
+                description: sanitize_tool_description(&tool.description),
                 input_schema: anthropic_input_schema(&tool.input_schema),
                 cache_control: None,
             });
@@ -519,7 +524,9 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
         .enumerate()
         .map(|(i, tool)| ApiTool {
             name: tool.name.clone(),
-            description: tool.description.clone(),
+            // Same 1024-char safety net as OpenAI: shrinks per-request tokens
+            // without dropping anything already short. Retry logic untouched.
+            description: sanitize_tool_description(&tool.description),
             input_schema: anthropic_input_schema(&tool.input_schema),
             cache_control: if i == len - 1 {
                 Some(CacheControlParam::ephemeral(cache_ttl_1h))
@@ -1057,6 +1064,54 @@ mod cache_prefix_invariant_tests {
         // branch declares it required — not because the formatter adds it.
         // Removing top-level combinators must not lose that constraint.
         assert_eq!(schema["required"], json!(["action", "intent"]));
+    }
+
+    #[test]
+    fn format_tools_caps_overlong_descriptions_to_save_tokens() {
+        use crate::alphacode_provider_core::tool_description::DEFAULT_TOOL_DESCRIPTION_MAX_CHARS;
+        let _env = crate::storage::lock_test_env();
+
+        // A 16 KB outlier (e.g. an inlined swarm prompt) must not be re-sent
+        // in full on every request. Short descriptions are unaffected.
+        let long = "x".repeat(16 * 1024);
+        let tool = ToolDefinition {
+            name: "custom".to_string(),
+            description: long.clone(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        };
+        let short = ToolDefinition {
+            name: "short".to_string(),
+            description: "Read a file.".to_string(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        };
+
+        let formatted = format_tools(&[tool, short], false, false);
+        assert!(
+            formatted[0].description.chars().count() <= DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
+            "over-long description must be capped, got {} chars",
+            formatted[0].description.chars().count()
+        );
+        assert!(
+            formatted[0].description.chars().count() < long.chars().count(),
+            "capped description must be shorter than the original"
+        );
+        assert_eq!(formatted[1].description, "Read a file.");
+
+        // OAuth forwarded path applies the same cap.
+        let formatted = format_tools(
+            &[ToolDefinition {
+                name: "custom".to_string(),
+                description: long,
+                input_schema: json!({"type": "object", "properties": {}}),
+            }],
+            true,
+            false,
+        );
+        let forwarded = formatted
+            .iter()
+            .find(|t| t.name == map_tool_name_for_oauth("custom"))
+            .expect("forwarded custom tool present");
+        assert!(forwarded.description.chars().count() <= DEFAULT_TOOL_DESCRIPTION_MAX_CHARS);
     }
 
     #[test]

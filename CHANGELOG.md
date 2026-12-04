@@ -15,6 +15,18 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Restored the Windows shell instruction to run Git commits separately so
   automatic co-author attribution can be applied safely.
 - Includes the changes from 1.1.34 in a corrected, verified release.
+- Catch Up now refreshes its session list so newly finished sessions appear
+  immediately instead of being hidden by a cached picker list.
+- Restored standard MIT license recognition while retaining third-party
+  copyright and licensing notices in `THIRD_PARTY_NOTICES.md`.
+
+### Changed
+
+- Oversized Anthropic tool descriptions now use the configured description
+  limit on both API-key and OAuth requests, reducing repeated request tokens.
+  Retry and rate-limit recovery behavior is unchanged.
+- Removed obsolete release scripts, temporary smoke-test leftovers, and the
+  outdated `BUG_BOUNTY_IMPROVEMENTS.md` summary.
 
 ## [1.1.34]
 

@@ -53,6 +53,9 @@ pub(super) fn load_catchup_candidates(
     app: &App,
 ) -> Vec<crate::alphacode_tui::tui::session_picker::SessionInfo> {
     let current_session_id = active_session_id(app);
+    // Catch Up is an explicit refresh: a session may have finished since the
+    // picker cached its list. Do not hide newly completed work until its TTL.
+    crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
     crate::alphacode_tui::tui::session_picker::load_sessions()
         .unwrap_or_default()
         .into_iter()

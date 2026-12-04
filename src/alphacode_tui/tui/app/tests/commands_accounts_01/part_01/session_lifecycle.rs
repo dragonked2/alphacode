@@ -333,6 +333,10 @@ fn test_catchup_next_queues_resume_for_attention_session() {
         app.is_remote = true;
         app.remote_session_id = Some(app.session.id.clone());
 
+        // Reproduce a picker list cached before another session finishes.
+        crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
+        crate::alphacode_tui::tui::session_picker::load_sessions().expect("warm session list");
+
         let mut target = Session::create(None, Some("catchup target".to_string()));
         target.add_message(
             crate::message::Role::User,

@@ -1,10 +1,9 @@
 # Third-party content notices
 
-AlphaCode's own contributions are licensed under the repository's MIT
-license (see `LICENSE`). The source tree also incorporates third-party
-components, which remain under their own licenses and copyright holders;
-the repository license does not claim exclusive ownership of them. The
-incorporated components are listed below.
+Portions of this software incorporate third-party components that remain
+under their own copyright and license terms; the copyright notice in `LICENSE`
+covers AlphaCode's own contributions and does not claim exclusive ownership
+of those components. The applicable copyright notices and license texts are listed below.
 
 ## JCode (MIT)
 

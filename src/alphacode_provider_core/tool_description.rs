@@ -37,7 +37,7 @@ pub const MIN_TOOL_DESCRIPTION_MAX_CHARS: usize = 256;
 /// fit the active cap. Explicitly tells the model the description was
 /// shortened so it doesn't try to read across the boundary.
 const TOOL_DESCRIPTION_TRUNCATION_MARKER: &str =
-    "\n\n[description truncated to fit provider limit; full prompt loaded separately]";
+    "\n\n[description shortened to configured limit; see tool schema for parameters]";
 
 /// Resolve the active tool-description cap, honouring the env override.
 pub fn tool_description_max_chars() -> usize {
@@ -124,7 +124,7 @@ mod tests {
         let out = sanitize_tool_description(&s);
         assert_eq!(out.chars().count(), DEFAULT_TOOL_DESCRIPTION_MAX_CHARS);
         assert!(
-            out.ends_with("full prompt loaded separately]"),
+            out.ends_with(TOOL_DESCRIPTION_TRUNCATION_MARKER),
             "marker should be present, got: ...{}",
             &out[out.len() - 80..]
         );
