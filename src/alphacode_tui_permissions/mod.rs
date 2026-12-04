@@ -525,7 +525,7 @@ impl PermissionsApp {
                 anyhow::anyhow!("failed to initialize terminal: {}", msg)
             })?;
 
-        let result = loop {
+        loop {
             terminal.draw(|frame| {
                 self.render(frame);
                 crate::alphacode_tui_style::adapt_buffer_for_theme(frame.buffer_mut());
@@ -598,9 +598,7 @@ impl PermissionsApp {
                     _ => {}
                 }
             }
-        };
-
-        result
+        }
     }
 }
 
