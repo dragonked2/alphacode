@@ -42,7 +42,7 @@ pub(super) async fn connect_owned_chat(
     Ok((client, session_id))
 }
 
-pub(super) fn apply_owned_server_event(
+pub(crate) fn apply_owned_server_event(
     state: &Arc<Mutex<OwnedChat>>,
     event: ServerEvent,
 ) -> Option<ServerEvent> {

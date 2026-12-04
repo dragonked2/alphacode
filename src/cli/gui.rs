@@ -1133,3 +1133,33 @@ mod requests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use owned_events::apply_owned_server_event;
+
+#[cfg(test)]
+pub(crate) use session_operations::session_state;
+
+#[cfg(test)]
+pub(crate) use workspace_files::write_file_in_workspace;
+
+#[cfg(test)]
+pub(crate) use workspace_files::create_file_in_workspace;
+
+#[cfg(test)]
+pub(crate) use workspace_files::create_dir_in_workspace;
+
+#[cfg(test)]
+pub(crate) use workspace_files::delete_path_in_workspace;
+
+#[cfg(test)]
+pub(crate) use workspace_files::rename_path_in_workspace;
+
+#[cfg(test)]
+pub(crate) use workspace_files::shell_exec_in_workspace;
+
+#[cfg(test)]
+pub(crate) use workspace_files::validate_git_pathspec;
+
+#[cfg(test)]
+pub(crate) use workspace_state::resolve_default_startup_working_dir;

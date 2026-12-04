@@ -757,3 +757,12 @@ pub use catalog_refresh::reset_profile_catalog_refresh_tracker_for_tests;
 
 #[path = "provider_routing.rs"]
 mod provider_routing;
+
+#[cfg(test)]
+pub(crate) use catalog_discovery::parse_openai_compatible_models_response;
+
+#[cfg(test)]
+pub(crate) use runtime_configuration::initial_model_for_runtime;
+
+#[cfg(test)]
+pub(crate) use runtime_configuration::resolve_models_url;

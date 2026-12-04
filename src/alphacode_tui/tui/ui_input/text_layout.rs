@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WrappedInputSegment {
+pub(crate) struct WrappedInputSegment {
     pub(super) text: String,
     pub(super) start_byte: usize,
     pub(super) end_byte: usize,
@@ -64,7 +64,7 @@ pub(super) fn input_scroll_offset(
 /// (the same function that lays out the rendered rows), while raw lines are
 /// the logical `\n`-separated input lines, so copying a selection that spans
 /// a soft wrap yields the original text without injected line breaks.
-pub(super) fn input_copy_snapshot_parts(
+pub(crate) fn input_copy_snapshot_parts(
     input: &str,
     segments: &[WrappedInputSegment],
 ) -> (Vec<String>, Vec<String>, Vec<super::super::WrappedLineMap>) {
@@ -112,11 +112,11 @@ pub(super) fn input_copy_snapshot(
 
 // Retain one bounded large draft. Falling out of this cache used to repeat
 // full grapheme layout during both height measurement and drawing each key.
-pub(super) const INPUT_LAYOUT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const INPUT_LAYOUT_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) const INPUT_LAYOUT_CACHE_ROWS: usize = 64 * 1024;
 
-pub(super) struct InputLayoutCache {
+pub(crate) struct InputLayoutCache {
     pub(super) input: String,
     pub(super) width: usize,
     pub(super) segments: std::rc::Rc<Vec<WrappedInputSegment>>,
@@ -126,7 +126,7 @@ pub(super) struct InputLayoutCache {
 thread_local! {
     // One draft per UI thread, with explicit text/row limits. Cursor changes
     // and repeated frames reuse geometry; content and width changes invalidate it.
-    static INPUT_LAYOUT_CACHE: std::cell::RefCell<Option<InputLayoutCache>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static INPUT_LAYOUT_CACHE: std::cell::RefCell<Option<InputLayoutCache>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn wrap_input_segments(
@@ -163,7 +163,7 @@ pub(super) fn wrap_input_segments(
     })
 }
 
-pub(super) fn compute_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegment> {
+pub(crate) fn compute_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegment> {
     compute_input_segments_from(input, line_width, WrappedInputSegment::new(0, 0, 0, 0))
 }
 
@@ -247,7 +247,7 @@ pub(super) fn common_input_prefix_bytes(previous: &str, input: &str) -> usize {
         .unwrap_or(shared_len - pos)
 }
 
-pub(super) fn update_input_segments(
+pub(crate) fn update_input_segments(
     previous: &str,
     input: &str,
     line_width: usize,
@@ -323,7 +323,7 @@ pub(super) fn input_cursor_location(
     )
 }
 
-pub(super) fn cursor_col_for_segment(
+pub(crate) fn cursor_col_for_segment(
     segment: &WrappedInputSegment,
     cursor_grapheme_pos: usize,
 ) -> usize {
@@ -422,7 +422,7 @@ pub(super) fn rendered_input_selection_cols(
     ))
 }
 
-pub(super) fn byte_offset_for_rendered_col(
+pub(crate) fn byte_offset_for_rendered_col(
     segment: &WrappedInputSegment,
     target_col: usize,
 ) -> usize {

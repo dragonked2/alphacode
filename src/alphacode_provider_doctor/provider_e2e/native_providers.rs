@@ -391,7 +391,7 @@ pub(super) async fn run_native_claude_api_checks(
 /// `antigravity:` model-switch prefix; its live-catalog routes carry the
 /// `https` api_method (parsed as [`ModelRouteApiMethod::AntigravityHttps`]) and
 /// the `Antigravity` provider label.
-pub(super) fn native_antigravity_wiring_contract() -> WiringContract {
+pub(crate) fn native_antigravity_wiring_contract() -> WiringContract {
     WiringContract {
         api_method: "https".to_string(),
         route_provider: "Antigravity".to_string(),
@@ -405,7 +405,7 @@ pub(super) fn native_antigravity_wiring_contract() -> WiringContract {
 /// Google OAuth tokens minted by `alphacode login --provider antigravity`; the
 /// tokens rotate and are never persisted here, so we record only the source
 /// (and the resolved Google account email when available) without a secret.
-pub(super) fn native_antigravity_auth(account: &str) -> LiveVerificationAuth {
+pub(crate) fn native_antigravity_auth(account: &str) -> LiveVerificationAuth {
     let source = if account.trim().is_empty() {
         "Antigravity Google OAuth via auth.json".to_string()
     } else {
@@ -420,7 +420,7 @@ pub(super) fn native_antigravity_auth(account: &str) -> LiveVerificationAuth {
 /// accepts every schema construct alphacode emits), then any Gemini model, then any
 /// available catalog model. Returns `None` when the catalog is empty, letting
 /// the caller fall back to the runtime default.
-pub(super) fn cheapest_antigravity_model(catalog_models: &[String]) -> Option<String> {
+pub(crate) fn cheapest_antigravity_model(catalog_models: &[String]) -> Option<String> {
     let is_alias = |m: &&String| m.trim().is_empty() || m.trim() == "default";
     if let Some(flash) = catalog_models.iter().filter(|m| !is_alias(m)).find(|m| {
         let lower = m.to_ascii_lowercase();

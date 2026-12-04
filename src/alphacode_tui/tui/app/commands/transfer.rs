@@ -18,7 +18,7 @@ pub(super) fn transfer_active_messages(session: &crate::session::Session) -> Vec
         .collect()
 }
 
-pub(in crate::alphacode_tui::tui::app) fn create_transfer_session_from_parent(
+pub(crate) fn create_transfer_session_from_parent(
     parent_session_id: &str,
     parent: &crate::session::Session,
     compaction: Option<crate::session::StoredCompactionState>,

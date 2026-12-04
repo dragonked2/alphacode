@@ -1,4 +1,5 @@
-use super::{MODEL_CATALOG_REFRESH_RETRY_SECS, profile_catalog_retry_delay_secs};
+use super::MODEL_CATALOG_REFRESH_RETRY_SECS;
+use super::catalog_refresh::profile_catalog_retry_delay_secs;
 
 #[test]
 fn healthy_profile_uses_base_retry_interval() {

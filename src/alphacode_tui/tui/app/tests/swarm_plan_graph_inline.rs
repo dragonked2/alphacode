@@ -352,13 +352,13 @@ fn assert_streaming_preview_cleared(hash: u64, path: &str) {
 }
 
 #[path = "swarm_plan_graph_inline/task_coordination.rs"]
-mod task_coordination;
+mod swarm_plan_graph_inline_task_coordination;
 
 #[path = "swarm_plan_graph_inline/rendering_and_navigation.rs"]
-mod rendering_and_navigation;
+mod swarm_plan_graph_inline_rendering_and_navigation;
 
 #[path = "swarm_plan_graph_inline/input_and_commands.rs"]
-mod input_and_commands;
+mod swarm_plan_graph_inline_input_and_commands;
 
 #[path = "swarm_plan_graph_inline/session_lifecycle.rs"]
-mod session_lifecycle;
+mod swarm_plan_graph_inline_session_lifecycle;

@@ -1,7 +1,9 @@
+use super::clipboard::read_clipboard_for_paste_with;
+use super::history_navigation::shifted_printable_fallback;
+use super::paste::{dropped_image_files, dropped_image_paths_with};
 use super::{
-    ClipboardPasteContent, ClipboardPasteKind, dropped_image_files, dropped_image_paths_with,
-    is_clipboard_paste_shortcut, parse_dropped_paths, preferred_wayland_text_type,
-    read_clipboard_for_paste_with, shifted_printable_fallback, text_input_for_key,
+    ClipboardPasteContent, ClipboardPasteKind, is_clipboard_paste_shortcut, parse_dropped_paths,
+    preferred_wayland_text_type, text_input_for_key,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
 

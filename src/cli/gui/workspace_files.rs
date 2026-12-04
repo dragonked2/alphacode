@@ -199,7 +199,7 @@ pub(super) fn resolve_target_in_workspace(
     Ok((canonical_dir, resolved))
 }
 
-pub(super) fn write_file_in_workspace(
+pub(crate) fn write_file_in_workspace(
     workspace: &Path,
     requested: &str,
     content: &str,
@@ -287,7 +287,7 @@ pub(super) fn save_workspace_edit(target: &Path, expected: &[u8], content: &[u8]
     Ok(())
 }
 
-pub(super) fn create_file_in_workspace(
+pub(crate) fn create_file_in_workspace(
     workspace: &Path,
     requested: &str,
     content: &str,
@@ -330,7 +330,7 @@ pub(super) fn create_file_in_workspace(
     }))
 }
 
-pub(super) fn create_dir_in_workspace(workspace: &Path, requested: &str) -> Result<Value> {
+pub(crate) fn create_dir_in_workspace(workspace: &Path, requested: &str) -> Result<Value> {
     let (canonical_dir, target) = resolve_target_in_workspace(workspace, requested)?;
     if target == canonical_dir {
         bail!("Directory already exists");
@@ -347,7 +347,7 @@ pub(super) fn create_dir_in_workspace(workspace: &Path, requested: &str) -> Resu
     }))
 }
 
-pub(super) fn delete_path_in_workspace(workspace: &Path, requested: &str) -> Result<Value> {
+pub(crate) fn delete_path_in_workspace(workspace: &Path, requested: &str) -> Result<Value> {
     let canonical_dir = canonicalize_workspace_root(workspace)?;
     let target = resolve_existing_in_workspace(workspace, requested)?;
     if target == canonical_dir {
@@ -370,7 +370,7 @@ pub(super) fn delete_path_in_workspace(workspace: &Path, requested: &str) -> Res
     }))
 }
 
-pub(super) fn rename_path_in_workspace(
+pub(crate) fn rename_path_in_workspace(
     workspace: &Path,
     old_requested: &str,
     new_requested: &str,
@@ -421,7 +421,7 @@ pub(super) fn cap_utf8_bytes(bytes: &[u8], cap: usize) -> (String, bool) {
     (text, true)
 }
 
-pub(super) async fn shell_exec_in_workspace(
+pub(crate) async fn shell_exec_in_workspace(
     workspace: &Path,
     command: &str,
     timeout_ms: Option<u64>,
@@ -535,7 +535,7 @@ pub(super) async fn shell_exec_in_workspace(
     }))
 }
 
-pub(super) fn validate_git_pathspec(workspace: &Path, raw: &str) -> Result<String> {
+pub(crate) fn validate_git_pathspec(workspace: &Path, raw: &str) -> Result<String> {
     let trimmed = validate_requested_rel_or_abs(raw)?;
     if trimmed.starts_with('-') {
         bail!("Invalid git pathspec");

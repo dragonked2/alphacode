@@ -100,7 +100,7 @@ pub(super) async fn fetch_models_from_api_inner(
     Ok(models)
 }
 
-pub(super) fn parse_openai_compatible_models_response(raw_body: &str) -> Result<Vec<ModelInfo>> {
+pub(crate) fn parse_openai_compatible_models_response(raw_body: &str) -> Result<Vec<ModelInfo>> {
     let value: Value = serde_json::from_str(raw_body)?;
     let items = match &value {
         Value::Array(items) => items,

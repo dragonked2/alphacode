@@ -476,16 +476,16 @@ impl Drop for AzureLoginEnvGuard {
 }
 
 #[path = "state_model_poke_03/model_selection.rs"]
-mod model_selection;
+mod state_model_poke_03_model_selection;
 
 #[path = "state_model_poke_03/onboarding_and_auth.rs"]
-mod onboarding_and_auth;
+mod state_model_poke_03_onboarding_and_auth;
 
 #[path = "state_model_poke_03/input_and_commands.rs"]
-mod input_and_commands;
+mod state_model_poke_03_input_and_commands;
 
 #[path = "state_model_poke_03/session_lifecycle.rs"]
-mod session_lifecycle;
+mod state_model_poke_03_session_lifecycle;
 
 #[path = "state_model_poke_03/task_coordination.rs"]
-mod task_coordination;
+mod state_model_poke_03_task_coordination;

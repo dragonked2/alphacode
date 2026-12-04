@@ -657,7 +657,7 @@ pub(super) fn model_switch_unavailable_reason(app: &App) -> String {
 /// it blames a provider that is not the cause. The provider's own words are
 /// still quoted, so the report does not invent a cause the runtime did not
 /// state.
-pub(in crate::alphacode_tui::tui::app) fn model_switch_unavailable_message(
+pub(crate) fn model_switch_unavailable_message(
     model_name: &str,
     app: &App,
     underlying: &str,

@@ -24,7 +24,7 @@ pub(crate) fn show_tool_call_details() -> bool {
 
 #[cfg(test)]
 #[path = "ui_tools/tests_tool_call_details_override.rs"]
-mod tests_tool_call_details_override;
+pub(crate) mod tests_tool_call_details_override;
 
 fn infer_bg_action_from_intent_for_display(intent: Option<&str>) -> Option<&'static str> {
     let intent = intent?.trim().to_ascii_lowercase();

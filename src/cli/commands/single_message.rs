@@ -149,7 +149,7 @@ pub(super) async fn wait_for_cold_cache_mcp_tools(registry: &crate::tool::Regist
     }
 }
 
-pub(super) fn parse_run_auto_poke_max_turns(value: Option<&str>) -> Option<usize> {
+pub(crate) fn parse_run_auto_poke_max_turns(value: Option<&str>) -> Option<usize> {
     match value {
         None => Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS),
         Some(raw) => match raw.trim().parse::<usize>() {
@@ -170,7 +170,7 @@ pub(super) fn run_command_auto_poke_max_turns() -> Option<usize> {
     )
 }
 
-pub(super) fn run_command_auto_poke_limit_reached(
+pub(crate) fn run_command_auto_poke_limit_reached(
     turns_completed: usize,
     max_turns: Option<usize>,
 ) -> bool {

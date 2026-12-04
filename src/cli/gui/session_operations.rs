@@ -91,7 +91,7 @@ pub(super) async fn load_stored_transcript_response(id: &str) -> Value {
     }
 }
 
-pub(super) fn session_state(processing: bool, status: &str) -> &'static str {
+pub(crate) fn session_state(processing: bool, status: &str) -> &'static str {
     let status = status.trim().to_ascii_lowercase();
     // Server member-status vocabulary (see the swarm/server status sets):
     // terminal failures are "failed" / "stopped" / "crashed", a user-cancelled

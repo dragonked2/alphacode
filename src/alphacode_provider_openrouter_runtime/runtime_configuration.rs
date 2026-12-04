@@ -146,7 +146,7 @@ pub(super) fn sanitize_semver(v: &str) -> String {
 /// been fetched. Before this gate, both of those cases fell through to
 /// `anthropic/claude-sonnet-4`, which is how a locally loaded model showed up
 /// in the header as "Claude Sonnet".
-pub(super) fn initial_model_for_runtime(
+pub(crate) fn initial_model_for_runtime(
     env_model: Option<String>,
     profile_default: Option<String>,
     profile_static_models: &[String],

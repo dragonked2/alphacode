@@ -225,10 +225,7 @@ pub(in crate::alphacode_tui::tui::app) fn cut_input_line_to_clipboard(app: &mut 
     cut_input_line_to_clipboard_with(app, super::super::copy_to_clipboard)
 }
 
-pub(in crate::alphacode_tui::tui::app) fn cut_input_line_to_clipboard_with<F>(
-    app: &mut App,
-    mut copy_text: F,
-) -> bool
+pub(crate) fn cut_input_line_to_clipboard_with<F>(app: &mut App, mut copy_text: F) -> bool
 where
     F: FnMut(&str) -> bool,
 {

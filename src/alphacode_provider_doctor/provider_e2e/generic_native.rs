@@ -41,7 +41,7 @@ impl NativeProviderKind {
         }
     }
 
-    fn spec(self) -> NativeProviderSpec {
+    pub(super) fn spec(self) -> NativeProviderSpec {
         match self {
             Self::OpenAi => NativeProviderSpec {
                 provider_id: "openai",

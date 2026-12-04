@@ -1,4 +1,5 @@
-use super::{DEFAULT_API_BASE, DEFAULT_MODEL, initial_model_for_runtime};
+use super::runtime_configuration::initial_model_for_runtime;
+use super::{DEFAULT_API_BASE, DEFAULT_MODEL};
 
 const LOCAL: &str = "http://localhost:11434/v1";
 const SOME_MODELS: &[String] = &[String::new()];

@@ -1185,3 +1185,9 @@ pub use single_message::run_single_message_command;
 
 mod model_commands;
 pub use model_commands::run_model_command;
+
+#[cfg(test)]
+pub(crate) use single_message::parse_run_auto_poke_max_turns;
+
+#[cfg(test)]
+pub(crate) use single_message::run_command_auto_poke_limit_reached;

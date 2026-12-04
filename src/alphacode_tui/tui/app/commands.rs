@@ -579,3 +579,12 @@ use research_workflows::slash_command_rest;
 mod configuration;
 pub(super) use configuration::handle_config_command;
 pub(super) use configuration::handle_dictation_command;
+
+#[cfg(test)]
+pub(crate) use continuation::is_todo_confidence_summary_message;
+
+#[cfg(test)]
+pub(crate) use continuation::incomplete_poke_todos;
+
+#[cfg(test)]
+pub(crate) use transfer::create_transfer_session_from_parent;

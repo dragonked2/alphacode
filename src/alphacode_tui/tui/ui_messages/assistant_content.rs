@@ -44,7 +44,7 @@ pub(super) enum AssistantSegment {
 /// Split assistant content into markdown/plan segments when it contains at
 /// least one ```plan fenced block. Returns `None` when there is no plan block
 /// so the common path stays on the plain markdown renderer.
-pub(super) fn split_plan_segments(content: &str) -> Option<Vec<AssistantSegment>> {
+pub(crate) fn split_plan_segments(content: &str) -> Option<Vec<AssistantSegment>> {
     if !content.contains("```plan") {
         return None;
     }
@@ -141,7 +141,7 @@ pub(super) fn render_assistant_segments(
 }
 
 /// Render the inner markdown of a ```plan block as a bordered plan card.
-pub(super) fn render_plan_card(body: &str, width: u16) -> Vec<Line<'static>> {
+pub(crate) fn render_plan_card(body: &str, width: u16) -> Vec<Line<'static>> {
     // A fixed-width box cannot fit a narrow viewport. Keep the whole plan
     // readable as wrapped markdown rather than clipping its border and text.
     if width < 32 {

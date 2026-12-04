@@ -13,7 +13,7 @@ use super::*;
 /// exists for: the replacement is never started while the predecessor may still
 /// own the named-pipe endpoint.
 #[cfg(windows)]
-pub(super) fn wait_for_predecessor_exit_by_polling(
+pub(crate) fn wait_for_predecessor_exit_by_polling(
     pid: u32,
     mark_spoken: &impl Fn(),
     trace: &impl Fn(&str),

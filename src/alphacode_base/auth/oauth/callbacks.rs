@@ -194,7 +194,7 @@ pub(super) fn callback_html_response(status: &str, ok: bool, title: &str, detail
     )
 }
 
-pub(super) fn success_callback_response() -> String {
+pub(crate) fn success_callback_response() -> String {
     callback_html_response(
         "200 OK",
         true,
@@ -203,7 +203,7 @@ pub(super) fn success_callback_response() -> String {
     )
 }
 
-pub(super) fn bad_request_response(message: &str) -> String {
+pub(crate) fn bad_request_response(message: &str) -> String {
     callback_html_response(
         "400 Bad Request",
         false,

@@ -926,3 +926,15 @@ mod selection_editing;
 
 #[path = "state_ui_input_helpers/external_history.rs"]
 mod external_history;
+
+#[cfg(test)]
+pub(crate) use external_history::latest_external_cli_continuation_prompt;
+
+#[cfg(test)]
+pub(crate) use external_history::latest_external_cli_continuation_prompt_uncached;
+
+#[cfg(test)]
+pub(crate) use external_history::latest_jsonl_suggestion_candidates;
+
+#[cfg(test)]
+pub(crate) use external_history::suggestion_candidate_from_jsonl;

@@ -978,3 +978,9 @@ pub(super) use history_navigation::text_input_for_key_event;
 
 #[path = "input/event_routing.rs"]
 mod event_routing;
+
+#[cfg(test)]
+pub(crate) use clipboard::cut_input_line_to_clipboard_with;
+
+#[cfg(test)]
+pub(crate) use paste::handle_text_paste;

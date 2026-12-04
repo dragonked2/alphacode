@@ -36,13 +36,13 @@ fn submit_git_command_and_wait_for_response(app: &mut App) {
 }
 
 #[path = "part_01/session_lifecycle.rs"]
-mod session_lifecycle;
+mod commands_accounts_01_part_01_session_lifecycle;
 
 #[path = "part_01/input_and_commands.rs"]
-mod input_and_commands;
+mod commands_accounts_01_part_01_input_and_commands;
 
 #[path = "part_01/model_selection.rs"]
-mod model_selection;
+mod commands_accounts_01_part_01_model_selection;
 
 #[path = "part_01/task_coordination.rs"]
-mod task_coordination;
+mod commands_accounts_01_part_01_task_coordination;

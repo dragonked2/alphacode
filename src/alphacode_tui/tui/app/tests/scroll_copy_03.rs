@@ -77,16 +77,16 @@ fn first_visible_content_line(text: &str) -> String {
 mod input_scroll_tests;
 
 #[path = "scroll_copy_03/session_lifecycle.rs"]
-mod session_lifecycle;
+mod scroll_copy_03_session_lifecycle;
 
 #[path = "scroll_copy_03/rendering_and_navigation.rs"]
-mod rendering_and_navigation;
+mod scroll_copy_03_rendering_and_navigation;
 
 #[path = "scroll_copy_03/model_selection.rs"]
-mod model_selection;
+mod scroll_copy_03_model_selection;
 
 #[path = "scroll_copy_03/input_and_commands.rs"]
-mod input_and_commands;
+mod scroll_copy_03_input_and_commands;
 
 #[path = "scroll_copy_03/task_coordination.rs"]
-mod task_coordination;
+mod scroll_copy_03_task_coordination;

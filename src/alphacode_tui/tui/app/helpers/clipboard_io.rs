@@ -1,4 +1,6 @@
-//! Clipboard io.
+#[cfg(test)]
+use super::TEST_CLIPBOARD;
+// Clipboard io.
 
 /// Test-only: route clipboard writes into an in-process sink instead of the OS.
 #[cfg(test)]

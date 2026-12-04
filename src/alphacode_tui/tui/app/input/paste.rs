@@ -269,7 +269,7 @@ pub(super) fn is_inline_word_paste(text: &str) -> bool {
             .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
-pub(in crate::alphacode_tui::tui::app) fn handle_text_paste(app: &mut App, text: String) {
+pub(crate) fn handle_text_paste(app: &mut App, text: String) {
     if text.is_empty() {
         return;
     }

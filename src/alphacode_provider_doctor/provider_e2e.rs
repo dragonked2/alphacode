@@ -1036,3 +1036,12 @@ pub use native_providers::run_claude_native_e2e;
 mod generic_native;
 pub use generic_native::NativeProviderKind;
 pub use generic_native::run_generic_native_e2e;
+
+#[cfg(test)]
+pub(crate) use native_providers::native_antigravity_wiring_contract;
+
+#[cfg(test)]
+pub(crate) use native_providers::native_antigravity_auth;
+
+#[cfg(test)]
+pub(crate) use native_providers::cheapest_antigravity_model;

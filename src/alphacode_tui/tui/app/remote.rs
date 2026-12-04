@@ -1011,3 +1011,12 @@ use followups::detect_starved_queued_followup;
 pub(super) use followups::process_remote_followups;
 use followups::recover_stuck_remote_history;
 use followups::stop_remote_repetition_if_needed;
+
+#[cfg(test)]
+pub(crate) use disconnected_input::handle_disconnected_key_event;
+
+#[cfg(test)]
+pub(crate) use followups::stall_timeout;
+
+#[cfg(test)]
+pub(crate) use followups::format_stall_duration;

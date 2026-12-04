@@ -1293,3 +1293,6 @@ mod command_mapping;
 use command_mapping::{
     map_ambient_subcommand, map_cloud_subcommand, map_memory_subcommand, map_transcript_mode,
 };
+
+#[cfg(test)]
+pub(crate) use reload_helper::wait_for_predecessor_exit_by_polling;

@@ -219,7 +219,7 @@ pub(super) fn overscroll_is_runtime_placeholder(provider: &str) -> bool {
     )
 }
 
-pub(super) fn overscroll_provider_display(provider: &str) -> String {
+pub(crate) fn overscroll_provider_display(provider: &str) -> String {
     match provider.to_ascii_lowercase().as_str() {
         // Keep provider labels credential-neutral: the adjacent auth chip
         // (`overscroll_auth_label`) reports OAuth vs API key from the canonical
@@ -371,7 +371,7 @@ pub(super) fn right_fact_neutral_style() -> Style {
 }
 
 #[derive(Clone)]
-pub(super) struct RightFactLine {
+pub(crate) struct RightFactLine {
     pub(super) spans: Vec<Span<'static>>,
     pub(super) width: u16,
 }
@@ -656,7 +656,7 @@ pub(super) fn right_fact_session_stats(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn right_fact_placements(
+pub(crate) fn right_fact_placements(
     buffer: &ratatui::buffer::Buffer,
     lines: Vec<RightFactLine>,
     top: u16,
@@ -774,7 +774,7 @@ pub(super) fn status_row_background() -> Color {
     crate::alphacode_tui_style::theme::tool_bg_color()
 }
 
-pub(super) fn right_fact_cell_is_blank(
+pub(crate) fn right_fact_cell_is_blank(
     cell: &ratatui::buffer::Cell,
     status_background: Color,
 ) -> bool {

@@ -140,3 +140,21 @@ use discovery_cards::render_gmail_draft_card;
 
 #[path = "ui_messages/bubbles.rs"]
 mod bubbles;
+
+#[cfg(test)]
+pub(crate) use assistant_content::split_plan_segments;
+
+#[cfg(test)]
+pub(crate) use assistant_content::render_plan_card;
+
+#[cfg(test)]
+pub(crate) use todo_cards::todo_group_color;
+
+#[cfg(test)]
+pub(crate) use todo_cards::todo_meta_color;
+
+#[cfg(test)]
+pub(crate) use todo_cards::todo_confidence_color;
+
+#[cfg(test)]
+pub(crate) use tool_output::clip_preview_line;

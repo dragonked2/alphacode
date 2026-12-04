@@ -605,7 +605,7 @@ pub(super) fn detect_starved_queued_followup(app: &mut App) -> bool {
 /// the largest reasoning-effort multiplier because effort is invisible here,
 /// plus grace so the server-side idle timeout (which produces a visible error
 /// event) always fires first. Never below 2 minutes.
-pub(super) fn stall_timeout() -> Duration {
+pub(crate) fn stall_timeout() -> Duration {
     const MIN_STALL_TIMEOUT: Duration = Duration::from_secs(2 * 60);
     crate::alphacode_provider_core::transport::stream_event_watchdog_timeout()
         .saturating_add(Duration::from_secs(30))
@@ -614,7 +614,7 @@ pub(super) fn stall_timeout() -> Duration {
 
 /// Human-readable stall duration for user-facing stall messages, e.g.
 /// "2 minutes", "3.5 minutes", or "90 seconds".
-pub(super) fn format_stall_duration(timeout: Duration) -> String {
+pub(crate) fn format_stall_duration(timeout: Duration) -> String {
     let secs = timeout.as_secs();
     if secs < 120 {
         format!("{} seconds", secs)

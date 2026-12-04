@@ -146,13 +146,13 @@ fn with_git_repo_working_dir(app: &mut App) -> tempfile::TempDir {
 }
 
 #[path = "onboarding_flow/onboarding_and_auth.rs"]
-mod onboarding_and_auth;
+mod onboarding_flow_onboarding_and_auth;
 
 #[path = "onboarding_flow/input_and_commands.rs"]
-mod input_and_commands;
+mod onboarding_flow_input_and_commands;
 
 #[path = "onboarding_flow/model_selection.rs"]
-mod model_selection;
+mod onboarding_flow_model_selection;
 
 #[path = "onboarding_flow/session_lifecycle.rs"]
-mod session_lifecycle;
+mod onboarding_flow_session_lifecycle;

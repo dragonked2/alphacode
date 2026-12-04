@@ -43,9 +43,7 @@ pub(in crate::alphacode_tui::tui::app) fn is_poke_message(message: &str) -> bool
     crate::todo::is_auto_poke_message(message)
 }
 
-pub(in crate::alphacode_tui::tui::app) fn is_todo_confidence_summary_message(
-    message: &str,
-) -> bool {
+pub(crate) fn is_todo_confidence_summary_message(message: &str) -> bool {
     message.starts_with(TODO_COMPLETION_CONTINUATION_MESSAGE)
         || message.starts_with(TODO_CONFIDENCE_SPIKE_CONTINUATION_MESSAGE)
         || message.starts_with("All todos are done. Todo confidence summary:")
@@ -304,9 +302,7 @@ pub(in crate::alphacode_tui::tui::app) fn is_incomplete_poke_todo(
     todo.status != "completed" && todo.status != "cancelled"
 }
 
-pub(in crate::alphacode_tui::tui::app) fn incomplete_poke_todos(
-    app: &App,
-) -> Vec<crate::todo::TodoItem> {
+pub(crate) fn incomplete_poke_todos(app: &App) -> Vec<crate::todo::TodoItem> {
     poke_todos(app)
         .into_iter()
         .filter(is_incomplete_poke_todo)

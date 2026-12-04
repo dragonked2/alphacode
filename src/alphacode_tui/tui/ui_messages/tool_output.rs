@@ -39,7 +39,7 @@ pub(in crate::alphacode_tui::tui::ui) fn edit_tool_inline_diff_is_expandable(
 /// with an ellipsis when (and only when) characters were actually dropped.
 /// Preview rows used to be hard-cut at the row edge, which made a truncated
 /// line read like the end of the output.
-pub(super) fn clip_preview_line(line: &str, budget: usize) -> String {
+pub(crate) fn clip_preview_line(line: &str, budget: usize) -> String {
     crate::alphacode_tui_tool_display::truncate_tail_display(line, budget)
 }
 

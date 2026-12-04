@@ -4,9 +4,7 @@ use super::*;
 /// Build the spans for the notification line. Returns empty vec when there is nothing to show.
 /// This is the single source of truth for notification content - both the layout height
 /// calculation (via `has_notification`) and the renderer call this.
-pub(in crate::alphacode_tui::tui::ui) fn build_notification_spans(
-    app: &dyn TuiState,
-) -> Vec<Span<'static>> {
+pub(crate) fn build_notification_spans(app: &dyn TuiState) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
 
     let push_sep = |spans: &mut Vec<Span<'static>>| {

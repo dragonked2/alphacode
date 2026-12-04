@@ -1372,3 +1372,54 @@ use text_layout::{
 #[cfg(test)]
 #[path = "ui_input/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use notifications::build_notification_spans;
+
+#[cfg(test)]
+pub(crate) use session_facts::overscroll_provider_display;
+
+#[cfg(test)]
+pub(crate) use session_facts::RightFactLine;
+
+#[cfg(test)]
+pub(crate) use session_facts::right_fact_placements;
+
+#[cfg(test)]
+pub(crate) use session_facts::right_fact_cell_is_blank;
+
+#[cfg(test)]
+pub(crate) use suggestions::command_suggestion_window_start;
+
+#[cfg(test)]
+pub(crate) use suggestions::command_suggestions_overlay_rect;
+
+#[cfg(test)]
+pub(crate) use suggestions::brighten_command_color;
+
+#[cfg(test)]
+pub(crate) use suggestions::dim_command_color;
+
+#[cfg(test)]
+pub(crate) use text_layout::WrappedInputSegment;
+
+#[cfg(test)]
+pub(crate) use text_layout::input_copy_snapshot_parts;
+
+#[cfg(test)]
+pub(crate) use text_layout::INPUT_LAYOUT_CACHE_BYTES;
+
+#[cfg(test)]
+pub(crate) use text_layout::INPUT_LAYOUT_CACHE;
+
+#[cfg(test)]
+pub(crate) use text_layout::compute_input_segments;
+
+#[cfg(test)]
+pub(crate) use text_layout::update_input_segments;
+
+#[cfg(test)]
+pub(crate) use text_layout::cursor_col_for_segment;
+
+#[cfg(test)]
+pub(crate) use text_layout::byte_offset_for_rendered_col;

@@ -1270,3 +1270,9 @@ pub use callbacks::bind_callback_listener;
 pub use callbacks::wait_for_callback;
 pub use callbacks::wait_for_callback_async;
 pub use callbacks::wait_for_callback_async_on_listener;
+
+#[cfg(test)]
+pub(crate) use callbacks::success_callback_response;
+
+#[cfg(test)]
+pub(crate) use callbacks::bad_request_response;

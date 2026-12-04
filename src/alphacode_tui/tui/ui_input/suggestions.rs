@@ -1,7 +1,7 @@
 //! Suggestions.
 use super::*;
 
-pub(super) fn command_suggestion_window_start(selected: usize, suggestion_count: usize) -> usize {
+pub(crate) fn command_suggestion_window_start(selected: usize, suggestion_count: usize) -> usize {
     if suggestion_count <= app::COMMAND_SUGGESTION_VISIBLE_LIMIT {
         0
     } else {
@@ -20,7 +20,7 @@ pub(super) fn command_suggestion_window_start(selected: usize, suggestion_count:
 /// rows / the pinned footer); when the input sits at the bottom of the screen
 /// the popover flips above the input, covering the last transcript rows
 /// instead of reflowing them.
-pub(super) fn command_suggestions_overlay_rect(
+pub(crate) fn command_suggestions_overlay_rect(
     input_area: Rect,
     line_count: u16,
     frame_area: Rect,

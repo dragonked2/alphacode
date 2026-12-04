@@ -1,4 +1,4 @@
-use super::{SwarmPanelAction, swarm_panel_action_for_key};
+use super::swarm_controls::{SwarmPanelAction, swarm_panel_action_for_key};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 /// Plain typing (letters, space, enter, arrows without alt) must pass

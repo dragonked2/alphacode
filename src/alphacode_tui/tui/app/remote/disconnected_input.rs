@@ -112,10 +112,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_disconnected_key(
     handle_disconnected_key_internal(app, code, modifiers, None)
 }
 
-pub(in crate::alphacode_tui::tui::app) fn handle_disconnected_key_event(
-    app: &mut App,
-    event: KeyEvent,
-) -> Result<()> {
+pub(crate) fn handle_disconnected_key_event(app: &mut App, event: KeyEvent) -> Result<()> {
     handle_disconnected_key_internal(
         app,
         event.code,

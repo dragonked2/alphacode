@@ -33,7 +33,7 @@ pub(super) static EXTERNAL_CLI_PROMPT_CACHE: std::sync::LazyLock<ExternalCliProm
     std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
 
 #[allow(dead_code)]
-pub(super) fn latest_external_cli_continuation_prompt() -> Option<String> {
+pub(crate) fn latest_external_cli_continuation_prompt() -> Option<String> {
     if let Ok(cache) = EXTERNAL_CLI_PROMPT_CACHE.read()
         && let Some((ref value, ref when)) = *cache
         && when.elapsed() < EXTERNAL_CLI_PROMPT_CACHE_TTL
@@ -51,7 +51,7 @@ pub(super) fn latest_external_cli_continuation_prompt() -> Option<String> {
 }
 
 #[allow(dead_code)]
-pub(super) fn latest_external_cli_continuation_prompt_uncached() -> Option<String> {
+pub(crate) fn latest_external_cli_continuation_prompt_uncached() -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let mut candidates = Vec::new();
     candidates.extend(latest_jsonl_suggestion_candidates(
@@ -101,7 +101,7 @@ pub(super) fn latest_external_cli_continuation_prompt_uncached() -> Option<Strin
 }
 
 #[allow(dead_code)]
-pub(super) fn latest_jsonl_suggestion_candidates(
+pub(crate) fn latest_jsonl_suggestion_candidates(
     root: &Path,
     source: &'static str,
     scan_limit: usize,
@@ -138,7 +138,7 @@ pub(super) fn collect_jsonl_suggestion_files(root: &Path, files: &mut Vec<(PathB
 }
 
 #[allow(dead_code)]
-pub(super) fn suggestion_candidate_from_jsonl(
+pub(crate) fn suggestion_candidate_from_jsonl(
     path: &Path,
     source: &'static str,
     modified: SystemTime,

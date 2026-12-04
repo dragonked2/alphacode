@@ -20,7 +20,7 @@ pub(super) enum TodoCardPayload {
 // semantic palette here: cool colors describe structure/state, while amber is
 // reserved for priority and blocked work. Group labels use info blue —
 // never purple/pink.
-pub(super) fn todo_group_color() -> Color {
+pub(crate) fn todo_group_color() -> Color {
     rgb(148, 188, 255)
 }
 
@@ -28,7 +28,7 @@ pub(super) fn todo_label_color() -> Color {
     rgb(145, 155, 175)
 }
 
-pub(super) fn todo_meta_color() -> Color {
+pub(crate) fn todo_meta_color() -> Color {
     rgb(155, 165, 180)
 }
 
@@ -36,7 +36,7 @@ pub(super) fn todo_score_color() -> Color {
     rgb(105, 205, 165)
 }
 
-pub(super) fn todo_confidence_color() -> Color {
+pub(crate) fn todo_confidence_color() -> Color {
     rgb(135, 155, 180)
 }
 

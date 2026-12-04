@@ -82,16 +82,16 @@ fn drain_paced_stream_and_replay_deferred_done(
 }
 
 #[path = "remote_events_reload_04/session_lifecycle.rs"]
-mod session_lifecycle;
+mod remote_events_reload_04_session_lifecycle;
 
 #[path = "remote_events_reload_04/model_selection.rs"]
-mod model_selection;
+mod remote_events_reload_04_model_selection;
 
 #[path = "remote_events_reload_04/rendering_and_navigation.rs"]
-mod rendering_and_navigation;
+mod remote_events_reload_04_rendering_and_navigation;
 
 #[path = "remote_events_reload_04/onboarding_and_auth.rs"]
-mod onboarding_and_auth;
+mod remote_events_reload_04_onboarding_and_auth;
 
 #[path = "remote_events_reload_04/input_and_commands.rs"]
-mod input_and_commands;
+mod remote_events_reload_04_input_and_commands;

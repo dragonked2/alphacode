@@ -638,3 +638,6 @@ pub(super) use model_selection::is_refresh_model_list_command;
 pub(super) use model_selection::model_switch_failure_message;
 pub(super) use model_selection::no_models_available_message;
 pub(super) use model_selection::unavailable_model_route_message;
+
+#[cfg(test)]
+pub(crate) use model_selection::model_switch_unavailable_message;
