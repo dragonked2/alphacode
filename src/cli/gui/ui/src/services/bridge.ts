@@ -666,6 +666,18 @@ class BridgeService {
     }, delay + Math.floor(Math.random() * delay * 0.2));
   }
 
+  private notify<T>(handlers: Set<T>, deliver: (handler: T) => void) {
+    // A broken view must not stop later subscribers or interrupt transport
+    // cleanup, reconnect scheduling, and the rest of a backend update.
+    for (const handler of handlers) {
+      try {
+        deliver(handler);
+      } catch (error) {
+        console.error('AlphaCode update subscriber failed:', error);
+      }
+    }
+  }
+
   private setStatus(s: ConnectionStatus) {
     if (s === this.status) return;
     this.status = s;
@@ -673,7 +685,7 @@ class BridgeService {
       this.workspaceFileCache = undefined;
       if (this.workflowRequested) this.resetWorkflow();
     }
-    this.statusHandlers.forEach(h => h(s));
+    this.notify(this.statusHandlers, h => h(s));
   }
 
   getStatus(): ConnectionStatus {
@@ -730,7 +742,7 @@ class BridgeService {
         catalogAvailable: false,
       };
       this.modelSnapshot = JSON.stringify(this.modelInfo);
-      this.modelInfoHandlers.forEach(handler => handler(this.modelInfo));
+      this.notify(this.modelInfoHandlers, handler => handler(this.modelInfo));
       this.minValidStatusSeq = this.statusSeq;
       this.pollStatus();
       this.fetchCapabilities(sessionId);
@@ -745,7 +757,7 @@ class BridgeService {
       plan: '',
       ...(detail ? { available: false, detail } : {}),
     };
-    this.workflowHandlers.forEach(handler => handler(state));
+    this.notify(this.workflowHandlers, handler => handler(state));
   }
 
   setWorkflowRequested(requested: boolean) {
@@ -801,7 +813,7 @@ class BridgeService {
     this.isBusy = false;
     this.lastAssistantStreaming = false;
     if (!this.activeAssistantMsgId) return;
-    this.messageHandlers.forEach(h =>
+    this.notify(this.messageHandlers, h =>
       h({
         id: this.activeAssistantMsgId!,
         sessionId: this.activeSessionId,
@@ -908,7 +920,7 @@ class BridgeService {
     if (typeof id !== 'string' || !id.trim() || id === this.currentOwnedSessionId) return;
     this.currentOwnedSessionId = id;
     if (this.activeSessionId === '__companion__') this.activeSessionId = id;
-    this.ownedSessionIdHandlers.forEach(handler => handler(id));
+    this.notify(this.ownedSessionIdHandlers, handler => handler(id));
     if (this.activeSessionId === id && !this.modelInfo.model) this.pollStatus();
   }
 
@@ -919,7 +931,7 @@ class BridgeService {
     const input = value as InputRequest | null;
     if (this.lastInputRequest?.request_id === input?.request_id) return;
     this.lastInputRequest = input;
-    this.inputRequestHandlers.forEach(handler => handler(input));
+    this.notify(this.inputRequestHandlers, handler => handler(input));
   }
 
   private applyBroadcastFields(data: Record<string, unknown>) {
@@ -950,7 +962,7 @@ class BridgeService {
       const snapshot = JSON.stringify(this.modelInfo);
       if (snapshot !== this.modelSnapshot) {
         this.modelSnapshot = snapshot;
-        this.modelInfoHandlers.forEach(h => h(this.modelInfo));
+        this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
       }
     }
 
@@ -959,7 +971,7 @@ class BridgeService {
       const explicitDir = data.active_working_dir.trim();
       if (!this.activeWorkingDir && explicitDir !== this.activeWorkingDir) {
         this.activeWorkingDir = explicitDir;
-        this.workingDirHandlers.forEach(h => h(explicitDir));
+        this.notify(this.workingDirHandlers, h => h(explicitDir));
       }
     }
 
@@ -967,7 +979,7 @@ class BridgeService {
       const firstDir = data.sessions[0]?.working_dir ? String(data.sessions[0].working_dir) : '';
       if (data.active_working_dir === undefined && firstDir && !this.activeWorkingDir) {
         this.activeWorkingDir = firstDir;
-        this.workingDirHandlers.forEach(h => h(firstDir));
+        this.notify(this.workingDirHandlers, h => h(firstDir));
       }
 
       const sessionsWithDir: BackendSession[] = (data.sessions as Array<Record<string, unknown>>).map(s => ({
@@ -982,7 +994,7 @@ class BridgeService {
       const snapshot = JSON.stringify(sessionsWithDir);
       if (snapshot !== this.sessionsSnapshot) {
         this.sessionsSnapshot = snapshot;
-        this.sessionsHandlers.forEach(h => h(sessionsWithDir));
+        this.notify(this.sessionsHandlers, h => h(sessionsWithDir));
       }
     }
 
@@ -1018,7 +1030,7 @@ class BridgeService {
         const snapshot = JSON.stringify(this.storedSessionsList);
         if (snapshot !== this.storedSessionsSnapshot) {
           this.storedSessionsSnapshot = snapshot;
-          this.storedSessionsHandlers.forEach(h => h(this.storedSessionsList));
+          this.notify(this.storedSessionsHandlers, h => h(this.storedSessionsList));
         }
       }
     }
@@ -1061,7 +1073,7 @@ class BridgeService {
         mcpConfigured,
         mcpConfigPath,
       };
-      this.capabilitiesHandlers.forEach(h => h(this.capabilities));
+      this.notify(this.capabilitiesHandlers, h => h(this.capabilities));
     }
 
     // Slash commands catalog
@@ -1070,7 +1082,7 @@ class BridgeService {
         name: String(c.name || ''),
         help: String(c.help || ''),
       }));
-      this.slashCommandsHandlers.forEach(h => h(this.slashCommandsList));
+      this.notify(this.slashCommandsHandlers, h => h(this.slashCommandsList));
     }
 
     // Real token_metrics
@@ -1088,7 +1100,7 @@ class BridgeService {
         lifetimeTokens: Number(tm.lifetime_tokens ?? 0),
         lifetimeRequests: Number(tm.lifetime_requests ?? 0),
       };
-      this.tokenMetricsHandlers.forEach(h => h(this.tokenMetrics));
+      this.notify(this.tokenMetricsHandlers, h => h(this.tokenMetrics));
     } else if (data.tokens_per_sec !== undefined || data.context_size !== undefined) {
       this.tokenMetrics = {
         ...this.tokenMetrics,
@@ -1096,7 +1108,7 @@ class BridgeService {
         contextSize: Number(data.context_size ?? 0),
         contextMax: typeof data.context_max === 'number' ? data.context_max : this.tokenMetrics.contextMax,
       };
-      this.tokenMetricsHandlers.forEach(h => h(this.tokenMetrics));
+      this.notify(this.tokenMetricsHandlers, h => h(this.tokenMetrics));
     }
 
     // Diff response (from `diff` or `git_action`)
@@ -1106,14 +1118,14 @@ class BridgeService {
       const branch = data.git_branch.trim();
       if (branch !== this.gitBranch) {
         this.gitBranch = branch;
-        this.gitBranchHandlers.forEach(h => h(branch));
+        this.notify(this.gitBranchHandlers, h => h(branch));
       }
     }
 
     // Providers
     if (Array.isArray(data.providers)) {
       this.providersList = data.providers as ProviderDescriptor[];
-      this.providersHandlers.forEach(h => h(this.providersList));
+      this.notify(this.providersHandlers, h => h(this.providersList));
     }
 
     // Provider connection
@@ -1129,7 +1141,7 @@ class BridgeService {
       if (connection.provider !== this.providerConnection?.provider ||
           connection.phase !== prevPhase || connection.detail !== this.providerConnection?.detail) {
         this.providerConnection = connection;
-        this.providerConnectionHandlers.forEach(handler => handler(connection));
+        this.notify(this.providerConnectionHandlers, handler => handler(connection));
       }
       if ((nextPhase === 'completed' || nextPhase === 'succeeded') && prevPhase !== nextPhase) {
         this.fetchProviders();
@@ -1140,12 +1152,12 @@ class BridgeService {
     // Transcript
     const transcriptPayload = this.parseTranscriptPayload(data);
     if (transcriptPayload) {
-      this.transcriptHandlers.forEach(h => h(transcriptPayload));
+      this.notify(this.transcriptHandlers, h => h(transcriptPayload));
     }
 
     // Activity banner
     if (typeof data.activity === 'string') {
-      this.activityHandlers.forEach(h => h(data.activity as string));
+      this.notify(this.activityHandlers, h => h(data.activity as string));
     }
 
     // Input/permission request
@@ -1203,7 +1215,7 @@ class BridgeService {
           })),
         };
 
-        this.workflowHandlers.forEach(h => h(workflowState));
+        this.notify(this.workflowHandlers, h => h(workflowState));
       }
     }
 
@@ -1326,7 +1338,7 @@ class BridgeService {
     if (!hasAnything && !effectiveBusy) {
       if (this.activeAssistantMsgId && this.lastAssistantStreaming === true) {
         this.lastAssistantStreaming = false;
-        this.messageHandlers.forEach(h =>
+        this.notify(this.messageHandlers, h =>
           h({
             id: this.activeAssistantMsgId!,
             sessionId: msgSessionId,
@@ -1384,7 +1396,7 @@ class BridgeService {
       completed,
     };
 
-    this.messageHandlers.forEach(h => h(assistantMsg));
+    this.notify(this.messageHandlers, h => h(assistantMsg));
   }
 
   sendMessage(content: string, model: string, effort: string, images?: PromptImage[]): ChatMessage {
@@ -1414,7 +1426,7 @@ class BridgeService {
       images: images?.map(([mime, data]) => `data:${mime};base64,${data}`),
     };
 
-    this.messageHandlers.forEach(h => h(userMsg));
+    this.notify(this.messageHandlers, h => h(userMsg));
 
     this.activeAssistantMsgId = crypto.randomUUID();
     this.lastAssistantSignature = '';
@@ -1423,7 +1435,7 @@ class BridgeService {
     this.isBusy = true;
 
     // Emit immediate streaming placeholder so typing/thinking animation starts on keypress
-    this.messageHandlers.forEach(h =>
+    this.notify(this.messageHandlers, h =>
       h({
         id: this.activeAssistantMsgId!,
         sessionId: targetSessionId,
@@ -1580,7 +1592,7 @@ class BridgeService {
     if (res.transcript && !res.session_id) {
       const payload = this.parseTranscriptPayload(res, sessionId);
       if (payload) {
-        this.transcriptHandlers.forEach(h => h(payload));
+        this.notify(this.transcriptHandlers, h => h(payload));
       }
     }
     this.pollStatus();
@@ -1606,7 +1618,7 @@ class BridgeService {
     const res = await this.request({ action: 'transcript', session_id: sessionId });
     const payload = this.parseTranscriptPayload(res, sessionId);
     if (!payload) throw new Error('The conversation transcript was unavailable.');
-    if (!res.session_id) this.transcriptHandlers.forEach(handler => handler(payload));
+    if (!res.session_id) this.notify(this.transcriptHandlers, handler => handler(payload));
     return payload;
   }
 
@@ -1737,8 +1749,14 @@ class BridgeService {
 
   async fetchFiles(query: string, workingDir: string): Promise<string[]> {
     const { files } = await this.listWorkspaceEntries(workingDir);
-    const needle = query.toLowerCase().trim();
-    return files.filter(path => path.toLowerCase().includes(needle)).slice(0, 100);
+    const needle = query.toLowerCase().trim().replace(/\\/g, '/');
+    if (!needle) return files.slice(0, 100);
+    const matches: string[] = [];
+    for (const path of files) {
+      if (path.toLowerCase().replace(/\\/g, '/').includes(needle)) matches.push(path);
+      if (matches.length === 100) break;
+    }
+    return matches;
   }
 
   async pickFolder(): Promise<string | null> {
@@ -1748,13 +1766,15 @@ class BridgeService {
     throw new Error('The folder picker did not return a path.');
   }
 
-  async previewMedia(path: string, workingDir: string): Promise<Blob> {
+  async previewMedia(path: string, workingDir: string, signal?: AbortSignal): Promise<Blob> {
+    if (signal?.aborted) throw new DOMException('Preview cancelled', 'AbortError');
     const result = await this.request<{ mime: string; data: string }>({
       action: 'preview_media',
       path: path.replace(/\\/g, '/'),
       working_dir: workingDir,
       session_id: this.activeSessionId,
     });
+    if (signal?.aborted) throw new DOMException('Preview cancelled', 'AbortError');
     const binary = atob(result.data);
     const bytes = new Uint8Array(binary.length);
     for (let offset = 0; offset < bytes.length; offset++) {
@@ -1864,7 +1884,7 @@ class BridgeService {
       const res = await this.request<{ commands?: SlashCommandEntry[] }>({ action: 'slash_commands' });
       const list = Array.isArray(res.commands) ? res.commands : [];
       this.slashCommandsList = list;
-      this.slashCommandsHandlers.forEach(h => h(list));
+      this.notify(this.slashCommandsHandlers, h => h(list));
       return list;
     } catch {
       return this.slashCommandsList;
@@ -2242,7 +2262,7 @@ class BridgeService {
     const next = workingDir.trim();
     if (this.activeWorkingDir !== next) {
       this.activeWorkingDir = next;
-      this.workingDirHandlers.forEach(h => h(next));
+      this.notify(this.workingDirHandlers, h => h(next));
     }
   }
 

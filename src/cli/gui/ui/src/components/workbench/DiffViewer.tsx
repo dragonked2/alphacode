@@ -225,6 +225,7 @@ export function DiffViewer({
   const [liveFiles, setLiveFiles] = useState<DiffFile[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [gitBusy, setGitBusy] = useState(false);
+  const gitPending = useRef(false);
   const [gitFeedback, setGitFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [commitMessage, setCommitMessage] = useState('');
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
@@ -280,7 +281,8 @@ export function DiffViewer({
     path?: string,
     message?: string,
   ) => {
-    if (gitBusy) return;
+    if (gitPending.current || connectionStatus !== 'connected') return;
+    gitPending.current = true;
     setGitBusy(true);
     setGitFeedback(null);
     try {
@@ -290,19 +292,20 @@ export function DiffViewer({
         ok: res.ok !== false,
         text: summaryText,
       });
-      if (op === 'commit') {
-        setCommitMessage('');
+      if (op === 'commit' && res.ok !== false) {
+        setCommitMessage(current => current.trim() === message ? '' : current);
       }
-      if (op === 'discard') {
-        setConfirmDiscardPath(null);
+      if (op === 'discard' && res.ok !== false) {
+        setConfirmDiscardPath(current => current === path ? null : current);
       }
-      refreshDiffs();
+      await refreshDiffs();
     } catch (err) {
       setGitFeedback({
         ok: false,
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      gitPending.current = false;
       setGitBusy(false);
     }
   };
@@ -338,10 +341,10 @@ export function DiffViewer({
               {isLoading && <Loader2 size={13} className="animate-spin text-[#F1C86A]" />}
             </h3>
             <div className="flex items-center gap-2 text-xs font-mono mt-0.5">
-              <span className="text-emerald-400 font-medium">+{totalAdditions}</span>
-              <span className="text-rose-400 font-medium">-{totalDeletions}</span>
+              <span className="text-[var(--ac-success)] font-medium">+{totalAdditions}</span>
+              <span className="text-[var(--ac-danger)] font-medium">-{totalDeletions}</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
-              <span className="text-sky-400">{stagedCount} staged</span>
+              <span className="text-[var(--ac-info)]">{stagedCount} staged</span>
               <span className="text-[var(--ac-text-dim)]">•</span>
               <span className="text-[var(--ac-text-muted)] truncate max-w-xs">{workspaceDir || 'workspace'}</span>
             </div>
@@ -392,7 +395,7 @@ export function DiffViewer({
             disabled={!activeFile}
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-white/5 transition-colors cursor-pointer disabled:opacity-50"
           >
-            {copiedFile ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            {copiedFile ? <Check className="w-3.5 h-3.5 text-[var(--ac-success)]" /> : <Copy className="w-3.5 h-3.5" />}
             <span>{copiedFile ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
           </button>
 
@@ -400,7 +403,7 @@ export function DiffViewer({
             <button
               onClick={() => runGitAction('stage')}
               disabled={gitBusy}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition-all cursor-pointer disabled:opacity-40"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-[var(--ac-success)] border border-emerald-500/30 transition-all cursor-pointer disabled:opacity-40"
               title={isAr ? 'تجهيز جميع الملفات (git add -A)' : 'Stage all changes'}
             >
               <Plus className="w-3.5 h-3.5" />
@@ -476,7 +479,7 @@ export function DiffViewer({
       )}
       {files.length === 0 && !isLoading && !loadError && (propsFiles || (workspaceDir && connectionStatus === 'connected')) && (
         <div className="flex-1 flex flex-col items-center justify-center p-8 text-center bg-[var(--ac-bg-canvas)]">
-          <div className="w-14 h-14 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 mb-4 shadow-inner">
+          <div className="w-14 h-14 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-[var(--ac-success)] mb-4 shadow-inner">
             <CheckCircle2 size={28} />
           </div>
           <h4 className="text-base font-bold text-[var(--ac-text)]">
@@ -515,7 +518,7 @@ export function DiffViewer({
                     className={cn(
                       'flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-mono transition-all shrink-0 cursor-pointer',
                       isSelected
-                        ? 'bg-[#1D2332] text-white border border-white/10 font-semibold shadow-sm'
+                        ? 'bg-[var(--ac-control-hover)] text-[var(--ac-text)] border border-[var(--ac-border-glow)] font-semibold shadow-sm'
                         : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5',
                     )}
                   >
@@ -523,20 +526,20 @@ export function DiffViewer({
                       className={cn(
                         'w-3.5 h-3.5',
                         file.status === 'added'
-                          ? 'text-emerald-400'
+                          ? 'text-[var(--ac-success)]'
                           : file.status === 'deleted'
-                            ? 'text-rose-400'
+                            ? 'text-[var(--ac-danger)]'
                             : 'text-[#F1C86A]',
                       )}
                     />
                     <span className="truncate max-w-[160px]">{fileName}</span>
                     {file.staged && (
-                      <span className="px-1 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-bold">
+                      <span className="px-1 rounded bg-emerald-500/20 text-[var(--ac-success)] text-[9px] font-bold">
                         S
                       </span>
                     )}
-                    <span className="text-[10px] text-emerald-400 font-semibold">+{file.additions}</span>
-                    <span className="text-[10px] text-rose-400 font-semibold">-{file.deletions}</span>
+                    <span className="text-[10px] text-[var(--ac-success)] font-semibold">+{file.additions}</span>
+                    <span className="text-[10px] text-[var(--ac-danger)] font-semibold">-{file.deletions}</span>
                   </button>
                 );
               })}
@@ -551,7 +554,7 @@ export function DiffViewer({
                   value={fileFilter}
                   onChange={e => { setFileFilter(e.target.value); setSelectedFileIdx(0); }}
                   placeholder={isAr ? 'تصفية الملفات...' : 'Filter files...'}
-                  className="w-full pl-7 pr-2 py-1 text-xs rounded-md bg-[#141824] border border-white/10 text-[var(--ac-text)] outline-none"
+                  className="w-full pl-7 pr-2 py-1 text-xs rounded-md bg-[var(--ac-bg-elevated)] border border-white/10 text-[var(--ac-text)] outline-none"
                 />
               </div>
             )}
@@ -578,7 +581,7 @@ export function DiffViewer({
                   <button
                     onClick={() => runGitAction('stage', activeFile.newPath)}
                     disabled={gitBusy}
-                    className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 cursor-pointer disabled:opacity-40"
+                    className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-emerald-500/15 hover:bg-emerald-500/25 text-[var(--ac-success)] border border-emerald-500/30 cursor-pointer disabled:opacity-40"
                   >
                     <Plus size={12} />
                     <span>{isAr ? 'تجهيز' : 'Stage'}</span>
@@ -589,7 +592,7 @@ export function DiffViewer({
                   <button
                     onClick={() => runGitAction('unstage', activeFile.newPath)}
                     disabled={gitBusy}
-                    className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer disabled:opacity-40"
+                    className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-amber-500/15 hover:bg-amber-500/25 text-[var(--ac-warning)] border border-amber-500/30 cursor-pointer disabled:opacity-40"
                   >
                     <Minus size={12} />
                     <span>{isAr ? 'إلغاء التجهيز' : 'Unstage'}</span>
@@ -598,7 +601,7 @@ export function DiffViewer({
 
                 {confirmDiscardPath === activeFile.newPath ? (
                   <div className="flex items-center gap-1 bg-rose-500/10 border border-rose-500/30 rounded-md px-2 py-0.5">
-                    <span className="text-[10px] text-rose-300">{isAr ? 'تأكيد التراجع؟' : 'Discard?'}</span>
+                    <span className="text-[10px] text-[var(--ac-danger)]">{isAr ? 'تأكيد التراجع؟' : 'Discard?'}</span>
                     <button
                       onClick={() => runGitAction('discard', activeFile.newPath)}
                       disabled={gitBusy}
@@ -617,7 +620,7 @@ export function DiffViewer({
                   <button
                     onClick={() => setConfirmDiscardPath(activeFile.newPath)}
                     disabled={gitBusy}
-                    className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 cursor-pointer disabled:opacity-40"
+                    className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] bg-rose-500/10 hover:bg-rose-500/20 text-[var(--ac-danger)] border border-rose-500/30 cursor-pointer disabled:opacity-40"
                   >
                     <Undo2 size={12} />
                     <span>{isAr ? 'تجاهل التغييرات' : 'Discard'}</span>
@@ -640,7 +643,7 @@ export function DiffViewer({
                     return (
                       <div
                         key={idx}
-                        className="py-1 px-3 bg-[#131926] text-sky-400/90 font-mono text-[11px] select-none my-1 rounded border border-sky-500/10 flex items-center gap-2"
+                        className="py-1 px-3 bg-[var(--ac-bg-code)] text-[var(--ac-info)] font-mono text-[11px] select-none my-1 rounded border border-sky-500/10 flex items-center gap-2"
                       >
                         <span className="opacity-60">@@</span>
                         <span>{line.content}</span>
@@ -670,8 +673,8 @@ export function DiffViewer({
                       <span
                         className={cn(
                           'w-6 shrink-0 text-center select-none font-bold',
-                          isAdd && 'text-emerald-400',
-                          isDel && 'text-rose-400',
+                          isAdd && 'text-[var(--ac-success)]',
+                          isDel && 'text-[var(--ac-danger)]',
                           !isAdd && !isDel && 'text-zinc-700',
                         )}
                       >
@@ -687,7 +690,7 @@ export function DiffViewer({
             ) : (
               <div className="grid grid-cols-2 gap-2 h-full">
                 <div className="border border-white/5 rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-white/[0.02]">
-                  <div className="px-3 py-1 bg-[#10141E] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
+                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
                     Original (Base)
                   </div>
                   {parsedLines
@@ -697,14 +700,14 @@ export function DiffViewer({
                         key={idx}
                         className={cn(
                           'flex items-stretch hover:bg-white/[0.02]',
-                          line.type === 'del' && 'bg-rose-500/10 text-rose-300 border-l-2 border-rose-500',
-                          line.type === 'hunk' && 'bg-[#131926] text-sky-400/80 text-[10px]',
+                          line.type === 'del' && 'bg-rose-500/10 text-[var(--ac-danger)] border-l-2 border-rose-500',
+                          line.type === 'hunk' && 'bg-[var(--ac-bg-code)] text-[var(--ac-info)] text-[10px]',
                         )}
                       >
                         <span className="w-9 shrink-0 text-right pr-2 text-zinc-600 select-none text-[11px] border-r border-white/5">
                           {line.oldNum ?? ' '}
                         </span>
-                        <span className="w-5 text-center text-rose-400 select-none">
+                        <span className="w-5 text-center text-[var(--ac-danger)] select-none">
                           {line.type === 'del' ? '-' : ' '}
                         </span>
                         <div className="flex-1 whitespace-pre overflow-x-auto py-0.5 pr-1">
@@ -715,7 +718,7 @@ export function DiffViewer({
                 </div>
 
                 <div className="border border-white/5 rounded bg-[var(--ac-bg-code)] overflow-auto divide-y divide-white/[0.02]">
-                  <div className="px-3 py-1 bg-[#10141E] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
+                  <div className="px-3 py-1 bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] text-[11px] font-semibold border-b border-white/5 sticky top-0 z-10">
                     Working Tree (Modified)
                   </div>
                   {parsedLines
@@ -725,14 +728,14 @@ export function DiffViewer({
                         key={idx}
                         className={cn(
                           'flex items-stretch hover:bg-white/[0.02]',
-                          line.type === 'add' && 'bg-emerald-500/10 text-emerald-300 border-l-2 border-emerald-500',
-                          line.type === 'hunk' && 'bg-[#131926] text-sky-400/80 text-[10px]',
+                          line.type === 'add' && 'bg-emerald-500/10 text-[var(--ac-success)] border-l-2 border-emerald-500',
+                          line.type === 'hunk' && 'bg-[var(--ac-bg-code)] text-[var(--ac-info)] text-[10px]',
                         )}
                       >
                         <span className="w-9 shrink-0 text-right pr-2 text-zinc-600 select-none text-[11px] border-r border-white/5">
                           {line.newNum ?? ' '}
                         </span>
-                        <span className="w-5 text-center text-emerald-400 select-none">
+                        <span className="w-5 text-center text-[var(--ac-success)] select-none">
                           {line.type === 'add' ? '+' : ' '}
                         </span>
                         <div className="flex-1 whitespace-pre overflow-x-auto py-0.5 pr-1">

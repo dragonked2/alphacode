@@ -94,16 +94,26 @@ pub(super) fn streaming_status_spans(
 ) -> Vec<Span<'static>> {
     use unicode_width::UnicodeWidthStr;
 
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let spinner_width = UnicodeWidthStr::width(spinner);
+    if spinner_width > max_width {
+        return vec![Span::styled("·", Style::default().fg(ai_color()))];
+    }
     let mut spans = Vec::with_capacity(6);
     spans.push(Span::styled(
         spinner,
         Style::default().fg(ai_color()).add_modifier(Modifier::BOLD),
     ));
+    if spinner_width == max_width {
+        return spans;
+    }
     spans.push(Span::raw(" "));
     if let Some(label) = queued_label {
         segments.push(StatusSegment::new(5, label, queued_color()));
     }
-    let prefix_width = UnicodeWidthStr::width(spinner) + 1; // spinner + gap
+    let prefix_width = spinner_width + 1; // spinner + gap
     let fitted = fit_status_segments(&segments, max_width.saturating_sub(prefix_width));
     spans.extend(fitted.spans);
     spans

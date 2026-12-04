@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   X,
   Sun,
@@ -35,8 +35,6 @@ import {
   type ProviderDescriptor,
   type ProviderConnectionStatus,
   type ModelInfo,
-  type ModelRouteOption,
-  type ModelOption,
   type AccountDescriptor,
   type ConfigPayload,
   type MemoryEntry,
@@ -46,6 +44,8 @@ import {
 } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
 import { useDialogA11y } from '../../utils/useDialogA11y';
+import { useRequestEpoch } from '../../utils/useRequestEpoch';
+import { buildModelChoices } from '../../utils/modelChoices';
 
 interface SettingsModalProps {
   onSelectWorkspace: (path: string) => Promise<boolean>;
@@ -123,48 +123,68 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   // Workspace Directory State
   const [workspaceDir, setWorkspaceDir] = useState<string>(bridge.getActiveWorkingDir());
   const [customWorkspace, setCustomWorkspace] = useState('');
+  const beginAccountsRead = useRequestEpoch();
+  const beginProvidersRead = useRequestEpoch();
+  const beginConfigRead = useRequestEpoch();
+  const beginDiagnosticsRead = useRequestEpoch();
+  const beginMemoryRead = useRequestEpoch();
+  const pendingMutations = useRef(new Set<string>());
+  const beginMutation = useCallback((key: string) => {
+    if (pendingMutations.current.has(key)) return false;
+    pendingMutations.current.add(key);
+    return true;
+  }, []);
 
   const loadAccounts = useCallback(async () => {
+    const current = beginAccountsRead();
     setAccountsStatus('loading');
     try {
       const res = await bridge.listAccounts();
+      if (!current()) return;
       setAccounts(Array.isArray(res.accounts) ? res.accounts : []);
       setAccountsStatus('ready');
     } catch {
-      setAccountsStatus('error');
+      if (current()) setAccountsStatus('error');
     }
-  }, []);
+  }, [beginAccountsRead]);
 
   const loadProviders = useCallback(async () => {
+    const current = beginProvidersRead();
     setProvidersStatus('loading');
-    setProvidersStatus(await bridge.fetchProviders() ? 'ready' : 'error');
-  }, []);
+    const success = await bridge.fetchProviders();
+    if (current()) setProvidersStatus(success ? 'ready' : 'error');
+  }, [beginProvidersRead]);
 
   const loadConfig = useCallback(async () => {
+    const current = beginConfigRead();
     try {
       const cfg = await bridge.configGet();
+      if (!current()) return;
       setConfigState(cfg);
       setConfigLoadFailed(false);
     } catch {
-      setConfigLoadFailed(true);
+      if (current()) setConfigLoadFailed(true);
     }
-  }, []);
+  }, [beginConfigRead]);
 
   const loadDiagnosticsAndUsage = useCallback(async () => {
+    const current = beginDiagnosticsRead();
     setLoadingDiag(true);
     try {
       const [doc, usg] = await Promise.allSettled([bridge.runDoctor(), bridge.fetchUsage()]);
+      if (!current()) return;
       setDiagnosticsFailed({ doctor: doc.status === 'rejected', usage: usg.status === 'rejected' });
       setDoctorData(doc.status === 'fulfilled' ? doc.value : null);
       setUsageData(usg.status === 'fulfilled' ? usg.value : null);
     } finally {
-      setLoadingDiag(false);
+      if (current()) setLoadingDiag(false);
     }
-  }, []);
+  }, [beginDiagnosticsRead]);
 
   useEffect(() => bridge.onStatus(setBridgeStatus), []);
 
   const loadMemoryAndSchedule = useCallback(async () => {
+    const current = beginMemoryRead();
     setLoadingMem(true);
     setMemoryError('');
     setScheduleError('');
@@ -173,14 +193,15 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         bridge.listMemory('all'),
         bridge.scheduleAction('list'),
       ]);
+      if (!current()) return;
       if (memList.status === 'fulfilled') setMemories(memList.value);
       else setMemoryError(String(memList.reason));
       if (schedRes.status === 'fulfilled') setScheduleData(schedRes.value);
       else setScheduleError(String(schedRes.reason));
     } finally {
-      setLoadingMem(false);
+      if (current()) setLoadingMem(false);
     }
-  }, []);
+  }, [beginMemoryRead]);
 
   useEffect(() => {
     const offProviders = bridge.onProviders(setProviders);
@@ -239,7 +260,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   }, [providerId, defaultAuthMethod]);
 
   const handleConnectProvider = useCallback(async () => {
-    if (!selectedProvider || isSubmitting) return;
+    if (!selectedProvider || isSubmitting || switchingAccount || loggingOutKey !== null || !beginMutation('accounts')) return;
     setIsSubmitting(true);
     setConnectionStatus({ provider: selectedProvider.id, phase: 'connecting', detail: '' });
     try {
@@ -257,10 +278,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         phase: 'failed',
         detail: error instanceof Error ? error.message : String(error),
       });
+    } finally {
+      pendingMutations.current.delete('accounts');
     }
-  }, [selectedProvider, isSubmitting, authMethod, apiKey, apiBase, setupValue]);
+  }, [selectedProvider, isSubmitting, switchingAccount, loggingOutKey, authMethod, apiKey, apiBase, setupValue, beginMutation]);
 
   const handleSwitchAccount = async (acc: AccountDescriptor) => {
+    if (isSubmitting || !beginMutation('accounts')) return;
     setSwitchingAccount(true);
     setAccountError('');
     try {
@@ -270,11 +294,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     } catch (err) {
       setAccountError(String(err));
     } finally {
+      pendingMutations.current.delete('accounts');
       setSwitchingAccount(false);
     }
   };
 
   const handleLogoutProvider = async (providerId: string, label?: string) => {
+    if (isSubmitting || !beginMutation('accounts')) return;
     const busyKey = label ? `${providerId}:${label}` : providerId;
     setLoggingOutKey(busyKey);
     try {
@@ -293,26 +319,33 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         detail: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      pendingMutations.current.delete('accounts');
       setLoggingOutKey(null);
     }
   };
 
   const handleConfigUpdate = async (updates: Record<string, unknown>) => {
+    if (!beginMutation('config')) return;
+    beginConfigRead();
     setConfigSaving(true);
     setConfigMsg(null);
     try {
       const updated = await bridge.configSet(updates);
+      beginConfigRead();
       setConfigState(updated);
       setConfigMsg({ text: isAr ? 'تم حفظ الإعدادات' : 'Saved', error: false });
     } catch (err) {
       setConfigMsg({ text: err instanceof Error ? err.message : String(err), error: true });
     } finally {
+      pendingMutations.current.delete('config');
       setConfigSaving(false);
     }
   };
 
   const handleSaveMemory = async () => {
-    if (!memContent.trim() || memoryBusy) return;
+    if (!memContent.trim() || memoryBusy || !beginMutation('memory')) return;
+    const submittedContent = memContent.trim();
+    const submittedTags = memTags;
     setMemorySaving(true);
     setMemoryError('');
     try {
@@ -320,19 +353,20 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         .split(',')
         .map(t => t.trim())
         .filter(Boolean);
-      await bridge.saveMemory(memContent.trim(), memCategory.trim() || 'convention', tags, memScope);
-      setMemContent('');
-      setMemTags('');
+      await bridge.saveMemory(submittedContent, memCategory.trim() || 'convention', tags, memScope);
+      setMemContent(current => current.trim() === submittedContent ? '' : current);
+      setMemTags(current => current === submittedTags ? '' : current);
       await loadMemoryAndSchedule();
     } catch (err) {
       setMemoryError(String(err));
     } finally {
+      pendingMutations.current.delete('memory');
       setMemorySaving(false);
     }
   };
 
   const handleDeleteMemory = async (id: string) => {
-    if (memoryBusy) return;
+    if (memoryBusy || !beginMutation('memory')) return;
     setMemorySaving(true);
     setMemoryError('');
     try {
@@ -341,12 +375,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     } catch (err) {
       setMemoryError(String(err));
     } finally {
+      pendingMutations.current.delete('memory');
       setMemorySaving(false);
     }
   };
 
   const handleScheduleOp = async (op: 'cancel' | 'pause' | 'resume', id: string) => {
-    if (memoryBusy) return;
+    if (memoryBusy || !beginMutation('memory')) return;
     setMemorySaving(true);
     setScheduleError('');
     try {
@@ -355,11 +390,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     } catch (err) {
       setScheduleError(String(err));
     } finally {
+      pendingMutations.current.delete('memory');
       setMemorySaving(false);
     }
   };
 
   const updateModelSettings = async (update: () => Promise<unknown>) => {
+    if (!beginMutation('model')) return;
     setModelSaving(true);
     setModelError('');
     try {
@@ -367,6 +404,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     } catch (error) {
       setModelError(String(error));
     } finally {
+      pendingMutations.current.delete('model');
       setModelSaving(false);
     }
   };
@@ -386,12 +424,24 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const [pickingFolder, setPickingFolder] = useState(false);
 
   const handleApplyWorkspace = async () => {
-    if (!customWorkspace.trim()) return;
+    if (!customWorkspace.trim() || !beginMutation('workspace')) return;
+    const submittedWorkspace = customWorkspace.trim();
     setFolderPickerError('');
-    if (await onSelectWorkspace(customWorkspace)) setCustomWorkspace('');
+    setPickingFolder(true);
+    try {
+      if (await onSelectWorkspace(submittedWorkspace)) {
+        setCustomWorkspace(current => current.trim() === submittedWorkspace ? '' : current);
+      }
+    } catch (error) {
+      setFolderPickerError(error instanceof Error ? error.message : String(error));
+    } finally {
+      pendingMutations.current.delete('workspace');
+      setPickingFolder(false);
+    }
   };
 
   const handlePickNativeFolder = async () => {
+    if (!beginMutation('workspace')) return;
     setFolderPickerError('');
     setPickingFolder(true);
     try {
@@ -400,6 +450,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
     } catch {
       setFolderPickerError(isAr ? 'تعذر فتح نافذة المجلد. أدخل المسار أدناه.' : 'The folder picker could not open. Enter the path below.');
     } finally {
+      pendingMutations.current.delete('workspace');
       setPickingFolder(false);
     }
   };
@@ -419,28 +470,16 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const agentsCfg = configState.agents || {};
 
   const modelControlsDisabled = modelSaving || chatBusy || bridgeStatus !== 'connected' || !modelInfo.catalogAvailable;
-  const modelOptions: ModelOption[] = modelInfo.modelOptions?.length
-    ? modelInfo.modelOptions
-    : modelInfo.models.map(id => ({ id }));
-  const modelChoices = modelOptions.flatMap(option => {
-      const label = option.name || option.id;
-      const routes = option.routes ?? [];
-      if (!routes.length) {
-        return [{ id: option.id, label, provider: option.provider || '', route: undefined as ModelRouteOption | undefined }];
-      }
-      return routes.map(route => ({
-        id: option.id,
-        label: routes.some(other => other !== route && other.provider === route.provider) ? `${label} (${route.method})` : label,
-        provider: route.provider,
-        route,
-      }));
+  const modelChoices = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
+  const choicesByProvider = useMemo(() => {
+    const groups = new Map<string, Array<(typeof modelChoices)[number] & { index: number }>>();
+    modelChoices.forEach((choice, index) => {
+      const group = groups.get(choice.provider) ?? [];
+      group.push({ ...choice, index });
+      groups.set(choice.provider, group);
     });
-  const choicesByProvider = new Map<string, Array<(typeof modelChoices)[number] & { index: number }>>();
-  modelChoices.forEach((choice, index) => {
-    const group = choicesByProvider.get(choice.provider) ?? [];
-    group.push({ ...choice, index });
-    choicesByProvider.set(choice.provider, group);
-  });
+    return groups;
+  }, [modelChoices]);
 
   const agentRoleFields: Array<{ key: string; label: string; value: string }> = [
     { key: 'swarm_model', label: 'Swarm Coordinator / Workers', value: agentsCfg.swarm_model || '' },
@@ -571,7 +610,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       {accounts.length} {isAr ? 'حساب' : accounts.length === 1 ? 'account' : 'accounts'}
                     </span>
                   </div>
-                  {accountError && <p role="alert" className="text-xs text-rose-400">{accountError}</p>}
+                  {accountError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{accountError}</p>}
                   {accountsStatus === 'loading' && accounts.length === 0 ? (
                     <p className="px-4 py-3 text-sm text-[var(--ac-text-muted)]" role="status">
                       {isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}
@@ -622,18 +661,18 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             </div>
                             <div className="flex items-center gap-1.5 shrink-0">
                               {acc.valid === false && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-[var(--ac-warning)] border border-amber-500/30">
                                   {isAr ? 'منتهي' : 'Expired'}
                                 </span>
                               )}
                               {acc.active ? (
-                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-[var(--ac-success)] border border-emerald-500/30">
                                   {isAr ? 'نشط الآن' : 'Active'}
                                 </span>
                               ) : acc.switchable ? (
                                 <button
                                   type="button"
-                                  disabled={switchingAccount || chatBusy || bridgeStatus !== 'connected'}
+                                  disabled={switchingAccount || loggingOutKey !== null || isSubmitting || chatBusy || bridgeStatus !== 'connected'}
                                   onClick={() => handleSwitchAccount(acc)}
                                   className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[var(--ac-control)] hover:bg-white/15 text-[var(--ac-gold)] cursor-pointer"
                                 >
@@ -647,9 +686,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               <button
                                 type="button"
                                 onClick={() => handleLogoutProvider(acc.provider, acc.switchable ? acc.label : undefined)}
-                                disabled={loggingOutKey === (acc.switchable ? `${acc.provider}:${acc.label}` : acc.provider)}
+                                disabled={loggingOutKey !== null || switchingAccount || isSubmitting || bridgeStatus !== 'connected'}
                                 title={isAr ? 'تسجيل الخروج من هذا الحساب' : 'Sign out of this account'}
-                                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/25 disabled:opacity-50 cursor-pointer"
+                                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-red-500/10 hover:bg-red-500/20 text-[var(--ac-danger)] border border-red-500/25 disabled:opacity-50 cursor-pointer"
                               >
                                 {loggingOutKey === (acc.switchable ? `${acc.provider}:${acc.label}` : acc.provider) ? (
                                   <Loader2 size={11} className="animate-spin" />
@@ -700,7 +739,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         {p.configured ? (
                           <div
                             title={p.account || p.detail}
-                            className="flex items-center gap-1 text-[11px] font-medium text-emerald-400 shrink-0 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20 max-w-[140px]"
+                            className="flex items-center gap-1 text-[11px] font-medium text-[var(--ac-success)] shrink-0 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20 max-w-[140px]"
                           >
                             <CheckCircle2 size={12} className="shrink-0" />
                             <span className="truncate">{p.account || (isAr ? 'مفعل' : 'Configured')}</span>
@@ -792,9 +831,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-xs text-blue-300 space-y-1.5">
                         <p className="font-semibold">{isAr ? 'تسجيل الدخول التفاعلي عبر المتصفح' : 'Interactive Browser OAuth / Device Code'}</p>
                         {selectedProvider.account && (
-                          <div className="text-[11px] text-emerald-300 font-medium">
+                          <div className="text-[11px] text-[var(--ac-success)] font-medium">
                             {isAr ? 'متصل حالياً بحساب:' : 'Currently signed in as:'}{' '}
-                            <span className="font-mono text-white">{selectedProvider.account}</span>
+                            <span className="font-mono text-[var(--ac-text)]">{selectedProvider.account}</span>
                           </div>
                         )}
                         <p className="text-[11px] text-[var(--ac-text-muted)]">
@@ -878,7 +917,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 aria-label={isAr ? 'رمز التحقق أو رابط الاستجابة' : 'Verification code or callback URL'}
                                 value={interactiveInput}
                                 onChange={e => setInteractiveInput(e.target.value)}
-                                onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && handleSendInteractiveInput()}
+                                onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleSendInteractiveInput()}
                                 placeholder={isAr ? 'أدخل الرمز أو رابط الاستجابة…' : 'Paste callback URL or verification code...'}
                                 className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-[var(--ac-bg-code)] border border-purple-500/30 text-[var(--ac-text)] outline-none"
                               />
@@ -896,8 +935,8 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         <button
                           type="button"
                           onClick={() => handleLogoutProvider(selectedProvider.id)}
-                          disabled={isSubmitting || loggingOutKey === selectedProvider.id}
-                          className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/25 disabled:opacity-50 cursor-pointer"
+                          disabled={isSubmitting || loggingOutKey !== null || switchingAccount || bridgeStatus !== 'connected'}
+                          className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 text-[var(--ac-danger)] border border-red-500/25 disabled:opacity-50 cursor-pointer"
                         >
                           {loggingOutKey === selectedProvider.id ? (
                             <Loader2 size={13} className="animate-spin" />
@@ -910,7 +949,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       <button
                         type="button"
                         onClick={handleConnectProvider}
-                        disabled={isSubmitting}
+                        disabled={isSubmitting || loggingOutKey !== null || switchingAccount || bridgeStatus !== 'connected'}
                         className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold shadow-md cursor-pointer"
                         style={{ background: 'var(--ac-gold)', color: 'var(--ac-gold-text)' }}
                       >
@@ -1016,7 +1055,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 </p>}
                 {modelSaving && <p role="status" className="text-xs">{isAr ? 'جارٍ تحديث إعدادات النموذج…' : 'Updating model settings…'}</p>}
                 {chatBusy && <p className="text-xs text-[var(--ac-text-muted)]">{isAr ? 'انتظر انتهاء الرد لتغيير النموذج.' : 'Wait for the response to finish before changing models.'}</p>}
-                {modelError && <p role="alert" className="text-xs text-rose-400">{modelError}</p>}
+                {modelError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{modelError}</p>}
 
                 {/* /agents Role Model Mapping */}
                 <div className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
@@ -1265,7 +1304,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         </div>
                         <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)]">
                           <div className="text-[10px] text-[var(--ac-text-dim)]">SESSION COST</div>
-                          <div className="text-sm font-bold text-emerald-400 mt-0.5">
+                          <div className="text-sm font-bold text-[var(--ac-success)] mt-0.5">
                             {typeof usageData.session.estimated_cost_usd === 'number'
                               ? `$${usageData.session.estimated_cost_usd.toFixed(4)}`
                               : '—'}
@@ -1279,7 +1318,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         </div>
                         <div className="p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)]">
                           <div className="text-[10px] text-[var(--ac-text-dim)]">LIFETIME COST</div>
-                          <div className="text-sm font-bold text-emerald-400 mt-0.5">
+                          <div className="text-sm font-bold text-[var(--ac-success)] mt-0.5">
                             {typeof usageData.lifetime.estimated_cost_usd === 'number'
                               ? `$${usageData.lifetime.estimated_cost_usd.toFixed(4)}`
                               : '—'}
@@ -1320,10 +1359,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               <div className="flex items-center justify-between font-semibold">
                                 <span className="text-[var(--ac-text)]">{p.provider_name}</span>
                                 {p.hard_limit_reached && (
-                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">Limit Reached</span>
+                                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-[var(--ac-danger)]">Limit Reached</span>
                                 )}
                               </div>
-                              {p.error && <div className="text-[11px] text-rose-400">{p.error}</div>}
+                              {p.error && <div className="text-[11px] text-[var(--ac-danger)]">{p.error}</div>}
                               {p.limits.map((lim, li) => (
                                 <div key={li} className="space-y-1">
                                   <div className="flex justify-between text-[11px] font-mono text-[var(--ac-text-muted)]">
@@ -1353,7 +1392,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 {/* Doctor Checks & Recon Binaries */}
                 <div className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-xs font-bold text-emerald-400">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[var(--ac-success)]">
                       <Stethoscope size={14} />
                       <span>{isAr ? 'نتائج فحص /doctor' : 'Doctor Checks & Recon Binaries'}</span>
                     </div>
@@ -1374,10 +1413,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 className={cn(
                                   'px-1.5 py-0.5 rounded text-[10px] font-mono uppercase font-bold',
                                   c.status === 'ok'
-                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    ? 'bg-emerald-500/15 text-[var(--ac-success)]'
                                     : c.status === 'warn'
-                                      ? 'bg-amber-500/15 text-amber-300'
-                                      : 'bg-sky-500/15 text-sky-300',
+                                      ? 'bg-amber-500/15 text-[var(--ac-warning)]'
+                                      : 'bg-sky-500/15 text-[var(--ac-info)]',
                                 )}
                               >
                                 {c.status}
@@ -1394,7 +1433,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             className={cn(
                               'p-2 rounded-lg border text-[11px] font-mono',
                               rt.present
-                                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+                                ? 'bg-emerald-500/10 border-emerald-500/25 text-[var(--ac-success)]'
                                 : 'bg-zinc-900 border-[var(--ac-border-subtle)] text-[var(--ac-text-dim)]',
                             )}
                             title={rt.path || rt.install_hint}
@@ -1445,7 +1484,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     <Brain size={14} />
                     <span>{isAr ? 'إضافة ذاكرة (/memory)' : 'Add Memory Entry'}</span>
                   </div>
-                  {memoryError && <p role="alert" className="text-xs text-rose-400">{memoryError}</p>}
+                  {memoryError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{memoryError}</p>}
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
                     <input
                       type="text"
@@ -1514,7 +1553,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           <button
                             onClick={() => handleDeleteMemory(m.id)}
                             disabled={memoryBusy}
-                            className="p-1 rounded text-[var(--ac-text-dim)] hover:text-rose-400 cursor-pointer shrink-0"
+                            className="p-1 rounded text-[var(--ac-text-dim)] hover:text-[var(--ac-danger)] cursor-pointer shrink-0"
                             title={isAr ? 'حذف' : 'Delete'}
                             aria-label={isAr ? 'حذف إدخال الذاكرة' : 'Delete memory entry'}
                           >
@@ -1542,7 +1581,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     )}
                   </div>
 
-                  {scheduleError && <p role="alert" className="text-xs text-rose-400">{scheduleError}</p>}
+                  {scheduleError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{scheduleError}</p>}
                   {!scheduleData?.items.length ? (
                     <p className="text-xs text-[var(--ac-text-dim)] italic">
                       {loadingMem ? (isAr ? 'جارٍ تحميل المهام…' : 'Loading schedules…') : !scheduleError && (isAr ? 'لا توجد مهام مجدولة.' : 'No scheduled jobs.')}
@@ -1578,7 +1617,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                               </button>
                               <button
                                 onClick={() => handleScheduleOp('cancel', jobId)}
-                                className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-rose-400"
+                                className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-danger)]"
                                 disabled={memoryBusy}
                                 title={isAr ? 'إلغاء المهمة' : 'Cancel job'}
                                 aria-label={isAr ? 'إلغاء المهمة' : 'Cancel job'}
@@ -1641,16 +1680,20 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       <input
                         type="text"
                         aria-label={isAr ? 'مسار المجلد الجديد' : 'New workspace path'}
+                        dir="ltr"
+                        spellCheck={false}
+                        autoComplete="off"
                         value={customWorkspace}
                         onChange={e => setCustomWorkspace(e.target.value)}
-                        onKeyDown={e => e.key === 'Enter' && handleApplyWorkspace()}
+                        onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleApplyWorkspace()}
                         placeholder="e.g. C:\Projects\repo"
                         className="min-w-0 flex-1 px-3.5 py-2 rounded-xl text-xs font-mono outline-none"
                         style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
                       />
                       <button
                         onClick={handleApplyWorkspace}
-                        className="px-4 py-2 rounded-xl text-xs font-bold cursor-pointer"
+                        disabled={pickingFolder || !customWorkspace.trim()}
+                        className="px-4 py-2 rounded-xl text-xs font-bold cursor-pointer disabled:opacity-50"
                         style={{ background: 'var(--ac-gold)', color: 'var(--ac-gold-text)' }}
                       >
                         {isAr ? 'تبديل' : 'Switch'}

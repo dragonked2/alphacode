@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, type RefObject } from 'react';
+import { useState, useEffect, useMemo, useRef, useId, type RefObject } from 'react';
 import {
   Cpu,
   Users,
@@ -37,6 +37,12 @@ export interface SlashCommand {
   syntax?: string;
 }
 
+export interface CommandSuggestionSelection {
+  listId: string;
+  selectedId?: string;
+  expanded: boolean;
+}
+
 export const SLASH_COMMANDS: SlashCommand[] = [
   { command: '/model', name: 'Switch Model', category: 'System', icon: Cpu, descEn: 'Switch LLM provider and active reasoning model', descAr: 'تبديل النموذج الذكي ومزود الذكاء الاصطناعي', syntax: '/model [model_id]' },
   { command: '/swarm', name: 'Swarm Orchestrator', category: 'Orchestration', icon: Users, descEn: 'Manage multi-agent roster and shared blackboard messages', descAr: 'إدارة سرب الوكلاء واللوحة المشتركة للرسائل', syntax: '/swarm <task>' },
@@ -67,6 +73,7 @@ interface SlashCommandsMenuProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   onSelect: (cmd: SlashCommand) => void;
   onClose?: () => void;
+  onSelectionChange: (selection: CommandSuggestionSelection | null) => void;
 }
 
 export function SlashCommandsMenu({
@@ -75,9 +82,12 @@ export function SlashCommandsMenu({
   inputRef,
   onSelect,
   onClose,
+  onSelectionChange,
 }: SlashCommandsMenuProps) {
   const { lang, dir } = useTranslation();
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const listId = useId();
   const [backendCommands, setBackendCommands] = useState<SlashCommandEntry[]>(bridge.getSlashCommands());
 
   useEffect(() => {
@@ -120,6 +130,16 @@ export function SlashCommandsMenu({
   useEffect(() => {
     setSelectedIndex(0);
   }, [cleanQuery]);
+
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+    onSelectionChange({
+      listId,
+      selectedId: filteredCommands[selectedIndex] ? `${listId}-${selectedIndex}` : undefined,
+      expanded: filteredCommands.length > 0,
+    });
+    return () => onSelectionChange(null);
+  }, [listId, selectedIndex, filteredCommands, onSelectionChange]);
 
   useEffect(() => {
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
@@ -171,7 +191,7 @@ export function SlashCommandsMenu({
         </div>
       </div>
 
-      <div className="max-h-72 overflow-y-auto p-1.5 space-y-1">
+      <div ref={listRef} id={listId} role="listbox" aria-label={lang === 'ar' ? 'الأوامر' : 'Commands'} className="max-h-72 overflow-y-auto p-1.5 space-y-1">
         {filteredCommands.map((cmd, idx) => {
           const isSelected = idx === selectedIndex;
           const Icon = cmd.icon;
@@ -179,13 +199,17 @@ export function SlashCommandsMenu({
           return (
             <div
               key={cmd.command}
+              id={`${listId}-${idx}`}
+              role="option"
+              aria-selected={isSelected}
+              onMouseDown={event => event.preventDefault()}
               onClick={() => onSelect(cmd)}
               onMouseEnter={() => setSelectedIndex(idx)}
               className={cn(
                 'flex items-center justify-between gap-3 px-3 py-2 rounded-xl transition-all cursor-pointer group',
                 isSelected
-                  ? 'bg-[#1E2536] border border-[#F1C86A]/40 shadow-sm'
-                  : 'hover:bg-white/[0.03] border border-transparent',
+                  ? 'bg-[var(--ac-gold-soft)] border border-[var(--ac-border-glow)] shadow-sm'
+                  : 'hover:bg-[var(--ac-control-hover)] border border-transparent',
               )}
             >
               <div className="flex items-center gap-3 min-w-0">

@@ -12,6 +12,7 @@ import {
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge } from '../../services/bridge';
+import { parseAnsi } from '../../utils/ansi';
 
 export interface CommandHistoryItem {
   id: string;
@@ -40,71 +41,11 @@ const QUICK_COMMANDS = [
   { label: 'cargo check', cmd: 'cargo check --workspace', desc: 'Workspace syntax check' },
 ];
 
-/** Minimal ANSI escape to HTML colored spans */
+/** Render safe text runs with theme-aware terminal colors. */
 function renderAnsi(text: string) {
-  const regex = /\x1b\[(\d+(?:;\d+)*)m/g;
-  const parts: { text: string; className: string }[] = [];
-  let lastIndex = 0;
-  let currentClass = '';
-
-  const colorMap: Record<string, string> = {
-    '0': '',
-    '1': 'font-semibold',
-    '31': 'text-red-400',
-    '32': 'text-emerald-400',
-    '33': 'text-amber-300',
-    '34': 'text-sky-400',
-    '35': 'text-purple-400',
-    '36': 'text-cyan-300',
-    '37': 'text-[var(--ac-text)]',
-    '90': 'text-[var(--ac-text-dim)]',
-    '91': 'text-rose-400',
-    '92': 'text-emerald-300',
-    '93': 'text-yellow-200',
-    '94': 'text-blue-300',
-    '95': 'text-fuchsia-300',
-    '96': 'text-cyan-200',
-  };
-
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push({
-        text: text.slice(lastIndex, match.index),
-        className: currentClass,
-      });
-    }
-    const codes = match[1].split(';');
-    for (const code of codes) {
-      if (code === '0') {
-        currentClass = '';
-      } else if (colorMap[code]) {
-        currentClass = cn(currentClass, colorMap[code]);
-      }
-    }
-    lastIndex = regex.lastIndex;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push({
-      text: text.slice(lastIndex),
-      className: currentClass,
-    });
-  }
-
-  if (parts.length === 0) {
-    return <span>{text}</span>;
-  }
-
-  return (
-    <>
-      {parts.map((p, i) => (
-        <span key={i} className={p.className}>
-          {p.text}
-        </span>
-      ))}
-    </>
-  );
+  return parseAnsi(text).map((part, index) => (
+    <span key={index} className={part.className}>{part.text}</span>
+  ));
 }
 
 export function TerminalPane({
@@ -118,7 +59,7 @@ export function TerminalPane({
   const isAr = lang === 'ar';
   const [workingDir, setWorkingDir] = useState<string>(bridge.getActiveWorkingDir());
 
-  const [history, setHistory] = useState<CommandHistoryItem[]>(initialCommands ?? []);
+  const [history, setHistory] = useState<CommandHistoryItem[]>(() => (initialCommands ?? []).slice(-100));
   const [inputVal, setInputVal] = useState('');
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [isRunning, setIsRunning] = useState(false);
@@ -127,6 +68,9 @@ export function TerminalPane({
 
   const runningRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const draftBeforeHistory = useRef('');
+  const [showLatest, setShowLatest] = useState(false);
 
   useEffect(() => {
     const offDir = bridge.onWorkingDir(nextDir => {
@@ -138,7 +82,9 @@ export function TerminalPane({
   }, []);
 
   useEffect(() => {
-    if (active && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    if (active && followLatest.current && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
   }, [active, history, isRunning]);
 
   useEffect(() => {
@@ -148,6 +94,9 @@ export function TerminalPane({
   const execute = async (cmdText: string) => {
     const trimmed = cmdText.trim();
     if (!trimmed || runningRef.current) return;
+    followLatest.current = true;
+    setShowLatest(false);
+    draftBeforeHistory.current = '';
 
     if (trimmed === 'clear' || trimmed === 'cls') {
       setInputVal('');
@@ -297,13 +246,15 @@ export function TerminalPane({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       execute(inputVal);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (history.length === 0) return;
+      if (historyIndex === null) draftBeforeHistory.current = inputVal;
       const nextIdx = historyIndex === null ? history.length - 1 : Math.max(0, historyIndex - 1);
       setHistoryIndex(nextIdx);
       setInputVal(history[nextIdx]?.command ?? '');
@@ -313,7 +264,7 @@ export function TerminalPane({
       const nextIdx = historyIndex + 1;
       if (nextIdx >= history.length) {
         setHistoryIndex(null);
-        setInputVal('');
+        setInputVal(draftBeforeHistory.current);
       } else {
         setHistoryIndex(nextIdx);
         setInputVal(history[nextIdx]?.command ?? '');
@@ -361,14 +312,14 @@ export function TerminalPane({
             className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5 transition-colors cursor-pointer"
             title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy terminal output'}
           >
-            {copyState === 'copied' ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+            {copyState === 'copied' ? <Check size={13} className="text-[var(--ac-success)]" /> : <Copy size={13} />}
             <span aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
           </button>
 
           <button
             disabled={isRunning || history.length === 0}
             onClick={() => { setHistory([]); setHistoryIndex(null); }}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[var(--ac-text-muted)] hover:text-rose-300 hover:bg-rose-500/10 transition-colors cursor-pointer"
+            className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] hover:bg-rose-500/10 transition-colors cursor-pointer"
             title={isAr ? 'مسح الشاشة' : 'Clear terminal buffer'}
           >
             <Trash2 size={13} />
@@ -404,6 +355,12 @@ export function TerminalPane({
       {/* Terminal Output Area */}
       <div
         ref={scrollRef}
+        onScroll={event => {
+          const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+          const atLatest = scrollHeight - scrollTop - clientHeight < 48;
+          followLatest.current = atLatest;
+          setShowLatest(!atLatest);
+        }}
         className="flex-1 overflow-y-auto p-4 font-mono text-xs leading-relaxed space-y-4 select-text"
         style={{ fontFamily: 'var(--ac-font-code)' }}
         dir="ltr"
@@ -421,12 +378,29 @@ export function TerminalPane({
       </div>
 
       {/* Command Input Bar */}
+      {showLatest && (
+        <button
+          type="button"
+          onClick={() => {
+            followLatest.current = true;
+            setShowLatest(false);
+            const output = scrollRef.current;
+            if (output) output.scrollTop = output.scrollHeight;
+          }}
+          className="self-center px-3 py-1.5 my-1 rounded-lg text-xs text-[var(--ac-gold)] border border-[var(--ac-border)] bg-[var(--ac-bg-surface)]"
+        >
+          {isAr ? 'الانتقال إلى أحدث مخرجات' : 'Jump to latest output'}
+        </button>
+      )}
       <div className="px-4 py-2.5 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] shrink-0 flex items-center gap-2 font-mono text-xs" dir="ltr">
-        <span className="text-emerald-400 font-bold select-none">➜</span>
+        <span className="text-[var(--ac-success)] font-bold select-none">➜</span>
         <input
           type="text"
           value={inputVal}
-          onChange={e => setInputVal(e.target.value)}
+          onChange={e => {
+            setInputVal(e.target.value);
+            setHistoryIndex(null);
+          }}
           onKeyDown={handleKeyDown}
           aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
           placeholder={isAr ? 'أدخل أمرًا مثل git status' : 'Enter a shell command or /help'}
@@ -450,7 +424,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
   return (
     <div className="ac-terminal-output space-y-1">
       <div className="flex items-center gap-2 text-[var(--ac-text-muted)]">
-      <span className="text-emerald-400 font-bold select-none">➜</span>
+      <span className="text-[var(--ac-success)] font-bold select-none">➜</span>
       <span className="text-[#F1C86A] font-semibold select-none">alphacode:</span>
       <span className="min-w-0 break-all text-[var(--ac-text)] font-semibold">{item.command}</span>
       <div className="ml-auto shrink-0 flex items-center gap-2 text-[10px] select-none">
@@ -458,7 +432,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
           <span
             className={cn(
               'px-1.5 py-0.2 rounded font-bold',
-              item.exitCode === 0 ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400',
+              item.exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]',
             )}
           >
             exit {item.exitCode}
@@ -481,7 +455,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
           </pre>
         )}
         {item.stderr && (
-          <pre className="whitespace-pre-wrap pl-4 text-rose-300 leading-relaxed overflow-x-auto bg-rose-500/5 p-2 rounded border border-rose-500/20">
+          <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] p-2 rounded border border-[var(--ac-danger-border)]">
             {renderAnsi(item.stderr)}
           </pre>
         )}

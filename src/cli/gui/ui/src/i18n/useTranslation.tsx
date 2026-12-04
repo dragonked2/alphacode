@@ -48,19 +48,15 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const toggleLang = useCallback(() => {
-    setLangState(prev => {
-      const next: Lang = prev === 'en' ? 'ar' : 'en';
-      bridge.saveGuiState({ lang: next }).catch(() => {});
-      return next;
-    });
-  }, []);
+    setLang(lang === 'en' ? 'ar' : 'en');
+  }, [lang, setLang]);
 
   const t = useCallback(
     (key: keyof Translations, vars?: Record<string, string | number>): string => {
       let str: string = (bundles[lang][key] as string) ?? (bundles.en[key] as string) ?? String(key);
       if (vars) {
         Object.entries(vars).forEach(([k, v]) => {
-          str = str.replace(`{${k}}`, String(v));
+          str = str.replaceAll(`{${k}}`, () => String(v));
         });
       }
       return str;

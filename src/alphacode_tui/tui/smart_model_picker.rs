@@ -1,7 +1,7 @@
 use crate::alphacode_provider_core::selection::TaskKind;
 use crate::alphacode_tui::tui::color_support::rgb;
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,14 +85,15 @@ impl SmartModelPicker {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = stats.entry(model.to_string()).or_default();
         entry.last_used = now;
-        entry.usage_count += 1;
+        entry.usage_count = entry.usage_count.saturating_add(1);
         entry.provider = provider.to_string();
 
         // Update rolling average response time
         if entry.avg_response_ms == 0 {
             entry.avg_response_ms = response_time_ms;
         } else {
-            entry.avg_response_ms = (entry.avg_response_ms + response_time_ms) / 2;
+            entry.avg_response_ms =
+                ((u128::from(entry.avg_response_ms) + u128::from(response_time_ms)) / 2) as u64;
         }
 
         // Update recent models list
@@ -220,7 +221,7 @@ impl SmartModelPicker {
 
         // Usage count bonus (logarithmic)
         if let Some(stats) = stats.get(model) {
-            score += (stats.usage_count as f64).log2() * 100.0;
+            score += (stats.usage_count.max(1) as f64).log2() * 100.0;
 
             // Response time bonus (faster is better)
             if stats.avg_response_ms > 0 {
@@ -253,7 +254,7 @@ impl SmartModelPicker {
         }
 
         // Model name heuristic (prefer shorter, simpler names)
-        let name_len = model.len() as f64;
+        let name_len = model.len().max(1) as f64;
         score += 100.0 / (name_len / 10.0);
 
         score
@@ -394,13 +395,22 @@ pub fn render_smart_model_picker_with_task(
             .collect()
     };
 
+    let selected = selected.filter(|index| *index < filtered_models.len());
+    // Snapshot once per frame instead of locking and cloning favorites for
+    // every catalog entry, including entries outside the viewport.
+    let model_stats = picker
+        .stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let favorites = picker.get_favorites();
     let items: Vec<ListItem> = filtered_models
         .iter()
         .enumerate()
         .map(|(idx, model)| {
             let is_selected = selected == Some(idx);
-            let stats = picker.get_stats(model);
-            let is_favorite = picker.get_favorites().contains(model);
+            let stats = model_stats.get(model.as_str());
+            let is_favorite = favorites.contains(model);
 
             let mut spans = vec![];
 
@@ -546,17 +556,57 @@ pub fn render_smart_model_picker_with_task(
         )
         .highlight_style(
             Style::default()
-                .bg(rgb(35, 40, 55))
-                .fg(Color::White)
+                .bg(crate::alphacode_tui_style::role_color(
+                    crate::alphacode_tui_style::Role::SelectionBg,
+                ))
+                .fg(crate::alphacode_tui_style::role_color(
+                    crate::alphacode_tui_style::Role::AiText,
+                ))
                 .add_modifier(Modifier::BOLD),
-        );
+        )
+        .highlight_symbol("› ");
 
-    frame.render_widget(list, area);
+    let mut state = ListState::default().with_selected(selected);
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_only_models_have_finite_ranking_scores() {
+        let picker = SmartModelPicker::new();
+        let mut stats = HashMap::new();
+        stats.insert("model".to_string(), ModelUsageStats::default());
+        for model in ["model", ""] {
+            assert!(picker.calculate_score(model, &stats, &[], &[]).is_finite());
+        }
+    }
+
+    #[test]
+    fn smart_picker_scrolls_the_selected_model_into_view() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let picker = SmartModelPicker::new();
+        let models: Vec<_> = (0..30).map(|index| format!("model-{index:02}")).collect();
+        let mut terminal = Terminal::new(TestBackend::new(44, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                render_smart_model_picker(&models, &picker, Some(29), "", area, frame);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("model-29"));
+        assert!(text.contains('›'));
+    }
 
     #[test]
     fn test_smart_model_picker_creation() {

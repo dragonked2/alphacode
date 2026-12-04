@@ -42,7 +42,7 @@ async fn read_search_text(response: reqwest::Response, engine: &str) -> Result<S
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Web search using DuckDuckGo or Bing (HTML scraping, with optional Bing API)
+/// Web search using configured JSON APIs with keyless HTML fallbacks.
 pub struct WebSearchTool {
     client: reqwest::Client,
 }
@@ -93,7 +93,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web for current information. Returns results with titles, URLs, and snippets. Use webfetch after to read specific pages. Supports duckduckgo, bing, searxng."
+        "Search the web for current information. Returns results with titles, URLs, and snippets. Use webfetch after to read specific pages. Supports bing_rss, duckduckgo, bing, searxng. Bing RSS needs no API key or account; configured SearXNG is preferred automatically."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -112,8 +112,8 @@ impl Tool for WebSearchTool {
                 },
                 "engine": {
                     "type": "string",
-                    "enum": ["duckduckgo", "bing", "searxng"],
-                    "description": "Engine. Defaults to duckduckgo; bing uses ALPHACODE_BING_API_KEY, searxng uses ALPHACODE_SEARXNG_URL."
+                    "enum": ["bing_rss", "duckduckgo", "bing", "searxng"],
+                    "description": "Engine. Defaults to keyless Bing RSS. SearXNG uses ALPHACODE_SEARXNG_URL and needs no API key."
                 },
                 "bing_market": {
                     "type": "string",
@@ -157,9 +157,21 @@ impl Tool for WebSearchTool {
 
         let config = crate::config::config();
         let mut engines = Vec::new();
+        if params.engine.is_none()
+            && (config
+                .websearch
+                .searxng_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
+                || std::env::var(&config.websearch.searxng_url_env)
+                    .is_ok_and(|url| !url.trim().is_empty()))
+        {
+            engines.push(WebSearchEngine::Searxng);
+        }
         engines.push(params.engine.unwrap_or(config.websearch.engine));
         engines.extend(config.websearch.fallback_engines.iter().copied());
-        engines.dedup();
+        let mut seen = std::collections::HashSet::new();
+        engines.retain(|engine| seen.insert(*engine));
 
         let market = params
             .bing_market
@@ -196,7 +208,9 @@ impl Tool for WebSearchTool {
         if results.is_empty()
             && let Some(err) = last_error
         {
-            return Err(err);
+            anyhow::bail!(
+                "Web search unavailable: {err}. Public search engines may be temporarily unavailable. Retry later or set ALPHACODE_SEARXNG_URL to a trusted public SearXNG instance with JSON enabled (no API key required)."
+            );
         }
 
         if results.is_empty() {
@@ -207,7 +221,7 @@ impl Tool for WebSearchTool {
                  or IP reputation (common on Linux/servers). Workarounds:\n\
                  - Point at a SearXNG instance: set `websearch.searxng_url` (or \
                  ALPHACODE_SEARXNG_URL) and use engine \"searxng\".\n\
-                 - Or provide a Bing Search API key via ALPHACODE_BING_API_KEY.",
+                 - Or try engine \"bing_rss\" for keyless RSS search.",
                 params.query
             )));
         }
@@ -287,6 +301,7 @@ impl WebSearchTool {
         allow_bing_api: bool,
     ) -> Result<Vec<SearchResult>> {
         match engine {
+            WebSearchEngine::BingRss => self.search_bing_rss(query, num_results, bing.market).await,
             WebSearchEngine::Duckduckgo => self.search_duckduckgo(query, num_results).await,
             WebSearchEngine::Bing => {
                 self.search_bing(query, num_results, bing, allow_bing_api)
@@ -296,14 +311,33 @@ impl WebSearchTool {
         }
     }
 
+    async fn search_bing_rss(
+        &self,
+        query: &str,
+        num_results: usize,
+        market: &str,
+    ) -> Result<Vec<SearchResult>> {
+        let response = self
+            .client
+            .get("https://www.bing.com/search")
+            .query(&[("q", query), ("format", "rss"), ("mkt", market)])
+            .send_with_retry(&self.client, "websearch")
+            .await?;
+        if !response.status().is_success() {
+            anyhow::bail!("Bing RSS returned HTTP {}", response.status());
+        }
+        let body = read_search_text(response, "Bing RSS").await?;
+        parse_bing_rss_results(&body, num_results)
+    }
+
     async fn search_duckduckgo(
         &self,
         query: &str,
         num_results: usize,
     ) -> Result<Vec<SearchResult>> {
         // DuckDuckGo's HTML endpoint serves an anti-bot "anomaly" challenge
-        // (HTTP 200, no results) for automated requests. Retry up to 2 times
-        // with increasing delay to handle transient triggers.
+        // (HTTP 200, no results) for automated requests. A CAPTCHA immediately
+        // advances to the next engine; only transport/status failures retry.
         const ANTI_BOT_RETRIES: u32 = 2;
         const ANTI_BOT_DELAY_MS: u64 = 1500;
 
@@ -351,8 +385,7 @@ impl WebSearchTool {
             let results = parse_ddg_results(&body, num_results);
             if results.is_empty() {
                 if let Some(reason) = detect_anti_bot_page(&body) {
-                    last_err = Some(anyhow::anyhow!("DuckDuckGo anti-bot challenge ({reason})"));
-                    continue;
+                    anyhow::bail!("DuckDuckGo requires a CAPTCHA ({reason})");
                 }
                 return Ok(results);
             }
@@ -386,6 +419,14 @@ impl WebSearchTool {
             }
         }
 
+        // Also benefit existing configs that still select `bing` after DDG.
+        if let Ok(results) = self
+            .search_bing_rss(query, num_results, options.market)
+            .await
+            && !results.is_empty()
+        {
+            return Ok(results);
+        }
         self.search_bing_html(query, num_results, options.market)
             .await
     }
@@ -630,6 +671,75 @@ struct BingWebPage {
     url: String,
     #[serde(default)]
     snippet: String,
+}
+
+fn parse_bing_rss_results(body: &str, max_results: usize) -> Result<Vec<SearchResult>> {
+    if let Some(reason) = detect_anti_bot_page(body) {
+        anyhow::bail!("Bing RSS requires a CAPTCHA ({reason})");
+    }
+    let document = roxmltree::Document::parse(body).context("Bing RSS returned invalid XML")?;
+    let root = document.root_element();
+    if !root.has_tag_name("rss") {
+        anyhow::bail!("Bing RSS returned a page instead of a search feed");
+    }
+    let channel = root
+        .children()
+        .find(|node| node.has_tag_name("channel"))
+        .context("Bing RSS feed is missing its channel")?;
+    Ok(channel
+        .children()
+        .filter(|node| node.has_tag_name("item"))
+        .filter_map(|item| {
+            let field = |tag| {
+                item.children()
+                    .find(|node| node.has_tag_name(tag))
+                    .and_then(|node| node.text())
+                    .unwrap_or_default()
+                    .trim()
+            };
+            let url = field("link");
+            let parsed = reqwest::Url::parse(url).ok()?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return None;
+            }
+            let title = field("title");
+            Some(SearchResult {
+                title: if title.is_empty() { url } else { title }.to_string(),
+                url: url.to_string(),
+                snippet: field("description").to_string(),
+            })
+        })
+        .take(max_results)
+        .collect())
+}
+
+#[test]
+fn bing_rss_handles_entities_cdata_and_rejects_non_feeds() {
+    assert_eq!(
+        serde_json::to_value(WebSearchEngine::default()).unwrap(),
+        "bing_rss"
+    );
+    assert_eq!(
+        serde_json::from_str::<WebSearchEngine>(r#""bing_rss""#).unwrap(),
+        WebSearchEngine::BingRss
+    );
+    let feed = r#"<?xml version="1.0"?><rss version="2.0"><channel>
+        <item><title>Unsafe</title><link>javascript:alert(1)</link></item>
+        <item><title>A &amp; B</title><link>https://example.org/?a=1&amp;b=2</link><description><![CDATA[Search <details>]]></description></item>
+        <item><link>https://example.net/</link></item>
+        </channel></rss>"#;
+    let results = parse_bing_rss_results(feed, 1).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].title, "A & B");
+    assert_eq!(results[0].url, "https://example.org/?a=1&b=2");
+    assert_eq!(results[0].snippet, "Search <details>");
+    assert!(parse_bing_rss_results("<html><body>no feed</body></html>", 8).is_err());
+    assert!(
+        parse_bing_rss_results("<rss><channel/></rss>", 8)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(parse_bing_rss_results("<rss><channel>", 8).is_err());
 }
 
 fn parse_bing_api_results(response: BingApiResponse, max_results: usize) -> Vec<SearchResult> {

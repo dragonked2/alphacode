@@ -37,7 +37,7 @@ import {
   CapabilitySkillDescriptor,
   CapabilityMcpDescriptor,
 } from '../../services/bridge';
-import { cn } from '../../utils/helpers';
+import { cn, copyTextToClipboard } from '../../utils/helpers';
 
 interface ToolsCatalogModalProps {
   isOpen: boolean;
@@ -282,15 +282,13 @@ export function ToolsCatalogModal({
 
   const handleCopyCommand = useCallback(async () => {
     if (!selectedTool?.commandExample) return;
-    await navigator.clipboard.writeText(selectedTool.commandExample);
-    setCopiedCommand(true);
+    setCopiedCommand(await copyTextToClipboard(selectedTool.commandExample));
     window.setTimeout(() => setCopiedCommand(false), 2000);
   }, [selectedTool]);
 
   const handleCopyOutput = useCallback(async () => {
     if (!executionResult?.output) return;
-    await navigator.clipboard.writeText(executionResult.output);
-    setCopiedOutput(true);
+    setCopiedOutput(await copyTextToClipboard(executionResult.output));
     window.setTimeout(() => setCopiedOutput(false), 2000);
   }, [executionResult]);
 
@@ -363,7 +361,7 @@ export function ToolsCatalogModal({
                   </span>
                 )}
                 {capabilities.mcpServers.length > 0 && (
-                  <span className="px-2 py-0.5 text-xs font-semibold rounded-full font-mono bg-sky-500/15 text-sky-400 border border-sky-500/30">
+                  <span className="px-2 py-0.5 text-xs font-semibold rounded-full font-mono bg-sky-500/15 text-[var(--ac-info)] border border-sky-500/30">
                     {capabilities.mcpServers.length} MCP
                   </span>
                 )}
@@ -379,7 +377,7 @@ export function ToolsCatalogModal({
           <div className="flex items-center gap-3">
             <button
               onClick={() => bridge.fetchCapabilities()}
-              className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/10 transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/10 transition-colors cursor-pointer"
             >
               <RefreshCw size={13} />
               <span>{isAr ? 'تحديث' : 'Refresh'}</span>
@@ -534,18 +532,18 @@ export function ToolsCatalogModal({
             {selectedCategory === 'skills' && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-zinc-200">
+                  <h3 className="text-sm font-bold text-[var(--ac-text)]">
                     {isAr ? 'المهارات المتاحة في بيئة العمل' : 'Loaded Engine Skills'}
                   </h3>
-                  <span className="text-xs text-zinc-400 font-mono">
+                  <span className="text-xs text-[var(--ac-text-muted)] font-mono">
                     {filteredSkills.length} {isAr ? 'مهارة' : 'skills'}
                   </span>
                 </div>
 
                 {filteredSkills.length === 0 ? (
                   <div className="flex flex-col items-center justify-center h-64 text-center">
-                    <BookOpen className="w-12 h-12 mb-3 opacity-30 text-zinc-500" />
-                    <p className="text-sm font-medium text-zinc-400">
+                    <BookOpen className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
+                    <p className="text-sm font-medium text-[var(--ac-text-muted)]">
                       {isAr ? 'لا توجد مهارات محملة من الخادم' : 'No skills returned by backend'}
                     </p>
                   </div>
@@ -565,15 +563,15 @@ export function ToolsCatalogModal({
                             </span>
                           </div>
                           {skill.description && (
-                            <p className="text-xs text-zinc-400 mt-2 leading-relaxed">{skill.description}</p>
+                            <p className="text-xs text-[var(--ac-text-muted)] mt-2 leading-relaxed">{skill.description}</p>
                           )}
                           {skill.path && (
-                            <p className="text-[10px] font-mono text-zinc-500 mt-1.5 truncate">{skill.path}</p>
+                            <p className="text-[10px] font-mono text-[var(--ac-text-dim)] mt-1.5 truncate">{skill.path}</p>
                           )}
                         </div>
 
                         <div className="mt-4 pt-3 border-t border-white/5 flex items-center justify-between">
-                          <span className="text-[11px] text-zinc-500 font-mono">/skill {skill.name}</span>
+                          <span className="text-[11px] text-[var(--ac-text-dim)] font-mono">/skill {skill.name}</span>
                           <button
                             onClick={() => handleActivateSkill(skill.name)}
                             className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-lg bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)] hover:brightness-110 cursor-pointer"
@@ -592,16 +590,16 @@ export function ToolsCatalogModal({
             {selectedCategory === 'mcp' && (
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-zinc-200">
+                  <h3 className="text-sm font-bold text-[var(--ac-text)]">
                     {isAr ? 'خوادم MCP النشطة' : 'Active Model Context Protocol (MCP) Servers'}
                   </h3>
-                  <span className="text-xs text-zinc-400 font-mono">{filteredMcpServers.length} servers</span>
+                  <span className="text-xs text-[var(--ac-text-muted)] font-mono">{filteredMcpServers.length} servers</span>
                 </div>
 
                 {filteredMcpServers.length === 0 ? (
                   <div className="flex flex-col items-center justify-center h-64 text-center">
-                    <Server className="w-12 h-12 mb-3 opacity-30 text-zinc-500" />
-                    <p className="text-sm font-medium text-zinc-400">
+                    <Server className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
+                    <p className="text-sm font-medium text-[var(--ac-text-muted)]">
                       {isAr ? 'لا توجد خوادم MCP متصلة حالياً' : 'No MCP servers configured or connected'}
                     </p>
                   </div>
@@ -618,11 +616,11 @@ export function ToolsCatalogModal({
                             <Server size={18} />
                           </div>
                           <div className="min-w-0">
-                            <h4 className="font-bold text-sm text-zinc-200 truncate">{server.name}</h4>
+                            <h4 className="font-bold text-sm text-[var(--ac-text)] truncate">{server.name}</h4>
                             <span
                               className={cn(
                                 'text-xs flex items-center gap-1 mt-0.5',
-                                server.connected !== false ? 'text-emerald-400' : 'text-zinc-500',
+                                server.connected !== false ? 'text-[var(--ac-success)]' : 'text-[var(--ac-text-dim)]',
                               )}
                             >
                               <span
@@ -636,7 +634,7 @@ export function ToolsCatalogModal({
                             </span>
                           </div>
                         </div>
-                        <span className="font-mono text-xs px-2 py-1 rounded bg-black/30 border border-white/10 text-zinc-400 shrink-0">
+                        <span className="font-mono text-xs px-2 py-1 rounded bg-black/30 border border-white/10 text-[var(--ac-text-muted)] shrink-0">
                           mcp__{server.name}
                         </span>
                       </div>
@@ -708,7 +706,7 @@ export function ToolsCatalogModal({
                       <RiskBadge level={selectedTool.riskLevel} isAr={isAr} />
                     </div>
                     <div className="flex items-center gap-2 mt-1">
-                      <span className="font-mono text-xs px-2 py-0.5 rounded bg-black/30 text-amber-300">
+                      <span className="font-mono text-xs px-2 py-0.5 rounded bg-black/30 text-[var(--ac-warning)]">
                         {selectedTool.id}
                       </span>
                       <span className="text-xs capitalize" style={{ color: 'var(--ac-text-dim)' }}>
@@ -801,7 +799,7 @@ export function ToolsCatalogModal({
                             <span
                               className={cn(
                                 'text-[10px] px-1.5 py-0.2 rounded font-semibold',
-                                param.required ? 'bg-red-500/15 text-red-400 border border-red-500/30' : 'bg-white/5 text-gray-400',
+                                param.required ? 'bg-red-500/15 text-[var(--ac-danger)] border border-red-500/30' : 'bg-white/5 text-gray-400',
                               )}
                             >
                               {param.required ? (isAr ? 'مطلوب *' : 'Required *') : (isAr ? 'اختياري' : 'Optional')}
@@ -834,7 +832,7 @@ export function ToolsCatalogModal({
                       <div
                         className={cn(
                           'flex items-center gap-1.5 text-xs font-bold',
-                          executionResult.ok ? 'text-emerald-400' : 'text-rose-400',
+                          executionResult.ok ? 'text-[var(--ac-success)]' : 'text-[var(--ac-danger)]',
                         )}
                       >
                         {executionResult.ok ? <Sparkles className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}
@@ -844,7 +842,7 @@ export function ToolsCatalogModal({
                             : (isAr ? 'خطأ التنفيذ' : 'Execution Error')}
                         </span>
                         {typeof executionResult.durationMs === 'number' && (
-                          <span className="font-mono text-[10px] text-zinc-400">({executionResult.durationMs}ms)</span>
+                          <span className="font-mono text-[10px] text-[var(--ac-text-muted)]">({executionResult.durationMs}ms)</span>
                         )}
                       </div>
                       <button
@@ -948,7 +946,7 @@ function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
               <h4 className="font-bold text-sm leading-snug" style={{ color: 'var(--ac-text)' }}>
                 {tool.name}
               </h4>
-              <span className="font-mono text-[11px] text-amber-300/80">{tool.id}</span>
+              <span className="font-mono text-[11px] text-[var(--ac-warning)]">{tool.id}</span>
             </div>
           </div>
           <RiskBadge level={tool.riskLevel} isAr={isAr} />
@@ -966,7 +964,7 @@ function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
         <span className="capitalize font-medium" style={{ color: 'var(--ac-text-dim)' }}>
           {tool.category}
         </span>
-        <div className="flex items-center gap-1 font-medium group-hover:text-amber-300 transition-colors" style={{ color: 'var(--ac-gold)' }}>
+        <div className="flex items-center gap-1 font-medium group-hover:text-[var(--ac-warning)] transition-colors" style={{ color: 'var(--ac-gold)' }}>
           <span>{isAr ? 'تكوين وتشغيل' : 'Configure & Run'}</span>
           <ChevronRight className="w-3.5 h-3.5" />
         </div>

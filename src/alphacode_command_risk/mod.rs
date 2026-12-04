@@ -768,7 +768,7 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     let in_destructive_form = conditional_flags_now
         .is_some_and(|flags| tokens.iter().any(|t| flags.contains(&t.text.as_str())));
     let program_is_inert = !in_destructive_form
-        && READ_ONLY_COMMANDS.contains(&program_name.as_str())
+        && is_read_only_name(&program_name)
         && !is_shell_program(&program_name);
 
     // curl's URL, HTTP method and payload arguments are data, not nested
@@ -993,9 +993,10 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
     // *read* path in it was graded as a write target. The redirect target is
     // still graded (a redirect really does truncate), which is why this only
     // skips the non-redirect operands.
-    let read_only = (is_read_only_name(&program_name) || is_curl) && !triggered;
-
-    let mut targets: Vec<&Token> = if read_only {
+    // A redirect does not turn ordinary arguments into deletion targets.
+    // Unknown programs still have their actual output destinations checked;
+    // known write operands were checked above independently.
+    let mut targets: Vec<&Token> = if !triggered {
         Vec::new()
     } else {
         tokens

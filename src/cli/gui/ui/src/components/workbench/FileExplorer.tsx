@@ -88,6 +88,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   const [actionInput, setActionInput] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const actionPending = useRef(false);
   const actionInputRef = useRef<HTMLInputElement>(null);
 
   const isDirty = originalContent !== null && editorContent !== originalContent;
@@ -229,6 +230,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   }, [active, selectedFile, isEditMode, handleSaveFile]);
 
   const startAction = (action: ExplorerAction) => {
+    if (actionPending.current || savePending.current) return;
     setActionError(null);
     setPendingAction(action);
     if (action.type === 'create_file') {
@@ -244,11 +246,12 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
   };
 
   const executePendingAction = async () => {
-    if (!pendingAction || actionBusy || isSaving) return;
+    if (!pendingAction || actionPending.current || savePending.current) return;
     if (pendingAction.type === 'create_file' && !allowDiscard()) return;
     if (pendingAction.type === 'delete' && (selectedFile === pendingAction.targetPath ||
         selectedFile?.startsWith(pendingAction.targetPath + '/')) && !allowDiscard()) return;
     setActionError(null);
+    actionPending.current = true;
     setActionBusy(true);
     try {
       if (pendingAction.type === 'create_file') {
@@ -291,6 +294,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      actionPending.current = false;
       setActionBusy(false);
     }
   };
@@ -407,7 +411,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
         {/* Inline CRUD Action Bar */}
         {pendingAction && (
-          <div className="p-2.5 border-b border-[var(--ac-gold)]/30 bg-[#151A28] space-y-2">
+          <div className="p-2.5 border-b border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] space-y-2">
             <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--ac-gold)]">
               <span>
                 {pendingAction.type === 'create_file' && (isAr ? 'إنشاء ملف جديد' : 'New File Path')}
@@ -417,9 +421,10 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
               </span>
               <button
                 type="button"
+                disabled={actionBusy}
                 onClick={() => setPendingAction(null)}
                 aria-label={isAr ? 'إلغاء الإجراء' : 'Cancel action'}
-                className="text-[var(--ac-text-muted)] hover:text-white cursor-pointer"
+                className="text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer disabled:opacity-50"
               >
                 <X size={13} aria-hidden="true" />
               </button>
@@ -427,11 +432,12 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
 
             {pendingAction.type === 'delete' ? (
               <div className="space-y-2">
-                <p className="text-[11px] font-mono text-rose-300 break-all">
+                <p className="text-[11px] font-mono text-[var(--ac-danger)] break-all">
                   {pendingAction.targetPath}
                 </p>
                 <div className="flex justify-end gap-1.5">
                   <button
+                    disabled={actionBusy}
                     onClick={() => setPendingAction(null)}
                     className="px-2.5 py-1 rounded-md text-[11px] text-[var(--ac-text-muted)] hover:bg-white/5"
                   >
@@ -453,13 +459,17 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   type="text"
                   aria-label={isAr ? 'مسار الملف أو المجلد' : 'File or folder path'}
                   value={actionInput}
+                  readOnly={actionBusy}
+                  dir="ltr"
+                  spellCheck={false}
                   onChange={e => setActionInput(e.target.value)}
                   onKeyDown={e => {
+                    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229 || actionPending.current) return;
                     if (e.key === 'Enter') executePendingAction();
                     if (e.key === 'Escape') setPendingAction(null);
                   }}
                   placeholder="src/example.ts"
-                  className="flex-1 bg-[#0B0E16] border border-white/15 rounded-md px-2 py-1 text-xs font-mono text-white outline-none focus:border-[var(--ac-gold)]"
+                  className="min-w-0 flex-1 bg-[var(--ac-bg-canvas)] border border-[var(--ac-border)] rounded-md px-2 py-1 text-xs font-mono text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)]"
                 />
                 <button
                   onClick={executePendingAction}
@@ -472,7 +482,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
             )}
 
             {actionError && (
-              <div className="text-[11px] text-rose-400 flex items-center gap-1">
+              <div className="text-[11px] text-[var(--ac-danger)] flex items-center gap-1">
                 <AlertCircle size={12} className="shrink-0" />
                 <span className="truncate">{actionError}</span>
               </div>
@@ -548,7 +558,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   {selectedFile}
                 </span>
                 {isDirty && (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] font-mono font-bold">
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/20 text-[var(--ac-warning)] border border-amber-500/30 text-[10px] font-mono font-bold">
                     • {isAr ? 'غير محفوظ' : 'Unsaved'}
                   </span>
                 )}
@@ -557,8 +567,8 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     className={cn(
                       'text-[10px] font-mono px-2 py-0.5 rounded border',
                       saveFeedback.type === 'ok'
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                        : 'bg-rose-500/15 text-rose-300 border-rose-500/30',
+                        ? 'bg-emerald-500/15 text-[var(--ac-success)] border-emerald-500/30'
+                        : 'bg-rose-500/15 text-[var(--ac-danger)] border-rose-500/30',
                     )}
                   >
                     {saveFeedback.msg}
@@ -661,7 +671,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   title={isAr ? 'نسخ المحتوى' : 'Copy Content'}
                   aria-label={isAr ? 'نسخ المحتوى' : 'Copy Content'}
                 >
-                  {copied ? <Check size={13} aria-hidden="true" className="text-emerald-400" /> : <Copy size={13} aria-hidden="true" />}
+                  {copied ? <Check size={13} aria-hidden="true" className="text-[var(--ac-success)]" /> : <Copy size={13} aria-hidden="true" />}
                 </button>
 
                 )}
@@ -781,9 +791,9 @@ function renderTree(
                 <ChevronDown size={13} className="text-[var(--ac-text-dim)] shrink-0" />
               )}
               {isCollapsed ? (
-                <Folder size={14} className="text-amber-400/80 shrink-0" />
+                <Folder size={14} className="text-[var(--ac-warning)] shrink-0" />
               ) : (
-                <FolderOpen size={14} className="text-amber-400 shrink-0" />
+                <FolderOpen size={14} className="text-[var(--ac-warning)] shrink-0" />
               )}
               <span className="truncate">{node.name}</span>
             </button>
@@ -809,7 +819,7 @@ function renderTree(
               </button>
               <button
                 onClick={() => onAction({ type: 'delete', targetPath: node.path })}
-                className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-rose-400"
+                className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
                 title={isAr ? 'حذف' : 'Delete'}
                 aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
               >
@@ -867,7 +877,7 @@ function renderTree(
           </button>
           <button
             onClick={() => onAction({ type: 'delete', targetPath: node.path })}
-            className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-rose-400"
+            className="p-0.5 rounded hover:bg-white/10 text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)]"
             title={isAr ? 'حذف' : 'Delete'}
             aria-label={isAr ? `حذف ${node.path}` : `Delete ${node.path}`}
           >
@@ -883,13 +893,13 @@ function getFileIcon(filename: string) {
   const lower = filename.toLowerCase();
 
   if (lower.endsWith('.ts') || lower.endsWith('.tsx')) {
-    return <FileCode size={13} className="text-sky-400 shrink-0" />;
+    return <FileCode size={13} className="text-[var(--ac-info)] shrink-0" />;
   }
   if (lower.endsWith('.rs')) {
     return <FileCode size={13} className="text-orange-400 shrink-0" />;
   }
   if (lower.endsWith('.json')) {
-    return <FileJson size={13} className="text-amber-400 shrink-0" />;
+    return <FileJson size={13} className="text-[var(--ac-warning)] shrink-0" />;
   }
   if (lower.endsWith('.md')) {
     return <FileText size={13} className="text-teal-400 shrink-0" />;

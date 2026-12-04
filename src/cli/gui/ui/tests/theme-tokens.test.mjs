@@ -13,7 +13,7 @@ async function walk(dir) {
 }
 
 test('components use theme tokens, not fixed dark backgrounds, for base surfaces', async () => {
-  const banned = /bg-\[#(0A0D14|0E121A|0F131D|111622|121622|121620|141926|181D29|191F2D|202738|212738|252C3D)\](?!\/)/i;
+  const banned = /bg-\[#(0A0D14|0E121A|0F131D|10141E|111622|121622|121620|131926|141824|141926|151A28|181D29|191F2D|1D2332|1E2536|202738|212738|252C3D)\](?!\/)/i;
   const files = await walk(new URL('../src/components/', import.meta.url));
   const offenders = [];
   for (const f of files) if (banned.test(await readFile(f, 'utf8'))) offenders.push(f.pathname);

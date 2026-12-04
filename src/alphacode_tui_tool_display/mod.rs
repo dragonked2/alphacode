@@ -219,6 +219,21 @@ fn tool_error(content: &str) -> Option<ToolError<'_>> {
 }
 
 pub fn concise_tool_error_summary(content: &str) -> Option<String> {
+    // Prefer the actionable final exception over a generic process verdict.
+    if tool_error(content).is_some()
+        && let Some(cause) = content.lines().rev().find(|line| {
+            [
+                "FileNotFoundError:",
+                "PermissionError:",
+                "ModuleNotFoundError:",
+                "SyntaxError:",
+            ]
+            .iter()
+            .any(|prefix| line.trim_start().starts_with(prefix))
+        })
+    {
+        return Some(cause.trim().to_string());
+    }
     let detail = match tool_error(content)? {
         ToolError::Message(detail) => detail,
         ToolError::Status(status) => return Some(truncate_tail_display(status, 80)),
@@ -226,6 +241,12 @@ pub fn concise_tool_error_summary(content: &str) -> Option<String> {
     };
     if detail.is_empty() {
         return Some("failed".to_string());
+    }
+    if let Some(code) = detail.strip_prefix("Command exited with status ") {
+        return Some(format!("exit {code}"));
+    }
+    if detail.starts_with("This command is blocked because") {
+        return Some("blocked: protected path · inspect the target before retrying".to_string());
     }
     if let Some(rest) = detail.strip_prefix("Browser bridge action '")
         && let Some((action, cause)) = rest.split_once("' failed: ")
@@ -301,6 +322,18 @@ pub fn concise_tool_error_summary(content: &str) -> Option<String> {
 
 pub fn tool_output_looks_failed(content: &str) -> bool {
     tool_error(content).is_some()
+}
+
+#[test]
+fn failure_summary_prefers_python_cause() {
+    let output = "Error: Command exited with status 1\n\nTraceback (most recent call last):\n  File \"test.py\", line 5\nFileNotFoundError: [Errno 2] No such file or directory: '/c/Users/me/list.txt'\n\nExit code: 1";
+    let summary = concise_tool_error_summary(output).unwrap();
+    assert!(summary.starts_with("FileNotFoundError:"));
+    assert!(summary.contains("/c/Users/me/list.txt"));
+    assert_eq!(
+        concise_tool_error_summary("Error: Command exited with status 1").as_deref(),
+        Some("exit 1")
+    );
 }
 
 #[cfg(test)]

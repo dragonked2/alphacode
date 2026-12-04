@@ -355,14 +355,14 @@ export function ReconDashboard({
     switch (sev) {
       case 'Critical':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40">
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-[var(--ac-danger)] border border-rose-500/40">
             <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
             Critical {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'High':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/40">
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-[var(--ac-warning)] border border-amber-500/40">
             High {cvss ? `(${cvss})` : ''}
           </span>
         );
@@ -374,7 +374,7 @@ export function ReconDashboard({
         );
       case 'Info':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-sky-500/20 text-sky-300 border border-sky-500/40">
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-sky-500/20 text-[var(--ac-info)] border border-sky-500/40">
             Info
           </span>
         );
@@ -384,15 +384,15 @@ export function ReconDashboard({
   const getStatusBadge = (code: number) => {
     if (!code) return <span className="text-[11px] font-mono text-[var(--ac-text-dim)]">—</span>;
     if (code >= 200 && code < 300) {
-      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">{code}</span>;
+      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-emerald-500/20 text-[var(--ac-success)] border border-emerald-500/30">{code}</span>;
     }
     if (code >= 300 && code < 400) {
-      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-sky-500/20 text-sky-300 border border-sky-500/30">{code}</span>;
+      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-sky-500/20 text-[var(--ac-info)] border border-sky-500/30">{code}</span>;
     }
     if (code >= 400 && code < 500) {
-      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-amber-500/20 text-amber-300 border border-amber-500/30">{code}</span>;
+      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-amber-500/20 text-[var(--ac-warning)] border border-amber-500/30">{code}</span>;
     }
-    return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">{code}</span>;
+    return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-rose-500/20 text-[var(--ac-danger)] border border-rose-500/30">{code}</span>;
   };
 
   const installedCount = binaries.filter(b => b.present).length;
@@ -427,7 +427,7 @@ export function ReconDashboard({
                     : `${installedCount} ${isAr ? 'مثبت' : 'installed'}`}
               </span>
             </h2>
-            {doctorError && <p role="status" className="text-xs text-amber-400">{doctorError}</p>}
+            {doctorError && <p role="status" className="text-xs text-[var(--ac-warning)]">{doctorError}</p>}
             <p className="text-xs text-[var(--ac-text-muted)]">
               {isAr
                 ? 'تشغيل مباشر لأدوات الاستطلاع المصرح بها عبر محرك AlphaCode'
@@ -466,8 +466,12 @@ export function ReconDashboard({
                 setScanError(null);
               }}
               aria-label={isAr ? 'الهدف المصرح به' : 'Authorized target'}
+              dir="ltr"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
               aria-invalid={Boolean(scanError)}
-              onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && handleStartScan()}
+              onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleStartScan()}
               placeholder={selectedTool === 'subfinder' ? 'example.com' : (isAr ? 'الهدف المصرح به' : 'Authorized target')}
               className="w-full bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg pl-9 pr-3 py-1.5 text-xs font-mono text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-[#F1C86A]"
             />
@@ -543,13 +547,13 @@ export function ReconDashboard({
               'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono border transition-all cursor-pointer',
               selectedTool === bin.binary && 'ring-1 ring-[#F1C86A]',
               bin.present
-                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                ? 'bg-emerald-500/10 text-[var(--ac-success)] border-emerald-500/25'
                 : 'bg-zinc-900/80 text-[var(--ac-text-dim)] border-[var(--ac-border-subtle)]',
             )}
             title={bin.path || bin.install_hint || bin.purpose}
           >
             {bin.present ? (
-              <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+              <CheckCircle2 className="w-3 h-3 text-[var(--ac-success)]" />
             ) : (
               <XCircle className="w-3 h-3 text-zinc-600" />
             )}
@@ -572,7 +576,7 @@ export function ReconDashboard({
       </div>
 
       {scanError && (
-        <div role="alert" className="px-4 py-2 bg-rose-500/10 border-b border-rose-500/25 text-xs text-rose-300 font-mono flex items-center gap-2 shrink-0">
+        <div role="alert" className="px-4 py-2 bg-rose-500/10 border-b border-rose-500/25 text-xs text-[var(--ac-danger)] font-mono flex items-center gap-2 shrink-0">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span className="min-w-0 break-words">{scanError}</span>
         </div>
@@ -580,71 +584,72 @@ export function ReconDashboard({
 
       {/* Metric Cards Row */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
-        <div
+        <button type="button" aria-pressed={activeTab === 'subdomains'}
           onClick={() => setActiveTab('subdomains')}
           className={cn(
-            'p-3 rounded-xl border transition-all cursor-pointer',
+            'p-3 rounded-xl border transition-all cursor-pointer text-start',
             activeTab === 'subdomains' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Globe className="w-3.5 h-3.5 text-sky-400" /> Subdomains
+              <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" /> Subdomains
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">subfinder/dnsx</span>
           </div>
-          <div className="text-xl font-bold font-mono text-white">{subdomains.length}</div>
-        </div>
+          <div className="text-xl font-bold font-mono text-[var(--ac-text)]">{subdomains.length}</div>
+        </button>
 
-        <div
+        <button type="button" aria-pressed={activeTab === 'ports'}
           onClick={() => setActiveTab('ports')}
           className={cn(
-            'p-3 rounded-xl border transition-all cursor-pointer',
+            'p-3 rounded-xl border transition-all cursor-pointer text-start',
             activeTab === 'ports' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Radio className="w-3.5 h-3.5 text-amber-400" /> Open Ports
+              <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" /> Open Ports
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">scan</span>
           </div>
-          <div className="text-xl font-bold font-mono text-white">{ports.length}</div>
-        </div>
+          <div className="text-xl font-bold font-mono text-[var(--ac-text)]">{ports.length}</div>
+        </button>
 
-        <div
+        <button type="button" aria-pressed={activeTab === 'http'}
           onClick={() => setActiveTab('http')}
           className={cn(
-            'p-3 rounded-xl border transition-all cursor-pointer',
+            'p-3 rounded-xl border transition-all cursor-pointer text-start',
             activeTab === 'http' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <Server className="w-3.5 h-3.5 text-emerald-400" /> HTTP Endpoints
+              <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" /> HTTP Endpoints
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">httpx/katana</span>
           </div>
-          <div className="text-xl font-bold font-mono text-white">{httpProbes.length}</div>
-        </div>
+          <div className="text-xl font-bold font-mono text-[var(--ac-text)]">{httpProbes.length}</div>
+        </button>
 
         <div
-          onClick={() => setActiveTab('vulns')}
           className={cn(
             'p-3 rounded-xl border transition-all cursor-pointer',
             activeTab === 'vulns' ? 'bg-[var(--ac-bg-elevated)] border-[#F1C86A]/50 shadow-md' : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border-subtle)] hover:border-[var(--ac-border)]',
           )}
         >
+          <button type="button" aria-pressed={activeTab === 'vulns'} onClick={() => setActiveTab('vulns')} className="w-full text-start cursor-pointer rounded">
           <div className="flex items-center justify-between text-[var(--ac-text-muted)] text-xs mb-1">
             <span className="flex items-center gap-1">
-              <AlertOctagon className="w-3.5 h-3.5 text-rose-400" /> Findings
+              <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" /> Findings
             </span>
             <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">live</span>
           </div>
-          <div className="text-xl font-bold font-mono text-rose-400 flex items-center gap-2">
+          <div className="text-xl font-bold font-mono text-[var(--ac-danger)] flex items-center gap-2">
             <span>{counts.total}</span>
-            {counts.critical > 0 && <span className="text-xs font-normal text-rose-300/80">({counts.critical} Critical)</span>}
+            {counts.critical > 0 && <span className="text-xs font-normal text-[var(--ac-danger)]">({counts.critical} Critical)</span>}
           </div>
+          </button>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {([
               ['serious', 'serious', counts.critical + counts.high, 'Critical + High', 'var(--ac-danger, #fb7185)'],
@@ -699,7 +704,7 @@ export function ReconDashboard({
               activeTab === 'subdomains' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
-            <Globe className="w-3.5 h-3.5 text-sky-400" />
+            <Globe className="w-3.5 h-3.5 text-[var(--ac-info)]" />
             <span>Subdomains ({subdomains.length})</span>
           </button>
 
@@ -710,7 +715,7 @@ export function ReconDashboard({
               activeTab === 'http' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
-            <Server className="w-3.5 h-3.5 text-emerald-400" />
+            <Server className="w-3.5 h-3.5 text-[var(--ac-success)]" />
             <span>HTTP Probes ({httpProbes.length})</span>
           </button>
 
@@ -721,7 +726,7 @@ export function ReconDashboard({
               activeTab === 'ports' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
-            <Radio className="w-3.5 h-3.5 text-amber-400" />
+            <Radio className="w-3.5 h-3.5 text-[var(--ac-warning)]" />
             <span>Ports ({ports.length})</span>
           </button>
 
@@ -732,7 +737,7 @@ export function ReconDashboard({
               activeTab === 'vulns' ? 'bg-[var(--ac-control-hover)] text-[#F1C86A] shadow-sm border border-[var(--ac-border)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
             )}
           >
-            <AlertOctagon className="w-3.5 h-3.5 text-rose-400" />
+            <AlertOctagon className="w-3.5 h-3.5 text-[var(--ac-danger)]" />
             <span>Findings ({counts.total})</span>
           </button>
         </div>
@@ -740,14 +745,14 @@ export function ReconDashboard({
         {activeTab === 'vulns' && (
           <div className="flex items-center gap-2">
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[var(--ac-text-dim)] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-[var(--ac-text-dim)] absolute start-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
                 aria-label={isAr ? 'البحث في النتائج' : 'Search findings'}
                 placeholder={isAr ? 'البحث في النتائج…' : 'Search findings…'}
-                className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg pl-8 pr-3 py-1 text-xs text-white placeholder:text-[var(--ac-text-dim)] focus:outline-none"
+                className="bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg ps-8 pe-3 py-1 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none"
               />
             </div>
             <select
@@ -839,12 +844,12 @@ ${body}`);
                   <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2">
                       {getSeverityBadge(v.severity, v.cvss)}
-                      <h4 className="text-sm font-semibold text-white">{v.title}</h4>
+                      <h4 className="text-sm font-semibold text-[var(--ac-text)]">{v.title}</h4>
                     </div>
                     <div className="flex items-center gap-2 text-xs font-mono text-[var(--ac-text-muted)]">
                       <span className="px-2 py-0.5 rounded bg-[var(--ac-control)] border border-[var(--ac-border-subtle)]">tool: {v.tool}</span>
                       {v.cve && (
-                        <span className="px-2 py-0.5 rounded bg-rose-500/10 text-rose-300 border border-rose-500/20 font-bold">
+                        <span className="px-2 py-0.5 rounded bg-rose-500/10 text-[var(--ac-danger)] border border-rose-500/20 font-bold">
                           {v.cve}
                         </span>
                       )}
@@ -852,8 +857,8 @@ ${body}`);
                   </div>
                   <p className="text-xs text-[var(--ac-text-muted)] mb-2">{v.description}</p>
                   <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-[var(--ac-text-muted)] bg-[var(--ac-bg-canvas)] p-2 rounded-lg border border-[var(--ac-border-subtle)]">
-                    <span className="text-sky-300">{v.endpoint}</span>
-                    {v.matchedAt && <span className="ml-auto text-amber-300/90">{v.matchedAt}</span>}
+                    <span className="text-[var(--ac-info)]">{v.endpoint}</span>
+                    {v.matchedAt && <span className="ml-auto text-[var(--ac-warning)]">{v.matchedAt}</span>}
                   </div>
                 </div>
               ))
@@ -904,13 +909,13 @@ ${body}`);
                 <tbody className="divide-y divide-white/[0.03]">
                   {ports.map((p, idx) => (
                     <tr key={idx} className="hover:bg-white/[0.02]">
-                      <td className="py-2 px-3 text-amber-400 font-bold">{p.port}</td>
+                      <td className="py-2 px-3 text-[var(--ac-warning)] font-bold">{p.port}</td>
                       <td className="py-2 px-3 text-[var(--ac-text-muted)]">{p.protocol}</td>
                       <td className="py-2 px-3 text-[var(--ac-text)]">{p.service}</td>
                       <td className="py-2 px-3 text-[var(--ac-text-muted)]">{p.banner || '—'}</td>
                       <td className="py-2 px-3">
                         {p.tls ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-400">
+                          <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ac-success)]">
                             <Lock className="w-3 h-3" /> TLS
                           </span>
                         ) : (
@@ -936,7 +941,7 @@ ${body}`);
                   <div className="flex items-center gap-3 min-w-0">
                     {getStatusBadge(probe.statusCode)}
                     <div className="min-w-0">
-                      <span className="font-semibold text-sky-400 truncate block">{probe.url}</span>
+                      <span className="font-semibold text-[var(--ac-info)] truncate block">{probe.url}</span>
                       {probe.title && <span className="text-[var(--ac-text-muted)] text-[11px] block truncate">{probe.title}</span>}
                     </div>
                   </div>

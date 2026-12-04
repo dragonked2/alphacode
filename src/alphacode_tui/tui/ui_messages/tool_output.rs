@@ -81,7 +81,7 @@ pub(in crate::alphacode_tui::tui::ui) fn push_tool_failure_lines(
     lines: &mut Vec<Line<'static>>,
     mut header: Line<'static>,
     reason: Span<'static>,
-    token_suffix: &Line<'static>,
+    _token_suffix: &Line<'static>,
     width: usize,
     indent: &'static str,
 ) {
@@ -97,9 +97,7 @@ pub(in crate::alphacode_tui::tui::ui) fn push_tool_failure_lines(
             .push(Span::styled(" · ", Style::default().fg(dim_color())));
         header.spans.push(Span::styled(reason_text.clone(), style));
     }
-    if header.width() + token_suffix.width() <= header_width {
-        header.spans.extend(token_suffix.spans.iter().cloned());
-    }
+    // Keep failure rows focused on the cause rather than token usage.
     lines.push(super::super::truncate_line_with_ellipsis_to_width(
         &header, width,
     ));
@@ -523,6 +521,17 @@ pub(crate) fn render_tool_message(
 
     if is_error
         && tool_key == "bash"
+        && (details_visible
+            || !msg.content.lines().any(|line| {
+                [
+                    "FileNotFoundError:",
+                    "PermissionError:",
+                    "ModuleNotFoundError:",
+                    "SyntaxError:",
+                ]
+                .iter()
+                .any(|prefix| line.trim_start().starts_with(prefix))
+            }))
         && let Some((body, _)) = msg.content.rsplit_once("\n\nExit code: ")
     {
         // The exit verdict already appears in the header. Keep the output

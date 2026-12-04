@@ -32,36 +32,42 @@ export function HtmlPreview({ source, title }: { source: string; title: string }
   return <iframe title={title} sandbox="" srcDoc={documentSource} className="min-h-80 w-full flex-1 bg-white" />;
 }
 
-type MediaState =
+type MediaState = { key: string } & (
   | { status: 'loading' }
   | { status: 'ready'; url: string; mime: string }
-  | { status: 'error'; message: string };
+  | { status: 'error'; message: string }
+);
 
 export function WorkspaceMedia({ path, workingDir }: { path: string; workingDir: string }) {
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
-  const [state, setState] = useState<MediaState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
+  const requestKey = JSON.stringify([workingDir, path, attempt]);
+  const [storedState, setState] = useState<MediaState>({ key: requestKey, status: 'loading' });
+  const state: MediaState = storedState.key === requestKey
+    ? storedState : { key: requestKey, status: 'loading' };
   const [playbackError, setPlaybackError] = useState(false);
   const filename = path.split(/[\\/]/).pop() || path;
 
   useEffect(() => {
     let current = true;
     let url = '';
-    setState({ status: 'loading' });
+    const controller = new AbortController();
+    setState({ key: requestKey, status: 'loading' });
     setPlaybackError(false);
-    bridge.previewMedia(path, workingDir).then(blob => {
+    bridge.previewMedia(path, workingDir, controller.signal).then(blob => {
       if (!current) return;
       url = URL.createObjectURL(blob);
-      setState({ status: 'ready', url, mime: blob.type });
+      setState({ key: requestKey, status: 'ready', url, mime: blob.type });
     }).catch(error => {
-      if (current) setState({ status: 'error', message: error instanceof Error ? error.message : String(error) });
+      if (current) setState({ key: requestKey, status: 'error', message: error instanceof Error ? error.message : String(error) });
     });
     return () => {
       current = false;
+      controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [path, workingDir, attempt]);
+  }, [path, workingDir, requestKey]);
 
   if (state.status === 'loading') {
     return <p role="status" className="p-4 text-sm text-[var(--ac-text-muted)]">{isAr ? 'جارٍ تحميل المعاينة…' : 'Loading preview…'}</p>;

@@ -47,3 +47,14 @@ pub fn restore_terminal_quietly() {
         crate::alphacode_logging::warn(&format!("failed to restore terminal: {error}"));
     }
 }
+
+/// Keep this guard alive across standalone terminal initialization and its
+/// event loop so early errors and unwinding also restore the user's shell.
+#[must_use = "keep the guard alive until the terminal session ends"]
+pub struct TerminalRestoreGuard;
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        restore_terminal_quietly();
+    }
+}

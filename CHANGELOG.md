@@ -4,6 +4,23 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.34]
+
+### Security
+
+- **GHSA-w6gj-x54x-7vhg — Project `.mcp.json` never auto-spawns.** Repository
+  config files (`.alphacode/mcp.json`, `.mcp.json`, `.claude/mcp.json`) are
+  discovered and listed but marked `project_source`, so `can_auto_connect()`
+  returns `false` and `ensure_connection_allowed()` refuses execution. Users
+  review and install trusted servers in `~/.alphacode/mcp.json` themselves.
+  Regression coverage (`security_tests.rs`) asserts project commands never spawn
+  through any connection path and that no repo config can forge provenance.
+
+### Fixed
+
+- No `.mcp.json` shipped in the repository; project-local MCP definitions are
+  never executable from a cloned checkout.
+
 ## [1.1.33]
 
 ### Fixed

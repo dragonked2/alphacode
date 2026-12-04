@@ -30,6 +30,23 @@ fn shell_output_keeps_failure_tail_and_indicates_folded_success() {
         assert!(failed.contains(marker), "missing {marker}: {failed}");
     }
     assert!(!failed.contains("test log"), "{failed}");
+    assert!(!failed.lines().next().unwrap().contains("tok"), "{failed}");
+
+    msg.content = "Error: Command exited with status 1\n\nTraceback (most recent call last):\n  File test.py, line 5\nFileNotFoundError: [Errno 2] No such file or directory: '/c/Users/me/list.txt'\n\nExit code: 1".into();
+    let python_failure = render(&msg);
+    assert!(!python_failure.contains("File test.py"), "{python_failure}");
+    assert!(
+        python_failure.contains("FileNotFoundError:"),
+        "{python_failure}"
+    );
+    assert!(
+        python_failure.contains("/c/Users/me/list.txt"),
+        "{python_failure}"
+    );
+    assert!(
+        !python_failure.contains("error: Command exited"),
+        "{python_failure}"
+    );
 
     msg.content = (0..70).map(|n| format!("result {n}\n")).collect();
     let folded = render(&msg);

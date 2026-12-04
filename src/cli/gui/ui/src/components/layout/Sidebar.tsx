@@ -24,8 +24,10 @@ import {
   FileDown,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
-import { cn, truncate, copyTextToClipboard } from '../../utils/helpers';
+import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
+import { usePopupMenu } from '../../utils/usePopupMenu';
+import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 
 export interface Chat {
   id: string;
@@ -39,6 +41,7 @@ export interface Chat {
 }
 
 interface SidebarProps {
+  onClose: () => void;
   chats: Chat[];
   activeChatId: string | null;
   workingDir?: string;
@@ -83,6 +86,7 @@ type ContextMenuState =
   | null;
 
 export function Sidebar({
+  onClose,
   chats,
   activeChatId,
   workingDir = '',
@@ -103,6 +107,7 @@ export function Sidebar({
 }: SidebarProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
+  const drawer = useResponsiveDialog('(max-width: 740px)', onClose);
 
   const [filter, setFilter] = useState<'all' | 'favorites' | 'live'>('all');
   const [query, setQuery] = useState('');
@@ -111,24 +116,24 @@ export function Sidebar({
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
   const collapsedWorkspaces = propCollapsed ?? localCollapsed;
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
+  const contextMenuRef = usePopupMenu(contextMenu, () => setContextMenu(null));
   const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [unassignedCollapsed, setUnassignedCollapsed] = useState(true);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
 
-  useEffect(() => {
-    if (!contextMenu) return;
-    const close = () => setContextMenu(null);
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('mousedown', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [contextMenu]);
+  const openKeyboardMenu = (
+    event: KeyboardEvent<HTMLElement>,
+    target: { kind: 'workspace'; wsPath: string } | { kind: 'chat'; chat: Chat },
+  ) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.key !== 'ContextMenu' && !(event.key === 'F10' && event.shiftKey)) return;
+    if (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable="true"]')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    setContextMenu({ ...target, x: rect.left + 8, y: rect.top + Math.min(rect.height, 32) });
+  };
 
   const handlePickFolder = async () => {
     if (isPickingFolder) return;
@@ -164,6 +169,7 @@ export function Sidebar({
   };
 
   const handleWorkspaceKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       handleApplyWorkspace();
@@ -187,6 +193,7 @@ export function Sidebar({
 
   // Filter chats by All / Favorites / Live and search query
   const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
     return chats
       .filter(c => {
         const matchTab =
@@ -195,7 +202,6 @@ export function Sidebar({
             : filter === 'favorites'
               ? Boolean(c.saved)
               : c.isLive;
-        const q = query.trim().toLowerCase();
         if (!matchTab) return false;
         if (!q) return true;
         return (
@@ -270,11 +276,17 @@ export function Sidebar({
   };
 
   const handleKeyDown = useCallback((e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') setQuery('');
   }, []);
 
   return (
     <aside
+      ref={drawer.ref}
+      role={drawer.compact ? 'dialog' : undefined}
+      aria-modal={drawer.compact || undefined}
+      aria-label={isAr ? 'مساحات العمل والمحادثات' : 'Workspaces and conversations'}
+      tabIndex={drawer.compact ? -1 : undefined}
       id="workspace-sidebar"
       className="ac-sidebar flex flex-col w-64 md:w-72 shrink-0 h-full select-none"
       style={{
@@ -283,6 +295,11 @@ export function Sidebar({
       }}
     >
       {/* Workspaces & Add Workspace Header */}
+      {drawer.compact && (
+        <button type="button" onClick={onClose} aria-label={isAr ? 'إغلاق الشريط الجانبي' : 'Close sidebar'} className="self-end p-2 m-1 rounded-lg text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]">
+          <X size={16} aria-hidden="true" />
+        </button>
+      )}
       <div className="p-3 border-b border-[var(--ac-border)] shrink-0">
         <div className="flex items-center justify-between mb-2">
           <div className="flex items-center gap-1.5">
@@ -408,7 +425,7 @@ export function Sidebar({
             label: favoriteCount > 0 ? `${isAr ? 'المفضلة' : 'Favorites'} (${favoriteCount})` : isAr ? 'المفضلة' : 'Favorites',
             icon: <Star size={11} className="text-[var(--ac-gold)]" />,
           },
-          { id: 'live' as const, label: isAr ? 'النشطة' : 'Live', icon: <Zap size={11} className="text-emerald-400" /> },
+          { id: 'live' as const, label: isAr ? 'النشطة' : 'Live', icon: <Zap size={11} className="text-[var(--ac-success)]" /> },
         ]).map(tab => (
           <button
             key={tab.id}
@@ -464,6 +481,7 @@ export function Sidebar({
             <div key={wsKey} className="rounded-xl border border-[var(--ac-border-subtle)] overflow-hidden bg-[var(--ac-bg-surface)]">
               {/* Workspace Group Header */}
               <div
+                onKeyDown={event => openKeyboardMenu(event, { kind: 'workspace', wsPath })}
                 onContextMenu={e => {
                   e.preventDefault();
                   e.stopPropagation();
@@ -555,7 +573,9 @@ export function Sidebar({
                 <div className="p-1 space-y-0.5">
                   {items.length === 0 ? (
                     <div className="px-3 py-2 text-center text-[11px] text-[var(--ac-text-dim)] italic">
-                      {isAr ? 'لا توجد محادثات في هذا المجلد' : 'No chats in this workspace'}
+                      {query.trim() || filter !== 'all'
+                        ? (isAr ? 'لا توجد محادثات مطابقة لهذه المرشحات.' : 'No chats match these filters.')
+                        : (isAr ? 'لا توجد محادثات في هذا المجلد' : 'No chats in this workspace')}
                     </div>
                   ) : (
                     items.map(chat => {
@@ -567,6 +587,7 @@ export function Sidebar({
                           key={chat.id}
                           role="group"
                           aria-label={chat.title}
+                          onKeyDown={event => openKeyboardMenu(event, { kind: 'chat', chat })}
                           onClick={() => !isRenaming && onSelectChat(chat.id)}
                           onContextMenu={e => {
                             e.preventDefault();
@@ -589,7 +610,7 @@ export function Sidebar({
                             {chat.pinned ? (
                               <Pin size={12} className="text-[var(--ac-gold)] mt-0.5 shrink-0" />
                             ) : chat.saved ? (
-                              <Star size={12} className="text-amber-400 fill-amber-400 mt-0.5 shrink-0" />
+                              <Star size={12} className="text-[var(--ac-warning)] fill-amber-400 mt-0.5 shrink-0" />
                             ) : chat.isLive ? (
                               <>
                                 <span aria-hidden="true" className="w-2 h-2 rounded-full bg-emerald-400 mt-1 shrink-0" />
@@ -609,6 +630,7 @@ export function Sidebar({
                                   onChange={e => setRenameDraft(e.target.value)}
                                   onBlur={() => commitInlineRename(chat.id)}
                                   onKeyDown={e => {
+                                    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
                                     if (e.key === 'Enter') {
                                       e.preventDefault();
                                       commitInlineRename(chat.id);
@@ -622,14 +644,14 @@ export function Sidebar({
                                 <button type="button" aria-current={isActive ? 'true' : undefined}
                                   className="w-full text-start text-xs truncate flex items-center gap-1"
                                   onClick={event => { event.stopPropagation(); onSelectChat(chat.id); }}>
-                                  <span className="truncate">{truncate(chat.title, 32)}</span>
+                                  <span className="truncate">{chat.title}</span>
                                   {chat.pinned && chat.saved && (
-                                    <Star size={10} className="text-amber-400 fill-amber-400 shrink-0" />
+                                    <Star size={10} className="text-[var(--ac-warning)] fill-amber-400 shrink-0" />
                                   )}
                                 </button>
                               )}
                               <div className="text-[11px] text-[var(--ac-text-dim)] truncate mt-0.5">
-                                {truncate(chat.preview, 38)}
+                                {chat.preview}
                               </div>
                             </div>
                           </div>
@@ -670,12 +692,12 @@ export function Sidebar({
                                   e.stopPropagation();
                                   onBookmarkChat(chat.id, !chat.saved);
                                 }}
-                                className="p-1 rounded text-[var(--ac-text-muted)] hover:text-amber-300 cursor-pointer"
+                                className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-warning)] cursor-pointer"
                                 title={chat.saved ? (isAr ? 'إزالة من المفضلة' : 'Remove favorite') : (isAr ? 'إضافة للمفضلة' : 'Add to favorites')}
                                 aria-label={chat.saved ? (isAr ? `إزالة ${chat.title} من المفضلة` : `Remove ${chat.title} from favorites`) : (isAr ? `إضافة ${chat.title} للمفضلة` : `Add ${chat.title} to favorites`)}
                                 aria-pressed={Boolean(chat.saved)}
                               >
-                                <Star size={11} aria-hidden="true" className={cn(chat.saved && 'fill-current text-amber-400')} />
+                                <Star size={11} aria-hidden="true" className={cn(chat.saved && 'fill-current text-[var(--ac-warning)]')} />
                               </button>
                             )}
                             <button
@@ -683,7 +705,7 @@ export function Sidebar({
                                 e.stopPropagation();
                                 onDeleteChat(chat.id);
                               }}
-                              className="p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer"
+                              className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] cursor-pointer"
                               title={isAr ? 'حذف المحادثة' : 'Delete Chat'}
                               aria-label={isAr ? `حذف ${chat.title}` : `Delete ${chat.title}`}
                             >
@@ -725,6 +747,9 @@ export function Sidebar({
                   return (
                     <div
                       key={chat.id}
+                      role="group"
+                      aria-label={chat.title}
+                      onKeyDown={event => openKeyboardMenu(event, { kind: 'chat', chat })}
                       onClick={() => onSelectChat(chat.id)}
                       onContextMenu={e => {
                         e.preventDefault();
@@ -749,10 +774,10 @@ export function Sidebar({
                           <button type="button" aria-current={isActive ? 'true' : undefined}
                             className="block w-full text-start text-xs truncate"
                             onClick={event => { event.stopPropagation(); onSelectChat(chat.id); }}>
-                            {truncate(chat.title, 32)}
+                            {chat.title}
                           </button>
                           <div className="text-[11px] text-[var(--ac-text-dim)] truncate mt-0.5">
-                            {truncate(chat.preview, 38)}
+                            {chat.preview}
                           </div>
                         </div>
                       </div>
@@ -761,7 +786,7 @@ export function Sidebar({
                           e.stopPropagation();
                           onDeleteChat(chat.id);
                         }}
-                        className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 p-1 rounded text-[var(--ac-text-muted)] hover:text-rose-400 cursor-pointer shrink-0"
+                        className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] cursor-pointer shrink-0"
                         title={isAr ? 'حذف المحادثة' : 'Delete Chat'}
                         aria-label={isAr ? `حذف ${chat.title}` : `Delete ${chat.title}`}
                       >
@@ -777,7 +802,9 @@ export function Sidebar({
 
         {filtered.length === 0 && workspaceGroups.length === 0 && (
           <div className="px-4 py-8 text-center text-xs text-[var(--ac-text-dim)]">
-            {isAr ? 'افتح مجلد مشروع من الأعلى لبدء العمل.' : 'Open a project folder above to start.'}
+            {query.trim() || filter !== 'all'
+              ? (isAr ? 'لا توجد محادثات مطابقة لهذه المرشحات.' : 'No chats match these filters.')
+              : (isAr ? 'افتح مجلد مشروع من الأعلى لبدء العمل.' : 'Open a project folder above to start.')}
           </div>
         )}
       </div>
@@ -785,8 +812,11 @@ export function Sidebar({
       {/* Right-Click Context Menu for Workspaces & Chats */}
       {contextMenu && (
         <div
+          ref={contextMenuRef}
+          role="menu"
+          aria-label={isAr ? 'إجراءات' : 'Actions'}
           onMouseDown={e => e.stopPropagation()}
-          className="fixed z-50 w-52 rounded-xl border p-1.5 shadow-2xl text-xs"
+          className="fixed z-50 w-52 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-1rem)] overflow-y-auto rounded-xl border p-1.5 shadow-2xl text-xs"
           style={{
             left: contextMenu.x,
             top: contextMenu.y,
@@ -876,7 +906,7 @@ export function Sidebar({
                         onRemoveWorkspace(wsPath);
                         setContextMenu(null);
                       }}
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-danger)] hover:bg-rose-500/15 cursor-pointer"
                     >
                       <FolderMinus size={13} className="shrink-0" />
                       <span>{isAr ? 'إزالة من القائمة' : 'Remove from List'}</span>
@@ -892,7 +922,7 @@ export function Sidebar({
             return (
               <>
                 <div className="px-2.5 py-1 text-[10px] font-medium text-[var(--ac-text-muted)] truncate border-b border-[var(--ac-border-subtle)] mb-1">
-                  {truncate(chat.title, 28)}
+                  {chat.title}
                 </div>
                 <button
                   type="button"
@@ -941,7 +971,7 @@ export function Sidebar({
                     }}
                     className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    <Star size={13} className={cn(chat.saved ? 'text-amber-400 fill-amber-400' : 'text-[var(--ac-text-muted)]', 'shrink-0')} />
+                    <Star size={13} className={cn(chat.saved ? 'text-[var(--ac-warning)] fill-amber-400' : 'text-[var(--ac-text-muted)]', 'shrink-0')} />
                     <span>{chat.saved ? (isAr ? 'إزالة من المفضلة' : 'Remove from Favorites') : (isAr ? 'إضافة للمفضلة' : 'Add to Favorites')}</span>
                   </button>
                 )}
@@ -987,7 +1017,7 @@ export function Sidebar({
                     onDeleteChat(chat.id);
                     setContextMenu(null);
                   }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-danger)] hover:bg-rose-500/15 cursor-pointer"
                 >
                   <Trash2 size={13} className="shrink-0" />
                   <span>{isAr ? 'حذف المحادثة نهائياً' : 'Delete Chat'}</span>

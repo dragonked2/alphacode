@@ -25,13 +25,20 @@ pub fn gradient_separator_line(width: usize, color: Color) -> Line<'static> {
     if width == 0 {
         return Line::from("");
     }
-    let chars: Vec<char> = "─".repeat(width).chars().collect();
     let dim = BrandTheme::dim();
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(chars.len());
-    for (i, ch) in chars.iter().enumerate() {
-        let t = i as f32 / width.max(1) as f32;
+    // A bounded ramp keeps wide terminals from allocating one String and Span
+    // per cell on every frame. Each band still occupies its exact cell count.
+    let bands = width.min(32);
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(bands);
+    for i in 0..bands {
+        let start = i * width / bands;
+        let end = (i + 1) * width / bands;
+        let t = i as f32 / bands.saturating_sub(1).max(1) as f32;
         let blended = blend_toward(dim, color, 1.0 - t);
-        spans.push(Span::styled(ch.to_string(), Style::default().fg(blended)));
+        spans.push(Span::styled(
+            "─".repeat(end - start),
+            Style::default().fg(blended),
+        ));
     }
     Line::from(spans)
 }
@@ -50,6 +57,9 @@ fn blend_toward(from: Color, by: Color, t: f32) -> Color {
             let b = (b1 as f32 + (b2 as f32 - b1 as f32) * t) as u8;
             Color::Rgb(r, g, b)
         }
+        // Indexed and named colors cannot be interpolated as RGB without
+        // knowing the terminal palette. Preserve both semantic endpoints.
+        _ if t >= 0.5 => by,
         _ => from,
     }
 }
@@ -61,7 +71,16 @@ mod tests {
     #[test]
     fn gradient_separator_line_respects_width() {
         let line = gradient_separator_line(20, Color::Rgb(100, 150, 200));
-        assert_eq!(line.spans.len(), 20);
+        assert_eq!(line.width(), 20);
+    }
+
+    #[test]
+    fn wide_gradient_has_bounded_allocations_and_exact_width() {
+        for width in [1, 31, 32, 33, 120, 500] {
+            let line = gradient_separator_line(width, Color::Rgb(100, 150, 200));
+            assert_eq!(line.width(), width);
+            assert!(line.spans.len() <= 32);
+        }
     }
 
     #[test]
@@ -76,5 +95,16 @@ mod tests {
         let to = Color::Rgb(200, 200, 200);
         assert_eq!(blend_toward(from, to, 0.0), from);
         assert_eq!(blend_toward(from, to, 1.0), to);
+    }
+
+    #[test]
+    fn blend_preserves_named_and_indexed_color_endpoints() {
+        for (from, to) in [
+            (Color::DarkGray, Color::Yellow),
+            (Color::Reset, Color::Indexed(3)),
+        ] {
+            assert_eq!(blend_toward(from, to, 0.0), from);
+            assert_eq!(blend_toward(from, to, 1.0), to);
+        }
     }
 }

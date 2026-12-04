@@ -183,7 +183,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'إرجاع المحادثة لنقطة سابقة',
         slash: '/rewind',
         category: 'Slash Commands',
-        icon: <RotateCcw size={15} className="text-amber-400" />,
+        icon: <RotateCcw size={15} className="text-[var(--ac-warning)]" />,
         action: () => {
           onSessionCommand('/rewind');
           onClose();
@@ -197,7 +197,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'تلخيص المحادثة وتفريغ سياق الرموز لتسريع الاستجابة',
         slash: '/compact',
         category: 'Slash Commands',
-        icon: <Minimize2 size={15} className="text-emerald-400" />,
+        icon: <Minimize2 size={15} className="text-[var(--ac-success)]" />,
         action: () => {
           onSessionCommand('/compact');
           onClose();
@@ -229,7 +229,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'إزالة الإشارة المرجعية من المحادثة الحالية',
         slash: '/unsave',
         category: 'Slash Commands',
-        icon: <BookmarkX size={15} className="text-zinc-400" />,
+        icon: <BookmarkX size={15} className="text-[var(--ac-text-muted)]" />,
         action: () => {
           onBookmarkChat(bridge.getActiveSessionId(), false);
           onClose();
@@ -243,7 +243,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'تعيين اسم مخصص للمحادثة الحالية',
         slash: '/rename',
         category: 'Slash Commands',
-        icon: <Edit3 size={15} className="text-sky-400" />,
+        icon: <Edit3 size={15} className="text-[var(--ac-info)]" />,
         action: (arg?: string) => {
           const sessionId = bridge.getActiveSessionId();
           const title = arg || window.prompt(isAr ? 'أدخل الاسم الجديد للمحادثة:' : 'Enter new title:');
@@ -307,7 +307,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'تعديل نمط الإخراج، المحاذاة، تشكيل الحروف العربية، والوضع السريع',
         slash: '/config',
         category: 'Slash Commands',
-        icon: <Sliders size={15} className="text-sky-400" />,
+        icon: <Sliders size={15} className="text-[var(--ac-info)]" />,
         action: () => {
           openSettingsSection('config');
           onClose();
@@ -335,7 +335,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'عرض حدود الاستخدام وسجل استهلاك الرموز والتكلفة الحقيقية',
         slash: '/usage',
         category: 'System',
-        icon: <BarChart3 size={15} className="text-emerald-400" />,
+        icon: <BarChart3 size={15} className="text-[var(--ac-success)]" />,
         action: () => {
           openSettingsSection('doctor');
           onClose();
@@ -377,7 +377,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'تغيير مستوى التفكير والاستنتاج',
         slash: '/effort',
         category: 'Slash Commands',
-        icon: <Zap size={15} className="text-amber-400" />,
+        icon: <Zap size={15} className="text-[var(--ac-warning)]" />,
         action: (arg?: string) => {
           if (arg && ['low', 'medium', 'high', 'auto'].includes(arg.toLowerCase())) {
             bridge.switchEffort(arg.toLowerCase());
@@ -397,7 +397,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'التراجع الآمن عن آخر تعديلات تمت على الملفات',
         slash: '/undo',
         category: 'Slash Commands',
-        icon: <RotateCcw size={15} className="text-rose-400" />,
+        icon: <RotateCcw size={15} className="text-[var(--ac-danger)]" />,
         action: () => sendToEngine('/undo'),
       },
       {
@@ -408,7 +408,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'إيقاف المعالجة الحالية فوراً',
         slash: '/cancel',
         category: 'Slash Commands',
-        icon: <Square size={15} className="text-red-400" />,
+        icon: <Square size={15} className="text-[var(--ac-danger)]" />,
         shortcut: 'Esc',
         action: () => {
           bridge.cancel();
@@ -423,7 +423,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'تشغيل متصفح الويب الآلي',
         slash: '/browser',
         category: 'Slash Commands',
-        icon: <Globe size={15} className="text-sky-400" />,
+        icon: <Globe size={15} className="text-[var(--ac-info)]" />,
         action: (arg?: string) => sendToEngine(arg ? `/browser ${arg}` : '/browser'),
       },
       {
@@ -434,7 +434,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'حفظ القواعد والخبرات المكتسبة في ذاكرة المشروع',
         slash: '/learn',
         category: 'Slash Commands',
-        icon: <GraduationCap size={15} className="text-amber-300" />,
+        icon: <GraduationCap size={15} className="text-[var(--ac-warning)]" />,
         action: (arg?: string) => sendToEngine(arg ? `/learn ${arg}` : '/learn'),
       },
       {
@@ -445,7 +445,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'العمل الجماعي وتوزيع المهام بين الوكلاء',
         slash: '/teamwork',
         category: 'Slash Commands',
-        icon: <Share2 size={15} className="text-cyan-400" />,
+        icon: <Share2 size={15} className="text-[var(--ac-info)]" />,
         action: (arg?: string) => sendToEngine(arg ? `/teamwork ${arg}` : '/teamwork'),
       },
 
@@ -471,7 +471,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Browse, edit, create, rename, and delete workspace files',
         descAr: 'تصفح وتحرير وإنشاء وحذف ملفات المشروع',
         category: 'Navigation',
-        icon: <FolderTree size={15} className="text-sky-400" />,
+        icon: <FolderTree size={15} className="text-[var(--ac-info)]" />,
         action: () => {
           setActiveTab('explorer');
           onClose();
@@ -498,7 +498,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Execute real shell commands in workspace and CLI slash commands',
         descAr: 'تشغيل أوامر الطرفية الحقيقية وأوامر CLI',
         category: 'Navigation',
-        icon: <Terminal size={15} className="text-emerald-400" />,
+        icon: <Terminal size={15} className="text-[var(--ac-success)]" />,
         shortcut: 'Ctrl+`',
         action: () => {
           setActiveTab('terminal');
@@ -527,7 +527,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Run authorized recon binaries and inspect live scan outputs',
         descAr: 'تشغيل أدوات الاستطلاع الأمني المصرح بها',
         category: 'Tools',
-        icon: <Shield size={15} className="text-rose-400" />,
+        icon: <Shield size={15} className="text-[var(--ac-danger)]" />,
         action: () => {
           setActiveTab('recon');
           onClose();
@@ -554,7 +554,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Focus the primary conversation thread and composer',
         descAr: 'التركيز على شاشة المحادثة الرئيسية',
         category: 'Navigation',
-        icon: <MessageSquare size={15} className="text-zinc-300" />,
+        icon: <MessageSquare size={15} className="text-[var(--ac-text)]" />,
         action: () => {
           setActiveTab('chat');
           onClose();
@@ -581,7 +581,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Create a clean companion chat session attached to active workspace',
         descAr: 'إنشاء جلسة محادثة جديدة',
         category: 'Navigation',
-        icon: <MessageSquarePlus size={15} className="text-sky-400" />,
+        icon: <MessageSquarePlus size={15} className="text-[var(--ac-info)]" />,
         action: () => {
           onNewChat();
           setActiveTab('chat');
@@ -597,7 +597,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Providers, accounts, agent roles, config, doctor, usage, memory, workspace',
         descAr: 'المزودون، الحسابات، الأدوار، الإعدادات، التشخيص، الذاكرة، ومجلد العمل',
         category: 'System',
-        icon: <Settings size={15} className="text-zinc-300" />,
+        icon: <Settings size={15} className="text-[var(--ac-text)]" />,
         shortcut: 'Ctrl+,',
         action: () => {
           openSettingsSection('providers');
@@ -611,7 +611,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Switch between AlphaCode Obsidian Dark and Light palettes',
         descAr: 'التبديل بين المظهر الداكن والفاتح',
         category: 'System',
-        icon: <Sun size={15} className="text-amber-400" />,
+        icon: <Sun size={15} className="text-[var(--ac-warning)]" />,
         action: () => {
           toggleTheme();
           onClose();
@@ -624,7 +624,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Switch application interface between English and fluent Arabic with RTL',
         descAr: 'تبديل لغة الواجهة بين العربية والإنجليزية',
         category: 'System',
-        icon: <Globe size={15} className="text-sky-400" />,
+        icon: <Globe size={15} className="text-[var(--ac-info)]" />,
         action: () => {
           toggleLang();
           onClose();
@@ -637,7 +637,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descEn: 'Show or collapse the workspaces and chat history sidebar',
         descAr: 'إظهار أو طي الشريط الجانبي',
         category: 'System',
-        icon: <PanelLeft size={15} className="text-zinc-400" />,
+        icon: <PanelLeft size={15} className="text-[var(--ac-text-muted)]" />,
         action: () => {
           setSidebarOpen(!sidebarOpen);
           onClose();
@@ -786,11 +786,11 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                 ? 'ابحث عن أمر أو لوحة (/doctor, /usage, /memory, /config, /agents)...'
                 : 'Type a command or panel (/doctor, /usage, /memory, /config, /agents, /copy)...'
             }
-            className="min-w-0 flex-1 bg-transparent text-sm outline-none font-medium placeholder:text-zinc-500"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none font-medium placeholder:text-[var(--ac-text-dim)]"
             style={{ color: 'var(--ac-text)' }}
           />
           {query ? (
-            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => setQuery('')} className="text-xs px-2 py-0.5 rounded text-zinc-400 hover:text-zinc-200">
+            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => setQuery('')} className="text-xs px-2 py-0.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]">
               {isAr ? 'مسح' : 'Clear'}
             </button>
           ) : (
@@ -811,7 +811,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                 'px-2.5 py-1 rounded-lg font-medium transition-all text-xs shrink-0 cursor-pointer',
                 activeCategory === cat
                   ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)] shadow-sm'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5 border border-transparent',
+                  : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5 border border-transparent',
               )}
             >
               {cat === 'All'
@@ -843,6 +843,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                   role="option"
                   aria-selected={isSelected}
                   tabIndex={-1}
+                  onMouseDown={event => event.preventDefault()}
                   onClick={() => {
                     const parts = query.trim().split(/\s+/);
                     const arg = parts.length > 1 ? parts.slice(1).join(' ') : undefined;
@@ -853,7 +854,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                     'w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-start transition-all cursor-pointer',
                     isSelected
                       ? 'bg-[var(--ac-gold-soft)] border border-[rgba(241,200,106,0.25)] text-[var(--ac-text)]'
-                      : 'border border-transparent text-zinc-300 hover:bg-white/5',
+                      : 'border border-transparent text-[var(--ac-text)] hover:bg-white/5',
                   )}
                 >
                   <div
@@ -874,7 +875,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                         </span>
                       )}
                     </div>
-                    <p className="text-xs truncate text-zinc-400 mt-0.5">{isAr ? cmd.descAr : cmd.descEn}</p>
+                    <p className="text-xs truncate text-[var(--ac-text-muted)] mt-0.5">{isAr ? cmd.descAr : cmd.descEn}</p>
                   </div>
 
                   {cmd.shortcut ? (
@@ -901,25 +902,25 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         </div>
 
         <div
-          className="flex flex-wrap shrink-0 gap-2 items-center justify-between px-4 py-2.5 text-xs text-zinc-400 select-none"
+          className="flex flex-wrap shrink-0 gap-2 items-center justify-between px-4 py-2.5 text-xs text-[var(--ac-text-muted)] select-none"
           style={{ borderTop: '1px solid var(--ac-border)', background: 'var(--ac-bg-surface)' }}
         >
           <div className="flex items-center gap-3">
             <span className="flex items-center gap-1 font-mono">
-              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-zinc-300">↑↓</kbd>
-              <span className="text-[11px] text-zinc-500">{isAr ? 'تنقل' : 'Navigate'}</span>
+              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[var(--ac-text)]">↑↓</kbd>
+              <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'تنقل' : 'Navigate'}</span>
             </span>
             <span className="flex items-center gap-1 font-mono">
-              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-zinc-300">↵</kbd>
-              <span className="text-[11px] text-zinc-500">{isAr ? 'تنفيذ' : 'Run'}</span>
+              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[var(--ac-text)]">↵</kbd>
+              <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'تنفيذ' : 'Run'}</span>
             </span>
             <span className="flex items-center gap-1 font-mono">
-              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-zinc-300">Esc</kbd>
-              <span className="text-[11px] text-zinc-500">{isAr ? 'إغلاق' : 'Close'}</span>
+              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[var(--ac-text)]">Esc</kbd>
+              <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'إغلاق' : 'Close'}</span>
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 font-mono">
+          <div className="flex items-center gap-1.5 text-[11px] text-[var(--ac-text-muted)] font-mono">
             <Sparkles size={12} className="text-[var(--ac-gold)]" />
             <span>Alphacode</span>
           </div>

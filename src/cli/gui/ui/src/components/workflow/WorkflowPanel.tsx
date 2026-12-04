@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { ChevronDown, ChevronRight, CheckSquare, Square, Bot, Cpu, X } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
+import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 
 interface WorkflowPanelProps {
   workflow: WorkflowState;
@@ -10,21 +11,27 @@ interface WorkflowPanelProps {
 }
 
 type Tab = 'todos' | 'plan' | 'agents';
+const TABS: Tab[] = ['todos', 'plan', 'agents'];
 
 export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
+  const drawer = useResponsiveDialog('(max-width: 920px)', onClose);
   const [tab, setTab] = useState<Tab>('todos');
   const [collapsed, setCollapsed] = useState(false);
+  const tabGroupId = useId();
+  const panelId = `${tabGroupId}-panel`;
 
   const doneTodos = workflow.todos.filter(t => t.done).length;
   const totalTodos = workflow.todos.length;
 
   return (
-    <aside id="workflow-panel" className="ac-workflow-panel shrink-0 flex flex-col" aria-label={t('workflowPanel')}>
+    <aside ref={drawer.ref} role={drawer.compact ? 'dialog' : undefined} aria-modal={drawer.compact || undefined} tabIndex={drawer.compact ? -1 : undefined} id="workflow-panel" className="ac-workflow-panel min-h-0 shrink-0 flex flex-col" aria-label={t('workflowPanel')}>
       <div className="flex shrink-0 items-center border-b border-[var(--ac-border)]">
       <button
+        type="button"
         aria-expanded={!collapsed}
+        aria-controls={!collapsed ? panelId : undefined}
         onClick={() => setCollapsed(v => !v)}
         className="flex items-center gap-2 px-3 py-2.5 w-full"
       >
@@ -50,14 +57,35 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
         <>
           {/* Tabs */}
           <div
+            role="tablist"
+            aria-label={t('workflowPanel')}
             className="grid grid-cols-3 px-2 pt-2 gap-0.5"
             style={{ borderBottom: '1px solid var(--ac-border)' }}
           >
-            {(['todos', 'plan', 'agents'] as Tab[]).map(tabId => (
+            {TABS.map((tabId, index) => (
               <button
                 key={tabId}
+                type="button"
+                id={`${tabGroupId}-${tabId}`}
+                data-workflow-tab={tabId}
+                role="tab"
+                aria-selected={tab === tabId}
+                aria-controls={panelId}
+                tabIndex={tab === tabId ? 0 : -1}
                 onClick={() => setTab(tabId)}
-                aria-pressed={tab === tabId}
+                onKeyDown={event => {
+                  if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+                  let next: number;
+                  if (event.key === 'Home') next = 0;
+                  else if (event.key === 'End') next = TABS.length - 1;
+                  else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                    const forward = (event.key === 'ArrowRight') !== isAr;
+                    next = (index + (forward ? 1 : -1) + TABS.length) % TABS.length;
+                  } else return;
+                  event.preventDefault();
+                  setTab(TABS[next]);
+                  event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-workflow-tab="${TABS[next]}"]`)?.focus();
+                }}
                 className={cn(
                   'px-3 py-1.5 text-xs font-medium rounded-t-lg transition-all',
                   tab === tabId
@@ -72,7 +100,7 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
           </div>
 
           {/* Content */}
-          <div className="flex-1 overflow-y-auto p-3">
+          <div id={panelId} role="tabpanel" aria-labelledby={`${tabGroupId}-${tab}`} tabIndex={0} className="min-h-0 flex-1 overflow-y-auto p-3">
             {workflow.available !== true ? (
               <p role="status" className="text-xs text-[var(--ac-text-muted)]">
                 {workflow.detail || (isAr ? 'جارٍ تحميل حالة العمل…' : 'Loading workflow…')}
@@ -192,7 +220,7 @@ function AgentsTab({ agents }: { agents: AgentStatus[] }) {
             className="px-1.5 py-0.5 rounded-full text-xs font-medium"
             style={{
               color: statusColors[agent.status],
-              background: `${statusColors[agent.status]}22`,
+              background: `color-mix(in srgb, ${statusColors[agent.status]} 14%, transparent)`,
             }}
           >
             {t(('agent' + agent.status.charAt(0).toUpperCase() + agent.status.slice(1)) as any)}

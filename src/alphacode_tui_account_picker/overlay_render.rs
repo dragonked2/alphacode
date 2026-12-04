@@ -256,13 +256,13 @@ pub(super) fn truncate_with_ellipsis(input: &str, width: usize) -> String {
     }
     let mut out = String::new();
     let mut current_width = 0;
-    for ch in input.chars() {
-        let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if current_width + ch_width > width - 3 {
+    for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(input, true) {
+        let grapheme_width = unicode_width::UnicodeWidthStr::width(grapheme);
+        if current_width + grapheme_width > width - 3 {
             break;
         }
-        out.push(ch);
-        current_width += ch_width;
+        out.push_str(grapheme);
+        current_width += grapheme_width;
     }
     out.push_str("...");
     out
@@ -287,4 +287,20 @@ pub(super) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect 
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_with_ellipsis;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn truncation_keeps_complete_emoji_and_combining_graphemes() {
+        assert_eq!(truncate_with_ellipsis("👩🏽‍💻abcdef", 5), "👩🏽‍💻...");
+        assert_eq!(truncate_with_ellipsis("e\u{301}abcdef", 4), "e\u{301}...");
+        for width in 0..16 {
+            let text = truncate_with_ellipsis("👩🏽‍💻 العربية e\u{301} 日本語", width);
+            assert!(text.width() <= width);
+        }
+    }
 }

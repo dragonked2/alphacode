@@ -314,10 +314,12 @@ kv_cache_miss_notices = true
 update_channel = "stable"
 
 [websearch]
-# Preferred websearch engine: "duckduckgo", "bing", or "searxng".
-engine = "duckduckgo"
-# Keyless HTML engines to try if the preferred engine fails. Default falls back to Bing HTML.
-fallback_engines = ["bing"]
+# Preferred websearch engine: "bing_rss", "duckduckgo", "bing", or "searxng".
+# Bing RSS is public and needs no API key or account.
+# A configured SearXNG server is automatically preferred unless overridden.
+engine = "bing_rss"
+# Keyless HTML engines to try if the preferred engine fails. Default falls back to Bing HTML, then DuckDuckGo.
+fallback_engines = ["bing", "duckduckgo"]
 # Bring your own Bing Search API key for primary Bing searches. Prefer using an env var.
 # Fallback Bing searches intentionally use keyless HTML search.
 # bing_api_key_env = "ALPHACODE_BING_API_KEY"

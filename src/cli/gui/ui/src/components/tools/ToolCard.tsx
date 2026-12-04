@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useId } from 'react';
 import {
   Terminal,
   FileCode,
@@ -29,7 +29,7 @@ import type { ToolCall } from '../../services/bridge';
 import { getToolById } from '../../data/toolsRegistry';
 import { ToolIcon } from './ToolIcon';
 import { useTranslation } from '../../i18n/useTranslation';
-import { cn } from '../../utils/helpers';
+import { cn, copyTextToClipboard } from '../../utils/helpers';
 
 export interface ToolCardProps {
   toolCall: ToolCall;
@@ -48,13 +48,16 @@ export function ToolCard({
   const isAr = lang === 'ar';
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const bodyId = useId();
 
   const toolMeta = useMemo(() => getToolById(toolCall.name), [toolCall.name]);
 
   const copyResult = useCallback(async () => {
     const textToCopy = toolCall.result || JSON.stringify(toolCall.args, null, 2);
-    await navigator.clipboard.writeText(textToCopy);
-    setCopied(true);
+    const success = await copyTextToClipboard(textToCopy);
+    setCopied(success);
+    setCopyFailed(!success);
     setTimeout(() => setCopied(false), 2000);
   }, [toolCall]);
 
@@ -93,8 +96,10 @@ export function ToolCard({
         <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
-            className="p-0.5 rounded hover:bg-white/10 text-gray-400"
-            aria-label={isExpanded ? 'Collapse' : 'Expand'}
+            className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)]"
+            aria-expanded={isExpanded}
+            aria-controls={isExpanded ? bodyId : undefined}
+            aria-label={isExpanded ? (isAr ? 'طي مخرجات الأداة' : 'Collapse tool output') : (isAr ? 'توسيع مخرجات الأداة' : 'Expand tool output')}
           >
             {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           </button>
@@ -147,8 +152,13 @@ export function ToolCard({
       </div>
 
       {/* Expanded Body with Specialized Renderer */}
+      {copyFailed && (
+        <p role="status" className="px-3 py-2 text-[var(--ac-danger)]">
+          {isAr ? 'تعذر النسخ. حدد النص وانسخه يدويًا.' : 'Could not copy. Select the text and copy it manually.'}
+        </p>
+      )}
       {isExpanded && (
-        <div className="p-3">
+        <div id={bodyId} className="p-3">
           {isBash && <BashRenderer toolCall={toolCall} isAr={isAr} onCopy={copyResult} copied={copied} />}
           {isCode && <CodeRenderer toolCall={toolCall} onCopy={copyResult} copied={copied} />}
           {isGrepOrList && <GrepListRenderer toolCall={toolCall} isAr={isAr} />}
@@ -211,7 +221,7 @@ function BashRenderer({
             <span className="w-2.5 h-2.5 rounded-full bg-[#FFBD2E]/80" />
             <span className="w-2.5 h-2.5 rounded-full bg-[#27C93F]/80" />
           </div>
-          <span className="font-mono text-[11px] text-gray-400 font-semibold ml-2">
+          <span className="font-mono text-[11px] text-[var(--ac-text-muted)] font-semibold ml-2">
             alphacode-sh
           </span>
         </div>
@@ -223,7 +233,7 @@ function BashRenderer({
               onClick={() => setActiveTab('stdout')}
               className={cn(
                 'px-2 py-0.5 text-[10px] rounded transition-colors',
-                activeTab === 'stdout' ? 'bg-amber-400/20 text-amber-300 font-bold' : 'text-gray-400'
+                activeTab === 'stdout' ? 'bg-amber-400/20 text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
               )}
             >
               stdout
@@ -232,7 +242,7 @@ function BashRenderer({
               onClick={() => setActiveTab('stderr')}
               className={cn(
                 'px-2 py-0.5 text-[10px] rounded transition-colors',
-                activeTab === 'stderr' ? 'bg-amber-400/20 text-amber-300 font-bold' : 'text-gray-400'
+                activeTab === 'stderr' ? 'bg-amber-400/20 text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
               )}
             >
               stderr
@@ -243,7 +253,7 @@ function BashRenderer({
           <span
             className={cn(
               'px-1.5 py-0.5 rounded text-[10px] font-mono font-bold',
-              exitCode === 0 ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400'
+              exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]'
             )}
           >
             exit: {exitCode}
@@ -251,7 +261,7 @@ function BashRenderer({
 
           {/* Exec time */}
           {typeof (toolCall as { durationMs?: number }).durationMs === 'number' && (
-            <span className="text-[10px] text-gray-500 font-mono">
+            <span className="text-[10px] text-[var(--ac-text-dim)] font-mono">
               {(toolCall as { durationMs?: number }).durationMs}ms
             </span>
           )}
@@ -261,14 +271,14 @@ function BashRenderer({
       {/* Terminal Viewport */}
       <div className="p-3 font-mono text-[12px] leading-relaxed overflow-x-auto space-y-2">
         {command && (
-          <div className="flex items-center gap-2 text-amber-400 font-semibold">
-            <span className="text-emerald-400 select-none">$</span>
+          <div className="flex items-center gap-2 text-[var(--ac-warning)] font-semibold">
+            <span className="text-[var(--ac-success)] select-none">$</span>
             <span>{command}</span>
           </div>
         )}
 
         <pre
-          className="text-gray-300 whitespace-pre-wrap selection:bg-amber-400/30"
+          className="text-[var(--ac-text)] whitespace-pre-wrap selection:bg-amber-400/30"
           style={{ fontFamily: 'var(--ac-font-code)' }}
         >
           {result || (toolCall.status === 'running' ? 'Executing shell command...' : 'No output returned.')}
@@ -325,7 +335,7 @@ function CodeRenderer({
           <span className="font-mono text-xs font-semibold" style={{ color: 'var(--ac-text)' }}>
             {path}
           </span>
-          <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-white/5 text-gray-400">
+          <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-white/5 text-[var(--ac-text-muted)]">
             {lines.length} lines
           </span>
         </div>
@@ -368,7 +378,7 @@ function CodeRenderer({
 
               return (
                 <tr key={idx} style={{ background: rowBg }}>
-                  <td className="w-8 pr-3 text-right select-none text-gray-600 font-mono text-[10px] align-top">
+                  <td className="w-8 pr-3 text-right select-none text-[var(--ac-text-dim)] font-mono text-[10px] align-top">
                     {idx + 1}
                   </td>
                   <td className="whitespace-pre font-mono" style={{ color: textColor }}>
@@ -398,7 +408,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
           {isAr ? 'نتائج المطابقة:' : 'Found Matches:'} <strong>{lines.length}</strong>
         </span>
         {Boolean(toolCall.args.query) && (
-          <span className="font-mono text-amber-300">
+          <span className="font-mono text-[var(--ac-warning)]">
             query: "{String(toolCall.args.query)}"
           </span>
         )}
@@ -412,7 +422,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
         }}
       >
         {lines.length === 0 ? (
-          <div className="p-4 text-center text-gray-500 italic">No items found</div>
+          <div className="p-4 text-center text-[var(--ac-text-dim)] italic">No items found</div>
         ) : (
           lines.map((item, idx) => {
             // Check if item is formatted like `file:line:content`
@@ -428,15 +438,15 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
                     L{lineNum}
                   </span>
                   <div className="truncate flex-1">
-                    <span className="font-mono font-semibold text-gray-300 mr-2">{file}</span>
-                    <span className="font-mono text-gray-400">{text}</span>
+                    <span className="font-mono font-semibold text-[var(--ac-text)] mr-2">{file}</span>
+                    <span className="font-mono text-[var(--ac-text-muted)]">{text}</span>
                   </div>
                 </div>
               );
             }
 
             return (
-              <div key={idx} className="p-2 font-mono text-xs text-gray-300 hover:bg-white/5 truncate">
+              <div key={idx} className="p-2 font-mono text-xs text-[var(--ac-text)] hover:bg-white/5 truncate">
                 {item}
               </div>
             );
@@ -461,7 +471,7 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
     <div className="space-y-2">
       <div className="flex items-center justify-between text-[11px]">
         <div className="flex items-center gap-1.5">
-          <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+          <Wifi className="w-3.5 h-3.5 text-[var(--ac-success)]" />
           <span className="font-semibold" style={{ color: 'var(--ac-text)' }}>
             {isAr ? 'الأهداف المستكشفة' : 'Reconnaissance Targets'} ({lines.length})
           </span>
@@ -478,7 +488,7 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
         <table className="w-full text-left text-xs border-collapse">
           <thead>
             <tr
-              className="border-b text-[10px] uppercase font-bold text-gray-400"
+              className="border-b text-[10px] uppercase font-bold text-[var(--ac-text-muted)]"
               style={{ background: 'rgba(255,255,255,0.03)', borderColor: 'var(--ac-border)' }}
             >
               <th className="p-2.5">#</th>
@@ -489,10 +499,10 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
           <tbody className="divide-y divide-white/5 font-mono">
             {lines.map((item, idx) => (
               <tr key={idx} className="hover:bg-white/5">
-                <td className="p-2 text-gray-600 text-[10px]">{idx + 1}</td>
-                <td className="p-2 text-amber-300 font-semibold">{item}</td>
+                <td className="p-2 text-[var(--ac-text-dim)] text-[10px]">{idx + 1}</td>
+                <td className="p-2 text-[var(--ac-warning)] font-semibold">{item}</td>
                 <td className="p-2">
-                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/20">
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-[var(--ac-success)] border border-emerald-500/20">
                     Active
                   </span>
                 </td>
@@ -592,7 +602,7 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
     <div className="space-y-2">
       <div className="flex items-center justify-between text-xs font-semibold" style={{ color: 'var(--ac-text-muted)' }}>
         <div className="flex items-center gap-1.5">
-          <CheckSquare className="w-3.5 h-3.5 text-amber-400" />
+          <CheckSquare className="w-3.5 h-3.5 text-[var(--ac-warning)]" />
           <span>{isAr ? 'متابعة قائمة المهام والمراحل' : 'Task Milestones Checklist'}</span>
         </div>
       </div>
@@ -611,16 +621,16 @@ function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: b
           return (
             <div key={idx} className="flex items-start gap-2.5 pt-1.5 text-xs">
               {isDone ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <CheckCircle2 className="w-4 h-4 text-[var(--ac-success)] shrink-0 mt-0.5" />
               ) : isInProgress ? (
-                <Loader2 className="w-4 h-4 text-amber-400 shrink-0 mt-0.5 animate-spin" />
+                <Loader2 className="w-4 h-4 text-[var(--ac-warning)] shrink-0 mt-0.5 animate-spin" />
               ) : (
-                <Square className="w-4 h-4 text-gray-500 shrink-0 mt-0.5" />
+                <Square className="w-4 h-4 text-[var(--ac-text-dim)] shrink-0 mt-0.5" />
               )}
               <span
                 className={cn(
                   'leading-relaxed font-medium',
-                  isDone ? 'line-through text-gray-500' : isInProgress ? 'text-amber-300 font-bold' : 'text-gray-300'
+                  isDone ? 'line-through text-[var(--ac-text-dim)]' : isInProgress ? 'text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text)]'
                 )}
               >
                 {line.replace(/\[✓\]|\[done\]|\[⏳\]|\[in_progress\]|\[ \]/g, '').trim()}
@@ -651,25 +661,25 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
     >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded-full bg-amber-400/20 text-amber-300 flex items-center justify-center font-bold text-[10px]">
+          <div className="w-6 h-6 rounded-full bg-amber-400/20 text-[var(--ac-warning)] flex items-center justify-center font-bold text-[10px]">
             @
           </div>
-          <span className="font-mono font-bold text-amber-300">@{name}</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded uppercase font-bold bg-white/10 text-gray-300">
+          <span className="font-mono font-bold text-[var(--ac-warning)]">@{name}</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded uppercase font-bold bg-white/10 text-[var(--ac-text)]">
             {action}
           </span>
         </div>
-        <span className="text-[10px] text-gray-400 font-mono">Swarm Board #</span>
+        <span className="text-[10px] text-[var(--ac-text-muted)] font-mono">Swarm Board #</span>
       </div>
 
       {brief && (
-        <p className="text-xs text-gray-300 italic border-s-2 border-amber-400/60 pl-2 py-0.5">
+        <p className="text-xs text-[var(--ac-text)] italic border-s-2 border-amber-400/60 pl-2 py-0.5">
           "{brief}"
         </p>
       )}
 
       {toolCall.result && (
-        <pre className="font-mono text-xs text-gray-400 whitespace-pre-wrap bg-black/30 p-2.5 rounded-lg border border-white/5">
+        <pre className="font-mono text-xs text-[var(--ac-text-muted)] whitespace-pre-wrap bg-black/30 p-2.5 rounded-lg border border-white/5">
           <code>{toolCall.result}</code>
         </pre>
       )}
@@ -685,7 +695,7 @@ function GenericToolRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boo
     <div className="space-y-2">
       {Object.keys(toolCall.args).length > 0 && (
         <div className="space-y-1">
-          <span className="text-[10px] uppercase font-bold text-gray-400">
+          <span className="text-[10px] uppercase font-bold text-[var(--ac-text-muted)]">
             {isAr ? 'المدخلات (Arguments)' : 'Arguments'}
           </span>
           <pre
@@ -703,7 +713,7 @@ function GenericToolRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boo
 
       {toolCall.result && (
         <div className="space-y-1">
-          <span className="text-[10px] uppercase font-bold text-gray-400">
+          <span className="text-[10px] uppercase font-bold text-[var(--ac-text-muted)]">
             {isAr ? 'المخرجات (Result)' : 'Output'}
           </span>
           <pre
@@ -734,7 +744,7 @@ function StatusBadge({
 }) {
   if (status === 'done') {
     return (
-      <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-400">
+      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-success)]">
         <CheckCircle2 className="w-3.5 h-3.5" />
         <span className="hidden sm:inline">{isAr ? 'مكتمل' : 'Done'}</span>
       </span>
@@ -743,7 +753,7 @@ function StatusBadge({
 
   if (status === 'running') {
     return (
-      <span className="flex items-center gap-1 text-[11px] font-semibold text-amber-400">
+      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-warning)]">
         <Loader2 className="w-3.5 h-3.5 animate-spin" />
         <span className="hidden sm:inline">{isAr ? 'قيد التشغيل...' : 'Running'}</span>
       </span>
@@ -752,7 +762,7 @@ function StatusBadge({
 
   if (status === 'error') {
     return (
-      <span className="flex items-center gap-1 text-[11px] font-semibold text-rose-400">
+      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-danger)]">
         <AlertCircle className="w-3.5 h-3.5" />
         <span className="hidden sm:inline">{isAr ? 'خطأ' : 'Error'}</span>
       </span>
@@ -760,7 +770,7 @@ function StatusBadge({
   }
 
   return (
-    <span className="flex items-center gap-1 text-[11px] text-gray-400">
+    <span className="flex items-center gap-1 text-[11px] text-[var(--ac-text-muted)]">
       <Clock className="w-3.5 h-3.5" />
       <span className="hidden sm:inline">{isAr ? 'معلق' : 'Pending'}</span>
     </span>
@@ -779,6 +789,7 @@ export function ToolCallsCard({
 }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const listId = useId();
 
   React.useEffect(() => {
     if (defaultExpanded) {
@@ -791,6 +802,9 @@ export function ToolCallsCard({
   return (
     <div className="w-full space-y-2 mt-2">
       <button
+        type="button"
+        aria-expanded={expanded}
+        aria-controls={expanded ? listId : undefined}
         onClick={() => setExpanded(v => !v)}
         className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all hover:bg-white/5"
         style={{
@@ -807,7 +821,7 @@ export function ToolCallsCard({
       </button>
 
       {expanded && (
-        <div className="space-y-2.5 pt-1">
+        <div id={listId} className="space-y-2.5 pt-1">
           {toolCalls.map(tc => (
             <ToolCard key={tc.id} toolCall={tc} />
           ))}

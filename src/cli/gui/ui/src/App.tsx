@@ -13,6 +13,7 @@ import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { WifiOff } from 'lucide-react';
 import { bridge } from './services/bridge';
+import { handleDesktopClose } from './utils/windowLifecycle';
 import type {
   ChatMessage,
   PromptImage,
@@ -255,6 +256,28 @@ export default function App() {
   const setFileDirty = useCallback((dirty: boolean) => { fileDirty.current = dirty; }, []);
 
   useEffect(() => {
+    const requestClose = (event: Event) => {
+      event.preventDefault();
+      const ipc = (window as Window & { ipc?: { postMessage(message: string): void } }).ipc;
+      if (!ipc) return;
+      try {
+        handleDesktopClose({
+          hasUnsavedEdits: fileDirty.current,
+          confirmDiscard: () => window.confirm(isAr
+            ? 'هل تريد إغلاق النافذة وتجاهل تعديلات الملف غير المحفوظة؟'
+            : 'Close this window and discard your unsaved file edits?'),
+          flushDrafts: () => { window.dispatchEvent(new Event('alphacode:flush-drafts')); },
+          postMessage: message => ipc.postMessage(message),
+        });
+      } catch (error) {
+        console.error('Could not prepare the desktop window to close:', error);
+      }
+    };
+    window.addEventListener('alphacode:request-close', requestClose);
+    return () => window.removeEventListener('alphacode:request-close', requestClose);
+  }, [isAr]);
+
+  useEffect(() => {
     if (activeTab === 'terminal') setTerminalVisited(true);
     if (activeTab === 'explorer') setFilesVisited(true);
     if (activeTab === 'recon') setReconVisited(true);
@@ -264,6 +287,20 @@ export default function App() {
   const activeChat = chats.find(c => c.id === activeChatId) ?? chats[0] ?? null;
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
   const hasWorkspace = Boolean(activeWorkspacePath);
+  useEffect(() => {
+    const openFile = (event: Event) => {
+      const path = (event as CustomEvent<{ path?: unknown }>).detail?.path;
+      if (typeof path !== 'string' || !path.trim()) return;
+      if (!workingDir) {
+        setSessionActionError(isAr ? 'افتح مساحة عمل أولًا لعرض هذا الملف.' : 'Open a workspace to view this file.');
+        return;
+      }
+      setSelectedExplorerFile({ path, workingDir });
+      setActiveTab('explorer');
+    };
+    window.addEventListener('alphacode:open-workspace-file', openFile);
+    return () => window.removeEventListener('alphacode:open-workspace-file', openFile);
+  }, [workingDir, isAr, setActiveTab]);
   const streamingMsgIdRef = useRef<string | null>(null);
 
   const createChat = useCallback((live = true, id?: string, title?: string, dirPath?: string, saved?: boolean): Chat => ({
@@ -1059,6 +1096,9 @@ export default function App() {
       style={{ fontSize: `${fontSize}px` }}
     >
       <div className="contents" inert={Boolean(commandInput || toolsCatalogOpen || settingsOpen || commandPaletteOpen || quickOpen || rewindSessionId)}>
+      <a href="#workspace-content" className="ac-skip-link">
+        {isAr ? 'انتقل إلى مساحة العمل' : 'Skip to workspace'}
+      </a>
       <HeaderBar
         connectionStatus={connectionStatus}
         toolCount={capabilities.tools.length}
@@ -1189,6 +1229,7 @@ export default function App() {
               onClick={() => setSidebarOpen(false)}
             />
             <Sidebar
+              onClose={() => setSidebarOpen(false)}
               chats={chats}
               activeChatId={activeChatId}
               workingDir={workingDir}
@@ -1210,7 +1251,7 @@ export default function App() {
           </>
         )}
 
-        <main className="ac-workbench-main flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden relative">
+        <main id="workspace-content" tabIndex={-1} className="ac-workbench-main flex flex-col flex-1 min-w-0 min-h-0 overflow-hidden relative">
             <div hidden={activeTab !== 'chat'} className="ac-chat-workspace flex flex-col flex-1 min-h-0 overflow-hidden">
               {chatError?.id === activeChatId && (
                 <div className="ac-inline-error">

@@ -53,14 +53,48 @@ pub fn hide_console_if_standalone() {}
 /// local storage, and caching across app restarts.
 #[cfg(any(windows, target_os = "macos"))]
 fn get_webview_data_dir() -> PathBuf {
-    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local_app)
-            .join("AlphaCode")
-            .join("webview_data")
-    } else if let Ok(home) = std::env::var("USERPROFILE") {
-        PathBuf::from(home).join(".alphacode").join("webview_data")
-    } else {
-        std::env::temp_dir().join("alphacode-webview-data")
+    dirs::data_local_dir()
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("AlphaCode").join("webview_data"))
+        .unwrap_or_else(|| std::env::temp_dir().join("alphacode-webview-data"))
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn initial_window_size(screen_width: f64, screen_height: f64) -> (f64, f64) {
+    if !screen_width.is_finite()
+        || !screen_height.is_finite()
+        || screen_width <= 0.0
+        || screen_height <= 0.0
+    {
+        return (1320.0, 840.0);
+    }
+    (
+        (screen_width * 0.92).clamp(1.0, 1320.0),
+        (screen_height * 0.88).clamp(1.0, 840.0),
+    )
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn external_link_allowed(raw: &str) -> bool {
+    url::Url::parse(raw)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "mailto" | "tel"))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn open_desktop_link(raw: &str) {
+    if !external_link_allowed(raw) {
+        return;
+    }
+    let url = raw.to_owned();
+    if let Err(error) = std::thread::Builder::new()
+        .name("alphacode-open-link".to_string())
+        .spawn(move || {
+            if let Err(error) = open::that(url) {
+                crate::logging::warn(&format!("could not open desktop link: {error}"));
+            }
+        })
+    {
+        crate::logging::warn(&format!("could not start desktop link handler: {error}"));
     }
 }
 
@@ -70,6 +104,8 @@ pub enum UserEvent {
     Minimize,
     Maximize,
     Close,
+    ConfirmClose,
+    CancelClose,
     Drag,
 }
 
@@ -120,9 +156,7 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
             .or_else(|| event_loop.available_monitors().next());
         if let Some(m) = monitor {
             let screen_logical = m.size().to_logical::<f64>(m.scale_factor());
-            let max_w = (screen_logical.width * 0.92).max(980.0);
-            let max_h = (screen_logical.height * 0.88).max(640.0);
-            (1320.0_f64.min(max_w), 840.0_f64.min(max_h))
+            initial_window_size(screen_logical.width, screen_logical.height)
         } else {
             (1320.0, 840.0)
         }
@@ -132,7 +166,10 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
     let mut window_builder = WindowBuilder::new()
         .with_title("AlphaCode")
         .with_inner_size(LogicalSize::new(initial_width, initial_height))
-        .with_min_inner_size(LogicalSize::new(980.0, 600.0))
+        .with_min_inner_size(LogicalSize::new(
+            480.0_f64.min(initial_width),
+            360.0_f64.min(initial_height),
+        ))
         .with_resizable(true)
         .with_decorations(false)
         .with_window_icon(app_icon.clone())
@@ -183,13 +220,35 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
     }
 
     let webview_data = get_webview_data_dir();
-    let _ = std::fs::create_dir_all(&webview_data);
+    std::fs::create_dir_all(&webview_data).with_context(|| {
+        format!(
+            "Could not create the desktop browser profile at {}",
+            webview_data.display()
+        )
+    })?;
     let mut web_context = wry::WebContext::new(Some(webview_data));
 
     let proxy_clone = proxy.clone();
+    let app_origin = url::Url::parse(url)
+        .context("Invalid desktop workspace URL")?
+        .origin();
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(url)
         .with_background_color((12, 14, 20, 255))
+        .with_new_window_req_handler(|target| {
+            open_desktop_link(&target);
+            false
+        })
+        .with_navigation_handler(move |target| {
+            if target.starts_with("about:") || target.starts_with("blob:") {
+                return true;
+            }
+            if url::Url::parse(&target).is_ok_and(|url| url.origin() == app_origin) {
+                return true;
+            }
+            open_desktop_link(&target);
+            false
+        })
         .with_ipc_handler(move |req| {
             let body = req.body().trim();
             match body {
@@ -201,6 +260,12 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
                 }
                 "close" => {
                     let _ = proxy_clone.send_event(UserEvent::Close);
+                }
+                "close-confirmed" => {
+                    let _ = proxy_clone.send_event(UserEvent::ConfirmClose);
+                }
+                "close-cancelled" => {
+                    let _ = proxy_clone.send_event(UserEvent::CancelClose);
                 }
                 "drag" => {
                     let _ = proxy_clone.send_event(UserEvent::Drag);
@@ -216,6 +281,7 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
         })?;
 
     let mut webview = Some(webview);
+    let mut close_pending = false;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
@@ -270,6 +336,28 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
                 event: tao::event::WindowEvent::CloseRequested,
                 ..
             } => {
+                if close_pending {
+                    return;
+                }
+                close_pending = true;
+                // Let the mounted UI protect unsaved edits and flush drafts.
+                // Before React mounts, dispatch succeeds without a handler and
+                // the window can still close normally.
+                let result = webview.as_ref().map(|view| {
+                    view.evaluate_script(
+                        "try { if (window.dispatchEvent(new Event('alphacode:request-close', {cancelable:true}))) { window.ipc.postMessage('close-confirmed'); } } catch (error) { window.ipc.postMessage('close-cancelled'); console.error('Close request failed', error); }",
+                    )
+                });
+                if let Some(Err(error)) = result {
+                    crate::logging::warn(&format!("desktop close request failed: {error}"));
+                    drop(webview.take());
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::UserEvent(UserEvent::CancelClose) => {
+                close_pending = false;
+            }
+            Event::UserEvent(UserEvent::ConfirmClose) => {
                 // Wry closes the WebView2 controller on drop. Do it while the
                 // parent window and the native message loop are still alive.
                 drop(webview.take());
@@ -283,4 +371,40 @@ pub fn run_desktop_window(url: &str) -> Result<()> {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn run_desktop_window(_url: &str) -> Result<()> {
     anyhow::bail!("Native WebView desktop window is only supported on Windows and macOS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{external_link_allowed, initial_window_size};
+
+    #[test]
+    fn desktop_links_only_open_browser_mail_and_phone_destinations() {
+        for link in [
+            "https://example.com/docs",
+            "http://localhost:8080",
+            "mailto:help@example.com",
+            "tel:+123456789",
+        ] {
+            assert!(external_link_allowed(link));
+        }
+        for link in [
+            "javascript:alert(1)",
+            "file:///C:/secret.txt",
+            "data:text/html,test",
+            "relative/path",
+        ] {
+            assert!(!external_link_allowed(link));
+        }
+    }
+
+    #[test]
+    fn initial_window_fits_small_and_high_dpi_displays() {
+        for (width, height) in [(800.0, 600.0), (640.0, 480.0), (1920.0, 1080.0)] {
+            let (window_width, window_height) = initial_window_size(width, height);
+            assert!(window_width < width && window_height < height);
+            assert!(window_width <= 1320.0 && window_height <= 840.0);
+        }
+        assert_eq!(initial_window_size(f64::NAN, 600.0), (1320.0, 840.0));
+        assert_eq!(initial_window_size(0.0, 0.0), (1320.0, 840.0));
+    }
 }

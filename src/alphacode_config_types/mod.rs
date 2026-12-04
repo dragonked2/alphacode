@@ -1210,8 +1210,11 @@ fn default_decision_cache_ttl() -> u64 {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WebSearchEngine {
-    /// DuckDuckGo HTML search, no API key required.
+    /// Public Bing RSS search feed; no key or account required.
     #[default]
+    #[serde(rename = "bing_rss", alias = "bing-rss", alias = "rss")]
+    BingRss,
+    /// DuckDuckGo HTML search, no API key required.
     Duckduckgo,
     /// Bing search. Uses the Bing API when configured, otherwise Bing HTML search.
     Bing,
@@ -1224,6 +1227,7 @@ pub enum WebSearchEngine {
 impl WebSearchEngine {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::BingRss => "bing_rss",
             Self::Duckduckgo => "duckduckgo",
             Self::Bing => "bing",
             Self::Searxng => "searxng",
@@ -1232,6 +1236,7 @@ impl WebSearchEngine {
 
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "bing_rss" | "bing-rss" | "rss" => Some(Self::BingRss),
             "duckduckgo" | "ddg" => Some(Self::Duckduckgo),
             "bing" => Some(Self::Bing),
             "searxng" | "searx" => Some(Self::Searxng),
@@ -1265,8 +1270,8 @@ pub struct WebSearchConfig {
 impl Default for WebSearchConfig {
     fn default() -> Self {
         Self {
-            engine: WebSearchEngine::Duckduckgo,
-            fallback_engines: vec![WebSearchEngine::Bing],
+            engine: WebSearchEngine::BingRss,
+            fallback_engines: vec![WebSearchEngine::Bing, WebSearchEngine::Duckduckgo],
             bing_api_key: None,
             bing_api_key_env: "ALPHACODE_BING_API_KEY".to_string(),
             bing_market: "en-US".to_string(),

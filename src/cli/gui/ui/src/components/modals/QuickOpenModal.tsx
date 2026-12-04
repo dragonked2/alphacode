@@ -26,6 +26,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
   const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [loadError, setLoadError] = useState('');
   const [limited, setLimited] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -34,12 +35,13 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
     setSelectedIndex(0);
     setFiles([]);
     setLimited(false);
+    setLoadError('');
     if (!workingDir) {
       setLoadState('idle');
       return;
     }
     setLoadState('loading');
-    bridge.listWorkspaceEntries(workingDir).then(entries => {
+    bridge.listWorkspaceEntries(workingDir, attempt > 0).then(entries => {
       if (!current) return;
       setFiles(entries.files);
       setLimited(entries.limited);
@@ -50,12 +52,17 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       setLoadState('error');
     });
     return () => { current = false; };
-  }, [isOpen, workingDir]);
+  }, [isOpen, workingDir, attempt]);
 
   const filtered = useMemo(() => {
     if (!query.trim()) return files.slice(0, 50);
-    const q = query.toLowerCase().trim();
-    return files.filter(f => f.toLowerCase().includes(q)).slice(0, 50);
+    const q = query.toLowerCase().trim().replace(/\\/g, '/');
+    const matches: string[] = [];
+    for (const file of files) {
+      if (file.toLowerCase().replace(/\\/g, '/').includes(q)) matches.push(file);
+      if (matches.length === 50) break;
+    }
+    return matches;
   }, [files, query]);
 
   useEffect(() => {
@@ -100,6 +107,8 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
           <input
             type="text"
+            autoComplete="off"
+            spellCheck={false}
             role="combobox"
             aria-expanded="true"
             aria-controls={resultsId}
@@ -152,6 +161,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                   role="option"
                   aria-selected={isSelected}
                   tabIndex={-1}
+                  onMouseDown={event => event.preventDefault()}
                   onClick={() => {
                     onClose();
                     onOpenFile(filePath);
@@ -161,7 +171,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                     'flex w-full text-start items-center justify-between px-3 py-2 rounded-xl text-xs font-mono cursor-pointer transition-all',
                     isSelected
                       ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[rgba(241,200,106,0.3)] shadow-sm'
-                      : 'text-[var(--ac-text-muted)] hover:bg-white/5 hover:text-[var(--ac-text)] border border-transparent'
+                      : 'text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] border border-transparent'
                   )}
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -189,6 +199,11 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
         </div>
 
         {/* Modal Footer Key Hints */}
+        {loadState === 'error' && (
+          <button type="button" onClick={() => setAttempt(value => value + 1)} className="self-center rounded-lg px-3 py-2 mb-2 text-xs text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]">
+            {isAr ? 'إعادة تحميل الملفات' : 'Retry loading files'}
+          </button>
+        )}
         <div className="px-4 py-2 border-t border-[var(--ac-border)] bg-[var(--ac-bg-code)] flex flex-wrap shrink-0 gap-2 items-center justify-between text-[11px] text-[var(--ac-text-dim)] select-none">
           <div className="flex items-center gap-4">
             <span className="flex items-center gap-1">
@@ -216,13 +231,13 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 function getFileIcon(filename: string) {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.ts') || lower.endsWith('.tsx')) {
-    return <FileCode size={14} className="text-sky-400 shrink-0" />;
+    return <FileCode size={14} className="text-[var(--ac-info)] shrink-0" />;
   }
   if (lower.endsWith('.rs')) {
     return <FileCode size={14} className="text-orange-400 shrink-0" />;
   }
   if (lower.endsWith('.json')) {
-    return <FileJson size={14} className="text-amber-400 shrink-0" />;
+    return <FileJson size={14} className="text-[var(--ac-warning)] shrink-0" />;
   }
   if (lower.endsWith('.md')) {
     return <FileText size={14} className="text-teal-400 shrink-0" />;

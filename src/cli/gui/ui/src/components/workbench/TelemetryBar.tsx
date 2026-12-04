@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useId } from 'react';
 import {
   Layers,
   DollarSign,
@@ -40,6 +40,31 @@ export function TelemetryBar({
   const [isCompacting, setIsCompacting] = useState(false);
   const [compactedSuccess, setCompactedSuccess] = useState(false);
   const [showCostDetails, setShowCostDetails] = useState(false);
+  const costDetails = useRef<HTMLDivElement>(null);
+  const costToggle = useRef<HTMLButtonElement>(null);
+  const costDetailsId = useId();
+
+  useEffect(() => {
+    if (!showCostDetails) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !costDetails.current?.contains(event.target)) {
+        setShowCostDetails(false);
+      }
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      event.preventDefault();
+      setShowCostDetails(false);
+      costToggle.current?.focus({ preventScroll: true });
+    };
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [showCostDetails]);
 
   // Dynamic live subscriptions directly from AlphaCode Bridge
   const [liveMetrics, setLiveMetrics] = useState<TokenMetrics>(bridge.getTokenMetrics());
@@ -207,8 +232,8 @@ export function TelemetryBar({
         )}
 
         {/* Real Session Cost & Token Usage from backend ledger */}
-        <div className="relative">
-          <button type="button" aria-expanded={showCostDetails} onClick={() => setShowCostDetails(!showCostDetails)}
+        <div className="relative" ref={costDetails}>
+          <button ref={costToggle} type="button" aria-expanded={showCostDetails} aria-controls={showCostDetails ? costDetailsId : undefined} onClick={() => setShowCostDetails(!showCostDetails)}
             className="flex items-center gap-1.5 hover:text-[var(--ac-text)] cursor-pointer transition-colors">
           <DollarSign className="w-3.5 h-3.5 text-[var(--ac-success)]" />
           <span>{isAr ? 'التكلفة:' : 'Cost:'}</span>
@@ -218,7 +243,7 @@ export function TelemetryBar({
           </button>
 
           {showCostDetails && (
-            <div className="absolute bottom-full mb-2 end-0 w-60 p-2.5 rounded-xl bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] shadow-2xl text-[11px] space-y-1.5 z-50">
+            <div id={costDetailsId} className="absolute bottom-full mb-2 end-0 w-60 max-w-[calc(100vw-2rem)] p-2.5 rounded-xl bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] shadow-2xl text-[11px] space-y-1.5 z-50">
               <div className="font-sans font-bold text-[var(--ac-text)] border-b border-[var(--ac-border-subtle)] pb-1">
                 {isAr ? 'تفاصيل الاستهلاك الحقيقية' : 'Session Token & Cost Ledger'}
               </div>
@@ -253,7 +278,7 @@ export function TelemetryBar({
         {/* Lifetime requests indicator when > 0 */}
         {liveMetrics.lifetimeRequests > 0 && (
           <div className="flex items-center gap-1.5" title="Lifetime requests">
-            <Clock className="w-3.5 h-3.5 text-sky-400" />
+            <Clock className="w-3.5 h-3.5 text-[var(--ac-info)]" />
             <span>{liveMetrics.lifetimeRequests} req</span>
           </div>
         )}

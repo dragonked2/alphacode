@@ -48,8 +48,8 @@ interface SwarmVisualizerProps {
   connected?: boolean;
   agents?: SwarmAgent[];
   messages?: SwarmBoardMessage[];
-  onPostMessage?: (text: string) => void;
-  onLaunchSwarm?: (task: string) => void;
+  onPostMessage?: (text: string) => boolean | void;
+  onLaunchSwarm?: (task: string) => boolean | void;
 }
 
 const AVATAR_GRADIENTS = [
@@ -121,7 +121,7 @@ function renderBoardText(text: string) {
           return (
             <span
               key={i}
-              className="inline-block px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 font-bold font-mono text-[10px] uppercase mx-0.5 border border-emerald-500/30"
+              className="inline-block px-1.5 py-0.2 rounded bg-emerald-500/20 text-[var(--ac-success)] font-bold font-mono text-[10px] uppercase mx-0.5 border border-emerald-500/30"
             >
               {p.text}
             </span>
@@ -149,6 +149,7 @@ export function SwarmVisualizer({
   const [activeFilterAgent, setActiveFilterAgent] = useState<string | null>(null);
   const [boardInput, setBoardInput] = useState('');
   const [swarmTaskInput, setSwarmTaskInput] = useState('');
+  const [submissionError, setSubmissionError] = useState('');
 
   const agents: SwarmAgent[] = useMemo(() => {
     if (propAgents && propAgents.length > 0) return propAgents;
@@ -178,15 +179,23 @@ export function SwarmVisualizer({
 
   const handleSend = () => {
     const trimmed = boardInput.trim();
-    if (!trimmed) return;
-    onPostMessage?.(trimmed);
+    if (!trimmed || !connected || !onPostMessage) return;
+    setSubmissionError('');
+    if (onPostMessage(trimmed) === false) {
+      setSubmissionError(isAr ? 'لم تُرسل الرسالة. احتفظنا بالنص لتتمكن من المحاولة مجددًا.' : 'Message not sent. Your text is kept so you can retry.');
+      return;
+    }
     setBoardInput('');
   };
 
   const handleStartSwarm = () => {
     const trimmed = swarmTaskInput.trim();
     if (!trimmed || !connected || !onLaunchSwarm) return;
-    onLaunchSwarm(trimmed);
+    setSubmissionError('');
+    if (onLaunchSwarm(trimmed) === false) {
+      setSubmissionError(isAr ? 'تعذر بدء السرب. احتفظنا بالمهمة لتتمكن من المحاولة مجددًا.' : 'Could not start the swarm. Your task is kept so you can retry.');
+      return;
+    }
     setSwarmTaskInput('');
   };
 
@@ -194,22 +203,22 @@ export function SwarmVisualizer({
     switch (state) {
       case 'working':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shadow-sm">
-            <Loader2 className="w-3 h-3 text-emerald-400 animate-spin" />
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/15 text-[var(--ac-success)] border border-emerald-500/30 shadow-sm">
+            <Loader2 className="w-3 h-3 text-[var(--ac-success)] animate-spin" />
             {isAr ? 'يعمل' : 'Working'}
           </span>
         );
       case 'waiting':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/30">
-            <Clock className="w-3 h-3 text-amber-400" />
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/15 text-[var(--ac-warning)] border border-amber-500/30">
+            <Clock className="w-3 h-3 text-[var(--ac-warning)]" />
             {isAr ? 'في الانتظار' : 'Waiting'}
           </span>
         );
       case 'done':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30">
-            <CheckCircle2 className="w-3 h-3 text-sky-400" />
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-500/15 text-[var(--ac-info)] border border-sky-500/30">
+            <CheckCircle2 className="w-3 h-3 text-[var(--ac-info)]" />
             {isAr ? 'مكتمل' : 'Done'}
           </span>
         );
@@ -244,6 +253,7 @@ export function SwarmVisualizer({
       dir={dir}
     >
       {/* Top Banner */}
+      {submissionError && <p role="alert" className="ac-inline-error shrink-0">{submissionError}</p>}
       <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-[var(--ac-bg-surface)] border-b border-[var(--ac-border)] shrink-0">
         <div className="flex items-center gap-3">
           <div className="p-2 rounded-xl bg-gradient-to-br from-[#F1C86A]/20 to-[#393124] border border-[#F1C86A]/30 text-[#F1C86A]">
@@ -256,7 +266,7 @@ export function SwarmVisualizer({
                 className={cn(
                   'text-[10px] font-mono font-semibold uppercase px-2 py-0.5 rounded border',
                   running
-                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                    ? 'bg-emerald-500/10 text-[var(--ac-success)] border-emerald-500/20'
                     : 'bg-[var(--ac-control)] text-[var(--ac-text-muted)] border-[var(--ac-border)]',
                 )}
               >
@@ -281,7 +291,7 @@ export function SwarmVisualizer({
             <span>{isAr ? 'النشطون:' : 'Active:'} {agents.filter(a => a.state === 'working').length}</span>
           </span>
           <span className="px-2.5 py-1 rounded-lg bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] text-[var(--ac-text)] flex items-center gap-1.5">
-            <MessageSquare className="w-3.5 h-3.5 text-sky-400" />
+            <MessageSquare className="w-3.5 h-3.5 text-[var(--ac-info)]" />
             <span>{messages.length} {isAr ? 'رسائل' : 'msgs'}</span>
           </span>
         </div>
@@ -313,7 +323,7 @@ export function SwarmVisualizer({
               onChange={e => setSwarmTaskInput(e.target.value)}
               onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleStartSwarm()}
               placeholder={isAr ? 'مثال: راجع الاختبارات الفاشلة في الوحدات…' : 'e.g. Review failing tests across modules…'}
-              className="flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-xl px-3.5 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
+              className="min-w-0 flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-xl px-3.5 py-2 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-[var(--ac-gold)]"
             />
             <button
               onClick={handleStartSwarm}
@@ -400,7 +410,7 @@ export function SwarmVisualizer({
                           {agent.model || 'session'}
                         </span>
                         {agent.tasksCompleted !== undefined && agent.totalTasks !== undefined && (
-                          <span className="text-emerald-400 font-semibold">
+                          <span className="text-[var(--ac-success)] font-semibold">
                             {agent.tasksCompleted}/{agent.totalTasks}
                           </span>
                         )}
@@ -428,7 +438,7 @@ export function SwarmVisualizer({
               )}
               {todos.length > 0 && (
                 <div className="p-3 rounded-xl bg-[var(--ac-bg-code)] border border-[var(--ac-border-subtle)] space-y-1.5">
-                  <div className="flex items-center justify-between text-xs font-bold text-emerald-300">
+                  <div className="flex items-center justify-between text-xs font-bold text-[var(--ac-success)]">
                     <span className="flex items-center gap-1.5">
                       <ListChecks className="w-3.5 h-3.5" />
                       {isAr ? 'المهام' : 'Workflow Todos'}
@@ -441,9 +451,9 @@ export function SwarmVisualizer({
                     {todos.map(t => (
                       <div key={t.id} className="flex items-center gap-2 text-[11px]">
                         {t.done ? (
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ac-success)] shrink-0" />
                         ) : (
-                          <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <AlertCircle className="w-3.5 h-3.5 text-[var(--ac-warning)] shrink-0" />
                         )}
                         <span className={cn(t.done ? 'line-through text-[var(--ac-text-dim)]' : 'text-[var(--ac-text)]')}>
                           {t.title}
@@ -502,7 +512,7 @@ export function SwarmVisualizer({
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center justify-between gap-2 mb-1">
                           <div className="flex items-center gap-2">
-                            <span className="font-bold text-white font-mono text-xs">@{msg.agent}</span>
+                            <span className="font-bold text-[var(--ac-text)] font-mono text-xs">@{msg.agent}</span>
                             <span className="text-[10px] text-[var(--ac-text-dim)]">
                               {author?.role || 'Agent'}
                             </span>
@@ -531,17 +541,17 @@ export function SwarmVisualizer({
                 aria-label={isAr ? 'رسالة إلى السرب' : 'Message to the swarm'}
                 value={boardInput}
                 onChange={e => setBoardInput(e.target.value)}
-                onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && handleSend()}
+                onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleSend()}
                 placeholder={
                   isAr
                     ? "أرسل توجيهاً أو أمراً للجلسة/السرب (مثال: '/swarm status' أو '@agent ...')"
                     : 'Send a message to the selected chat'
                 }
-                className="flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#F1C86A]"
+                className="min-w-0 flex-1 bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] rounded-lg px-3 py-1.5 text-xs text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] focus:outline-none focus:border-[var(--ac-gold)]"
               />
               <button
                 onClick={handleSend}
-                disabled={!boardInput.trim()}
+                disabled={!connected || !onPostMessage || !boardInput.trim()}
                 className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#F1C86A] hover:bg-[#FFD34D] text-[#211909] shadow-md shadow-[#F1C86A]/20 active:scale-95 transition-all disabled:opacity-40 cursor-pointer"
               >
                 <Send className="w-3.5 h-3.5" />

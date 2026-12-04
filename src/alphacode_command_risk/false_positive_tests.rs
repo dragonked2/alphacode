@@ -31,6 +31,19 @@ fn level_of(command: &str) -> RiskLevel {
     assess(command, &ctx()).level
 }
 
+#[test]
+fn redirects_do_not_turn_script_arguments_into_destructive_targets() {
+    for command in [
+        "python ~/verify_shares.py 2>/dev/null",
+        "custom-inspector ~ 2>/dev/null",
+    ] {
+        assert_ne!(level_of(command), RiskLevel::Catastrophic, "{command}");
+    }
+    for command in ["python script.py > ~/.ssh/id_rsa", "rm -rf ~ 2>/dev/null"] {
+        assert_eq!(level_of(command), RiskLevel::Catastrophic, "{command}");
+    }
+}
+
 /// A shell name inside a quoted argument is data, not code.
 ///
 /// These are the commands that were denied. Six of seven commands in the

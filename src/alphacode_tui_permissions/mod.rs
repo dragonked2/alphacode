@@ -1,5 +1,4 @@
 use crate::alphacode_base::safety::{self, PermissionRequest, Urgency};
-use crate::alphacode_core::util::truncate_str;
 use crate::alphacode_tui_style::rgb;
 use anyhow::Result;
 use chrono::Utc;
@@ -513,6 +512,7 @@ impl PermissionsApp {
             anyhow::bail!("permissions viewer requires an interactive terminal");
         }
 
+        let _restore_terminal = crate::alphacode_tui_style::TerminalRestoreGuard;
         let mut terminal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ratatui::init))
             .map_err(|payload| {
                 let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -526,7 +526,11 @@ impl PermissionsApp {
             })?;
 
         let result = loop {
-            terminal.draw(|frame| self.render(frame))?;
+            terminal.draw(|frame| {
+                self.render(frame);
+                crate::alphacode_tui_style::adapt_buffer_for_theme(frame.buffer_mut());
+                crate::alphacode_tui_style::palette::adapt_buffer_for_palette(frame.buffer_mut());
+            })?;
 
             if event::poll(Duration::from_millis(100))?
                 && let Event::Key(key) = event::read()?
@@ -554,12 +558,23 @@ impl PermissionsApp {
                             self.deny_input = None;
                         }
                         KeyCode::Backspace => {
-                            text.pop();
-                        }
-                        KeyCode::Char(c) => {
-                            if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
-                                break Ok(());
+                            if let Some((index, _)) =
+                                unicode_segmentation::UnicodeSegmentation::grapheme_indices(
+                                    text.as_str(),
+                                    true,
+                                )
+                                .next_back()
+                            {
+                                text.truncate(index);
                             }
+                        }
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break Ok(());
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT) =>
+                        {
                             text.push(c);
                         }
                         _ => {}
@@ -585,7 +600,6 @@ impl PermissionsApp {
             }
         };
 
-        crate::alphacode_tui_style::restore_terminal_quietly();
         result
     }
 }
@@ -823,13 +837,24 @@ fn format_age(duration: chrono::Duration) -> String {
 }
 
 fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else if max_len > 3 {
-        format!("{}…", truncate_str(s, max_len - 1))
-    } else {
-        truncate_str(s, max_len).to_string()
+    if max_len == 0 {
+        return String::new();
     }
+    if s.width() <= max_len {
+        return s.to_string();
+    }
+    let mut output = String::new();
+    let mut width = 0;
+    for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(s, true) {
+        let next = grapheme.width();
+        if width + next > max_len - 1 {
+            break;
+        }
+        output.push_str(grapheme);
+        width += next;
+    }
+    output.push('…');
+    output
 }
 
 pub fn run_permissions() -> Result<()> {
@@ -865,4 +890,20 @@ pub fn run_permissions() -> Result<()> {
 
     let app = PermissionsApp::new(requests);
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn permission_descriptions_clip_by_cells_without_splitting_graphemes() {
+        assert_eq!(truncate("👩🏽‍💻abcdef", 3), "👩🏽‍💻…");
+        assert_eq!(truncate("e\u{301}abcdef", 2), "e\u{301}…");
+        for width in 0..20 {
+            let clipped = truncate("日本語 👩🏽‍💻 العربية", width);
+            assert!(clipped.width() <= width);
+        }
+    }
 }

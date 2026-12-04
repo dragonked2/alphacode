@@ -955,6 +955,25 @@ fn streaming_liveness_label_suppresses_quiet_stream_warning_after_message_end() 
 }
 
 #[test]
+fn streaming_status_spans_fit_tiny_terminal_widths() {
+    for spinner in ["⠋", "🧠"] {
+        for width in 0..=4 {
+            let spans = streaming_status_spans(
+                spinner,
+                vec![StatusSegment::new(1, "finalizing", muted_text_color())],
+                Some("+1 queued".to_string()),
+                width,
+            );
+            let rendered = Line::from(spans);
+            assert!(rendered.width() <= width);
+            if width > 0 {
+                assert!(!rendered.spans.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn streaming_status_spans_keep_spinner_while_finalizing() {
     let spans = streaming_status_spans(
         "⠋",

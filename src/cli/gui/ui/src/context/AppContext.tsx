@@ -76,7 +76,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     viewport.addEventListener('change', sync);
     return () => viewport.removeEventListener('change', sync);
   }, []);
-  const [workflowOpen, setWorkflowOpen] = useState(false);
+  const [workflowOpen, setWorkflowOpenState] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('providers');
@@ -110,15 +110,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setThemeState(prev => {
-      const next: Theme = prev === 'dark' ? 'light' : 'dark';
-      bridge.saveGuiState({ theme: next }).catch(() => {});
-      return next;
-    });
+    setTheme(theme === 'dark' ? 'light' : 'dark');
+  }, [theme, setTheme]);
+
+  const setWorkflowOpen = useCallback((open: boolean) => {
+    if (open && window.matchMedia('(max-width: 920px)').matches) setCompactSidebarOpen(false);
+    setWorkflowOpenState(open);
   }, []);
 
   const setSidebarOpen = useCallback((v: boolean) => {
     if (window.matchMedia('(max-width: 740px)').matches) {
+      if (v) setWorkflowOpenState(false);
       setCompactSidebarOpen(v);
       return;
     }
@@ -132,6 +134,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setFontSize = useCallback((n: number) => {
+    if (!Number.isFinite(n)) return;
     const clamped = Math.max(10, Math.min(24, n));
     setFontSizeState(clamped);
     try {

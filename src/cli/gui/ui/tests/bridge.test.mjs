@@ -13,6 +13,69 @@ async function loadBridge(testName) {
   return (await import(url + '#' + testName)).bridge;
 }
 
+test('file mention search matches Windows separators and caps results in source order', async () => {
+  const bridge = await loadBridge('file-search');
+  bridge.listWorkspaceEntries = async () => ({ files: ['src/One.rs', 'src\\Two.rs', 'other.rs'], folders: [], limited: false });
+  assert.deepEqual(await bridge.fetchFiles('SRC\\', '/workspace'), ['src/One.rs', 'src\\Two.rs']);
+  const files = Array.from({ length: 105 }, (_, index) => `src/${index}.rs`);
+  Object.defineProperty(files, 100, { get() { throw new Error('scanned beyond the result limit'); } });
+  bridge.listWorkspaceEntries = async () => ({ files, folders: [], limited: false });
+  const matches = await bridge.fetchFiles('src/', '/workspace');
+  assert.equal(matches.length, 100);
+  assert.equal(matches[0], 'src/0.rs');
+  assert.equal(matches[99], 'src/99.rs');
+});
+
+test('abandoned media previews skip request or decoding as appropriate', async () => {
+  const bridge = await loadBridge('cancelled-preview');
+  const alreadyCancelled = new AbortController();
+  alreadyCancelled.abort();
+  let requests = 0;
+  bridge.request = async () => { requests++; throw new Error('should not request'); };
+  await assert.rejects(bridge.previewMedia('image.png', '/workspace', alreadyCancelled.signal), { name: 'AbortError' });
+  assert.equal(requests, 0);
+
+  const cancelledDuringRequest = new AbortController();
+  bridge.request = async () => {
+    cancelledDuringRequest.abort();
+    return { mime: 'image/png', data: 'invalid base64: must not decode' };
+  };
+  await assert.rejects(bridge.previewMedia('image.png', '/workspace', cancelledDuringRequest.signal), { name: 'AbortError' });
+});
+
+test('active media previews preserve bytes and MIME type', async () => {
+  const bridge = await loadBridge('preview-bytes');
+  bridge.request = async () => ({ mime: 'image/png', data: 'AAH/' });
+  const blob = await bridge.previewMedia('image.png', '/workspace');
+  assert.equal(blob.type, 'image/png');
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), new Uint8Array([0, 1, 255]));
+});
+
+test('a failed view subscriber does not interrupt later status or stream updates', async t => {
+  const bridge = await loadBridge('subscriber-isolation');
+  t.after(() => bridge.stopPolling());
+  const errors = [];
+  t.mock.method(console, 'error', (...args) => errors.push(args));
+  const statuses = [];
+  bridge.onStatus(() => { throw new Error('view failed'); });
+  bridge.onStatus(status => statuses.push(status));
+  bridge.setStatus('connected');
+  bridge.setStatus('connected');
+  bridge.setStatus('disconnected');
+  assert.deepEqual(statuses, ['connected', 'disconnected']);
+
+  const messages = [];
+  bridge.onMessage(() => { throw new Error('message view failed'); });
+  bridge.onMessage(message => messages.push(message));
+  bridge.activeAssistantMsgId = 'turn-1';
+  bridge.isBusy = true;
+  bridge.failStreamingTurn('Connection interrupted');
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].isStreaming, false);
+  assert.equal(bridge.isBusy, false);
+  assert.equal(errors.length, 3);
+});
+
 test('reconnect backs off, caps delays, and cancels on explicit disconnect', async t => {
   const bridge = await loadBridge('reconnect-backoff');
   const delays = [];

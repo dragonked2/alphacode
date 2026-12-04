@@ -17,12 +17,16 @@ export function useDialogA11y(onClose: () => void) {
     const previous = document.activeElement as HTMLElement | null;
     const focusable = () =>
       Array.from(node.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        el => el.tabIndex >= 0 && el.offsetParent !== null,
+        el => el.tabIndex >= 0 && !el.matches(':disabled')
+          && !el.closest('[inert], [hidden], [aria-hidden="true"]')
+          && el.getClientRects().length > 0
+          && getComputedStyle(el).visibility !== 'hidden',
       );
     if (!node.contains(document.activeElement)) {
       (focusable()[0] ?? node).focus();
     }
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -33,6 +37,7 @@ export function useDialogA11y(onClose: () => void) {
       const items = focusable();
       if (items.length === 0) {
         e.preventDefault();
+        node.focus();
         return;
       }
       const idx = items.indexOf(document.activeElement as HTMLElement);
@@ -45,7 +50,7 @@ export function useDialogA11y(onClose: () => void) {
     node.addEventListener('keydown', onKeyDown);
     return () => {
       node.removeEventListener('keydown', onKeyDown);
-      previous?.focus?.();
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
     };
   }, [node]);
 

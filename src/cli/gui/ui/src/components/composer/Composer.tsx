@@ -4,6 +4,8 @@ import {
   useCallback,
   useMemo,
   useEffect,
+  useLayoutEffect,
+  useId,
   KeyboardEvent,
 } from 'react';
 import {
@@ -22,9 +24,11 @@ import {
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
 import { cn, isRTLText } from '../../utils/helpers';
-import { SlashCommandsMenu, type SlashCommand } from '../workbench/SlashCommandsMenu';
+import { SlashCommandsMenu, type SlashCommand, type CommandSuggestionSelection } from '../workbench/SlashCommandsMenu';
 import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge';
 import { loadDrafts, saveDrafts, sessionDraftStorage, setDraft } from '../../utils/draftStore';
+import { insertFileMention } from '../../utils/composerText';
+import { buildModelChoices } from '../../utils/modelChoices';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
@@ -96,16 +100,36 @@ export function Composer({
   );
   const text = drafts[draftKey] || '';
   const setText = useCallback((value: string) => {
-    setDrafts(previous => {
-      const next = setDraft(previous, draftKey, value);
-      if (next !== previous) saveDrafts(sessionDraftStorage(), next);
-      return next;
-    });
+    setDrafts(previous => setDraft(previous, draftKey, value));
   }, [draftKey]);
+  // Keep storage serialization out of the input event and React updater.
+  // Flush on lifecycle boundaries so debouncing never loses a pending draft.
+  const latestDrafts = useRef(drafts);
+  latestDrafts.current = drafts;
+  useEffect(() => {
+    const timer = window.setTimeout(() => saveDrafts(sessionDraftStorage(), drafts), 250);
+    return () => window.clearTimeout(timer);
+  }, [drafts]);
+  useEffect(() => {
+    const flush = () => saveDrafts(sessionDraftStorage(), latestDrafts.current);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('alphacode:flush-drafts', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('alphacode:flush-drafts', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+      flush();
+    };
+  }, []);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
   const { model } = modelInfo;
   const effort = EFFORTS.find(value => value.toLowerCase() === modelInfo.effort.toLowerCase()) ?? 'Auto';
   const [modelPending, setModelPending] = useState(false);
+  const modelUpdatePending = useRef(false);
   const [composerError, setComposerError] = useState('');
   const modelControlsDisabled = modelPending || isStreaming || isLoadingChat || connection !== 'connected';
   const [modelOpen, setModelOpen] = useState(false);
@@ -117,6 +141,11 @@ export function Composer({
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [matchingFiles, setMatchingFiles] = useState<string[]>([]);
   const [selectedFileIdx, setSelectedFileIdx] = useState(0);
+  const [fileLoadState, setFileLoadState] = useState<'loading' | 'ready' | 'error'>('ready');
+  const [commandSelection, setCommandSelection] = useState<CommandSuggestionSelection | null>(null);
+  const fileListId = useId();
+  const fileListRef = useRef<HTMLDivElement>(null);
+  const [cursorPosition, setCursorPosition] = useState(0);
 
   // Prompt History state
   const [promptHistory, setPromptHistory] = useState<string[]>([]);
@@ -129,8 +158,18 @@ export function Composer({
   const attachmentInput = useRef<HTMLInputElement>(null);
   const [attachmentsByDraft, setAttachmentsByDraft] = useState<Record<string, DraftAttachment[]>>({});
   const [readingDrafts, setReadingDrafts] = useState<ReadonlySet<string>>(() => new Set());
+  const attachmentReads = useRef(new Set<string>());
   const activeDraftKey = useRef(draftKey);
   activeDraftKey.current = draftKey;
+  const pendingCaret = useRef<{ key: string; position: number } | null>(null);
+  useLayoutEffect(() => {
+    const pending = pendingCaret.current;
+    pendingCaret.current = null;
+    if (!pending || pending.key !== draftKey) return;
+    const input = textareaRef.current;
+    input?.focus({ preventScroll: true });
+    input?.setSelectionRange(pending.position, pending.position);
+  }, [text, draftKey]);
   const attachments = attachmentsByDraft[draftKey] ?? EMPTY_ATTACHMENTS;
   const readingFiles = readingDrafts.has(draftKey);
   const setAttachments = useCallback((update: (previous: DraftAttachment[]) => DraftAttachment[]) => {
@@ -240,13 +279,7 @@ ${detail.prompt}` : detail.prompt;
     return () => window.removeEventListener('pointerdown', dismiss);
   }, [modelOpen]);
 
-  const modelList = useMemo(() => (modelInfo.modelOptions && modelInfo.modelOptions.length > 0)
-    ? modelInfo.modelOptions.map(opt => ({
-        id: opt.id,
-        label: opt.name || opt.id,
-        provider: opt.provider || '',
-      }))
-    : (modelInfo.models || []).map(m => ({ id: m, label: m, provider: '' })), [modelInfo]);
+  const modelList = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
 
   const textDir = isRTLText(text) ? 'rtl' : 'ltr';
 
@@ -271,6 +304,7 @@ ${detail.prompt}` : detail.prompt;
       const q = atMatch[1];
       let current = true;
       setMatchingFiles([]);
+      setFileLoadState('loading');
       setFileMenuOpen(true);
       setSelectedFileIdx(0);
 
@@ -280,10 +314,14 @@ ${detail.prompt}` : detail.prompt;
         .then((files: string[]) => {
           if (current && Array.isArray(files)) {
             setMatchingFiles(files.slice(0, 15));
+            setFileLoadState('ready');
           }
         })
         .catch(() => {
-          if (current) setMatchingFiles([]);
+          if (current) {
+            setMatchingFiles([]);
+            setFileLoadState('error');
+          }
         });
       }, 120);
       return () => { current = false; window.clearTimeout(timer); };
@@ -291,7 +329,11 @@ ${detail.prompt}` : detail.prompt;
       setFileMenuOpen(false);
       setMatchingFiles([]);
     }
-  }, [text, activeWorkspacePath]);
+  }, [text, activeWorkspacePath, cursorPosition]);
+
+  useEffect(() => {
+    fileListRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
+  }, [selectedFileIdx, matchingFiles]);
 
   const handleSelectSlashCommand = useCallback((cmd: SlashCommand) => {
     if (cmd.command.toLowerCase() === '/model') {
@@ -309,22 +351,12 @@ ${detail.prompt}` : detail.prompt;
   const handleSelectFile = useCallback((filePath: string) => {
     const ta = textareaRef.current;
     const cursorPos = ta ? ta.selectionStart : text.length;
-    const beforeCursor = text.slice(0, cursorPos);
-    const afterCursor = text.slice(cursorPos);
-
-    // Replace the trailing @... before cursor with @filePath
-    const replacedBefore = beforeCursor.replace(/@([^\s]*)$/, `@${filePath} `);
-    setText(replacedBefore + afterCursor);
+    const replacement = insertFileMention(text, cursorPos, filePath);
     setFileMenuOpen(false);
-
-    setTimeout(() => {
-      if (textareaRef.current) {
-        const nextPos = replacedBefore.length;
-        textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(nextPos, nextPos);
-      }
-    }, 20);
-  }, [text, setText]);
+    if (!replacement) return;
+    pendingCaret.current = { key: draftKey, position: replacement.caret };
+    setText(replacement.text);
+  }, [text, setText, draftKey]);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -349,6 +381,8 @@ ${detail.prompt}` : detail.prompt;
   }, [onOpenWorkspace, openSettingsSection]);
 
   const updateModelSettings = useCallback(async (update: () => Promise<unknown>) => {
+    if (modelUpdatePending.current) return;
+    modelUpdatePending.current = true;
     setModelPending(true);
     setComposerError('');
     try {
@@ -356,12 +390,13 @@ ${detail.prompt}` : detail.prompt;
     } catch (error) {
       setComposerError(String(error));
     } finally {
+      modelUpdatePending.current = false;
       setModelPending(false);
     }
   }, []);
 
   const addAttachments = async (files: File[]) => {
-    if (!files.length || readingFiles) return;
+    if (!files.length || attachmentReads.current.has(draftKey)) return;
     const imageBytes = attachments.reduce((bytes, file) => bytes + ('image' in file ? file.bytes : 0), 0);
     const chosenImageBytes = files.reduce((bytes, file) => bytes + (IMAGE_FILE_TYPES.includes(file.type) ? file.size : 0), 0);
     if (files.length + attachments.length > ATTACHMENT_LIMIT || imageBytes + chosenImageBytes > IMAGE_BYTE_LIMIT) {
@@ -371,6 +406,7 @@ ${detail.prompt}` : detail.prompt;
       return;
     }
 
+    attachmentReads.current.add(draftKey);
     setReadingDrafts(previous => new Set(previous).add(draftKey));
     setComposerError('');
     try {
@@ -396,6 +432,7 @@ ${detail.prompt}` : detail.prompt;
           : 'Could not read the attachment. Choose a small UTF-8 text file or a supported image.') + detail);
       }
     } finally {
+      attachmentReads.current.delete(draftKey);
       setReadingDrafts(previous => {
         const next = new Set(previous);
         next.delete(draftKey);
@@ -438,7 +475,7 @@ ${detail.prompt}` : detail.prompt;
         modelList.find(m => m.label.toLowerCase() === q) ??
         modelList.find(m => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q));
       const nextModel = resolved ? resolved.id : requested;
-      void updateModelSettings(() => bridge.switchModel(nextModel));
+      void updateModelSettings(() => bridge.switchModel(nextModel, undefined, resolved?.route));
       return;
     }
 
@@ -453,6 +490,11 @@ ${detail.prompt}` : detail.prompt;
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+      if (fileMenuOpen && e.key === 'Escape') {
+        e.preventDefault();
+        setFileMenuOpen(false);
+        return;
+      }
       // 1. If File Autocomplete is open
       if (fileMenuOpen && matchingFiles.length > 0) {
         if (e.key === 'ArrowDown') {
@@ -542,11 +584,11 @@ ${detail.prompt}` : detail.prompt;
           ? (isAr ? 'اختر نموذجًا' : 'Choose a model')
           : (isAr ? 'اتصل بمزود في الإعدادات' : 'Connect a provider in Settings');
 
-  const filteredModels = modelList.filter(m =>
-    m.label.toLowerCase().includes(modelSearch.toLowerCase()) ||
-    m.id.toLowerCase().includes(modelSearch.toLowerCase()) ||
-    (m.provider || '').toLowerCase().includes(modelSearch.toLowerCase())
-  );
+  const filteredModels = useMemo(() => {
+    const query = modelSearch.trim().toLowerCase();
+    return modelList.filter(m => m.label.toLowerCase().includes(query)
+      || m.id.toLowerCase().includes(query) || m.provider.toLowerCase().includes(query));
+  }, [modelList, modelSearch]);
 
   const effortLabels: Record<Effort, string> = {
     Auto: t('effortAuto'),
@@ -576,12 +618,13 @@ ${detail.prompt}` : detail.prompt;
             query={text}
             onSelect={handleSelectSlashCommand}
             onClose={() => setSlashMenuOpen(false)}
+            onSelectionChange={setCommandSelection}
           />
         </div>
       )}
 
       {/* Floating '@' File Autocomplete Popover */}
-      {fileMenuOpen && matchingFiles.length > 0 && (
+      {fileMenuOpen && (
         <div
           className="absolute bottom-full mb-2 start-4 w-80 max-w-[calc(100%-2rem)] max-h-60 rounded-xl overflow-hidden shadow-2xl z-50 flex flex-col border animate-slideDown"
           style={{
@@ -605,7 +648,7 @@ ${detail.prompt}` : detail.prompt;
             <span>{matchingFiles.length} {isAr ? 'ملف' : 'files'}</span>
           </div>
 
-          <div className="overflow-y-auto p-1 space-y-0.5">
+          <div ref={fileListRef} id={fileListId} role="listbox" aria-label={isAr ? 'ملفات المشروع' : 'Project files'} className="overflow-y-auto p-1 space-y-0.5">
             {matchingFiles.map((file, idx) => {
               const isSelected = idx === selectedFileIdx;
               const fileName = file.split(/[\\/]/).pop() || file;
@@ -615,6 +658,11 @@ ${detail.prompt}` : detail.prompt;
                 <button
                   key={file}
                   type="button"
+                  id={`${fileListId}-${idx}`}
+                  role="option"
+                  aria-selected={isSelected}
+                  tabIndex={-1}
+                  onMouseDown={event => event.preventDefault()}
                   onClick={() => handleSelectFile(file)}
                   onMouseEnter={() => setSelectedFileIdx(idx)}
                   className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-start transition-all cursor-pointer font-mono text-xs hover:bg-[var(--ac-control-hover)]"
@@ -643,6 +691,13 @@ ${detail.prompt}` : detail.prompt;
               );
             })}
           </div>
+          {matchingFiles.length === 0 && (
+            <p role="status" className="px-3 py-2 text-xs text-[var(--ac-text-muted)]">
+              {fileLoadState === 'loading' ? (isAr ? 'جارٍ البحث عن الملفات…' : 'Finding files…')
+                : fileLoadState === 'error' ? (isAr ? 'تعذر تحميل الملفات. يمكنك كتابة المسار مباشرة.' : 'Could not load files. You can type the path directly.')
+                  : (isAr ? 'لا توجد ملفات مطابقة.' : 'No matching files.')}
+            </p>
+          )}
         </div>
       )}
 
@@ -696,10 +751,31 @@ ${detail.prompt}` : detail.prompt;
               if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setModelOpen(false);
             }}
             onKeyDown={event => {
-              if (!modelOpen || event.key !== 'Escape' || event.nativeEvent.isComposing) return;
+              if (!modelOpen || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setModelOpen(false);
+                modelToggleRef.current?.focus();
+                return;
+              }
+              if (event.ctrlKey || event.metaKey || event.altKey) return;
+              const options = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[data-model-option]:not(:disabled)'));
+              if (!options.length) return;
+              const index = options.indexOf(document.activeElement as HTMLButtonElement);
+              if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+                event.preventDefault();
+                options[0].click();
+                return;
+              }
+              let next: number;
+              if (event.key === 'ArrowDown') next = (index + 1) % options.length;
+              else if (event.key === 'ArrowUp') next = index <= 0 ? options.length - 1 : index - 1;
+              else if (event.key === 'Home' && index >= 0) next = 0;
+              else if (event.key === 'End' && index >= 0) next = options.length - 1;
+              else return;
               event.preventDefault();
-              setModelOpen(false);
-              modelToggleRef.current?.focus();
+              options[next].focus({ preventScroll: true });
+              options[next].scrollIntoView({ block: 'nearest' });
             }}
           >
             <button
@@ -716,7 +792,7 @@ ${detail.prompt}` : detail.prompt;
             >
               <span style={{ color: 'var(--ac-gold)' }}>◆</span>
               <span className="max-w-[180px] truncate">
-                {connection === 'connected' && selectedModel ? selectedModel.label : modelStatus}
+                {connection === 'connected' && selectedModel ? selectedModel.name : modelStatus}
               </span>
               {selectedModel?.provider && (
                 <span
@@ -735,6 +811,8 @@ ${detail.prompt}` : detail.prompt;
             {modelOpen && (
               <div
                 id="composer-model-picker"
+                role="dialog"
+                aria-label={isAr ? 'اختيار النموذج' : 'Choose a model'}
                 className="absolute bottom-full mb-1.5 start-0 w-[min(19rem,calc(100vw-3rem))] rounded-xl shadow-2xl z-50 overflow-hidden slide-down"
                 style={{
                   background: 'var(--ac-bg-elevated)',
@@ -776,11 +854,13 @@ ${detail.prompt}` : detail.prompt;
                   ) : (
                     filteredModels.map(m => (
                       <button
-                        key={m.id}
+                        key={m.key}
+                        type="button"
+                        data-model-option
                         disabled={modelControlsDisabled}
                         aria-current={m.id === model || undefined}
                         onClick={() => {
-                          void updateModelSettings(() => bridge.switchModel(m.id));
+                          void updateModelSettings(() => bridge.switchModel(m.id, undefined, m.route));
                           setModelOpen(false);
                           setModelSearch('');
                           modelToggleRef.current?.focus();
@@ -912,6 +992,13 @@ ${detail.prompt}` : detail.prompt;
         <div className="px-3.5 pb-2">
           <textarea
             ref={textareaRef}
+            role={fileMenuOpen || (slashMenuOpen && commandSelection?.expanded) ? 'combobox' : undefined}
+            aria-autocomplete={fileMenuOpen || slashMenuOpen ? 'list' : undefined}
+            aria-expanded={fileMenuOpen || (slashMenuOpen && commandSelection?.expanded) || undefined}
+            aria-controls={fileMenuOpen ? fileListId : slashMenuOpen && commandSelection?.expanded ? commandSelection.listId : undefined}
+            aria-activedescendant={fileMenuOpen
+              ? matchingFiles[selectedFileIdx] ? `${fileListId}-${selectedFileIdx}` : undefined
+              : slashMenuOpen ? commandSelection?.selectedId : undefined}
             value={text}
             disabled={!hasWorkspace}
             aria-describedby={[
@@ -919,6 +1006,11 @@ ${detail.prompt}` : detail.prompt;
               hasUnsupportedImages && 'prompt-image-limit',
             ].filter(Boolean).join(' ') || undefined}
             aria-label={isAr ? 'رسالة' : 'Message'}
+            onSelect={event => setCursorPosition(event.currentTarget.selectionStart)}
+            onBlur={() => {
+              setFileMenuOpen(false);
+              setSlashMenuOpen(false);
+            }}
             onChange={e => {
               setHistoryIndex(null);
               setText(e.target.value);

@@ -32,8 +32,13 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   } catch {
     // Fall back to execCommand below when clipboard API is restricted
   }
+  const previous = document.activeElement;
+  const selection = window.getSelection();
+  const ranges = selection
+    ? Array.from({ length: selection.rangeCount }, (_, index) => selection.getRangeAt(index).cloneRange())
+    : [];
+  const textarea = document.createElement('textarea');
   try {
-    const textarea = document.createElement('textarea');
     textarea.value = text;
     textarea.style.position = 'fixed';
     textarea.style.left = '-9999px';
@@ -42,9 +47,21 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     document.body.appendChild(textarea);
     textarea.select();
     const ok = document.execCommand('copy');
-    document.body.removeChild(textarea);
     return ok;
   } catch {
     return false;
+  } finally {
+    textarea.remove();
+    try {
+      if (previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+      if (selection && ranges.length) {
+        selection.removeAllRanges();
+        for (const range of ranges) selection.addRange(range);
+      }
+    } catch {
+      // A view may disappear while the clipboard operation is completing.
+    }
   }
 }

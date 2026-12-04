@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge, type RewindPoint } from '../../services/bridge';
 import { useDialogA11y } from '../../utils/useDialogA11y';
@@ -15,11 +15,15 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
   const [points, setPoints] = useState<RewindPoint[]>();
   const [selected, setSelected] = useState<number>();
   const [busy, setBusy] = useState(false);
+  const pending = useRef(false);
   const [error, setError] = useState('');
   const dialogRef = useDialogA11y(() => { if (!busy) onClose(); });
 
   useEffect(() => {
     let current = true;
+    setPoints(undefined);
+    setSelected(undefined);
+    setError('');
     void bridge.listRewindPoints(sessionId).then(result => {
       if (current) setPoints(result.slice(0, -1).reverse());
     }).catch(err => {
@@ -29,7 +33,8 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
   }, [sessionId]);
 
   const rewind = async () => {
-    if (busy || selected === undefined) return;
+    if (pending.current || selected === undefined) return;
+    pending.current = true;
     setBusy(true);
     setError('');
     try {
@@ -37,6 +42,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
+      pending.current = false;
       return;
     }
     try {
@@ -46,6 +52,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
         ? 'تم التراجع، لكن تعذّر تحديث المحادثة. أعد فتحها لرؤية الرسائل الحالية.'
         : 'Rewind succeeded, but the history could not refresh. Reopen this chat to see the current messages.');
     }
+    pending.current = false;
     onClose();
   };
 

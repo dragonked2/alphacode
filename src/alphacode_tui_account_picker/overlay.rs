@@ -44,6 +44,12 @@ fn muted_dark() -> Color {
 const OVERLAY_PERCENT_X: u16 = 88;
 const OVERLAY_PERCENT_Y: u16 = 74;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionListRow {
+    Provider(usize),
+    Action(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct AccountPicker {
     title: String,
@@ -137,6 +143,58 @@ impl AccountPicker {
             .saturating_sub(available_items.saturating_sub(1).min(available_items / 2))
     }
 
+    fn page_step(&self) -> usize {
+        let Some(area) = self.last_action_list_area else {
+            return 6;
+        };
+        if self.file_browser.is_some() {
+            return usize::from(area.height).max(1);
+        }
+        self.action_window_rows(usize::from(area.height))
+            .iter()
+            .filter(|row| matches!(row, ActionListRow::Action(_)))
+            .count()
+            .max(1)
+    }
+
+    /// Shared geometry for painting and mouse selection. Provider headings
+    /// consume rows too; a selected action must always fit in the viewport.
+    fn action_window_rows(&self, height: usize) -> Vec<ActionListRow> {
+        if height == 0 || self.filtered.is_empty() {
+            return Vec::new();
+        }
+        let headings = height > 1;
+        let mut start = self.selected.min(self.filtered.len() - 1);
+        let mut used = 1 + usize::from(headings);
+        let budget = (height / 2).max(2).min(height);
+        while start > 0 {
+            let previous = &self.items[self.filtered[start - 1]];
+            let current = &self.items[self.filtered[start]];
+            let cost = 1 + usize::from(headings && previous.provider_id != current.provider_id);
+            if used + cost > budget {
+                break;
+            }
+            start -= 1;
+            used += cost;
+        }
+        let mut rows = Vec::with_capacity(height.min(self.filtered.len().saturating_mul(2)));
+        let mut provider: Option<&str> = None;
+        for index in start..self.filtered.len() {
+            let item = &self.items[self.filtered[index]];
+            let heading = headings && provider != Some(item.provider_id.as_str());
+            let needed = 1 + usize::from(heading);
+            if rows.len() + needed > height {
+                break;
+            }
+            if heading {
+                rows.push(ActionListRow::Provider(index));
+            }
+            rows.push(ActionListRow::Action(index));
+            provider = Some(item.provider_id.as_str());
+        }
+        rows
+    }
+
     fn visible_index_for_action_row(&self, row: u16, list_height: u16) -> Option<usize> {
         if self.filtered.is_empty() {
             return None;
@@ -147,34 +205,13 @@ impl AccountPicker {
             let index = self.visible_window_start(available_items) + row as usize;
             return (index < self.filtered.len()).then_some(index);
         }
-        let start = self.visible_window_start(available_items);
-        let end = (start + available_items).min(self.filtered.len());
-        let mut current_provider: Option<&str> = None;
-        let mut rendered_row = 0u16;
-
-        for visible_idx in start..end {
-            let item = &self.items[self.filtered[visible_idx]];
-            if current_provider != Some(item.provider_id.as_str()) {
-                current_provider = Some(item.provider_id.as_str());
-                if rendered_row == row {
-                    return None;
-                }
-                rendered_row = rendered_row.saturating_add(1);
-                if rendered_row >= list_height {
-                    return None;
-                }
-            }
-
-            if rendered_row == row {
-                return Some(visible_idx);
-            }
-            rendered_row = rendered_row.saturating_add(1);
-            if rendered_row > row {
-                return None;
-            }
+        match self
+            .action_window_rows(list_height as usize)
+            .get(row as usize)
+        {
+            Some(ActionListRow::Action(index)) => Some(*index),
+            _ => None,
         }
-
-        None
     }
 
     fn build_search_index(&mut self) {
@@ -407,11 +444,11 @@ impl AccountPicker {
                 self.select_next_provider_group();
             }
             KeyCode::PageUp => {
-                self.selected = self.selected.saturating_sub(6);
+                self.selected = self.selected.saturating_sub(self.page_step());
             }
             KeyCode::PageDown => {
                 let max = self.filtered.len().saturating_sub(1);
-                self.selected = (self.selected + 6).min(max);
+                self.selected = self.selected.saturating_add(self.page_step()).min(max);
             }
             KeyCode::Home => {
                 self.selected = 0;
@@ -522,21 +559,27 @@ impl AccountPicker {
         self.render_header(frame, rows[0]);
 
         let narrow = rows[1].width < 72;
-        let body = Layout::default()
-            .direction(if narrow {
-                Direction::Vertical
-            } else {
-                Direction::Horizontal
-            })
-            .constraints(if narrow {
-                [Constraint::Percentage(55), Constraint::Percentage(45)]
-            } else {
-                [Constraint::Percentage(58), Constraint::Percentage(42)]
-            })
-            .split(rows[1]);
+        if narrow && rows[1].height < 12 {
+            // Keep the primary action usable in short windows. Details are
+            // supplementary and return when there is enough vertical space.
+            self.render_action_list(frame, rows[1]);
+        } else {
+            let body = Layout::default()
+                .direction(if narrow {
+                    Direction::Vertical
+                } else {
+                    Direction::Horizontal
+                })
+                .constraints(if narrow {
+                    [Constraint::Percentage(55), Constraint::Percentage(45)]
+                } else {
+                    [Constraint::Percentage(58), Constraint::Percentage(42)]
+                })
+                .split(rows[1]);
 
-        self.render_action_list(frame, body[0]);
-        self.render_detail_pane(frame, body[1]);
+            self.render_action_list(frame, body[0]);
+            self.render_detail_pane(frame, body[1]);
+        }
 
         let footer = Paragraph::new(Line::from(vec![
             Span::styled("Focus ", Style::default().fg(muted_dark())),
@@ -634,10 +677,6 @@ impl AccountPicker {
         frame.render_widget(block, area);
         self.last_action_list_area = Some(list_inner);
 
-        let available_items = (list_inner.height as usize).max(1);
-        let start = self.visible_window_start(available_items);
-        let end = (start + available_items).min(self.filtered.len());
-
         let mut lines = Vec::new();
         if self.filtered.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -661,20 +700,22 @@ impl AccountPicker {
                 Style::default().fg(muted()),
             )));
         } else {
-            let mut current_provider: Option<&str> = None;
-            for visible_idx in start..end {
+            for row in self.action_window_rows(list_inner.height as usize) {
+                let visible_idx = match row {
+                    ActionListRow::Provider(index) | ActionListRow::Action(index) => index,
+                };
                 let idx = self.filtered[visible_idx];
                 let item = &self.items[idx];
                 let selected = visible_idx == self.selected;
 
-                if current_provider != Some(item.provider_id.as_str()) {
-                    current_provider = Some(item.provider_id.as_str());
+                if matches!(row, ActionListRow::Provider(_)) {
                     lines.push(provider_header_line(
                         &item.provider_label,
                         self.filtered_provider_switch_count(&item.provider_id),
                         self.filtered_provider_secondary_count(&item.provider_id),
                         &item.provider_id,
                     ));
+                    continue;
                 }
 
                 let row_style = if selected {
@@ -706,7 +747,16 @@ impl AccountPicker {
             }
         }
 
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), list_inner);
+        let lines: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                crate::alphacode_tui_render::truncate_line_with_ellipsis_to_width(
+                    line,
+                    list_inner.width as usize,
+                )
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), list_inner);
     }
 
     fn render_detail_pane(&self, frame: &mut Frame, area: Rect) {
@@ -1055,6 +1105,55 @@ fn estimate_summary_bytes(summary: &AccountPickerSummary) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_rows_keep_selection_visible_and_mouse_mapping_matches_paint() {
+        let items = (0..12)
+            .map(|index| {
+                AccountPickerItem::action(
+                    format!("provider-{index}"),
+                    format!("Provider {index}"),
+                    format!("Action {index}"),
+                    "Long metadata 👩🏽‍💻 that must not create extra visual rows",
+                    AccountPickerCommand::SubmitInput(format!("/action {index}")),
+                )
+            })
+            .collect();
+        let mut picker = AccountPicker::new("Accounts", items);
+        for height in [1u16, 2, 3, 4, 7, 12] {
+            for selected in 0..picker.filtered.len() {
+                picker.selected = selected;
+                let rows = picker.action_window_rows(usize::from(height));
+                assert!(rows.len() <= usize::from(height));
+                let selected_row = rows
+                    .iter()
+                    .position(|row| *row == ActionListRow::Action(selected))
+                    .expect("selected action remains visible");
+                let mut terminal = Terminal::new(TestBackend::new(30, height + 2)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        let area = frame.area();
+                        picker.render_action_list(frame, area);
+                    })
+                    .unwrap();
+                let list = picker.last_action_list_area.unwrap();
+                assert_eq!(
+                    terminal.backend().buffer()[(list.x, list.y + selected_row as u16)].symbol(),
+                    ">"
+                );
+                for (row, item) in rows.iter().enumerate() {
+                    let expected = match item {
+                        ActionListRow::Action(index) => Some(*index),
+                        ActionListRow::Provider(_) => None,
+                    };
+                    assert_eq!(
+                        picker.visible_index_for_action_row(row as u16, height),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn file_action_list_renders_filters_and_selects_without_account_copy() {

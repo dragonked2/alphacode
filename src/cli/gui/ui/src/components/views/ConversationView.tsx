@@ -33,6 +33,9 @@ import { copySessionMarkdown } from '../../utils/sessionExport';
 import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge';
 import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
 import { BrandMark } from '../layout/BrandMark';
+import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
+import { openExternalLink } from '../../utils/externalLinks';
+import { usePopupMenu } from '../../utils/usePopupMenu';
 import { ToolCallsCard } from '../tools';
 
 interface ConversationViewProps {
@@ -138,6 +141,7 @@ export function ConversationView({
     messageText: string;
     selectedText: string;
   } | null>(null);
+  const messageMenuRef = usePopupMenu(msgContextMenu, () => setMsgContextMenu(null));
 
   const showMessageMenu = useCallback((event: React.MouseEvent, text: string) => {
     event.preventDefault();
@@ -159,20 +163,6 @@ export function ConversationView({
       return prompt;
     });
   }, [messages]);
-
-  useEffect(() => {
-    if (!msgContextMenu) return;
-    const close = () => setMsgContextMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
-    };
-    window.addEventListener('mousedown', close);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', close);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [msgContextMenu]);
 
   const handleCopyMarkdown = useCallback(async () => {
     setCopiedSession(false);
@@ -240,17 +230,17 @@ export function ConversationView({
 
   // Global Ctrl+F keyboard shortcut for search
   useEffect(() => {
+    if (searchOpen && activeTab === 'chat') searchInputRef.current?.focus({ preventScroll: true });
+  }, [searchOpen, activeTab]);
+
+  useEffect(() => {
     if (activeTab !== 'chat') return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || transcriptRef.current?.closest('[inert]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        setSearchOpen(prev => {
-          if (!prev) {
-            setTimeout(() => searchInputRef.current?.focus(), 50);
-          }
-          return true;
-        });
+        setSearchOpen(true);
+        searchInputRef.current?.focus({ preventScroll: true });
       } else if (e.key === 'Escape' && searchOpen) {
         setSearchOpen(false);
       }
@@ -271,6 +261,7 @@ export function ConversationView({
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       if (e.shiftKey) {
@@ -298,6 +289,7 @@ export function ConversationView({
   };
 
   const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       handleSaveTitle();
@@ -493,14 +485,7 @@ export function ConversationView({
             )}
 
             <button
-              onClick={() => {
-                setSearchOpen(prev => {
-                  if (!prev) {
-                    setTimeout(() => searchInputRef.current?.focus(), 50);
-                  }
-                  return !prev;
-                });
-              }}
+              onClick={() => setSearchOpen(prev => !prev)}
               className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer border"
               style={
                 searchOpen
@@ -539,13 +524,13 @@ export function ConversationView({
       {/* Ctrl+F In-Conversation Search Bar */}
       {searchOpen && (
         <div
-          className="border-b px-4 py-2 flex items-center justify-between gap-3 text-xs shadow-md z-20 fade-in select-none"
+          className="border-b px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-xs shadow-md z-20 fade-in select-none"
           style={{
             background: 'var(--ac-bg-elevated)',
             borderColor: 'var(--ac-border)',
           }}
         >
-          <div className="flex items-center gap-2 flex-1 max-w-md">
+          <div className="flex items-center gap-2 min-w-0 basis-48 flex-1 max-w-md">
             <Search size={14} className="text-[var(--ac-gold)] shrink-0" />
             <input
               ref={searchInputRef}
@@ -870,8 +855,11 @@ export function ConversationView({
 
       {msgContextMenu && (
         <div
+          ref={messageMenuRef}
+          role="menu"
+          aria-label={isAr ? 'إجراءات الرسالة' : 'Message actions'}
           onMouseDown={e => e.stopPropagation()}
-          className="fixed z-50 w-52 rounded-xl border p-1.5 shadow-2xl text-xs"
+          className="fixed z-50 w-52 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-1rem)] overflow-y-auto rounded-xl border p-1.5 shadow-2xl text-xs"
           style={{
             left: msgContextMenu.x,
             top: msgContextMenu.y,
@@ -1354,217 +1342,56 @@ const MessageBubble = React.memo(function MessageBubble({
   );
 });
 
-function MarkdownContent({
-  content,
-  highlightQuery,
-}: {
-  content: string;
-  highlightQuery?: string;
-}) {
-  // Split by code blocks
-  const parts = content.split(/(```[\s\S]*?```)/g);
-
+function MarkdownContent({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
+  const parts = useMemo(() => parseMarkdownParts(content), [content]);
   return (
-    <div className="space-y-2">
-      {parts.map((part, i) => {
-        if (part.startsWith('```')) {
-          const lines = part.slice(3, -3).split('\n');
-          const lang = lines[0]?.trim() || 'code';
-          const code = lines.slice(1).join('\n');
-          return <CodeBlock key={i} lang={lang} code={code} />;
-        }
-        // Inline markdown: bold, italic, inline code, blockquote
-        return <InlineMarkdown key={i} text={part} highlightQuery={highlightQuery} />;
-      })}
+    <div className="ac-markdown min-w-0 w-full">
+      {parts.map((part, index) => part.kind === 'code'
+        ? <CodeBlock key={index} lang={part.language} code={part.code} />
+        : <MarkdownHtml key={index} html={part.html} highlightQuery={highlightQuery} />)}
     </div>
   );
 }
 
-function InlineMarkdown({
-  text,
-  highlightQuery,
-}: {
-  text: string;
-  highlightQuery?: string;
-}) {
-  if (!text.trim()) return null;
-  const lines = text.split('\n');
+function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
+  const safe = useMemo(() => sanitizeMarkdown(html, highlightQuery), [html, highlightQuery]);
   return (
-    <div className="space-y-1.5">
-      {lines.map((line, i) => {
-        const trimmed = line.trim();
-        if (!trimmed) return <div key={i} className="h-1" />;
-
-        if (/^(?:-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-          return (
-            <hr
-              key={i}
-              className="my-2 border-0 border-t"
-              style={{ borderColor: 'var(--ac-border)' }}
-            />
-          );
-        }
-
-        const headingMatch = line.match(/^\s*(#{1,4})\s+(.+?)\s*#*$/);
-        if (headingMatch) {
-          const level = headingMatch[1].length;
-          const headingText = headingMatch[2];
-          const sizeClass =
-            level === 1
-              ? 'text-base font-bold mt-2.5'
-              : level === 2
-                ? 'text-[15px] font-bold mt-2'
-                : 'text-sm font-semibold mt-1.5';
-          return (
-            <div
-              key={i}
-              dir="auto"
-              className={sizeClass}
-              style={{ color: 'var(--ac-gold)' }}
-            >
-              <RichLine text={headingText} highlightQuery={highlightQuery} />
-            </div>
-          );
-        }
-
-        if (line.startsWith('> ')) {
-          return (
-            <div
-              key={i}
-              dir="auto"
-              className="border-s-2 ps-3 italic"
-              style={{ borderColor: 'var(--ac-gold)', color: 'var(--ac-text-muted)' }}
-            >
-              <RichLine text={line.slice(2)} highlightQuery={highlightQuery} />
-            </div>
-          );
-        }
-
-        const ulMatch = line.match(/^(\s*)[-*•]\s+(.+)$/);
-        if (ulMatch) {
-          const indent = Math.min(Math.floor(ulMatch[1].length / 2), 3);
-          return (
-            <div
-              key={i}
-              dir="auto"
-              className="flex items-baseline gap-2"
-              style={{ paddingInlineStart: `${indent * 12 + 4}px` }}
-            >
-              <span className="shrink-0 text-[var(--ac-gold)]">•</span>
-              <span className="min-w-0 flex-1">
-                <RichLine text={ulMatch[2]} highlightQuery={highlightQuery} />
-              </span>
-            </div>
-          );
-        }
-
-        const olMatch = line.match(/^(\s*)(\d+[.)])\s+(.+)$/);
-        if (olMatch) {
-          const indent = Math.min(Math.floor(olMatch[1].length / 2), 3);
-          return (
-            <div
-              key={i}
-              dir="auto"
-              className="flex items-baseline gap-2"
-              style={{ paddingInlineStart: `${indent * 12 + 4}px` }}
-            >
-              <span className="shrink-0 font-mono text-xs text-[var(--ac-gold)]">{olMatch[2]}</span>
-              <span className="min-w-0 flex-1">
-                <RichLine text={olMatch[3]} highlightQuery={highlightQuery} />
-              </span>
-            </div>
-          );
-        }
-
-        return (
-          <div key={i} dir="auto">
-            <RichLine text={line} highlightQuery={highlightQuery} />
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function RichLine({
-  text,
-  highlightQuery,
-}: {
-  text: string;
-  highlightQuery?: string;
-}) {
-  const parts = text.split(/(\*\*.*?\*\*|\*.*?\*|`.*?`)/g);
-  return (
-    <>
-      {parts.map((p, i) => {
-        if (p.startsWith('**') && p.endsWith('**'))
-          return (
-            <strong key={i} style={{ color: 'var(--ac-text)' }}>
-              {highlightText(p.slice(2, -2), highlightQuery)}
-            </strong>
-          );
-        if (p.startsWith('*') && p.endsWith('*'))
-          return (
-            <em key={i} style={{ color: 'var(--ac-text-muted)' }}>
-              {highlightText(p.slice(1, -1), highlightQuery)}
-            </em>
-          );
-        if (p.startsWith('`') && p.endsWith('`'))
-          return (
-            <code
-              key={i}
-              className="px-1.5 py-0.5 rounded text-xs"
-              style={{
-                background: 'var(--ac-bg-code)',
-                color: 'var(--ac-gold)',
-                fontFamily: 'var(--ac-font-code)',
-              }}
-            >
-              {highlightText(p.slice(1, -1), highlightQuery)}
-            </code>
-          );
-        return <span key={i}>{highlightText(p, highlightQuery)}</span>;
-      })}
-    </>
-  );
-}
-
-function highlightText(content: string, query?: string): React.ReactNode {
-  if (!query || !query.trim()) return content;
-  const escaped = query.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`(${escaped})`, 'gi');
-  const fragments = content.split(regex);
-  if (fragments.length <= 1) return content;
-
-  return fragments.map((part, idx) =>
-    part.toLowerCase() === query.trim().toLowerCase() ? (
-      <mark
-        key={idx}
-        className="rounded px-1 py-0.5 mx-0.5"
-        style={{
-          background: 'rgba(245, 196, 81, 0.36)',
-          color: 'var(--ac-gold-bright)',
-          borderBottom: '2px solid var(--ac-gold)',
-          fontWeight: 600,
-        }}
-      >
-        {part}
-      </mark>
-    ) : (
-      part
-    )
+    <div
+      dir="auto"
+      onClick={event => {
+        const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+        if (!link || !event.currentTarget.contains(link)) return;
+        event.preventDefault();
+        const href = link.getAttribute('href') || '';
+        if (href.startsWith('#workspace-file:')) {
+          window.dispatchEvent(new CustomEvent('alphacode:open-workspace-file', {
+            detail: { path: decodeURIComponent(href.slice('#workspace-file:'.length)) },
+          }));
+        } else openExternalLink(href);
+      }}
+      dangerouslySetInnerHTML={{ __html: safe }}
+    />
   );
 }
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const { t, lang: appLang } = useTranslation();
   const isAr = appLang === 'ar';
-  const [copied, setCopied] = useState(false);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const copied = copiedCode === code;
+  const [copyFailed, setCopyFailed] = useState(false);
+  const copyTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimer.current) window.clearTimeout(copyTimer.current);
+  }, []);
 
   const copy = useCallback(async () => {
-    if (await copyTextToClipboard(code)) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+    const success = await copyTextToClipboard(code);
+    setCopyFailed(!success);
+    setCopiedCode(success ? code : null);
+    if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    if (success) {
+      copyTimer.current = window.setTimeout(() => setCopiedCode(null), 2000);
     }
   }, [code]);
 
@@ -1622,6 +1449,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         </button>
         </div>
       </div>
+      {copyFailed && <p role="status" className="px-3 py-2 text-xs text-[var(--ac-danger)]">{isAr ? 'تعذر النسخ. حدد الشيفرة وانسخها يدويًا.' : 'Could not copy. Select the code and copy it manually.'}</p>}
       {canPreviewHtml && showHtml ? <HtmlPreview source={code} title={isAr ? 'معاينة HTML' : 'HTML preview'} /> : (
       <pre dir="ltr" tabIndex={0}
         className="p-4 overflow-x-auto"
