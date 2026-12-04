@@ -773,7 +773,12 @@ jobs:
           set -euo pipefail
           ci_run=""
           for attempt in $(seq 1 20); do
-            ci_run="$(gh run list --workflow ci.yml --commit "$RELEASE_SHA" --branch main --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            # A successful manual retry verifies the same source as a push run.
+            # Prefer it over a delayed duplicate push run that is still queued.
+            ci_run="$(gh run list --workflow ci.yml --commit "$RELEASE_SHA" --branch main --limit 10 --json databaseId,conclusion --jq '[.[] | select(.conclusion == "success")][0].databaseId // .[0].databaseId // empty')" || {
+              sleep 10
+              continue
+            }
             [ -n "$ci_run" ] && break
             sleep 10
           done
