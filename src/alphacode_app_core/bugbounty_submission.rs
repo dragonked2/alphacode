@@ -555,7 +555,9 @@ impl SubmissionLedger {
             created_at: now.clone(),
             updated_at: now,
         });
-        Ok(self.records.last().expect("just pushed"))
+        self.records
+            .last()
+            .ok_or(SubmissionError::NotFound(finding_id))
     }
 
     fn transition(
