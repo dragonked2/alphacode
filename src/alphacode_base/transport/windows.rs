@@ -465,15 +465,10 @@ pub fn is_socket_path(path: &Path) -> bool {
     }
 }
 
-pub fn remove_socket(path: &Path) {
-    let pipe_name = path_to_pipe_name(path);
-    if ClientOptions::new().open(&pipe_name).is_ok() {
-        eprintln!(
-            "[windows] Named pipe {} still open, will be replaced by new server",
-            pipe_name
-        );
-    }
-}
+/// Named pipes disappear when their owning handles close; Windows has no unlink.
+/// Do not probe the endpoint or write to inherited stdio here: a detached
+/// daemon's original client may already have closed its stderr pipe.
+pub fn remove_socket(_path: &Path) {}
 
 pub fn stream_pair() -> io::Result<(Stream, Stream)> {
     Stream::pair()
@@ -487,6 +482,71 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     static BUSY_PIPE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn pipe_cleanup_survives_closed_owner_stderr() {
+        const CHILD_ENV: &str = "ALPHACODE_TEST_PIPE_CLEANUP_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut ready = [0u8; 1];
+            std::io::Read::read_exact(&mut std::io::stdin(), &mut ready)
+                .expect("wait for parent to close stderr");
+            tokio::runtime::Runtime::new()
+                .expect("runtime")
+                .block_on(async {
+                    let path =
+                        std::env::temp_dir().join(format!("cleanup-{}.sock", std::process::id()));
+                    let mut listener = Listener::bind(&path).expect("bind pipe");
+                    remove_socket(&path);
+                    assert!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(50),
+                            listener.accept()
+                        )
+                        .await
+                        .is_err(),
+                        "cleanup must not create a client connection"
+                    );
+                });
+            println!("PIPE_CLEANUP_COMPLETED");
+            return;
+        }
+
+        let test_name = format!(
+            "{}::pipe_cleanup_survives_closed_owner_stderr",
+            module_path!().split_once("::").expect("crate and module").1
+        );
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn cleanup child");
+        drop(child.stderr.take());
+        std::io::Write::write_all(&mut child.stdin.take().expect("child stdin"), b"1")
+            .expect("release child after closing stderr");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while child.try_wait().expect("poll child").is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("pipe cleanup child stalled");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().expect("collect cleanup result");
+        assert!(
+            output.status.success(),
+            "cleanup panicked with closed stderr: {:?}",
+            output.status
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("PIPE_CLEANUP_COMPLETED"),
+            "cleanup child must actually execute the regression test"
+        );
+    }
 
     #[test]
     fn pipe_name_is_stable_and_normalizes_case_and_separators() {

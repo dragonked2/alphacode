@@ -13,6 +13,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   so `alphacode` no longer exits with `unexpected argument '--temporary-server'
   found` (`exit code: 2`, `Usage: alphacode.exe --provider <PROVIDER>`) when
   starting its temporary server. Fixes the `1.1.32` startup regression.
+- **Windows daemon shutdown after owner exit.** Named-pipe cleanup no longer
+  writes to a disconnected owner's stderr, which could panic before metadata
+  cleanup and leave the detached server alive. Added a subprocess regression
+  that closes stderr before cleanup.
 - **In-flight refactor repaired.** Completed the in-progress file-split
   refactor in `alphacode_tui`/`cli` (`ui_input`, `inline_interactive`, `helpers`,
   `workspace_state`, `client_lifecycle`, `server_events`, `turn_streaming_mpsc`),
