@@ -26,6 +26,7 @@
 [![Windows, macOS, Linux](https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux-4A90D9?style=flat-square&labelColor=1a1a2e)](#install-in-30-seconds)
 [![Last commit](https://img.shields.io/github/last-commit/dragonked2/alphacode?style=flat-square&label=Last_commit&labelColor=1a1a2e&color=8E7CC3)](https://github.com/dragonked2/alphacode/commits/main)
 [![SignPath Foundation](https://img.shields.io/badge/Code_signing-SignPath_Foundation-6E4AFF?style=flat-square&labelColor=1a1a2e)](https://signpath.org/)
+[![Repository insights on Trendshift](https://img.shields.io/badge/Trendshift-Repository_insights-6366F1?style=flat-square&labelColor=1a1a2e)](https://trendshift.io/repositories/219032)
 
 <br>
 
