@@ -1308,7 +1308,7 @@ async fn substrate_subdomains(
         if out.len() >= HTTPX_TARGET_CAP {
             break;
         }
-        if !sub.is_empty() && scope_allows(&policy, &sub) {
+        if !sub.is_empty() && scope_allows(policy, &sub) {
             let url = format!("https://{sub}");
             if seen.insert(url.clone()) {
                 out.push(url);
