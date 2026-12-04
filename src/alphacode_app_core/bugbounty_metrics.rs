@@ -223,7 +223,7 @@ mod tests {
         let mut log = ScopeDecisionLog::default();
         for target in ["app.example.test", "status.example.test"] {
             let d = p.evaluate(target);
-            log.record(&p, target, &d);
+            log.record(&p.name, target, &d);
         }
         (p, log)
     }

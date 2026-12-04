@@ -311,12 +311,7 @@ impl ScopeDecisionLog {
 
     /// Record the decision for one target under one program. Returns
     /// `true` when a new record was added.
-    pub fn record(
-        &mut self,
-        program: &BountyProgram,
-        target: &str,
-        decision: &ScopeDecision,
-    ) -> bool {
+    pub fn record(&mut self, program_name: &str, target: &str, decision: &ScopeDecision) -> bool {
         if self.records.iter().any(|r| r.target == target) {
             return false;
         }
@@ -330,7 +325,7 @@ impl ScopeDecisionLog {
             decision: decision.to_string(),
             matched_rule,
             reason,
-            program: program.name.clone(),
+            program: program_name.to_string(),
             decided_at: chrono::Utc::now().to_rfc3339(),
         });
         true
@@ -399,13 +394,13 @@ mod tests {
         assert!(!p.testing_permitted("unrelated.test"));
 
         let mut log = ScopeDecisionLog::default();
-        assert!(log.record(&p, "app.example.test", &p.evaluate("app.example.test")));
+        assert!(log.record(&p.name, "app.example.test", &p.evaluate("app.example.test")));
         assert!(log.record(
-            &p,
+            &p.name,
             "status.example.test",
             &p.evaluate("status.example.test")
         ));
-        assert!(!log.record(&p, "app.example.test", &p.evaluate("app.example.test")));
+        assert!(!log.record(&p.name, "app.example.test", &p.evaluate("app.example.test")));
         assert_eq!(log.count("allowed"), 1);
         assert_eq!(log.count("denied"), 1);
         assert_eq!(

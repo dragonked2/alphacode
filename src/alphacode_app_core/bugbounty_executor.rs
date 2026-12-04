@@ -488,14 +488,18 @@ impl WorkflowRun {
         Ok(run)
     }
 
-    /// Evaluate a target against the effective policy and, when a
-    /// program governs the run, record the decision in the log.
+    /// Evaluate a target against the effective policy and record the
+    /// decision in the log. Every target gets a recorded decision
+    /// before testing — with a program (decisions carry its name) and
+    /// without one (the run's own target-derived policy decides).
     pub fn record_decision(&self, target: &str) {
-        if let Some(program) = &self.program {
-            let decision = crate::alphacode_security_core::decide(&self.policy, target);
-            if let Ok(mut log) = self.decisions.lock() {
-                log.record(program, target, &decision);
-            }
+        let program_name = match &self.program {
+            Some(program) => program.name.clone(),
+            None => "(no program)".to_string(),
+        };
+        let decision = crate::alphacode_security_core::decide(&self.policy, target);
+        if let Ok(mut log) = self.decisions.lock() {
+            log.record(&program_name, target, &decision);
         }
     }
 
@@ -1299,7 +1303,7 @@ async fn substrate_subdomains(
         if out.len() >= HTTPX_TARGET_CAP {
             break;
         }
-        if !sub.is_empty() && scope_allows(&policy, &sub) {
+        if !sub.is_empty() && scope_allows(policy, &sub) {
             let url = format!("https://{sub}");
             if seen.insert(url.clone()) {
                 out.push(url);
