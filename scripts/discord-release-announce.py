@@ -47,6 +47,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+import urllib.parse
 import uuid
 
 # Discord limits, taken from the embed documentation. Kept explicit so a future
@@ -298,6 +299,11 @@ def _multipart(payload: dict, filename: str, body: bytes) -> tuple[bytes, str]:
 
 
 def post(webhook_url: str, payload: dict, tag: str, notes: str) -> int:
+    # wait=true returns the persisted message instead of an empty acceptance.
+    parts = urllib.parse.urlsplit(webhook_url)
+    query = dict(urllib.parse.parse_qsl(parts.query))
+    query["wait"] = "true"
+    webhook_url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
     filename = f"CHANGELOG-{tag}.md"
     data, boundary = _multipart(payload, filename, notes.encode("utf-8"))
     request = urllib.request.Request(
@@ -311,8 +317,15 @@ def post(webhook_url: str, payload: dict, tag: str, notes: str) -> int:
     )
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
-            print(f"discord: HTTP {response.status}")
+            receipt = json.load(response)
+            if not receipt.get("id") or not receipt.get("channel_id"):
+                print("discord: missing persisted message receipt", file=sys.stderr)
+                return 2
+            print(f"discord: HTTP {response.status}; message {receipt['id']}; channel {receipt['channel_id']}")
             return 0
+    except (ValueError, TimeoutError) as error:
+        print(f"discord: invalid receipt or timeout: {error}", file=sys.stderr)
+        return 2
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", "replace")
         print(f"discord: HTTP {error.code}", file=sys.stderr)

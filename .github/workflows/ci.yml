@@ -335,6 +335,7 @@ jobs:
           # that runs `scripts/discord-release-announce.py`, and a duplicated
           # `env:` key), so the validator cannot silently stop catching them.
           "$checker" -m pytest -q scripts/tests/test_check_workflows.py
+          "$checker" -m unittest discover -s scripts/tests -p test_discord_release_announce.py
 
   installer-smoke:
     name: installer smoke

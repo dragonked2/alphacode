@@ -1,0 +1,110 @@
+name: recover release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag
+        required: true
+        type: string
+      release_run:
+        description: Release build run whose artifacts passed clean-install checks
+        required: true
+        type: string
+      ci_run:
+        description: CI run for the exact tagged revision
+        required: true
+        type: string
+
+concurrency:
+  group: release-refs/tags/${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  recover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_RUN: ${{ inputs.release_run }}
+      CI_RUN: ${{ inputs.ci_run }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify source and completed packaging gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          sha="$(git rev-parse "$RELEASE_TAG^{commit}")"
+          gh run view "$RELEASE_RUN" --json headSha,workflowName,jobs > build.json
+          gh run view "$CI_RUN" --json headSha,workflowName,headBranch > ci.json
+          export EXPECTED_SHA="$sha"
+          python3 - <<'PY'
+          import json, os
+          build = json.load(open('build.json'))
+          ci = json.load(open('ci.json'))
+          assert build['headSha'] == ci['headSha'] == os.environ['EXPECTED_SHA'], 'Source mismatch'
+          assert build['workflowName'] == 'release' and ci['workflowName'] == 'ci'
+          assert ci['headBranch'] == 'main'
+          gates = [j for j in build['jobs'] if j['name'] != 'publish release']
+          archives = [f'alphacode-{p}-{a}' for p, arches in [
+              ('linux', ('arm64', 'x86_64')), ('macos', ('arm64', 'x86_64')),
+              ('windows', ('arm64', 'x86_64')), ('linux-musl', ('aarch64', 'x86_64'))]
+              for a in arches]
+          required = {'create github release'}
+          required.update(f'build {a}' for a in archives if '-musl-' not in a)
+          required.update(f'packaged clean install ({a})' for a in archives)
+          required.update(f'Alpine release builds / musl {a}-unknown-linux-musl' for a in ('aarch64', 'x86_64'))
+          assert {j['name'] for j in gates} == required, 'Missing packaging gates'
+          assert all(j['conclusion'] == 'success' for j in gates), 'Packaging gate failed'
+          PY
+      - name: Wait for exact-revision CI
+        run: gh run watch "$CI_RUN" --exit-status --interval 30
+      - name: Recover and verify all eight archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$RELEASE_RUN" --dir artifacts
+          python3 - <<'PY'
+          import hashlib, pathlib
+          root = pathlib.Path('artifacts')
+          expected = {
+              f'alphacode-{platform}-{arch}.{ext}'
+              for platform, arches, ext in [
+                  ('linux', ('arm64', 'x86_64'), 'tar.gz'),
+                  ('linux-musl', ('aarch64', 'x86_64'), 'tar.gz'),
+                  ('macos', ('arm64', 'x86_64'), 'tar.gz'),
+                  ('windows', ('arm64', 'x86_64'), 'zip')]
+              for arch in arches
+          }
+          sums = {}
+          for path in root.rglob('*.sha256'):
+              digest, name = path.read_text().strip().split()
+              name = name.removeprefix('*')
+              assert name in expected and name not in sums, f'Unexpected/duplicate archive: {name}'
+              archive = path.parent / name
+              assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest, name
+              sums[name] = digest
+          assert sums.keys() == expected, 'Missing release archive'
+          pathlib.Path('SHA256SUMS').write_text(''.join(f'{sums[n]}  {n}\n' for n in sorted(sums)))
+          PY
+          while IFS= read -r -d '' archive; do
+            gh release upload "$RELEASE_TAG" "$archive" --clobber
+          done < <(find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.sha256' \) -print0)
+          gh release upload "$RELEASE_TAG" SHA256SUMS --clobber
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+      - name: Deliver Discord announcement and record receipt
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --json body --jq '.body // ""' > notes.md
+          python3 scripts/discord-release-announce.py --tag "$RELEASE_TAG" --repo "$GH_REPO" --notes-file notes.md | tee discord-receipt.txt
+          cat discord-receipt.txt >> "$GITHUB_STEP_SUMMARY"
