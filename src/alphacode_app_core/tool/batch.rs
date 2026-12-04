@@ -593,41 +593,50 @@ mod tests {
             );
         }
         let batch = BatchTool::new(registry);
+        let read_ids: Vec<String> = (1..=MAX_CONCURRENT_READ_ONLY + 1)
+            .map(|index| format!("r{index}"))
+            .collect();
+        let mut calls: Vec<Value> = read_ids
+            .iter()
+            .map(|id| json!({"tool": "probe_read", "parameters": {"id": id}}))
+            .collect();
+        calls.extend([
+            json!({"tool": "probe_write", "parameters": {"id": "w1"}}),
+            json!({"tool": "probe_write", "parameters": {"id": "w2"}}),
+        ]);
         let result = batch
-            .execute(
-                json!({
-                    "tool_calls": [
-                        {"tool": "probe_read", "parameters": {"id": "r1"}},
-                        {"tool": "probe_read", "parameters": {"id": "r2"}},
-                        {"tool": "probe_read", "parameters": {"id": "r3"}},
-                        {"tool": "probe_read", "parameters": {"id": "r4"}},
-                        {"tool": "probe_read", "parameters": {"id": "r5"}},
-                        {"tool": "probe_write", "parameters": {"id": "w1"}},
-                        {"tool": "probe_write", "parameters": {"id": "w2"}}
-                    ]
-                }),
-                probe_context(),
-            )
+            .execute(json!({"tool_calls": calls}), probe_context())
             .await
             .expect("batch probe should execute");
 
         let read_max = state.read_max.load(Ordering::SeqCst);
         let write_max = state.write_max.load(Ordering::SeqCst);
-        assert!((2..=4).contains(&read_max), "read cap/overlap: {read_max}");
+        assert!(
+            (2..=MAX_CONCURRENT_READ_ONLY).contains(&read_max),
+            "read cap/overlap: {read_max}"
+        );
         assert_eq!(write_max, 1, "mutations must remain serialized");
         assert_eq!(
             *state.write_order.lock().unwrap(),
             vec!["w1".to_string(), "w2".to_string()]
         );
         assert!(result.output.contains("--- [1] probe_read ---"));
-        assert!(result.output.contains("--- [7] probe_write ---"));
+        assert!(
+            result
+                .output
+                .contains(&format!("--- [{}] probe_write ---", read_ids.len() + 2))
+        );
         assert_eq!(
             result
                 .images
                 .iter()
                 .map(|image| image.data.as_str())
                 .collect::<Vec<_>>(),
-            vec!["r1", "r2", "r3", "r4", "r5", "w1", "w2"],
+            read_ids
+                .iter()
+                .map(String::as_str)
+                .chain(["w1", "w2"])
+                .collect::<Vec<_>>(),
             "batch must preserve images in call order despite concurrent completion",
         );
     }

@@ -235,7 +235,7 @@ fn remote_client_forwards_the_set_model_alias_to_the_server() {
     // Structural check: the remote command chain must recognise `/set model`
     // as a model request. The alias previously fell through the whole chain
     // into the in-process handler, which is exactly the bug.
-    let source = include_str!("../remote/key_handling.rs");
+    let source = include_str!("../remote/key_handling/runtime_commands.rs");
     assert!(
         source.contains(r#"trimmed.strip_prefix("/set model ")"#),
         "the remote command chain must forward the `/set model <name>` alias \
