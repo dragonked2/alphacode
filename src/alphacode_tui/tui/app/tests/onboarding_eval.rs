@@ -1032,41 +1032,22 @@ use path_metrics::phase_to_node;
 use path_metrics::node_props;
 use path_metrics::flow_edges;
 use path_metrics::min_keystrokes_to;
-use path_metrics::graph_is_acyclic;
-use path_metrics::entry_node_for;
 use path_metrics::tier5_metrics;
 use path_metrics::tier5_score;
-use path_metrics::tier5_score_w;
 
 #[path = "onboarding_eval/screen_metrics.rs"]
 mod screen_metrics;
 use screen_metrics::body_prose_lines;
-use screen_metrics::is_decorative_glyph;
-use screen_metrics::strip_decorative_framing;
-use screen_metrics::syllables;
-use screen_metrics::screen_load;
 use screen_metrics::tier6_screen_loads;
 use screen_metrics::tier6_screen_score;
-use screen_metrics::tier6_screen_score_w;
-use screen_metrics::looks_like_instruction;
-use screen_metrics::screen_clarity;
 use screen_metrics::tier7_screen_clarities;
 use screen_metrics::tier7_screen_score;
-use screen_metrics::tier7_screen_score_w;
 use screen_metrics::tier8_metrics;
 use screen_metrics::tier8_score;
-use screen_metrics::tier8_score_w;
 use screen_metrics::tier9_metrics;
-use screen_metrics::timed_phase_screens;
-use screen_metrics::timed_phases_accept_immediate_commit;
 use screen_metrics::tier9_score;
-use screen_metrics::tier9_score_w;
 use screen_metrics::tier10_metrics;
-use screen_metrics::is_unicode_dependence_char;
-use screen_metrics::selection_uses_noncolor_attribute;
-use screen_metrics::action_row_follows_prose;
 use screen_metrics::tier10_score;
-use screen_metrics::tier10_score_w;
 
 #[path = "onboarding_eval/signal_inventory.rs"]
 mod signal_inventory;
@@ -1074,4 +1055,3 @@ use signal_inventory::signal_registry;
 use signal_inventory::detect_feature_classes;
 use signal_inventory::all_welcome_screen_texts;
 use signal_inventory::all_probe_surface_texts;
-use signal_inventory::render_login_picker_overlay_text;

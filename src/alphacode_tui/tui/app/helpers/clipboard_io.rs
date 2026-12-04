@@ -1,5 +1,7 @@
 #[cfg(test)]
 use super::TEST_CLIPBOARD;
+#[cfg(not(any(windows, target_os = "macos")))]
+use super::clipboard_helper;
 // Clipboard io.
 
 /// Test-only: route clipboard writes into an in-process sink instead of the OS.

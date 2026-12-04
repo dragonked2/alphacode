@@ -386,7 +386,7 @@ impl RightFactLine {
 }
 
 #[derive(Clone)]
-pub(super) struct RightFactPlacement {
+pub(crate) struct RightFactPlacement {
     pub(super) line: RightFactLine,
     pub(super) area: Rect,
 }

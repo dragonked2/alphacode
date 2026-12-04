@@ -36,7 +36,7 @@ pub(crate) fn render_assistant_message(
 /// One piece of an assistant message that contains ```plan fenced blocks:
 /// either ordinary markdown text or the inner markdown of a plan block.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum AssistantSegment {
+pub(crate) enum AssistantSegment {
     Markdown(String),
     Plan(String),
 }

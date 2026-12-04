@@ -20,10 +20,16 @@ adheres to [Semantic Versioning](https://semver.org/).
   used in non-test code, and incomplete renames. The workspace is clean,
   `cargo clippy --lib -- -D warnings` passes, and all in-flight changes land in
   this release.
+- Restored test helper access and distinct test module names after the file split,
+  keeping the existing regression coverage executable.
 - Removed `unused`/`dead_code` and other clippy warnings across the workspace.
 
 ### Changed
 
+- Integrated bug-bounty core reliability work: tool compatibility probes,
+  program definitions, durable submission transactions, redacted execution
+  summaries, and quality metrics. The executor preserves hypothesis-driven
+  task selection and checkpoints completed work.
 - **Faster read-only tool fan-out.** Parallel read-only tool execution per
   batch raised from 4 to 10 concurrent calls
   (`PARALLEL_READ_ONLY_CAP` and `MAX_CONCURRENT_READ_ONLY`), reducing latency on read-heavy turns. Release builds remain maxed (`opt-level=3`, thin LTO, stripped,

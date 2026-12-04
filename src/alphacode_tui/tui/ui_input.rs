@@ -1377,16 +1377,16 @@ mod tests;
 pub(crate) use notifications::build_notification_spans;
 
 #[cfg(test)]
-pub(crate) use session_facts::overscroll_provider_display;
+pub(crate) use session_facts_ui::overscroll_provider_display;
 
 #[cfg(test)]
-pub(crate) use session_facts::RightFactLine;
+pub(crate) use session_facts_ui::RightFactLine;
 
 #[cfg(test)]
-pub(crate) use session_facts::right_fact_placements;
+pub(crate) use session_facts_ui::right_fact_placements;
 
 #[cfg(test)]
-pub(crate) use session_facts::right_fact_cell_is_blank;
+pub(crate) use session_facts_ui::right_fact_cell_is_blank;
 
 #[cfg(test)]
 pub(crate) use suggestions::command_suggestion_window_start;

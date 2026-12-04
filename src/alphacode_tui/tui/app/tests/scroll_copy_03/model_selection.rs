@@ -1,5 +1,4 @@
 //! Model selection regression scenarios.
-use super::*;
 
 /// Routing for `draw_full` (issue #404): scrolling requests the soft
 /// buffer-invalidation repaint, screen-corruption recovery requests the hard

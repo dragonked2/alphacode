@@ -1294,5 +1294,5 @@ use command_mapping::{
     map_ambient_subcommand, map_cloud_subcommand, map_memory_subcommand, map_transcript_mode,
 };
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) use reload_helper::wait_for_predecessor_exit_by_polling;
