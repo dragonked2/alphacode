@@ -164,6 +164,8 @@ test('workflow polling is opt-in and repeated snapshots emit once', async t => {
   const workflow = [];
   const requests = [];
   bridge.onWorkflow(state => workflow.push(state));
+  assert.deepEqual(workflow[0].todos, []);
+  workflow.length = 0;
   bridge.ws = {
     readyState: WebSocket.OPEN,
     send: wire => requests.push(JSON.parse(wire)),
@@ -496,7 +498,7 @@ test('model and effort switches publish only acknowledged changes in the selecte
 
   bridge.setActiveSessionId('other-chat');
   assert.equal(bridge.getModelInfo().model, '');
-  assert.equal(bridge.getModelInfo().catalogAvailable, false);
+  assert.equal(bridge.getModelInfo().catalogAvailable, undefined);
 });
 
 test('provider sign-in surfaces an immediate rejection', async t => {
@@ -544,6 +546,7 @@ test('model choices arrive before session discovery and reject a stale status re
   });
   assert.equal(bridge.getModelInfo().model, 'ready-model');
   bridge.handleBackendResponse({ action: 'status', request_id: id, ok: true });
+  bridge.pollStatus();
   bridge.handleBackendResponse({
     action: 'model_catalog', status_request_id: id, selected_session_id: '__companion__', model: 'stale',
   });
@@ -564,4 +567,44 @@ test('workspace media requests carry workspace context and decode a typed blob',
   const blob = await result;
   assert.equal(blob.type, 'application/pdf');
   assert.equal(await blob.text(), '%PDF-');
+});
+
+ test('a catalog arriving after its fast status response still confirms the model', async t => {
+  const bridge = await loadBridge('late-catalog');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.pollStatus();
+  const id = sent[0].request_id;
+  bridge.handleBackendResponse({ action: 'status', request_id: id, ok: true, selected_session_id: '__companion__' });
+  bridge.handleBackendResponse({ action: 'model_catalog', status_request_id: id, selected_session_id: '__companion__', model: 'ready', provider: 'free', models: ['ready'], model_catalog_available: true });
+  assert.equal(bridge.getModelInfo().model, 'ready');
+});
+
+test('workflow shows observed tool activity even without a saved todo plan', async t => {
+  const bridge = await loadBridge('workflow-live-activity');
+  t.after(() => bridge.stopPolling());
+  const states = [];
+  bridge.onWorkflow(state => states.push(state));
+  bridge.setWorkflowRequested(true);
+  bridge.handleBackendResponse({ action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 1, owned_busy: true,
+    live_tools: [{ id: 'write-one', name: 'write', status: 'running' }] });
+  assert.deepEqual(states.at(-1).activity, [{ id: 'write-one', name: 'write', status: 'running' }]);
+  assert.deepEqual(states.at(-1).todos, []);
+  bridge.handleBackendResponse({ action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 2, owned_busy: false,
+    live_tools: [{ id: 'write-one', name: 'write', status: 'completed' }] });
+  assert.equal(states.at(-1).activity[0].status, 'completed');
+});
+
+test('configured free chat can queue its first prompt before catalog discovery', async t => {
+  const bridge = await loadBridge('instant-free-chat');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.handleBackendResponse({ action: 'subscribe', model: 'Alphax Free', provider: 'alphax-free', subscribed: true });
+  assert.equal(bridge.getModelInfo().model, 'Alphax Free');
+  assert.equal(bridge.getModelInfo().catalogAvailable, undefined);
+  bridge.sendMessage('Write a Python script.', '', '');
+  assert.equal(sent[0].action, 'prompt');
+  assert.equal(sent[0].prompt, 'Write a Python script.');
 });

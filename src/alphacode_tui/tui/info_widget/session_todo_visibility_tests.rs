@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn todo_items_remain_visible_across_session_pages_and_sizes() {
+    let data = InfoWidgetData {
+        model: Some("example".into()),
+        todos: vec![crate::todo::TodoItem {
+            id: "task".into(),
+            content: "Write script".into(),
+            status: "in_progress".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for size in [(40, 12), (26, 5)] {
+        for page in [
+            InfoPageKind::Summary,
+            InfoPageKind::TodosExpanded,
+            InfoPageKind::MemoryExpanded,
+        ] {
+            let lines = render_page(page, &data, Rect::new(0, 0, size.0, size.1));
+            let text = lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert!(
+                text.contains("Write script"),
+                "{page:?} at {size:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
 fn session_overview_shows_the_user_goal_instead_of_the_session_identity() {
     let data = InfoWidgetData {
         model: Some("example".into()),

@@ -40,19 +40,32 @@ impl Bridge {
             return;
         }
         self.last_runtime_probe = Some((Instant::now(), auth_epoch));
-        let action = if auth_epoch != self.last_auth_epoch {
+        let action = if self.model.is_empty() {
+            "model_state"
+        } else if auth_epoch != self.last_auth_epoch {
             "refresh_auth"
         } else {
             "state"
         };
-        if let Some(value) = tokio::time::timeout(
+        let mut response = tokio::time::timeout(
             Duration::from_millis(1200),
             self.desktop_output(action, Some(selected), None),
         )
-        .await
-        .ok()
-        .and_then(Result::ok)
+        .await;
+        // A GUI update may attach to a daemon started by the previous release.
+        if action == "model_state"
+            && matches!(&response, Ok(Err(error)) if {
+                let text = error.to_string().to_ascii_lowercase();
+                text.contains("unsupported") || text.contains("unknown")
+            })
         {
+            response = tokio::time::timeout(
+                Duration::from_millis(1200),
+                self.desktop_output("state", Some(selected), None),
+            )
+            .await;
+        }
+        if let Some(value) = response.ok().and_then(Result::ok) {
             self.runtime_available = true;
             self.last_auth_epoch = auth_epoch;
             self.model = value
@@ -72,11 +85,15 @@ impl Bridge {
                 .to_string();
             if self.is_owned_selected(Some(selected)) {
                 let mut owned = self.owned.lock().unwrap_or_else(|error| error.into_inner());
-                owned.saved = value.get("saved").and_then(Value::as_bool).unwrap_or(false);
-                owned.title = value
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                if let Some(saved) = value.get("saved").and_then(Value::as_bool) {
+                    owned.saved = saved;
+                }
+                if value.get("title").is_some() {
+                    owned.title = value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
             }
             self.models = value
                 .get("models")
@@ -88,7 +105,7 @@ impl Bridge {
                         .map(str::to_string)
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| vec![self.model.clone()]);
             self.model_options = value
                 .get("model_options")
                 .and_then(Value::as_array)

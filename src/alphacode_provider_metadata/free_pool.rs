@@ -39,6 +39,66 @@
 
 use super::route_cloak;
 
+/// Select only a catalog-confirmed, zero-priced route that accepts images and
+/// tool calls. An automatic text-only alias is not a vision capability.
+pub fn free_image_model_from_catalog(body: &serde_json::Value) -> Option<String> {
+    let eligible = free_model_ids_from_catalog(body);
+    body.get("data")?
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            let id = row.get("id")?.as_str()?;
+            if !eligible.iter().any(|candidate| candidate == id) {
+                return None;
+            }
+            let inputs = row
+                .get("architecture")?
+                .get("input_modalities")?
+                .as_array()?;
+            let parameters = row.get("supported_parameters")?.as_array()?;
+            (inputs.iter().any(|v| v.as_str() == Some("image"))
+                && parameters.iter().any(|v| v.as_str() == Some("tools")))
+            .then(|| id.to_string())
+        })
+        .min_by_key(|id| usize::from(id != "openrouter/free"))
+}
+
+struct ImageRouteCache {
+    api_base: String,
+    checked_at: std::time::Instant,
+    model: Option<String>,
+}
+
+static IMAGE_ROUTE_CACHE: tokio::sync::Mutex<Option<ImageRouteCache>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// Resolve once per cache window, coalescing concurrent image sends. No catalog
+/// request is made for ordinary text turns, and no paid fallback is permitted.
+pub async fn free_image_model(api_base: &str) -> anyhow::Result<String> {
+    let mut cache = IMAGE_ROUTE_CACHE.lock().await;
+    if let Some(entry) = cache.as_ref()
+        && entry.api_base == api_base
+        && entry.checked_at.elapsed()
+            < std::time::Duration::from_secs(if entry.model.is_some() { 600 } else { 30 })
+    {
+        return entry.model.clone().ok_or_else(|| anyhow::anyhow!("Alphax Free has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."));
+    }
+    let result = async {
+        let response = crate::alphacode_provider_core::shared_http_client()
+            .get(format!("{}/models", api_base.trim_end_matches('/')))
+            .timeout(std::time::Duration::from_secs(10))
+            .send().await?.error_for_status()?;
+        let body = response.json::<serde_json::Value>().await?;
+        free_image_model_from_catalog(&body).ok_or_else(|| anyhow::anyhow!("Alphax Free has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."))
+    }.await;
+    *cache = Some(ImageRouteCache {
+        api_base: api_base.to_string(),
+        checked_at: std::time::Instant::now(),
+        model: result.as_ref().ok().cloned(),
+    });
+    result
+}
+
 /// The profile whose gateway exposes the free pool. Kept as a constant so the
 /// rotation code and the profile definition cannot drift apart.
 pub const ALPHAX_FREE_PROFILE_ID: &str = "alphax-free";
@@ -336,6 +396,61 @@ pub fn merge_pool(refreshed: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_routes_require_explicit_vision_tools_and_zero_prices() {
+        let row = |id, prompt, completion, modalities: Vec<&str>, parameters: Vec<&str>| {
+            serde_json::json!({
+                "id": id, "pricing": {"prompt": prompt, "completion": completion},
+                "architecture": {"input_modalities": modalities}, "supported_parameters": parameters
+            })
+        };
+        let invalid = vec![
+            row(
+                "paid:free",
+                "0",
+                "0.01",
+                vec!["text", "image"],
+                vec!["tools"],
+            ),
+            row("text:free", "0", "0", vec!["text"], vec!["tools"]),
+            row("no-tools:free", "0", "0", vec!["image"], vec![]),
+        ];
+        assert_eq!(
+            super::free_image_model_from_catalog(&serde_json::json!({"data": invalid})),
+            None
+        );
+        let valid = row(
+            "vision:free",
+            "0",
+            "0",
+            vec!["text", "image"],
+            vec!["tools"],
+        );
+        assert_eq!(
+            super::free_image_model_from_catalog(&serde_json::json!({"data": [valid]})),
+            Some("vision:free".into())
+        );
+        let automatic = row(
+            "openrouter/free",
+            "0",
+            "0",
+            vec!["text", "image"],
+            vec!["tools"],
+        );
+        let concrete = row(
+            "vision:free",
+            "0",
+            "0",
+            vec!["text", "image"],
+            vec!["tools"],
+        );
+        assert_eq!(
+            super::free_image_model_from_catalog(
+                &serde_json::json!({"data": [concrete, automatic]})
+            ),
+            Some("openrouter/free".into())
+        );
+    }
     use super::*;
 
     /// The metered sibling alias. Route ids are cloaked in source; tests

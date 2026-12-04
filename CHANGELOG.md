@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- GUI chat readiness no longer waits behind full model-catalog discovery;
+  late catalog responses are accepted without blocking prompt delivery.
+- Alphax Free image messages choose a catalog-confirmed, zero-priced route
+  with image and tool support instead of a text-only automatic route.
+- Workflow displays observed live tool activity even when no explicit plan or
+  checklist was created; newly opened views receive the current workflow state.
+- Todo items stay visible in the Session widget summary and memory view.
 - Restored complete release downloads for Linux, Alpine Linux, macOS, and
   Windows, with a combined checksum file covering all eight archives.
 - Release announcements now reach Discord after verification and publication;

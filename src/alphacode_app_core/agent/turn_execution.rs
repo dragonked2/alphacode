@@ -375,6 +375,13 @@ impl Agent {
         self.current_turn_system_reminder =
             system_reminder.filter(|value| !value.trim().is_empty());
 
+        if !images.is_empty() {
+            let reminder = self
+                .current_turn_system_reminder
+                .get_or_insert_with(String::new);
+            reminder.push_str("\nThe user's attached images are supplied as image content blocks in this message, not only filenames. Inspect those visual inputs directly when answering image questions. The read tool can also inspect supported image files on disk. If image content is unavailable or unsupported, explain that concrete limitation rather than claiming the entire toolset cannot inspect images. Never invent unseen visual details.");
+        }
+
         let mut blocks: Vec<ContentBlock> = images
             .into_iter()
             .map(|(media_type, data)| ContentBlock::Image { media_type, data })

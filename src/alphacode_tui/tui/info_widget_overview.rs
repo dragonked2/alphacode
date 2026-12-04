@@ -85,10 +85,18 @@ fn compact_git_height(data: &InfoWidgetData) -> u16 {
 fn compact_overview_height(data: &InfoWidgetData, inner_width: usize) -> u16 {
     session_identity_height(data, inner_width)
         + compact_telemetry_height(data)
-        + u16::from(!data.todos.is_empty())
+        + pinned_todos_height(data)
         + compact_background_height(data)
         + compact_compaction_height(data)
         + compact_git_height(data)
+}
+
+pub(super) fn pinned_todos_height(data: &InfoWidgetData) -> u16 {
+    if data.todos.is_empty() {
+        0
+    } else {
+        1 + data.todos.len().min(5) as u16 + u16::from(data.todos.len() > 5)
+    }
 }
 
 fn expanded_todos_height(data: &InfoWidgetData) -> u16 {
@@ -126,7 +134,7 @@ fn expanded_memory_height(data: &InfoWidgetData) -> u16 {
                 height += 1;
             }
         }
-        return height;
+        return height + pinned_todos_height(data);
     }
     0
 }
@@ -189,7 +197,7 @@ mod tests {
                     InfoPageKind::MemoryExpanded,
                 ]
         );
-        assert_eq!(layout.max_page_height, 2);
+        assert_eq!(layout.max_page_height, 3);
     }
 
     #[test]

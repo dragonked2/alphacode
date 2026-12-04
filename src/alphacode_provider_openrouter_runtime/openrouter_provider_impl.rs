@@ -44,10 +44,25 @@ impl Provider for OpenRouterProvider {
         _resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
         let fixed_model = self.fixed_profile_model();
-        let model = match fixed_model {
+        let mut model = match fixed_model {
             Some(model) => model.to_owned(),
             None => self.model.read().await.clone(),
         };
+        // The free automatic text route can accept the request but ignore its
+        // image parts. Choose a live, zero-priced vision+tools route before
+        // request serialization; retry/backoff behavior is unchanged.
+        if self.profile_id.as_deref()
+            == Some(crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID)
+            && messages.iter().any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Image { .. }))
+            })
+        {
+            model = crate::alphacode_provider_metadata::free_pool::free_image_model(&self.api_base)
+                .await?;
+        }
         let reasoning_effort = self.reasoning_effort();
         let thinking_override = Self::thinking_override();
         // Moonshot's dedicated Kimi coding endpoint enables thinking server-side

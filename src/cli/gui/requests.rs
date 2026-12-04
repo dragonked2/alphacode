@@ -155,12 +155,26 @@ impl Bridge {
                 if ready {
                     self.ensure_owned_chat();
                 }
+                // Read local configuration, not a remote model catalog, for
+                // the first frame. The live model actor confirms/replaces it.
+                let configuration = crate::config::config();
+                let configured = &configuration.provider;
+                let initial_model = (!has_target_session).then(|| {
+                    hidden_pool_models_to_display_names(
+                        configured.default_model.iter().cloned().collect(),
+                    )
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                });
                 json!({
                     "ok": true,
                     "action": "subscribe",
                     "subscribed": ready,
                     "needs_workspace": !ready,
                     "working_dir": restored,
+                    "model": initial_model,
+                    "provider": configured.default_provider,
                 })
             }
             "dictate" => match self.submit_dictate().await {

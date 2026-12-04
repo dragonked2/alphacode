@@ -107,7 +107,15 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
               </p>
             ) : (
               <>
-                {tab === 'todos' && <TodosTab todos={workflow.todos} />}
+                {tab === 'todos' && <>
+                  <TodosTab todos={workflow.todos} />
+                  {!!workflow.activity?.length && <div className="mt-3 space-y-2" aria-live="polite">
+                    <h3 className="text-xs font-semibold">{isAr ? 'النشاط الفعلي' : 'Live activity'}</h3>
+                    {workflow.activity.map(item => <div key={item.id} className="text-xs flex justify-between gap-2">
+                      <span>{item.name}</span><span>{item.status}</span>
+                    </div>)}
+                  </div>}
+                </>}
                 {tab === 'plan' && <PlanTab plan={workflow.plan} />}
                 {tab === 'agents' && <AgentsTab agents={workflow.agents} />}
               </>

@@ -203,6 +203,7 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
     let mut described = visible;
     for (name, hint) in [
         ("alphagrep", "code search, symbols, outlines and traces"),
+        ("read", "inspect text, images and PDFs on disk"),
         ("webfetch", "retrieve and inspect a specific web page"),
         (
             "browser",

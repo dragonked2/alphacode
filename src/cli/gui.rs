@@ -596,7 +596,6 @@ fn compute_session_cost_usd(
 
 impl Bridge {
     async fn snapshot(&mut self, selected: Option<&str>) -> Value {
-        self.refresh_runtime_context(selected).await;
         let visible: HashSet<String> = crate::session::user_session_presence()
             .into_iter()
             .map(|presence| presence.session_id)
@@ -813,12 +812,6 @@ impl Bridge {
             "selected_session_id": selected,
             "selected_reply": selected_reply,
             "activity": self.activity,
-            "model": self.model,
-            "provider": self.provider,
-            "effort": self.effort,
-            "models": self.models,
-            "model_options": self.model_options,
-            "model_catalog_available": self.runtime_available,
             "dictation_available": dictation_available,
             "workflow": workflow,
             "provider_connection": self.connections.status(),
@@ -864,6 +857,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     let live_sessions = Arc::new(Mutex::new(BTreeMap::<String, CompanionSession>::new()));
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let capability_owned = owned_rx.clone();
+    let model_owned = owned_rx.clone();
     let live_tx = out_tx.clone();
     let live_handle = tokio::spawn(async move {
         loop {
@@ -926,31 +920,83 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
         }
     });
 
+    // Model discovery can touch slow provider catalogs. Coalesce status probes
+    // independently so neither session discovery nor prompt delivery waits on it.
+    let (model_tx, mut model_rx) = watch::channel::<Option<(Option<String>, Option<String>)>>(None);
+    let model_output = out_tx.clone();
+    let model_sessions = Arc::clone(&live_sessions);
+    let model_cache = Arc::new(Mutex::new(None::<Value>));
+    let model_cache_worker = Arc::clone(&model_cache);
+    let model_handle = tokio::spawn(async move {
+        let mut context = Bridge::default();
+        while model_rx.changed().await.is_ok() {
+            let Some((selected, request_id)) = model_rx.borrow_and_update().clone() else {
+                continue;
+            };
+            if !Arc::ptr_eq(&context.owned, &*model_owned.borrow()) {
+                context = Bridge::default();
+            }
+            context.owned = Arc::clone(&*model_owned.borrow());
+            context.sessions = model_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            context.refresh_runtime_context(selected.as_deref()).await;
+            let response = json!({
+                "action": "model_catalog", "status_request_id": request_id,
+                "selected_session_id": selected,
+                "model": context.model, "provider": context.provider,
+                "effort": context.effort, "models": context.models,
+                "model_options": context.model_options,
+                "model_catalog_available": if context.model.is_empty() && context.owned.lock().unwrap_or_else(|e| e.into_inner()).session_id.is_none() { Value::Null } else { json!(context.runtime_available) },
+            });
+            *model_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(response.clone());
+            if model_output.send(response).is_err() {
+                break;
+            }
+        }
+    });
+
+    let (history_tx, mut history_rx) = watch::channel::<Option<(u32, Option<String>)>>(None);
+    let history_output = out_tx.clone();
+    let history_handle = tokio::spawn(async move {
+        while history_rx.changed().await.is_ok() {
+            let Some((limit, request_id)) = history_rx.borrow_and_update().clone() else {
+                continue;
+            };
+            let mut context = Bridge::with_saved_state();
+            let request = BridgeRequest {
+                action: "sessions".into(),
+                limit: Some(limit),
+                ..Default::default()
+            };
+            let mut response = context.handle_bridge_request(request).await;
+            if let Some(id) = request_id {
+                response["request_id"] = json!(id);
+            }
+            if history_output.send(response).is_err() {
+                break;
+            }
+        }
+    });
+
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<(BridgeRequest, Option<String>)>();
     let out_tx_worker = out_tx.clone();
     let live_sessions_worker = Arc::clone(&live_sessions);
     let worker_handle = tokio::spawn(async move {
         while let Some((request, req_id_echo)) = work_rx.recv().await {
             if request.action == "status" {
-                state
-                    .refresh_runtime_context(request.session_id.as_deref())
-                    .await;
-                if out_tx_worker
-                    .send(json!({
-                        "action": "model_catalog",
-                        "status_request_id": req_id_echo,
-                        "selected_session_id": request.session_id,
-                        "model": state.model,
-                        "provider": state.provider,
-                        "effort": state.effort,
-                        "models": state.models,
-                        "model_options": state.model_options,
-                        "model_catalog_available": state.runtime_available,
-                    }))
-                    .is_err()
-                {
-                    break;
-                }
+                model_tx.send_replace(Some((request.session_id.clone(), req_id_echo.clone())));
+            }
+            if let Some(catalog) = model_cache_worker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                && catalog["selected_session_id"].as_str() == request.session_id.as_deref()
+            {
+                state.model = catalog["model"].as_str().unwrap_or_default().to_string();
+                state.provider = catalog["provider"].as_str().unwrap_or_default().to_string();
+                state.effort = catalog["effort"].as_str().unwrap_or("auto").to_string();
             }
             let refresh_sessions = matches!(
                 request.action.as_str(),
@@ -1006,6 +1052,9 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                     }
                     let _ = output.send(response);
                 }));
+            }
+            Ok(request) if request.action == "sessions" => {
+                history_tx.send_replace(Some((request.limit.unwrap_or(400), req_id_echo)));
             }
             Ok(request) if request.action == "capabilities" => {
                 capability_tx.send_replace(Some((request.session_id, req_id_echo)));
@@ -1071,8 +1120,12 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
     }
     live_handle.abort();
     capability_handle.abort();
+    model_handle.abort();
+    history_handle.abort();
     let _ = live_handle.await;
     let _ = capability_handle.await;
+    let _ = model_handle.await;
+    let _ = history_handle.await;
     drop(out_tx);
     let _ = writer_handle.await;
     Ok(())

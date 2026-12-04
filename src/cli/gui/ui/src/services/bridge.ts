@@ -52,6 +52,7 @@ export interface SwarmMessageItem {
 }
 
 export interface WorkflowState {
+  activity?: Array<{ id: string; name: string; status: string }>;
   available?: boolean;
   detail?: string;
   todos: TodoItem[];
@@ -469,6 +470,8 @@ class BridgeService {
   private messageHandlers = new Set<MessageHandler>();
   private statusHandlers = new Set<StatusHandler>();
   private workflowRequested = false;
+  private workflowState: WorkflowState = { todos: [], agents: [], plan: '' };
+  private workflowActivity: NonNullable<WorkflowState['activity']> = [];
   private workflowSnapshot = '';
   private modelSnapshot = '';
   private sessionsSnapshot = '';
@@ -493,7 +496,7 @@ class BridgeService {
     effort: 'auto',
     models: [],
     modelOptions: [],
-    catalogAvailable: false,
+    catalogAvailable: undefined,
   };
 
   private capabilities: CapabilitiesInfo = {
@@ -739,7 +742,7 @@ class BridgeService {
         effort: 'auto',
         models: [],
         modelOptions: [],
-        catalogAvailable: false,
+        catalogAvailable: undefined,
       };
       this.modelSnapshot = JSON.stringify(this.modelInfo);
       this.notify(this.modelInfoHandlers, handler => handler(this.modelInfo));
@@ -751,12 +754,14 @@ class BridgeService {
 
   private resetWorkflow(detail?: string) {
     this.workflowSnapshot = '';
+    this.workflowActivity = [];
     const state: WorkflowState = {
       todos: [],
       agents: [],
       plan: '',
       ...(detail ? { available: false, detail } : {}),
     };
+    this.workflowState = state;
     this.notify(this.workflowHandlers, handler => handler(state));
   }
 
@@ -838,7 +843,7 @@ class BridgeService {
 
     if (data.action === 'model_catalog') {
       if (typeof data.status_request_id !== 'string'
-        || data.status_request_id !== this.activeStatusRequest?.id
+        || data.status_request_id !== `status-${this.statusSeq}`
         || this.statusSeq <= this.minValidStatusSeq) return;
       this.applyBroadcastFields(data);
       return;
@@ -1205,7 +1210,8 @@ class BridgeService {
             detail: member.detail ? String(member.detail) : undefined,
             brief: member.brief ? String(member.brief) : undefined,
           })),
-          plan: planStr,
+          plan: planStr || rawTodos.map((item: Record<string, unknown>) => `• ${String(item.content || item.title || '')}`).join('\n'),
+          activity: this.workflowActivity,
           swarmMessages: rawMessages.map((m: Record<string, unknown>, idx: number) => ({
             seq: Number(m.seq ?? idx + 1),
             agent: String(m.agent || 'agent'),
@@ -1215,6 +1221,7 @@ class BridgeService {
           })),
         };
 
+        this.workflowState = workflowState;
         this.notify(this.workflowHandlers, h => h(workflowState));
       }
     }
@@ -1231,6 +1238,16 @@ class BridgeService {
     const isOwnedActive =
       this.activeSessionId === '__companion__' ||
       (typeof data.owned_session_id === 'string' && data.owned_session_id === this.activeSessionId);
+    if (this.workflowRequested && isOwnedActive && Array.isArray(data.live_tools)) {
+      const activity = (data.live_tools as Array<Record<string, unknown>>).slice(-100).map((tool, index) => ({
+        id: String(tool.id || index), name: String(tool.name || 'tool'), status: String(tool.status || 'running'),
+      }));
+      if (JSON.stringify(activity) !== JSON.stringify(this.workflowActivity)) {
+        this.workflowActivity = activity;
+        this.workflowState = { ...this.workflowState, activity };
+        this.notify(this.workflowHandlers, handler => handler(this.workflowState));
+      }
+    }
     const sessionsList = Array.isArray(data.sessions) ? (data.sessions as Array<Record<string, unknown>>) : [];
     const activeBackendSession =
       sessionsList.find(s => String(s.id || '') === this.activeSessionId) ??
@@ -2146,6 +2163,7 @@ class BridgeService {
 
   onWorkflow(h: WorkflowHandler) {
     this.workflowHandlers.add(h);
+    h(this.workflowState);
     return () => {
       this.workflowHandlers.delete(h);
     };

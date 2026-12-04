@@ -2214,10 +2214,27 @@ fn render_page(kind: InfoPageKind, data: &InfoWidgetData, inner: Rect) -> Vec<Li
     match kind {
         InfoPageKind::Summary => render_sections(data, inner),
         InfoPageKind::TodosExpanded => render_todos_expanded(data, inner),
-        InfoPageKind::MemoryExpanded => data
-            .memory_info
-            .as_ref()
-            .map_or_else(Vec::new, |memory| render_memory_expanded(memory, inner)),
+        InfoPageKind::MemoryExpanded => {
+            let todo_height =
+                super::info_widget_overview::pinned_todos_height(data).min(inner.height);
+            let mut lines = render_todos_widget(
+                data,
+                Rect {
+                    height: todo_height,
+                    ..inner
+                },
+            );
+            if let Some(memory) = &data.memory_info {
+                lines.extend(render_memory_expanded(
+                    memory,
+                    Rect {
+                        height: inner.height.saturating_sub(todo_height),
+                        ..inner
+                    },
+                ));
+            }
+            lines
+        }
     }
 }
 
@@ -2353,7 +2370,19 @@ fn render_sections(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
         lines.push(line);
     }
 
-    lines.extend(render_todos_compact(data, inner));
+    let todo_height = super::info_widget_overview::pinned_todos_height(data)
+        .min(inner.height.saturating_sub(lines.len() as u16));
+    if todo_height > 1 {
+        lines.extend(render_todos_widget(
+            data,
+            Rect {
+                height: todo_height,
+                ..inner
+            },
+        ));
+    } else if todo_height == 1 {
+        lines.extend(render_todos_compact(data, inner));
+    }
 
     // Background tasks info
     if let Some(info) = &data.background_info

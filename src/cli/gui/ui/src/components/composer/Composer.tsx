@@ -197,7 +197,6 @@ export function Composer({
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
   const canSend = hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
-    && (!waitingForModel || /^(?:\/model(?:\s|$)|\/clear$)/i.test(text.trim()))
     && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
   const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
 
@@ -949,7 +948,7 @@ ${detail.prompt}` : detail.prompt;
 
           {waitingForModel && (
             <span role="status" className="text-xs text-[var(--ac-text-muted)]">
-              {isAr ? 'جارٍ تأكيد النموذج…' : 'Waiting for the chat model…'}
+              {isAr ? 'جارٍ الاتصال بالمحادثة — يمكنك إرسال رسالتك الآن' : 'Connecting to chat — you can send your message now'}
             </span>
           )}
           {isTooLarge && (
