@@ -199,7 +199,7 @@ class RealWorkflowTests(unittest.TestCase):
             "the release job must check out the repo before the Discord step",
         )
 
-    def test_discord_announcement_requires_explicit_dispatch_opt_in(self):
+    def test_discord_announcement_on_tags_and_opt_in_dispatch(self):
         document = yaml.safe_load(
             (_SCRIPT.parents[1] / ".github/workflows/release.yml").read_text(
                 encoding="utf-8"
@@ -216,7 +216,7 @@ class RealWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             announce["if"],
-            "github.event_name == 'workflow_dispatch' && inputs.announce_discord",
+            "github.event_name == 'push' || inputs.announce_discord",
         )
 
 
