@@ -571,7 +571,7 @@ ${detail.prompt}` : detail.prompt;
   );
 
   const selectedModel =
-    modelList.find(m => m.id === model) || (model ? { id: model, label: model, provider: modelInfo.provider || '' } : null);
+    modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '' } : null);
   const modelStatus = connection === 'disconnected'
     ? (isAr ? 'غير متصل بالمحرك' : 'Engine disconnected')
     : connection === 'connecting'
