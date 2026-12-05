@@ -169,6 +169,7 @@ impl App {
         // serve this request yet, so the wait is a sleep rather than a
         // reconnect watch.
         let mut provider_busy_retries: u32 = 0;
+        let mut partial_resume_attempts: u32 = 0;
 
         'turn_loop: loop {
             // Mark the turn as in-flight work: from here until the turn ends,
@@ -925,6 +926,7 @@ impl App {
                                     }
                                     StreamEvent::Error { message, retry_after_secs } => {
                                         let no_partial_output = text_content.is_empty()
+                                            && reasoning_content.is_empty()
                                             && tool_calls.is_empty()
                                             && current_tool.is_none()
                                             && self.streaming.streaming_text.is_empty()
@@ -937,6 +939,28 @@ impl App {
                                             } else {
                                                 1
                                             };
+                                        if !no_partial_output && !provider_manages_tools {
+                                            self.preserve_interrupted_response(
+                                                &text_content, &reasoning_content, &provider_name,
+                                                store_reasoning_content,
+                                            )?;
+                                            let error = match retry_after_secs {
+                                                Some(seconds) => format!("{message}\n\"retry_after_seconds\":{seconds}"),
+                                                None => message.clone(),
+                                            };
+                                            if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
+                                                &error, &self.provider.display_name(), &mut partial_resume_attempts,
+                                            ) {
+                                                self.prepare_partial_response_resume(partial_resume_attempts, delay)?;
+                                                if !self.wait_for_retry_with_input(
+                                                    tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
+                                                    bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
+                                                ).await? {
+                                                    return Ok(());
+                                                }
+                                                continue 'turn_loop;
+                                            }
+                                        }
                                         if no_partial_output
                                             && provider_busy_retries < busy_retry_budget
                                             && !provider_manages_tools
@@ -1234,10 +1258,29 @@ impl App {
                             }
                             Some(Err(e)) => {
                                 let no_partial_output = text_content.is_empty()
+                                            && reasoning_content.is_empty()
                                     && tool_calls.is_empty()
                                     && current_tool.is_none()
                                     && self.streaming.streaming_text.is_empty()
                                     && !saw_message_end;
+                                if !no_partial_output && !provider_manages_tools {
+                                    self.preserve_interrupted_response(
+                                        &text_content, &reasoning_content, &provider_name,
+                                        store_reasoning_content,
+                                    )?;
+                                    if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
+                                        &format!("{e:#}"), &self.provider.display_name(), &mut partial_resume_attempts,
+                                    ) {
+                                        self.prepare_partial_response_resume(partial_resume_attempts, delay)?;
+                                        if !self.wait_for_retry_with_input(
+                                            tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
+                                            bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
+                                        ).await? {
+                                            return Ok(());
+                                        }
+                                        continue 'turn_loop;
+                                    }
+                                }
                                 if network_retry_available && !provider_manages_tools && no_partial_output
                                     && let Some(reason) = crate::network_retry::classify_network_interruption(e.as_ref())
                                 {
@@ -1304,9 +1347,6 @@ impl App {
                     crate::logging::warn(&format!(
                         "Failed to save session after assistant message: {e}"
                     ));
-                }
-                for tc in &tool_calls {
-                    self.tool_result_ids.insert(tc.id.clone());
                 }
                 Some(message_id)
             } else {
@@ -1397,10 +1437,10 @@ impl App {
 
             // Execute tools with input handling (non-blocking)
             // SDK may have executed some tools, but custom tools need local execution
-            if !self
+            let tool_execution_result = self
                 .execute_interactive_tools(
-                    tool_calls,
-                    sdk_tool_results,
+                    &tool_calls,
+                    &mut sdk_tool_results,
                     tool_execution::InteractiveToolContext {
                         terminal,
                         event_stream,
@@ -1409,8 +1449,11 @@ impl App {
                         assistant_message_id,
                     },
                 )
-                .await?
-            {
+                .await;
+            if tool_execution_result.is_err() {
+                self.finish_failed_tool_batch(&tool_calls, &sdk_tool_results)?;
+            }
+            if !tool_execution_result? {
                 return Ok(());
             }
 

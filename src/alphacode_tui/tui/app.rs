@@ -116,6 +116,7 @@ mod tui_state;
 mod turn;
 mod turn_memory;
 mod turn_notify;
+mod turn_recovery;
 mod ui_prefs;
 
 pub(crate) use self::state_ui_storage::compact_display_messages_for_storage;

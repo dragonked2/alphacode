@@ -331,6 +331,24 @@ fn narrow_reconnect_frame_keeps_status_and_stop_action_visible() {
 }
 
 #[test]
+fn partial_resume_frame_shows_saved_session_and_expected_wait() {
+    let _lock = viewport_snapshot_test_lock();
+    clear_flicker_frame_history_for_tests();
+    let mut state = working_state(Vec::new(), None);
+    state.status = ProcessingStatus::WaitingForNetwork {
+        listener:
+            "resuming partial response - attempt 1, expected wait 10s; session saved; Esc to stop"
+                .into(),
+    };
+    let (rows, _) = draw_frame(&state, 240, 24);
+    let screen = rows.join("\n");
+    assert!(screen.contains("resuming partial response"), "{screen}");
+    assert!(screen.contains("expected wait 10s"), "{screen}");
+    assert!(screen.contains("session saved"), "{screen}");
+    assert!(screen.contains("Esc"), "{screen}");
+}
+
+#[test]
 fn long_draft_keeps_its_cursor_visible_even_with_one_input_row() {
     let _lock = viewport_snapshot_test_lock();
     let mut state = working_state(Vec::new(), None);
