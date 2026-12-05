@@ -12,8 +12,8 @@ pub(super) struct InteractiveToolContext<'a> {
 impl App {
     pub(super) async fn execute_interactive_tools(
         &mut self,
-        tool_calls: Vec<ToolCall>,
-        mut sdk_tool_results: std::collections::HashMap<String, (String, bool)>,
+        tool_calls: &[ToolCall],
+        sdk_tool_results: &mut std::collections::HashMap<String, (String, bool)>,
         context: InteractiveToolContext<'_>,
     ) -> Result<bool> {
         let InteractiveToolContext {
@@ -23,9 +23,10 @@ impl App {
             status_spinner_renderer,
             assistant_message_id,
         } = context;
-        for tc in tool_calls {
+        let mut remaining_calls = tool_calls.iter();
+        while let Some(tc) = remaining_calls.next() {
             self.status = ProcessingStatus::RunningTool(tc.name.clone());
-            self.observe_tool_call(&tc);
+            self.observe_tool_call(tc);
             if matches!(tc.name.as_str(), "memory") {
                 crate::memory::set_state(
                     crate::alphacode_tui::tui::info_widget::MemoryState::Embedding,
@@ -66,9 +67,9 @@ impl App {
                 };
                 let _ = self.replace_latest_tool_display_message(&tc.id, None, display_output);
 
-                self.observe_tool_result(&tc, &sdk_content, sdk_is_error, None);
-                self.note_tool_completed(&tc, sdk_is_error);
-                self.note_todo_gate_result(&tc, &sdk_content, sdk_is_error);
+                self.observe_tool_result(tc, &sdk_content, sdk_is_error, None);
+                self.note_tool_completed(tc, sdk_is_error);
+                self.note_todo_gate_result(tc, &sdk_content, sdk_is_error);
 
                 self.add_provider_message(Message {
                     role: Role::User,
@@ -139,6 +140,9 @@ impl App {
                                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                                     self.handle_turn_key_burst(key, event_stream);
                                     if self.cancel_requested {
+                                        self.record_interrupted_tool_outputs(
+                                            tc, remaining_calls.as_slice(), sdk_tool_results,
+                                        )?;
                                         self.cancel_requested = false;
                                         self.interleave_message = None;
                                         self.pending_soft_interrupts.clear();
@@ -310,9 +314,9 @@ impl App {
                 }],
                 Some(tool_duration_ms),
             );
-            self.observe_tool_result(&tc, &output, is_error, tool_title.as_deref());
-            self.note_tool_completed(&tc, is_error);
-            self.note_todo_gate_result(&tc, &output, is_error);
+            self.observe_tool_result(tc, &output, is_error, tool_title.as_deref());
+            self.note_tool_completed(tc, is_error);
+            self.note_todo_gate_result(tc, &output, is_error);
             if let Err(e) = self.session.save() {
                 crate::logging::warn(&format!("Failed to save session after tool result: {e}"));
             }

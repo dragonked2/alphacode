@@ -783,6 +783,7 @@ impl App {
         self.tool_output_scan_index = self.local_transcript_message_count();
 
         if repaired > 0 {
+            crate::alphacode_app_core::agent::note_missing_tool_output_repairs(repaired);
             self.reseed_compaction_from_provider_messages();
             if let Err(e) = self.session.save() {
                 crate::logging::warn(&format!("Failed to save session: {e}"));

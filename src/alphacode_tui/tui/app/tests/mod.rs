@@ -649,4 +649,5 @@ pub mod tests {
     include!("terminal_setup_command.rs");
     include!("todo_card.rs");
     include!("transcript_search.rs");
+    include!("turn_recovery.rs");
 }

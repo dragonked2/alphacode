@@ -350,6 +350,33 @@ impl App {
                         match result {
                             Ok(stream) => break stream,
                             Err(err) => {
+                                let error = format!("{err:#}");
+                                let busy_retry_budget = if crate::alphacode_provider_core::retry::embedded_http_status(&error) == Some(429) {
+                                    crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(&self.provider.display_name())
+                                } else { 1 };
+                                if !self.provider.handles_tools_internally()
+                                    && provider_busy_retries < busy_retry_budget
+                                    && crate::alphacode_app_core::agent::is_provider_busy_error(&error)
+                                    && let Some(wait) = App::provider_busy_backoff(
+                                        provider_busy_retries,
+                                        crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(&error),
+                                    )
+                                {
+                                    provider_busy_retries += 1;
+                                    self.status = ProcessingStatus::WaitingForNetwork {
+                                        listener: format!(
+                                            "provider busy - retry {}/{} in {}s",
+                                            provider_busy_retries, busy_retry_budget, wait.as_secs(),
+                                        ),
+                                    };
+                                    if !self.wait_for_retry_with_input(
+                                        tokio::time::sleep(wait), terminal, event_stream,
+                                        bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
+                                    ).await? {
+                                        return Ok(());
+                                    }
+                                    continue 'turn_loop;
+                                }
                                 if network_retry_available
                                     && let Some(reason) = crate::network_retry::classify_network_interruption(err.as_ref())
                                 {
@@ -468,6 +495,12 @@ impl App {
                                         self.interleave_message = None;
                                         self.pending_soft_interrupts.clear();
                                         self.pending_soft_interrupt_requests.clear();
+                                        if !provider_manages_tools {
+                                            self.preserve_interrupted_response(
+                                                &text_content, &reasoning_content, &provider_name,
+                                                store_reasoning_content,
+                                            )?;
+                                        } else {
                                         // Save partial assistant response before clearing
                                         if let Some(tool) = current_tool.take() {
                                             tool_calls.push(tool);
@@ -529,6 +562,7 @@ impl App {
                                                 }
                                             }
                                         }
+                                        }
                                         self.clear_streaming_render_state();
                                         self.stream_buffer.clear();
                                         self.streaming_tool_calls.clear();
@@ -538,6 +572,12 @@ impl App {
                                     }
                                     // Check for interleave request (Shift+Enter)
                                     if let Some(interleave_msg) = self.interleave_message.take() {
+                                        if !provider_manages_tools {
+                                            self.preserve_interrupted_response(
+                                                &text_content, &reasoning_content, &provider_name,
+                                                store_reasoning_content,
+                                            )?;
+                                        } else {
                                         // Save partial assistant response if any
                                         if !text_content.is_empty() || !tool_calls.is_empty() {
                                             // Complete any pending tool
@@ -594,6 +634,7 @@ impl App {
                                                 });
                                                 }
                                             }
+                                        }
                                         }
                                         // Add user's interleaved message
                                         self.add_provider_message(Message::user(&interleave_msg));
@@ -925,6 +966,7 @@ impl App {
                                     }
                                     StreamEvent::Error { message, retry_after_secs } => {
                                         let no_partial_output = text_content.is_empty()
+                                            && reasoning_content.is_empty()
                                             && tool_calls.is_empty()
                                             && current_tool.is_none()
                                             && self.streaming.streaming_text.is_empty()
@@ -937,6 +979,28 @@ impl App {
                                             } else {
                                                 1
                                             };
+                                        if !no_partial_output && !provider_manages_tools {
+                                            self.preserve_interrupted_response(
+                                                &text_content, &reasoning_content, &provider_name,
+                                                store_reasoning_content,
+                                            )?;
+                                            let error = match retry_after_secs {
+                                                Some(seconds) => format!("{message}\n\"retry_after_seconds\":{seconds}"),
+                                                None => message.clone(),
+                                            };
+                                            if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
+                                                &error, &self.provider.display_name(), &mut provider_busy_retries,
+                                            ) {
+                                                self.prepare_partial_response_resume(provider_busy_retries, delay)?;
+                                                if !self.wait_for_retry_with_input(
+                                                    tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
+                                                    bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
+                                                ).await? {
+                                                    return Ok(());
+                                                }
+                                                continue 'turn_loop;
+                                            }
+                                        }
                                         if no_partial_output
                                             && provider_busy_retries < busy_retry_budget
                                             && !provider_manages_tools
@@ -1234,10 +1298,29 @@ impl App {
                             }
                             Some(Err(e)) => {
                                 let no_partial_output = text_content.is_empty()
+                                    && reasoning_content.is_empty()
                                     && tool_calls.is_empty()
                                     && current_tool.is_none()
                                     && self.streaming.streaming_text.is_empty()
                                     && !saw_message_end;
+                                if !no_partial_output && !provider_manages_tools {
+                                    self.preserve_interrupted_response(
+                                        &text_content, &reasoning_content, &provider_name,
+                                        store_reasoning_content,
+                                    )?;
+                                    if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
+                                        &format!("{e:#}"), &self.provider.display_name(), &mut provider_busy_retries,
+                                    ) {
+                                        self.prepare_partial_response_resume(provider_busy_retries, delay)?;
+                                        if !self.wait_for_retry_with_input(
+                                            tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
+                                            bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
+                                        ).await? {
+                                            return Ok(());
+                                        }
+                                        continue 'turn_loop;
+                                    }
+                                }
                                 if network_retry_available && !provider_manages_tools && no_partial_output
                                     && let Some(reason) = crate::network_retry::classify_network_interruption(e.as_ref())
                                 {
@@ -1304,9 +1387,6 @@ impl App {
                     crate::logging::warn(&format!(
                         "Failed to save session after assistant message: {e}"
                     ));
-                }
-                for tc in &tool_calls {
-                    self.tool_result_ids.insert(tc.id.clone());
                 }
                 Some(message_id)
             } else {
@@ -1397,10 +1477,10 @@ impl App {
 
             // Execute tools with input handling (non-blocking)
             // SDK may have executed some tools, but custom tools need local execution
-            if !self
+            let tool_execution_result = self
                 .execute_interactive_tools(
-                    tool_calls,
-                    sdk_tool_results,
+                    &tool_calls,
+                    &mut sdk_tool_results,
                     tool_execution::InteractiveToolContext {
                         terminal,
                         event_stream,
@@ -1409,8 +1489,11 @@ impl App {
                         assistant_message_id,
                     },
                 )
-                .await?
-            {
+                .await;
+            if tool_execution_result.is_err() {
+                self.finish_failed_tool_batch(&tool_calls, &sdk_tool_results)?;
+            }
+            if !tool_execution_result? {
                 return Ok(());
             }
 

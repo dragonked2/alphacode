@@ -16,8 +16,10 @@ mod parallel_tools;
 mod playbook_match;
 pub(crate) mod prompting;
 mod provider;
+#[cfg(test)]
+pub(crate) mod recovery_fixtures;
 mod response_recovery;
-pub(crate) use response_recovery::is_provider_busy_error;
+pub(crate) use response_recovery::{is_provider_busy_error, provider_error_continuation_delay};
 mod security_integration;
 pub(crate) use response_recovery::is_content_policy_rejection;
 mod status;
@@ -72,6 +74,17 @@ use interrupts::{NoToolCallOutcome, PostToolInterruptOutcome};
 const ALPHACODE_NATIVE_TOOLS: &[&str] = &["selfdev", "communicate"];
 static RECOVERED_TEXT_WRAPPED_TOOL_CALLS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static MISSING_TOOL_OUTPUT_REPAIRS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_missing_tool_output_repairs(count: usize) {
+    let total = MISSING_TOOL_OUTPUT_REPAIRS
+        .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed)
+        + count as u64;
+    logging::warn(&format!(
+        "TOOL_OUTPUT_REPAIR: repaired={count} process_total={total}"
+    ));
+}
 /// Process-wide count of transient provider errors the turn loop rode out
 /// automatically (rate limits, 5xx, transport blips). Surfaced through the
 /// status line so invisible resilience becomes visible: a user who sees
@@ -939,6 +952,7 @@ impl Agent {
         self.tool_output_scan_index = self.session.messages.len();
 
         if repaired > 0 {
+            note_missing_tool_output_repairs(repaired);
             self.persist_session_best_effort("missing tool-output repair");
             self.cache_tracker.reset();
             self.locked_tools = None;

@@ -487,52 +487,11 @@ impl Agent {
         error: &str,
         attempts: &mut u32,
     ) -> Result<Option<u64>> {
-        if crate::alphacode_provider_core::retry::stream_retry_exhausted(error)
-            || crate::alphacode_provider_core::error_classification::is_alphax_free_bad_request(
-                error,
-            )
-            || !Self::is_transient_provider_error(error)
-        {
+        let Some(delay) =
+            provider_error_continuation_delay(error, &self.provider.display_name(), attempts)
+        else {
             return Ok(None);
-        }
-        let lower = error.to_ascii_lowercase();
-        let is_rate_limit = lower.contains("429")
-            || lower.contains("rate limit")
-            || lower.contains("rate-limited")
-            || lower.contains("too many requests")
-            || lower.contains("throttl");
-        let budget = if is_rate_limit {
-            crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(
-                &self.provider.display_name(),
-            )
-        } else {
-            Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
         };
-        if *attempts >= budget {
-            logging::warn(&format!(
-                "Transient provider error retry budget exhausted after {} attempts: {}",
-                attempts, error
-            ));
-            return Ok(None);
-        }
-        let max_wait = crate::alphacode_provider_core::retry_after::MAX_AUTOMATIC_WAIT.as_secs();
-        if extract_retry_after_secs(error).is_some_and(|seconds| seconds > max_wait) {
-            logging::warn(
-                "Provider retry-after exceeds the automatic wait limit; stopping instead of retrying early",
-            );
-            return Ok(None);
-        }
-        *attempts += 1;
-        let attempt = *attempts;
-
-        let delay = retry_delay_for_error(error, attempt);
-        logging::warn(&format!(
-            "Transient provider error; waiting {}s before retrying (attempt {}/{}): {}",
-            delay,
-            attempt,
-            budget,
-            error.lines().next().unwrap_or(error).trim()
-        ));
         // Count the recovery so the status line can show the session rode
         // out a transient blip instead of the user assuming a hang.
         super::note_provider_error_auto_recovered();
@@ -1067,6 +1026,58 @@ pub(crate) fn retry_delay_for_error(error: &str, attempt: u32) -> u64 {
     jittered.max(base_secs).min(180)
 }
 
+/// Shared turn-level recovery decision. Keeps the interactive and agent loops on
+/// the same existing attempt budget, classifier, server hints and delay.
+pub(crate) fn provider_error_continuation_delay(
+    error: &str,
+    provider_name: &str,
+    attempts: &mut u32,
+) -> Option<u64> {
+    if crate::alphacode_provider_core::retry::stream_retry_exhausted(error)
+        || crate::alphacode_provider_core::error_classification::is_alphax_free_bad_request(error)
+        || !Agent::is_transient_provider_error(error)
+    {
+        return None;
+    }
+    let lower = error.to_ascii_lowercase();
+    let is_rate_limit = lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limited")
+        || lower.contains("too many requests")
+        || lower.contains("throttl");
+    let budget = if is_rate_limit {
+        crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(provider_name)
+    } else {
+        Agent::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
+    };
+    if *attempts >= budget {
+        logging::warn(&format!(
+            "Transient provider error retry budget exhausted after {} attempts: {}",
+            attempts, error
+        ));
+        return None;
+    }
+    let max_wait = crate::alphacode_provider_core::retry_after::MAX_AUTOMATIC_WAIT.as_secs();
+    if extract_retry_after_secs(error).is_some_and(|seconds| seconds > max_wait) {
+        logging::warn(
+            "Provider retry-after exceeds the automatic wait limit; stopping instead of retrying early",
+        );
+        return None;
+    }
+    *attempts += 1;
+    let attempt = *attempts;
+
+    let delay = retry_delay_for_error(error, attempt);
+    logging::warn(&format!(
+        "Transient provider error; waiting {}s before retrying (attempt {}/{}): {}",
+        delay,
+        attempt,
+        budget,
+        error.lines().next().unwrap_or(error).trim()
+    ));
+    Some(delay)
+}
+
 /// Module-level access to [`Agent::is_provider_busy_error`].
 ///
 /// The TUI owns the in-turn streaming loop for local sessions, so it needs the
@@ -1074,6 +1085,34 @@ pub(crate) fn retry_delay_for_error(error: &str, attempt: u32) -> u64 {
 /// drifting (the agent retrying while the TUI silently gives up).
 pub(crate) fn is_provider_busy_error(error: &str) -> bool {
     Agent::is_provider_busy_error(error)
+}
+
+#[cfg(test)]
+mod recovery_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn interruption_fixtures_exhaust_the_existing_budget() {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/turn_recovery.json"
+        )))
+        .unwrap();
+        for fixture in fixtures.as_array().unwrap() {
+            let mut attempts = 0;
+            let error = fixture["error"].as_str().unwrap();
+            let expected = fixture["expected_retries"].as_u64().unwrap() as u32;
+            for _ in 0..expected {
+                assert!(
+                    provider_error_continuation_delay(error, "fixture", &mut attempts).is_some(),
+                    "{}",
+                    fixture["name"]
+                );
+            }
+            assert!(provider_error_continuation_delay(error, "fixture", &mut attempts).is_none());
+            assert_eq!(attempts, expected);
+        }
+    }
 }
 
 #[cfg(test)]

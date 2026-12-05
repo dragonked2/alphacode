@@ -1,0 +1,6 @@
+[
+  {"name":"busy_before_output","error":"HTTP 503 service unavailable","partial":"","expected_retries":2},
+  {"name":"server_error_midstream","error":"HTTP 500 internal server error","partial":"Analysis so far.","expected_retries":2},
+  {"name":"reset_after_tools","error":"connection reset by peer","partial":"The completed read confirms ","expected_retries":2},
+  {"name":"hard_credential_failure","error":"HTTP 401 Unauthorized","partial":"Partial answer","expected_retries":0}
+]

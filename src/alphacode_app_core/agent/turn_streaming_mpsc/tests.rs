@@ -821,3 +821,55 @@ fn wrap_marker_incremental_finds_marker_straddling_delta_boundary() {
     assert_eq!(hit, find_wrap_marker_full(&acc));
     assert_eq!(hit, Some("answer ".len()));
 }
+
+#[tokio::test]
+async fn recorded_interruption_fixtures_complete_in_agent_loop() {
+    let _env_lock = crate::storage::lock_test_env();
+    let temp_home = tempfile::tempdir().unwrap();
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+    let _restore_home = RestoreAlphacodeHome(previous_home);
+    for case in super::super::recovery_fixtures::fixtures() {
+        let provider = Arc::new(super::super::recovery_fixtures::FixtureProvider::new(&case));
+        let mut agent = Agent::new(provider.clone(), crate::tool::Registry::empty());
+        if case["name"] == "reset_after_tools" {
+            agent.add_message(
+                Role::Assistant,
+                vec![ContentBlock::ToolUse {
+                    id: "completed-fixture-call".into(),
+                    name: "read".into(),
+                    input: json!({"path":"fixture.txt"}),
+                    thought_signature: None,
+                }],
+            );
+            agent.add_message(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: "completed-fixture-call".into(),
+                    content: "completed fixture output".into(),
+                    is_error: None,
+                }],
+            );
+        }
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            agent.run_once_streaming_mpsc(
+                "Write a brief fixture response",
+                Vec::new(),
+                None,
+                sender,
+            ),
+        )
+        .await
+        .unwrap();
+        if case["expected_retries"].as_u64().unwrap() == 0 {
+            assert!(result.is_err(), "{}", case["name"]);
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        } else {
+            result.unwrap();
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "{}", case["name"]);
+        }
+        assert_eq!(agent.repair_missing_tool_outputs(), 0);
+    }
+}

@@ -50,6 +50,12 @@ impl ReadEvent {
 }
 
 impl TerminalEventStream {
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn test_channel() -> (Self, tokio::sync::mpsc::Sender<ReadEvent>) {
+        let (sender, events) = tokio::sync::mpsc::channel(16);
+        (Self::from_source(QueuedInput { events }), sender)
+    }
+
     pub(super) fn new() -> Self {
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let source = QueuedInput::new();
