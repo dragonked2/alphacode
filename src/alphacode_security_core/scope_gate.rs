@@ -171,6 +171,41 @@ impl ScopePolicy {
         }
     }
 
+    /// One-line human summary of the effective scope, for the hunt-start
+    /// confirmation and the status area (P-7): the same string is shown
+    /// before a hunt starts and while it runs, so what the operator
+    /// confirmed is what the status area keeps displaying.
+    pub fn summary(&self) -> String {
+        let describe_all = |patterns: &[ScopePattern]| -> String {
+            patterns
+                .iter()
+                .map(ScopePattern::describe)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut parts = Vec::new();
+        if self.in_scope.is_empty() {
+            parts.push("in: (no allowlist — exclusions only)".to_string());
+        } else {
+            parts.push(format!("in: {}", describe_all(&self.in_scope)));
+        }
+        if !self.out_of_scope.is_empty() {
+            parts.push(format!("out: {}", describe_all(&self.out_of_scope)));
+        }
+        parts.push(if self.fail_closed {
+            "fail-closed".to_string()
+        } else {
+            "unmatched targets allowed".to_string()
+        });
+        if self.max_rate_rps > 0 {
+            parts.push(format!("max {} rps", self.max_rate_rps));
+        }
+        if self.max_concurrent > 0 {
+            parts.push(format!("max {} concurrent", self.max_concurrent));
+        }
+        parts.join(" · ")
+    }
+
     /// Attach per-host pacing profiles (keyed by normalized hostname).
     /// Profiles are consulted by [`ScopePolicy::pacing_profile_for`]; the
     /// policy rate still governs hosts without an entry.
@@ -389,6 +424,26 @@ pub fn parse_ipv4_cidr(input: &str) -> Option<ScopePattern> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_names_rules_mode_and_limits() {
+        let p = policy(&["*.example.com"], &["admin.example.com"], true);
+        let summary = p.summary();
+        assert!(summary.contains("in: *.example.com"), "{summary}");
+        assert!(summary.contains("out: host:admin.example.com"), "{summary}");
+        assert!(summary.contains("fail-closed"), "{summary}");
+        assert!(summary.contains("max 10 rps"), "{summary}");
+        assert!(summary.contains("max 5 concurrent"), "{summary}");
+    }
+
+    #[test]
+    fn summary_without_allowlist_says_exclusions_only() {
+        let p = policy(&[], &["admin.example.com"], false);
+        let summary = p.summary();
+        assert!(summary.contains("no allowlist"), "{summary}");
+        assert!(summary.contains("unmatched targets allowed"), "{summary}");
+        assert!(!summary.contains("fail-closed"), "{summary}");
+    }
 
     #[test]
     fn url_scope_checks_origin_and_normalized_path_boundaries() {
