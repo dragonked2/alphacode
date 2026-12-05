@@ -182,6 +182,43 @@ function parseProviderConnectionBanner(detail?: string) {
   return { authUrl, summary };
 }
 
+/** Suspense fallback for lazily loaded dialogs: a skeleton card in the shared
+ *  dialog shell so the loading state has the same shape as the dialog it
+ *  precedes, with the status text kept for assistive technology. */
+function DialogLoadingFallback({ label }: { label: string }) {
+  return (
+    <div className="ac-dialog-loading" role="status">
+      <div
+        className="ac-dialog ac-dialog-pad"
+        style={{ inlineSize: 'min(24rem, 90vw)' }}
+        aria-hidden="true"
+      >
+        <div
+          className="ac-skeleton ac-skeleton--shimmer"
+          style={{ blockSize: '1rem', inlineSize: '55%' }}
+        />
+        <div
+          className="ac-skeleton"
+          style={{ blockSize: '0.75rem', inlineSize: '85%', marginTop: 'var(--ac-space-3)' }}
+        />
+        <div
+          className="ac-skeleton"
+          style={{ blockSize: '0.75rem', inlineSize: '70%', marginTop: 'var(--ac-space-2)' }}
+        />
+      </div>
+      <div
+        style={{
+          marginTop: 'var(--ac-space-4)',
+          color: 'var(--ac-text-muted)',
+          fontSize: 'var(--ac-text-body)',
+        }}
+      >
+        {label}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const {
     sidebarOpen,
@@ -1374,7 +1411,7 @@ export default function App() {
 
       <div className="contents" inert={Boolean(commandInput)}>
       {toolsCatalogOpen && (
-        <Suspense fallback={<div className="ac-dialog-loading" role="status">{isAr ? 'جاري فتح الأدوات…' : 'Opening tools…'}</div>}>
+        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الأدوات…' : 'Opening tools…'} />}>
         <ToolsCatalogModal
         isOpen={toolsCatalogOpen}
         onClose={() => setToolsCatalogOpen(false)}
@@ -1388,9 +1425,7 @@ export default function App() {
       )}
 
       {settingsOpen && (
-        <Suspense fallback={<div className="ac-dialog-loading" role="status">
-          {isAr ? 'جاري فتح الإعدادات…' : 'Opening settings…'}
-        </div>}>
+        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الإعدادات…' : 'Opening settings…'} />}>
           <PanelBoundary label={isAr ? 'الإعدادات' : 'Settings'} onClose={() => setSettingsOpen(false)}>
             <SettingsModal
               onClose={() => setSettingsOpen(false)}
@@ -1402,7 +1437,7 @@ export default function App() {
         </Suspense>
       )}
       {commandPaletteOpen && (
-        <Suspense fallback={<div className="ac-dialog-loading" role="status">{isAr ? 'جاري فتح الأوامر…' : 'Opening commands…'}</div>}>
+        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الأوامر…' : 'Opening commands…'} />}>
         <CommandPalette
           onClose={() => setCommandPaletteOpen(false)}
           onNewChat={handleNewChat}
