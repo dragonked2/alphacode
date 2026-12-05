@@ -7,7 +7,13 @@ use crossterm::event::KeyEvent;
 impl App {
     fn handle_turn_key_burst(&mut self, key: KeyEvent, events: &mut EventStream) {
         let started = Instant::now();
-        let _ = self.handle_key_press_event(key);
+        // Surface failures exactly like the idle-path wrapper in input.rs:
+        // a swallowed error here would make a keypress during a turn vanish
+        // with no trace while the same keypress outside a turn reports.
+        if let Err(err) = self.handle_key_press_event(key) {
+            crate::logging::warn(&format!("key handling failed during turn: {err}"));
+            self.set_status_notice(format!("Key action failed: {err}"));
+        }
         if !is_plain_text_key(key) {
             return;
         }
@@ -24,8 +30,11 @@ impl App {
                 break;
             };
             self.update_copy_badge_key_event(key);
-            if key.kind != KeyEventKind::Release {
-                let _ = self.handle_key_press_event(key);
+            if key.kind != KeyEventKind::Release
+                && let Err(err) = self.handle_key_press_event(key)
+            {
+                crate::logging::warn(&format!("key handling failed during turn: {err}"));
+                self.set_status_notice(format!("Key action failed: {err}"));
             }
         }
     }
