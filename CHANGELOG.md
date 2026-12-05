@@ -4,6 +4,61 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.36]
+
+### Added
+
+- **TUI recovery parity.** A partial or interrupted turn can be resumed with a
+  single key (Ctrl+Y), and the status line explains what was kept and what will
+  be re-run instead of leaving the failure implicit.
+- **Guided first run.** `alphacode quickstart`, a first-run hint, and new help
+  topics walk a new install from configuration through the first request.
+- **Startup performance gate.** A release-mode startup budget and a
+  profile-scaling check now guard launch-path regressions, alongside a soak
+  test for long sessions.
+- **Arabic/RTL golden-buffer coverage.** Buffer-level goldens pin the exact
+  cells the TUI paints for shaped Arabic, mixed Arabic/code, and multi-line
+  corpora; the diff view shapes RTL text and the GUI has an Arabic fixture.
+- **Scope discipline.** A hunt starts with a one-line scope summary, the
+  engagement state records the scope, and target display can be opted out.
+- **Report a bug.** A `report-bug` command collects a redacted diagnostic
+  bundle for issue reports.
+- **Doctor answers the update questions.** `doctor` now prints the update
+  command, the canonical install command for the platform, and what an update
+  will and will not touch.
+
+### Changed
+
+- **Request and token economy.** Session titles are generated locally instead
+  of via a provider round-trip, model catalogs are cached, reranking is
+  memoized, provider schemas are normalized, and identical in-flight requests
+  are deduplicated.
+- **Bug-bounty completion.** All 19 parameter rules are enforced, metrics are
+  wired through, exports are redacted, and compaction summary reuse is in
+  place.
+- **Input and terminal stability.** An input event coalescer smooths bursty
+  typing, panic paths restore the terminal, and parallel read-only tool calls
+  are capped at 16 with a multi-path read.
+- **Provider extensibility.** Multi-key rotation at construction and clearer
+  `doctor`/`update` output.
+- **UI/UX polish (TUI and GUI).** A shared design-token system (type, spacing,
+  radius, shadow, motion scales plus syntax, diff, and interaction states) with
+  a Tailwind v4 bridge; hard-coded brand colours replaced by theme tokens
+  (including light-theme correctness); a shared dialog shell for every modal;
+  skeleton loading states for lazily loaded dialogs; shared empty states;
+  surfaced key-handling failures; and accessibility pins (WCAG AA contrast,
+  focus-indicator contrast, reduced-motion).
+
+### Fixed
+
+- Corrected four v1.1.36 tests whose expectations were wrong on every
+  platform: the request-dedup fingerprint test now uses one message array
+  (timestamps are part of the key), the Arabic golden-buffer tests pin the
+  visual (reordered) order the terminal actually paints, the scope-summary test
+  expects the `domain:` prefix a bare host parses to, and the startup
+  performance gate validates `doctor --json` output instead of requiring a
+  zero exit from the health check.
+
 ## [1.1.35]
 
 ### Fixed
