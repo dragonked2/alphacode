@@ -126,6 +126,7 @@ fn interrupted_batch_keeps_already_completed_provider_results() {
 // terminal's dimensions. Input is queued through the production event stream.
 #[cfg(unix)]
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // Isolate process-wide fixture configuration.
 async fn recorded_interruption_fixtures_complete_in_interactive_loop() {
     let _env_lock = crate::storage::lock_test_env();
     ensure_test_alphacode_home_if_unset();
