@@ -217,7 +217,7 @@ export function SlashCommandsMenu({
                   className={cn(
                     'p-2 rounded-lg border transition-colors shrink-0',
                     isSelected
-                      ? 'bg-[#F1C86A]/20 border-[#F1C86A]/40 text-[var(--ac-gold)]'
+                      ? 'bg-ac-gold/20 border-ac-gold/40 text-[var(--ac-gold)]'
                       : 'bg-[var(--ac-control)] border-[var(--ac-border)] text-[var(--ac-text-muted)] group-hover:text-[var(--ac-text)]',
                   )}
                 >
@@ -242,7 +242,7 @@ export function SlashCommandsMenu({
               </div>
 
               {isSelected && (
-                <div className="shrink-0 flex items-center gap-1 text-[11px] font-mono text-[var(--ac-gold)] bg-[#F1C86A]/10 px-2 py-0.5 rounded-md border border-[#F1C86A]/20">
+                <div className="shrink-0 flex items-center gap-1 text-[11px] font-mono text-[var(--ac-gold)] bg-ac-gold/10 px-2 py-0.5 rounded-md border border-ac-gold/20">
                   <span>Tab</span>
                   <CornerDownLeft className="w-3 h-3" />
                 </div>

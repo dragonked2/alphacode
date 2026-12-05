@@ -5,9 +5,11 @@
 //! the chat. The breathing is opt-in: callers wrap their existing layout
 //! with [`with_picker_breathing`].
 //!
-//! The picker is currently drawn by [`super::draw_inline_interactive`] which
-//! uses tight spacing. Phase 4b adds the helpers; a follow-up commit enables
-//! the breathing for the runtime model picker.
+//! The picker is drawn by [`super::draw_inline_interactive`] which uses
+//! tight spacing. Phase 4b added the helpers; the UI/UX polish pass wired
+//! them into `ui_inline` (`inline_ui_height` reserves the rows,
+//! `draw_inline_ui` spends them) for every inline picker whose full
+//! content fits inside the height cap with room to spare.
 
 use ratatui::prelude::*;
 

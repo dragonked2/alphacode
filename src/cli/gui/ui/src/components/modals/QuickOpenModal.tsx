@@ -101,7 +101,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       }}
       dir={dir}
     >
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] bg-[var(--ac-bg-window)] border border-[var(--ac-border)] rounded-2xl shadow-2xl overflow-hidden flex flex-col animate-scaleIn">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="ac-dialog w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col">
         {/* Search Input Bar */}
         <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[var(--ac-bg-code)]">
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
@@ -170,7 +170,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                   className={cn(
                     'flex w-full text-start items-center justify-between px-3 py-2 rounded-xl text-xs font-mono cursor-pointer transition-all',
                     isSelected
-                      ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[rgba(241,200,106,0.3)] shadow-sm'
+                      ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[var(--ac-border-glow)] shadow-sm'
                       : 'text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] border border-transparent'
                   )}
                 >

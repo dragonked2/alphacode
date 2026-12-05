@@ -514,7 +514,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5 font-mono text-xs">
           {listError && <p role="alert" className="px-2 py-2 break-words text-[var(--ac-danger)]">{listError}</p>}
           {Object.keys(fileTree).length === 0 ? (
-            <div className="p-6 text-center text-xs text-[var(--ac-text-dim)] italic">
+            <div className="ac-empty-state ac-empty-state--compact">
               {loadingFiles
                 ? isAr ? 'جاري تحميل الملفات…' : 'Loading files…'
                 : !workingDir ? (isAr ? 'افتح مجلدًا لعرض الملفّات' : 'Open a workspace to browse files')
@@ -585,7 +585,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     onClick={() => setIsEditMode(false)}
                     className={cn(
                       'flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all cursor-pointer',
-                      !isEditMode ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                      !isEditMode ? 'bg-[var(--ac-bg-elevated)] text-ac-gold' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                     )}
                   >
                     <Eye size={12} />
@@ -597,7 +597,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                     onClick={() => setIsEditMode(true)}
                     className={cn(
                       'flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium transition-all cursor-pointer',
-                      isEditMode ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                      isEditMode ? 'bg-[var(--ac-bg-elevated)] text-ac-gold' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                     )}
                   >
                     <Edit3 size={12} />
@@ -708,7 +708,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
                   onChange={e => setEditorContent(e.target.value)}
                   spellCheck={false}
                   dir="ltr"
-                  className="w-full h-full p-4 bg-[var(--ac-bg-window)] text-[var(--ac-text)] font-mono text-xs leading-relaxed outline-none resize-none selection:bg-[#F1C86A]/30"
+                  className="w-full h-full p-4 bg-[var(--ac-bg-window)] text-[var(--ac-text)] font-mono text-xs leading-relaxed outline-none resize-none selection:bg-ac-gold/30"
                   style={{ fontFamily: 'var(--ac-font-code)', tabSize: 2 }}
                 />
               ) : htmlSelected && renderHtml && originalContent !== null ? (
@@ -849,7 +849,7 @@ function renderTree(
         className={cn(
           'group flex items-center justify-between px-2 py-1 rounded-md text-xs cursor-pointer transition-all',
           isSelected
-            ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[rgba(241,200,106,0.3)] shadow-sm'
+            ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[var(--ac-border-glow)] shadow-sm'
             : 'text-[var(--ac-text-muted)] hover:bg-white/5 hover:text-[var(--ac-text)] border border-transparent',
         )}
         style={{ paddingInlineStart: `${depth * 14 + 20}px` }}

@@ -108,8 +108,8 @@ export function ToolCard({
           <div
             className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 shadow-sm"
             style={{
-              background: 'rgba(241, 200, 106, 0.12)',
-              border: '1px solid rgba(241, 200, 106, 0.25)',
+              background: 'var(--ac-gold-soft)',
+              border: '1px solid var(--ac-border-glow)',
             }}
           >
             <ToolIcon
@@ -372,7 +372,7 @@ function CodeRenderer({
                 rowBg = 'rgba(255, 172, 183, 0.15)';
                 textColor = 'var(--ac-danger)';
               } else if (isHunk) {
-                rowBg = 'rgba(241, 200, 106, 0.08)';
+                rowBg = 'var(--ac-gold-soft)';
                 textColor = 'var(--ac-gold)';
               }
 
@@ -433,7 +433,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
                 <div key={idx} className="p-2.5 flex items-start gap-2 hover:bg-white/5 transition-colors">
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold shrink-0"
-                    style={{ background: 'rgba(241,200,106,0.15)', color: 'var(--ac-gold)' }}
+                    style={{ background: 'var(--ac-gold-soft)', color: 'var(--ac-gold)' }}
                   >
                     L{lineNum}
                   </span>
@@ -541,9 +541,9 @@ function VulnAlertRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boole
       pillText: '#000000',
     },
     MEDIUM: {
-      bg: 'rgba(241, 200, 106, 0.12)',
-      border: 'rgba(241, 200, 106, 0.3)',
-      text: '#F1C86A',
+      bg: 'var(--ac-warning-bg)',
+      border: 'var(--ac-warning-border)',
+      text: 'var(--ac-gold)',
       pillBg: '#EAB308',
       pillText: '#000000',
     },
@@ -655,7 +655,7 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
     <div
       className="p-3 rounded-xl border flex flex-col gap-2.5"
       style={{
-        background: 'rgba(241, 200, 106, 0.05)',
+        background: 'var(--ac-gold-soft)',
         borderColor: 'rgba(241, 200, 106, 0.25)',
       }}
     >

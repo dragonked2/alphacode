@@ -28,7 +28,12 @@ pub(crate) fn render_usage_message(
 ) -> Vec<Line<'static>> {
     let border_style = Style::default().fg(crate::alphacode_tui_style::theme::border_color());
     let title = msg.title.as_deref().unwrap_or("Usage");
-    let inner_width = width.saturating_sub(8).max(24) as usize;
+    // The box below is `width - 4` wide and its content area is another 4
+    // cells narrower, so wrap at exactly `width - 8`. The old floor of 24
+    // forced a wider wrap than the box on narrow terminals (< 32 cols):
+    // `render_rounded_box` then ellipsized each over-wide chunk instead of
+    // the text wrapping, silently dropping the tail of every usage line.
+    let inner_width = width.saturating_sub(8).max(1) as usize;
     let content_width = inner_width.min(96);
 
     let mut content = Vec::new();
@@ -38,14 +43,23 @@ pub(crate) fn render_usage_message(
             continue;
         }
 
+        // The `!` / `~` / `+` / `#` prefixes are the non-color markers; the
+        // colors come from the semantic theme roles so a user theme (or a
+        // light terminal) restyles this card with the rest of the TUI
+        // instead of the hard-coded dark-terminal literals it used before.
         let (text, style) = if let Some(rest) = raw_line.strip_prefix("! ") {
-            (rest, Style::default().fg(Color::Red))
+            (rest, Style::default().fg(error_color()))
         } else if let Some(rest) = raw_line.strip_prefix("~ ") {
-            (rest, Style::default().fg(rgb(255, 200, 100)))
+            (rest, Style::default().fg(warning_color()))
         } else if let Some(rest) = raw_line.strip_prefix("+ ") {
-            (rest, Style::default().fg(rgb(100, 220, 170)))
+            (rest, Style::default().fg(success_color()))
         } else if let Some(rest) = raw_line.strip_prefix("# ") {
-            (rest, Style::default().fg(Color::White).bold())
+            (
+                rest,
+                Style::default()
+                    .fg(crate::alphacode_tui_style::theme::heading_color())
+                    .bold(),
+            )
         } else {
             (raw_line, Style::default().fg(dim_color()))
         };

@@ -49,7 +49,7 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
           const answer = answerRef.current?.value ?? '';
           void run(() => onSubmit(answer));
         }}
-        className="w-full max-w-md max-h-full overflow-auto space-y-4 rounded-xl border border-[var(--ac-border)] bg-[var(--ac-bg-window)] p-5 shadow-xl"
+        className="ac-dialog ac-dialog-pad w-full max-w-md max-h-full overflow-auto space-y-4"
       >
         <h2 id="ac-command-input-title" className="text-base font-semibold">
           {isAr ? 'أمر بانتظار الإدخال' : 'Command awaiting input'}

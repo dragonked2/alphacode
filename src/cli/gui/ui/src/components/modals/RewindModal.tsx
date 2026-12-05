@@ -65,7 +65,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
         aria-labelledby="ac-rewind-title"
         tabIndex={-1}
         onSubmit={event => { event.preventDefault(); void rewind(); }}
-        className="flex w-full max-w-xl max-h-full flex-col gap-4 rounded-xl border border-[var(--ac-border)] bg-[var(--ac-bg-window)] p-5 shadow-xl"
+        className="ac-dialog ac-dialog-pad flex w-full max-w-xl max-h-full flex-col gap-4"
       >
         <h2 id="ac-rewind-title" className="text-base font-semibold">
           {isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}

@@ -501,12 +501,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         aria-modal="true"
         aria-label={lang === 'ar' ? 'الإعدادات' : 'Settings'}
         tabIndex={-1}
-        className="ac-settings-dialog rounded-2xl w-full max-w-4xl max-h-[88dvh] overflow-hidden flex flex-col shadow-2xl animate-scaleIn border"
-        style={{
-          background: 'var(--ac-bg-window)',
-          borderColor: 'var(--ac-border)',
-          boxShadow: '0 20px 60px var(--ac-shadow)',
-        }}
+        className="ac-dialog ac-settings-dialog w-full max-w-4xl max-h-[88dvh] overflow-hidden flex flex-col"
       >
         {/* Header */}
         <div
@@ -514,7 +509,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
           style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}
         >
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-[var(--ac-gold-soft)] border border-[rgba(241,200,106,0.25)] flex items-center justify-center">
+            <div className="w-8 h-8 rounded-xl bg-[var(--ac-gold-soft)] border border-[var(--ac-border-glow)] flex items-center justify-center">
               <Sparkles size={16} style={{ color: 'var(--ac-gold)' }} />
             </div>
             <div className="min-w-0">
@@ -554,7 +549,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   className={cn(
                     'w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all text-start cursor-pointer',
                     active
-                      ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)] shadow-sm'
+                      ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)] shadow-sm'
                       : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control)] border border-transparent',
                   )}
                 >
@@ -767,7 +762,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             onClick={() => setAuthMethod('api_key')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'api_key' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                              authMethod === 'api_key' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             API Key
@@ -778,7 +773,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             onClick={() => setAuthMethod('oauth')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'oauth' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                              authMethod === 'oauth' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             OAuth / Browser
@@ -789,7 +784,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             onClick={() => setAuthMethod('local')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'local' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                              authMethod === 'local' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             Local Endpoint
@@ -1288,7 +1283,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
                 {/* Real Usage & Cost Breakdown */}
                 <div className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
-                  <div className="flex items-center gap-2 text-xs font-bold text-[#F1C86A]">
+                  <div className="flex items-center gap-2 text-xs font-bold text-ac-gold">
                     <BarChart3 size={14} />
                     <span>{isAr ? 'الاستهلاك وحدود المزودين (/usage & /info)' : 'Session & Lifetime Usage Breakdown'}</span>
                   </div>
@@ -1371,7 +1366,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                   </div>
                                   <div className="w-full h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden">
                                     <div
-                                      className="h-full bg-[#F1C86A]"
+                                      className="h-full bg-ac-gold"
                                       style={{ width: `${Math.min(100, Math.max(0, lim.usage_percent))}%` }}
                                     />
                                   </div>
@@ -1480,7 +1475,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
                 {/* Add Memory Form */}
                 <div className="p-4 rounded-xl border space-y-3" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
-                  <div className="flex items-center gap-2 text-xs font-bold text-[#F1C86A]">
+                  <div className="flex items-center gap-2 text-xs font-bold text-ac-gold">
                     <Brain size={14} />
                     <span>{isAr ? 'إضافة ذاكرة (/memory)' : 'Add Memory Entry'}</span>
                   </div>
@@ -1541,7 +1536,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         <div key={m.id} className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-[var(--ac-bg-window)] border border-[var(--ac-border-subtle)] text-xs">
                           <div className="min-w-0">
                             <div className="flex items-center gap-2">
-                              <span className="font-mono font-bold text-[#F1C86A]">{m.category}</span>
+                              <span className="font-mono font-bold text-ac-gold">{m.category}</span>
                               {m.tags?.map(tag => (
                                 <span key={tag} className="text-[10px] px-1.5 py-0.2 rounded bg-[var(--ac-control)] text-[var(--ac-text-muted)] font-mono">
                                   #{tag}

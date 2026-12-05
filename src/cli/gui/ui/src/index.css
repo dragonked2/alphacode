@@ -55,6 +55,64 @@
   --ac-motion-fast:     140ms;
   --ac-focus-ring:      0 0 0 3px var(--ac-gold-soft);
   --ac-shadow:          rgba(5, 8, 18, 0.55);
+
+  /* -- Status surfaces (design-system scales) -- */
+  --ac-info-bg:         rgba(139, 200, 255, 0.12);
+  --ac-success-bg:      rgba(92, 224, 168, 0.12);
+  --ac-success-border:  rgba(92, 224, 168, 0.38);
+  --ac-warning-bg:      rgba(245, 196, 81, 0.12);
+  --ac-warning-border:  rgba(245, 196, 81, 0.38);
+
+  /* -- Syntax (code on --ac-bg-code) -- */
+  --ac-code-keyword:    #FFD666;
+  --ac-code-string:     #9ED0A3;
+  --ac-code-number:     #F0A868;
+  --ac-code-comment:    #A4ADBD;
+  --ac-code-function:   #8ECAE6;
+
+  /* -- Diff -- */
+  --ac-diff-add-bg:     rgba(92, 224, 168, 0.13);
+  --ac-diff-del-bg:     rgba(251, 113, 133, 0.13);
+  --ac-diff-add-text:   #5CE0A8;
+  --ac-diff-del-text:   #FB7185;
+
+  /* -- Interaction states -- */
+  --ac-hover:           rgba(255, 255, 255, 0.11);
+  --ac-active:          rgba(255, 255, 255, 0.16);
+  --ac-selected-bg:     rgba(245, 196, 81, 0.16);
+  --ac-selected-border: rgba(245, 196, 81, 0.34);
+  --ac-focus:           #FFD666;
+
+  /* -- Skeleton -- */
+  --ac-skeleton-base:   rgba(255, 255, 255, 0.07);
+  --ac-skeleton-shine:  rgba(255, 255, 255, 0.13);
+
+  /* -- Scale: type, spacing, radius, shadow, motion -- */
+  --ac-text-display:    1.75rem;
+  --ac-text-title:      1rem;
+  --ac-text-body:       0.875rem;
+  --ac-text-caption:    0.6875rem;
+  --ac-text-code:       0.75rem;
+  --ac-leading-body:    1.65;
+  --ac-leading-tight:   1.25;
+  --ac-measure:         54rem;
+  --ac-space-1:         0.25rem;
+  --ac-space-2:         0.5rem;
+  --ac-space-3:         0.75rem;
+  --ac-space-4:         1rem;
+  --ac-space-5:         1.25rem;
+  --ac-space-6:         1.5rem;
+  --ac-radius-sm:       6px;
+  --ac-radius-md:       10px;
+  --ac-radius-lg:       14px;
+  --ac-radius-xl:       18px;
+  --ac-shadow-sm:       0 1px 2px rgba(5, 8, 18, 0.35);
+  --ac-shadow-md:       0 4px 14px rgba(5, 8, 18, 0.42);
+  --ac-shadow-lg:       0 12px 32px rgba(5, 8, 18, 0.5);
+  --ac-shadow-dialog:   0 20px 48px rgba(5, 8, 18, 0.58);
+  --ac-duration-fast:   120ms;
+  --ac-duration-base:   180ms;
+  --ac-ease:            cubic-bezier(0.2, 0, 0, 1);
 }
 
 /* Light theme overrides */
@@ -98,6 +156,33 @@ body.light {
   --ac-control-hover:   rgba(15, 23, 42, 0.09);
 
   --ac-shadow:          rgba(15, 23, 42, 0.12);
+
+  /* -- Status surfaces / syntax / interaction (design-system scales) -- */
+  --ac-info-bg:         rgba(29, 98, 167, 0.09);
+  --ac-success-bg:      rgba(21, 128, 61, 0.09);
+  --ac-success-border:  rgba(21, 128, 61, 0.32);
+  --ac-warning-bg:      rgba(180, 83, 9, 0.09);
+  --ac-warning-border:  rgba(180, 83, 9, 0.32);
+  --ac-code-keyword:    #845505;
+  --ac-code-string:     #166534;
+  --ac-code-number:     #9A3412;
+  --ac-code-comment:    #596273;
+  --ac-code-function:   #075985;
+  --ac-diff-add-bg:     rgba(21, 128, 61, 0.10);
+  --ac-diff-del-bg:     rgba(190, 18, 60, 0.09);
+  --ac-diff-add-text:   #15803D;
+  --ac-diff-del-text:   #BE123C;
+  --ac-hover:           rgba(15, 23, 42, 0.09);
+  --ac-active:          rgba(15, 23, 42, 0.14);
+  --ac-selected-bg:     rgba(200, 138, 18, 0.14);
+  --ac-selected-border: rgba(200, 138, 18, 0.36);
+  --ac-focus:           #9E6809;
+  --ac-skeleton-base:   rgba(15, 23, 42, 0.07);
+  --ac-skeleton-shine:  rgba(15, 23, 42, 0.12);
+  --ac-shadow-sm:       0 1px 2px rgba(15, 23, 42, 0.08);
+  --ac-shadow-md:       0 4px 14px rgba(15, 23, 42, 0.10);
+  --ac-shadow-lg:       0 12px 32px rgba(15, 23, 42, 0.13);
+  --ac-shadow-dialog:   0 20px 48px rgba(15, 23, 42, 0.18);
 }
 
 /* ---- Base ---- */
@@ -641,4 +726,195 @@ kbd {
 @media (max-width: 420px) {
   .ac-header-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .ac-view-tab { flex-direction: row; gap: .3rem; padding-inline: .2rem; }
+}
+
+/* ============================================================
+   Design-system components (Tailwind 4 theme bridge)
+   ============================================================ */
+@theme inline {
+  --color-ac-gold: var(--ac-gold);
+  --color-ac-gold-bright: var(--ac-gold-bright);
+  --color-ac-gold-soft: var(--ac-gold-soft);
+  --color-ac-gold-text: var(--ac-gold-text);
+  --color-ac-text: var(--ac-text);
+  --color-ac-muted: var(--ac-text-muted);
+  --color-ac-dim: var(--ac-text-dim);
+  --color-ac-window: var(--ac-bg-window);
+  --color-ac-sidebar: var(--ac-bg-sidebar);
+  --color-ac-canvas: var(--ac-bg-canvas);
+  --color-ac-surface: var(--ac-bg-surface);
+  --color-ac-elevated: var(--ac-bg-elevated);
+  --color-ac-code: var(--ac-bg-code);
+  --color-ac-user-msg: var(--ac-bg-user-msg);
+  --color-ac-success: var(--ac-success);
+  --color-ac-danger: var(--ac-danger);
+  --color-ac-info: var(--ac-info);
+  --color-ac-warning: var(--ac-warning);
+  --font-ac-ui: var(--ac-font-ui);
+  --font-ac-code: var(--ac-font-code);
+  --radius-ac-sm: var(--ac-radius-sm);
+  --radius-ac-md: var(--ac-radius-md);
+  --radius-ac-lg: var(--ac-radius-lg);
+  --radius-ac-xl: var(--ac-radius-xl);
+  --shadow-ac-sm: var(--ac-shadow-sm);
+  --shadow-ac-md: var(--ac-shadow-md);
+  --shadow-ac-lg: var(--ac-shadow-lg);
+  --shadow-ac-dialog: var(--ac-shadow-dialog);
+  --text-ac-caption: var(--ac-text-caption);
+  --text-ac-body: var(--ac-text-body);
+  --text-ac-title: var(--ac-text-title);
+}
+
+/* Shared dialog shell: one padding/radius/shadow language for every modal. */
+.ac-dialog {
+  background-color: var(--ac-bg-window);
+  border: 1px solid var(--ac-border);
+  border-radius: var(--ac-radius-xl);
+  box-shadow: var(--ac-shadow-dialog);
+  /* One entrance for every dialog; the global reduced-motion rule
+     freezes it for users who ask for that. */
+  animation: scaleIn var(--ac-duration-base) var(--ac-ease) backwards;
+}
+.ac-dialog-pad { padding: var(--ac-space-5); }
+.ac-dialog-header {
+  padding: var(--ac-space-4) var(--ac-space-5);
+  border-bottom: 1px solid var(--ac-border-subtle);
+}
+.ac-menu-panel {
+  background-color: var(--ac-bg-elevated);
+  border: 1px solid var(--ac-border);
+  border-radius: var(--ac-radius-lg);
+  box-shadow: var(--ac-shadow-lg);
+}
+
+/* Section hierarchy + keyboard hints */
+.ac-section-label {
+  font-size: var(--ac-text-caption);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ac-text-muted);
+}
+.ac-kbd {
+  padding: 0.125rem 0.375rem;
+  border: 1px solid var(--ac-border);
+  border-radius: var(--ac-radius-sm);
+  background: var(--ac-control);
+  color: var(--ac-text-muted);
+  font-family: var(--ac-font-code);
+  font-size: var(--ac-text-caption);
+}
+
+/* Messages: user = tinted, right-anchored bubble; assistant = flat reading
+   surface (no bubble chrome competing with long-form markdown). */
+.ac-message {
+  line-height: var(--ac-leading-body);
+  overflow-wrap: anywhere;
+}
+.ac-message--user {
+  background: var(--ac-bg-user-msg);
+  border: 1px solid var(--ac-selected-border);
+  border-radius: var(--ac-radius-lg);
+  border-start-end-radius: var(--ac-radius-sm);
+  color: var(--ac-text);
+}
+.ac-message--assistant {
+  background: transparent;
+  border: 0;
+  border-inline-start: 2px solid var(--ac-border);
+  border-radius: 0;
+  padding-inline-start: var(--ac-space-4);
+  color: var(--ac-text);
+}
+.ac-message--assistant:hover { border-inline-start-color: var(--ac-border-glow); }
+/* Reserve the streaming-status line so start/stop never shifts the transcript. */
+.ac-stream-status { min-height: 1.5rem; }
+.ac-tool-header { min-height: 2.5rem; }
+
+/* Code blocks: token-coloured inline code + consistent scroll behaviour. */
+.ac-code-scroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-gutter: stable;
+  line-height: 1.65;
+}
+.ac-inline-code {
+  background: var(--ac-bg-code);
+  color: var(--ac-code-keyword);
+  font-family: var(--ac-font-code);
+  border: 1px solid var(--ac-border-subtle);
+}
+
+/* Empty states + loading skeletons (shimmer disabled under reduced motion
+   by the global rule above). */
+.ac-empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ac-space-2);
+  padding: var(--ac-space-6);
+  text-align: center;
+  color: var(--ac-text-muted);
+}
+/* Compact variant for narrow slots (sidebar lists, menu panels). */
+.ac-empty-state--compact {
+  padding: var(--ac-space-3);
+  gap: var(--ac-space-1);
+}
+.ac-skeleton {
+  border-radius: var(--ac-radius-md);
+  background: var(--ac-skeleton-base);
+}
+@keyframes acShimmer {
+  from { background-position: -200px 0; }
+  to { background-position: 200px 0; }
+}
+.ac-skeleton--shimmer {
+  background-image: linear-gradient(90deg, var(--ac-skeleton-base) 25%, var(--ac-skeleton-shine) 50%, var(--ac-skeleton-base) 75%);
+  background-size: 400px 100%;
+  animation: acShimmer 1.4s ease infinite;
+}
+
+/* Status pills: colour is always paired with an icon + text label in markup. */
+.ac-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ac-space-1);
+  padding: 0.125rem 0.5rem;
+  border-radius: 9999px;
+  border: 1px solid var(--ac-border);
+  font-size: var(--ac-text-caption);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ac-status-pill--success { background: var(--ac-success-bg); border-color: var(--ac-success-border); color: var(--ac-success); }
+.ac-status-pill--warning { background: var(--ac-warning-bg); border-color: var(--ac-warning-border); color: var(--ac-warning); }
+.ac-status-pill--danger { background: var(--ac-danger-bg); border-color: var(--ac-danger-border); color: var(--ac-danger); }
+.ac-status-pill--info { background: var(--ac-info-bg); border-color: var(--ac-info); color: var(--ac-info); }
+
+/* Diff line colours come from tokens so light theme stays readable. */
+.ac-diff-add { background: var(--ac-diff-add-bg); color: var(--ac-diff-add-text); }
+.ac-diff-del { background: var(--ac-diff-del-bg); color: var(--ac-diff-del-text); }
+
+/* Composer: smooth auto-resize on top of the shell focus ring defined above. */
+.ac-composer-editor { transition: border-color var(--ac-duration-base) var(--ac-ease), box-shadow var(--ac-duration-base) var(--ac-ease); }
+.ac-composer-editor textarea { transition: height var(--ac-duration-fast) var(--ac-ease); }
+.ac-attach-chip {
+  border-radius: var(--ac-radius-md);
+  border: 1px solid var(--ac-border);
+  background: var(--ac-control);
+}
+
+/* Sidebar rows: denser, with a reserved active marker so selection never
+   shifts the label sideways. */
+.ac-conv-row {
+  border-inline-start: 2px solid transparent;
+  border-radius: var(--ac-radius-md);
+  transition: background-color var(--ac-duration-fast) var(--ac-ease), border-color var(--ac-duration-fast) var(--ac-ease);
+}
+.ac-conv-row:hover { background: var(--ac-hover); }
+.ac-conv-row[data-active="true"] {
+  background: var(--ac-bg-elevated);
+  border-inline-start-color: var(--ac-gold);
 }
