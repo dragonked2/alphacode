@@ -351,6 +351,33 @@ impl App {
                         match result {
                             Ok(stream) => break stream,
                             Err(err) => {
+                                let error = format!("{err:#}");
+                                let busy_retry_budget = if crate::alphacode_provider_core::retry::embedded_http_status(&error) == Some(429) {
+                                    crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(&self.provider.display_name())
+                                } else { 1 };
+                                if !self.provider.handles_tools_internally()
+                                    && provider_busy_retries < busy_retry_budget
+                                    && crate::alphacode_app_core::agent::is_provider_busy_error(&error)
+                                    && let Some(wait) = App::provider_busy_backoff(
+                                        provider_busy_retries,
+                                        crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(&error),
+                                    )
+                                {
+                                    provider_busy_retries += 1;
+                                    self.status = ProcessingStatus::WaitingForNetwork {
+                                        listener: format!(
+                                            "provider busy - retry {}/{} in {}s",
+                                            provider_busy_retries, busy_retry_budget, wait.as_secs(),
+                                        ),
+                                    };
+                                    if !self.wait_for_retry_with_input(
+                                        tokio::time::sleep(wait), terminal, event_stream,
+                                        bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
+                                    ).await? {
+                                        return Ok(());
+                                    }
+                                    continue 'turn_loop;
+                                }
                                 if network_retry_available
                                     && let Some(reason) = crate::network_retry::classify_network_interruption(err.as_ref())
                                 {

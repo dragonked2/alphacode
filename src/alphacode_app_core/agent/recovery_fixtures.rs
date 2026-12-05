@@ -37,6 +37,9 @@ impl Provider for FixtureProvider {
         _resume_session_id: Option<&str>,
     ) -> Result<crate::provider::EventStream> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            if self.partial.is_empty() {
+                anyhow::bail!("{}\n\"retry_after_seconds\":1", self.error);
+            }
             let mut events = Vec::new();
             if !self.partial.is_empty() {
                 events.push(Ok(StreamEvent::TextDelta(self.partial.clone())));
