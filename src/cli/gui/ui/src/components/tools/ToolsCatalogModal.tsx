@@ -334,8 +334,8 @@ export function ToolsCatalogModal({
             <div
               className="w-10 h-10 rounded-xl flex items-center justify-center shadow-inner"
               style={{
-                background: 'linear-gradient(135deg, rgba(241,200,106,0.2) 0%, rgba(241,200,106,0.05) 100%)',
-                border: '1px solid rgba(241,200,106,0.3)',
+                background: 'var(--ac-gold-soft)',
+                border: '1px solid var(--ac-border-glow)',
               }}
             >
               <Zap className="w-5 h-5" style={{ color: 'var(--ac-gold)' }} />
@@ -350,7 +350,7 @@ export function ToolsCatalogModal({
                   style={{
                     background: 'rgba(241,200,106,0.15)',
                     color: 'var(--ac-gold)',
-                    border: '1px solid rgba(241,200,106,0.3)',
+                    border: '1px solid var(--ac-border-glow)',
                   }}
                 >
                   {allTools.length} {isAr ? 'أداة' : 'Tools'}
@@ -574,7 +574,7 @@ export function ToolsCatalogModal({
                           <span className="text-[11px] text-[var(--ac-text-dim)] font-mono">/skill {skill.name}</span>
                           <button
                             onClick={() => handleActivateSkill(skill.name)}
-                            className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-lg bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)] hover:brightness-110 cursor-pointer"
+                            className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-lg bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)] hover:brightness-110 cursor-pointer"
                           >
                             <Zap size={12} />
                             <span>{isAr ? 'تفعيل' : 'Activate'}</span>
@@ -693,7 +693,7 @@ export function ToolsCatalogModal({
                     className="w-12 h-12 rounded-xl flex items-center justify-center shrink-0 shadow-md"
                     style={{
                       background: 'rgba(241,200,106,0.1)',
-                      border: '1px solid rgba(241,200,106,0.3)',
+                      border: '1px solid var(--ac-border-glow)',
                     }}
                   >
                     <ToolIcon name={selectedTool.iconName} className="w-6 h-6" style={{ color: 'var(--ac-gold)' }} />
@@ -884,9 +884,9 @@ export function ToolsCatalogModal({
                   disabled={isExecuting}
                   className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 disabled:opacity-50 cursor-pointer"
                   style={{
-                    background: 'linear-gradient(135deg, #FFD34D 0%, #F1C86A 100%)',
-                    color: '#211909',
-                    boxShadow: '0 4px 14px rgba(241, 200, 106, 0.3)',
+                    background: 'var(--ac-gold)',
+                    color: 'var(--ac-gold-text)',
+                    boxShadow: '0 4px 14px var(--ac-gold-soft)',
                   }}
                 >
                   {isExecuting ? (
@@ -937,7 +937,7 @@ function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
               className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 transition-transform group-hover:scale-105"
               style={{
                 background: 'rgba(241, 200, 106, 0.1)',
-                border: '1px solid rgba(241, 200, 106, 0.25)',
+                border: '1px solid var(--ac-border-glow)',
               }}
             >
               <ToolIcon name={tool.iconName} className="w-4 h-4" style={{ color: 'var(--ac-gold)' }} />

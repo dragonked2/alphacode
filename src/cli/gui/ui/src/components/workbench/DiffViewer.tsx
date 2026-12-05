@@ -329,7 +329,7 @@ export function DiffViewer({
       {/* Top Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)]">
         <div className="flex items-center gap-2.5">
-          <div className="p-1.5 rounded-lg bg-[#F1C86A]/10 border border-[#F1C86A]/20 text-[#F1C86A]">
+          <div className="p-1.5 rounded-lg bg-ac-gold/10 border border-ac-gold/20 text-ac-gold">
             <GitPullRequest className="w-4 h-4" />
           </div>
           <div>
@@ -338,7 +338,7 @@ export function DiffViewer({
               <span className="text-xs font-mono font-normal text-[var(--ac-text-muted)]">
                 ({files.length} {files.length === 1 ? (isAr ? 'ملف' : 'file') : (isAr ? 'ملفات' : 'files')})
               </span>
-              {isLoading && <Loader2 size={13} className="animate-spin text-[#F1C86A]" />}
+              {isLoading && <Loader2 size={13} className="animate-spin text-ac-gold" />}
             </h3>
             <div className="flex items-center gap-2 text-xs font-mono mt-0.5">
               <span className="text-[var(--ac-success)] font-medium">+{totalAdditions}</span>
@@ -359,7 +359,7 @@ export function DiffViewer({
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--ac-bg-surface)] hover:bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] border border-white/5 transition-colors cursor-pointer"
             title={isAr ? 'تحديث الفروقات من Git' : 'Refresh Working Tree Diffs'}
           >
-            <RefreshCw size={13} className={cn(isLoading && 'animate-spin text-[#F1C86A]')} />
+            <RefreshCw size={13} className={cn(isLoading && 'animate-spin text-ac-gold')} />
             <span className="hidden sm:inline">{isAr ? 'تحديث' : 'Refresh'}</span>
           </button>
 
@@ -369,7 +369,7 @@ export function DiffViewer({
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'unified'
-                  ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm'
+                  ? 'bg-[var(--ac-bg-elevated)] text-ac-gold shadow-sm'
                   : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
               )}
             >
@@ -381,7 +381,7 @@ export function DiffViewer({
               className={cn(
                 'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all cursor-pointer',
                 viewMode === 'split'
-                  ? 'bg-[var(--ac-bg-elevated)] text-[#F1C86A] shadow-sm'
+                  ? 'bg-[var(--ac-bg-elevated)] text-ac-gold shadow-sm'
                   : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
               )}
             >
@@ -493,7 +493,7 @@ export function DiffViewer({
           <div className="mt-4 flex items-center gap-2">
             <button
               onClick={refreshDiffs}
-              className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[rgba(241,200,106,0.3)] hover:brightness-110 transition-all cursor-pointer"
+              className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)] hover:brightness-110 transition-all cursor-pointer"
             >
               <RefreshCw size={14} />
               <span>{isAr ? 'إعادة الفحص الآن' : 'Check Git Status Again'}</span>
@@ -529,7 +529,7 @@ export function DiffViewer({
                           ? 'text-[var(--ac-success)]'
                           : file.status === 'deleted'
                             ? 'text-[var(--ac-danger)]'
-                            : 'text-[#F1C86A]',
+                            : 'text-ac-gold',
                       )}
                     />
                     <span className="truncate max-w-[160px]">{fileName}</span>
@@ -571,7 +571,7 @@ export function DiffViewer({
                 {activeFile.oldPath !== activeFile.newPath && (
                   <>
                     <ArrowRight className="w-3 h-3 text-zinc-600 shrink-0" />
-                    <span className="text-[#F1C86A] font-semibold truncate">{activeFile.newPath}</span>
+                    <span className="text-ac-gold font-semibold truncate">{activeFile.newPath}</span>
                   </>
                 )}
               </div>

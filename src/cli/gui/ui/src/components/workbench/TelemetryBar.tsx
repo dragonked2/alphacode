@@ -198,7 +198,7 @@ export function TelemetryBar({
           <Zap
             className={cn(
               'w-3 h-3 text-[var(--ac-gold)]',
-              effectiveSpeed > 0 && 'animate-pulse text-[#FFD34D]',
+              effectiveSpeed > 0 && 'animate-pulse text-ac-gold-bright',
             )}
           />
           <span className="font-semibold text-[var(--ac-text)]">
