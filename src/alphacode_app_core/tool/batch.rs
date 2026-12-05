@@ -10,7 +10,6 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const MAX_PARALLEL: usize = 20;
-const MAX_CONCURRENT_READ_ONLY: usize = 10;
 
 pub(crate) fn generic_batch_schema() -> Value {
     json!({
@@ -337,8 +336,9 @@ impl Tool for BatchTool {
                     (i, name, result)
                 }
             });
-            let mut stream =
-                futures::stream::iter(futures).buffer_unordered(MAX_CONCURRENT_READ_ONLY);
+            let mut stream = futures::stream::iter(futures).buffer_unordered(
+                crate::alphacode_app_core::agent::parallel_tools::parallel_read_only_cap(),
+            );
             while let Some((i, name, result)) = stream.next().await {
                 results.push((i, name, result));
             }
@@ -384,7 +384,9 @@ impl Tool for BatchTool {
                 (i, name, result)
             }
         });
-        let mut stream = futures::stream::iter(futures).buffer_unordered(MAX_CONCURRENT_READ_ONLY);
+        let mut stream = futures::stream::iter(futures).buffer_unordered(
+            crate::alphacode_app_core::agent::parallel_tools::parallel_read_only_cap(),
+        );
         while let Some((i, name, result)) = stream.next().await {
             results.push((i, name, result));
         }
@@ -593,7 +595,8 @@ mod tests {
             );
         }
         let batch = BatchTool::new(registry);
-        let read_ids: Vec<String> = (1..=MAX_CONCURRENT_READ_ONLY + 1)
+        let read_ids: Vec<String> = (1
+            ..=crate::alphacode_app_core::agent::parallel_tools::PARALLEL_READ_ONLY_CAP + 1)
             .map(|index| format!("r{index}"))
             .collect();
         let mut calls: Vec<Value> = read_ids
@@ -612,7 +615,8 @@ mod tests {
         let read_max = state.read_max.load(Ordering::SeqCst);
         let write_max = state.write_max.load(Ordering::SeqCst);
         assert!(
-            (2..=MAX_CONCURRENT_READ_ONLY).contains(&read_max),
+            (2..=crate::alphacode_app_core::agent::parallel_tools::PARALLEL_READ_ONLY_CAP)
+                .contains(&read_max),
             "read cap/overlap: {read_max}"
         );
         assert_eq!(write_max, 1, "mutations must remain serialized");

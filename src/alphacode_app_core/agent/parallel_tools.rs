@@ -18,11 +18,37 @@
 use crate::alphacode_message_types::ToolCall;
 use crate::alphacode_tool_core::ToolExecutionClass;
 
-/// Maximum number of read-only tools that may execute concurrently within a
-/// single batch. Bounded fan-out reduces latency on read-heavy turns while
-/// preserving result order. The `batch` tool uses the same cap
+/// Default maximum number of read-only tools that may execute concurrently
+/// within a single batch. Bounded fan-out reduces latency on read-heavy
+/// turns while preserving result order. The `batch` tool uses the same cap
 /// (`MAX_CONCURRENT_READ_ONLY` in `tool/batch.rs`).
-pub const PARALLEL_READ_ONLY_CAP: usize = 10;
+pub const PARALLEL_READ_ONLY_CAP: usize = 16;
+
+/// Environment override for [`PARALLEL_READ_ONLY_CAP`]
+/// (`ALPHACODE_PARALLEL_READ_ONLY_CAP`).
+pub const PARALLEL_READ_ONLY_CAP_ENV: &str = "ALPHACODE_PARALLEL_READ_ONLY_CAP";
+
+/// Hard bounds for the configured cap: at least one permit (a zero cap
+/// would deadlock a parallel run) and a ceiling that keeps a single batch
+/// from spawning an unbounded task set.
+pub const PARALLEL_READ_ONLY_CAP_MIN: usize = 1;
+pub const PARALLEL_READ_ONLY_CAP_MAX: usize = 64;
+
+/// Resolve the effective parallel read-only cap from an optional raw
+/// override. Pure, so the parsing rules are testable without touching the
+/// process environment.
+pub fn parse_parallel_read_only_cap(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(PARALLEL_READ_ONLY_CAP_MIN, PARALLEL_READ_ONLY_CAP_MAX))
+        .unwrap_or(PARALLEL_READ_ONLY_CAP)
+}
+
+/// The effective parallel read-only cap for this process: the
+/// `ALPHACODE_PARALLEL_READ_ONLY_CAP` override when set and valid, else
+/// [`PARALLEL_READ_ONLY_CAP`].
+pub fn parallel_read_only_cap() -> usize {
+    parse_parallel_read_only_cap(std::env::var(PARALLEL_READ_ONLY_CAP_ENV).ok().as_deref())
+}
 
 /// A tool task belongs to its awaiting turn until ownership is explicitly
 /// transferred to the background runner. Dropping a plain JoinHandle would
@@ -280,6 +306,28 @@ mod tests {
         let plan = ExecutionPlan::build(&calls, &classes);
         assert_eq!(plan.runs.len(), 1);
         assert!(matches!(&plan.runs[0], Run::Serial(_)));
+    }
+
+    #[test]
+    fn cap_parse_defaults_and_clamps() {
+        assert_eq!(parse_parallel_read_only_cap(None), PARALLEL_READ_ONLY_CAP);
+        assert_eq!(
+            parse_parallel_read_only_cap(Some("")),
+            PARALLEL_READ_ONLY_CAP
+        );
+        assert_eq!(
+            parse_parallel_read_only_cap(Some("abc")),
+            PARALLEL_READ_ONLY_CAP
+        );
+        assert_eq!(parse_parallel_read_only_cap(Some(" 24 ")), 24);
+        assert_eq!(
+            parse_parallel_read_only_cap(Some("0")),
+            PARALLEL_READ_ONLY_CAP_MIN
+        );
+        assert_eq!(
+            parse_parallel_read_only_cap(Some("100000")),
+            PARALLEL_READ_ONLY_CAP_MAX
+        );
     }
 
     #[test]
