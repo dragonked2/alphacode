@@ -302,10 +302,23 @@ fn time_binary_startup(home: &std::path::Path) -> Duration {
             .output()
             .expect("run alphacode doctor --json");
         let elapsed = started.elapsed();
+        // `doctor` exits non-zero when any health check fails (so it can gate
+        // a pipeline), and a sandboxed `HOME` is expected to trip some checks —
+        // e.g. "auto-update" is not running. That is a health verdict, not a
+        // startup failure, and this gate measures launch time only. What must
+        // hold is that the command ran to completion and reported its JSON:
+        // an abort, panic, or CLI parse error would not produce the report.
         assert!(
-            output.status.success(),
-            "doctor --json must succeed in the perf sandbox: {}",
+            !output.stdout.is_empty(),
+            "doctor --json produced no report in the perf sandbox (status {:?}): {}",
+            output.status,
             String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("doctor --json must emit a JSON report");
+        assert!(
+            report.get("ok").is_some() && report.get("checks").is_some(),
+            "doctor --json report is missing its top-level fields: {report}"
         );
         best = best.min(elapsed);
     }

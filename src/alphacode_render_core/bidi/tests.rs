@@ -436,15 +436,22 @@ fn golden_row(text: &str, width: u16) -> String {
     row.trim_end().to_string()
 }
 
+/// The shaped Presentation-Forms-B sequence for "مرحبا", in the *visual*
+/// order a standard LTR terminal paints into buffer cells.
+///
+/// Shaping produces the contextual forms in logical order (`test_arabic_shaping_marhaba`
+/// pins that: `\u{FEE3}\u{FEAE}\u{FEA3}\u{FE92}\u{FE8E}`). `prepare_rtl_line`
+/// then applies UAX#9 reordering so the RTL run is laid out right-to-left for a
+/// cell-by-cell LTR terminal, which reverses the cluster order. The buffer row
+/// is therefore the reverse of the logical shaped string — asserting the
+/// logical order here would pin the very bug (`ﺎﺒﺣﺮﻣ`) this file exists to catch.
+const MARHABA_PRESENTATION_VISUAL: &str = "\u{FE8E}\u{FE92}\u{FEA3}\u{FEAE}\u{FEE3}";
+
 #[test]
 fn golden_buffer_pure_arabic_word() {
     with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
-        // مرحبا shaped and in visual order (pinned by
-        // test_arabic_shaping_marhaba at the string level).
-        assert_eq!(
-            golden_row("مرحبا", 16),
-            "\u{FEE3}\u{FEAE}\u{FEA3}\u{FE92}\u{FE8E}"
-        );
+        // مرحبا shaped and reordered into visual order for the buffer.
+        assert_eq!(golden_row("مرحبا", 16), MARHABA_PRESENTATION_VISUAL);
     });
     with_arabic_shaping_mode(ArabicShapingMode::StandardUnicode, || {
         // Native-shaping terminals receive the logical text untouched.
@@ -509,7 +516,7 @@ fn golden_buffer_multiline_corpus_rows_are_independent() {
                 .trim_end()
                 .to_string()
         };
-        assert_eq!(row(0), "\u{FEE3}\u{FEAE}\u{FEA3}\u{FE92}\u{FE8E}");
+        assert_eq!(row(0), MARHABA_PRESENTATION_VISUAL);
         assert_eq!(row(1), "plain english line");
         assert!(row(2).contains("--verbose"), "flag corrupted: {:?}", row(2));
     });

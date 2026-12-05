@@ -168,14 +168,43 @@ mod tests {
     #[test]
     fn fingerprint_is_stable_and_content_sensitive() {
         let tools: Vec<ToolDefinition> = Vec::new();
-        let a = request_fingerprint("Claude", "m1", "sys", &tools, &sample_messages());
-        let b = request_fingerprint("Claude", "m1", "sys", &tools, &sample_messages());
+        // Fingerprint one message array rather than two freshly built samples:
+        // `Message::user` stamps `Utc::now()`, so two independently constructed
+        // "identical" arrays are not byte-identical. The dedup key is defined
+        // over the serialized request, and a retry reuses the same in-memory
+        // messages, so stability must hold for the identical bytes.
+        let messages = sample_messages();
+        let a = request_fingerprint("Claude", "m1", "sys", &tools, &messages);
+        let b = request_fingerprint("Claude", "m1", "sys", &tools, &messages);
         assert_eq!(a, b, "identical content must map to the same key");
         let changed = vec![Message::user("different")];
         let c = request_fingerprint("Claude", "m1", "sys", &tools, &changed);
         assert_ne!(a, c, "different content must map to a different key");
-        let d = request_fingerprint("OpenAI", "m1", "sys", &tools, &sample_messages());
+        let d = request_fingerprint("OpenAI", "m1", "sys", &tools, &messages);
         assert_ne!(a, d, "different routes must map to different keys");
+    }
+
+    /// The fingerprint serializes the full message, timestamps included, so an
+    /// edit to any field is content-sensitive. This pins that property to the
+    /// field a naive "same text = same key" assumption would miss.
+    #[test]
+    fn fingerprint_changes_when_a_message_timestamp_changes() {
+        let tools: Vec<ToolDefinition> = Vec::new();
+        let first = sample_messages();
+        let mut second = sample_messages();
+        // Two calls inside the same test can land on the same clock tick; set
+        // the second timestamp explicitly so the field genuinely differs.
+        second[0].timestamp = Some(
+            first[0]
+                .timestamp
+                .expect("sample message carries a timestamp")
+                + chrono::Duration::seconds(1),
+        );
+        assert_ne!(
+            request_fingerprint("Claude", "m1", "sys", &tools, &first),
+            request_fingerprint("Claude", "m1", "sys", &tools, &second),
+            "a changed message field must change the key"
+        );
     }
 
     #[tokio::test]

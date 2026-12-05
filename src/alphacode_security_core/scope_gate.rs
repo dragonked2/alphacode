@@ -430,7 +430,12 @@ mod tests {
         let p = policy(&["*.example.com"], &["admin.example.com"], true);
         let summary = p.summary();
         assert!(summary.contains("in: *.example.com"), "{summary}");
-        assert!(summary.contains("out: host:admin.example.com"), "{summary}");
+        // A bare host parses to `Domain` (see `ScopePattern::parse`): only the
+        // explicit `host:` / `url:` / CIDR forms produce the other variants.
+        assert!(
+            summary.contains("out: domain:admin.example.com"),
+            "{summary}"
+        );
         assert!(summary.contains("fail-closed"), "{summary}");
         assert!(summary.contains("max 10 rps"), "{summary}");
         assert!(summary.contains("max 5 concurrent"), "{summary}");
