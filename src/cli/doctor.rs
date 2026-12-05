@@ -171,6 +171,19 @@ fn collect_checks() -> Vec<Check> {
         crate::update::auto_update_skip_reason_now(!update_metadata.should_check()),
     ));
 
+    // Answer "how do I update, and is it safe?" in the same output (P-10):
+    // the exact command, the canonical install command for this platform,
+    // and what an update will and will not touch.
+    checks.push(Check::info("update command", update_command_detail()));
+    checks.push(Check::info(
+        "install command",
+        install_command_detail(cfg!(windows)),
+    ));
+    checks.push(Check::info(
+        "update safety",
+        update_safety_detail(crate::update::is_release_build()),
+    ));
+
     // ── Leftover processes ───────────────────────────────────────────────
     // A previous update/reload can leave an alphacode process attached to this
     // console. It keeps the terminal in raw mode, which reads to the user as
@@ -197,6 +210,34 @@ fn collect_checks() -> Vec<Check> {
     });
 
     checks
+}
+
+/// The one explicit update command (P-10). Kept as a single source string so
+/// doctor, help text, and tests cannot drift apart.
+fn update_command_detail() -> &'static str {
+    "alphacode update"
+}
+
+/// The canonical install command for the platform, matching the README's
+/// published one-liners exactly.
+fn install_command_detail(windows: bool) -> &'static str {
+    if windows {
+        "irm https://raw.githubusercontent.com/dragonked2/alphacode/main/scripts/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://raw.githubusercontent.com/dragonked2/alphacode/main/scripts/install.sh | bash"
+    }
+}
+
+/// What an update preserves, stated from the updater's actual mechanics:
+/// release installs replace only the binary (config, sessions, and memory
+/// live outside it); source updates fast-forward only, so git stops rather
+/// than overwriting local modifications.
+fn update_safety_detail(release_build: bool) -> &'static str {
+    if release_build {
+        "updates replace only the alphacode binary; config, sessions, and local files are never touched"
+    } else {
+        "source updates use git pull --ff-only and stop rather than overwrite local changes; config and sessions live outside the checkout"
+    }
 }
 
 fn auto_update_check(reason: Option<crate::update::AutoUpdateSkipReason>) -> Check {
@@ -404,8 +445,58 @@ fn render_json(
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_update_check, update_check_description};
+    use super::{
+        auto_update_check, install_command_detail, update_check_description, update_command_detail,
+        update_safety_detail,
+    };
     use std::time::{Duration, SystemTime};
+
+    /// Snapshot of the P-10 identity rows: doctor must answer "which version,
+    /// where installed, which channel, how do I update" from its own output.
+    /// The version/binary/channel rows are environment-dependent, so the
+    /// snapshot pins the stable update rows verbatim.
+    #[test]
+    fn doctor_update_rows_snapshot() {
+        let rows = [
+            ("update command", update_command_detail()),
+            ("install command (unix)", install_command_detail(false)),
+            ("install command (windows)", install_command_detail(true)),
+            ("update safety (release)", update_safety_detail(true)),
+            ("update safety (source)", update_safety_detail(false)),
+        ];
+        let rendered = rows
+            .iter()
+            .map(|(label, detail)| format!("{label}: {detail}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            rendered,
+            "\
+update command: alphacode update
+install command (unix): curl -fsSL https://raw.githubusercontent.com/dragonked2/alphacode/main/scripts/install.sh | bash
+install command (windows): irm https://raw.githubusercontent.com/dragonked2/alphacode/main/scripts/install.ps1 | iex
+update safety (release): updates replace only the alphacode binary; config, sessions, and local files are never touched
+update safety (source): source updates use git pull --ff-only and stop rather than overwrite local changes; config and sessions live outside the checkout"
+        );
+    }
+
+    #[test]
+    fn doctor_collects_the_update_rows() {
+        let labels: Vec<&str> = super::collect_checks().iter().map(|c| c.label).collect();
+        for expected in [
+            "version",
+            "binary",
+            "build type",
+            "update command",
+            "install command",
+            "update safety",
+        ] {
+            assert!(
+                labels.contains(&expected),
+                "doctor output is missing the {expected:?} row; got {labels:?}"
+            );
+        }
+    }
 
     #[test]
     fn update_check_reports_never_recent_due_and_future() {

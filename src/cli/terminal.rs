@@ -25,6 +25,27 @@ const WINDOWS_VT_MOUSE_DISABLE: &[u8] = b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[
 static PANIC_HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 static TUI_KEYBOARD_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Number of live TUI runtime guards. The panic hook consults this (via
+/// [`tui_runtime_active`]) because stdout being a terminal is not the
+/// only signal that the process owns a console it must restore — see the
+/// console-allocation audit note on [`install_panic_hook`].
+static TUI_RUNTIME_GUARDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether any TUI runtime guard is currently live.
+fn tui_runtime_active() -> bool {
+    TUI_RUNTIME_GUARDS.load(Ordering::Relaxed) > 0
+}
+
+/// Whether the panic hook must restore the terminal: when stdout is a
+/// terminal (the classic case), or whenever the TUI runtime is active —
+/// on Windows the process can own a console whose stdout handle does
+/// not report as a terminal (detached or redirected launches), and
+/// skipping the restore there strands the console in raw mode on the
+/// alternate screen after a crash.
+fn panic_should_restore_terminal(stdout_is_terminal: bool, runtime_active: bool) -> bool {
+    stdout_is_terminal || runtime_active
+}
+
 #[cfg(windows)]
 fn sync_windows_vt_mouse_capture(enabled: bool) -> io::Result<()> {
     let sequence = if enabled {
@@ -103,6 +124,7 @@ thread_local! {
 
 impl TuiRuntimeGuard {
     fn new(state: TuiRuntimeState) -> Self {
+        TUI_RUNTIME_GUARDS.fetch_add(1, Ordering::Relaxed);
         Self { state, armed: true }
     }
 
@@ -182,6 +204,28 @@ fn restore_base_terminal() {
     }
 }
 
+/// Install the panic hook that restores the terminal before reporting.
+///
+/// Windows console-allocation audit (v1.1.36 R-3):
+///
+/// - Allocation: the TUI only starts after `ensure_interactive_terminal`
+///   confirms both stdin and stdout are terminals, so in the normal
+///   Windows launch (console or Windows Terminal) the process inherits
+///   the host console and never allocates one itself. The GUI and
+///   headless subcommands do not take this path and own no console.
+/// - The gap this closes: a process can own the console while its
+///   stdout handle does not report `is_terminal()` — detached or
+///   redirected launches, and the hot-exec handoff, where the successor
+///   process inherits modes (`INHERITED_MODES_ENV`) rather than a fresh
+///   terminal check. The old hook keyed restoration solely on
+///   `stdout().is_terminal()`, so a panic in that state skipped the
+///   restore and stranded the console in raw mode on the alternate
+///   screen.
+/// - Guarantee now: restoration runs whenever a TUI runtime guard is
+///   live ([`tui_runtime_active`]) or stdout is a terminal
+///   ([`panic_should_restore_terminal`]). The guard's own Drop remains
+///   the restore path for non-panic exits, including unwinding, since
+///   the hook runs first and the guard disarms only through `finish`.
 pub fn install_panic_hook() {
     if PANIC_HOOK_INSTALLED.set(()).is_err() {
         return;
@@ -193,7 +237,7 @@ pub fn install_panic_hook() {
         if crate::alphacode_core::panic_util::panic_output_suppressed() {
             return;
         }
-        if io::stdout().is_terminal() {
+        if panic_should_restore_terminal(io::stdout().is_terminal(), tui_runtime_active()) {
             restore_terminal_after_failed_init();
         }
         // Flush the buffered log before the default hook prints the panic, so
@@ -476,6 +520,7 @@ pub fn init_tui_runtime() -> Result<(ratatui::DefaultTerminal, TuiRuntimeGuard)>
 }
 
 fn cleanup_tui_runtime(state: &TuiRuntimeState, restore_terminal: bool) {
+    TUI_RUNTIME_GUARDS.fetch_sub(1, Ordering::Relaxed);
     crate::logging::info(&format!(
         "EVENT event=TUI_TERMINAL_MODES phase=cleanup pid={} restore_terminal={} raw_mode={} mouse_capture={} keyboard_enhanced={} focus_change={}",
         std::process::id(),
@@ -773,7 +818,43 @@ mod tests {
     }
 
     #[test]
+    fn panic_restore_decision_covers_detached_console() {
+        // Classic case: terminal stdout always restores.
+        assert!(panic_should_restore_terminal(true, false));
+        assert!(panic_should_restore_terminal(true, true));
+        // R-3 gap: a live TUI runtime restores even when the stdout
+        // handle does not report as a terminal (detached/redirected
+        // Windows launches, hot-exec handoff).
+        assert!(panic_should_restore_terminal(false, true));
+        // Nothing owned, nothing to restore: escape sequences must not
+        // be written into pipes or files.
+        assert!(!panic_should_restore_terminal(false, false));
+    }
+
+    #[test]
+    fn runtime_guard_lifecycle_tracks_active_runtime() {
+        // The guard counter is process-global; serialize against the
+        // other guard tests through the module's shared test lock.
+        let _lock = TEST_SESSION_LOCK.lock().unwrap();
+        let before = TUI_RUNTIME_GUARDS.load(Ordering::Relaxed);
+        let guard = test_guard();
+        assert_eq!(
+            TUI_RUNTIME_GUARDS.load(Ordering::Relaxed),
+            before + 1,
+            "guard creation must register the active runtime"
+        );
+        assert!(tui_runtime_active());
+        guard.finish(true);
+        assert_eq!(
+            TUI_RUNTIME_GUARDS.load(Ordering::Relaxed),
+            before,
+            "guard cleanup must unregister the runtime exactly once"
+        );
+    }
+
+    #[test]
     fn guard_drop_restores_terminal_when_not_finished() {
+        let _lock = TEST_SESSION_LOCK.lock().unwrap();
         GUARD_DROP_RESTORES.with(|counter| counter.set(0));
 
         {
@@ -786,6 +867,7 @@ mod tests {
 
     #[test]
     fn guard_finish_disarms_drop_restore() {
+        let _lock = TEST_SESSION_LOCK.lock().unwrap();
         GUARD_DROP_RESTORES.with(|counter| counter.set(0));
 
         let guard = test_guard();

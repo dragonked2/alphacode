@@ -38,7 +38,12 @@ fn tool_contract(tools: &[ToolDefinition]) -> String {
             format!(
                 "- {}: {}",
                 tool.name,
-                tool.description.replace('\n', " ").trim()
+                // Prompt-embedded descriptions get the same shared cap
+                // as wire builders (N-7) so one over-long description
+                // cannot flood the contract block.
+                crate::alphacode_provider_core::sanitize_tool_description(&tool.description)
+                    .replace('\n', " ")
+                    .trim()
             )
         })
         .collect::<Vec<_>>()
@@ -446,5 +451,21 @@ mod tests {
         let prompt = build_followup_prompt(&messages);
         assert!(prompt.contains("ok"));
         assert!(!prompt.contains("request"));
+    }
+
+    #[test]
+    fn tool_contract_caps_overlong_descriptions() {
+        // N-7: prompt-embedded descriptions get the shared cap.
+        let tools = vec![ToolDefinition {
+            name: "demo".to_string(),
+            description: "x".repeat(2_500),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let contract = tool_contract(&tools);
+        assert!(
+            contract.len() < 2_500,
+            "an over-long description must not flood the contract block"
+        );
+        assert!(contract.contains("demo"));
     }
 }

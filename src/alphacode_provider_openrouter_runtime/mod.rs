@@ -590,7 +590,32 @@ enum ProviderAuth {
     },
 }
 
+/// Short, non-secret identity hash (first 12 hex chars of SHA-256).
+/// Used to key caches by credential/endpoint identity (N-2) without
+/// the secret material ever touching disk, logs, or file names.
+pub(super) fn short_identity_hash(material: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(material.as_bytes());
+    digest[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 impl ProviderAuth {
+    /// A stable fingerprint of the credential identity: derived from
+    /// the credential material for key-based auth (so rotating the key
+    /// changes the identity), and from the identity label for token
+    /// brokers (Azure Entra tokens rotate per request; the tenant
+    /// label is the durable identity) and keyless endpoints.
+    pub(super) fn credential_fingerprint(&self) -> String {
+        match self {
+            Self::AuthorizationBearer { token, .. } => short_identity_hash(token),
+            Self::HeaderValue { value, .. } => short_identity_hash(value),
+            Self::AzureEntra { label } | Self::None { label } => short_identity_hash(label),
+        }
+    }
+
     async fn apply(&self, req: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
         match self {
             Self::AuthorizationBearer { token, .. } => Ok(req.bearer_auth(token)),

@@ -315,6 +315,75 @@ async fn gui_screenshot_with_headless_chrome() {
         cdp.exceptions
     );
 
+    // -- Arabic message fixture (v1.1.36 R-4) -------------------------------
+    // The GUI renders Arabic through the browser's native shaping; the
+    // fixture pins the contract that an Arabic message round-trips into
+    // the transcript DOM byte-for-byte (no mojibake, no dropped or
+    // reordered characters at the DOM level) and renders without
+    // exceptions. The screenshot below then captures Arabic content, so
+    // a visual regression is visible in the kept artifact as well.
+    let arabic_probe = "اختبار العربية في الواجهة 1234";
+    let filled_arabic = cdp
+        .evaluate(
+            session,
+            &format!(
+                "(() => {{ const el = {composer_selector}; if (!el) return false; \
+                 el.focus(); \
+                 const setter = Object.getOwnPropertyDescriptor(\
+                     window.HTMLTextAreaElement.prototype, 'value').set; \
+                 setter.call(el, {arabic_probe:?}); \
+                 el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+                 return el.value === {arabic_probe:?}; }})()"
+            ),
+        )
+        .await;
+    assert_eq!(
+        filled_arabic,
+        serde_json::json!(true),
+        "composer accepts Arabic text"
+    );
+    cdp.call(
+        session,
+        "Input.dispatchKeyEvent",
+        serde_json::json!({
+            "type": "keyDown", "key": "Enter", "code": "Enter",
+            "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13
+        }),
+    )
+    .await;
+    cdp.call(
+        session,
+        "Input.dispatchKeyEvent",
+        serde_json::json!({
+            "type": "keyUp", "key": "Enter", "code": "Enter",
+            "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13
+        }),
+    )
+    .await;
+    let mut arabic_appeared = false;
+    for _ in 0..75 {
+        let found = cdp
+            .evaluate(
+                session,
+                &format!("document.body.innerText.includes({arabic_probe:?})"),
+            )
+            .await;
+        if found == serde_json::json!(true) {
+            arabic_appeared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        arabic_appeared,
+        "the Arabic message never appeared intact in the transcript DOM"
+    );
+    assert!(
+        cdp.exceptions.is_empty(),
+        "uncaught exceptions after sending Arabic: {:?}",
+        cdp.exceptions
+    );
+
     // -- screenshot ----------------------------------------------------------
     let shot = cdp
         .call(

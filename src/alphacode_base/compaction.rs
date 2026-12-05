@@ -1456,3 +1456,67 @@ pub async fn build_transfer_compaction_state(
 
 #[path = "compaction/hard_limits.rs"]
 mod hard_limits;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_message(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+                cache_control: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    /// N-3 regression: a range an existing summary covers is never
+    /// re-summarized. Every compaction spawn path slices
+    /// `active_messages` (the uncovered tail) and passes the existing
+    /// summary into the prompt builder; this pins both halves of that
+    /// contract — the covered messages are absent from the next
+    /// summarization input, and the previous summary is carried into
+    /// the prompt so its content is reused, not regenerated.
+    #[test]
+    fn covered_range_is_never_resummarized_and_summary_is_reused() {
+        let messages: Vec<Message> = (0..10)
+            .map(|i| text_message(&format!("unique-message-{i}")))
+            .collect();
+        let state = crate::session::StoredCompactionState {
+            summary_text: "PREVIOUS SUMMARY TEXT".to_string(),
+            openai_encrypted_content: None,
+            covers_up_to_turn: 6,
+            original_turn_count: 6,
+            compacted_count: 6,
+        };
+        let mut manager = CompactionManager::new();
+        manager.restore_persisted_state_with(&state, &messages);
+        assert_eq!(manager.compacted_count(), 6);
+
+        let active = manager.active_messages(&messages);
+        assert_eq!(active.len(), 4, "only the uncovered tail stays active");
+
+        // Build the next prompt exactly as the spawn paths do: the
+        // active slice plus the existing summary.
+        let prompt = build_compaction_prompt(active, manager.active_summary.as_ref(), usize::MAX);
+        assert!(
+            prompt.contains("PREVIOUS SUMMARY TEXT"),
+            "the existing summary must be carried into the next prompt"
+        );
+        for i in 0..6 {
+            assert!(
+                !prompt.contains(&format!("unique-message-{i}")),
+                "covered message {i} leaked into the next summarization input"
+            );
+        }
+        for i in 6..10 {
+            assert!(
+                prompt.contains(&format!("unique-message-{i}")),
+                "uncovered message {i} missing from the next summarization input"
+            );
+        }
+    }
+}

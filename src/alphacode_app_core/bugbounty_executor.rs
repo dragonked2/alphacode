@@ -257,6 +257,19 @@ pub struct OrchestratorSnapshot {
 
 const STATE_FILE: &str = "state.json";
 
+/// The scope summary a run against `target` in `dir` will operate
+/// under (P-7 hunt-start confirmation): the governing program's scope
+/// when a program file is present, else the target-derived policy —
+/// the same choice [`WorkflowRun::load`] makes.
+pub fn scope_summary_for_run(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Result<String> {
+    let program = BountyProgram::load_from_dir(dir)?;
+    let policy = match &program {
+        Some(program) => program.scope.clone(),
+        None => workflow_scope(&orchestrator.target),
+    };
+    Ok(policy.summary())
+}
+
 fn workflow_scope(target: &str) -> crate::alphacode_security_core::ScopePolicy {
     crate::alphacode_security_core::ScopePolicy::from_lists(
         &[target.to_owned()],
@@ -495,6 +508,13 @@ impl WorkflowRun {
         // no testing happens before scope is established for it.
         run.record_decision(&orchestrator.target);
         Ok(run)
+    }
+
+    /// The effective scope summary for this run (P-7): shown at hunt
+    /// start as the confirmation and kept in the status area while the
+    /// hunt runs — one string, both surfaces.
+    pub fn scope_summary(&self) -> String {
+        self.policy.summary()
     }
 
     /// Evaluate a target against the effective policy and record its decision.
@@ -1869,9 +1889,31 @@ async fn execute_workflow(
     }
     crate::engagement_runtime::update(&session_id, |state| {
         state.policy = Some(policy.clone());
-        state.research.scope = vec![orchestrator.target.clone()];
+        // The status area shows the effective scope (P-7): every
+        // in-scope pattern, with exclusions marked, not just the seed
+        // target — what the operator confirmed at hunt start.
+        let mut scope_lines: Vec<String> = policy
+            .in_scope
+            .iter()
+            .map(|pattern| pattern.describe())
+            .collect();
+        scope_lines.extend(
+            policy
+                .out_of_scope
+                .iter()
+                .map(|pattern| format!("out: {}", pattern.describe())),
+        );
+        if scope_lines.is_empty() {
+            scope_lines.push(orchestrator.target.clone());
+        }
+        state.research.scope = scope_lines;
         Ok(())
     })?;
+    crate::logging::info(&format!(
+        "EVENT event=BOUNTY_SCOPE target={} scope=\"{}\"",
+        orchestrator.target,
+        policy.summary()
+    ));
     crate::tool::scope::set_session_scope(&session_id, Some(policy));
     let base_ctx = ToolContext {
         session_id: session_id.clone(),
@@ -2044,6 +2086,48 @@ pub(crate) async fn workflow_disposition(orchestrator: &BugBountyOrchestrator) -
 /// It contains only what was actually observed: counts from the orchestrator,
 /// per-task outcomes, and where each task's raw output lives. No severity
 /// synthesis, no inferred findings.
+/// Redact one export's serialized text through the secret-management
+/// engine (R-10), in the same SessionExport scope the report uses.
+/// The standalone JSON exports are shared artifacts exactly like
+/// report.md; before this they were written raw while only the
+/// markdown report was redacted.
+fn redact_export(text: String) -> String {
+    crate::alphacode_app_core::secret_management::global_redaction_engine()
+        .redact(
+            &text,
+            crate::alphacode_app_core::secret_management::RedactionContext {
+                scope: crate::alphacode_app_core::secret_management::RedactionScope::SessionExport,
+                ..Default::default()
+            },
+        )
+        .redacted
+}
+
+/// Adjudication inputs for the metrics scoreboard (R-9): the verdicts
+/// recorded at finding finalization in the run's engagement state,
+/// addressed by the same session id `execute_workflow` starts. An
+/// absent or unreadable state leaves both inputs untracked.
+fn adjudication_inputs_for_run(
+    orchestrator: &BugBountyOrchestrator,
+    dir: &Path,
+) -> (Option<usize>, Option<usize>) {
+    use sha2::{Digest, Sha256};
+    let Ok(canonical) = std::fs::canonicalize(dir) else {
+        return (None, None);
+    };
+    let session_id = format!(
+        "bounty:{:x}",
+        Sha256::digest(format!("{}:{}", orchestrator.target, canonical.display()))
+    );
+    match crate::engagement_runtime::read(&session_id) {
+        Ok(Some(state)) => crate::engagement_runtime::adjudication_counts(
+            &state.research.findings,
+            &state.adjudications,
+        ),
+        _ => (None, None),
+    }
+}
+
 async fn write_report(
     orchestrator: &BugBountyOrchestrator,
     dir: &Path,
@@ -2194,7 +2278,7 @@ async fn write_report(
         ));
         atomic_write(
             &dir.join("summaries.json"),
-            &serde_json::to_vec_pretty(&aggregate)?,
+            redact_export(serde_json::to_string_pretty(&aggregate)?).as_bytes(),
         )?;
     }
 
@@ -2215,16 +2299,17 @@ async fn write_report(
         let decisions = run.decisions_snapshot().unwrap_or_default();
         let ledger = crate::alphacode_app_core::bugbounty_submission::SubmissionLedger::load(dir)
             .unwrap_or_default();
+        // False-positive and duplicate inputs come from the verdicts
+        // recorded at finding finalization in the run's engagement
+        // state (R-9). When no state can be read they stay untracked,
+        // so the rates are absent instead of a fabricated perfect 0.0.
+        let (false_positives, duplicates) = adjudication_inputs_for_run(orchestrator, dir);
         let inputs = MetricsInputs {
             tested_targets,
             candidates: summary.vulnerabilities_found,
             validated: summary.verified_findings_found,
-            // False-positive and duplicate assessments are tracked by
-            // the validation/dedup engines in the engagement runtime,
-            // not by this workflow; leaving them untracked keeps the
-            // rates absent instead of fabricating a perfect 0.0.
-            false_positives: None,
-            duplicates: None,
+            false_positives,
+            duplicates,
             interrupted_attempts: coverage
                 .iter()
                 .filter(|attempt| attempt.in_flight_input_index.is_some())
@@ -2239,7 +2324,7 @@ async fn write_report(
         ));
         atomic_write(
             &dir.join("metrics.json"),
-            &serde_json::to_vec_pretty(&metrics.to_json())?,
+            redact_export(serde_json::to_string_pretty(&metrics.to_json())?).as_bytes(),
         )?;
     }
 
@@ -2272,6 +2357,21 @@ async fn write_report(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn export_redaction_masks_planted_secrets() {
+        // R-10 acceptance: a planted secret in an export's text does not
+        // survive redact_export, while ordinary content passes through.
+        let planted =
+            "tool echoed token sk-ant-oat01-abcdefghijklmnopqrstuvwxyz0123456789 in output";
+        let redacted = redact_export(planted.to_string());
+        assert!(
+            !redacted.contains("sk-ant-oat01-"),
+            "planted secret survived export redaction: {redacted}"
+        );
+        let clean = "{\"tool\":\"httpx\",\"findings\":0}";
+        assert_eq!(redact_export(clean.to_string()), clean);
+    }
 
     #[test]
     fn captured_output_truncates_at_utf8_boundaries() {
@@ -2358,6 +2458,23 @@ mod tests {
             decisions["records"][0]["target"],
             serde_json::json!("owned.example")
         );
+    }
+
+    #[tokio::test]
+    async fn scope_summary_for_run_reflects_the_governing_scope() {
+        // P-7: the hunt-start confirmation and the status area read the
+        // same summary the run actually enforces — target-derived when
+        // no program file governs, the program's rules when one does.
+        let dir = tempfile::tempdir().unwrap();
+        let orch = BugBountyOrchestrator::new("owned.example");
+        let summary = scope_summary_for_run(&orch, dir.path()).unwrap();
+        assert!(summary.contains("owned.example"), "{summary}");
+        assert!(summary.contains("fail-closed"), "{summary}");
+
+        // The run's own summary (status area) agrees with the
+        // confirmation string for the same inputs.
+        let run = WorkflowRun::load(&orch, dir.path()).unwrap();
+        assert_eq!(run.scope_summary(), summary);
     }
 
     #[tokio::test]

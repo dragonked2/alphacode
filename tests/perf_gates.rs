@@ -252,6 +252,118 @@ fn sort_cycles_scale_linearly_with_row_count() {
     assert_scales_linearly("sort-cycle", time_sort_cycles);
 }
 
+/// Session count in the populated reference profile for the startup case.
+const STARTUP_POPULATED_SESSIONS: usize = 200;
+
+/// How much slower the populated profile may be than the empty one before
+/// the shape gate fails. Process spawn dominates both numbers, so a
+/// healthy build sits near x1.0; a startup regression that scales with
+/// the session count (a lost cache, a per-session full parse on the
+/// launch path) pushes the ratio up on any hardware.
+const STARTUP_POPULATED_TOLERANCE: f64 = 3.0;
+
+/// Absolute startup budgets for the reference profiles. Reported on every
+/// run; enforced only under `ALPHACODE_PERF_ABSOLUTE=1`, like the other
+/// absolute budgets. Recorded baseline: the first CI run of this case —
+/// its log is the baseline record (see the v1.1.36 PR).
+const STARTUP_BUDGETS: (Duration, Duration) =
+    (Duration::from_millis(1500), Duration::from_millis(2000));
+
+/// Write `count` minimal session files into the profile's sessions dir,
+/// in the on-disk layout the startup path scans.
+fn write_session_files(home: &std::path::Path, count: usize) {
+    let dir = home.join(".alphacode").join("sessions");
+    std::fs::create_dir_all(&dir).expect("create sessions dir");
+    for i in 0..count {
+        let id = format!("perf-startup-{i:04}");
+        let body = format!(
+            "{{\"id\":\"{id}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"messages\":[]}}"
+        );
+        std::fs::write(dir.join(format!("{id}.json")), body).expect("write session file");
+    }
+}
+
+/// Time one cold process start on the heaviest non-interactive startup
+/// path (`doctor --json`: process start, config load, storage scans,
+/// update-state reads — the work every launch performs before the
+/// interactive prompt exists). Best of three runs, so a scheduling
+/// hiccup on a shared runner is not mistaken for startup cost.
+fn time_binary_startup(home: &std::path::Path) -> Duration {
+    let exe = env!("CARGO_BIN_EXE_alphacode");
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        let started = Instant::now();
+        let output = std::process::Command::new(exe)
+            .args(["doctor", "--json"])
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("ALPHACODE_HOME", home.join(".alphacode"))
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .output()
+            .expect("run alphacode doctor --json");
+        let elapsed = started.elapsed();
+        // `doctor` exits non-zero when any health check fails (so it can gate
+        // a pipeline), and a sandboxed `HOME` is expected to trip some checks —
+        // e.g. "auto-update" is not running. That is a health verdict, not a
+        // startup failure, and this gate measures launch time only. What must
+        // hold is that the command ran to completion and reported its JSON:
+        // an abort, panic, or CLI parse error would not produce the report.
+        assert!(
+            !output.stdout.is_empty(),
+            "doctor --json produced no report in the perf sandbox (status {:?}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("doctor --json must emit a JSON report");
+        assert!(
+            report.get("ok").is_some() && report.get("checks").is_some(),
+            "doctor --json report is missing its top-level fields: {report}"
+        );
+        best = best.min(elapsed);
+    }
+    best
+}
+
+/// Process startup on a reference profile (P-4): cold start is measured
+/// every perf run on an empty and a populated home, reported against the
+/// recorded budgets, and gated on the hardware-independent shape —
+/// populating the profile must not multiply startup cost.
+#[test]
+fn startup_scales_with_populated_profile() {
+    let empty_home = tempfile::tempdir().expect("empty profile dir");
+    let populated_home = tempfile::tempdir().expect("populated profile dir");
+    write_session_files(populated_home.path(), STARTUP_POPULATED_SESSIONS);
+
+    let empty = time_binary_startup(empty_home.path());
+    let populated = time_binary_startup(populated_home.path());
+
+    report("startup-empty", 0, empty, STARTUP_BUDGETS.0);
+    report(
+        "startup-populated",
+        STARTUP_POPULATED_SESSIONS,
+        populated,
+        STARTUP_BUDGETS.1,
+    );
+
+    let ratio = populated.as_secs_f64() / empty.as_secs_f64().max(f64::MIN_POSITIVE);
+    println!(
+        "[perf] startup scaling: empty {:.3} ms -> populated ({} sessions) {:.3} ms (x{ratio:.2}, tolerance x{STARTUP_POPULATED_TOLERANCE:.2})",
+        empty.as_secs_f64() * 1e3,
+        STARTUP_POPULATED_SESSIONS,
+        populated.as_secs_f64() * 1e3,
+    );
+    assert!(
+        ratio <= STARTUP_POPULATED_TOLERANCE,
+        "startup grew x{ratio:.2} with {STARTUP_POPULATED_SESSIONS} sessions in the profile \
+         ({:.3} ms -> {:.3} ms). Launch-path work must not scale super-linearly with the \
+         session count; this gate is host-independent, so a failure means the code changed \
+         shape, not that the machine was busy.",
+        empty.as_secs_f64() * 1e3,
+        populated.as_secs_f64() * 1e3,
+    );
+}
+
 /// Absolute budgets for the fixed-size reference workloads. Always measured
 /// and printed; only asserted under `ALPHACODE_PERF_ABSOLUTE=1`.
 #[test]

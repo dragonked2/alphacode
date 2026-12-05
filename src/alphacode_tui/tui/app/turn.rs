@@ -373,9 +373,10 @@ impl App {
                                 {
                                     provider_busy_retries += 1;
                                     self.status = ProcessingStatus::WaitingForNetwork {
-                                        listener: format!(
-                                            "provider busy - retry {}/{} in {}s",
-                                            provider_busy_retries, busy_retry_budget, wait.as_secs(),
+                                        listener: self.provider_busy_retry_status(
+                                            provider_busy_retries,
+                                            busy_retry_budget,
+                                            wait.as_secs(),
                                         ),
                                     };
                                     if !self.wait_for_retry_with_input(
@@ -1030,11 +1031,10 @@ impl App {
                                                 message
                                             ));
                                             self.status = ProcessingStatus::WaitingForNetwork {
-                                                listener: format!(
-                                                    "provider busy - retry {}/{} in {}s",
+                                                listener: self.provider_busy_retry_status(
                                                     provider_busy_retries,
                                                     busy_retry_budget,
-                                                    wait.as_secs()
+                                                    wait.as_secs(),
                                                 ),
                                             };
                                             if !self.wait_for_retry_with_input(

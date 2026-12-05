@@ -238,3 +238,130 @@ fn failed_tool_batch_closes_only_unfinished_calls() {
         "settlement must be idempotent"
     );
 }
+
+#[test]
+fn failed_turn_resume_reproduces_prefailure_session_exactly() {
+    let mut app = create_fast_test_app();
+    // Completed work in the transcript: a prompt, a finished tool call, and
+    // its completed output — plus plan state persisted for the session.
+    app.session.add_message(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "do the thing".into(),
+            cache_control: None,
+        }],
+    );
+    app.session.add_message(
+        Role::Assistant,
+        vec![ContentBlock::ToolUse {
+            id: "done-1".into(),
+            name: "read".into(),
+            input: serde_json::json!({"path": "a.txt"}),
+            thought_signature: None,
+        }],
+    );
+    app.session.add_message(
+        Role::User,
+        vec![ContentBlock::ToolResult {
+            tool_use_id: "done-1".into(),
+            content: "file body".into(),
+            is_error: None,
+        }],
+    );
+    crate::todo::save_todos(
+        &app.session.id,
+        &[crate::todo::TodoItem {
+            id: "todo-1".to_string(),
+            content: "do the thing".to_string(),
+            status: "in_progress".to_string(),
+            priority: "high".to_string(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let prefix = serde_json::to_vec(&app.session.messages).unwrap();
+    let prefix_len = app.session.messages.len();
+
+    // The next turn streams a partial answer, then fails terminally.
+    app.append_streaming_text("Partial ans");
+    app.preserve_interrupted_response("Partial ans", "", "fast-stub", false)
+        .unwrap();
+    app.handle_turn_error("Stream error: connection reset by peer");
+    assert!(
+        app.failed_turn_resume.is_some(),
+        "a terminal turn failure must arm the one-key resume"
+    );
+
+    // Persist and reload: the reloaded session must reproduce the post-failure
+    // state byte-for-byte, with the pre-failure prefix untouched, and the plan
+    // state must survive the cycle unchanged.
+    app.session.save().unwrap();
+    let reloaded = crate::session::Session::load(&app.session.id).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&reloaded.messages).unwrap(),
+        serde_json::to_vec(&app.session.messages).unwrap(),
+        "reloaded session must be byte-identical to the in-memory post-failure state"
+    );
+    assert_eq!(
+        serde_json::to_vec(&app.session.messages[..prefix_len]).unwrap(),
+        prefix
+    );
+    let todos = crate::todo::load_todos(&app.session.id).unwrap();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].status, "in_progress");
+
+    // One key resumes in place: the continuation reminder is appended exactly
+    // once, the prefix is still intact, and no orphan repair is needed.
+    app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL)
+        .unwrap();
+    assert!(app.pending_turn, "resume must schedule the turn");
+    assert!(app.failed_turn_resume.is_none(), "resume consumes the arm");
+    assert_eq!(
+        serde_json::to_vec(&app.session.messages[..prefix_len]).unwrap(),
+        prefix
+    );
+    assert_eq!(app.repair_missing_tool_outputs(), 0);
+}
+
+#[test]
+fn one_key_resume_does_nothing_without_an_armed_failure() {
+    let mut app = create_fast_test_app();
+    assert!(app.failed_turn_resume.is_none());
+    app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL)
+        .unwrap();
+    assert!(
+        !app.pending_turn,
+        "the resume key must not start a turn when no failure is armed"
+    );
+}
+
+#[test]
+fn failed_turn_resume_arm_is_dropped_for_a_different_session() {
+    let mut app = create_fast_test_app();
+    app.failed_turn_resume = Some(FailedTurnResume {
+        session_id: "some-other-session".into(),
+    });
+    assert!(!app.resume_failed_turn().unwrap());
+    assert!(!app.pending_turn);
+    assert!(
+        app.failed_turn_resume.is_none(),
+        "a stale arm is consumed, never left to fire later"
+    );
+}
+
+#[test]
+fn provider_busy_retry_status_shows_attempt_wait_and_elapsed() {
+    let mut app = create_fast_test_app();
+    app.processing_started = Some(std::time::Instant::now());
+    let status = app.provider_busy_retry_status(2, 20, 30);
+    assert!(
+        status.starts_with("provider busy - retry 2/20 in 30s (turn elapsed "),
+        "busy status must show attempt, expected wait, and elapsed: {status}"
+    );
+    assert!(status.ends_with("s)"));
+    // Without a turn start the elapsed reads as zero rather than panicking.
+    app.processing_started = None;
+    assert!(app
+        .provider_busy_retry_status(1, 1, 5)
+        .contains("(turn elapsed 0s)"));
+}

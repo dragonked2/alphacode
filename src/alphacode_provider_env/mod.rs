@@ -150,6 +150,121 @@ pub fn load_api_key_from_env_or_config(env_key: &str, file_name: &str) -> Option
     None
 }
 
+/// Load every key configured for a provider (R-11): the primary
+/// `env_key` plus numbered companions `<env_key>_2` ..= `<env_key>_9`,
+/// each resolved with the same env-then-file rules as the single-key
+/// loader. Duplicates are removed, configuration order is preserved,
+/// and index 0 is always the primary key.
+pub fn load_api_keys_from_env_or_config(env_key: &str, file_name: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_unique = |key: String| {
+        if !keys.iter().any(|existing| existing == &key) {
+            keys.push(key);
+        }
+    };
+    if let Some(key) = load_api_key_from_env_or_config(env_key, file_name) {
+        push_unique(key);
+    }
+    for suffix in 2..=9 {
+        let numbered = format!("{env_key}_{suffix}");
+        if let Some(key) = load_api_key_from_env_or_config(&numbered, file_name) {
+            push_unique(key);
+        }
+    }
+    keys
+}
+
+/// Cooldown applied to a key after a quota error when the server did
+/// not provide a retry delay (R-11).
+pub const DEFAULT_KEY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct KeyRotationState {
+    active_index: usize,
+    cooldown_until: Vec<Option<std::time::Instant>>,
+}
+
+static KEY_ROTATIONS: LazyLock<RwLock<std::collections::HashMap<String, KeyRotationState>>> =
+    LazyLock::new(|| RwLock::new(std::collections::HashMap::new()));
+
+fn key_is_cooling(state: &KeyRotationState, index: usize) -> bool {
+    state
+        .cooldown_until
+        .get(index)
+        .copied()
+        .flatten()
+        .is_some_and(|until| until > std::time::Instant::now())
+}
+
+/// The API key the rotation currently selects for `env_key` (R-11):
+/// the active key, or the first non-cooling key when the active one is
+/// cooling down. With zero or one configured key this is exactly the
+/// single-key loader's result. When every key is cooling, the active
+/// key is still returned — a cooling key beats no key.
+pub fn current_api_key_from_rotation(env_key: &str, file_name: &str) -> Option<String> {
+    let keys = load_api_keys_from_env_or_config(env_key, file_name);
+    if keys.len() <= 1 {
+        return keys.into_iter().next();
+    }
+    let rotations = KEY_ROTATIONS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = rotations.get(env_key);
+    let active = state.map(|s| s.active_index).unwrap_or(0);
+    if let Some(key) = keys.get(active)
+        && !state.is_some_and(|s| key_is_cooling(s, active))
+    {
+        return Some(key.clone());
+    }
+    for (index, key) in keys.iter().enumerate() {
+        if !state.is_some_and(|s| key_is_cooling(s, index)) {
+            return Some(key.clone());
+        }
+    }
+    keys.get(active).cloned()
+}
+
+/// Record a quota error against the currently active key (R-11): the
+/// key cools down for `retry_after` (the server-provided delay when
+/// known, else [`DEFAULT_KEY_COOLDOWN`]) and the rotation advances to
+/// the next non-cooling key. Returns the new active index, or `None`
+/// when no other key can take over. Only the key INDEX is ever logged
+/// — never key material.
+pub fn note_api_key_quota_error(
+    env_key: &str,
+    file_name: &str,
+    retry_after: Option<std::time::Duration>,
+) -> Option<usize> {
+    let keys = load_api_keys_from_env_or_config(env_key, file_name);
+    if keys.len() <= 1 {
+        return None;
+    }
+    let mut rotations = KEY_ROTATIONS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = rotations.entry(env_key.to_string()).or_default();
+    if state.cooldown_until.len() < keys.len() {
+        state.cooldown_until.resize(keys.len(), None);
+    }
+    let failed = state.active_index.min(keys.len() - 1);
+    state.cooldown_until[failed] =
+        Some(std::time::Instant::now() + retry_after.unwrap_or(DEFAULT_KEY_COOLDOWN));
+    for step in 1..keys.len() {
+        let next = (failed + step) % keys.len();
+        if !key_is_cooling(state, next) {
+            state.active_index = next;
+            crate::alphacode_logging::warn(&format!(
+                "API key quota reached for '{}'; rotated to key index {} of {} (key material never logged)",
+                env_key,
+                next,
+                keys.len()
+            ));
+            return Some(next);
+        }
+    }
+    None
+}
+
 pub fn load_env_value_from_env_or_config(env_key: &str, file_name: &str) -> Option<String> {
     if !is_safe_env_key_name(env_key) {
         crate::alphacode_logging::warn(&format!(
@@ -355,6 +470,70 @@ mod tests {
         assert_eq!(
             load_api_key_from_env_or_config("ZHIPU_API_KEY", "zai.env").as_deref(),
             Some("legacy-zai-key")
+        );
+    }
+
+    #[test]
+    fn loads_multiple_keys_in_configuration_order() {
+        // R-11: primary + numbered companions, deduplicated.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "ALPHACODE_HOME",
+            "ALPHACODE_MULTI_TEST_KEY",
+            "ALPHACODE_MULTI_TEST_KEY_2",
+            "ALPHACODE_MULTI_TEST_KEY_3",
+        ]);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+        crate::alphacode_core::env::set_var("ALPHACODE_MULTI_TEST_KEY", "key-one");
+        crate::alphacode_core::env::set_var("ALPHACODE_MULTI_TEST_KEY_2", "key-two");
+        crate::alphacode_core::env::set_var("ALPHACODE_MULTI_TEST_KEY_3", "key-one");
+        assert_eq!(
+            load_api_keys_from_env_or_config("ALPHACODE_MULTI_TEST_KEY", "multi-test.env"),
+            vec!["key-one".to_string(), "key-two".to_string()]
+        );
+    }
+
+    #[test]
+    fn rotation_advances_on_quota_and_honours_cooldown() {
+        // R-11 acceptance shape: the first key returns a quota error
+        // with a retry delay, the second key serves.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::new(&[
+            "ALPHACODE_HOME",
+            "ALPHACODE_ROTATE_TEST_KEY",
+            "ALPHACODE_ROTATE_TEST_KEY_2",
+        ]);
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+        crate::alphacode_core::env::set_var("ALPHACODE_ROTATE_TEST_KEY", "rotate-one");
+        crate::alphacode_core::env::set_var("ALPHACODE_ROTATE_TEST_KEY_2", "rotate-two");
+
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_ROTATE_TEST_KEY", "rotate-test.env")
+                .as_deref(),
+            Some("rotate-one")
+        );
+        assert_eq!(
+            note_api_key_quota_error(
+                "ALPHACODE_ROTATE_TEST_KEY",
+                "rotate-test.env",
+                Some(std::time::Duration::from_secs(30)),
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            current_api_key_from_rotation("ALPHACODE_ROTATE_TEST_KEY", "rotate-test.env")
+                .as_deref(),
+            Some("rotate-two"),
+            "after a quota error the second key serves"
+        );
+        // The second key quota-failing too leaves no takeover target.
+        assert_eq!(
+            note_api_key_quota_error(
+                "ALPHACODE_ROTATE_TEST_KEY",
+                "rotate-test.env",
+                Some(std::time::Duration::from_secs(30)),
+            ),
+            None
         );
     }
 

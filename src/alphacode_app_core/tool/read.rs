@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::AsyncBufReadExt as _;
 
+/// Maximum number of files one multi-path `read` call may return (N-8).
+const MAX_MULTI_READ_PATHS: usize = 20;
+
 const DEFAULT_LIMIT: usize = 5000;
 const MAX_LINE_LEN: usize = 2000;
 const BINARY_DETECT_SIZE: usize = 8192;
@@ -71,6 +74,21 @@ impl ReadInput {
             limit: Self::optional_index(input, "limit"),
         })
     }
+}
+
+/// Extract the multi-path list from a `read` call, when present (N-8).
+/// Returns `None` for the normal single-path call: no `paths` key, a
+/// non-array value, or an array with no usable (non-empty string) entry.
+fn multi_read_paths(input: &Value) -> Option<Vec<String>> {
+    let entries = input.get("paths")?.as_array()?;
+    let paths: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| entry.as_str())
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect();
+    if paths.is_empty() { None } else { Some(paths) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,18 +184,22 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read files (text, images, PDFs) or list local directories. Use offset/limit for large files. Always read before editing."
+        "Read files (text, images, PDFs) or list local directories. Use offset/limit for large files. Pass `paths` to read several files in one call. Always read before editing."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
-            "required": ["file_path"],
             "properties": {
                 "intent": super::intent_schema_property(),
                 "file_path": {
                     "type": "string",
-                    "description": "Path to a file or directory on the host filesystem."
+                    "description": "Path to a file or directory on the host filesystem. Provide this or `paths`."
+                },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Several file paths to read in one call (max 20). Each file is returned under its own header; a file that fails to read is reported inline instead of failing the call. Range fields apply to every file. Provide this or `file_path`."
                 },
                 "start_line": {
                     "type": "integer",
@@ -204,6 +226,38 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
+        // Multi-path mode (N-8): an optional `paths` array reads several
+        // files in one call. Each file goes through the normal single-file
+        // path (same range handling, same not-found suggestions) and is
+        // returned under its own header; a per-file failure is reported
+        // inline instead of failing the whole batch.
+        if let Some(paths) = multi_read_paths(&input) {
+            anyhow::ensure!(
+                paths.len() <= MAX_MULTI_READ_PATHS,
+                "read accepts at most {MAX_MULTI_READ_PATHS} paths per call, got {}",
+                paths.len()
+            );
+            let mut sections = Vec::with_capacity(paths.len());
+            for path in &paths {
+                let mut sub_input = input.clone();
+                if let Some(obj) = sub_input.as_object_mut() {
+                    obj.remove("paths");
+                    obj.insert("file_path".to_string(), Value::String(path.clone()));
+                }
+                let section = match Box::pin(self.execute(sub_input, ctx.clone())).await {
+                    Ok(out) => out.output,
+                    Err(error) => format!("Error reading {path}: {error:#}"),
+                };
+                sections.push(format!("===== {path} =====\n{section}"));
+            }
+            return Ok(ToolOutput::new(sections.join("\n\n"))
+                .with_title(format!("{} files", paths.len()))
+                .with_metadata(json!({
+                    "tool": "read",
+                    "paths": paths,
+                })));
+        }
+
         // The path is recovered before the range is normalized, because a bare
         // string or a truncated payload made `from_value` fail with "missing
         // field `file_path`" for a call that named the file correctly — and

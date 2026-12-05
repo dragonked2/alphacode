@@ -414,3 +414,110 @@ fn test_arabic_utf8_boundaries_and_visual_cursor_never_panic() {
         });
     }
 }
+
+// ── Golden-buffer corpus (v1.1.36 P-6) ─────────────────────────────────
+// The cases above assert string-level properties. These render the
+// prepared lines into a real ratatui Buffer — the exact surface every
+// TUI consumer paints — and pin the cell contents, so a regression in
+// shaping, reordering, or cell placement fails against a fixed golden
+// instead of a property that can silently weaken.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+
+/// Render one prepared line into a fresh buffer row and read the cells
+/// back as a string (trailing blank cells trimmed).
+fn golden_row(text: &str, width: u16) -> String {
+    let line = prepare_rtl_line(Line::from(text.to_string()));
+    let area = Rect::new(0, 0, width, 1);
+    let mut buf = Buffer::empty(area);
+    buf.set_line(0, 0, &line, width);
+    let row: String = (0..width).map(|x| buf[(x, 0)].symbol()).collect();
+    row.trim_end().to_string()
+}
+
+/// The shaped Presentation-Forms-B sequence for "مرحبا", in the *visual*
+/// order a standard LTR terminal paints into buffer cells.
+///
+/// Shaping produces the contextual forms in logical order (`test_arabic_shaping_marhaba`
+/// pins that: `\u{FEE3}\u{FEAE}\u{FEA3}\u{FE92}\u{FE8E}`). `prepare_rtl_line`
+/// then applies UAX#9 reordering so the RTL run is laid out right-to-left for a
+/// cell-by-cell LTR terminal, which reverses the cluster order. The buffer row
+/// is therefore the reverse of the logical shaped string — asserting the
+/// logical order here would pin the very bug (`ﺎﺒﺣﺮﻣ`) this file exists to catch.
+const MARHABA_PRESENTATION_VISUAL: &str = "\u{FE8E}\u{FE92}\u{FEA3}\u{FEAE}\u{FEE3}";
+
+#[test]
+fn golden_buffer_pure_arabic_word() {
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        // مرحبا shaped and reordered into visual order for the buffer.
+        assert_eq!(golden_row("مرحبا", 16), MARHABA_PRESENTATION_VISUAL);
+    });
+    with_arabic_shaping_mode(ArabicShapingMode::StandardUnicode, || {
+        // Native-shaping terminals receive the logical text untouched.
+        assert_eq!(golden_row("مرحبا بك", 16), "مرحبا بك");
+    });
+}
+
+#[test]
+fn golden_buffer_latin_code_line_is_untouched() {
+    for mode in [
+        ArabicShapingMode::PresentationForms,
+        ArabicShapingMode::StandardUnicode,
+    ] {
+        with_arabic_shaping_mode(mode, || {
+            assert_eq!(
+                golden_row("fn main() { println!(\"hi\"); }", 40),
+                "fn main() { println!(\"hi\"); }"
+            );
+        });
+    }
+}
+
+#[test]
+fn golden_buffer_mixed_arabic_code_and_numbers() {
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        // Embedded code and paths stay byte-intact and LTR inside an
+        // Arabic sentence; digits keep their order. These are the
+        // corruptions the field reports showed (flipped flags, broken
+        // paths, reversed years).
+        let row = golden_row("افتح /etc/hosts الآن", 40);
+        assert!(
+            row.contains("/etc/hosts"),
+            "path corrupted in buffer: {row:?}"
+        );
+
+        let row = golden_row("استخدم الدالة foo() هنا", 40);
+        assert!(row.contains("foo()"), "code corrupted in buffer: {row:?}");
+
+        let row = golden_row("في عام 2026 تم الإطلاق", 40);
+        assert!(row.contains("2026"), "digits reversed in buffer: {row:?}");
+        assert!(!row.contains("6202"), "digits reversed in buffer: {row:?}");
+    });
+}
+
+#[test]
+fn golden_buffer_multiline_corpus_rows_are_independent() {
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        let lines = prepare_rtl_lines(vec![
+            Line::from("مرحبا".to_string()),
+            Line::from("plain english line".to_string()),
+            Line::from("مرر --verbose هنا".to_string()),
+        ]);
+        let area = Rect::new(0, 0, 40, 3);
+        let mut buf = Buffer::empty(area);
+        for (i, line) in lines.iter().enumerate() {
+            buf.set_line(0, i as u16, line, 40);
+        }
+        let row = |y: u16| -> String {
+            (0..40)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(row(0), MARHABA_PRESENTATION_VISUAL);
+        assert_eq!(row(1), "plain english line");
+        assert!(row(2).contains("--verbose"), "flag corrupted: {:?}", row(2));
+    });
+}

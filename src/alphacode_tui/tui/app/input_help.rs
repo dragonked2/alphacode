@@ -7,6 +7,12 @@ impl App {
             "help" | "commands" => {
                 "/help\nOpen the command and keyboard reference. Press / or Ctrl+F inside help to filter it. Enter browses results; Esc clears the filter, then closes help. F1 closes help directly.\n\n/help <command>\nShow detailed help for one command."
             }
+            "gui" => {
+                "gui\nAlphaCode also has a desktop GUI: run `alphacode gui` in a terminal to open it, or `alphacode gui --web` for the browser version. The GUI and the TUI share the same sessions."
+            }
+            "mcp" => {
+                "mcp\nModel Context Protocol servers are configured in ~/.alphacode/mcp.json (user-level, trusted). Servers defined inside a repository (.alphacode/mcp.json or .mcp.json) are discoverable but never run automatically. Edit the file, then ask the agent to reload MCP servers."
+            }
             "find" | "search" => {
                 "/find [text]\nFind text in the transcript and jump to each match.\n\nOpens a search bar above the composer. The query filters the transcript live, Enter and the arrow keys step through the matches (scrolling the viewport to each one), Alt+C toggles case-sensitivity, and Esc closes the bar.\n\n/find\nOpen the search with an empty query.\n\n/find needle\nOpen the search with 'needle' already filled in.\n\nCtrl+F does the same thing with the keyboard."
             }
@@ -165,7 +171,7 @@ impl App {
                 "/fork\nFork the current session into a new terminal pane or window. Clones the full conversation history so both sessions continue from the same point. Inside tmux, alphacode automatically opens a right-side pane.\n\n/fork <prompt>\nFork the session and start the new pane/window by answering the prompt. The original session keeps working uninterrupted.\n\n/split\nAlias for /fork."
             }
             "resume" | "sessions" => {
-                "/resume\nOpen the interactive session picker. Browse and search all sessions, preview conversation history, and resume the highlighted session. By default, Enter resumes in the current terminal and Ctrl+Enter opens a new terminal; keybindings.session_picker_enter can swap those actions.{resume_shortcut}\n\nPress Esc to return to your current session."
+                "/resume\nOpen the interactive session picker. Browse and search all sessions, preview conversation history, and resume the highlighted session. By default, Enter resumes in the current terminal and Ctrl+Enter opens a new terminal; keybindings.session_picker_enter can swap those actions.{resume_shortcut}\n\nPress Esc to return to your current session.\n\nFrom the shell, run `alphacode --resume` to list sessions or `alphacode --resume <id>` to reopen one directly. A turn that failed mid-stream can also be resumed in place — see the key shown in the error message."
             }
             "info" => "/info\nShow session metadata and token usage.",
             "context" => {

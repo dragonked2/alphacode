@@ -35,7 +35,19 @@ pub async fn run(args: &crate::cli::args::BugBountyCommand) -> anyhow::Result<()
             json,
             dry_run,
             resume_run,
-        } => orchestrate(target, output, *silent, *json, *dry_run, *resume_run).await,
+            hide_action_targets,
+        } => {
+            orchestrate(
+                target,
+                output,
+                *silent,
+                *json,
+                *dry_run,
+                *resume_run,
+                *hide_action_targets,
+            )
+            .await
+        }
         crate::cli::args::BugBountyCommand::List { json } => list(*json),
         crate::cli::args::BugBountyCommand::Doctor { tools, json } => {
             doctor(tools, *json).await;
@@ -204,6 +216,7 @@ async fn orchestrate(
     json: bool,
     dry_run: bool,
     resume: bool,
+    hide_action_targets: bool,
 ) -> anyhow::Result<()> {
     use crate::alphacode_app_core::bugbounty_executor;
     use crate::alphacode_app_core::bugbounty_orchestrator::BugBountyOrchestrator;
@@ -215,6 +228,13 @@ async fn orchestrate(
         println!("Bug Bounty Orchestrator");
         println!("=======================");
         println!("Target: {}", target);
+        // Hunt-start scope confirmation (P-7): the effective scope is
+        // printed before anything runs, in the same summary form the
+        // status area shows while the hunt runs.
+        match bugbounty_executor::scope_summary_for_run(&orchestrator, &output_dir) {
+            Ok(summary) => println!("Scope: {}", summary),
+            Err(err) => println!("Scope: (unavailable: {err})"),
+        }
         println!("Output: {}", output_dir.display());
         println!();
     }
@@ -226,14 +246,21 @@ async fn orchestrate(
             let rows: Vec<_> = tasks
                 .iter()
                 .map(|t| {
-                    json!({
+                    // Per-action target display (R-8): every planned
+                    // action names the exact target it will act on,
+                    // unless --hide-action-targets was passed.
+                    let mut row = json!({
                         "id": t.id,
                         "name": t.name,
                         "tool": t.tool,
                         "phase": format!("{:?}", t.phase),
                         "dependencies": t.dependencies,
                         "estimated_seconds": t.estimated_duration,
-                    })
+                    });
+                    if !hide_action_targets {
+                        row["target"] = json!(target);
+                    }
+                    row
                 })
                 .collect();
             println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -242,12 +269,22 @@ async fn orchestrate(
         println!("Dry run — showing planned tasks:");
         println!();
         for task in &tasks {
-            println!(
-                "  [{}] {} — {}",
-                task.phase.description(),
-                task.name,
-                task.description
-            );
+            if hide_action_targets {
+                println!(
+                    "  [{}] {} — {}",
+                    task.phase.description(),
+                    task.name,
+                    task.description
+                );
+            } else {
+                println!(
+                    "  [{}] {} — {} → {}",
+                    task.phase.description(),
+                    task.name,
+                    task.description,
+                    target
+                );
+            }
         }
         return Ok(());
     }

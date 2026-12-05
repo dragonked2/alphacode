@@ -109,16 +109,20 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn prepare_partial_response_resume(
-        &mut self,
-        attempt: u32,
-        delay: u64,
-    ) -> Result<()> {
-        if self
+    /// Append the "previous response was interrupted" continuation reminder
+    /// when the transcript ends with a (partial) assistant message, and
+    /// persist the session. Returns true when a reminder was appended.
+    /// Shared by the automatic partial resume below and the one-key manual
+    /// resume (P-2), so both paths mark the continuation identically.
+    pub(super) fn append_interrupted_continuation_reminder(&mut self) -> Result<bool> {
+        if !self
             .session
             .messages
             .last()
             .is_some_and(|m| m.role == Role::Assistant)
+        {
+            return Ok(false);
+        }
         {
             let content = vec![ContentBlock::Text {
                 text: "<system-reminder>The previous response was interrupted. Continue from the partial response without repeating completed work.</system-reminder>".to_string(),
@@ -137,6 +141,35 @@ impl App {
             );
             self.session.save()?;
         }
+        Ok(true)
+    }
+
+    /// Status line shown while an in-turn busy retry waits (R-1): the
+    /// attempt, the expected wait, and how long the turn has been running,
+    /// so a long wait never reads as a hang. The terminal error for the
+    /// turn is reported exactly once, after the budget is exhausted, by
+    /// the error funnel — never from a retry path.
+    pub(super) fn provider_busy_retry_status(
+        &self,
+        attempt: u32,
+        budget: u32,
+        wait_secs: u64,
+    ) -> String {
+        let elapsed = self
+            .processing_started
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or(0);
+        format!(
+            "provider busy - retry {attempt}/{budget} in {wait_secs}s (turn elapsed {elapsed}s)"
+        )
+    }
+
+    pub(super) fn prepare_partial_response_resume(
+        &mut self,
+        attempt: u32,
+        delay: u64,
+    ) -> Result<()> {
+        self.append_interrupted_continuation_reminder()?;
         crate::alphacode_app_core::agent::note_provider_error_auto_recovered();
         self.status = ProcessingStatus::WaitingForNetwork {
             listener: format!(

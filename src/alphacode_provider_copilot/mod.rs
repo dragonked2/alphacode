@@ -232,11 +232,51 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 "function": {
                     "name": &t.name,
                     // Prompt-visible. Approximate token cost for this field:
-                    // t.description_token_estimate().
-                    "description": &t.description,
-                    "parameters": &t.input_schema,
+                    // t.description_token_estimate(). Capped via the shared
+                    // helper (N-7): Copilot's OpenAI-compatible gateways
+                    // enforce the same 1024-char description limit, and
+                    // schema descriptions are normalized the same way.
+                    "description": crate::alphacode_provider_core::sanitize_tool_description(&t.description),
+                    "parameters": crate::alphacode_provider_core::sanitize_schema_descriptions(&t.input_schema),
                 }
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod build_tools_normalization_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn build_tools_caps_overlong_description_and_schema_descriptions() {
+        // N-7: the Copilot builder must apply the shared normalization
+        // like every other provider builder.
+        let long = "x".repeat(2_500);
+        let tools = vec![ToolDefinition {
+            name: "demo".to_string(),
+            description: long.clone(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string", "description": long } }
+            }),
+        }];
+        let built = build_tools(&tools);
+        let description = built[0]["function"]["description"].as_str().unwrap();
+        assert!(
+            description.chars().count()
+                <= crate::alphacode_provider_core::DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
+            "description must be capped, got {} chars",
+            description.chars().count()
+        );
+        let nested = built[0]["function"]["parameters"]["properties"]["path"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            nested.chars().count()
+                <= crate::alphacode_provider_core::DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
+            "schema descriptions must be capped too"
+        );
+    }
 }

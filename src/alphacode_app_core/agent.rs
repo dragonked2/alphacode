@@ -12,7 +12,7 @@ mod inline_tail;
 mod interrupts;
 mod messages;
 mod pacing;
-mod parallel_tools;
+pub(crate) mod parallel_tools;
 mod playbook_match;
 pub(crate) mod prompting;
 mod provider;

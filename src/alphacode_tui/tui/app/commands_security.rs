@@ -210,6 +210,7 @@ mod tests {
             proofs: Default::default(),
             dedup: Deduplicator::new(),
             root_candidates: Vec::new(),
+            adjudications: Default::default(),
             retests: Default::default(),
             session_guard: None,
             invalid_measurements: Default::default(),
