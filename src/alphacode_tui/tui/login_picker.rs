@@ -44,6 +44,29 @@ fn muted_text() -> Color {
 fn muted_dark() -> Color {
     role_color(Role::Dim)
 }
+
+// Status palette for the account/setup lists. These stay literal for now:
+// the role palette's Success/Warning/Error land close to, but not on, these
+// values, and the render tests assert the exact colours. One definition
+// site each, so a future role migration touches only these helpers.
+fn status_ok() -> Color {
+    status_ok()
+}
+fn status_warn() -> Color {
+    status_warn()
+}
+fn status_bad() -> Color {
+    status_bad()
+}
+fn status_expired() -> Color {
+    status_expired()
+}
+fn accent_violet() -> Color {
+    accent_violet()
+}
+fn metric_neutral() -> Color {
+    metric_neutral()
+}
 const OVERLAY_PERCENT_X: u16 = 88;
 const OVERLAY_PERCENT_Y: u16 = 74;
 
@@ -156,9 +179,9 @@ impl LoginPickerItem {
 
     fn status_color(&self) -> Color {
         match self.auth_state {
-            AuthState::Available => Color::Rgb(111, 214, 181),
-            AuthState::Expired => Color::Rgb(255, 196, 112),
-            AuthState::NotConfigured => Color::Rgb(232, 134, 134),
+            AuthState::Available => status_ok(),
+            AuthState::Expired => status_warn(),
+            AuthState::NotConfigured => status_bad(),
         }
     }
 }
@@ -474,24 +497,16 @@ impl LoginPicker {
         let lines = vec![
             Line::from(filter_spans),
             Line::from(vec![
-                metric_span(
-                    "configured",
-                    self.summary.ready_count,
-                    Color::Rgb(111, 214, 181),
-                ),
+                metric_span("configured", self.summary.ready_count, status_ok()),
                 Span::raw("  "),
-                metric_span(
-                    "attention",
-                    self.summary.attention_count,
-                    Color::Rgb(255, 196, 112),
-                ),
+                metric_span("attention", self.summary.attention_count, status_warn()),
                 Span::raw("  "),
-                metric_span("setup", self.summary.setup_count, Color::Rgb(160, 168, 188)),
+                metric_span("setup", self.summary.setup_count, metric_neutral()),
                 Span::raw("  "),
                 metric_span(
                     "recommended",
                     self.summary.recommended_count,
-                    Color::Rgb(196, 170, 255),
+                    accent_violet(),
                 ),
             ]),
         ];
@@ -651,10 +666,7 @@ impl LoginPicker {
                     provider_style(item.provider.id),
                 ),
                 if item.provider.recommended {
-                    Span::styled(
-                        "  recommended",
-                        Style::default().fg(Color::Rgb(196, 170, 255)),
-                    )
+                    Span::styled("  recommended", Style::default().fg(accent_violet()))
                 } else {
                     Span::raw("")
                 },
@@ -801,10 +813,10 @@ fn auth_kind_color(kind: &str) -> Color {
     match kind {
         "OAuth" => Color::Rgb(129, 184, 255),
         "API key" => Color::Rgb(182, 154, 255),
-        "device code" => Color::Rgb(111, 214, 181),
+        "device code" => status_ok(),
         "CLI" => Color::Rgb(131, 215, 255),
         "API key / CLI" => Color::Rgb(229, 187, 111),
-        "local endpoint" => Color::Rgb(111, 214, 181),
+        "local endpoint" => status_ok(),
         _ => Color::Rgb(180, 190, 220),
     }
 }
@@ -835,7 +847,7 @@ fn single_oauth_account_lines(provider_id: &str, empty_hint: &str) -> Vec<Line<'
     }
     for acc in accounts {
         let mut spans = vec![
-            Span::styled("* ", Style::default().fg(Color::Rgb(111, 214, 181)).bold()),
+            Span::styled("* ", Style::default().fg(status_ok()).bold()),
             Span::styled(
                 acc.primary_identity(),
                 Style::default().fg(Color::White).bold(),
@@ -855,9 +867,9 @@ fn single_oauth_account_lines(provider_id: &str, empty_hint: &str) -> Vec<Line<'
         spans.push(Span::styled(
             if acc.valid { " [active]" } else { " [expired]" },
             Style::default().fg(if acc.valid {
-                Color::Rgb(111, 214, 181)
+                status_ok()
             } else {
-                Color::Rgb(240, 179, 90)
+                status_expired()
             }),
         ));
         lines.push(Line::from(spans));
@@ -948,11 +960,7 @@ fn claude_account_lines() -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             Span::styled(
                 if is_active { "● " } else { "○ " },
-                Style::default().fg(if is_active {
-                    Color::Rgb(111, 214, 181)
-                } else {
-                    muted_text()
-                }),
+                Style::default().fg(if is_active { status_ok() } else { muted_text() }),
             ),
             Span::styled(account.label.clone(), Style::default().fg(Color::White)),
             Span::styled(
@@ -1024,11 +1032,7 @@ fn openai_account_lines() -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             Span::styled(
                 if is_active { "● " } else { "○ " },
-                Style::default().fg(if is_active {
-                    Color::Rgb(111, 214, 181)
-                } else {
-                    muted_text()
-                }),
+                Style::default().fg(if is_active { status_ok() } else { muted_text() }),
             ),
             Span::styled(account.label.clone(), Style::default().fg(Color::White)),
             Span::styled(
