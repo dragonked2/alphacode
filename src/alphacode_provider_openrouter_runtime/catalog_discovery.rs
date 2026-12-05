@@ -401,7 +401,11 @@ impl OpenRouterProvider {
     pub(super) fn get_api_key() -> Option<String> {
         let key_name = configured_api_key_name();
         let env_file = configured_env_file_name();
-        load_api_key_from_env_or_config(&key_name, &env_file)
+        // R-11: resolve through the multi-key rotation, so a provider
+        // constructed after a quota error starts on the next configured
+        // key. With a single configured key this is exactly the plain
+        // single-key lookup.
+        crate::alphacode_provider_env::current_api_key_from_rotation(&key_name, &env_file)
     }
 }
 

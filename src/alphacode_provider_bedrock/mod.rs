@@ -639,7 +639,11 @@ impl BedrockProvider {
                 let schema = ToolInputSchema::Json(Self::json_to_document(&input_schema));
                 ToolSpecification::builder()
                     .name(&tool.name)
-                    .description(tool.description.clone())
+                    // Capped via the shared helper (N-7) like every
+                    // other provider builder.
+                    .description(crate::alphacode_provider_core::sanitize_tool_description(
+                        &tool.description,
+                    ))
                     .input_schema(schema)
                     .build()
                     .ok()

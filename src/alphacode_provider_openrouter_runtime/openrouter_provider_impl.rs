@@ -4,6 +4,25 @@ use crate::alphacode_base::provider::{
     ModelCatalogRefreshSummary, summarize_model_catalog_refresh,
 };
 
+/// R-11: when a stream terminates in a hard quota error, advance the
+/// env-key rotation (honouring the server-provided retry delay when
+/// the error carries one) so the next provider construction starts on
+/// the next configured key. This only observes the terminal error —
+/// retry/backoff behavior is unchanged — and provider_env logs the
+/// key index only, never key material.
+fn note_quota_error_for_rotation(error: &anyhow::Error) {
+    let text = format!("{error:#}").to_lowercase();
+    if crate::alphacode_provider_core::retry::is_hard_quota_error(&text) {
+        let retry_after =
+            crate::alphacode_provider_core::retry_after::retry_after_from_error(error);
+        crate::alphacode_provider_env::note_api_key_quota_error(
+            &configured_api_key_name(),
+            &configured_env_file_name(),
+            retry_after,
+        );
+    }
+}
+
 #[async_trait]
 impl Provider for OpenRouterProvider {
     fn runtime_display_name(&self) -> String {
@@ -435,7 +454,20 @@ impl Provider for OpenRouterProvider {
             }
         });
 
-        Ok(Box::pin(ReceiverStream::new(rx)))
+        let stream = ReceiverStream::new(rx);
+        if self.profile_id.is_none() {
+            // R-11: observe terminal stream errors (without touching
+            // the retry behavior that produced them) so a hard quota
+            // error advances the env-key rotation; the next provider
+            // construction then starts on the next configured key.
+            let stream = stream.inspect(|item| {
+                if let Err(error) = item {
+                    note_quota_error_for_rotation(error);
+                }
+            });
+            return Ok(Box::pin(stream));
+        }
+        Ok(Box::pin(stream))
     }
 
     fn name(&self) -> &str {
@@ -1034,7 +1066,27 @@ impl OpenRouterProvider {
     /// Standard/direct OpenRouter and built-in profiles keep the existing
     /// env-var-driven `cache_path()` semantics.
     pub(crate) fn foreground_cache_namespace(&self) -> Option<String> {
-        self.profile_id.clone()
+        if let Some(profile_id) = &self.profile_id {
+            return Some(profile_id.clone());
+        }
+        // Env-configured endpoints without a named profile otherwise
+        // share the single default cache file: alternating endpoints —
+        // or rotating the key on a custom endpoint — served or
+        // invalidated each other's catalogs. Key those caches by
+        // endpoint + credential identity (N-2), using short hashes so
+        // no secret material reaches a file name. The standard
+        // OpenRouter configuration keeps the shared default namespace
+        // its background refresh and picker routes are built around.
+        let base = normalize_api_base(&self.api_base)?;
+        let standard = normalize_api_base(DEFAULT_API_BASE)?;
+        if base == standard {
+            return None;
+        }
+        Some(format!(
+            "env-{}-{}",
+            super::short_identity_hash(&base),
+            self.auth.credential_fingerprint()
+        ))
     }
 
     /// The disk cache entry usable for this provider, i.e. its own namespace
@@ -1104,5 +1156,96 @@ impl OpenRouterProvider {
         // `[[providers.<name>.models]]` entries must survive background
         // `/models` catalog refreshes (issue #579).
         self.supports_provider_features || self.profile_id.is_none() || self.is_user_named_profile()
+    }
+}
+
+#[cfg(test)]
+mod catalog_namespace_tests {
+    use super::*;
+
+    fn provider(
+        api_base: &str,
+        auth: ProviderAuth,
+        profile_id: Option<&str>,
+    ) -> OpenRouterProvider {
+        OpenRouterProvider {
+            client: crate::alphacode_provider_core::shared_http_client(),
+            model: Arc::new(RwLock::new("test-model".to_string())),
+            reasoning_effort: Arc::new(RwLock::new(None)),
+            api_base: api_base.to_string(),
+            auth,
+            supports_provider_features: true,
+            supports_model_catalog: true,
+            profile_id: profile_id.map(str::to_string),
+            reasoning_effort_support: None,
+            max_tokens: None,
+            extra_body: None,
+            static_models: Vec::new(),
+            static_context_limits: HashMap::new(),
+            static_image_input_support: HashMap::new(),
+            send_openrouter_headers: true,
+            models_cache: Arc::new(RwLock::new(ModelsCache::default())),
+            model_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
+            provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
+            provider_pin: Arc::new(Mutex::new(None)),
+            stream_usage_support: Arc::default(),
+            endpoints_cache: Arc::new(RwLock::new(EndpointsCache::default())),
+            endpoint_refresh: Arc::new(Mutex::new(EndpointRefreshTracker::default())),
+        }
+    }
+
+    fn bearer(token: &str) -> ProviderAuth {
+        ProviderAuth::AuthorizationBearer {
+            token: token.to_string(),
+            label: "TEST_KEY".to_string(),
+        }
+    }
+
+    #[test]
+    fn credential_fingerprint_is_stable_secret_free_and_rotation_sensitive() {
+        let a = bearer("test-token-alpha");
+        let b = bearer("test-token-alpha");
+        let rotated = bearer("test-token-beta");
+        assert_eq!(a.credential_fingerprint(), b.credential_fingerprint());
+        assert_ne!(
+            a.credential_fingerprint(),
+            rotated.credential_fingerprint(),
+            "rotating the key must change the cache identity"
+        );
+        assert!(
+            !a.credential_fingerprint().contains("test-token"),
+            "the fingerprint must never contain secret material"
+        );
+    }
+
+    #[test]
+    fn namespace_keys_custom_endpoints_by_credential_identity() {
+        // N-2: two keys on the same custom endpoint get different
+        // catalog caches; the same key keeps the same cache.
+        let one = provider("https://nim.example.com/v1", bearer("key-one"), None);
+        let two = provider("https://nim.example.com/v1", bearer("key-two"), None);
+        let one_again = provider("https://nim.example.com/v1", bearer("key-one"), None);
+        let ns_one = one.foreground_cache_namespace();
+        assert!(ns_one.is_some());
+        assert_ne!(ns_one, two.foreground_cache_namespace());
+        assert_eq!(ns_one, one_again.foreground_cache_namespace());
+    }
+
+    #[test]
+    fn namespace_preserves_standard_and_profile_behavior() {
+        // Standard OpenRouter keeps the shared default namespace.
+        let standard = provider(DEFAULT_API_BASE, bearer("key-one"), None);
+        assert_eq!(standard.foreground_cache_namespace(), None);
+        // A named profile keeps its profile namespace.
+        let profiled = provider(
+            "https://nim.example.com/v1",
+            bearer("key-one"),
+            Some("mynvidia"),
+        );
+        assert_eq!(
+            profiled.foreground_cache_namespace(),
+            Some("mynvidia".to_string())
+        );
     }
 }
