@@ -405,7 +405,7 @@ export function Sidebar({
           style={{
             background: 'var(--ac-gold-soft)',
             color: 'var(--ac-gold)',
-            border: '1px solid rgba(241,200,106,0.3)',
+            border: '1px solid var(--ac-border-glow)',
           }}
         >
           <MessageSquarePlus size={15} />
@@ -572,7 +572,7 @@ export function Sidebar({
               {!isCollapsed && (
                 <div className="p-1 space-y-0.5">
                   {items.length === 0 ? (
-                    <div className="px-3 py-2 text-center text-[11px] text-[var(--ac-text-dim)] italic">
+                    <div className="ac-empty-state ac-empty-state--compact text-[11px]">
                       {query.trim() || filter !== 'all'
                         ? (isAr ? 'لا توجد محادثات مطابقة لهذه المرشحات.' : 'No chats match these filters.')
                         : (isAr ? 'لا توجد محادثات في هذا المجلد' : 'No chats in this workspace')}
@@ -602,7 +602,7 @@ export function Sidebar({
                           className={cn(
                             'group relative flex items-start justify-between px-2.5 py-2 rounded-lg text-start transition-all cursor-pointer',
                             isActive
-                              ? 'bg-[var(--ac-bg-elevated)] border border-[rgba(241,200,106,0.3)] text-[var(--ac-text)] font-semibold shadow-sm'
+                              ? 'bg-[var(--ac-bg-elevated)] border border-[var(--ac-border-glow)] text-[var(--ac-text)] font-semibold shadow-sm'
                               : 'border border-transparent text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)]'
                           )}
                         >
@@ -764,7 +764,7 @@ export function Sidebar({
                       className={cn(
                         'group relative flex items-start justify-between px-2.5 py-2 rounded-lg text-start transition-all cursor-pointer',
                         isActive
-                          ? 'bg-[var(--ac-bg-elevated)] border border-[rgba(241,200,106,0.3)] text-[var(--ac-text)] font-semibold shadow-sm'
+                          ? 'bg-[var(--ac-bg-elevated)] border border-[var(--ac-border-glow)] text-[var(--ac-text)] font-semibold shadow-sm'
                           : 'border border-transparent text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)]'
                       )}
                     >
@@ -801,7 +801,7 @@ export function Sidebar({
         )}
 
         {filtered.length === 0 && workspaceGroups.length === 0 && (
-          <div className="px-4 py-8 text-center text-xs text-[var(--ac-text-dim)]">
+          <div className="ac-empty-state text-xs">
             {query.trim() || filter !== 'all'
               ? (isAr ? 'لا توجد محادثات مطابقة لهذه المرشحات.' : 'No chats match these filters.')
               : (isAr ? 'افتح مجلد مشروع من الأعلى لبدء العمل.' : 'Open a project folder above to start.')}
