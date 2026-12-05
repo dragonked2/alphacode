@@ -124,7 +124,7 @@ fn interrupted_batch_keeps_already_completed_provider_results() {
 
 // The fixed viewport exercises the real interactive loop without querying a
 // terminal's dimensions. Input is queued through the production event stream.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // Isolate process-wide fixture configuration.
 async fn recorded_interruption_fixtures_complete_in_interactive_loop() {
