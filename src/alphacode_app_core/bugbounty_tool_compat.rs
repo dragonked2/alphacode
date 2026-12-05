@@ -361,6 +361,182 @@ const FFUF_RULES: &[ParamRule] = &[ParamRule {
     note: "ffuf thread count must be a positive, bounded integer",
 }];
 
+// Rules for the remaining registry tools (P-8). Every range is grounded
+// in the tool's own parameter schema in `tool/<binary>.rs` (the schema
+// documents the parameter and its default); the bounds are the
+// executor's bounding interest, in the same style as the original three
+// rule sets — a rule exists only where the tool's interface has a
+// numeric parameter to bound.
+const SUBFINDER_RULES: &[ParamRule] = &[ParamRule {
+    param: "threads",
+    constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+    note: "subfinder resolver thread count must be a positive, bounded integer",
+}];
+const AMASS_RULES: &[ParamRule] = &[ParamRule {
+    param: "timeout",
+    constraint: ParamConstraint::IntRange { min: 1, max: 120 },
+    note: "amass timeout is in minutes and must be bounded",
+}];
+const DNSX_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "threads",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "dnsx thread count must be a positive, bounded integer",
+    },
+    ParamRule {
+        param: "timeout",
+        constraint: ParamConstraint::IntRange { min: 1, max: 600 },
+        note: "dnsx query timeout is in seconds and must be bounded",
+    },
+];
+const HTTPROBE_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "timeout",
+        constraint: ParamConstraint::IntRange { min: 1, max: 600 },
+        note: "httprobe timeout is in seconds and must be bounded",
+    },
+    ParamRule {
+        param: "concurrency",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "httprobe concurrency must be a positive, bounded integer",
+    },
+];
+const GAU_RULES: &[ParamRule] = &[ParamRule {
+    param: "threads",
+    constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+    note: "gau thread count must be a positive, bounded integer",
+}];
+const WAYBACKURLS_RULES: &[ParamRule] = &[ParamRule {
+    param: "limit",
+    constraint: ParamConstraint::IntRange {
+        min: 1,
+        max: 100_000,
+    },
+    note: "waybackurls result limit must be a positive, bounded integer",
+}];
+const FEROXBUSTER_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "threads",
+        constraint: ParamConstraint::IntRange { min: 1, max: 500 },
+        note: "feroxbuster thread count must be a positive, bounded integer",
+    },
+    ParamRule {
+        param: "depth",
+        constraint: ParamConstraint::IntRange { min: 1, max: 10 },
+        note: "feroxbuster recursion depth must be a small positive integer",
+    },
+];
+const GOSPIDER_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "depth",
+        constraint: ParamConstraint::IntRange { min: 1, max: 10 },
+        note: "gospider crawl depth must be a small positive integer",
+    },
+    ParamRule {
+        param: "threads",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "gospider thread count must be a positive, bounded integer",
+    },
+];
+const NUCLEI_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "rate_limit",
+        constraint: ParamConstraint::IntRange {
+            min: 1,
+            max: 10_000,
+        },
+        note: "nuclei rate limit (requests per second) must be a positive, bounded integer",
+    },
+    ParamRule {
+        param: "threads",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "nuclei thread count must be a positive, bounded integer",
+    },
+];
+const NIKTO_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "port",
+        constraint: ParamConstraint::IntRange {
+            min: 1,
+            max: 65_535,
+        },
+        note: "nikto port must be a valid TCP port",
+    },
+    ParamRule {
+        param: "timeout",
+        constraint: ParamConstraint::IntRange { min: 1, max: 600 },
+        note: "nikto timeout is in seconds and must be bounded",
+    },
+];
+const DALFOX_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "timeout",
+        constraint: ParamConstraint::IntRange { min: 1, max: 600 },
+        note: "dalfox timeout is in seconds and must be bounded",
+    },
+    ParamRule {
+        param: "concurrency",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "dalfox concurrency must be a positive, bounded integer",
+    },
+];
+const CORSY_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "threads",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "corsy thread count must be a positive, bounded integer",
+    },
+    ParamRule {
+        param: "timeout",
+        constraint: ParamConstraint::IntRange { min: 1, max: 600 },
+        note: "corsy timeout is in seconds and must be bounded",
+    },
+];
+const CRLFUZZ_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "threads",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "crlfuzz thread count must be a positive, bounded integer",
+    },
+    ParamRule {
+        param: "timeout",
+        constraint: ParamConstraint::IntRange { min: 1, max: 600 },
+        note: "crlfuzz timeout is in seconds and must be bounded",
+    },
+];
+const SQLMAP_RULES: &[ParamRule] = &[
+    ParamRule {
+        param: "level",
+        constraint: ParamConstraint::IntRange { min: 1, max: 5 },
+        note: "sqlmap test level is defined by the tool as 1-5",
+    },
+    ParamRule {
+        param: "risk",
+        constraint: ParamConstraint::IntRange { min: 1, max: 3 },
+        note: "sqlmap risk level is defined by the tool as 1-3",
+    },
+    ParamRule {
+        param: "threads",
+        constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+        note: "sqlmap thread count must be a positive, bounded integer",
+    },
+];
+const GOBUSTER_RULES: &[ParamRule] = &[ParamRule {
+    param: "threads",
+    constraint: ParamConstraint::IntRange { min: 1, max: 1000 },
+    note: "gobuster thread count must be a positive, bounded integer",
+}];
+
+/// Tools whose interface has no numeric parameter to bound, with the
+/// reason recorded instead of an invented rule (the table's doctrine:
+/// a rule is declared only when the constraint is a property of the
+/// tool's own interface). The registry coverage test asserts every
+/// registered tool has rules or an entry here.
+pub const PARAM_RULE_EXEMPTIONS: &[(&str, &str)] = &[(
+    "assetfinder",
+    "assetfinder's interface is a domain plus boolean flags (subs_only, silent); it has no numeric parameter",
+)];
+
 /// Capability table for every tool the orchestrator can run as a task.
 ///
 /// Entries stay conservative on purpose: a rule is declared only when the
@@ -398,7 +574,7 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
             version_args: &["-version"],
             version_marker: Some("Current Version"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: SUBFINDER_RULES,
         },
         "httpx" => ToolCapability {
             binary,
@@ -416,7 +592,7 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
             version_args: &["-version"],
             version_marker: Some("Nuclei Engine"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: NUCLEI_RULES,
         },
         "katana" => ToolCapability {
             binary,
@@ -430,49 +606,49 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
             version_args: &["-version"],
             version_marker: Some("Current Version"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: DNSX_RULES,
         },
         "amass" => ToolCapability {
             binary,
             version_args: &["-version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: AMASS_RULES,
         },
         "gau" => ToolCapability {
             binary,
             version_args: &["--version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: GAU_RULES,
         },
         "feroxbuster" => ToolCapability {
             binary,
             version_args: &["--version"],
             version_marker: Some("feroxbuster"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: FEROXBUSTER_RULES,
         },
         "dalfox" => ToolCapability {
             binary,
             version_args: &["version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: DALFOX_RULES,
         },
         "nikto" => ToolCapability {
             binary,
             version_args: &["-Version"],
             version_marker: Some("Nikto"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: NIKTO_RULES,
         },
         "sqlmap" => ToolCapability {
             binary,
             version_args: &["--version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: SQLMAP_RULES,
         },
         "ffuf" => ToolCapability {
             binary,
@@ -483,13 +659,56 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
         },
         // Tools with no reliable version invocation: presence is probed,
         // the version is honestly reported as unknown.
-        "assetfinder" | "waybackurls" | "httprobe" | "gospider" | "corsy" | "crlfuzz"
-        | "gobuster" => ToolCapability {
+        "assetfinder" => ToolCapability {
             binary,
             version_args: &[],
             version_marker: None,
             min_version: None,
+            // No numeric parameter exists to bound; see
+            // PARAM_RULE_EXEMPTIONS.
             param_rules: NO_RULES,
+        },
+        "waybackurls" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: WAYBACKURLS_RULES,
+        },
+        "httprobe" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: HTTPROBE_RULES,
+        },
+        "gospider" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: GOSPIDER_RULES,
+        },
+        "corsy" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: CORSY_RULES,
+        },
+        "crlfuzz" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: CRLFUZZ_RULES,
+        },
+        "gobuster" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: GOBUSTER_RULES,
         },
         _ => return None,
     };
@@ -1120,6 +1339,77 @@ mod tests {
         );
         // Unknown version: the gate cannot judge, so it does not block.
         assert!(validate_invocation(&cap, None, &json!({"new_flag": true})).is_empty());
+    }
+
+    #[test]
+    fn validation_applies_the_extended_rule_sets() {
+        // sqlmap's level/risk bounds are the tool's own (1-5 / 1-3).
+        let cap = capability("sqlmap").unwrap();
+        assert!(validate_invocation(&cap, None, &json!({"level": 3, "risk": 2})).is_empty());
+        assert!(
+            !validate_invocation(&cap, None, &json!({"level": 9})).is_empty(),
+            "level above sqlmap's own maximum must be rejected before execution"
+        );
+        assert!(
+            !validate_invocation(&cap, None, &json!({"risk": 0})).is_empty(),
+            "risk below sqlmap's own minimum must be rejected before execution"
+        );
+        // A bounded threads rule on a formerly rule-less tool.
+        let cap = capability("nuclei").unwrap();
+        assert!(!validate_invocation(&cap, None, &json!({"threads": 0})).is_empty());
+        assert!(
+            validate_invocation(&cap, None, &json!({"threads": 25, "rate_limit": 150})).is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_has_param_rules_or_a_recorded_exemption_for_every_tool() {
+        // P-8: 19/19 coverage. Every tool the orchestrator can run has
+        // parameter rules, or a recorded exemption explaining why its
+        // interface has nothing numeric to bound.
+        const ALL_TOOLS: &[&str] = &[
+            "subfinder",
+            "httpx",
+            "nuclei",
+            "katana",
+            "dnsx",
+            "amass",
+            "gau",
+            "feroxbuster",
+            "dalfox",
+            "nikto",
+            "sqlmap",
+            "ffuf",
+            "assetfinder",
+            "waybackurls",
+            "httprobe",
+            "gospider",
+            "corsy",
+            "crlfuzz",
+            "gobuster",
+        ];
+        assert_eq!(ALL_TOOLS.len(), 19);
+        for binary in ALL_TOOLS {
+            let cap = capability(binary).unwrap_or_else(|| panic!("{binary} must be registered"));
+            let exempt = PARAM_RULE_EXEMPTIONS.iter().any(|(name, _)| name == binary);
+            assert!(
+                !cap.param_rules.is_empty() || exempt,
+                "{binary} has neither param rules nor a recorded exemption"
+            );
+            if exempt {
+                assert!(
+                    cap.param_rules.is_empty(),
+                    "{binary} is exempt and must not also carry rules"
+                );
+            }
+            // Every declared rule must be satisfiable: an empty range
+            // would reject all input.
+            for rule in cap.param_rules {
+                if let ParamConstraint::IntRange { min, max } = rule.constraint {
+                    assert!(min <= max, "{binary}.{} has an empty range", rule.param);
+                }
+            }
+        }
     }
 
     #[test]

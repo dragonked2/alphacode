@@ -147,6 +147,18 @@ impl App {
             return Ok(());
         }
 
+        // One-key resume of a terminally failed turn (P-2): the same accept
+        // key as the fallback offer, used when no offer is armed. The failed
+        // turn's state is already preserved in the session, so this continues
+        // it in place on the current route.
+        if self.failed_turn_resume.is_some()
+            && !self.is_processing
+            && self.fallback_switch_key_matches(code, modifiers)
+            && self.resume_failed_turn()?
+        {
+            return Ok(());
+        }
+
         // Accept an armed "merge the diverged update" offer: spawn a alphacode agent
         // to reconcile the branches. Shares the fallback-switch accept key.
         if self.merge_offer_key_matches(code, modifiers) {

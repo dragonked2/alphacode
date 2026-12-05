@@ -440,9 +440,15 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
             .map(|tool| GeminiFunctionDeclaration {
                 name: tool.name.clone(),
                 // Prompt-visible. Approximate token cost for this field:
-                // tool.description_token_estimate().
-                description: tool.description.clone(),
-                parameters: gemini_compatible_schema(&tool.input_schema),
+                // tool.description_token_estimate(). Capped via the shared
+                // helper (N-7), and schema descriptions are normalized the
+                // same way after the Gemini keyword-subset conversion.
+                description: crate::alphacode_provider_core::sanitize_tool_description(
+                    &tool.description,
+                ),
+                parameters: crate::alphacode_provider_core::sanitize_schema_descriptions(
+                    &gemini_compatible_schema(&tool.input_schema),
+                ),
             })
             .collect(),
     }])
@@ -929,6 +935,39 @@ pub fn choose_onboard_tier(res: &LoadCodeAssistResponse) -> GeminiUserTier {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn build_tools_caps_overlong_description_and_schema_descriptions() {
+        // N-7: the Gemini builder must apply the shared normalization
+        // like every other provider builder.
+        let long = "x".repeat(2_500);
+        let tools = vec![ToolDefinition {
+            name: "demo".to_string(),
+            description: long.clone(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string", "description": long } }
+            }),
+        }];
+        let built = build_tools(&tools).expect("tools present");
+        let serialized = serde_json::to_value(&built).unwrap();
+        let declaration = &serialized[0]["functionDeclarations"][0];
+        let description = declaration["description"].as_str().unwrap();
+        assert!(
+            description.chars().count()
+                <= crate::alphacode_provider_core::DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
+            "description must be capped, got {} chars",
+            description.chars().count()
+        );
+        let nested = declaration["parameters"]["properties"]["path"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            nested.chars().count()
+                <= crate::alphacode_provider_core::DEFAULT_TOOL_DESCRIPTION_MAX_CHARS,
+            "schema descriptions must be capped too"
+        );
+    }
 
     #[test]
     fn fallback_models_skip_current_model() {

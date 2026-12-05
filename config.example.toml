@@ -39,6 +39,14 @@ stream_max_attempts = 3
 # base_url = "https://llm.example.com/v1"
 # api_key_env = "MY_GATEWAY_API_KEY"
 
+# Multiple API keys per provider (R-11): alongside the primary key
+# variable (e.g. OPENROUTER_API_KEY), set numbered companions
+# OPENROUTER_API_KEY_2, OPENROUTER_API_KEY_3, ... in the environment
+# or the provider's env file. On a hard quota error the active key
+# cools down (honouring the server's retry delay) and the next
+# provider request starts on the next key. Rotation is logged with
+# the key index only, never key material.
+
 [compaction]
 # Compaction mode: "reactive" (default), "proactive", or "semantic".
 mode = "reactive"
@@ -56,6 +64,9 @@ swarm = true
 auto_poke = true
 # Update channel: "stable" (releases only) or "main" (latest commits).
 update_channel = "stable"
+# Generate session titles with a provider call instead of deriving them
+# locally from the first prompt. Default off: local titles cost no call.
+ai_session_titles = false
 
 [websearch]
 # Preferred search engine: "duckduckgo", "bing", or "searxng".

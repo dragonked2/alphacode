@@ -93,9 +93,76 @@ pub fn sanitize_tool_description(description: &str) -> String {
     }
 }
 
+/// Normalize a tool input schema the same way as a top-level tool
+/// description (N-7): every nested `description` string inside the
+/// schema is passed through [`sanitize_tool_description`], so an
+/// oversized schema cannot smuggle an over-cap description past a
+/// strict gateway in a property, item, or nested object. Structure,
+/// types, enums, and non-description strings are preserved exactly.
+pub fn sanitize_schema_descriptions(schema: &serde_json::Value) -> serde_json::Value {
+    match schema {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let normalized = if key == "description" {
+                        match value {
+                            serde_json::Value::String(text) => {
+                                serde_json::Value::String(sanitize_tool_description(text))
+                            }
+                            other => sanitize_schema_descriptions(other),
+                        }
+                    } else {
+                        sanitize_schema_descriptions(value)
+                    };
+                    (key.clone(), normalized)
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sanitize_schema_descriptions).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_descriptions_are_capped_recursively() {
+        let long = "x".repeat(DEFAULT_TOOL_DESCRIPTION_MAX_CHARS + 500);
+        let schema = serde_json::json!({
+            "type": "object",
+            "description": long,
+            "properties": {
+                "path": { "type": "string", "description": long },
+                "mode": { "type": "string", "enum": ["fast", "slow"] }
+            },
+            "items": { "description": "short" }
+        });
+        let out = sanitize_schema_descriptions(&schema);
+        let top = out["description"].as_str().unwrap();
+        assert!(top.chars().count() <= DEFAULT_TOOL_DESCRIPTION_MAX_CHARS);
+        let nested = out["properties"]["path"]["description"].as_str().unwrap();
+        assert!(nested.chars().count() <= DEFAULT_TOOL_DESCRIPTION_MAX_CHARS);
+        // Non-description content is preserved exactly.
+        assert_eq!(
+            out["properties"]["mode"]["enum"],
+            serde_json::json!(["fast", "slow"])
+        );
+        assert_eq!(out["items"]["description"], serde_json::json!("short"));
+        assert_eq!(out["type"], serde_json::json!("object"));
+    }
+
+    #[test]
+    fn schema_without_descriptions_is_unchanged() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "n": { "type": "integer", "minimum": 0 } }
+        });
+        assert_eq!(sanitize_schema_descriptions(&schema), schema);
+    }
 
     #[test]
     fn short_description_returned_unchanged_after_trim() {

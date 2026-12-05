@@ -1,4 +1,4 @@
-use super::{StdinInputRequest, Tool, ToolContext, ToolOutput};
+use super::{StdinInputRequest, Tool, ToolContext, ToolExecutionClass, ToolOutput};
 
 #[derive(Debug)]
 pub(super) struct CommandFailure {
@@ -1264,6 +1264,67 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
 #[path = "bash/utf8_truncation_tests.rs"]
 mod utf8_truncation_tests;
 
+/// Conservative read-only classification for a shell command (N-8).
+///
+/// A command qualifies only when it is a *single simple command* whose
+/// program is on the read-only allowlist. Any shell syntax that can
+/// chain, redirect, substitute, or background — `>`, `<`, `|`, `;`, `&`,
+/// `$`, backticks, newlines, parentheses — disqualifies it outright, as
+/// does a leading environment assignment (the first word must be the
+/// program itself). Misclassification can only cost parallelism, never
+/// safety: anything unrecognized stays `Mutating` and serialized, which
+/// is the historical behavior for every bash call.
+pub(crate) fn command_is_read_only(command: &str) -> bool {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        return false;
+    }
+    if cmd.chars().any(|c| {
+        matches!(
+            c,
+            '>' | '<' | '|' | ';' | '&' | '$' | '`' | '\n' | '\r' | '(' | ')'
+        )
+    }) {
+        return false;
+    }
+    let mut words = cmd.split_whitespace();
+    let Some(program_word) = words.next() else {
+        return false;
+    };
+    let program = program_word.rsplit('/').next().unwrap_or(program_word);
+    const READ_ONLY_PROGRAMS: &[&str] = &[
+        "ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "which", "stat", "file", "du",
+        "df", "ps", "printenv", "uname", "id", "whoami", "tree", "find",
+    ];
+    if !READ_ONLY_PROGRAMS.contains(&program) {
+        return false;
+    }
+    if program == "find" {
+        // `find` mutates only through its action primaries; a quoted
+        // spelling ("-delete") reaches find identically, so compare with
+        // quotes stripped.
+        let mutating_primary = words
+            .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+            .any(|w| {
+                matches!(
+                    w,
+                    "-delete"
+                        | "-exec"
+                        | "-execdir"
+                        | "-ok"
+                        | "-okdir"
+                        | "-fprint"
+                        | "-fprintf"
+                        | "-fls"
+                )
+            });
+        if mutating_primary {
+            return false;
+        }
+    }
+    true
+}
+
 pub struct BashTool;
 
 impl BashTool {
@@ -1384,6 +1445,16 @@ impl Tool for BashTool {
 
     fn parameters_schema(&self) -> Value {
         destructive_gate::bash_parameters_schema()
+    }
+
+    fn execution_class(&self, input: &Value) -> ToolExecutionClass {
+        // Simple read-only commands (an `ls`, a `grep`, a plain `find`)
+        // may run in parallel with other read-only calls; everything else
+        // keeps the serialized default. See `command_is_read_only`.
+        match input.get("command").and_then(Value::as_str) {
+            Some(command) if command_is_read_only(command) => ToolExecutionClass::ReadOnly,
+            _ => ToolExecutionClass::Mutating,
+        }
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
@@ -2301,3 +2372,7 @@ mod detached_output_tests;
 #[cfg(test)]
 #[path = "bash/informational_exit_tests.rs"]
 mod informational_exit_tests;
+
+#[cfg(test)]
+#[path = "bash/read_only_classification_tests.rs"]
+mod read_only_classification_tests;

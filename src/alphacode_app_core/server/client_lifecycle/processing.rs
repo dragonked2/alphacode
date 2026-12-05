@@ -85,15 +85,20 @@ pub(super) async fn start_processing_message(
         } else {
             None
         };
-        let auto_title_input = if result.is_ok() {
-            super::super::auto_title::prepare_auto_title_input(
-                &agent,
-                &content,
-                completion_report.as_deref(),
-            )
-        } else {
-            None
-        };
+        // N-1: inference-generated titles are opt-in
+        // (`features.ai_session_titles`); by default the title is derived
+        // locally below and no provider call is made for it.
+        let auto_title_input =
+            if result.is_ok() && super::super::auto_title::ai_session_titles_opted_in() {
+                super::super::auto_title::prepare_auto_title_input(
+                    &agent,
+                    &content,
+                    completion_report.as_deref(),
+                )
+            } else {
+                None
+            };
+        let turn_succeeded = result.is_ok();
         let (outcome, terminal_event) = turn_terminal_event(id, &result);
         crate::logging::info(&format!(
             "Finished generation {generation_id} session={session_id} request={id} outcome={outcome}"
@@ -113,6 +118,14 @@ pub(super) async fn start_processing_message(
                 members,
                 fallback_tx,
                 title_input,
+            );
+        } else if turn_succeeded {
+            super::super::auto_title::spawn_local_auto_title(
+                agent_ref,
+                session_id,
+                members,
+                fallback_tx,
+                content.clone(),
             );
         }
     }));

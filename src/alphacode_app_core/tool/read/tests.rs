@@ -562,3 +562,55 @@ fn readonly_resolution_does_not_weaken_write_protection() {
     assert!(ctx.resolve_path_for_read(&home).is_dir());
     assert!(ctx.resolve_path_guarded(&home).is_err());
 }
+
+#[test]
+fn multi_read_paths_extraction_rules() {
+    assert_eq!(multi_read_paths(&json!({"file_path": "a.rs"})), None);
+    assert_eq!(multi_read_paths(&json!({"paths": []})), None);
+    assert_eq!(multi_read_paths(&json!({"paths": "a.rs"})), None);
+    assert_eq!(multi_read_paths(&json!({"paths": ["", "  "]})), None);
+    assert_eq!(
+        multi_read_paths(&json!({"paths": ["a.rs", 3, " b.rs "]})),
+        Some(vec!["a.rs".to_string(), "b.rs".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn multi_path_read_returns_labeled_sections_and_inline_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    std::fs::write(&a, "alpha\n").expect("write a");
+    std::fs::write(&b, "beta\n").expect("write b");
+    let missing = dir.path().join("missing.txt");
+
+    let tool = ReadTool::new();
+    let out = tool
+        .execute(
+            json!({"paths": [
+                a.to_string_lossy(),
+                missing.to_string_lossy(),
+                b.to_string_lossy(),
+            ]}),
+            make_ctx(dir.path().to_path_buf()),
+        )
+        .await
+        .expect("multi-path read should succeed overall");
+    let header_a = format!("===== {} =====", a.display());
+    let header_b = format!("===== {} =====", b.display());
+    assert!(out.output.contains(&header_a), "missing header for a");
+    assert!(out.output.contains(&header_b), "missing header for b");
+    assert!(out.output.contains("alpha"), "missing a content");
+    assert!(out.output.contains("beta"), "missing b content");
+    assert!(
+        out.output
+            .contains(&format!("Error reading {}", missing.display())),
+        "missing file must be an inline error section: {}",
+        out.output
+    );
+    // Sections preserve the requested order.
+    assert!(
+        out.output.find(&header_a).unwrap() < out.output.find(&header_b).unwrap(),
+        "sections must preserve path order"
+    );
+}

@@ -816,7 +816,7 @@ impl Agent {
                     match run {
                         super::parallel_tools::Run::Parallel(pending) => {
                             let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
-                                super::parallel_tools::PARALLEL_READ_ONLY_CAP,
+                                super::parallel_tools::parallel_read_only_cap(),
                             ));
                             let registry = self.registry.clone();
                             let session_id = self.session.id.clone();

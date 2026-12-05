@@ -136,6 +136,18 @@ pub(super) struct PendingFallbackOffer {
     pub(super) remote_resend: Option<FallbackResendPayload>,
 }
 
+/// An armed one-key resume for a terminally failed local turn (v1.1.36 P-2).
+///
+/// The failed turn's transcript — prompt, completed tool outputs, and any
+/// preserved partial response — is already persisted in the session, so the
+/// resume is an in-place continuation of that same session rather than a
+/// resend of the prompt. The session id is recorded so a stale arm can never
+/// resume a different session than the one that failed.
+#[derive(Debug, Clone)]
+pub(super) struct FailedTurnResume {
+    pub(super) session_id: String,
+}
+
 /// The failed remote turn's payload, held by a [`PendingFallbackOffer`] so a
 /// one-keypress accept can resend it after the route switch completes.
 #[derive(Debug, Clone)]

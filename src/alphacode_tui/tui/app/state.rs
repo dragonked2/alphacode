@@ -815,6 +815,10 @@ pub struct App {
     // lose what they typed and can resend after recovering.
     pub(super) last_submitted_input: Option<String>,
     pub(super) last_submitted_pastes: input::PasteBuffer,
+    // Armed when a local turn fails terminally (v1.1.36 P-2): one keypress
+    // resumes the failed turn in place from its preserved session state.
+    // Cleared on resume, on a fresh submission, and on turn success.
+    pub(super) failed_turn_resume: Option<FailedTurnResume>,
     // Store reload info to pass to agent after reconnection (remote mode)
     pub(super) reload_info: Vec<String>,
     // Debug trace for scripted testing

@@ -248,11 +248,28 @@ fn generate_diff_lines_from_strings(old: &str, new: &str) -> Vec<ParsedDiffLine>
         }
     }
 
+    prepare_diff_content(lines)
+}
+
+/// Diff content is file text, which can contain Arabic/RTL. The diff
+/// renderers build spans straight from `ParsedDiffLine::content`, so the
+/// shared RTL preparation runs here, at the producers every diff surface
+/// funnels through. (P-6 surface audit: chat shapes via the markdown
+/// adapter, the composer via ui_input text_layout; diff content was
+/// shaped nowhere before this.)
+fn prepare_diff_content(lines: Vec<ParsedDiffLine>) -> Vec<ParsedDiffLine> {
     lines
+        .into_iter()
+        .map(|mut line| {
+            line.content =
+                crate::alphacode_render_core::prepare_rtl_text(&line.content).into_owned();
+            line
+        })
+        .collect()
 }
 
 pub(super) fn collect_diff_lines(content: &str) -> Vec<ParsedDiffLine> {
-    content.lines().filter_map(parse_diff_line).collect()
+    prepare_diff_content(content.lines().filter_map(parse_diff_line).collect())
 }
 
 fn parse_diff_line(raw_line: &str) -> Option<ParsedDiffLine> {

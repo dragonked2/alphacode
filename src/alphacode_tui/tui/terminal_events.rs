@@ -99,6 +99,74 @@ fn is_mouse_drag(event: &io::Result<Event>) -> bool {
     )
 }
 
+/// Whether this record is a terminal resize.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn is_resize_event(event: &io::Result<Event>) -> bool {
+    matches!(event, Ok(Event::Resize(..)))
+}
+
+/// Batching policy for the reader thread, extracted so the flood cases
+/// are testable without a terminal (P-5).
+///
+/// Drags and resizes are *state updates*, not a stream: only the newest
+/// of each can change what the UI paints. A window drag emits resizes as
+/// fast as the host compositor can send them, and a selection drag does
+/// the same with drag records; enqueueing every one fills the bounded
+/// input queue (128) with work that paints nothing current, and
+/// `blocking_send` then stalls the reader so ordinary keys wait behind
+/// hundreds of stale records — the multi-hour "keyboard stops
+/// responding / input floods" freeze class. The coalescer holds the
+/// newest drag and the newest resize back and emits each at most once
+/// per batch, immediately before the first event that follows them, so
+/// ordering for everything else (keys, releases, errors) is untouched.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct EventCoalescer {
+    pending_drag: Option<ReadEvent>,
+    pending_resize: Option<ReadEvent>,
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl EventCoalescer {
+    /// Absorb one event; returns the events to send now, in order.
+    fn push(&mut self, event: ReadEvent) -> Vec<ReadEvent> {
+        if is_mouse_drag(&event.event) {
+            // Supersede any unsent drag: only the newest position can
+            // change the selection.
+            self.pending_drag = Some(event);
+            return Vec::new();
+        }
+        if is_resize_event(&event.event) {
+            // Supersede any unsent resize: only the newest size is ever
+            // painted.
+            self.pending_resize = Some(event);
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(3);
+        if let Some(drag) = self.pending_drag.take() {
+            out.push(drag);
+        }
+        if let Some(resize) = self.pending_resize.take() {
+            out.push(resize);
+        }
+        out.push(event);
+        out
+    }
+
+    /// Emit whatever is still held at the end of a batch, so a trailing
+    /// drag/resize lands without waiting for the next batch.
+    fn flush(&mut self) -> Vec<ReadEvent> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(drag) = self.pending_drag.take() {
+            out.push(drag);
+        }
+        if let Some(resize) = self.pending_resize.take() {
+            out.push(resize);
+        }
+        out
+    }
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl QueuedInput {
     fn new() -> Self {
@@ -120,9 +188,9 @@ impl QueuedInput {
             Duration::from_millis(100)
         };
         let reader = std::thread::spawn(move || {
-            // The newest unsent drag, held back so a flood of drags
-            // coalesces into one queued event (see `is_mouse_drag`).
-            let mut pending_drag: Option<ReadEvent> = None;
+            // Holds back the newest drag/resize so a flood of either
+            // coalesces into one queued event (see `EventCoalescer`).
+            let mut coalescer = EventCoalescer::default();
             while !sender.is_closed() {
                 match event::poll(poll_timeout) {
                     Ok(false) => {
@@ -164,20 +232,14 @@ impl QueuedInput {
                         // reports EOF once instead of waking the UI with retries.
                         return;
                     }
-                    if is_mouse_drag(&event.event) {
-                        // Supersede any unsent drag: only the newest
-                        // position can change the selection.
-                        pending_drag = Some(event);
-                    } else if should_enqueue_terminal_event(&event.event) {
-                        // Preserve order: a held drag precedes whatever
-                        // follows it (release, key, resize, ...).
-                        if let Some(drag) = pending_drag.take()
-                            && sender.blocking_send(drag).is_err()
-                        {
-                            return;
-                        }
-                        if sender.blocking_send(event).is_err() {
-                            return;
+                    if should_enqueue_terminal_event(&event.event) {
+                        // The coalescer emits any held drag/resize before
+                        // the event that follows them, so ordering for
+                        // keys, releases, and errors is preserved.
+                        for out in coalescer.push(event) {
+                            if sender.blocking_send(out).is_err() {
+                                return;
+                            }
                         }
                     }
                     if failed {
@@ -187,13 +249,14 @@ impl QueuedInput {
                     match event::poll(Duration::ZERO) {
                         Ok(true) => continue,
                         _ => {
-                            // Batch drained: deliver the trailing drag so
-                            // the selection lands on its final position
-                            // without waiting for the next batch.
-                            if let Some(drag) = pending_drag.take()
-                                && sender.blocking_send(drag).is_err()
-                            {
-                                return;
+                            // Batch drained: deliver the trailing drag /
+                            // resize so the selection and size land on
+                            // their final values without waiting for the
+                            // next batch.
+                            for out in coalescer.flush() {
+                                if sender.blocking_send(out).is_err() {
+                                    return;
+                                }
                             }
                             break;
                         }
@@ -334,6 +397,126 @@ mod tests {
         assert!(should_enqueue_terminal_event(&Err(io::Error::other(
             "keep errors"
         ))));
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn scripted(event: Event) -> ReadEvent {
+        ReadEvent {
+            read_at: Instant::now(),
+            event: Ok(event),
+        }
+    }
+
+    /// P-5 harness: a resize flood (window drag) must collapse to the
+    /// newest size instead of filling the bounded input queue.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn resize_flood_coalesces_to_the_newest_size() {
+        let mut coalescer = EventCoalescer::default();
+        for i in 0..500u16 {
+            let out = coalescer.push(scripted(Event::Resize(80 + i, 24)));
+            assert!(out.is_empty(), "resizes are held, not queued per-record");
+        }
+        let flushed = coalescer.flush();
+        assert_eq!(flushed.len(), 1);
+        assert!(matches!(flushed[0].event, Ok(Event::Resize(579, 24))));
+    }
+
+    /// P-5 harness: after a mixed drag+resize flood, the next key is
+    /// preceded by exactly one (newest) drag and one (newest) resize —
+    /// never by the flood itself.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn key_after_flood_emits_newest_state_before_the_key() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let drag = |column: u16| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let mut coalescer = EventCoalescer::default();
+        for i in 0..50u16 {
+            assert!(
+                coalescer
+                    .push(scripted(Event::Resize(100 + i, 40)))
+                    .is_empty()
+            );
+            assert!(coalescer.push(scripted(drag(i))).is_empty());
+        }
+        let key = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        let out = coalescer.push(scripted(key.clone()));
+        assert_eq!(out.len(), 3, "one drag + one resize + the key");
+        assert!(
+            matches!(out[0].event, Ok(Event::Mouse(m)) if m.column == 49),
+            "the newest drag comes first"
+        );
+        assert!(
+            matches!(out[1].event, Ok(Event::Resize(149, 40))),
+            "then the newest resize"
+        );
+        assert_eq!(out[2].event.as_ref().unwrap(), &key);
+        assert!(coalescer.flush().is_empty());
+    }
+
+    /// P-5 harness: plain keys are never held, dropped, or reordered by
+    /// the coalescer, however many arrive.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn plain_keys_are_never_held_or_reordered() {
+        let mut coalescer = EventCoalescer::default();
+        for i in 0..1_000u32 {
+            let ch = char::from_u32('a' as u32 + (i % 26)).unwrap();
+            let key = Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            let out = coalescer.push(scripted(key.clone()));
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].event.as_ref().unwrap(), &key);
+        }
+        assert!(coalescer.flush().is_empty());
+    }
+
+    /// P-5 harness (scripted event source): a 5,000-key burst interleaved
+    /// with resizes through the test channel reaches the consumer
+    /// complete and in order — the consumer side of the pipeline must
+    /// never lose typed input under flood, which is the user-visible
+    /// half of the corruption report.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn scripted_burst_delivers_every_key_in_order() {
+        let (mut stream, sender) = TerminalEventStream::test_channel();
+        const KEYS: u32 = 5_000;
+        let producer = tokio::spawn(async move {
+            for i in 0..KEYS {
+                let ch = char::from_u32('a' as u32 + (i % 26)).unwrap();
+                let key = Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+                if sender.send(scripted(key)).await.is_err() {
+                    return;
+                }
+                if i % 97 == 0 {
+                    let resize = Event::Resize(120, 40);
+                    if sender.send(scripted(resize)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let mut seen = 0u32;
+        while seen < KEYS {
+            let event = stream
+                .next()
+                .await
+                .expect("stream must not end mid-burst")
+                .expect("scripted events are Ok");
+            if let Event::Key(key) = event {
+                let expected = char::from_u32('a' as u32 + (seen % 26)).unwrap();
+                assert_eq!(key.code, KeyCode::Char(expected), "key {seen} out of order");
+                seen += 1;
+            }
+        }
+        producer.abort();
     }
 
     #[tokio::test]

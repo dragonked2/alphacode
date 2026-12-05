@@ -1059,6 +1059,10 @@ pub struct FeatureConfig {
     pub auto_poke: bool,
     /// Inject timestamps into user messages and tool results sent to the model (default: false)
     pub message_timestamps: bool,
+    /// Generate session titles with a provider inference call instead of
+    /// deriving them locally from the first prompt (default: false — titles
+    /// are derived on-device and cost no provider call; see v1.1.36 N-1)
+    pub ai_session_titles: bool,
     /// Persist auto-recalled memory injections into normal session history instead of sending
     /// them as request-only ephemeral suffix messages (default: false)
     pub persist_memory_injections: bool,
@@ -1084,6 +1088,7 @@ impl Default for FeatureConfig {
             mermaid: true,
             auto_poke: true,
             message_timestamps: false,
+            ai_session_titles: false,
             persist_memory_injections: false,
             kv_cache_miss_notices: true,
             update_channel: UpdateChannel::default(),

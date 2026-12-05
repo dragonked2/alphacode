@@ -26,6 +26,7 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 pub mod keymap;
+pub mod quickstart;
 
 mod cli_launch_hints;
 
@@ -106,6 +107,11 @@ pub struct SetupHintsState {
     /// colors are quantized to 256 to avoid the terminal's glyph corruption.
     #[serde(default)]
     pub glyph_safe_notice_shown: bool,
+    /// Whether the first-run quickstart (v1.1.36 P-3) has been completed
+    /// (`alphacode quickstart` ran). Until it has, the very first launch
+    /// shows the quickstart pointer ahead of every other nudge.
+    #[serde(default)]
+    pub quickstart_completed: bool,
     /// Counts successful launches by canonical launch-hotkey chord. Used to stop
     /// showing already-learned repo hotkey hints.
     #[serde(default)]
@@ -146,6 +152,7 @@ impl Default for SetupHintsState {
             launch_hotkey_tracking_version: 0,
             keymap_conflict_signature: String::new(),
             glyph_safe_notice_shown: false,
+            quickstart_completed: false,
             launch_hotkey_usage: HashMap::new(),
             cli_launch_hint_last_shown: HashMap::new(),
             cli_launch_hint_shown_count: HashMap::new(),
@@ -1212,6 +1219,16 @@ fn mac_hotkey_action_for_state(
     }
 }
 
+/// Record that the first-run quickstart was completed (P-3), so the
+/// first-launch pointer never competes with later nudges again.
+pub fn mark_quickstart_completed() {
+    let mut state = SetupHintsState::load();
+    if !state.quickstart_completed {
+        state.quickstart_completed = true;
+        let _ = state.save();
+    }
+}
+
 /// Main entry point: check if we should show setup hints.
 ///
 /// Called early in startup, before the TUI is initialized.
@@ -1338,6 +1355,16 @@ pub fn maybe_show_setup_hints() -> Option<StartupHints> {
     // `alphacode setup-launcher` explicitly.
 
     let startup_hints = startup_hints_for_launch(&state);
+
+    // P-3: on the very first launch the quickstart pointer outranks every
+    // other nudge — a new user needs the guided path, not a hotkey tip.
+    // (`launch_count` was already incremented above, so the first launch
+    // reads exactly 1.)
+    let startup_hints = if state.launch_count == 1 && !state.quickstart_completed {
+        Some(quickstart::first_run_hint())
+    } else {
+        startup_hints
+    };
 
     #[cfg(target_os = "macos")]
     let startup_hints = startup_hints.or_else(|| macos_launch_hotkeys_notice(&state));

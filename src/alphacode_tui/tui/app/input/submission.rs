@@ -389,6 +389,8 @@ impl App {
         // An explicit composer submit releases a reload-recovered queue; the
         // remote follow-up loop may then dispatch it after this turn.
         self.recovered_queue_held_for_user_submit = false;
+        // A fresh submission supersedes any armed failed-turn resume (P-2).
+        self.failed_turn_resume = None;
 
         let raw_input = std::mem::take(&mut self.input);
         let mut input = self.expand_paste_placeholders(&raw_input);
@@ -715,6 +717,7 @@ impl App {
                     self.last_stream_error = None;
                     self.last_submitted_input = None;
                     self.last_submitted_pastes.clear();
+                    self.failed_turn_resume = None;
                 }
                 Err(e) => {
                     self.recover_or_report_local_turn_error(

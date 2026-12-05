@@ -7,6 +7,7 @@ pub mod tests {
     use crate::alphacode_tui::tui::app::App;
     use crate::alphacode_tui::tui::app::ContentBlock;
     use crate::alphacode_tui::tui::app::CopyBadgeUiState;
+    use crate::alphacode_tui::tui::app::FailedTurnResume;
     use crate::alphacode_tui::tui::app::ImproveMode;
     use crate::alphacode_tui::tui::app::MouseScrollTarget;
     use crate::alphacode_tui::tui::app::PendingCatchupResume;

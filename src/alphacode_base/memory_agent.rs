@@ -394,6 +394,12 @@ struct SessionState {
     last_checked: Option<Instant>,
     last_judge_query: Option<String>,
     last_rerank_turn: Option<usize>,
+    /// N-4: exact-input memo of the last completed consensus judgment.
+    /// When every judge input (query, candidate ids + contents, judge
+    /// configuration) is unchanged, the verdict cannot change, so the
+    /// rerank is skipped entirely — zero sidecar calls.
+    last_judged_fingerprint: Option<u64>,
+    last_judged_relevant_ids: Vec<String>,
     previous_extraction_context: String,
     last_extracted_context: String,
     last_seen: Option<Instant>,
@@ -408,6 +414,23 @@ impl Drop for MemoryAgent {
     fn drop(&mut self) {
         self.shared.alive.store(false, Ordering::Release);
     }
+}
+
+/// Fingerprint of everything that determines a consensus-rerank
+/// verdict: the focused query, the judge configuration (votes /
+/// min_agree), and each candidate's id and content in prompt order
+/// (N-4). Any change to any input changes the fingerprint, so a memo
+/// hit is proof the previous verdict still applies — this is exact
+/// memoization, not a cadence carry over changed content.
+fn judged_input_fingerprint(
+    query: &str,
+    votes: usize,
+    min_agree: usize,
+    candidates: &[(String, String)],
+) -> u64 {
+    crate::alphacode_provider_core::fingerprint::stable_hash_json(&(
+        query, votes, min_agree, candidates,
+    ))
 }
 
 fn topic_changed(previous: &str, current: &str) -> bool {
@@ -623,6 +646,15 @@ impl MemoryAgent {
                 latency_ms,
             });
         });
+        // N-4: snapshot the exact-input judgment memo (the mutable
+        // session borrow above has ended by this point).
+        let judged_memo = self.sessions.get(session_id).and_then(|state| {
+            state
+                .last_judged_fingerprint
+                .map(|fingerprint| (fingerprint, state.last_judged_relevant_ids.clone()))
+        });
+        let mut pending_judged_fingerprint: Option<u64> = None;
+        let mut pending_judged_ids: Vec<String> = Vec::new();
         let judge_started = Instant::now();
         let mut judge_completed = false;
         let mut judge_attempted = false;
@@ -648,59 +680,106 @@ impl MemoryAgent {
             judge_failed = true;
             Vec::new()
         } else if should_judge {
-            judge_attempted = true;
-            memory::set_state(MemoryState::SidecarChecking { count });
-            memory::add_event(MemoryEventKind::SidecarStarted);
-            memory::pipeline_update(|p| p.verify = StepStatus::Running);
-            let sidecar = Sidecar::new();
             let agents = &crate::config::config().agents;
             let votes = agents.memory_rerank_votes.max(1);
             let min_agree = agents.memory_rerank_min_agree.clamp(1, votes);
-            match tokio::time::timeout(
-                JUDGE_TIMEOUT,
-                crate::memory_rerank::rerank_candidates_consensus_attributed(
-                    &sidecar,
-                    &query,
-                    candidates.clone(),
-                    votes,
-                    min_agree,
-                ),
-            )
-            .await
+            let fingerprint = judged_input_fingerprint(
+                &query,
+                votes,
+                min_agree,
+                &candidates
+                    .iter()
+                    .map(|(entry, _)| (entry.id.clone(), entry.content.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            pending_judged_fingerprint = Some(fingerprint);
+            if let Some((memo_fingerprint, memo_ids)) = &judged_memo
+                && *memo_fingerprint == fingerprint
             {
-                Ok((reranked, outcome)) => {
-                    crate::memory_judge_metrics::record(
-                        crate::memory_judge_metrics::JudgeDecision::from_rerank_outcome(outcome),
-                        session_id,
-                        count,
-                    );
-                    judge_completed = outcome == crate::memory_rerank::RerankOutcome::Judged;
-                    judge_failed = !judge_completed;
-                    if judge_completed {
-                        // Return only the original candidate snapshot, not any
-                        // invented or mutated entry from a judge implementation.
-                        let originals: HashMap<_, _> = candidates
-                            .into_iter()
-                            .map(|(entry, _)| (entry.id.clone(), entry))
-                            .collect();
-                        let mut emitted = HashSet::new();
-                        reranked
-                            .into_iter()
-                            .filter_map(|entry| {
-                                if !emitted.insert(entry.id.clone()) {
-                                    return None;
-                                }
-                                originals.get(&entry.id).cloned()
-                            })
-                            .take(MAX_MEMORIES_PER_TURN)
-                            .collect()
-                    } else {
+                // N-4: every judge input is byte-identical to the last
+                // completed judgment, so its verdict still applies.
+                // Reuse it and make zero sidecar calls. (Changed
+                // content changes the fingerprint and is re-judged, so
+                // this never carries a verdict into changed content.)
+                crate::memory_judge_metrics::record(
+                    crate::memory_judge_metrics::JudgeDecision::CadenceCarry,
+                    session_id,
+                    count,
+                );
+                judge_completed = true;
+                let originals: HashMap<_, _> = candidates
+                    .into_iter()
+                    .map(|(entry, _)| (entry.id.clone(), entry))
+                    .collect();
+                let mut emitted = HashSet::new();
+                memo_ids
+                    .iter()
+                    .filter_map(|id| {
+                        if !emitted.insert(id.clone()) {
+                            return None;
+                        }
+                        originals.get(id).cloned()
+                    })
+                    .take(MAX_MEMORIES_PER_TURN)
+                    .collect()
+            } else {
+                judge_attempted = true;
+                memory::set_state(MemoryState::SidecarChecking { count });
+                memory::add_event(MemoryEventKind::SidecarStarted);
+                memory::pipeline_update(|p| p.verify = StepStatus::Running);
+                let sidecar = Sidecar::new();
+                match tokio::time::timeout(
+                    JUDGE_TIMEOUT,
+                    crate::memory_rerank::rerank_candidates_consensus_attributed(
+                        &sidecar,
+                        &query,
+                        candidates.clone(),
+                        votes,
+                        min_agree,
+                    ),
+                )
+                .await
+                {
+                    Ok((reranked, outcome)) => {
+                        crate::memory_judge_metrics::record(
+                            crate::memory_judge_metrics::JudgeDecision::from_rerank_outcome(
+                                outcome,
+                            ),
+                            session_id,
+                            count,
+                        );
+                        judge_completed = outcome == crate::memory_rerank::RerankOutcome::Judged;
+                        judge_failed = !judge_completed;
+                        if judge_completed {
+                            // N-4: remember the verdict (judge order) with
+                            // this turn's input fingerprint.
+                            pending_judged_ids =
+                                reranked.iter().map(|entry| entry.id.clone()).collect();
+                            // Return only the original candidate snapshot, not any
+                            // invented or mutated entry from a judge implementation.
+                            let originals: HashMap<_, _> = candidates
+                                .into_iter()
+                                .map(|(entry, _)| (entry.id.clone(), entry))
+                                .collect();
+                            let mut emitted = HashSet::new();
+                            reranked
+                                .into_iter()
+                                .filter_map(|entry| {
+                                    if !emitted.insert(entry.id.clone()) {
+                                        return None;
+                                    }
+                                    originals.get(&entry.id).cloned()
+                                })
+                                .take(MAX_MEMORIES_PER_TURN)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Err(_) => {
+                        judge_failed = true;
                         Vec::new()
                     }
-                }
-                Err(_) => {
-                    judge_failed = true;
-                    Vec::new()
                 }
             }
         } else {
@@ -828,6 +907,13 @@ impl MemoryAgent {
             if judge_attempted {
                 state.last_rerank_turn = Some(turn);
                 state.last_judge_query = Some(query);
+            }
+            if judge_attempted && judge_completed {
+                // N-4: only a fresh, completed judgment refreshes the
+                // memo — failures stay retry-eligible and a memo hit
+                // leaves the stored verdict untouched.
+                state.last_judged_fingerprint = pending_judged_fingerprint;
+                state.last_judged_relevant_ids = pending_judged_ids;
             }
         }
         // Extraction is independent of retrieval success/embedding availability.
@@ -1225,6 +1311,30 @@ mod tests {
             "Rust parser regression tests",
             "database migration permissions"
         ));
+    }
+
+    #[test]
+    fn judged_input_fingerprint_is_exact() {
+        // N-4: identical judge inputs fingerprint identically (memo
+        // hit → zero sidecar calls); any input change re-judges.
+        let pairs = vec![
+            ("m1".to_string(), "content one".to_string()),
+            ("m2".to_string(), "content two".to_string()),
+        ];
+        let base = judged_input_fingerprint("query", 2, 2, &pairs);
+        assert_eq!(base, judged_input_fingerprint("query", 2, 2, &pairs));
+        assert_ne!(base, judged_input_fingerprint("other query", 2, 2, &pairs));
+        assert_ne!(base, judged_input_fingerprint("query", 3, 2, &pairs));
+        assert_ne!(base, judged_input_fingerprint("query", 2, 1, &pairs));
+        let edited = vec![
+            ("m1".to_string(), "content one".to_string()),
+            ("m2".to_string(), "content two EDITED".to_string()),
+        ];
+        assert_ne!(base, judged_input_fingerprint("query", 2, 2, &edited));
+        let reordered = vec![pairs[1].clone(), pairs[0].clone()];
+        assert_ne!(base, judged_input_fingerprint("query", 2, 2, &reordered));
+        let shrunk = vec![pairs[0].clone()];
+        assert_ne!(base, judged_input_fingerprint("query", 2, 2, &shrunk));
     }
 
     #[test]
