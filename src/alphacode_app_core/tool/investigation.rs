@@ -690,6 +690,25 @@ impl Tool for InvestigationTool {
                     "finding failed mandatory validation gates: {}",
                     serde_json::to_string(&decision.validation)?
                 );
+                // Persist the adjudication verdict (R-9): the decision
+                // path's false-positive and duplicate outcomes are what
+                // the run's metrics scoreboard reads; before this they
+                // existed only in this call's return value.
+                state.adjudications.insert(
+                    finding.id.clone(),
+                    runtime::StoredAdjudication {
+                        false_positive: decision
+                            .validation
+                            .adversarial_review
+                            .as_ref()
+                            .is_some_and(|review| review.disproof_successful),
+                        duplicate_of: finding
+                            .duplicate_status
+                            .as_ref()
+                            .filter(|status| status.is_duplicate)
+                            .and_then(|status| status.duplicate_of.clone()),
+                    },
+                );
                 state.research.findings.retain(|old| old.id != finding.id);
                 state.research.findings.push(finding);
                 Ok(

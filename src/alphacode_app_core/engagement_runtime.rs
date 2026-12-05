@@ -171,6 +171,51 @@ impl SessionGuard {
     }
 }
 
+/// A persisted adjudication verdict for one finding (R-9).
+///
+/// The decision path (`decide_hunt_finding`) computes these verdicts
+/// but historically returned them only to the immediate caller, so the
+/// run's metrics could never see them: the executor's scoreboard left
+/// the false-positive and duplicate inputs untracked and the rates
+/// absent. Recording the verdict at finalization makes the rates real.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredAdjudication {
+    /// The adversarial review successfully disproved the finding.
+    pub false_positive: bool,
+    /// The finding was adjudicated a duplicate of this finding id.
+    pub duplicate_of: Option<String>,
+}
+
+/// Adjudication counts for the metrics scoreboard, computed from the
+/// stored verdicts and the findings' own duplicate status. Both counts
+/// are `Some` whenever a runtime state was read — the store tracks
+/// them, so a zero is a tracked zero, not an absence.
+pub fn adjudication_counts(
+    findings: &[crate::alphacode_security_core::Finding],
+    adjudications: &BTreeMap<String, StoredAdjudication>,
+) -> (Option<usize>, Option<usize>) {
+    let mut false_positives = 0usize;
+    let mut duplicate_ids = std::collections::BTreeSet::new();
+    for (finding_id, verdict) in adjudications {
+        if verdict.false_positive {
+            false_positives += 1;
+        }
+        if verdict.duplicate_of.is_some() {
+            duplicate_ids.insert(finding_id.clone());
+        }
+    }
+    for finding in findings {
+        if finding
+            .duplicate_status
+            .as_ref()
+            .is_some_and(|status| status.is_duplicate)
+        {
+            duplicate_ids.insert(finding.id.clone());
+        }
+    }
+    (Some(false_positives), Some(duplicate_ids.len()))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngagementRuntime {
     pub version: u32,
@@ -188,6 +233,11 @@ pub struct EngagementRuntime {
     pub dedup: Deduplicator,
     #[serde(default)]
     pub root_candidates: Vec<DedupCandidate>,
+    /// Adjudication verdicts recorded at finding finalization (R-9),
+    /// keyed by finding id. Persisted so the run's metrics can report
+    /// real false-positive and duplicate rates.
+    #[serde(default)]
+    pub adjudications: BTreeMap<String, StoredAdjudication>,
     /// Retests are new observations, never inferred from a patch or timeout.
     pub retests: BTreeMap<String, String>,
     #[serde(default)]
@@ -278,6 +328,7 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
         proofs: BTreeMap::new(),
         dedup: Deduplicator::new(),
         root_candidates: Vec::new(),
+        adjudications: BTreeMap::new(),
         retests: BTreeMap::new(),
         session_guard: None,
         controls: Default::default(),
@@ -1314,6 +1365,56 @@ impl EngagementRuntime {
 mod tests {
     use super::*;
 
+    #[test]
+    fn adjudication_counts_reads_stored_verdicts_and_finding_status() {
+        use crate::alphacode_security_core::{DuplicateStatus, VulnerabilityClass};
+
+        let mut dup_finding = crate::alphacode_security_core::Finding::new(
+            "f-dup".to_string(),
+            "dup".to_string(),
+            VulnerabilityClass::Xss,
+            "example.com".to_string(),
+        );
+        dup_finding.duplicate_status = Some(DuplicateStatus {
+            is_duplicate: true,
+            duplicate_of: Some("f-root".to_string()),
+            confidence: 0.9,
+            reasoning: "same root cause".to_string(),
+        });
+        let plain_finding = crate::alphacode_security_core::Finding::new(
+            "f-plain".to_string(),
+            "plain".to_string(),
+            VulnerabilityClass::Xss,
+            "example.com".to_string(),
+        );
+        let mut adjudications = BTreeMap::new();
+        adjudications.insert(
+            "f-fp".to_string(),
+            StoredAdjudication {
+                false_positive: true,
+                duplicate_of: None,
+            },
+        );
+        // The same finding adjudicated in the map as well as carrying
+        // its own duplicate status must count once.
+        adjudications.insert(
+            "f-dup".to_string(),
+            StoredAdjudication {
+                false_positive: false,
+                duplicate_of: Some("f-root".to_string()),
+            },
+        );
+        let (false_positives, duplicates) =
+            adjudication_counts(&[dup_finding, plain_finding], &adjudications);
+        assert_eq!(false_positives, Some(1));
+        assert_eq!(duplicates, Some(1));
+
+        // No verdicts at all is a tracked zero, not an absence.
+        let (false_positives, duplicates) = adjudication_counts(&[], &BTreeMap::new());
+        assert_eq!(false_positives, Some(0));
+        assert_eq!(duplicates, Some(0));
+    }
+
     /// A runtime with the given recorded exchanges, mirroring
     /// `ensure_started`'s literal (there is no constructor).
     fn runtime_with_exchanges(exchanges: Vec<HttpExchange>) -> EngagementRuntime {
@@ -1329,6 +1430,7 @@ mod tests {
             proofs: BTreeMap::new(),
             dedup: Deduplicator::new(),
             root_candidates: Vec::new(),
+            adjudications: BTreeMap::new(),
             retests: BTreeMap::new(),
             session_guard: None,
             controls: Default::default(),
