@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    account, acp, commands, debug, doctor, hot_exec, login, output, provider_init, selfdev,
-    terminal, tui_launch,
+    account, acp, commands, debug, doctor, hot_exec, login, output, provider_init, quickstart,
+    report_bug, selfdev, terminal, tui_launch,
 };
 use provider_init::ProviderChoice;
 
@@ -307,6 +307,12 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
         }
         Some(Command::Doctor { json }) => {
             doctor::run_doctor(json)?;
+        }
+        Some(Command::Quickstart) => {
+            quickstart::run_quickstart()?;
+        }
+        Some(Command::ReportBug { output }) => {
+            report_bug::run_report_bug(output)?;
         }
         Some(Command::Telemetry(subcmd)) => {
             run_telemetry_command(&subcmd)?;

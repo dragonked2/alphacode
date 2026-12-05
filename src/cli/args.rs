@@ -312,6 +312,19 @@ pub(crate) enum Command {
         json: bool,
     },
 
+    /// First-run guide: the 60-second path from install to a working first
+    /// prompt, in plain text (works headless, no TUI needed).
+    Quickstart,
+
+    /// Bundle version, platform, and redacted logs into one shareable
+    /// bug-report file (secrets are removed by the redaction engine).
+    ReportBug {
+        /// Where to write the bundle (default: a timestamped file in
+        /// the alphacode directory).
+        #[arg(long)]
+        output: Option<String>,
+    },
+
     /// Show build/version information in human or JSON form
     Version {
         /// Emit JSON instead of plain text
@@ -1191,6 +1204,13 @@ pub(crate) enum BugBountyCommand {
         /// invocation (found by dogfooding v1.1.23).
         #[arg(long = "resume-run")]
         resume_run: bool,
+
+        /// Hide the per-action target in the workflow view. By default
+        /// every planned action is displayed with the exact target it
+        /// will act on (v1.1.36 R-8), so an operator can see precisely
+        /// which host a scanner will touch before it runs.
+        #[arg(long)]
+        hide_action_targets: bool,
     },
     /// Report which recon tools are present and which are missing, with the
     /// exact install command for each.

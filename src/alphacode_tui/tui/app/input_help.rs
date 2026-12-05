@@ -7,6 +7,15 @@ impl App {
             "help" | "commands" => {
                 "/help\nOpen the command and keyboard reference. Press / or Ctrl+F inside help to filter it. Enter browses results; Esc clears the filter, then closes help. F1 closes help directly.\n\n/help <command>\nShow detailed help for one command."
             }
+            "gui" => {
+                "gui\nAlphaCode also has a desktop GUI: run `alphacode gui` in a terminal to open it, or `alphacode gui --web` for the browser version. The GUI and the TUI share the same sessions."
+            }
+            "mcp" => {
+                "mcp\nModel Context Protocol servers are configured in ~/.alphacode/mcp.json (user-level, trusted). Servers defined inside a repository (.alphacode/mcp.json or .mcp.json) are discoverable but never run automatically. Edit the file, then ask the agent to reload MCP servers."
+            }
+            "resume" | "sessions" => {
+                "resume\nPick up an earlier session: run `alphacode --resume` to list sessions, or `alphacode --resume <id>` to reopen one directly. Inside the TUI, the session picker offers the same list. A turn that failed mid-stream can also be resumed in place — see the key shown in the error message."
+            }
             "find" | "search" => {
                 "/find [text]\nFind text in the transcript and jump to each match.\n\nOpens a search bar above the composer. The query filters the transcript live, Enter and the arrow keys step through the matches (scrolling the viewport to each one), Alt+C toggles case-sensitivity, and Esc closes the bar.\n\n/find\nOpen the search with an empty query.\n\n/find needle\nOpen the search with 'needle' already filled in.\n\nCtrl+F does the same thing with the keyboard."
             }

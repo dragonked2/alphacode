@@ -324,6 +324,76 @@ pub(crate) fn fallback_title_from_prompt(raw: &str) -> Option<String> {
     Some(format!("{slice}…"))
 }
 
+/// Whether the user opted in to inference-generated session titles
+/// (`features.ai_session_titles`). Off by default (N-1): titles are
+/// derived locally and cost no provider call.
+pub(crate) fn ai_session_titles_opted_in() -> bool {
+    crate::config::config().features.ai_session_titles
+}
+
+/// The default title path (N-1): derive the title on-device from the
+/// first user prompt. Pure and provider-free by construction — a new
+/// session gets its title with zero provider calls.
+pub(crate) fn local_title_for_prompt(user_content: &str) -> Option<String> {
+    fallback_title_from_prompt(user_content)
+}
+
+/// Publish a generated title: store it on the session (re-checking that
+/// the session still wants an auto title) and notify listeners. Shared
+/// by the local and inference title paths.
+async fn publish_generated_title(
+    agent_arc: &Arc<Mutex<Agent>>,
+    session_id: &str,
+    members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
+    fallback_tx: &mpsc::UnboundedSender<ServerEvent>,
+    final_title: String,
+) {
+    let display_title = {
+        let mut agent = agent_arc.lock().await;
+        if !agent.should_auto_generate_title() {
+            return;
+        }
+        match agent.set_generated_session_title(Some(final_title)) {
+            Ok(display) => display,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "Failed to save auto-title for session {session_id}: {error:#}"
+                ));
+                return;
+            }
+        }
+    };
+
+    crate::session_list_cache::invalidate();
+    let event = ServerEvent::SessionRenamed {
+        session_id: session_id.to_string(),
+        title: None,
+        display_title,
+    };
+    TurnEventRelay::new(members, session_id, Some(fallback_tx))
+        .send(event)
+        .await;
+}
+
+/// Spawn the default (local) auto-title: no provider call is made.
+pub(crate) fn spawn_local_auto_title(
+    agent_arc: Arc<Mutex<Agent>>,
+    session_id: String,
+    members: Arc<RwLock<HashMap<String, SwarmMember>>>,
+    fallback_tx: mpsc::UnboundedSender<ServerEvent>,
+    user_content: String,
+) {
+    tokio::spawn(async move {
+        let Some(_inflight) = AutoTitleGuard::try_acquire(&session_id) else {
+            return;
+        };
+        let Some(final_title) = local_title_for_prompt(&user_content) else {
+            return;
+        };
+        publish_generated_title(&agent_arc, &session_id, &members, &fallback_tx, final_title).await;
+    });
+}
+
 pub(crate) fn spawn_background_auto_title(
     agent_arc: Arc<Mutex<Agent>>,
     session_id: String,
@@ -369,31 +439,7 @@ pub(crate) fn spawn_background_auto_title(
             return;
         };
 
-        let display_title = {
-            let mut agent = agent_arc.lock().await;
-            if !agent.should_auto_generate_title() {
-                return;
-            }
-            match agent.set_generated_session_title(Some(final_title)) {
-                Ok(display) => display,
-                Err(error) => {
-                    crate::logging::warn(&format!(
-                        "Failed to save background auto-title for session {session_id}: {error:#}"
-                    ));
-                    return;
-                }
-            }
-        };
-
-        crate::session_list_cache::invalidate();
-        let event = ServerEvent::SessionRenamed {
-            session_id: session_id.clone(),
-            title: None,
-            display_title,
-        };
-        TurnEventRelay::new(&members, &session_id, Some(&fallback_tx))
-            .send(event)
-            .await;
+        publish_generated_title(&agent_arc, &session_id, &members, &fallback_tx, final_title).await;
     });
 }
 
@@ -452,6 +498,31 @@ mod tests {
         // Only thinking block -> returns None so caller falls back cleanly
         assert!(clean_ai_chat_title("<think>Unclosed reasoning without title").is_none());
         assert!(clean_ai_chat_title("<thinking>Only reasoning</thinking>").is_none());
+    }
+
+    #[test]
+    fn local_title_path_derives_on_device_and_skips_greetings() {
+        // The default (N-1) path is a pure function of the first prompt:
+        // it cannot make a provider call, and it produces the same title
+        // the inference path's fallback would have produced.
+        assert_eq!(
+            local_title_for_prompt("Please fix the WebSocket reconnect timeout bug...").as_deref(),
+            Some("fix the WebSocket reconnect timeout bug")
+        );
+        assert_eq!(
+            local_title_for_prompt("عاوز اصلح مشكلة الكوكيز في Auth").as_deref(),
+            Some("اصلح مشكلة الكوكيز في Auth")
+        );
+        assert!(local_title_for_prompt("hi").is_none());
+        assert!(local_title_for_prompt("/model").is_none());
+    }
+
+    #[test]
+    fn inference_titles_are_opt_in_by_default() {
+        assert!(
+            !crate::alphacode_config_types::FeatureConfig::default().ai_session_titles,
+            "features.ai_session_titles must default to off so titles cost no provider call"
+        );
     }
 
     #[test]
