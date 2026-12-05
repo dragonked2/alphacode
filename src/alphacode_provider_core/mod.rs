@@ -4,6 +4,7 @@ pub mod auth_mode;
 pub mod capability_validation;
 pub mod catalog_refresh;
 pub mod error_classification;
+pub mod error_messages;
 pub mod failover;
 pub mod fallback_pick;
 pub mod fingerprint;
@@ -16,6 +17,7 @@ pub mod pricing;
 pub mod reasoning;
 pub mod request_audit;
 pub mod request_budget;
+pub mod request_dedup;
 pub mod retry;
 pub mod retry_after;
 pub mod selection;
@@ -24,8 +26,8 @@ pub mod transport;
 pub(crate) mod turn_stream;
 
 pub use tool_description::{
-    DEFAULT_TOOL_DESCRIPTION_MAX_CHARS, MIN_TOOL_DESCRIPTION_MAX_CHARS, sanitize_tool_description,
-    tool_description_max_chars,
+    DEFAULT_TOOL_DESCRIPTION_MAX_CHARS, MIN_TOOL_DESCRIPTION_MAX_CHARS,
+    sanitize_schema_descriptions, sanitize_tool_description, tool_description_max_chars,
 };
 pub use transport::is_transient_transport_error;
 

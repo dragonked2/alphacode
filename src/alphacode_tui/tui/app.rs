@@ -117,6 +117,7 @@ mod turn;
 mod turn_memory;
 mod turn_notify;
 mod turn_recovery;
+mod turn_resume;
 mod ui_prefs;
 
 pub(crate) use self::state_ui_storage::compact_display_messages_for_storage;
@@ -331,6 +332,7 @@ mod tests;
 
 #[path = "app/pending_operations.rs"]
 mod pending_operations;
+use pending_operations::FailedTurnResume;
 use pending_operations::FallbackResendPayload;
 use pending_operations::LocalRewindUndoSnapshot;
 use pending_operations::ModelPickerCache;

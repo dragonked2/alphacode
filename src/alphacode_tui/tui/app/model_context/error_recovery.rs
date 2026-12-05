@@ -43,6 +43,10 @@ impl App {
             return;
         }
 
+        // The turn is over and its state is preserved in the session: arm the
+        // one-key resume (P-2) so the user can continue it in place.
+        self.arm_failed_turn_resume();
+
         let summary = concise_error_summary(&error);
         show_expandable_error_details(&summary, &error);
 
@@ -72,7 +76,7 @@ impl App {
 
         if is_context_limit_error(&error) {
             self.push_display_message(DisplayMessage::error(
-                "Context limit reached. Use /compact to reduce context or /fix to recover into a new session.",
+                crate::alphacode_provider_core::error_messages::ErrorState::ContextLimit.message(),
             ));
             super::super::commands::stop_auto_poke_for_non_retryable_error(self, &error);
             self.stop_overnight_auto_poke_for_non_retryable_error(&error);
@@ -86,6 +90,22 @@ impl App {
                 self.push_display_message(DisplayMessage::error(format!(
                     "Request failed: {}",
                     summary
+                )));
+            } else if self.failed_turn_resume.is_some() {
+                // N-9: when the error matches a canonical state, its own
+                // guidance rides along so each state reads distinctly —
+                // temporary states say they clear on their own, final
+                // states say retrying will not help.
+                let guidance =
+                    crate::alphacode_provider_core::error_messages::classify_error(&error)
+                        .and_then(|state| state.funnel_guidance())
+                        .map(|text| format!(" {text}"))
+                        .unwrap_or_default();
+                self.push_display_message(DisplayMessage::error(format!(
+                    "Request failed: {} — press {} to resume the failed turn, or run /fix to try recovery.{}",
+                    summary,
+                    crate::alphacode_tui::tui::keybind::fallback_switch_key_label(),
+                    guidance
                 )));
             } else {
                 self.push_display_message(DisplayMessage::error(format!(

@@ -10,13 +10,28 @@ impl Provider for MultiProvider {
         system: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        self.complete_with_failover(
-            messages,
+        // N-6: serialize identical in-flight dispatches. The guard is held
+        // by the returned stream, so the slot frees exactly when the
+        // dispatch is fully consumed or abandoned.
+        let fingerprint = crate::alphacode_provider_core::request_dedup::request_fingerprint(
+            self.name(),
+            &self.model(),
+            system,
             tools,
-            CompletionMode::Unified { system },
-            resume_session_id,
-        )
-        .await
+            messages,
+        );
+        let guard = crate::alphacode_provider_core::request_dedup::acquire(fingerprint).await;
+        let stream = self
+            .complete_with_failover(
+                messages,
+                tools,
+                CompletionMode::Unified { system },
+                resume_session_id,
+            )
+            .await?;
+        Ok(crate::alphacode_provider_core::request_dedup::guard_stream(
+            stream, guard,
+        ))
     }
 
     /// Split system prompt completion - delegates to underlying provider for better caching
@@ -28,16 +43,31 @@ impl Provider for MultiProvider {
         system_dynamic: &str,
         resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
-        self.complete_with_failover(
-            messages,
+        // N-6 dedup, as in `complete`: the split parts are joined for the
+        // fingerprint only; the dispatch itself is unchanged.
+        let fingerprint_system = format!("{system_static}\n{system_dynamic}");
+        let fingerprint = crate::alphacode_provider_core::request_dedup::request_fingerprint(
+            self.name(),
+            &self.model(),
+            &fingerprint_system,
             tools,
-            CompletionMode::Split {
-                system_static,
-                system_dynamic,
-            },
-            resume_session_id,
-        )
-        .await
+            messages,
+        );
+        let guard = crate::alphacode_provider_core::request_dedup::acquire(fingerprint).await;
+        let stream = self
+            .complete_with_failover(
+                messages,
+                tools,
+                CompletionMode::Split {
+                    system_static,
+                    system_dynamic,
+                },
+                resume_session_id,
+            )
+            .await?;
+        Ok(crate::alphacode_provider_core::request_dedup::guard_stream(
+            stream, guard,
+        ))
     }
 
     fn name(&self) -> &str {
