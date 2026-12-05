@@ -469,6 +469,12 @@ impl App {
                                         self.interleave_message = None;
                                         self.pending_soft_interrupts.clear();
                                         self.pending_soft_interrupt_requests.clear();
+                                        if !provider_manages_tools {
+                                            self.preserve_interrupted_response(
+                                                &text_content, &reasoning_content, &provider_name,
+                                                store_reasoning_content,
+                                            )?;
+                                        } else {
                                         // Save partial assistant response before clearing
                                         if let Some(tool) = current_tool.take() {
                                             tool_calls.push(tool);
@@ -530,6 +536,7 @@ impl App {
                                                 }
                                             }
                                         }
+                                        }
                                         self.clear_streaming_render_state();
                                         self.stream_buffer.clear();
                                         self.streaming_tool_calls.clear();
@@ -539,6 +546,12 @@ impl App {
                                     }
                                     // Check for interleave request (Shift+Enter)
                                     if let Some(interleave_msg) = self.interleave_message.take() {
+                                        if !provider_manages_tools {
+                                            self.preserve_interrupted_response(
+                                                &text_content, &reasoning_content, &provider_name,
+                                                store_reasoning_content,
+                                            )?;
+                                        } else {
                                         // Save partial assistant response if any
                                         if !text_content.is_empty() || !tool_calls.is_empty() {
                                             // Complete any pending tool
@@ -595,6 +608,7 @@ impl App {
                                                 });
                                                 }
                                             }
+                                        }
                                         }
                                         // Add user's interleaved message
                                         self.add_provider_message(Message::user(&interleave_msg));
@@ -1258,7 +1272,7 @@ impl App {
                             }
                             Some(Err(e)) => {
                                 let no_partial_output = text_content.is_empty()
-                                            && reasoning_content.is_empty()
+                                    && reasoning_content.is_empty()
                                     && tool_calls.is_empty()
                                     && current_tool.is_none()
                                     && self.streaming.streaming_text.is_empty()
