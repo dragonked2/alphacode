@@ -1342,7 +1342,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn validation_applies_the_extended_rule_sets() {
         // sqlmap's level/risk bounds are the tool's own (1-5 / 1-3).
         let cap = capability("sqlmap").unwrap();

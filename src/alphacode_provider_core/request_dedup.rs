@@ -113,10 +113,16 @@ pub async fn acquire(fingerprint: u64) -> InFlightGuard {
             crate::logging::warn(&format!(
                 "request dedup: identical request {fingerprint:016x} already in flight; serializing the duplicate dispatch"
             ));
-            slot.clone()
-                .acquire_owned()
-                .await
-                .expect("dedup semaphore is never closed")
+            // The slot semaphores are created by this module and never
+            // closed, so `acquire_owned` waits rather than fails; the
+            // loop only guards the impossible closed case without a
+            // panic (the crate denies `expect` outside tests).
+            loop {
+                match slot.clone().acquire_owned().await {
+                    Ok(permit) => break permit,
+                    Err(_) => tokio::task::yield_now().await,
+                }
+            }
         }
     };
     InFlightGuard {
