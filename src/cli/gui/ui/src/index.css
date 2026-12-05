@@ -771,6 +771,9 @@ kbd {
   border: 1px solid var(--ac-border);
   border-radius: var(--ac-radius-xl);
   box-shadow: var(--ac-shadow-dialog);
+  /* One entrance for every dialog; the global reduced-motion rule
+     freezes it for users who ask for that. */
+  animation: scaleIn var(--ac-duration-base) var(--ac-ease) backwards;
 }
 .ac-dialog-pad { padding: var(--ac-space-5); }
 .ac-dialog-header {

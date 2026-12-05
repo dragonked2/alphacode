@@ -501,7 +501,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         aria-modal="true"
         aria-label={lang === 'ar' ? 'الإعدادات' : 'Settings'}
         tabIndex={-1}
-        className="ac-dialog ac-settings-dialog w-full max-w-4xl max-h-[88dvh] overflow-hidden flex flex-col animate-scaleIn"
+        className="ac-dialog ac-settings-dialog w-full max-w-4xl max-h-[88dvh] overflow-hidden flex flex-col"
       >
         {/* Header */}
         <div

@@ -514,7 +514,7 @@ export function FileExplorer({ className, active, workingDir, connectionStatus, 
         <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5 font-mono text-xs">
           {listError && <p role="alert" className="px-2 py-2 break-words text-[var(--ac-danger)]">{listError}</p>}
           {Object.keys(fileTree).length === 0 ? (
-            <div className="p-6 text-center text-xs text-[var(--ac-text-dim)] italic">
+            <div className="ac-empty-state ac-empty-state--compact">
               {loadingFiles
                 ? isAr ? 'جاري تحميل الملفات…' : 'Loading files…'
                 : !workingDir ? (isAr ? 'افتح مجلدًا لعرض الملفّات' : 'Open a workspace to browse files')

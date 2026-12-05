@@ -50,22 +50,22 @@ fn muted_dark() -> Color {
 // values, and the render tests assert the exact colours. One definition
 // site each, so a future role migration touches only these helpers.
 fn status_ok() -> Color {
-    status_ok()
+    Color::Rgb(111, 214, 181)
 }
 fn status_warn() -> Color {
-    status_warn()
+    Color::Rgb(255, 196, 112)
 }
 fn status_bad() -> Color {
-    status_bad()
+    Color::Rgb(232, 134, 134)
 }
 fn status_expired() -> Color {
-    status_expired()
+    Color::Rgb(240, 179, 90)
 }
 fn accent_violet() -> Color {
-    accent_violet()
+    Color::Rgb(196, 170, 255)
 }
 fn metric_neutral() -> Color {
-    metric_neutral()
+    Color::Rgb(160, 168, 188)
 }
 const OVERLAY_PERCENT_X: u16 = 88;
 const OVERLAY_PERCENT_Y: u16 = 74;

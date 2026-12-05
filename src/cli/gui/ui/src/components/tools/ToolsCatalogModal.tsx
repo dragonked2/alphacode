@@ -315,12 +315,7 @@ export function ToolsCatalogModal({
         aria-modal="true"
         aria-labelledby="tools-catalog-title"
         tabIndex={-1}
-        className="relative w-full max-w-6xl h-[90vh] flex flex-col rounded-2xl overflow-hidden shadow-2xl border"
-        style={{
-          background: 'var(--ac-bg-window)',
-          borderColor: 'var(--ac-border)',
-          boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.7), 0 0 40px rgba(241, 200, 106, 0.08)',
-        }}
+        className="ac-dialog relative w-full max-w-6xl h-[90vh] flex flex-col overflow-hidden"
       >
         {/* Header Bar */}
         <div
@@ -541,7 +536,7 @@ export function ToolsCatalogModal({
                 </div>
 
                 {filteredSkills.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center h-64 text-center">
+                  <div className="ac-empty-state h-64">
                     <BookOpen className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
                     <p className="text-sm font-medium text-[var(--ac-text-muted)]">
                       {isAr ? 'لا توجد مهارات محملة من الخادم' : 'No skills returned by backend'}
@@ -597,7 +592,7 @@ export function ToolsCatalogModal({
                 </div>
 
                 {filteredMcpServers.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center h-64 text-center">
+                  <div className="ac-empty-state h-64">
                     <Server className="w-12 h-12 mb-3 opacity-30 text-[var(--ac-text-dim)]" />
                     <p className="text-sm font-medium text-[var(--ac-text-muted)]">
                       {isAr ? 'لا توجد خوادم MCP متصلة حالياً' : 'No MCP servers configured or connected'}
@@ -647,7 +642,7 @@ export function ToolsCatalogModal({
             {selectedCategory !== 'skills' && selectedCategory !== 'mcp' && (
               <>
                 {filteredTools.length === 0 ? (
-                  <div className="flex flex-col items-center justify-center h-64 text-center">
+                  <div className="ac-empty-state h-64">
                     <Search className="w-12 h-12 mb-3 opacity-30" style={{ color: 'var(--ac-text-dim)' }} />
                     <p className="text-sm font-medium" style={{ color: 'var(--ac-text-muted)' }}>
                       {allTools.length === 0

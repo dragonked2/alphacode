@@ -138,7 +138,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'إنشاء خطة تنفيذ تفاعلية خطوة بخطوة قبل البدء بالتنفيذ',
         slash: '/plan',
         category: 'Slash Commands',
-        icon: <Compass size={15} className="text-[#7EE2B8]" />,
+        icon: <Compass size={15} className="text-[var(--ac-success)]" />,
         requiresArg: true,
         action: (arg?: string) => {
           if (arg && arg.trim()) {
@@ -321,7 +321,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'فحص صحة البيئة والمترجمات وأدوات الاستطلاع',
         slash: '/doctor',
         category: 'System',
-        icon: <Stethoscope size={15} className="text-[#7EE2B8]" />,
+        icon: <Stethoscope size={15} className="text-[var(--ac-success)]" />,
         action: () => {
           openSettingsSection('doctor');
           onClose();
@@ -513,7 +513,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         descAr: 'استعراض الأدوات والمهارات وخوادم MCP الحية',
         slash: '/skills',
         category: 'Tools',
-        icon: <Wrench size={15} className="text-[#7EE2B8]" />,
+        icon: <Wrench size={15} className="text-[var(--ac-success)]" />,
         shortcut: 'Ctrl+T',
         action: () => {
           setToolsCatalogOpen(true);
@@ -756,10 +756,9 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         aria-modal="true"
         aria-label={lang === 'ar' ? 'لوحة الأوامر' : 'Command palette'}
         tabIndex={-1}
-        className="w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-5rem)] md:max-h-[calc(100dvh-7rem)] rounded-2xl overflow-hidden flex flex-col shadow-2xl animate-scaleIn"
+        className="ac-menu-panel w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-5rem)] md:max-h-[calc(100dvh-7rem)] overflow-hidden flex flex-col animate-scaleIn"
         style={{
-          background: 'var(--ac-bg-elevated)',
-          border: '1px solid var(--ac-border)',
+          // Signature glow kept on top of the shared menu-panel shell.
           boxShadow: '0 24px 64px rgba(0,0,0,0.6), 0 0 40px rgba(241, 200, 106, 0.08)',
         }}
       >
@@ -830,7 +829,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         {copyError && <p role="alert" className="px-4 py-2 text-sm shrink-0" style={{ color: 'var(--ac-danger)' }}>{copyError}</p>}
         <div ref={resultsRef} id={resultsId} role="listbox" aria-label={isAr ? 'الأوامر' : 'Commands'} className="min-h-0 max-h-80 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
-            <div className="px-4 py-8 text-center" style={{ color: 'var(--ac-text-dim)' }}>
+            <div className="ac-empty-state ac-empty-state--compact">
               <p className="text-sm font-medium">{isAr ? 'لم يتم العثور على أوامر مطابقة' : 'No matching commands found'}</p>
             </div>
           ) : (

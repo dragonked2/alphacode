@@ -96,6 +96,36 @@ test('foreground/background token pairs meet WCAG AA contrast in both themes', a
   }
 });
 
+test('focus indicator tokens meet WCAG non-text contrast (3:1) in both themes', async () => {
+  const css = await cssText();
+  const themes = [
+    ['dark', hexTokens(tokenBlock(css, ':root {'))],
+    ['light', hexTokens(tokenBlock(css, 'html.light,'))],
+  ];
+  // --ac-focus is the semantic token; --ac-gold-bright is what the global
+  // :focus-visible ring actually paints. Both must stay visible on every
+  // base surface a focusable element can sit on.
+  for (const [theme, tokens] of themes) {
+    for (const fg of ['--ac-focus', '--ac-gold-bright']) {
+      for (const bg of ['--ac-bg-window', '--ac-bg-canvas', '--ac-bg-elevated']) {
+        assert.ok(tokens[fg] && tokens[bg], `${theme}: missing ${fg} or ${bg}`);
+        const ratio = contrast(tokens[fg], tokens[bg]);
+        assert.ok(ratio >= 3, `${theme}: focus ${fg} on ${bg} is ${ratio.toFixed(2)}:1 (< 3)`);
+      }
+    }
+  }
+  // The global keyboard focus ring must be token-driven, not a fixed colour.
+  assert.match(css, /:focus-visible\s*{[^}]*var\(--ac-/, 'global :focus-visible rule is not token-driven');
+});
+
+test('shared shell classes the components rely on are defined', async () => {
+  const css = await cssText();
+  for (const cls of ['.ac-menu-panel', '.ac-dialog-pad', '.ac-dialog-header',
+    '.ac-empty-state--compact', '.ac-skeleton--shimmer']) {
+    assert.ok(css.includes(cls), `missing class ${cls}`);
+  }
+});
+
 test('components do not bypass tokens with brand hex or decorative gradients', async () => {
   const files = await walk(new URL('../src/components/', import.meta.url));
   const offenders = [];

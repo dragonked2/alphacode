@@ -101,7 +101,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       }}
       dir={dir}
     >
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="ac-dialog w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col animate-scaleIn">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="ac-dialog w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col">
         {/* Search Input Bar */}
         <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[var(--ac-bg-code)]">
           <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
