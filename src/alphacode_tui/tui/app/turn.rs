@@ -169,7 +169,6 @@ impl App {
         // serve this request yet, so the wait is a sleep rather than a
         // reconnect watch.
         let mut provider_busy_retries: u32 = 0;
-        let mut partial_resume_attempts: u32 = 0;
 
         'turn_loop: loop {
             // Mark the turn as in-flight work: from here until the turn ends,
@@ -990,9 +989,9 @@ impl App {
                                                 None => message.clone(),
                                             };
                                             if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
-                                                &error, &self.provider.display_name(), &mut partial_resume_attempts,
+                                                &error, &self.provider.display_name(), &mut provider_busy_retries,
                                             ) {
-                                                self.prepare_partial_response_resume(partial_resume_attempts, delay)?;
+                                                self.prepare_partial_response_resume(provider_busy_retries, delay)?;
                                                 if !self.wait_for_retry_with_input(
                                                     tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
                                                     bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
@@ -1310,9 +1309,9 @@ impl App {
                                         store_reasoning_content,
                                     )?;
                                     if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
-                                        &format!("{e:#}"), &self.provider.display_name(), &mut partial_resume_attempts,
+                                        &format!("{e:#}"), &self.provider.display_name(), &mut provider_busy_retries,
                                     ) {
-                                        self.prepare_partial_response_resume(partial_resume_attempts, delay)?;
+                                        self.prepare_partial_response_resume(provider_busy_retries, delay)?;
                                         if !self.wait_for_retry_with_input(
                                             tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
                                             bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
