@@ -86,11 +86,20 @@ fn gradient_divider(width: usize) -> Line<'static> {
 /// Generate the full help reference organized by category.
 pub fn help_reference() -> Vec<Line<'static>> {
     let commands = build_command_list();
+    // CLI capabilities belong in the in-product reference as well as quickstart.
+
     let mut lines = vec![
         Line::from(""),
         gradient_divider(56).alignment(Alignment::Center),
         Line::from(""),
     ];
+
+    lines.extend([
+        Line::from("  GUI: alphacode gui"),
+        Line::from("  MCP config: ~/.alphacode/mcp.json"),
+        Line::from("  Resume: alphacode --resume (F8 after a failed turn)"),
+        Line::from("  Update: alphacode update · Guided setup: alphacode quickstart"),
+    ]);
 
     // Brand header
     lines.push(

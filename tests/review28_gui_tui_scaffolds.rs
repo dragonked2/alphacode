@@ -257,7 +257,7 @@ async fn gui_screenshot_with_headless_chrome() {
     );
 
     // -- send a message and see it in the transcript ------------------------
-    let probe = "GUI smoke test message 7f3a1c";
+    let probe = "مرحبا بالعالم GUI smoke test message 7f3a1c";
     let filled = cdp
         .evaluate(
             session,
@@ -334,6 +334,9 @@ async fn gui_screenshot_with_headless_chrome() {
         png.len()
     );
 
+    if let Some(path) = std::env::var_os("ALPHACODE_GUI_SCREENSHOT") {
+        std::fs::write(path, &png).expect("persist GUI screenshot artifact");
+    }
     let _ = browser.kill().await;
     let _ = server.kill().await;
     let _ = std::fs::remove_dir_all(&profile_dir);

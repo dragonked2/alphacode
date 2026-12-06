@@ -1386,6 +1386,25 @@ impl Tool for BashTool {
         destructive_gate::bash_parameters_schema()
     }
 
+    fn execution_class(&self, input: &Value) -> super::ToolExecutionClass {
+        // Only exact shell builtins whose execution cannot write files qualify.
+        // User assertions and commands containing operators never confer trust.
+        #[cfg(unix)]
+        if input
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|command| matches!(command.trim(), "pwd" | "pwd -L" | "pwd -P"))
+            && !input
+                .get("run_in_background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return super::ToolExecutionClass::ReadOnly;
+        }
+        let _ = input;
+        super::ToolExecutionClass::Mutating
+    }
+
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         // Alias-tolerant recovery first: models routinely send `cmd`/`script`,
         // capitalise the key, or emit the command as a bare string. Anything

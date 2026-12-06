@@ -957,25 +957,35 @@ pub fn publish_hunt_phase(
                 ));
                 let mut per_finding = finding_report.render_adaptive();
                 per_finding.push_str(&review.render_markdown());
+                let redacted = crate::secret_management::redact_for_export(
+                    &per_finding,
+                    Some(&state.research.session_id),
+                );
+                let per_finding =
+                    format!("{}\n\nRedactions: {}\n", redacted.redacted, redacted.count);
                 crate::alphacode_security_core::research_session::write_private_atomic(
                     &phase.root().join("findings").join(&id).join("report.md"),
                     per_finding.as_bytes(),
                 )?;
-                crate::alphacode_security_core::research_session::write_private_atomic(
+                crate::secret_management::export::write_json_export(
                     &phase.root().join("findings").join(&id).join("finding.json"),
-                    &serde_json::to_vec_pretty(finding)?,
+                    &serde_json::to_value(finding)?,
                 )?;
-                crate::alphacode_security_core::research_session::write_private_atomic(
+                crate::secret_management::export::write_json_export(
                     &phase
                         .root()
                         .join("findings")
                         .join(&id)
                         .join("analysis.json"),
-                    &serde_json::to_vec_pretty(&analysis)?,
+                    &serde_json::to_value(&analysis)?,
                 )?;
             }
             report.push_str(&gaps);
-            phase.write_artifact("report.md", report.as_bytes())?;
+            let redacted = crate::secret_management::redact_for_export(&report, None);
+            phase.write_artifact(
+                "report.md",
+                format!("{}\n\nRedactions: {}\n", redacted.redacted, redacted.count).as_bytes(),
+            )?;
         }
         _ => {}
     }

@@ -801,6 +801,17 @@ impl RemoteConnection {
     /// Ask the server to continue every live session that was interrupted and
     /// would auto-resume on a reload. Returns the request id so the client can
     /// correlate the `ResumeAllResult` event.
+    pub async fn continue_session(&mut self, session_id: &str) -> Result<u64> {
+        let id = self.next_request_id;
+        self.next_request_id += 1;
+        self.send_request(Request::ContinueSession {
+            id,
+            session_id: session_id.to_string(),
+        })
+        .await?;
+        Ok(id)
+    }
+
     pub async fn resume_all_sessions(&mut self) -> Result<u64> {
         let id = self.next_request_id;
         self.next_request_id += 1;

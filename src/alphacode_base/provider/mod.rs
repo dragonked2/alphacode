@@ -1306,3 +1306,7 @@ mod auth_refresh;
 
 #[path = "provider_interface.rs"]
 mod provider_interface;
+
+pub(crate) fn sidecar_auth_generation() -> u64 {
+    pricing::auth_pricing_generation()
+}

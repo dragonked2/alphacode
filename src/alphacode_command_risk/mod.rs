@@ -48,6 +48,9 @@ mod bypass_tests;
 #[cfg(test)]
 #[path = "false_positive_tests.rs"]
 mod false_positive_tests;
+#[cfg(test)]
+#[path = "scratch_diag.rs"]
+mod scratch_diag;
 
 pub use gate::{GateOutcome, Justification, gate};
 pub use paths::{ProtectedPaths, is_catastrophic_target};

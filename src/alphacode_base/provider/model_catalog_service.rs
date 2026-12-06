@@ -115,7 +115,9 @@ impl ModelCatalogService {
             return false;
         }
 
+        let changed;
         if let Ok(mut available) = self.available_models.write() {
+            changed = available.get(scope) != Some(&models);
             available.insert(scope.to_string(), models);
         } else {
             return false;
@@ -126,10 +128,10 @@ impl ModelCatalogService {
         if let Ok(mut observed_at_map) = self.observed_at.write() {
             observed_at_map.insert(scope.to_string(), observed_at);
         }
-        if let Ok(mut revision) = self.revision.write() {
+        if changed && let Ok(mut revision) = self.revision.write() {
             *revision = revision.wrapping_add(1);
         }
-        true
+        changed
     }
 
     pub(crate) fn record_runtime_model_unavailable(&self, scope: &str, model: &str, reason: &str) {
@@ -481,5 +483,18 @@ mod tests {
                 .runtime_model_unavailability("default", "gpt-5.4")
                 .is_none()
         );
+    }
+    #[test]
+    fn unchanged_refresh_updates_freshness_without_invalidating_consumers() {
+        let service = service();
+        let models = HashSet::from(["model-a".to_string()]);
+        assert!(service.replace_scope_models("account-a", models.clone(), SystemTime::now()));
+        let revision = service.revision();
+        assert!(!service.replace_scope_models("account-a", models.clone(), SystemTime::now()));
+        assert_eq!(service.revision(), revision);
+        assert!(service.is_fresh("account-a"));
+        assert!(service.should_refresh("account-b"));
+        assert!(service.replace_scope_models("account-b", models, SystemTime::now()));
+        assert!(service.revision() > revision);
     }
 }

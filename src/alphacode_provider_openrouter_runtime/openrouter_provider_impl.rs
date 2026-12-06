@@ -121,6 +121,7 @@ impl Provider for OpenRouterProvider {
         // Build tools in OpenAI format
         let api_tools: Vec<Value> = tools
             .iter()
+            .filter(|tool| crate::alphacode_provider_core::tool_description::tool_schema_fits(&tool.input_schema))
             .map(|t| {
                 serde_json::json!({
                     "type": "function",

@@ -414,3 +414,14 @@ fn test_arabic_utf8_boundaries_and_visual_cursor_never_panic() {
         });
     }
 }
+
+#[test]
+fn shaping_override_restores_after_panic() {
+    with_arabic_shaping_mode(ArabicShapingMode::StandardUnicode, || {
+        let result = std::panic::catch_unwind(|| {
+            with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || panic!("fixture"));
+        });
+        assert!(result.is_err());
+        assert_eq!(get_shaping_mode(), ArabicShapingMode::StandardUnicode);
+    });
+}

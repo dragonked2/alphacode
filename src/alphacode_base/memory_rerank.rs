@@ -24,6 +24,58 @@ use std::time::{Duration, Instant};
 use crate::memory_types::MemoryEntry;
 use crate::sidecar::Sidecar;
 
+type VerdictKey = [u8; 32];
+static VERDICT_CACHE: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<VerdictKey, Vec<usize>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+fn verdict_key(
+    sidecar: &Sidecar,
+    query: &str,
+    candidates: &[(String, String)],
+    mode: &str,
+) -> VerdictKey {
+    use sha2::{Digest, Sha256};
+    let identity = crate::provider::active_provider_fork()
+        .map(|provider| (provider.name().to_string(), provider.model()));
+    Sha256::digest(
+        serde_json::to_vec(&(
+            sidecar.backend_name(),
+            sidecar.model_name(),
+            crate::provider::sidecar_auth_generation(),
+            identity,
+            query,
+            candidates,
+            mode,
+        ))
+        .unwrap_or_default(),
+    )
+    .into()
+}
+static VERDICT_LOCKS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<VerdictKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+fn verdict_lock(key: VerdictKey) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    let mut locks = VERDICT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, std::sync::Arc::downgrade(&lock));
+    lock
+}
+fn cached_verdict(key: &VerdictKey) -> Option<Vec<usize>> {
+    VERDICT_CACHE.lock().ok()?.get(key).cloned()
+}
+fn cache_verdict(key: VerdictKey, order: &[usize]) {
+    if let Ok(mut cache) = VERDICT_CACHE.lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(key, order.to_vec());
+    }
+}
+
 /// System prompt instructing the model to rank candidates by usefulness.
 pub const LLM_RERANK_SYSTEM: &str = "You re-rank stored MEMORIES by how useful each would be to surface to an AI coding agent for the CURRENT request. \
 Order them best-first: a memory ranks high if a competent engineer would say knowing it specifically helps respond here (a relevant fact, preference, correction, or procedure). \
@@ -320,6 +372,20 @@ pub async fn rerank_candidates_consensus_attributed(
     let prompt = build_rerank_prompt(focused_query, &pairs);
     let n = candidates.len();
 
+    let cache_key = verdict_key(
+        sidecar,
+        focused_query,
+        &pairs,
+        &format!("consensus:{votes}:{min_agree}"),
+    );
+    let verdict_gate = verdict_lock(cache_key);
+    let _verdict_guard = verdict_gate.lock().await;
+    if let Some(kept) = cached_verdict(&cache_key) {
+        return (
+            compose_reranked(candidates, &kept, RerankMode::Precision),
+            RerankOutcome::Judged,
+        );
+    }
     let vote = || async {
         match sidecar.complete(LLM_RERANK_SYSTEM, &prompt).await {
             Ok(resp) => extract_ranking(&resp, n), // Some([]) = nothing relevant
@@ -362,6 +428,7 @@ pub async fn rerank_candidates_consensus_attributed(
         kept.len()
     ));
 
+    cache_verdict(cache_key, &kept);
     (
         compose_reranked(candidates, &kept, RerankMode::Precision),
         RerankOutcome::Judged,
@@ -488,6 +555,15 @@ pub async fn rerank_candidates_with_mode_attributed(
     let prompt = build_rerank_prompt(focused_query, &pairs);
     let n = candidates.len();
 
+    let cache_key = verdict_key(sidecar, focused_query, &pairs, &format!("single:{mode:?}"));
+    let verdict_gate = verdict_lock(cache_key);
+    let _verdict_guard = verdict_gate.lock().await;
+    if let Some(order) = cached_verdict(&cache_key) {
+        return (
+            compose_reranked(candidates, &order, mode),
+            RerankOutcome::Judged,
+        );
+    }
     let order = match sidecar.complete(LLM_RERANK_SYSTEM, &prompt).await {
         // Case 1 failure: network/transport error. Surface NOTHING; the caller
         // carries the last judge-verified set (never unvetted hybrid order).
@@ -509,6 +585,7 @@ pub async fn rerank_candidates_with_mode_attributed(
         },
     };
 
+    cache_verdict(cache_key, &order);
     if order.is_empty() {
         // Case 2: model returned a genuine empty array -> it judged NOTHING
         // relevant. Precision mode honors that (inject nothing); Recall mode

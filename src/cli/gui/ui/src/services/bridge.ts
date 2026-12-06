@@ -1942,6 +1942,12 @@ class BridgeService {
     return points;
   }
 
+  async downloadBugReport(): Promise<void> {
+    const response = await this.request<{ bundle: unknown }>({ action: 'report_bug' });
+    const url = URL.createObjectURL(new Blob([JSON.stringify(response.bundle, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a'); link.href = url; link.download = 'alphacode-bug-report.json'; link.click(); URL.revokeObjectURL(url);
+  }
+
   async runDoctor(): Promise<DoctorResult> {
     return this.request<DoctorResult & Record<string, unknown>>({
       action: 'doctor',

@@ -917,6 +917,17 @@ pub(in crate::alphacode_tui::tui::app) fn handle_input_selection_key(
 
 pub(in crate::alphacode_tui::tui::app) fn handle_basic_key(app: &mut App, code: KeyCode) -> bool {
     match code {
+        KeyCode::F(8)
+            if app.last_stream_error.is_some() && !app.is_processing && !app.is_remote =>
+        {
+            app.last_stream_error = None;
+            app.pending_turn = true;
+            app.is_processing = true;
+            app.processing_started = Some(Instant::now());
+            app.status = ProcessingStatus::Sending;
+            app.set_status_notice("Resuming saved session");
+            true
+        }
         KeyCode::Char(c) => handle_text_input(app, &c.to_string()),
         KeyCode::Backspace => {
             // A live selection is deleted as a unit, exactly like every other

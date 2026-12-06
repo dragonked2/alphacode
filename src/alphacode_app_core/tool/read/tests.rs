@@ -562,3 +562,28 @@ fn readonly_resolution_does_not_weaken_write_protection() {
     assert!(ctx.resolve_path_for_read(&home).is_dir());
     assert!(ctx.resolve_path_guarded(&home).is_err());
 }
+
+#[tokio::test]
+async fn multi_path_read_preserves_order_and_reports_individual_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "first").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "second").unwrap();
+    let result = ReadTool::new()
+        .execute(
+            json!({"paths":["a.txt","missing.txt","b.txt"]}),
+            make_ctx(dir.path().to_path_buf()),
+        )
+        .await
+        .unwrap();
+    assert!(result.output.find("first").unwrap() < result.output.find("second").unwrap());
+    assert!(result.output.contains("Read failed:"));
+    assert!(
+        ReadTool::new()
+            .execute(
+                json!({"paths":[],"file_path":"a.txt"}),
+                make_ctx(dir.path().to_path_buf())
+            )
+            .await
+            .is_err()
+    );
+}

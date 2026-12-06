@@ -308,12 +308,16 @@ fn next_frame(buf: &[u8]) -> Option<(u8, Vec<u8>, usize)> {
     if flag & 0x01 != 0 {
         // gzip-compressed payload
         let mut decoded = Vec::new();
+        let cap = crate::alphacode_provider_core::MAX_SSE_INCOMPLETE_BUFFER_BYTES;
         if GzDecoder::new(&payload[..])
+            .take(cap as u64 + 1)
             .read_to_end(&mut decoded)
-            .is_ok()
+            .is_err()
+            || decoded.len() > cap
         {
-            payload = decoded;
+            return None;
         }
+        payload = decoded;
     }
     Some((flag, payload, end))
 }
@@ -673,7 +677,7 @@ pub async fn run_agent_turn(
         };
         let chunk = next.context("Cursor agent response stream error")?;
         let _ = body.flow_control().release_capacity(chunk.len());
-        pending.extend_from_slice(&chunk);
+        append_bounded_frame_chunk(&mut pending, &chunk)?;
         while let Some((flag, payload, consumed)) = next_frame(&pending) {
             pending.drain(..consumed);
             if flag & 0x02 != 0 {
@@ -848,5 +852,38 @@ mod tests {
     #[test]
     fn heartbeat_is_stable() {
         assert_eq!(heartbeat_frame(), vec![0, 0, 0, 0, 2, 0x3a, 0x00]);
+    }
+}
+
+/// Reject oversized frame reassembly before allocating its advertised payload.
+fn append_bounded_frame_chunk(pending: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+    const CAP: usize = crate::alphacode_provider_core::MAX_SSE_INCOMPLETE_BUFFER_BYTES;
+    anyhow::ensure!(
+        pending.len().saturating_add(chunk.len()) <= CAP,
+        "Provider frame exceeds the 4 MiB reassembly limit"
+    );
+    pending.extend_from_slice(chunk);
+    if pending.len() >= 5 {
+        let length_bytes: [u8; 4] = match pending[1..5].try_into() {
+            Ok(arr) => arr,
+            Err(_) => return Err(anyhow::anyhow!("Failed to parse frame length")),
+        };
+        let length = u32::from_be_bytes(length_bytes) as usize;
+        anyhow::ensure!(length <= CAP - 5, "Provider advertised an oversized frame");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod frame_cap_tests {
+    use super::*;
+    #[test]
+    fn oversized_frame_is_rejected_before_payload_allocation() {
+        let mut pending = Vec::new();
+        assert!(append_bounded_frame_chunk(&mut pending, &[0, 255, 255, 255, 255]).is_err());
+        assert_eq!(pending.len(), 5);
+        let before = pending.len();
+        assert!(append_bounded_frame_chunk(&mut pending, &vec![0; 4 * 1024 * 1024]).is_err());
+        assert_eq!(pending.len(), before);
     }
 }

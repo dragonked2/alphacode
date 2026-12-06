@@ -261,6 +261,20 @@ async fn handle_remote_key_internal(
     remote: &mut RemoteConnection,
     text_input: Option<String>,
 ) -> Result<()> {
+    if code == KeyCode::F(8)
+        && modifiers.is_empty()
+        && app.last_stream_error.is_some()
+        && !app.is_processing
+    {
+        let session_id = app
+            .remote_session_id
+            .clone()
+            .unwrap_or_else(|| app.session.id.clone());
+        remote.continue_session(&session_id).await?;
+        app.last_stream_error = None;
+        app.set_status_notice("Resuming saved session");
+        return Ok(());
+    }
     let mut code = code;
     let mut modifiers = modifiers;
     ctrl_bracket_fallback_to_esc(&mut code, &mut modifiers);

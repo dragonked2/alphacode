@@ -228,9 +228,42 @@ jobs:
           cargo test --locked
           --test llamacpp_compat --test provider_request_audit --test render_preferences
           --test phase2_proof --test reporting_eval --test ui_consistency --test agent_eval
+          --test review28_gui_tui_scaffolds
       # `alphagrep` is its own workspace member, so root-package commands
       # never run its tests; gate them here.
       - run: cargo test -p alphagrep --locked
+
+  gui-screenshot:
+    name: GUI screenshot and Arabic fixture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.94.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/cli/gui/ui/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: src/cli/gui/ui
+      - name: Require Chrome and exercise the real GUI
+        env:
+          ALPHACODE_REQUIRE_GUI_TEST: "1"
+          ALPHACODE_GUI_SCREENSHOT: gui-arabic.png
+        run: |
+          command -v google-chrome
+          cargo test --locked --test review28_gui_tui_scaffolds -- --nocapture
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gui-arabic-screenshot
+          path: gui-arabic.png
+          if-no-files-found: error
 
   perf-gates:
     name: perf gates
@@ -329,6 +362,7 @@ jobs:
           checker="$RUNNER_TEMP/workflow-checks/bin/python"
           "$checker" -m pip install PyYAML pytest
           "$checker" scripts/check-workflows.py
+          "$checker" scripts/check-integration-coverage.py
           "$checker" -m pytest -q scripts/tests/test_signpath_archive_tool.py
           # Guards the validator itself: these cases encode the two release-job
           # defects that shipped (a missing `actions/checkout` before a step

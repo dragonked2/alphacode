@@ -965,6 +965,7 @@ fn live_session_owes_continuation(agent: &Agent) -> bool {
 )]
 pub(super) async fn handle_resume_all_sessions(
     id: u64,
+    only_session: Option<&str>,
     sessions: &SessionAgents,
     swarm_members: &Arc<RwLock<HashMap<String, SwarmMember>>>,
     swarms_by_id: &Arc<RwLock<HashMap<String, HashSet<String>>>>,
@@ -987,6 +988,9 @@ pub(super) async fn handle_resume_all_sessions(
     let mut skipped = 0usize;
 
     for session_id in live_session_ids {
+        if only_session.is_some_and(|requested| requested != session_id) {
+            continue;
+        }
         let agent = {
             let guard = sessions.read().await;
             guard.get(&session_id).cloned()
@@ -1001,7 +1005,9 @@ pub(super) async fn handle_resume_all_sessions(
             continue;
         };
 
-        if !live_session_owes_continuation(&agent_guard) {
+        if agent_guard.visible_conversation_message_count() == 0
+            || (only_session.is_none() && !live_session_owes_continuation(&agent_guard))
+        {
             drop(agent_guard);
             skipped += 1;
             continue;

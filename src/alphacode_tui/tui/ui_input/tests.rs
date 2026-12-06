@@ -1246,3 +1246,14 @@ fn normalize_repaint_sensitive_notice_text_preserves_ordinary_text() {
         assert_eq!(normalize_repaint_sensitive_notice_text(text), text);
     }
 }
+
+#[test]
+fn status_arabic_is_shaped_in_visual_order_without_mutating_logical_source() {
+    use crate::alphacode_render_core::{ArabicShapingMode, with_arabic_shaping_mode};
+    let logical = "\u{645}\u{631}\u{62d}\u{628}\u{627}".to_string();
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        let segment = StatusSegment::new(0, logical.clone(), Color::White);
+        assert_eq!(segment.text, "\u{fe8e}\u{fe92}\u{fea3}\u{feae}\u{fee3}");
+        assert_eq!(logical, "\u{645}\u{631}\u{62d}\u{628}\u{627}");
+    });
+}

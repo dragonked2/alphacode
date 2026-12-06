@@ -51,9 +51,17 @@ where
     THREAD_SHAPING_MODE.with(|cell| {
         let prev = cell.get();
         cell.set(Some(mode));
-        let result = f();
-        cell.set(prev);
-        result
+        struct Restore<'a>(
+            &'a std::cell::Cell<Option<ArabicShapingMode>>,
+            Option<ArabicShapingMode>,
+        );
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(cell, prev);
+        f()
     })
 }
 

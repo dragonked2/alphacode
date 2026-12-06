@@ -168,7 +168,7 @@ impl Agent {
                 super::super::parallel_tools::Run::Parallel(pending) => {
                     // Spawn every read-only call in this run concurrently.
                     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
-                        super::super::parallel_tools::PARALLEL_READ_ONLY_CAP,
+                        super::super::parallel_tools::parallel_read_only_cap(),
                     ));
                     let mut handles: Vec<(
                         usize,

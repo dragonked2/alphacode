@@ -717,6 +717,17 @@ fn welcome_body_lines(app: &dyn TuiState) -> Vec<Line<'static>> {
                 .alignment(align),
             );
         }
+        for hint in [
+            "GUI: alphacode gui",
+            "MCP config: ~/.alphacode/mcp.json",
+            "Resume: alphacode --resume",
+            "/model chooses a model · /help opens help · alphacode update updates",
+            "60-second example: ask for a read-only overview of this directory",
+        ] {
+            lines.push(
+                Line::from(Span::styled(hint, Style::default().fg(dim_color()))).alignment(align),
+            );
+        }
         // Make the look-and-feel entry point visible from the very first
         // screen: non-technical users rarely discover slash commands on their
         // own. One dim line, easy to ignore, hard to miss.

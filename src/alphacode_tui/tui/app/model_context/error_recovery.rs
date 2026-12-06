@@ -89,7 +89,8 @@ impl App {
                 )));
             } else {
                 self.push_display_message(DisplayMessage::error(format!(
-                    "Request failed: {} — run /fix to try recovery.",
+                    "{}\n{}",
+                    failure_guidance(&error),
                     summary,
                 )));
             }
@@ -353,5 +354,63 @@ impl App {
 
         // Retry the turn
         self.run_compaction_retry_turn(terminal, event_stream).await
+    }
+}
+
+/// Presentation only: classification here never controls retries or routing.
+fn failure_guidance(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("insufficient_quota") || lower.contains("billing_hard_limit") {
+        "Account quota is exhausted. Add quota or select another configured account with /account; then press F8. Session intact."
+    } else if lower.contains("401")
+        || lower.contains("invalid api key")
+        || lower.contains("invalid_grant")
+        || lower.contains("unauthorized")
+    {
+        "Credentials were rejected. Sign in again with /login, then press F8. Session intact."
+    } else if lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate-control")
+    {
+        "Temporary request limit reached. Wait for the displayed cooldown, then press F8. Session intact."
+    } else if lower.contains("empty response") || lower.contains("no content") {
+        "The provider returned no usable answer. Press F8 to request the answer again. Session intact."
+    } else if lower.contains("guardrail") || lower.contains("content_filter") {
+        "The provider stopped this request under its safety rules. Review or rephrase the prompt before sending it again. Session intact."
+    } else {
+        "The request stopped. Press F8 to resume, or use /fix for recovery. Session intact."
+    }
+}
+
+#[cfg(test)]
+mod guidance_tests {
+    use super::failure_guidance;
+    #[test]
+    fn failure_states_have_distinct_actionable_messages() {
+        let snapshots = [
+            (
+                "insufficient_quota",
+                "Account quota is exhausted. Add quota or select another configured account with /account; then press F8. Session intact.",
+            ),
+            (
+                "401 unauthorized",
+                "Credentials were rejected. Sign in again with /login, then press F8. Session intact.",
+            ),
+            (
+                "429 rate limit",
+                "Temporary request limit reached. Wait for the displayed cooldown, then press F8. Session intact.",
+            ),
+            (
+                "empty response",
+                "The provider returned no usable answer. Press F8 to request the answer again. Session intact.",
+            ),
+            (
+                "guardrail",
+                "The provider stopped this request under its safety rules. Review or rephrase the prompt before sending it again. Session intact.",
+            ),
+        ];
+        for (error, expected) in snapshots {
+            assert_eq!(failure_guidance(error), expected);
+        }
     }
 }

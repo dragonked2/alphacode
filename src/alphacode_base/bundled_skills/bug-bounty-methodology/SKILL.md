@@ -68,6 +68,27 @@ Observe the protected content or settled state itself. Several summaries of one
 exchange remain one observation. Errors, rate limits, login pages and missing
 fixtures are inconclusive conditions, not confirmations or clean negatives.
 
+**A control is only valid if it reaches the same decision point as the hypothesis.**
+A response produced by an earlier layer — an edge redirect, CDN cache, auth
+pre-check, WAF or origin short-circuit — did not exercise the guard under test, so
+it is INCONCLUSIVE, not a pass. State which route, handler and limiter each request
+actually reached before trusting the contrast.
+
+**Separate the authorization source before calling something IDOR/BOLA.** When a
+request carries both an authenticated session and a subject identifier in the
+body/query, send a *valid session + a different subject id*: if the server rejects
+with "not found for **your** id", an auth error, or any failure **before** the body
+is read, the session is the authority and the supplied id is ignored — that is a
+negative for id-based IDOR, not a lead. Use the server's own identity echo (a
+message naming the effective user) as the oracle, and keep the "client-trusted id"
+hypothesis OPEN only if the differing id returns the *other* subject's data.
+
+**One lead is not "the way in". Treat a promising endpoint as UNVERIFIED until the
+benign explanation is tested.** Before investing in an exploit chain for a
+suspected IDOR/ATO primitive, spend one request on the cheapest falsification: does
+the endpoint authorize by session, by capability, or by the supplied identifier?
+Confirming session/capability auth early prevents building a chain on a dead lead.
+
 Use `httpflow` or browser captures for actual traffic. Use `authorization_review`
 for offline read-matrix evidence review, not as independent proof. Preserve the
 original capture separately from redacted model excerpts. Do not put credentials,

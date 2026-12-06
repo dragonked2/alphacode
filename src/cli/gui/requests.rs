@@ -396,6 +396,13 @@ impl Bridge {
             "shell_exec" => self.shell_exec(&request).await,
             "slash_commands" => self.slash_commands_list(),
             "slash_command" => self.execute_slash_command(&request).await,
+            "quickstart" => {
+                json!({"ok":true,"guide":crate::alphacode_setup_hints::quickstart::guide()})
+            }
+            "report_bug" => match crate::alphacode_logging::bug_report::collect_bundle() {
+                Ok(bundle) => json!({"ok":true,"bundle":bundle}),
+                Err(error) => json!({"ok":false,"error":format!("{error:#}")}),
+            },
             "doctor" => self.doctor().await,
             "usage" => self.usage().await,
             "memory" => self.memory(&request).await,

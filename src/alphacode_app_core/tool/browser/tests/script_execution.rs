@@ -107,9 +107,10 @@ fn eval_timeout_is_forwarded_with_extension_bounds() {
         let (_, params, _) = bridge_request("eval", &input).unwrap();
         assert_eq!(params["timeoutMs"], expected);
     }
+    // Default timeout is now 30_000 via eval_timeout_ms() (can be overridden by ALPHACODE_BROWSER_EVAL_TIMEOUT_MS)
     let input = browser_input(json!({"action": "eval", "script": "document.title"}));
     let (_, params, _) = bridge_request("eval", &input).unwrap();
-    assert_eq!(params["timeoutMs"], 10_000);
+    assert_eq!(params["timeoutMs"], 30_000);
 }
 
 #[test]

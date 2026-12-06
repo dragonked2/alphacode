@@ -830,7 +830,12 @@ impl ResearchSession {
     /// checkpoint itself.
     pub fn export_findings_ledger(&self, root: &Path) -> std::io::Result<PathBuf> {
         let path = Self::ledger_path(root);
-        write_private_atomic(&path, self.render_findings_ledger().as_bytes())?;
+        let redacted = crate::alphacode_app_core::secret_management::redact_for_export(
+            &self.render_findings_ledger(),
+            None,
+        );
+        let text = format!("{}\n\nRedactions: {}\n", redacted.redacted, redacted.count);
+        write_private_atomic(&path, text.as_bytes())?;
         Ok(path)
     }
 }

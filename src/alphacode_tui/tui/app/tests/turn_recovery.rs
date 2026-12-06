@@ -238,3 +238,22 @@ fn failed_tool_batch_closes_only_unfinished_calls() {
         "settlement must be idempotent"
     );
 }
+
+#[test]
+fn f8_preserves_failed_session_and_draft_byte_for_byte() {
+    let mut app = create_fast_test_app();
+    app.session.add_message(Role::User, vec![ContentBlock::Text { text: "fixture task".into(), cache_control: None }]);
+    app.input = "unsent draft".into();
+    app.cursor_pos = app.input.len();
+    app.last_stream_error = Some("connection reset".into());
+    let before = serde_json::to_vec(&app.session).unwrap();
+    let draft = app.input.clone();
+    assert!(super::super::input::handle_basic_key(&mut app, KeyCode::F(8)));
+    assert!(app.is_processing);
+    assert!(app.pending_turn);
+    assert!(app.last_stream_error.is_none());
+    assert_eq!(serde_json::to_vec(&app.session).unwrap(),before);
+    assert_eq!(app.input,draft);
+    // The same key cannot dispatch another turn while this one is active.
+    assert!(!super::super::input::handle_basic_key(&mut app, KeyCode::F(8)));
+}

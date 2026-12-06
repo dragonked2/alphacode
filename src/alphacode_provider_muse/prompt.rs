@@ -38,7 +38,11 @@ fn tool_contract(tools: &[ToolDefinition]) -> String {
             format!(
                 "- {}: {}",
                 tool.name,
-                tool.description.replace('\n', " ").trim()
+                crate::alphacode_provider_core::tool_description::sanitize_tool_description(
+                    &tool.description
+                )
+                .replace('\n', " ")
+                .trim()
             )
         })
         .collect::<Vec<_>>()

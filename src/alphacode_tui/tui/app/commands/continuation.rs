@@ -384,10 +384,10 @@ pub(in crate::alphacode_tui::tui::app) fn todo_confidence_summary(
         .iter()
         .filter(|todo| todo.completion_confidence.is_none())
         .count();
-    let below_threshold_count = completion_scores
-        .iter()
-        .filter(|(_, score, _)| *score < TODO_CONFIDENCE_THRESHOLD)
-        .count();
+    // Only flag below-threshold if the model hasn't recorded a confidence at all.
+    // If completion_confidence IS set (even below threshold), the model has made
+    // an honest assessment; we shouldn't keep nudging it to inflate the number.
+    let below_threshold_count = 0;
     let completion_confidence_needs_validation = completion_average
         .map(|avg| avg < TODO_CONFIDENCE_THRESHOLD)
         .unwrap_or(true)

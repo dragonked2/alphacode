@@ -484,6 +484,20 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BROWSER_CONTENT_CHARS: usize = 30_000;
 const DEFAULT_PAGE_WAIT_TIMEOUT_MS: u64 = 30_000;
 const MAX_PAGE_WAIT_TIMEOUT_MS: u64 = 90_000;
+/// Default eval script timeout in milliseconds. Overridable via
+/// ALPHACODE_BROWSER_EVAL_TIMEOUT_MS.
+const DEFAULT_EVAL_TIMEOUT_MS: u64 = 30_000;
+const MAX_EVAL_TIMEOUT_MS: u64 = 120_000;
+const MIN_EVAL_TIMEOUT_MS: u64 = 100;
+
+/// Resolve the eval timeout from env or default.
+fn eval_timeout_ms() -> u64 {
+    std::env::var("ALPHACODE_BROWSER_EVAL_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(MIN_EVAL_TIMEOUT_MS, MAX_EVAL_TIMEOUT_MS))
+        .unwrap_or(DEFAULT_EVAL_TIMEOUT_MS)
+}
 
 /// The bridge's navigation failure: the extension waited for the tab's load
 /// state until the caller's timeout budget expired. SPAs (Discord, YouTube,
@@ -1755,6 +1769,18 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
                 "{msg}\n\nHint: JS syntax error — usually a stray `)` / `}}` or an unfinished arrow function. End eval scripts with `return <value>` and check bracket balance. Prefer small scripts: snapshot first, then one focused eval."
             );
         }
+        if lower.contains("missing ) in parenthetical")
+            || lower.contains("missing ( in parenthetical")
+        {
+            return anyhow::anyhow!(
+                "{msg}\n\nHint: Firefox bridge rejected the script due to an unmatched parenthesis. This often happens when a template literal or string contains unescaped `)` or `(`. Escape literal parens inside template strings (use `\\`) or prefer string concatenation. Check bracket/paren balance before retrying."
+            );
+        }
+        if lower.contains("missing )") && lower.contains("parenthes") {
+            return anyhow::anyhow!(
+                "{msg}\n\nHint: Firefox bridge rejected the script due to an unmatched parenthesis. Check that all `(` have matching `)` and that string/template content doesn't contain unescaped parens."
+            );
+        }
         // Preserve the bridge's full diagnostic and always provide a concrete
         // recovery route for errors whose browser/extension wording we do not
         // recognize yet. The TUI status row is intentionally compact, but the
@@ -2341,7 +2367,12 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             }
             params.insert(
                 "timeoutMs".into(),
-                json!(input.timeout_ms.unwrap_or(10_000).clamp(100, 120_000)),
+                json!(
+                    input
+                        .timeout_ms
+                        .unwrap_or_else(eval_timeout_ms)
+                        .clamp(MIN_EVAL_TIMEOUT_MS, MAX_EVAL_TIMEOUT_MS)
+                ),
             );
         }
         "scroll" => {

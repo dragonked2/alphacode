@@ -59,6 +59,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const { lang, dir, setLang } = useTranslation();
   const dialogRef = useDialogA11y(onClose);
   const isAr = lang === 'ar';
+  const [bugReportError, setBugReportError] = useState('');
   const { theme, toggleTheme, fontSize, setFontSize, settingsSection, setSettingsSection } = useApp();
 
   const section = initialSection ?? settingsSection;
@@ -537,6 +538,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
           </button>
         </div>
 
+        <div className="px-6 py-2 flex flex-wrap gap-3 text-xs">
+          <button onClick={() => { setBugReportError(''); void bridge.downloadBugReport().catch(() => setBugReportError(isAr ? 'تعذر تصدير التقرير. أعد المحاولة.' : 'Could not export the report. Please retry.')); }}>{isAr ? 'تصدير تقرير خطأ منقح' : 'Export redacted bug report'}</button>
+          <span dir="auto">/model · /help · alphacode update · alphacode gui · ~/.alphacode/mcp.json · alphacode --resume</span>
+        </div>
+        {bugReportError && <p role="alert" className="px-6 text-xs">{bugReportError}</p>}
         {/* Body */}
         <div className="ac-settings-body flex min-h-0 flex-1 overflow-hidden">
           <nav

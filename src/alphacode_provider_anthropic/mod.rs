@@ -495,6 +495,11 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
         // matching the documented "remap names, keep the full toolset" behavior
         // and the (deprecated) Claude CLI transport.
         for tool in tools {
+            if !crate::alphacode_provider_core::tool_description::tool_schema_fits(
+                &tool.input_schema,
+            ) {
+                continue;
+            }
             if OAUTH_BUILTIN_LOCAL_TOOLS.contains(&tool.name.as_str()) {
                 continue;
             }
@@ -505,7 +510,11 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
                 // 16 KB outlier (e.g. swarm) silently taxes each call. Strings
                 // already under the cap are unchanged. Retry logic untouched.
                 description: sanitize_tool_description(&tool.description),
-                input_schema: anthropic_input_schema(&tool.input_schema),
+                input_schema: anthropic_input_schema(
+                    &crate::alphacode_provider_core::tool_description::normalize_tool_schema(
+                        &tool.input_schema,
+                    ),
+                ),
                 cache_control: None,
             });
         }
@@ -518,6 +527,12 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
         return out;
     }
 
+    let tools: Vec<_> = tools
+        .iter()
+        .filter(|tool| {
+            crate::alphacode_provider_core::tool_description::tool_schema_fits(&tool.input_schema)
+        })
+        .collect();
     let len = tools.len();
     tools
         .iter()
@@ -527,7 +542,11 @@ pub fn format_tools(tools: &[ToolDefinition], is_oauth: bool, cache_ttl_1h: bool
             // Same 1024-char safety net as OpenAI: shrinks per-request tokens
             // without dropping anything already short. Retry logic untouched.
             description: sanitize_tool_description(&tool.description),
-            input_schema: anthropic_input_schema(&tool.input_schema),
+            input_schema: anthropic_input_schema(
+                &crate::alphacode_provider_core::tool_description::normalize_tool_schema(
+                    &tool.input_schema,
+                ),
+            ),
             cache_control: if i == len - 1 {
                 Some(CacheControlParam::ephemeral(cache_ttl_1h))
             } else {

@@ -93,6 +93,77 @@ pub fn sanitize_tool_description(description: &str) -> String {
     }
 }
 
+/// Bound prompt-only schema annotations without changing validation constraints.
+pub fn normalize_tool_schema(schema: &serde_json::Value) -> serde_json::Value {
+    fn walk(value: &mut serde_json::Value) {
+        let Some(fields) = value.as_object_mut() else {
+            return;
+        };
+        fields.remove("$comment");
+        fields.remove("examples");
+        if let Some(serde_json::Value::String(description)) = fields.get_mut("description") {
+            *description = sanitize_tool_description(description);
+        }
+        for keyword in [
+            "properties",
+            "patternProperties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+        ] {
+            if let Some(children) = fields
+                .get_mut(keyword)
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                for child in children.values_mut() {
+                    walk(child);
+                }
+            }
+        }
+        for keyword in [
+            "items",
+            "additionalProperties",
+            "additionalItems",
+            "contains",
+            "not",
+            "if",
+            "then",
+            "else",
+            "propertyNames",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+        ] {
+            if let Some(child) = fields.get_mut(keyword) {
+                if let Some(children) = child.as_array_mut() {
+                    for child in children {
+                        walk(child);
+                    }
+                } else {
+                    walk(child);
+                }
+            }
+        }
+        for keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+            if let Some(children) = fields
+                .get_mut(keyword)
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for child in children {
+                    walk(child);
+                }
+            }
+        }
+    }
+    let mut normalized = schema.clone();
+    walk(&mut normalized);
+    normalized
+}
+
+/// Irreducibly oversized schemas are omitted, never weakened into permissive schemas.
+pub fn tool_schema_fits(schema: &serde_json::Value) -> bool {
+    serde_json::to_vec(&normalize_tool_schema(schema)).is_ok_and(|bytes| bytes.len() <= 64 * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +259,31 @@ mod tests {
         unsafe {
             std::env::remove_var("ALPHACODE_TOOL_DESCRIPTION_MAX_CHARS");
         }
+    }
+}
+
+#[cfg(test)]
+mod schema_normalization_tests {
+    use super::*;
+    #[test]
+    fn annotations_are_bounded_without_changing_property_names_or_literal_constraints() {
+        let literal =
+            serde_json::json!({"examples": "must survive", "description": "x".repeat(5000)});
+        let schema = serde_json::json!({"type":"object", "examples":["x".repeat(100000)], "properties": {"examples": {"type":"string", "description":"x".repeat(5000)}, "payload":{"const":literal}}, "required":["examples"]});
+        let normalized = normalize_tool_schema(&schema);
+        assert!(normalized.get("examples").is_none());
+        assert_eq!(normalized["properties"]["examples"]["type"], "string");
+        assert_eq!(normalized["properties"]["payload"]["const"], literal);
+        assert!(
+            normalized["properties"]["examples"]["description"]
+                .as_str()
+                .unwrap()
+                .len()
+                < 5000
+        );
+        assert_eq!(normalized["required"], schema["required"]);
+        assert!(!tool_schema_fits(
+            &serde_json::json!({"enum":["x".repeat(100000)]})
+        ));
     }
 }

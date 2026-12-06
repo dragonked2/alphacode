@@ -378,13 +378,18 @@ impl Agent {
             drop(ephemeral_signature_messages);
             let mut keepalive = stream_keepalive_ticker();
             let stream = {
-                let mut complete_future = std::pin::pin!(provider.complete_split(
-                    send_messages,
-                    tools,
-                    &split_prompt.static_part,
-                    &request_dynamic_prompt,
-                    resume_session_id.as_deref(),
-                ));
+                let dispatch_session = self.session.id.clone();
+                let mut complete_future = std::pin::pin!(
+                    crate::alphacode_provider_core::request_dedup::complete_in_turn(
+                        provider.as_ref(),
+                        &dispatch_session,
+                        send_messages,
+                        tools,
+                        &split_prompt.static_part,
+                        &request_dynamic_prompt,
+                        resume_session_id.as_deref(),
+                    )
+                );
                 loop {
                     tokio::select! {
                         _ = keepalive.tick() => {

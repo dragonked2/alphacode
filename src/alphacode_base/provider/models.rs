@@ -586,7 +586,7 @@ fn populate_account_models_for_scope(scope: &str, slugs: Vec<String>) {
             scope,
             sorted.join(", ")
         ));
-        OPENAI_MODEL_CATALOG_SERVICE.replace_scope_models(
+        let changed = OPENAI_MODEL_CATALOG_SERVICE.replace_scope_models(
             scope,
             normalized.clone(),
             SystemTime::now(),
@@ -595,7 +595,9 @@ fn populate_account_models_for_scope(scope: &str, slugs: Vec<String>) {
         for model in &normalized {
             OPENAI_MODEL_CATALOG_SERVICE.clear_runtime_model_unavailable(scope, model);
         }
-        crate::bus::Bus::global().publish_models_updated();
+        if changed {
+            crate::bus::Bus::global().publish_models_updated();
+        }
     }
 }
 
@@ -622,8 +624,9 @@ fn populate_anthropic_models_for_scope(scope: &str, slugs: Vec<String>) {
         scope,
         sorted.join(", ")
     ));
-    ANTHROPIC_MODEL_CATALOG_SERVICE.replace_scope_models(scope, normalized, SystemTime::now());
-    crate::bus::Bus::global().publish_models_updated();
+    if ANTHROPIC_MODEL_CATALOG_SERVICE.replace_scope_models(scope, normalized, SystemTime::now()) {
+        crate::bus::Bus::global().publish_models_updated();
+    }
 }
 
 #[cfg(test)]

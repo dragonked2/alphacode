@@ -49,9 +49,9 @@ pub fn is_openai_encrypted_content_too_large_error(error: &str) -> bool {
 
 pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
-        .iter()
+        .iter().filter(|t| crate::alphacode_provider_core::tool_description::tool_schema_fits(&t.input_schema))
         .map(|t| {
-            let compatible_schema = openai_compatible_schema(&t.input_schema);
+            let compatible_schema = openai_compatible_schema(&crate::alphacode_provider_core::tool_description::normalize_tool_schema(&t.input_schema));
             let supports_strict = schema_supports_strict(&compatible_schema);
             let parameters = if supports_strict {
                 strict_normalize_schema(&compatible_schema)

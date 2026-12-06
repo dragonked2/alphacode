@@ -23,6 +23,8 @@ pub(crate) fn initial_title(args: &Args) -> String {
         Some(Command::Login { .. }) => "alphacode login".to_string(),
         Some(Command::Account { .. }) => "alphacode account".to_string(),
         Some(Command::Repl) => "alphacode repl".to_string(),
+        Some(Command::Quickstart) => "alphacode quickstart".to_string(),
+        Some(Command::ReportBug { .. }) => "alphacode report-bug".to_string(),
         Some(Command::Update) => "alphacode update".to_string(),
         Some(Command::Doctor { .. }) => "alphacode doctor".to_string(),
         Some(Command::Telemetry(_)) => "alphacode telemetry".to_string(),

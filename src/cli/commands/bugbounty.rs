@@ -35,7 +35,19 @@ pub async fn run(args: &crate::cli::args::BugBountyCommand) -> anyhow::Result<()
             json,
             dry_run,
             resume_run,
-        } => orchestrate(target, output, *silent, *json, *dry_run, *resume_run).await,
+            confirm_scope,
+        } => {
+            orchestrate(
+                target,
+                output,
+                *silent,
+                *json,
+                *dry_run,
+                *resume_run,
+                *confirm_scope,
+            )
+            .await
+        }
         crate::cli::args::BugBountyCommand::List { json } => list(*json),
         crate::cli::args::BugBountyCommand::Doctor { tools, json } => {
             doctor(tools, *json).await;
@@ -204,6 +216,7 @@ async fn orchestrate(
     json: bool,
     dry_run: bool,
     resume: bool,
+    confirm_scope: bool,
 ) -> anyhow::Result<()> {
     use crate::alphacode_app_core::bugbounty_executor;
     use crate::alphacode_app_core::bugbounty_orchestrator::BugBountyOrchestrator;
@@ -256,7 +269,13 @@ async fn orchestrate(
     // before the error propagates to the top-level printer, so a
     // failed run says *what kind* of failure it was, not just the
     // message.
-    let outcomes = match bugbounty_executor::run_workflow(&orchestrator, &output_dir, resume).await
+    let outcomes = match bugbounty_executor::run_workflow_with_confirmation(
+        &orchestrator,
+        &output_dir,
+        resume,
+        confirm_scope,
+    )
+    .await
     {
         Ok(outcomes) => outcomes,
         Err(err) => {

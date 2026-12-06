@@ -588,6 +588,7 @@ impl Request {
             Request::Reload { id, .. } => *id,
             Request::ResumeSession { id, .. } => *id,
             Request::ResumeAllSessions { id } => *id,
+            Request::ContinueSession { id, .. } => *id,
             Request::NotifySession { id, .. } => *id,
             Request::DesktopCommand { id, .. } => *id,
             Request::Transcript { id, .. } => *id,

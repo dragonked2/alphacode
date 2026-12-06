@@ -13,6 +13,7 @@ mod interrupts;
 mod messages;
 mod pacing;
 mod parallel_tools;
+pub(crate) use parallel_tools::parallel_read_only_cap;
 mod playbook_match;
 pub(crate) mod prompting;
 mod provider;

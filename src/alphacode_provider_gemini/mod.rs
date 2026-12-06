@@ -437,12 +437,24 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Option<Vec<GeminiTool>> {
     Some(vec![GeminiTool {
         function_declarations: tools
             .iter()
+            .filter(|tool| {
+                crate::alphacode_provider_core::tool_description::tool_schema_fits(
+                    &tool.input_schema,
+                )
+            })
             .map(|tool| GeminiFunctionDeclaration {
                 name: tool.name.clone(),
                 // Prompt-visible. Approximate token cost for this field:
                 // tool.description_token_estimate().
-                description: tool.description.clone(),
-                parameters: gemini_compatible_schema(&tool.input_schema),
+                description:
+                    crate::alphacode_provider_core::tool_description::sanitize_tool_description(
+                        &tool.description,
+                    ),
+                parameters: gemini_compatible_schema(
+                    &crate::alphacode_provider_core::tool_description::normalize_tool_schema(
+                        &tool.input_schema,
+                    ),
+                ),
             })
             .collect(),
     }])

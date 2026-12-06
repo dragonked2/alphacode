@@ -302,6 +302,13 @@ pub(crate) async fn run_main(mut args: Args) -> Result<()> {
             let mut agent = agent::Agent::new(provider, registry);
             agent.repl().await?;
         }
+        Some(Command::Quickstart) => {
+            println!("{}", crate::alphacode_setup_hints::quickstart::guide());
+        }
+        Some(Command::ReportBug { output }) => {
+            let path = crate::alphacode_logging::bug_report::write_bundle(&output)?;
+            println!("Redacted bug report: {}", path.display());
+        }
         Some(Command::Update) => {
             hot_exec::run_update()?;
         }

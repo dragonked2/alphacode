@@ -263,13 +263,18 @@ impl App {
             self.begin_kv_cache_request(&request_messages, &tools, &static_part, &dynamic_part);
 
             // Make API call non-blocking - poll it in select! so we can handle input while waiting
-            let mut api_future = std::pin::pin!(provider.complete_split(
-                &request_messages,
-                &tools,
-                &static_part,
-                &dynamic_part,
-                session_id_clone.as_deref()
-            ));
+            let dispatch_session = self.session.id.clone();
+            let mut api_future = std::pin::pin!(
+                crate::alphacode_provider_core::request_dedup::complete_in_turn(
+                    provider.as_ref(),
+                    &dispatch_session,
+                    &request_messages,
+                    &tools,
+                    &static_part,
+                    &dynamic_part,
+                    session_id_clone.as_deref()
+                )
+            );
 
             let stream = loop {
                 tokio::select! {

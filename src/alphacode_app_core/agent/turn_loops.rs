@@ -299,16 +299,16 @@ impl Agent {
             let send_messages = stamped.as_deref().unwrap_or(messages_with_memory);
             let prompt_has_recent_tool_result = Self::messages_end_with_tool_result(send_messages);
             self.last_status_detail = None;
-            let stream = match self
-                .provider
-                .complete_split(
-                    send_messages,
-                    tools,
-                    &split_prompt.static_part,
-                    &request_dynamic_prompt,
-                    self.provider_session_id.as_deref(),
-                )
-                .await
+            let stream = match crate::alphacode_provider_core::request_dedup::complete_in_turn(
+                self.provider.as_ref(),
+                &self.session.id,
+                send_messages,
+                tools,
+                &split_prompt.static_part,
+                &request_dynamic_prompt,
+                self.provider_session_id.as_deref(),
+            )
+            .await
             {
                 Ok(stream) => stream,
                 Err(e) => {
@@ -816,7 +816,7 @@ impl Agent {
                     match run {
                         super::parallel_tools::Run::Parallel(pending) => {
                             let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(
-                                super::parallel_tools::PARALLEL_READ_ONLY_CAP,
+                                super::parallel_tools::parallel_read_only_cap(),
                             ));
                             let registry = self.registry.clone();
                             let session_id = self.session.id.clone();

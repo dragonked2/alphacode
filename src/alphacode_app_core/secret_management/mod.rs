@@ -80,7 +80,7 @@ pub use detection::{
 pub use handles::{HandleMetadata, HandlePermissions, SecretHandle, SecretHandleRegistry};
 pub use redaction::{
     RedactionContext, RedactionEngine, RedactionResult, RedactionScope, global_redaction_engine,
-    redact_for_logs,
+    redact_for_export, redact_for_logs,
 };
 pub use storage::{SecretEntry, SecretStore, StorageConfig, ZeroizingString};
 
@@ -506,3 +506,5 @@ mod tests {
         assert!(!result.redacted.contains("ghp_"));
     }
 }
+
+pub mod export;

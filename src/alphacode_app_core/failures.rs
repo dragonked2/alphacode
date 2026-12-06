@@ -93,11 +93,54 @@ pub enum Confidence {
     Low,
 }
 
+/// Whether a failure is likely to succeed on retry without changing approach.
+/// This distinction prevents "the tool failed" from being reported as
+/// "the target is secure" (a measurement failure is not a negative finding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryClass {
+    /// Likely to succeed if retried (transient network, rate limit, OOM, timeout).
+    Transient,
+    /// Will not succeed without a different approach (missing path, bad argument, permission).
+    Permanent,
+    /// Unclear — may need diagnosis or is a measurement failure (not a negative finding).
+    Unknown,
+}
+
+impl RecoveryClass {
+    /// Map a FailureKind to its default RecoveryClass.
+    /// Used when the exact error text is not available.
+    pub fn from_kind(kind: FailureKind) -> Self {
+        match kind {
+            FailureKind::Timeout
+            | FailureKind::NetworkError
+            | FailureKind::RateLimited
+            | FailureKind::OutOfMemory
+            | FailureKind::ResourceExhausted
+            | FailureKind::CircuitBreaker => RecoveryClass::Transient,
+            FailureKind::MissingPath
+            | FailureKind::PermissionDenied
+            | FailureKind::SyntaxError
+            | FailureKind::InvalidArgument
+            | FailureKind::NotImplemented
+            | FailureKind::AuthExpired
+            | FailureKind::ConfigError
+            | FailureKind::AlreadyExists => RecoveryClass::Permanent,
+            FailureKind::Cancelled
+            | FailureKind::OutOfDisk
+            | FailureKind::DependencyMissing
+            | FailureKind::DataCorruption
+            | FailureKind::RaceCondition
+            | FailureKind::Unknown => RecoveryClass::Unknown,
+        }
+    }
+}
+
 /// One classified error and the hint we'll surface.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailureAnalysis {
     pub kind: FailureKind,
     pub confidence: Confidence,
+    pub recovery_class: RecoveryClass,
     pub hint: String,
     pub recovery_strategy: String,
     /// Truncated original error so the model can read it without bloating
@@ -180,6 +223,7 @@ pub fn analyze(error_text: &str) -> Option<FailureAnalysis> {
 
     let hint = build_hint(kind, count, text);
     let recovery_strategy = suggest_recovery_strategy(kind, count, text);
+    let recovery_class = RecoveryClass::from_kind(kind);
     let excerpt = truncate(text, 240);
 
     // If the hint is empty (e.g. low-confidence Unknown), still emit the
@@ -191,6 +235,7 @@ pub fn analyze(error_text: &str) -> Option<FailureAnalysis> {
     Some(FailureAnalysis {
         kind,
         confidence,
+        recovery_class,
         hint,
         recovery_strategy,
         excerpt,

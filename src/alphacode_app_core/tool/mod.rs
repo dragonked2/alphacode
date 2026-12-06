@@ -2093,8 +2093,39 @@ impl Registry {
                 Ok(output) => (output.output.as_str(), false),
                 Err(_) => ("tool execution failed; inspect session transcript", true),
             };
-            crate::engagement_runtime::observe(&ctx.session_id, &ctx.tool_call_id, resolved_name, &input, transcript, failed, latency_ms)
-                .map_err(|error| anyhow::anyhow!("Tool finished but engagement journaling failed: {error}. Effects may already have occurred; reconcile the receipt before replay."))?;
+            // Journaling is best-effort bookkeeping *about* the call, not part of
+            // the call. The tool has already executed and its effects (and its
+            // output the model needs to reason about) are real by this point.
+            // Previously a transient journal write failure -- e.g. a full disk
+            // (`os error 112`) during a burst of parallel reads -- was propagated
+            // with `?`, so the entire successful tool invocation was replaced by
+            // an error and the model lost the result it had already produced.
+            // Record the gap and continue instead: a missing ledger row is
+            // recoverable (reconcile later); a discarded result is not.
+            if let Err(error) = crate::engagement_runtime::observe(
+                &ctx.session_id,
+                &ctx.tool_call_id,
+                resolved_name,
+                &input,
+                transcript,
+                failed,
+                latency_ms,
+            ) {
+                crate::logging::event_warn(
+                    "ENGAGEMENT_JOURNAL",
+                    vec![
+                        ("tool".to_string(), resolved_name.to_string()),
+                        ("session".to_string(), ctx.session_id.clone()),
+                        ("tool_call_id".to_string(), ctx.tool_call_id.clone()),
+                        ("error".to_string(), error.to_string()),
+                        (
+                            "note".to_string(),
+                            "tool result preserved; journal row missing, reconcile before replay"
+                                .to_string(),
+                        ),
+                    ],
+                );
+            }
         }
         match &result {
             Ok(_) => repeat_guard::record_success(&ctx.session_id, resolved_name, &input),

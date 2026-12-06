@@ -310,6 +310,8 @@ pub struct ParamRule {
 /// A parameter constraint checked before execution.
 #[derive(Clone, Copy, Debug)]
 pub enum ParamConstraint {
+    /// A target/path must contain non-whitespace text.
+    NonEmptyText,
     /// Integer value must fall inside this inclusive range.
     IntRange { min: i64, max: i64 },
     /// Parameter exists only in tools at or above this version.
@@ -337,7 +339,35 @@ pub struct ToolCapability {
     pub param_rules: &'static [ParamRule],
 }
 
-const NO_RULES: &[ParamRule] = &[];
+macro_rules! numeric_rules {
+    ($name:ident, $param:literal, $max:literal) => {
+        const $name: &[ParamRule] = &[ParamRule {
+            param: $param,
+            constraint: ParamConstraint::IntRange { min: 1, max: $max },
+            note: "must be a positive bounded value supported by the local tool wrapper",
+        }];
+    };
+}
+numeric_rules!(SUBFINDER_RULES, "threads", 1000);
+numeric_rules!(NUCLEI_RULES, "threads", 1000);
+numeric_rules!(DNSX_RULES, "threads", 1000);
+numeric_rules!(AMASS_RULES, "timeout", 3600);
+numeric_rules!(GAU_RULES, "threads", 1000);
+numeric_rules!(FEROX_RULES, "threads", 1000);
+numeric_rules!(DALFOX_RULES, "concurrency", 1000);
+numeric_rules!(NIKTO_RULES, "timeout", 3600);
+numeric_rules!(SQLMAP_RULES, "threads", 10);
+numeric_rules!(WAYBACK_RULES, "limit", 1000000);
+numeric_rules!(HTTPROBE_RULES, "concurrency", 1000);
+numeric_rules!(GOSPIDER_RULES, "depth", 10);
+numeric_rules!(CORSY_RULES, "threads", 1000);
+numeric_rules!(CRLFUZZ_RULES, "threads", 1000);
+numeric_rules!(GOBUSTER_RULES, "threads", 1000);
+const ASSETFINDER_RULES: &[ParamRule] = &[ParamRule {
+    param: "domain",
+    constraint: ParamConstraint::NonEmptyText,
+    note: "domain must not be empty",
+}];
 const HTTPX_RULES: &[ParamRule] = &[
     ParamRule {
         param: "threads",
@@ -398,7 +428,7 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
             version_args: &["-version"],
             version_marker: Some("Current Version"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: SUBFINDER_RULES,
         },
         "httpx" => ToolCapability {
             binary,
@@ -416,7 +446,7 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
             version_args: &["-version"],
             version_marker: Some("Nuclei Engine"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: NUCLEI_RULES,
         },
         "katana" => ToolCapability {
             binary,
@@ -430,49 +460,49 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
             version_args: &["-version"],
             version_marker: Some("Current Version"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: DNSX_RULES,
         },
         "amass" => ToolCapability {
             binary,
             version_args: &["-version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: AMASS_RULES,
         },
         "gau" => ToolCapability {
             binary,
             version_args: &["--version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: GAU_RULES,
         },
         "feroxbuster" => ToolCapability {
             binary,
             version_args: &["--version"],
             version_marker: Some("feroxbuster"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: FEROX_RULES,
         },
         "dalfox" => ToolCapability {
             binary,
             version_args: &["version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: DALFOX_RULES,
         },
         "nikto" => ToolCapability {
             binary,
             version_args: &["-Version"],
             version_marker: Some("Nikto"),
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: NIKTO_RULES,
         },
         "sqlmap" => ToolCapability {
             binary,
             version_args: &["--version"],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: SQLMAP_RULES,
         },
         "ffuf" => ToolCapability {
             binary,
@@ -483,13 +513,54 @@ pub fn capability(binary: &str) -> Option<ToolCapability> {
         },
         // Tools with no reliable version invocation: presence is probed,
         // the version is honestly reported as unknown.
-        "assetfinder" | "waybackurls" | "httprobe" | "gospider" | "corsy" | "crlfuzz"
-        | "gobuster" => ToolCapability {
+        "assetfinder" => ToolCapability {
             binary,
             version_args: &[],
             version_marker: None,
             min_version: None,
-            param_rules: NO_RULES,
+            param_rules: ASSETFINDER_RULES,
+        },
+        "waybackurls" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: WAYBACK_RULES,
+        },
+        "httprobe" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: HTTPROBE_RULES,
+        },
+        "gospider" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: GOSPIDER_RULES,
+        },
+        "corsy" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: CORSY_RULES,
+        },
+        "crlfuzz" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: CRLFUZZ_RULES,
+        },
+        "gobuster" => ToolCapability {
+            binary,
+            version_args: &[],
+            version_marker: None,
+            min_version: None,
+            param_rules: GOBUSTER_RULES,
         },
         _ => return None,
     };
@@ -714,6 +785,17 @@ pub fn validate_invocation(
             continue;
         };
         match rule.constraint {
+            ParamConstraint::NonEmptyText => {
+                if value.as_str().is_none_or(|text| text.trim().is_empty()) {
+                    failures.push(ClassifiedFailure::new(
+                        ExecutionErrorCode::InvalidArgument,
+                        format!(
+                            "parameter '{}' for {} must contain text",
+                            rule.param, cap.binary
+                        ),
+                    ));
+                }
+            }
             ParamConstraint::IntRange { min, max } => {
                 let ok = value
                     .as_i64()
@@ -1191,6 +1273,50 @@ mod tests {
             assert!(
                 capability(tool).is_some(),
                 "missing capability entry for {tool}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod complete_registry_tests {
+    use super::*;
+    #[test]
+    fn all_nineteen_tools_reject_invalid_parameters_before_execution() {
+        let tools = [
+            "subfinder",
+            "httpx",
+            "nuclei",
+            "katana",
+            "dnsx",
+            "amass",
+            "gau",
+            "feroxbuster",
+            "dalfox",
+            "nikto",
+            "sqlmap",
+            "ffuf",
+            "assetfinder",
+            "waybackurls",
+            "httprobe",
+            "gospider",
+            "corsy",
+            "crlfuzz",
+            "gobuster",
+        ];
+        for tool in tools {
+            let cap = capability(tool).unwrap();
+            assert!(!cap.param_rules.is_empty(), "{tool}");
+            let rule = &cap.param_rules[0];
+            let mut input = serde_json::json!({});
+            input[rule.param] = if matches!(rule.constraint, ParamConstraint::NonEmptyText) {
+                serde_json::json!(" ")
+            } else {
+                serde_json::json!(-1)
+            };
+            assert!(
+                !validate_invocation(&cap, Some(ToolVersion::new(999, 0, 0)), &input).is_empty(),
+                "{tool}"
             );
         }
     }

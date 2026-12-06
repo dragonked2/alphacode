@@ -1046,6 +1046,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeatureConfig {
+    /// Generate session titles with inference instead of local derivation (opt-in).
+    pub inference_session_titles: bool,
     /// Enable memory retrieval/extraction features (default: true)
     pub memory: bool,
     /// Enable swarm coordination features (default: true)
@@ -1079,6 +1081,7 @@ pub struct FeatureConfig {
 impl Default for FeatureConfig {
     fn default() -> Self {
         Self {
+            inference_session_titles: false,
             memory: true,
             swarm: true,
             mermaid: true,

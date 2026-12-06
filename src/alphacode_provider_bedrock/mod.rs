@@ -634,12 +634,25 @@ impl BedrockProvider {
         }
         let bedrock_tools = tools
             .iter()
+            .filter(|tool| {
+                crate::alphacode_provider_core::tool_description::tool_schema_fits(
+                    &tool.input_schema,
+                )
+            })
             .filter_map(|tool| {
-                let input_schema = Self::bedrock_input_schema(&tool.input_schema);
+                let input_schema = Self::bedrock_input_schema(
+                    &crate::alphacode_provider_core::tool_description::normalize_tool_schema(
+                        &tool.input_schema,
+                    ),
+                );
                 let schema = ToolInputSchema::Json(Self::json_to_document(&input_schema));
                 ToolSpecification::builder()
                     .name(&tool.name)
-                    .description(tool.description.clone())
+                    .description(
+                        crate::alphacode_provider_core::tool_description::sanitize_tool_description(
+                            &tool.description,
+                        ),
+                    )
                     .input_schema(schema)
                     .build()
                     .ok()

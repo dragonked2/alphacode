@@ -497,3 +497,24 @@ fn overflow_indicator_uses_cell_width_and_never_overwrites_transcript_text() {
         }
     }
 }
+
+#[test]
+fn arabic_transcript_and_input_have_golden_visual_cells() {
+    use crate::alphacode_render_core::{ArabicShapingMode, with_arabic_shaping_mode};
+    let _guard = viewport_snapshot_test_lock();
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        clear_flicker_frame_history_for_tests();
+        let logical = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+        let mut state = working_state(vec![DisplayMessage::assistant(logical.to_string())], None);
+        state.input = logical.to_string();
+        state.cursor_pos = state.input.len();
+        let (rows, _) = draw_frame(&state, 120, 40);
+        let rendered = rows.join("\n");
+        let golden = "\u{fe8e}\u{fe92}\u{fea3}\u{feae}\u{fee3}";
+        assert!(
+            rendered.matches(golden).count() >= 2,
+            "transcript and input must both shape: {rendered}"
+        );
+        assert_eq!(state.input, logical);
+    });
+}

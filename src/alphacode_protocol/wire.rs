@@ -251,6 +251,9 @@ pub enum Request {
     #[serde(rename = "resume_all_sessions")]
     ResumeAllSessions { id: u64 },
 
+    /// Explicitly continue one saved session; older servers reject this safely.
+    ContinueSession { id: u64, session_id: String },
+
     /// Deliver a scheduled task to a currently live session.
     #[serde(rename = "notify_session")]
     NotifySession {

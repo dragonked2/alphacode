@@ -26,6 +26,7 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 pub mod keymap;
+pub mod quickstart;
 
 mod cli_launch_hints;
 

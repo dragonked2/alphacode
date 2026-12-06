@@ -22,7 +22,16 @@ use crate::alphacode_tool_core::ToolExecutionClass;
 /// single batch. Bounded fan-out reduces latency on read-heavy turns while
 /// preserving result order. The `batch` tool uses the same cap
 /// (`MAX_CONCURRENT_READ_ONLY` in `tool/batch.rs`).
-pub const PARALLEL_READ_ONLY_CAP: usize = 10;
+pub const PARALLEL_READ_ONLY_CAP: usize = 32;
+
+pub(crate) fn parallel_read_only_cap() -> usize {
+    let configured = crate::config::config().tools.parallel_read_only_limit;
+    if configured == 0 {
+        PARALLEL_READ_ONLY_CAP
+    } else {
+        configured.clamp(1, 128)
+    }
+}
 
 /// A tool task belongs to its awaiting turn until ownership is explicitly
 /// transferred to the background runner. Dropping a plain JoinHandle would
@@ -113,6 +122,23 @@ impl ExecutionPlan {
             classes.len(),
             "ExecutionPlan::build requires parallel slices"
         );
+        if classes
+            .iter()
+            .any(|class| *class != ToolExecutionClass::ReadOnly)
+        {
+            return ExecutionPlan {
+                runs: vec![Run::Serial(
+                    calls
+                        .iter()
+                        .enumerate()
+                        .map(|(index, call)| PendingToolCall {
+                            index,
+                            call: call.clone(),
+                        })
+                        .collect(),
+                )],
+            };
+        }
         let mut runs: Vec<Run> = Vec::new();
         let mut i = 0;
         while i < calls.len() {
@@ -267,10 +293,8 @@ mod tests {
             ToolExecutionClass::ReadOnly,
         ];
         let plan = ExecutionPlan::build(&calls, &classes);
-        assert_eq!(plan.runs.len(), 3);
-        assert!(matches!(&plan.runs[0], Run::Parallel(v) if v.len() == 2));
-        assert!(matches!(&plan.runs[1], Run::Serial(v) if v.len() == 2));
-        assert!(matches!(&plan.runs[2], Run::Serial(v) if v.len() == 1));
+        assert_eq!(plan.runs.len(), 1);
+        assert!(matches!(&plan.runs[0], Run::Serial(v) if v.len() == 5));
     }
 
     #[test]

@@ -301,6 +301,15 @@ pub(crate) enum Command {
     /// Run in simple REPL mode (no TUI)
     Repl,
 
+    /// Print the guided first-prompt walkthrough (works without a terminal).
+    Quickstart,
+
+    /// Export platform/version and bounded redacted logs into a shareable file.
+    ReportBug {
+        #[arg(long, default_value = "alphacode-bug-report.json")]
+        output: std::path::PathBuf,
+    },
+
     /// Update alphacode to the latest version
     Update,
 
@@ -1166,6 +1175,9 @@ pub(crate) enum BugBountyCommand {
         /// Target domain or URL
         #[arg(value_name = "TARGET")]
         target: String,
+        /// Confirm the displayed target and scope for this run.
+        #[arg(long)]
+        confirm_scope: bool,
 
         /// Output directory for results
         #[arg(short, long, default_value = "bugbounty_output")]

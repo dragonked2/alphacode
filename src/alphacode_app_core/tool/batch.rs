@@ -9,8 +9,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-const MAX_PARALLEL: usize = 20;
-const MAX_CONCURRENT_READ_ONLY: usize = 10;
+const MAX_PARALLEL: usize = 128;
+#[cfg(test)]
+const MAX_CONCURRENT_READ_ONLY: usize = 32;
 
 pub(crate) fn generic_batch_schema() -> Value {
     json!({
@@ -302,12 +303,21 @@ impl Tool for BatchTool {
         let mut results: Vec<(usize, String, Result<ToolOutput>)> = Vec::with_capacity(num_tools);
         let mut read_group: Vec<(usize, String, Value)> = Vec::new();
 
+        let mut all_read_only = true;
+        for (_, name, input) in subcalls.iter() {
+            if self.registry.execution_class(name, input.clone()).await
+                != ToolExecutionClass::ReadOnly
+            {
+                all_read_only = false;
+                break;
+            }
+        }
         for (index, tool_name, parameters) in subcalls.iter() {
             let class = self
                 .registry
                 .execution_class(tool_name, parameters.clone())
                 .await;
-            if class == ToolExecutionClass::ReadOnly {
+            if all_read_only && class == ToolExecutionClass::ReadOnly {
                 read_group.push((*index, tool_name.clone(), parameters.clone()));
                 continue;
             }
@@ -337,8 +347,8 @@ impl Tool for BatchTool {
                     (i, name, result)
                 }
             });
-            let mut stream =
-                futures::stream::iter(futures).buffer_unordered(MAX_CONCURRENT_READ_ONLY);
+            let mut stream = futures::stream::iter(futures)
+                .buffer_unordered(crate::agent::parallel_read_only_cap());
             while let Some((i, name, result)) = stream.next().await {
                 results.push((i, name, result));
             }
@@ -384,7 +394,8 @@ impl Tool for BatchTool {
                 (i, name, result)
             }
         });
-        let mut stream = futures::stream::iter(futures).buffer_unordered(MAX_CONCURRENT_READ_ONLY);
+        let mut stream =
+            futures::stream::iter(futures).buffer_unordered(crate::agent::parallel_read_only_cap());
         while let Some((i, name, result)) = stream.next().await {
             results.push((i, name, result));
         }
@@ -611,10 +622,7 @@ mod tests {
 
         let read_max = state.read_max.load(Ordering::SeqCst);
         let write_max = state.write_max.load(Ordering::SeqCst);
-        assert!(
-            (2..=MAX_CONCURRENT_READ_ONLY).contains(&read_max),
-            "read cap/overlap: {read_max}"
-        );
+        assert_eq!(read_max, 1, "mixed batches must remain entirely serial");
         assert_eq!(write_max, 1, "mutations must remain serialized");
         assert_eq!(
             *state.write_order.lock().unwrap(),

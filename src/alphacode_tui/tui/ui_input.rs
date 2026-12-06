@@ -450,7 +450,7 @@ impl StatusSegment {
     fn new(priority: u8, text: impl Into<String>, color: Color) -> Self {
         Self {
             priority,
-            text: text.into(),
+            text: crate::alphacode_render_core::prepare_rtl_text(&text.into()).into_owned(),
             short: None,
             color,
             bold: false,
@@ -458,7 +458,8 @@ impl StatusSegment {
     }
 
     fn short(mut self, short: impl Into<String>) -> Self {
-        self.short = Some(short.into());
+        self.short =
+            Some(crate::alphacode_render_core::prepare_rtl_text(&short.into()).into_owned());
         self
     }
 

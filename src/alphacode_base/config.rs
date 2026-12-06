@@ -572,6 +572,8 @@ impl Default for AcpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ToolConfig {
+    /// Bounded concurrent read-only calls; zero selects the default (32).
+    pub parallel_read_only_limit: usize,
     /// Tool profile: "full" (default), "acp", "minimal"/"lite", or "none".
     pub profile: String,
     /// Explicit allow-list. When set, only these tools are exposed.

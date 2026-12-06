@@ -3,8 +3,74 @@ use crate::alphacode_message_types::ToolDefinition;
 use crate::alphacode_tool_types::ToolOutput;
 use anyhow::Result;
 use async_trait::async_trait;
+use dirs;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+/// Normalize a path string that may be in MSYS/POSIX form (`/c/Users/...`,
+/// `/C/Users/...`, `//c/Users/...`) to a Windows path (`C:\Users\...`).
+/// Also handles `~` and `~/` via `dirs::home_dir()`.
+/// Returns the original string if no normalization applies.
+pub fn normalize_host_path(input: &str) -> String {
+    let trimmed = input.trim();
+    // Handle ~ and ~/ at start
+    if trimmed == "~" {
+        return dirs::home_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        return dirs::home_dir()
+            .map(|p| p.join(rest).to_string_lossy().to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+    }
+
+    // Detect MSYS/POSIX absolute paths like /c/Users/... or //c/Users/...
+    // They start with / followed by a single letter then / or \
+    // Check first char is /
+    let mut chars = trimmed.chars();
+    if chars.next() != Some('/') {
+        return trimmed.to_string();
+    }
+
+    // Check second char - could be drive letter (single-slash) or / (double-slash)
+    let second = chars.next();
+    let third = chars.next();
+
+    // Case 1: single-slash form /c/Users/...
+    // second = drive letter, third = separator
+    if let (Some(drive_letter), Some(sep)) = (second, third)
+        && drive_letter.is_ascii_alphabetic()
+        && (sep == '/' || sep == '\\')
+    {
+        // Reconstruct: drive_letter + rest of chars
+        let rest: String = std::iter::once(drive_letter).chain(chars).collect();
+        let rest = rest.trim_start_matches(['/', '\\']);
+        let drive = drive_letter.to_ascii_uppercase();
+        return format!("{drive}:\\{rest}").replace('/', "\\");
+    }
+
+    // Case 2: double-slash form //c/Users/...
+    // second = '/', third = drive letter
+    if second == Some('/') {
+        let drive_letter = third;
+        let fourth = chars.next(); // the separator after drive letter
+        if let (Some(drive_letter), Some(sep)) = (drive_letter, fourth)
+            && drive_letter.is_ascii_alphabetic()
+            && (sep == '/' || sep == '\\')
+        {
+            let rest: String = std::iter::once(drive_letter).chain(chars).collect();
+            let rest = rest.trim_start_matches(['/', '\\']);
+            let drive = drive_letter.to_ascii_uppercase();
+            return format!("{drive}:\\{rest}").replace('/', "\\");
+        }
+    }
+
+    trimmed.to_string()
+}
 
 pub const TOOL_INTENT_DESCRIPTION: &str =
     "Optional short label shown in the UI: why this call is being made.";
@@ -105,6 +171,9 @@ impl ToolContext {
     }
 
     pub fn resolve_path(&self, path: &Path) -> PathBuf {
+        // Normalize MSYS/POSIX paths first
+        let path_str = normalize_host_path(&path.to_string_lossy());
+        let path = Path::new(&path_str);
         if path.is_absolute() {
             path.to_path_buf()
         } else if let Some(ref base) = self.working_dir {
@@ -117,6 +186,9 @@ impl ToolContext {
     /// Resolve host filesystem paths for read-only access. Destructive-target
     /// policy belongs to writes: it must not prevent listing a drive or home.
     pub fn resolve_path_for_read(&self, path: &Path) -> PathBuf {
+        // Normalize MSYS/POSIX paths first
+        let path_str = normalize_host_path(&path.to_string_lossy());
+        let path = Path::new(&path_str);
         let joined = self.resolve_path(path);
 
         // Resolve the deepest existing ancestor so a symlinked parent is
@@ -288,5 +360,66 @@ mod tests {
         let schema = serde_json::json!({"type": "string"});
         let out = ensure_intent_in_schema(schema.clone());
         assert_eq!(out, schema);
+    }
+
+    #[test]
+    fn normalize_host_path_msys_single_slash() {
+        // /c/Users/foo -> C:\Users\foo
+        let input = "/c/Users/foo/bar.txt";
+        let out = normalize_host_path(input);
+        assert!(out.contains("C:\\Users\\foo\\bar.txt") || out.contains("C:/Users/foo/bar.txt"));
+    }
+
+    #[test]
+    fn normalize_host_path_msys_double_slash() {
+        // //c/Users/foo -> C:\Users\foo
+        let input = "//c/Users/foo/bar.txt";
+        let out = normalize_host_path(input);
+        assert!(out.contains("C:\\Users\\foo\\bar.txt") || out.contains("C:/Users/foo/bar.txt"));
+    }
+
+    #[test]
+    fn normalize_host_path_msys_uppercase_drive() {
+        // /C/Users/foo -> C:\Users\foo
+        let input = "/C/Users/foo/bar.txt";
+        let out = normalize_host_path(input);
+        assert!(out.contains("C:\\Users\\foo\\bar.txt") || out.contains("C:/Users/foo/bar.txt"));
+    }
+
+    #[test]
+    fn normalize_host_path_tilde() {
+        let input = "~/Documents/file.txt";
+        let out = normalize_host_path(input);
+        // Should expand to home dir
+        if let Some(home) = dirs::home_dir() {
+            let expected = home
+                .join("Documents/file.txt")
+                .to_string_lossy()
+                .to_string();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn normalize_host_path_tilde_only() {
+        let input = "~";
+        let out = normalize_host_path(input);
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(out, home.to_string_lossy().to_string());
+        }
+    }
+
+    #[test]
+    fn normalize_host_path_windows_unchanged() {
+        let input = r"C:\Users\foo\bar.txt";
+        let out = normalize_host_path(input);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn normalize_host_path_relative_unchanged() {
+        let input = "src/lib.rs";
+        let out = normalize_host_path(input);
+        assert_eq!(out, input);
     }
 }

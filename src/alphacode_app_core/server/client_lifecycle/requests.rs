@@ -81,6 +81,7 @@ pub(super) async fn dispatch(
         | Request::Reload { .. }
         | Request::ResumeSession { .. }
         | Request::ResumeAllSessions { .. }
+        | Request::ContinueSession { .. }
         | Request::CycleModel { .. }
         | Request::RefreshModels { .. }
         | Request::SetPremiumMode { .. }

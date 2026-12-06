@@ -500,6 +500,14 @@ impl WorkflowRun {
     /// Evaluate a target against the effective policy and record its decision.
     pub fn record_decision(&self, target: &str) {
         let decision = crate::alphacode_security_core::decide(&self.policy, target);
+        if !matches!(
+            decision,
+            crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+        ) {
+            eprintln!(
+                "Scope warning: target {target:?} is outside the active hunt scope; it will not be tested."
+            );
+        }
         if let Ok(mut log) = self.decisions.lock() {
             let policy_name = self
                 .program
@@ -1746,10 +1754,66 @@ async fn execute_task(
 /// already recorded as completed) before executing what remains. Every phase
 /// boundary saves state, so a crash anywhere after phase one resumes at the
 /// matching phase without re-running earlier work.
+fn confirm_workflow_scope(
+    run: &WorkflowRun,
+    target: &str,
+    dir: &Path,
+    confirmed: bool,
+) -> Result<()> {
+    use std::io::IsTerminal;
+    let proposal = serde_json::json!({"target":target,"policy":run.policy});
+    let receipt = dir.join("scope-confirmation.json");
+    if receipt.exists() {
+        let prior: Value = serde_json::from_slice(&std::fs::read(&receipt)?)?;
+        if prior == proposal {
+            return Ok(());
+        }
+        atomic_write(
+            &dir.join("scope-proposal.json"),
+            &serde_json::to_vec_pretty(&proposal)?,
+        )?;
+        anyhow::ensure!(
+            confirmed,
+            "Scope changed; review scope-proposal.json and rerun with --confirm-scope before continuing."
+        );
+    }
+    atomic_write(
+        &dir.join("scope-proposal.json"),
+        &serde_json::to_vec_pretty(&proposal)?,
+    )?;
+    eprintln!("Active hunt scope: {}", serde_json::to_string(&proposal)?);
+    let approved = if confirmed {
+        true
+    } else if std::io::stdin().is_terminal() {
+        eprint!("Confirm this target and allowed hosts? [y/N] ");
+        use std::io::Write;
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+    } else {
+        false
+    };
+    anyhow::ensure!(
+        approved,
+        "Scope confirmation required before any target action. Review scope-proposal.json, then rerun with --confirm-scope."
+    );
+    atomic_write(&receipt, &serde_json::to_vec_pretty(&proposal)?)
+}
+
 pub async fn run_workflow(
     orchestrator: &BugBountyOrchestrator,
     dir: &Path,
     resume: bool,
+) -> Result<Vec<TaskOutcome>> {
+    run_workflow_with_confirmation(orchestrator, dir, resume, false).await
+}
+
+pub async fn run_workflow_with_confirmation(
+    orchestrator: &BugBountyOrchestrator,
+    dir: &Path,
+    resume: bool,
+    confirm_scope: bool,
 ) -> Result<Vec<TaskOutcome>> {
     std::fs::create_dir_all(dir).map_err(|e| {
         anyhow::Error::new(BountyError::state_persistence(
@@ -1772,6 +1836,8 @@ pub async fn run_workflow(
     // The reliability core loads before state: the program (if any)
     // determines the policy the snapshot fingerprint is checked against.
     let run = WorkflowRun::load(orchestrator, dir)?;
+    run.flush(dir)?;
+    confirm_workflow_scope(&run, &orchestrator.target, dir, confirm_scope)?;
     if resume {
         match load_state_with_policy(orchestrator, dir, &run.policy).await {
             Ok(true) => {}
@@ -2213,18 +2279,52 @@ async fn write_report(
         tested_targets.sort();
         tested_targets.dedup();
         let decisions = run.decisions_snapshot().unwrap_or_default();
+        let scope_warnings: Vec<_> = decisions
+            .records
+            .iter()
+            .filter(|record| record.decision != "allowed")
+            .collect();
+        if !scope_warnings.is_empty() {
+            md.push_str("\n## Scope warnings\n\n");
+            for record in scope_warnings {
+                md.push_str(&format!(
+                    "- Target {:?}: {}. Action blocked by active scope.\n",
+                    record.target, record.decision
+                ));
+            }
+        }
         let ledger = crate::alphacode_app_core::bugbounty_submission::SubmissionLedger::load(dir)
             .unwrap_or_default();
+        use sha2::{Digest, Sha256};
+        let session_id = format!(
+            "bounty:{:x}",
+            Sha256::digest(format!(
+                "{}:{}",
+                orchestrator.target,
+                std::fs::canonicalize(dir)?.display()
+            ))
+        );
+        let runtime = crate::engagement_runtime::read(&session_id)?;
+        let hunt_dir = crate::engagement_runtime::hunt_directory(&session_id)?;
+        let decisions_file = hunt_dir.join("decisions.json");
+        let assessments: Option<Vec<crate::engagement_runtime::FindingDecision>> =
+            if decisions_file.exists() {
+                Some(serde_json::from_slice(&std::fs::read(decisions_file)?)?)
+            } else {
+                None
+            };
+        let false_positives = assessments.as_ref().map(|records| records.iter().filter(|record| record.arbitration.final_verdict == crate::alphacode_security_core::arbitration::ArbitrationVerdict::Contradicted).count());
+        let duplicates = assessments.as_ref().map(|_| {
+            runtime
+                .as_ref()
+                .map_or(0, |state| state.dedup.merged_count())
+        });
         let inputs = MetricsInputs {
             tested_targets,
             candidates: summary.vulnerabilities_found,
-            validated: summary.verified_findings_found,
-            // False-positive and duplicate assessments are tracked by
-            // the validation/dedup engines in the engagement runtime,
-            // not by this workflow; leaving them untracked keeps the
-            // rates absent instead of fabricating a perfect 0.0.
-            false_positives: None,
-            duplicates: None,
+            validated: assessments.as_ref().map_or(summary.verified_findings_found, |records| records.iter().filter(|record| record.arbitration.final_verdict == crate::alphacode_security_core::arbitration::ArbitrationVerdict::Supported).count()),
+            false_positives,
+            duplicates,
             interrupted_attempts: coverage
                 .iter()
                 .filter(|attempt| attempt.in_flight_input_index.is_some())
@@ -2232,14 +2332,27 @@ async fn write_report(
             recovered_attempts: 0,
         };
         let metrics = compute_metrics(&inputs, &coverage, &decisions, &[], &ledger);
+        let mut metrics_json = metrics.to_json();
+        metrics_json["assessment_status"] = serde_json::json!(if assessments.as_ref().is_some_and(|records| records.iter().any(|record| record.arbitration.final_verdict == crate::alphacode_security_core::arbitration::ArbitrationVerdict::InsufficientEvidence)) {
+            "partially_assessed"
+        } else if assessments.is_some() && inputs.candidates > 0 {
+            "measured"
+        } else if inputs.candidates == 0 {
+            "not_applicable_no_findings"
+        } else {
+            "not_assessed"
+        });
+        metrics_json["false_positive_count"] = serde_json::json!(false_positives);
+        metrics_json["duplicate_count"] = serde_json::json!(duplicates);
+
         md.push_str("\n## Quality metrics\n\n");
         md.push_str(&format!(
             "```json\n{}\n```\n",
-            serde_json::to_string_pretty(&metrics.to_json())?
+            serde_json::to_string_pretty(&metrics_json)?
         ));
         atomic_write(
             &dir.join("metrics.json"),
-            &serde_json::to_vec_pretty(&metrics.to_json())?,
+            &serde_json::to_vec_pretty(&metrics_json)?,
         )?;
     }
 
@@ -2339,6 +2452,25 @@ mod tests {
         };
         let run = WorkflowRun::load(&orchestrator, dir)?;
         build_tool_inputs(&task, &orchestrator, dir, seeds, &run).await
+    }
+
+    #[test]
+    fn scope_confirmation_is_once_per_unchanged_policy_and_changed_scope_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let orch = BugBountyOrchestrator::new("owned.example");
+        let run = WorkflowRun::load(&orch, dir.path()).unwrap();
+        confirm_workflow_scope(&run, "owned.example", dir.path(), true).unwrap();
+        confirm_workflow_scope(&run, "owned.example", dir.path(), false).unwrap();
+        assert!(confirm_workflow_scope(&run, "different.example", dir.path(), false).is_err());
+        let proposal: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("scope-proposal.json")).unwrap())
+                .unwrap();
+        assert_eq!(proposal["target"], "different.example");
+        let receipt: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("scope-confirmation.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["target"], "owned.example");
     }
 
     #[tokio::test]

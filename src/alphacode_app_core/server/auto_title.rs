@@ -324,6 +324,40 @@ pub(crate) fn fallback_title_from_prompt(raw: &str) -> Option<String> {
     Some(format!("{slice}…"))
 }
 
+async fn derive_session_title(input: &AutoTitleInput, inference_enabled: bool) -> Option<String> {
+    let prompt = format!(
+        "User: {}\nAssistant: {}",
+        input.user_snippet, input.assistant_snippet
+    );
+    let raw_title = if !inference_enabled {
+        None
+    } else {
+        match tokio::time::timeout(
+            AUTO_TITLE_TIMEOUT,
+            input.provider.complete_simple(&prompt, TITLE_SYSTEM_PROMPT),
+        )
+        .await
+        {
+            Ok(Ok(text)) => Some(text),
+            Ok(Err(error)) => {
+                crate::logging::warn(&format!(
+                    "Background auto-title model failed for session, using fallback: {error:#}"
+                ));
+                None
+            }
+            Err(_) => {
+                crate::logging::warn("Background auto-title timed out for session, using fallback");
+                None
+            }
+        }
+    };
+
+    raw_title
+        .as_deref()
+        .and_then(clean_ai_chat_title)
+        .or_else(|| fallback_title_from_prompt(&input.user_snippet))
+}
+
 pub(crate) fn spawn_background_auto_title(
     agent_arc: Arc<Mutex<Agent>>,
     session_id: String,
@@ -336,36 +370,12 @@ pub(crate) fn spawn_background_auto_title(
             return;
         };
 
-        let prompt = format!(
-            "User: {}\nAssistant: {}",
-            input.user_snippet, input.assistant_snippet
-        );
-        let raw_title = match tokio::time::timeout(
-            AUTO_TITLE_TIMEOUT,
-            input.provider.complete_simple(&prompt, TITLE_SYSTEM_PROMPT),
+        let final_title = derive_session_title(
+            &input,
+            crate::config::config().features.inference_session_titles,
         )
-        .await
-        {
-            Ok(Ok(text)) => Some(text),
-            Ok(Err(error)) => {
-                crate::logging::warn(&format!(
-                    "Background auto-title model failed for session {session_id}, using fallback: {error:#}"
-                ));
-                None
-            }
-            Err(_) => {
-                crate::logging::warn(&format!(
-                    "Background auto-title timed out for session {session_id}, using fallback"
-                ));
-                None
-            }
-        };
-
-        let Some(final_title) = raw_title
-            .as_deref()
-            .and_then(clean_ai_chat_title)
-            .or_else(|| fallback_title_from_prompt(&input.user_snippet))
-        else {
+        .await;
+        let Some(final_title) = final_title else {
             return;
         };
 
@@ -479,5 +489,47 @@ mod tests {
             capped.chars().count()
         );
         assert!(capped.ends_with('…'));
+    }
+    struct TitleProvider(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl crate::provider::Provider for TitleProvider {
+        async fn complete(
+            &self,
+            _: &[crate::message::Message],
+            _: &[crate::message::ToolDefinition],
+            _: &str,
+            _: Option<&str>,
+        ) -> anyhow::Result<crate::provider::EventStream> {
+            unreachable!("title fixture uses complete_simple")
+        }
+        async fn complete_simple(&self, _: &str, _: &str) -> anyhow::Result<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("Generated fixture title".into())
+        }
+        fn name(&self) -> &str {
+            "title-fixture"
+        }
+        fn fork(&self) -> std::sync::Arc<dyn crate::provider::Provider> {
+            std::sync::Arc::new(Self(self.0.clone()))
+        }
+    }
+    #[tokio::test]
+    async fn local_title_makes_zero_inference_calls_and_opt_in_makes_one() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let input = AutoTitleInput {
+            provider: std::sync::Arc::new(TitleProvider(calls.clone())),
+            user_snippet: "Please fix the parser".into(),
+            assistant_snippet: "I will inspect it".into(),
+        };
+        assert_eq!(
+            derive_session_title(&input, false).await.as_deref(),
+            Some("fix the parser")
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            derive_session_title(&input, true).await.as_deref(),
+            Some("Generated fixture title")
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

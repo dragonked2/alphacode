@@ -78,6 +78,47 @@ Confirm the role policy and demonstrate unauthorized data or state at the API.
 
 ---
 
+## A CONTROL MUST REACH THE SAME DECISION POINT
+
+A passing control only exonerates the control it actually exercised. Before
+trusting any result, confirm the control traversed the *same* guard as the
+hypothesis: same route, same handler, same limiter, same middleware. If the
+control takes a different branch, it is not a control for this claim.
+
+Worked example (a real miss). To decide whether an app-level rate limiter was
+IP-scoped, an unauthenticated request returned `302` while an authenticated one
+returned `429`. The `302` was issued by an **earlier redirect layer**, before the
+limiter ran — so it proved nothing about the limiter's scope. A fresh account
+later showed the limit was not account-scoped either; only a request that reached
+the limiter's own decision point would have answered the question.
+
+```
+Claim "per-IP"     -> control: two IPs, SAME account, SAME route past the edge
+Claim "per-account"-> control: two accounts, SAME IP, SAME route past the edge
+A 302/redirect, a CDN cache hit, an origin short-circuit or a pre-auth reject is
+an outcome from a DIFFERENT component: record it INCONCLUSIVE, never PASS/FAIL.
+```
+
+## AUTHORIZATION SOURCE: SESSION VS SUPPLIED IDENTIFIER
+
+Before labeling a request IDOR/BOLA, determine what the server authorizes *from*.
+When an endpoint takes a subject identifier in the body/query (`userId`,
+`ownerId`, an owner field) *and* an authenticated session is present, those are two
+candidate sources — and only one is tested until you separate them.
+
+1. Send a **valid session + a different subject id**. If the response is an auth
+   error, a "not found for **your** id" message, or any rejection **before** the
+   body is read, the **session** is the source: the supplied id is ignored and
+   there is no id-based IDOR here. The server message often names the effective
+   identity (`... for userId = <session-user>`) — use it as the oracle.
+2. Only if (1) returns the *other* subject's data or effect is the body-trusted
+   path live; then confirm with owner/entitled and negative controls.
+
+A `401` or secondary error on the same route, delivered before body processing,
+refutes "the client-supplied identifier is trusted". Do not promote it to a lead.
+
+---
+
 ## PER-CLASS FALSIFICATION CATALOG
 
 Each row suggests a hypothesis and initial probe. A single anomalous response

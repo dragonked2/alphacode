@@ -267,6 +267,7 @@ pub(super) fn apply(
                 );
                 return true;
             }
+            app.last_stream_error = Some(message.clone());
             let failover_prompt = crate::provider::parse_failover_prompt_message(&message);
             app.current_message_id = None;
             let lower = message.to_ascii_lowercase();

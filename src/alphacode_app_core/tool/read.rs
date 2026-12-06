@@ -172,9 +172,10 @@ impl Tool for ReadTool {
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
-            "required": ["file_path"],
+            "anyOf": [{"type": "object", "required":["file_path"]},{"type": "object", "required":["paths"]}],
             "properties": {
                 "intent": super::intent_schema_property(),
+                "paths": {"type":"array", "items":{"type":"string"}, "minItems":1,"maxItems":8,"description":"Read up to eight paths in one bounded call; cannot combine with file_path."},
                 "file_path": {
                     "type": "string",
                     "description": "Path to a file or directory on the host filesystem."
@@ -204,6 +205,67 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
+        if let Some(paths) = input.get("paths") {
+            use futures::{StreamExt, stream};
+            let paths = paths
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("paths must be an array"))?;
+            anyhow::ensure!(
+                !paths.is_empty() && paths.len() <= 8,
+                "paths must contain 1–8 paths"
+            );
+            anyhow::ensure!(
+                input.get("file_path").is_none(),
+                "Use paths or file_path, not both"
+            );
+            let paths = paths
+                .iter()
+                .map(|path| {
+                    path.as_str()
+                        .filter(|path| !path.trim().is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| anyhow::anyhow!("Each path must be a nonempty string"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let cap = crate::agent::parallel_read_only_cap().min(8);
+            let results: Vec<_> = stream::iter(paths.into_iter().map(|path| {
+                let mut child = input.clone();
+                let child = if let Some(obj) = child.as_object_mut() {
+                    obj.remove("paths");
+                    obj.insert("file_path".to_string(), Value::String(path.clone()));
+                    Ok(child)
+                } else {
+                    Err(anyhow::anyhow!("paths requires object"))
+                };
+                let ctx = ctx.clone();
+                async move {
+                    let child = child?;
+                    let res = self.execute(child, ctx).await;
+                    Ok::<_, anyhow::Error>((path, res))
+                }
+            }))
+            .buffered(cap)
+            .collect()
+            .await;
+            let mut output = ToolOutput::new(String::new());
+            for result in results {
+                let (path, result) = result?;
+                output.output.push_str(&format!("\n--- {path} ---\n"));
+                match result {
+                    Ok(result) => {
+                        output.output.extend(
+                            result
+                                .output
+                                .chars()
+                                .take(128_000usize.saturating_sub(output.output.chars().count())),
+                        );
+                        output.images.extend(result.images);
+                    }
+                    Err(error) => output.output.push_str(&format!("Read failed: {error}\n")),
+                }
+            }
+            return Ok(output);
+        }
         // The path is recovered before the range is normalized, because a bare
         // string or a truncated payload made `from_value` fail with "missing
         // field `file_path`" for a call that named the file correctly — and

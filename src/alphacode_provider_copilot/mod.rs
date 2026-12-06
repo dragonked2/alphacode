@@ -226,6 +226,7 @@ pub fn build_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
 pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
+        .filter(|tool| crate::alphacode_provider_core::tool_description::tool_schema_fits(&tool.input_schema))
         .map(|t| {
             json!({
                 "type": "function",
@@ -233,8 +234,8 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                     "name": &t.name,
                     // Prompt-visible. Approximate token cost for this field:
                     // t.description_token_estimate().
-                    "description": &t.description,
-                    "parameters": &t.input_schema,
+                    "description": crate::alphacode_provider_core::tool_description::sanitize_tool_description(&t.description),
+                    "parameters": crate::alphacode_provider_core::tool_description::normalize_tool_schema(&t.input_schema),
                 }
             })
         })

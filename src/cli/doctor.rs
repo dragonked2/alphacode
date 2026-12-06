@@ -91,6 +91,13 @@ fn collect_checks() -> Vec<Check> {
             .unwrap_or_else(|_| "<unknown>".to_string()),
     ));
 
+    checks.push(Check::info("update command", "alphacode update"));
+    checks.push(Check::info(
+        "install command",
+        crate::alphacode_setup_hints::quickstart::install_command(std::env::consts::OS),
+    ));
+    checks.push(Check::info("update preservation", "User configuration is retained; source updates use fast-forward only and preserve local edits."));
+
     // ── Terminal ─────────────────────────────────────────────────────────
     // Width and styling are the two settings that produce the most confusing
     // "it looks broken" reports, and neither is visible from the TUI.

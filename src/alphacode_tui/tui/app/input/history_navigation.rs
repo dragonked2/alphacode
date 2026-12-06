@@ -138,7 +138,6 @@ pub(in crate::alphacode_tui::tui::app) fn handle_prompt_history_navigation(
                         app.clear_input_selection();
                         app.cursor_pos = app.input.len();
                         app.reset_tab_completion();
-                        app.sync_model_picker_preview_from_input();
                     })
                     .is_some();
             }
@@ -152,7 +151,6 @@ pub(in crate::alphacode_tui::tui::app) fn handle_prompt_history_navigation(
                 app.pasted_contents.clear();
                 app.cursor_pos = 0;
                 app.reset_tab_completion();
-                app.sync_model_picker_preview_from_input();
                 return true;
             }
             _ => None,
@@ -171,7 +169,6 @@ pub(in crate::alphacode_tui::tui::app) fn handle_prompt_history_navigation(
     app.clear_input_selection();
     app.cursor_pos = app.input.len();
     app.reset_tab_completion();
-    app.sync_model_picker_preview_from_input();
     true
 }
 

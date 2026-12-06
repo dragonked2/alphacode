@@ -663,6 +663,22 @@ pub(super) async fn dispatch(
         Request::ResumeAllSessions { id } => {
             super::super::super::client_actions::handle_resume_all_sessions(
                 id,
+                None,
+                ctx.sessions,
+                ctx.swarm_members,
+                ctx.swarms_by_id,
+                ctx.event_history,
+                ctx.event_counter,
+                ctx.swarm_event_tx,
+                ctx.client_event_tx,
+            )
+            .await;
+        }
+
+        Request::ContinueSession { id, session_id } => {
+            super::super::super::client_actions::handle_resume_all_sessions(
+                id,
+                Some(&session_id),
                 ctx.sessions,
                 ctx.swarm_members,
                 ctx.swarms_by_id,
