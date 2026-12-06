@@ -15,7 +15,6 @@ import {
   EyeOff,
   RefreshCw,
   Send,
-  Sparkles,
   Stethoscope,
   Brain,
   Trash2,
@@ -506,31 +505,24 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
         className="ac-dialog ac-settings-dialog w-full max-w-4xl max-h-[88dvh] overflow-hidden flex flex-col"
       >
         {/* Header */}
-        <div
-          className="flex items-center justify-between px-6 py-4 shrink-0 border-b"
-          style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}
-        >
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-[var(--ac-gold-soft)] border border-[var(--ac-border-glow)] flex items-center justify-center">
-              <Sparkles size={16} style={{ color: 'var(--ac-gold)' }} />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-base font-semibold text-[var(--ac-text)]">
-                {isAr ? 'الإعدادات' : 'Settings'}
-              </h2>
-              {configState.config_path && (
-                <p className="truncate font-mono text-xs text-[var(--ac-text-muted)]" title={configState.config_path}>
-                  {configState.config_path}
-                </p>
-              )}
-            </div>
+        <div className="ac-dialog-header flex items-center justify-between gap-4 shrink-0">
+          <div className="min-w-0">
+            <h2 className="text-base font-semibold text-[var(--ac-text)]">
+              {isAr ? 'الإعدادات' : 'Settings'}
+            </h2>
+            {configState.config_path && (
+              <p className="mt-0.5 truncate font-mono text-xs text-[var(--ac-text-dim)]" title={configState.config_path}>
+                {configState.config_path}
+              </p>
+            )}
           </div>
           <button
             onClick={onClose}
             aria-label={lang === 'ar' ? 'إغلاق' : 'Close'}
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
+            title={lang === 'ar' ? 'إغلاق (Esc)' : 'Close (Esc)'}
+            className="ac-mbtn ac-mbtn--icon"
           >
-            <X size={16} />
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
 
@@ -539,7 +531,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
           <nav
             aria-label={isAr ? 'أقسام الإعدادات' : 'Settings sections'}
             className="ac-settings-nav w-52 shrink-0 py-3 px-2 border-e overflow-y-auto"
-            style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-sidebar)' }}
+            style={{ borderColor: 'var(--ac-border-subtle)', background: 'var(--ac-bg-sidebar)' }}
           >
             {sections.map(s => {
               const active = section === s.id;
@@ -548,14 +540,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   key={s.id}
                   onClick={() => setSection(s.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={cn(
-                    'w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all text-start cursor-pointer',
-                    active
-                      ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)] shadow-sm'
-                      : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control)] border border-transparent',
-                  )}
+                  className="ac-snav w-full flex items-center gap-2.5 px-3 text-start cursor-pointer"
                 >
-                  <span style={{ color: active ? 'var(--ac-gold)' : 'inherit' }}>{s.icon}</span>
+                  <span className="ac-snav-icon">{s.icon}</span>
                   <span className="truncate">{isAr ? s.labelAr : s.labelEn}</span>
                 </button>
               );

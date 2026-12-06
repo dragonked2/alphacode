@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef, useId } from 'react';
 import {
   Search,
-  Command,
   MessageSquarePlus,
   Settings,
   Sun,
@@ -26,7 +25,6 @@ import {
   Zap,
   RotateCcw,
   Square,
-  Sparkles,
   CornerDownLeft,
   Calendar,
   GraduationCap,
@@ -58,6 +56,11 @@ export interface PaletteCommand {
   action: (args?: string) => void;
   shortcut?: string;
   requiresArg?: boolean;
+}
+
+/** Titles carry a trailing "(/slash)" for search; the row already shows the slash chip. */
+function commandTitle(name: string, slash?: string): string {
+  return slash ? name.replace(/\s*\(\/[^)]*\)\s*$/, '') : name;
 }
 
 interface CommandPaletteProps {
@@ -755,19 +758,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         aria-modal="true"
         aria-label={lang === 'ar' ? 'لوحة الأوامر' : 'Command palette'}
         tabIndex={-1}
-        className="ac-menu-panel w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-5rem)] md:max-h-[calc(100dvh-7rem)] overflow-hidden flex flex-col animate-scaleIn"
-        style={{
-          // Signature glow kept on top of the shared menu-panel shell.
-          boxShadow: '0 24px 64px rgba(0,0,0,0.6), 0 0 40px rgba(241, 200, 106, 0.08)',
-        }}
+        className="ac-menu-panel ac-palette w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-5rem)] md:max-h-[calc(100dvh-7rem)] overflow-hidden flex flex-col animate-scaleIn"
       >
-        <div
-          className="flex items-center gap-3 px-4 py-3.5"
-          style={{ borderBottom: '1px solid var(--ac-border)', background: 'var(--ac-bg-surface)' }}
-        >
-          <div className="flex items-center justify-center w-7 h-7 rounded-lg bg-[var(--ac-gold-soft)] border border-[var(--ac-border-glow)]">
-            <Command size={15} style={{ color: 'var(--ac-gold)' }} />
-          </div>
+        <div className="ac-palette-head flex items-center gap-3 px-4">
+          <Search size={16} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
           <input
             type="text"
             role="combobox"
@@ -781,36 +775,28 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             onKeyDown={handleKeyDown}
             placeholder={
               isAr
-                ? 'ابحث عن أمر أو لوحة (/doctor, /usage, /memory, /config, /agents)...'
-                : 'Type a command or panel (/doctor, /usage, /memory, /config, /agents, /copy)...'
+                ? 'ابحث عن أمر أو لوحة…'
+                : 'Search commands and panels…'
             }
-            className="min-w-0 flex-1 bg-transparent text-sm outline-none font-medium placeholder:text-[var(--ac-text-dim)]"
+            className="ac-palette-input min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-[var(--ac-text-dim)]"
             style={{ color: 'var(--ac-text)' }}
           />
           {query ? (
-            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => setQuery('')} className="text-xs px-2 py-0.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]">
+            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => setQuery('')} className="ac-mbtn">
               {isAr ? 'مسح' : 'Clear'}
             </button>
           ) : (
-            <Search size={16} style={{ color: 'var(--ac-text-dim)' }} />
+            <span className="ac-kbd select-none" aria-hidden="true">Esc</span>
           )}
         </div>
 
-        <div
-          className="flex items-center gap-1.5 px-4 py-2 overflow-x-auto text-xs shrink-0 select-none"
-          style={{ borderBottom: '1px solid var(--ac-border)', background: 'var(--ac-bg-sidebar)' }}
-        >
+        <div className="ac-palette-tabs flex items-center gap-1 px-3 overflow-x-auto text-xs shrink-0 select-none">
           {(['All', 'Slash Commands', 'Navigation', 'System', 'Tools'] as const).map(cat => (
             <button
               key={cat}
               aria-pressed={activeCategory === cat}
               onClick={() => setActiveCategory(cat)}
-              className={cn(
-                'px-2.5 py-1 rounded-lg font-medium transition-all text-xs shrink-0 cursor-pointer',
-                activeCategory === cat
-                  ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)] shadow-sm'
-                  : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5 border border-transparent',
-              )}
+              className="ac-palette-tab"
             >
               {cat === 'All'
                 ? isAr ? 'الكل' : 'All'
@@ -848,50 +834,24 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                     cmd.action(arg);
                   }}
                   onMouseEnter={() => setSelectedIdx(i)}
-                  className={cn(
-                    'w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-start transition-all cursor-pointer',
-                    isSelected
-                      ? 'bg-[var(--ac-gold-soft)] border border-[var(--ac-border-glow)] text-[var(--ac-text)]'
-                      : 'border border-transparent text-[var(--ac-text)] hover:bg-white/5',
-                  )}
+                  className="ac-palette-row w-full flex items-center gap-3 px-3 text-start cursor-pointer"
                 >
-                  <div
-                    className={cn(
-                      'w-7 h-7 rounded-lg flex items-center justify-center shrink-0 transition-colors',
-                      isSelected ? 'bg-white/10' : 'bg-black/20',
-                    )}
-                  >
+                  <div className="ac-palette-icon flex items-center justify-center shrink-0">
                     {cmd.icon}
                   </div>
 
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold text-sm truncate">{isAr ? cmd.nameAr : cmd.nameEn}</span>
-                      {cmd.slash && (
-                        <span className="font-mono text-xs px-1.5 py-0.2 rounded bg-black/30 border border-white/10 text-[var(--ac-gold)] font-medium">
-                          {cmd.slash}
-                        </span>
-                      )}
+                      <span className="font-medium text-sm truncate">{commandTitle(isAr ? cmd.nameAr : cmd.nameEn, cmd.slash)}</span>
+                      {cmd.slash && <span className="ac-palette-slash">{cmd.slash}</span>}
                     </div>
                     <p className="text-xs truncate text-[var(--ac-text-muted)] mt-0.5">{isAr ? cmd.descAr : cmd.descEn}</p>
                   </div>
 
                   {cmd.shortcut ? (
-                    <kbd
-                      className="text-xs px-2 py-0.5 rounded font-mono shrink-0 select-none"
-                      style={{
-                        background: 'var(--ac-bg-surface)',
-                        color: 'var(--ac-text-dim)',
-                        border: '1px solid var(--ac-border)',
-                      }}
-                    >
-                      {cmd.shortcut}
-                    </kbd>
+                    <kbd className="ac-kbd shrink-0 select-none">{cmd.shortcut}</kbd>
                   ) : isSelected ? (
-                    <div className="flex items-center gap-1 text-[11px] text-[var(--ac-gold)] font-mono shrink-0">
-                      <span>Enter</span>
-                      <CornerDownLeft size={12} />
-                    </div>
+                    <CornerDownLeft size={14} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />
                   ) : null}
                 </button>
               );
@@ -899,29 +859,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           )}
         </div>
 
-        <div
-          className="flex flex-wrap shrink-0 gap-2 items-center justify-between px-4 py-2.5 text-xs text-[var(--ac-text-muted)] select-none"
-          style={{ borderTop: '1px solid var(--ac-border)', background: 'var(--ac-bg-surface)' }}
-        >
-          <div className="flex items-center gap-3">
-            <span className="flex items-center gap-1 font-mono">
-              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[var(--ac-text)]">↑↓</kbd>
-              <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'تنقل' : 'Navigate'}</span>
-            </span>
-            <span className="flex items-center gap-1 font-mono">
-              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[var(--ac-text)]">↵</kbd>
-              <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'تنفيذ' : 'Run'}</span>
-            </span>
-            <span className="flex items-center gap-1 font-mono">
-              <kbd className="px-1.5 py-0.5 rounded bg-black/40 border border-white/10 text-[var(--ac-text)]">Esc</kbd>
-              <span className="text-[11px] text-[var(--ac-text-dim)]">{isAr ? 'إغلاق' : 'Close'}</span>
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 text-[11px] text-[var(--ac-text-muted)] font-mono">
-            <Sparkles size={12} className="text-[var(--ac-gold)]" />
-            <span>Alphacode</span>
-          </div>
+        <div className="ac-palette-foot flex shrink-0 items-center gap-4 px-4 select-none">
+          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↑↓</kbd>{isAr ? 'تنقل' : 'Navigate'}</span>
+          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">↵</kbd>{isAr ? 'تنفيذ' : 'Run'}</span>
+          <span className="flex items-center gap-1.5"><kbd className="ac-kbd">Esc</kbd>{isAr ? 'إغلاق' : 'Close'}</span>
         </div>
       </div>
     </div>

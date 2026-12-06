@@ -1043,3 +1043,127 @@ kbd {
   .ac-conv-time { opacity: 0; }
   .ac-conv-more, .ac-ws-actions { opacity: 1; }
 }
+
+/* ── Command palette ───────────────────────────────────────────────────
+   One flat surface: no glow, neutral selection, the slash command is a quiet
+   mono label. Gold is reserved for the keyboard focus ring. */
+.ac-palette-head { block-size: 3.25rem; border-block-end: 1px solid var(--ac-border-subtle); }
+.ac-palette-input { font-size: 0.9375rem; }
+.ac-palette input:focus-visible { outline: none; }
+.ac-palette-tabs { padding-block: 0.5rem; border-block-end: 1px solid var(--ac-border-subtle); }
+.ac-palette-tab {
+  block-size: 1.75rem; padding-inline: 0.625rem; border-radius: 0.5rem; border: 0;
+  background: transparent; color: var(--ac-text-muted); font-size: 0.75rem; font-weight: 500;
+  cursor: pointer; flex-shrink: 0; transition: background-color .12s, color .12s;
+}
+.ac-palette-tab:hover { color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 6%, transparent); }
+.ac-palette-tab[aria-pressed="true"] {
+  color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 10%, transparent);
+}
+.ac-palette-row {
+  min-block-size: 2.75rem; padding-block: 0.375rem; border: 0; border-radius: 0.625rem;
+  background: transparent; color: var(--ac-text);
+}
+.ac-palette-row[aria-selected="true"] { background: color-mix(in srgb, var(--ac-text) 9%, transparent); }
+.ac-palette-icon {
+  inline-size: 1.75rem; block-size: 1.75rem; border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--ac-text) 6%, transparent);
+}
+.ac-palette-row[aria-selected="true"] .ac-palette-icon { background: color-mix(in srgb, var(--ac-text) 10%, transparent); }
+.ac-palette-slash { direction: ltr; unicode-bidi: isolate; font-family: var(--ac-font-code); font-size: 0.75rem; color: var(--ac-text-dim); }
+.ac-palette-foot {
+  block-size: 2.25rem; border-block-start: 1px solid var(--ac-border-subtle);
+  font-size: 0.6875rem; color: var(--ac-text-dim);
+}
+
+/* ── Modal controls (shared by Tools, Settings, Models, Commands) ───── */
+.ac-mbtn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.375rem;
+  block-size: 2rem; padding-inline: 0.625rem; border: 0; border-radius: 0.5rem;
+  background: transparent; color: var(--ac-text-muted); font-size: 0.75rem; font-weight: 500;
+  cursor: pointer; transition: background-color .12s, color .12s;
+}
+.ac-mbtn:hover { color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 8%, transparent); }
+.ac-mbtn:focus-visible { border-radius: 0.5rem; }
+.ac-mbtn--icon { inline-size: 2rem; padding-inline: 0; }
+.ac-mbtn:disabled { opacity: .45; cursor: not-allowed; }
+
+.ac-msearch {
+  border: 1px solid var(--ac-border); border-radius: 0.625rem; background: var(--ac-bg-surface);
+  transition: border-color .12s, box-shadow .12s;
+}
+.ac-msearch:focus-within { border-color: var(--ac-border-glow); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-gold) 18%, transparent); }
+.ac-msearch input:focus-visible { outline: none; }
+
+.ac-chip {
+  display: inline-flex; align-items: center; gap: 0.375rem; block-size: 1.875rem; padding-inline: 0.625rem;
+  border: 0; border-radius: 0.5rem; background: transparent; color: var(--ac-text-muted);
+  font-size: 0.75rem; font-weight: 500; cursor: pointer; flex-shrink: 0;
+  transition: background-color .12s, color .12s;
+}
+.ac-chip:hover { color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 7%, transparent); }
+.ac-chip[aria-pressed="true"] { color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 12%, transparent); }
+.ac-chip svg { opacity: .8; }
+.ac-chip-count { font-size: 0.6875rem; color: var(--ac-text-dim); font-variant-numeric: tabular-nums; }
+.ac-tools-dialog .ac-chip-row { flex: 1 1 100%; }
+
+/* Neutral card used for skills / MCP servers in the catalogue */
+.ac-mcard {
+  border: 1px solid var(--ac-border-subtle); border-radius: 0.75rem; background: var(--ac-bg-surface);
+  transition: border-color .12s, background-color .12s;
+}
+.ac-mcard:hover { border-color: var(--ac-border); background: color-mix(in srgb, var(--ac-text) 3%, var(--ac-bg-surface)); }
+
+.ac-tool-card-icon { border-radius: 0.5rem; background: color-mix(in srgb, var(--ac-text) 7%, transparent); }
+.ac-tool-card[aria-pressed="true"] { border-color: var(--ac-border-glow); background: color-mix(in srgb, var(--ac-text) 6%, var(--ac-bg-surface)); }
+
+.ac-mselect {
+  block-size: 2.5rem; padding-inline: 0.75rem; border: 1px solid var(--ac-border); border-radius: 0.625rem;
+  background: var(--ac-bg-surface); color: var(--ac-text); font-size: 0.75rem; cursor: pointer;
+}
+.ac-mselect:hover { border-color: var(--ac-border-glow); }
+.ac-tools-dialog .ac-risk-filter { order: 1; }
+.ac-tools-dialog .ac-chip-row { order: 2; }
+
+/* Settings navigation: neutral lift for the open section, gold only on its icon. */
+.ac-snav {
+  min-block-size: 2.25rem; border: 0; border-radius: 0.625rem; background: transparent;
+  color: var(--ac-text-muted); font-size: 0.8125rem; font-weight: 500;
+  transition: background-color .12s, color .12s;
+}
+.ac-snav:hover { color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 6%, transparent); }
+.ac-snav[aria-current="page"] { color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 10%, transparent); }
+.ac-snav-icon { display: inline-flex; color: var(--ac-text-dim); }
+.ac-snav[aria-current="page"] .ac-snav-icon { color: var(--ac-gold); }
+.ac-snav + .ac-snav { margin-block-start: .125rem; }
+
+/* Model picker + reasoning effort: quiet controls, neutral selection. */
+.ac-model-trigger {
+  block-size: 1.75rem; padding-inline: 0.625rem; border: 0; border-radius: 0.5rem;
+  background: transparent; color: var(--ac-text); font-size: 0.75rem; font-weight: 600;
+  transition: background-color .12s;
+}
+.ac-model-trigger:hover, .ac-model-trigger[aria-expanded="true"] { background: color-mix(in srgb, var(--ac-text) 8%, transparent); }
+.ac-model-trigger:focus-visible { border-radius: 0.5rem; }
+.ac-model-search { block-size: 2.5rem; border-block-end: 1px solid var(--ac-border-subtle); }
+.ac-model-search input:focus-visible { outline: none; }
+.ac-model-group {
+  padding: 0.5rem 0.625rem 0.25rem; font-size: 0.6875rem; font-weight: 600;
+  letter-spacing: .04em; text-transform: uppercase; color: var(--ac-text-dim);
+}
+.ac-model-option {
+  min-block-size: 2rem; padding-inline: 0.625rem; border: 0; border-radius: 0.5rem;
+  background: transparent; color: var(--ac-text-muted); font-size: 0.8125rem;
+}
+.ac-model-option:hover:not(:disabled), .ac-model-option:focus-visible { background: color-mix(in srgb, var(--ac-text) 7%, transparent); color: var(--ac-text); }
+.ac-model-option[aria-current="true"] { color: var(--ac-text); background: color-mix(in srgb, var(--ac-text) 10%, transparent); }
+.ac-model-option[aria-current="true"] svg { color: var(--ac-gold); }
+.ac-model-option:disabled { opacity: .5; cursor: not-allowed; }
+.ac-effort { padding: 2px; border-radius: 0.5rem; background: color-mix(in srgb, var(--ac-text) 6%, transparent); }
+.ac-effort-btn {
+  padding: 0.125rem 0.5rem; border: 0; border-radius: 0.375rem; background: transparent;
+  color: var(--ac-text-dim); font-size: 0.75rem; font-weight: 500; transition: background-color .12s, color .12s;
+}
+.ac-effort-btn:hover:not(:disabled) { color: var(--ac-text); }
+.ac-effort-btn[aria-pressed="true"] { color: var(--ac-text); background: var(--ac-bg-elevated); box-shadow: var(--ac-shadow-sm); }
+.ac-effort-btn:disabled { opacity: .5; cursor: not-allowed; }

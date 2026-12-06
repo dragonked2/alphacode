@@ -11,7 +11,6 @@ import {
   ShieldAlert,
   AlertTriangle,
   Sparkles,
-  Command,
   Loader2,
   SlidersHorizontal,
   RefreshCw,
@@ -305,7 +304,7 @@ export function ToolsCatalogModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6 bg-black/75 backdrop-blur-md animate-fadeIn"
+      className="ac-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6"
       dir={dir}
       onClick={event => { if (event.target === event.currentTarget) onClose(); }}
     >
@@ -315,94 +314,37 @@ export function ToolsCatalogModal({
         aria-modal="true"
         aria-labelledby="tools-catalog-title"
         tabIndex={-1}
-        className="ac-dialog relative w-full max-w-6xl h-[90vh] flex flex-col overflow-hidden"
+        className="ac-dialog ac-tools-dialog relative w-full max-w-6xl h-[90vh] flex flex-col overflow-hidden"
       >
-        {/* Header Bar */}
-        <div
-          className="flex items-center justify-between px-6 py-4 border-b shrink-0"
-          style={{
-            background: 'var(--ac-bg-surface)',
-            borderColor: 'var(--ac-border)',
-          }}
-        >
-          <div className="flex items-center gap-3">
-            <div
-              className="w-10 h-10 rounded-xl flex items-center justify-center shadow-inner"
-              style={{
-                background: 'var(--ac-gold-soft)',
-                border: '1px solid var(--ac-border-glow)',
-              }}
-            >
-              <Zap className="w-5 h-5" style={{ color: 'var(--ac-gold)' }} />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 id="tools-catalog-title" className="text-base font-semibold" style={{ color: 'var(--ac-text)' }}>
-                  {isAr ? 'الأدوات والمهارات' : 'Tools and skills'}
-                </h2>
-                <span
-                  className="px-2 py-0.5 text-xs font-semibold rounded-full font-mono"
-                  style={{
-                    background: 'rgba(241,200,106,0.15)',
-                    color: 'var(--ac-gold)',
-                    border: '1px solid var(--ac-border-glow)',
-                  }}
-                >
-                  {allTools.length} {isAr ? 'أداة' : 'Tools'}
-                </span>
-                {skillDescriptors.length > 0 && (
-                  <span className="px-2 py-0.5 text-xs font-semibold rounded-full font-mono bg-purple-500/15 text-purple-400 border border-purple-500/30">
-                    {skillDescriptors.length} {isAr ? 'مهارة' : 'Skills'}
-                  </span>
-                )}
-                {capabilities.mcpServers.length > 0 && (
-                  <span className="px-2 py-0.5 text-xs font-semibold rounded-full font-mono bg-sky-500/15 text-[var(--ac-info)] border border-sky-500/30">
-                    {capabilities.mcpServers.length} MCP
-                  </span>
-                )}
-              </div>
-              <p className="text-xs" style={{ color: 'var(--ac-text-dim)' }}>
-                {isAr
-                  ? 'أدوات ومهارات وخوادم MCP المحملة ديناميكياً من الجلسة النشطة'
-                  : 'Dynamically queried from active backend runtime capabilities'}
-              </p>
-            </div>
+        {/* Header */}
+        <div className="ac-dialog-header flex items-center justify-between gap-4 shrink-0">
+          <div className="min-w-0">
+            <h2 id="tools-catalog-title" className="text-base font-semibold" style={{ color: 'var(--ac-text)' }}>
+              {isAr ? 'الأدوات والمهارات' : 'Tools and skills'}
+            </h2>
+            <p className="mt-0.5 text-xs" style={{ color: 'var(--ac-text-dim)' }}>
+              {allTools.length} {isAr ? 'أداة' : allTools.length === 1 ? 'tool' : 'tools'}
+              {skillDescriptors.length > 0 && ` · ${skillDescriptors.length} ${isAr ? 'مهارة' : skillDescriptors.length === 1 ? 'skill' : 'skills'}`}
+              {capabilities.mcpServers.length > 0 && ` · ${capabilities.mcpServers.length} MCP`}
+            </p>
           </div>
-
-          <div className="flex items-center gap-3">
-            <button
-              onClick={() => bridge.fetchCapabilities()}
-              className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              <RefreshCw size={13} />
+          <div className="flex items-center gap-1.5">
+            <button onClick={() => bridge.fetchCapabilities()} className="ac-mbtn">
+              <RefreshCw size={14} aria-hidden="true" />
               <span>{isAr ? 'تحديث' : 'Refresh'}</span>
             </button>
-
-            <div
-              className="hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-mono select-none"
-              style={{
-                background: 'var(--ac-control)',
-                color: 'var(--ac-text-dim)',
-                border: '1px solid var(--ac-border)',
-              }}
-            >
-              <Command className="w-3.5 h-3.5" />
-              <span>Ctrl+T</span>
-            </div>
-
             <button
               onClick={onClose}
               aria-label={isAr ? 'إغلاق' : 'Close'}
-              className="w-9 h-9 rounded-xl flex items-center justify-center transition-colors hover:bg-white/10 cursor-pointer"
-              style={{ color: 'var(--ac-text-muted)' }}
               title={isAr ? 'إغلاق (Esc)' : 'Close (Esc)'}
+              className="ac-mbtn ac-mbtn--icon"
             >
-              <X className="w-5 h-5" />
+              <X size={16} aria-hidden="true" />
             </button>
           </div>
         </div>
 
-        {/* Filter & Search Bar */}
+
         <div
           className="px-6 py-3.5 border-b flex flex-wrap items-center justify-between gap-3 shrink-0"
           style={{
@@ -410,70 +352,48 @@ export function ToolsCatalogModal({
             borderColor: 'var(--ac-border)',
           }}
         >
-          <div className="relative flex-1 min-w-[240px]">
+          <div className="ac-msearch relative flex-1 min-w-[240px]">
             <Search
-              className={cn('absolute top-1/2 -translate-y-1/2 w-4 h-4', isAr ? 'right-3' : 'left-3')}
+              className={cn('absolute top-1/2 -translate-y-1/2 w-4 h-4 pointer-events-none', isAr ? 'right-3' : 'left-3')}
               style={{ color: 'var(--ac-text-dim)' }}
+              aria-hidden="true"
             />
             <input
               type="text"
               aria-label={isAr ? 'بحث في الأدوات والمهارات' : 'Search tools and skills'}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              placeholder={
-                isAr
-                  ? 'بحث في أسماء الأدوات والمهارات والمعاملات…'
-                  : 'Search tools, skills, schemas, or MCP servers…'
-              }
-              className={cn('w-full py-2 text-sm rounded-xl outline-none transition-all', isAr ? 'pr-9 pl-4' : 'pl-9 pr-4')}
-              style={{
-                background: 'var(--ac-bg-surface)',
-                color: 'var(--ac-text)',
-                border: '1px solid var(--ac-border)',
-              }}
+              placeholder={isAr ? 'ابحث في الأدوات والمهارات…' : 'Search tools and skills…'}
+              className={cn('w-full py-2 text-sm outline-none bg-transparent', isAr ? 'pr-9 pl-3' : 'pl-9 pr-3')}
+              style={{ color: 'var(--ac-text)' }}
               autoFocus
             />
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 max-w-full">
+          <div className="ac-chip-row flex flex-wrap items-center gap-1.5 max-w-full">
             <button
               onClick={() => setSelectedCategory('all')}
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all shrink-0 cursor-pointer"
-              style={
-                selectedCategory === 'all'
-                  ? { background: 'var(--ac-gold)', color: 'var(--ac-gold-text)' }
-                  : { background: 'var(--ac-control)', color: 'var(--ac-text-muted)', border: '1px solid var(--ac-border)' }
-              }
+              className="ac-chip" aria-pressed={selectedCategory === 'all'}
             >
-              {isAr ? 'كافة الأدوات' : 'All Tools'} ({allTools.length})
+              {isAr ? 'الكل' : 'All'} <span className="ac-chip-count">{allTools.length}</span>
             </button>
 
             <button
               onClick={() => setSelectedCategory('skills')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 cursor-pointer"
-              style={
-                selectedCategory === 'skills'
-                  ? { background: 'var(--ac-gold)', color: 'var(--ac-gold-text)' }
-                  : { background: 'var(--ac-control)', color: 'var(--ac-text-muted)', border: '1px solid var(--ac-border)' }
-              }
+              className="ac-chip" aria-pressed={selectedCategory === 'skills'}
             >
               <BookOpen className="w-3.5 h-3.5" />
               <span>{isAr ? 'المهارات' : 'Skills'}</span>
-              <span className="opacity-75 text-[10px]">({skillDescriptors.length})</span>
+              <span className="ac-chip-count">{skillDescriptors.length}</span>
             </button>
 
             <button
               onClick={() => setSelectedCategory('mcp')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 cursor-pointer"
-              style={
-                selectedCategory === 'mcp'
-                  ? { background: 'var(--ac-gold)', color: 'var(--ac-gold-text)' }
-                  : { background: 'var(--ac-control)', color: 'var(--ac-text-muted)', border: '1px solid var(--ac-border)' }
-              }
+              className="ac-chip" aria-pressed={selectedCategory === 'mcp'}
             >
               <Server className="w-3.5 h-3.5" />
-              <span>MCP Servers</span>
-              <span className="opacity-75 text-[10px]">({capabilities.mcpServers.length})</span>
+              <span>MCP</span>
+              <span className="ac-chip-count">{capabilities.mcpServers.length}</span>
             </button>
 
             {TOOL_CATEGORIES.map(cat => {
@@ -483,34 +403,24 @@ export function ToolsCatalogModal({
                 <button
                   key={cat.id}
                   onClick={() => setSelectedCategory(cat.id)}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all shrink-0 cursor-pointer"
-                  style={
-                    isActive
-                      ? { background: 'var(--ac-gold)', color: 'var(--ac-gold-text)' }
-                      : { background: 'var(--ac-control)', color: 'var(--ac-text-muted)', border: '1px solid var(--ac-border)' }
-                  }
+                  className="ac-chip" aria-pressed={isActive}
                 >
                   <ToolIcon name={cat.iconName} className="w-3.5 h-3.5" />
                   <span>{isAr ? cat.nameAr : cat.nameEn}</span>
-                  <span className="opacity-60 text-[10px]">({count})</span>
+                  <span className="ac-chip-count">{count}</span>
                 </button>
               );
             })}
           </div>
 
           {selectedCategory !== 'skills' && selectedCategory !== 'mcp' && (
-            <div className="flex items-center gap-1 shrink-0">
-              <SlidersHorizontal className="w-3.5 h-3.5 mr-1" style={{ color: 'var(--ac-text-dim)' }} />
+            <div className="ac-risk-filter flex items-center gap-1.5 shrink-0">
+              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" style={{ color: 'var(--ac-text-dim)' }} />
               <select
                 aria-label={isAr ? 'تصفية حسب مستوى الخطر' : 'Filter by risk level'}
                 value={selectedRisk}
                 onChange={e => setSelectedRisk(e.target.value as ToolRiskLevel | 'all')}
-                className="text-xs py-1.5 px-2.5 rounded-lg outline-none cursor-pointer"
-                style={{
-                  background: 'var(--ac-bg-surface)',
-                  color: 'var(--ac-text)',
-                  border: '1px solid var(--ac-border)',
-                }}
+                className="ac-mselect"
               >
                 <option value="all">{isAr ? 'كافة المستويات' : 'All Risk Levels'}</option>
                 <option value="safe">{isAr ? 'آمن' : 'Safe'}</option>
@@ -547,16 +457,12 @@ export function ToolsCatalogModal({
                     {filteredSkills.map(skill => (
                       <div
                         key={skill.name}
-                        className="p-4 rounded-xl border flex flex-col justify-between hover:border-[var(--ac-gold)] transition-all bg-[var(--ac-bg-surface)]"
-                        style={{ borderColor: 'var(--ac-border)' }}
+                        className="ac-mcard p-4 flex flex-col justify-between"
                       >
                         <div>
                           <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold text-purple-300 font-mono">{skill.name}</span>
-                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/10 text-purple-400 border border-purple-500/20">
-                              Skill
-                            </span>
-                          </div>
+                            <span className="text-xs font-semibold text-[var(--ac-text)] font-mono">{skill.name}</span>
+                                                      </div>
                           {skill.description && (
                             <p className="text-xs text-[var(--ac-text-muted)] mt-2 leading-relaxed">{skill.description}</p>
                           )}
@@ -565,11 +471,11 @@ export function ToolsCatalogModal({
                           )}
                         </div>
 
-                        <div className="mt-4 pt-3 border-t border-white/5 flex items-center justify-between">
+                        <div className="mt-4 pt-3 border-t border-[var(--ac-border-subtle)] flex items-center justify-between">
                           <span className="text-[11px] text-[var(--ac-text-dim)] font-mono">/skill {skill.name}</span>
                           <button
                             onClick={() => handleActivateSkill(skill.name)}
-                            className="flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded-lg bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)] hover:brightness-110 cursor-pointer"
+                            className="ac-mbtn"
                           >
                             <Zap size={12} />
                             <span>{isAr ? 'تفعيل' : 'Activate'}</span>
@@ -914,57 +820,38 @@ interface ToolGridCardProps {
 
 function ToolGridCard({ tool, isSelected, isAr, onClick }: ToolGridCardProps) {
   return (
-    <div
+    <button
+      type="button"
       onClick={onClick}
-      className={cn(
-        'group relative p-4 rounded-xl border cursor-pointer transition-all duration-200 flex flex-col justify-between hover:scale-[1.01]',
-        isSelected ? 'border-amber-400 ring-2 ring-amber-400/20' : 'hover:border-amber-400/40',
-      )}
-      style={{
-        background: isSelected ? 'var(--ac-bg-elevated)' : 'var(--ac-bg-surface)',
-        borderColor: isSelected ? 'var(--ac-gold)' : 'var(--ac-border)',
-      }}
+      aria-pressed={isSelected}
+      className="ac-mcard ac-tool-card group relative flex w-full flex-col justify-between p-4 text-start cursor-pointer"
     >
       <div>
         <div className="flex items-start justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div
-              className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0 transition-transform group-hover:scale-105"
-              style={{
-                background: 'rgba(241, 200, 106, 0.1)',
-                border: '1px solid var(--ac-border-glow)',
-              }}
-            >
-              <ToolIcon name={tool.iconName} className="w-4 h-4" style={{ color: 'var(--ac-gold)' }} />
+          <div className="flex min-w-0 items-center gap-2.5">
+            <div className="ac-tool-card-icon flex h-8 w-8 shrink-0 items-center justify-center">
+              <ToolIcon name={tool.iconName} className="w-4 h-4" style={{ color: 'var(--ac-text-muted)' }} />
             </div>
-            <div>
-              <h4 className="font-bold text-sm leading-snug" style={{ color: 'var(--ac-text)' }}>
+            <div className="min-w-0">
+              <h4 className="truncate text-sm font-semibold leading-snug" style={{ color: 'var(--ac-text)' }}>
                 {tool.name}
               </h4>
-              <span className="font-mono text-[11px] text-[var(--ac-warning)]">{tool.id}</span>
+              <span className="font-mono text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{tool.id}</span>
             </div>
           </div>
-          <RiskBadge level={tool.riskLevel} isAr={isAr} />
+          {tool.riskLevel !== 'safe' && <RiskBadge level={tool.riskLevel} isAr={isAr} />}
         </div>
 
-        <p className="text-xs mt-3 line-clamp-2 leading-relaxed" style={{ color: 'var(--ac-text-muted)' }}>
+        <p className="mt-3 line-clamp-2 text-xs leading-relaxed" style={{ color: 'var(--ac-text-muted)' }}>
           {isAr ? tool.descriptionAr : tool.descriptionEn}
         </p>
       </div>
 
-      <div
-        className="mt-4 pt-3 border-t flex items-center justify-between text-[11px]"
-        style={{ borderColor: 'var(--ac-border-subtle)' }}
-      >
-        <span className="capitalize font-medium" style={{ color: 'var(--ac-text-dim)' }}>
-          {tool.category}
-        </span>
-        <div className="flex items-center gap-1 font-medium group-hover:text-[var(--ac-warning)] transition-colors" style={{ color: 'var(--ac-gold)' }}>
-          <span>{isAr ? 'تكوين وتشغيل' : 'Configure & Run'}</span>
-          <ChevronRight className="w-3.5 h-3.5" />
-        </div>
+      <div className="mt-4 flex items-center justify-between text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
+        <span className="capitalize">{tool.category}</span>
+        <ChevronRight className="w-3.5 h-3.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 rtl:rotate-180" aria-hidden="true" />
       </div>
-    </div>
+    </button>
   );
 }
 
