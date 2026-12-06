@@ -377,6 +377,12 @@ body.light {
   -webkit-app-region: no-drag;
   transition: background-color var(--ac-motion-fast), color var(--ac-motion-fast);
 }
+.ac-hbtn, .ac-conn { min-block-size: 32px; }
+.ac-hbtn:disabled { opacity: .35; cursor: default; }
+/* A pressed state already shown by the icon itself (filled star) needs no extra box. */
+.ac-hbtn.ac-hbtn--flag[aria-pressed="true"] { background: transparent; }
+.ac-hbtn.ac-hbtn--flag[aria-pressed="true"]:hover { background: color-mix(in srgb, var(--ac-text) 8%, transparent); }
+.ac-hbtn:disabled:hover { background: transparent; color: var(--ac-text-muted); }
 .ac-hbtn--icon { inline-size: 32px; padding-inline: 0; justify-content: center; }
 /* Keep the button's own corners when focused instead of the global 4px. */
 .ac-hbtn:focus-visible, .ac-conn:focus-visible, .ac-view-tab:focus-visible { border-radius: 8px; }

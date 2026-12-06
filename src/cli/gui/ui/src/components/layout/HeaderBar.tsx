@@ -1,6 +1,5 @@
 import {
   Command,
-  Globe,
   Moon,
   Sun,
   Loader2,
@@ -62,7 +61,7 @@ export function HeaderBar({
     workflowOpen,
     setWorkflowOpen,
   } = useApp();
-  const { t, lang, toggleLang } = useTranslation();
+  const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
 
   const statusConfig = {
@@ -262,16 +261,6 @@ export function HeaderBar({
             aria-label={t('commandPalette')}
           >
             <Command size={15} aria-hidden="true" />
-          </button>
-
-          <button
-            type="button"
-            onClick={toggleLang}
-            className="ac-hbtn ac-hbtn--icon ac-optional-header-control"
-            title={t('langToggle')}
-            aria-label={t('langToggle')}
-          >
-            <Globe size={15} aria-hidden="true" />
           </button>
 
           <button

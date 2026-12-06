@@ -360,20 +360,16 @@ export function ConversationView({
     <div className="flex flex-col flex-1 min-h-0 overflow-hidden relative" dir={dir}>
       {/* Top Header Strip: Bookmark, Title & Inline Rename, Search Trigger */}
       <div
-        className="flex items-center justify-between px-4 py-2 border-b shrink-0 z-10 select-none"
-        style={{
-          background: 'var(--ac-bg-surface)',
-          borderColor: 'var(--ac-border)',
-          boxShadow: 'var(--ac-surface-sheen)',
-        }}
+        className="flex items-center justify-between gap-3 ps-3 pe-2 h-11 shrink-0 z-10 select-none"
+        style={{ background: 'var(--ac-bg-surface)', borderBottom: '1px solid var(--ac-border-subtle)' }}
       >
-        {/* Left: Star Bookmark & Editable Title */}
-        <div className="flex items-center gap-2 min-w-0 max-w-[70%]">
+        <div className="flex items-center gap-1 min-w-0 max-w-[70%]">
           {chatId && (
             <button
+              type="button"
               onClick={handleToggleBookmark}
-              className="p-1 rounded-md hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer shrink-0"
-              style={{ color: isBookmarked ? 'var(--ac-gold)' : 'var(--ac-text-dim)' }}
+              className="ac-hbtn ac-hbtn--icon ac-hbtn--flag"
+              style={isBookmarked ? { color: 'var(--ac-gold)' } : undefined}
               title={
                 isBookmarked
                   ? isAr ? 'إلغاء الإشارة المرجعية' : 'Bookmarked (Click to remove)'
@@ -382,18 +378,12 @@ export function ConversationView({
               aria-label={isBookmarked ? (isAr ? 'إلغاء الإشارة المرجعية' : 'Remove bookmark') : (isAr ? 'حفظ كإشارة مرجعية' : 'Bookmark conversation')}
               aria-pressed={Boolean(isBookmarked)}
             >
-              <Star
-                size={15}
-                className={cn(
-                  'transition-all',
-                  isBookmarked && 'fill-current scale-110 drop-shadow-[0_0_6px_rgba(245,196,81,0.45)]'
-                )}
-              />
+              <Star size={15} aria-hidden="true" className={cn(isBookmarked && 'fill-current')} />
             </button>
           )}
 
           {isEditingTitle ? (
-            <div className="flex items-center gap-1.5 min-w-0 flex-1 animate-scaleIn">
+            <div className="flex items-center gap-1 min-w-0 flex-1">
               <input
                 autoFocus
                 type="text"
@@ -402,143 +392,111 @@ export function ConversationView({
                 onChange={e => setTitleInput(e.target.value)}
                 onKeyDown={handleTitleKeyDown}
                 onBlur={handleSaveTitle}
-                className="px-2 py-0.5 text-xs font-semibold rounded bg-[var(--ac-bg-elevated)] border border-[var(--ac-gold)] text-[var(--ac-text)] outline-none w-64 max-w-full"
+                className="px-2 h-8 text-[13px] font-semibold rounded-lg bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] outline-none ring-1 ring-[var(--ac-gold)] w-64 max-w-full"
                 placeholder={isAr ? 'عنوان المحادثة…' : 'Conversation title…'}
               />
               <button
+                type="button"
                 onClick={handleSaveTitle}
-                className="p-1 rounded bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:brightness-110 cursor-pointer"
+                className="ac-hbtn ac-hbtn--icon"
                 title={isAr ? 'حفظ' : 'Save title'}
                 aria-label={isAr ? 'حفظ العنوان' : 'Save title'}
               >
-                <Check size={12} aria-hidden="true" />
+                <Check size={15} aria-hidden="true" />
               </button>
               <button
+                type="button"
                 onClick={() => setIsEditingTitle(false)}
-                className="p-1 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
-                style={{ color: 'var(--ac-text-muted)' }}
+                className="ac-hbtn ac-hbtn--icon"
                 title={isAr ? 'إلغاء' : 'Cancel'}
                 aria-label={isAr ? 'إلغاء تعديل العنوان' : 'Cancel title edit'}
               >
-                <X size={12} aria-hidden="true" />
+                <X size={15} aria-hidden="true" />
               </button>
             </div>
           ) : (
             <button
               type="button"
               disabled={!chatId || !onRenameChat}
-              className="flex items-center gap-1.5 min-w-0 group cursor-pointer disabled:cursor-default"
+              className="ac-hbtn group min-w-0"
               onClick={startEditingTitle}
               title={isAr ? 'انقر لتعديل اسم المحادثة' : 'Click to rename conversation'}
             >
-              <h2
-                className="text-xs font-bold truncate group-hover:text-[var(--ac-gold)] transition-colors"
-                style={{ color: 'var(--ac-text)' }}
-              >
+              <h2 dir="auto" className="text-[13px] font-semibold truncate text-[var(--ac-text)]">
                 {chatTitle || t('appTitle')}
               </h2>
               <Edit2
-                size={11}
-                className="opacity-0 group-hover:opacity-100 transition-opacity shrink-0"
-                style={{ color: 'var(--ac-text-dim)' }}
+                size={12}
+                aria-hidden="true"
+                className="opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0 text-[var(--ac-text-dim)]"
               />
             </button>
           )}
         </div>
 
-        {/* Transcript actions */}
         {messages.length > 0 && (
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span
-              className="text-[11px] font-mono px-2 py-0.5 rounded-full border"
-              style={{
-                background: 'var(--ac-control)',
-                borderColor: 'var(--ac-border-subtle)',
-                color: 'var(--ac-text-dim)',
-              }}
-            >
+          <div className="flex items-center gap-0.5 shrink-0">
+            <span className="me-2 hidden sm:inline text-[11px] tabular-nums text-[var(--ac-text-dim)]">
               {messages.length} {isAr ? 'رسالة' : 'messages'}
             </span>
 
             <button
+              type="button"
               onClick={handleCopyMarkdown}
-              className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-              style={{ color: 'var(--ac-text-muted)' }}
-              title={isAr ? 'نسخ المحادثة بصيغة Markdown (/copy)' : 'Export & Copy Markdown (/copy)'}
+              className="ac-hbtn ac-hbtn--icon"
+              title={isAr ? 'نسخ المحادثة بصيغة Markdown (/copy)' : 'Copy conversation as Markdown (/copy)'}
+              aria-label={isAr ? 'نسخ المحادثة' : 'Copy conversation'}
             >
-              {copiedSession ? <Check size={12} style={{ color: 'var(--ac-success)' }} /> : <FileDown size={12} />}
-              <span className="hidden lg:inline">{copiedSession ? (isAr ? 'تم النسخ' : 'Copied') : '/copy'}</span>
+              {copiedSession ? <Check size={15} aria-hidden="true" style={{ color: 'var(--ac-success)' }} /> : <FileDown size={15} aria-hidden="true" />}
             </button>
 
             {onRunSessionCommand && (
               <>
                 <button
+                  type="button"
                   onClick={() => onRunSessionCommand('/rewind')}
                   disabled={sessionActionsDisabled}
-                  className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-                  style={{ color: 'var(--ac-text-muted)' }}
-                  title={isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}
+                  className="ac-hbtn ac-hbtn--icon"
+                  title={isAr ? 'التراجع في المحادثة (/rewind)' : 'Rewind conversation (/rewind)'}
+                  aria-label={isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}
                 >
-                  <RotateCcw size={12} />
-                  <span className="hidden xl:inline">/rewind</span>
+                  <RotateCcw size={15} aria-hidden="true" />
                 </button>
                 <button
+                  type="button"
                   onClick={() => onRunSessionCommand('/compact')}
                   disabled={sessionActionsDisabled}
-                  className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
-                  style={{ color: 'var(--ac-text-muted)' }}
+                  className="ac-hbtn ac-hbtn--icon"
                   title={isAr ? 'ضغط السياق (/compact)' : 'Compact context (/compact)'}
+                  aria-label={isAr ? 'ضغط السياق' : 'Compact context'}
                 >
-                  <Minimize2 size={12} />
-                  <span className="hidden xl:inline">/compact</span>
+                  <Minimize2 size={15} aria-hidden="true" />
                 </button>
                 {onNewChat && (
                   <button
                     type="button"
                     onClick={() => onNewChat()}
                     disabled={sessionActionsDisabled}
-                    className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] disabled:opacity-35 transition-colors cursor-pointer"
+                    className="ac-hbtn ac-hbtn--icon"
                     title={isAr ? 'محادثة جديدة' : 'New chat'}
+                    aria-label={isAr ? 'محادثة جديدة' : 'New chat'}
                   >
-                    <Plus size={12} />
-                    <span className="hidden xl:inline">{isAr ? 'محادثة جديدة' : 'New chat'}</span>
+                    <Plus size={15} aria-hidden="true" />
                   </button>
                 )}
               </>
             )}
 
             <button
+              type="button"
               onClick={() => setSearchOpen(prev => !prev)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer border"
-              style={
-                searchOpen
-                  ? {
-                      background: 'var(--ac-gold-soft)',
-                      color: 'var(--ac-gold)',
-                      borderColor: 'var(--ac-border-glow)',
-                    }
-                  : {
-                      background: 'transparent',
-                      color: 'var(--ac-text-muted)',
-                      borderColor: 'transparent',
-                    }
-              }
+              aria-pressed={searchOpen}
+              className="ac-hbtn"
               title={isAr ? 'البحث داخل المحادثة (Ctrl+F)' : 'Find in conversation (Ctrl+F)'}
             >
-              <Search size={13} />
-              <span className="text-[11px] hidden sm:inline">
-                {isAr ? 'بحث' : 'Search'}
-              </span>
-              <kbd
-                className="hidden md:inline px-1 py-0.2 text-[9px] font-mono rounded border"
-                style={{
-                  background: 'var(--ac-bg-elevated)',
-                  borderColor: 'var(--ac-border)',
-                  color: 'var(--ac-text-dim)',
-                }}
-              >
-                Ctrl+F
-              </kbd>
+              <Search size={15} aria-hidden="true" />
+              <span className="hidden sm:inline">{isAr ? 'بحث' : 'Search'}</span>
+              <span className="hidden md:inline text-[11px] text-[var(--ac-text-dim)]">Ctrl+F</span>
             </button>
           </div>
         )}
