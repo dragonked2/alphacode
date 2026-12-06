@@ -187,6 +187,73 @@ fn claude_code_session_info_from_file(
     })
 }
 
+/// Where a Claude Code transcript was recorded.
+///
+/// The transcript's own `cwd` is exact, so it wins. Claude names each project folder after the path
+/// with every non-alphanumeric character turned into `-`, which cannot be reversed blindly (a folder
+/// called `my-app` and a nested `my/app` look the same), so that name is only decoded as a fallback and
+/// is checked against the disk.
+fn claude_project_path(project_dir: &Path, session_file: &Path) -> Option<String> {
+    if let Some(cwd) = cwd_from_transcript(session_file) {
+        return Some(cwd);
+    }
+    let name = project_dir.file_name()?.to_str()?;
+    Some(decode_claude_project_dir_name(name, |candidate| {
+        candidate.is_dir()
+    }))
+}
+
+fn cwd_from_transcript(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .take(64)
+        .map_while(|line| line.ok())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find_map(|value| {
+            value
+                .get("cwd")
+                .and_then(|cwd| cwd.as_str())
+                .map(str::trim)
+                .filter(|cwd| !cwd.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// Best-effort inverse of Claude's project folder naming. `exists` says whether a candidate directory
+/// is real; among ambiguous splits the longest existing name wins, and with nothing on disk to go by
+/// every dash becomes a separator.
+fn decode_claude_project_dir_name(name: &str, exists: impl Fn(&Path) -> bool) -> String {
+    let (mut current, sep, rest) = match name.as_bytes() {
+        [drive, b'-', b'-', ..] if drive.is_ascii_alphabetic() => {
+            (format!("{}:\\", *drive as char), '\\', &name[3..])
+        }
+        [b'-', ..] => ("/".to_string(), '/', &name[1..]),
+        _ => (String::new(), '/', name),
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    let mut i = 0;
+    while i < parts.len() {
+        // Longest run of parts that names an existing directory under `current`.
+        let mut taken = 0;
+        for end in (i + 1..=parts.len()).rev() {
+            let candidate = parts[i..end].join("-");
+            if !candidate.is_empty() && exists(&Path::new(&current).join(&candidate)) {
+                taken = end - i;
+                break;
+            }
+        }
+        let take = taken.max(1);
+        let segment = parts[i..i + take].join("-");
+        if !current.is_empty() && !current.ends_with(sep) {
+            current.push(sep);
+        }
+        current.push_str(&segment);
+        i += take;
+    }
+    current
+}
+
 /// List all available Claude Code sessions
 pub fn list_claude_code_sessions() -> Result<Vec<ClaudeCodeSessionInfo>> {
     let mut all_sessions = Vec::new();
@@ -304,10 +371,7 @@ pub fn list_claude_code_sessions_lazy(scan_limit: usize) -> Result<Vec<ClaudeCod
                 .and_then(|meta| meta.modified())
                 .ok()
                 .map(DateTime::<Utc>::from);
-            let project_path = project_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.replace('-', "/"));
+            let project_path = claude_project_path(&project_dir, &path);
             let label = format!(
                 "Claude Code session {}",
                 crate::alphacode_core::util::truncate_str(&session_id, 8)
@@ -1480,4 +1544,59 @@ pub fn import_cursor_session_from_path(
 
     session.title = title.or_else(|| Some(format!("Cursor session {}", session_id)));
     finalize_imported_session(session, created_at, Some(created_at))
+}
+
+#[cfg(test)]
+mod project_path_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn on_disk(dirs: &[&str]) -> impl Fn(&Path) -> bool {
+        let set: HashSet<String> = dirs.iter().map(|d| d.to_string()).collect();
+        move |p: &Path| set.contains(&p.to_string_lossy().replace('/', "\\"))
+    }
+
+    #[test]
+    fn windows_drive_keeps_its_colon() {
+        let none = |_: &Path| false;
+        assert_eq!(
+            decode_claude_project_dir_name("C--Users-imrdark-Desktop-2-assistant", none),
+            r"C:\Users\imrdark\Desktop\2\assistant"
+        );
+    }
+
+    #[test]
+    fn dashes_inside_a_real_folder_name_are_kept() {
+        let exists = on_disk(&[r"C:\Users", r"C:\Users\me", r"C:\Users\me\my-app"]);
+        assert_eq!(
+            decode_claude_project_dir_name("C--Users-me-my-app", exists),
+            r"C:\Users\me\my-app"
+        );
+    }
+
+    #[test]
+    fn unix_leading_dash_is_the_root() {
+        let none = |_: &Path| false;
+        assert_eq!(
+            decode_claude_project_dir_name("-home-me-proj", none),
+            "/home/me/proj"
+        );
+    }
+
+    #[test]
+    fn the_transcripts_own_cwd_wins_over_the_folder_name() {
+        let dir = std::env::temp_dir().join(format!("ac-claude-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        std::fs::write(
+            &file,
+            "{\"type\":\"summary\"}\n{\"cwd\":\"C:\\\\Users\\\\me\\\\my-app\",\"type\":\"user\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cwd_from_transcript(&file).as_deref(),
+            Some(r"C:\Users\me\my-app")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
