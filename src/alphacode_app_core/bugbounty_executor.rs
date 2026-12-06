@@ -931,13 +931,18 @@ async fn build_tool_inputs(
 
     match (task.tool.as_str(), task.id.as_str()) {
         ("dnsx", _) => {
+            // dnsx resolves DNS names: it gets the target's bare host,
+            // never the raw target string (a URL is not resolvable, and
+            // feeding one made the benchmark run's dnsx "succeed" on its
+            // own version banner without resolving anything).
+            let dns_host = orchestrator.target_profile.dns_host.clone();
             let mut targets = if task.id == "surface_dns_watch" {
                 substrate_subdomains(orchestrator, run).await
             } else {
-                vec![target.clone()]
+                vec![dns_host.clone()]
             };
             if targets.is_empty() {
-                targets.push(target.clone());
+                targets.push(dns_host);
             }
             let policy = &run.policy;
             targets.retain(|host| {
@@ -1050,8 +1055,16 @@ async fn build_tool_inputs(
         }
         ("gau", _) | ("waybackurls", _) => {
             if let Some(obj) = params.as_object_mut() {
+                // Archive tools enumerate a domain; the plan only
+                // creates these tasks when the profile has one, and the
+                // fallback here must agree with the plan.
+                let domain = orchestrator
+                    .target_profile
+                    .recon_domain
+                    .clone()
+                    .unwrap_or_else(|| orchestrator.target_profile.dns_host.clone());
                 obj.entry("domain".to_string())
-                    .or_insert(Value::String(target.clone()));
+                    .or_insert(Value::String(domain));
             }
             Ok(vec![params])
         }
@@ -1515,7 +1528,11 @@ async fn execute_task(
     let mut coverage = TaskCoverage {
         target: orchestrator.target.clone(),
         task_id: task.id.clone(),
-        tool: tool.clone(),
+        // Attribution stays with the tool the task declared; the binary
+        // that actually ran rides along as `resolved_tool` when tool
+        // resolution substituted a fallback.
+        tool: task.tool.clone(),
+        resolved_tool: (tool != task.tool).then(|| tool.clone()),
         inputs_planned: inputs.len(),
         inputs_attempted: 0,
         successful_calls: 0,
@@ -1810,6 +1827,18 @@ pub async fn run_workflow(
     };
     restore_execution_audits(orchestrator, dir).await?;
     if resume {
+        // The restored plan is repaired against the current target
+        // profile before anything executes: a state file written by a
+        // run that planned domain recon for a single-host target would
+        // otherwise replay the same dead graph and starve identically.
+        let removed = orchestrator.repair_plan_for_profile().await;
+        if !removed.is_empty() {
+            tracing::info!(
+                "resume plan repair: removed {} task(s) the target profile does not plan: {}",
+                removed.len(),
+                removed.join(", ")
+            );
+        }
         // Interrupted journals are resolved before anything executes:
         // until the in-flight flag is cleared `execute_task` refuses
         // the task outright. Partial tasks are then re-queued whole so
@@ -1933,7 +1962,17 @@ async fn execute_workflow(
                 let ctx = base_ctx.clone();
                 async move { execute_task(&task, orchestrator, &ctx, dir, run).await }
             },
-            || save_state_with_policy(orchestrator, dir, &run.policy),
+            || async {
+                let saved = save_state_with_policy(orchestrator, dir, &run.policy).await;
+                // The findings ledger rides every checkpoint: a kill
+                // after this point still leaves the run's findings and
+                // journal on disk. A ledger failure is warned, not
+                // fatal — the state save is the recovery-critical write.
+                if let Err(error) = write_run_ledger(orchestrator, dir).await {
+                    tracing::warn!("findings ledger write failed: {error}");
+                }
+                saved
+            },
         )
         .await;
     for (id, result) in wave_results {
@@ -2020,6 +2059,9 @@ async fn execute_workflow(
         .filter_map(|outcome| outcome.summary.clone())
         .collect();
     write_report(orchestrator, dir, &outcomes, &summaries, run).await?;
+    if let Err(error) = write_run_ledger(orchestrator, dir).await {
+        tracing::warn!("findings ledger write failed: {error}");
+    }
     if let Some(state) = crate::engagement_runtime::read(&session_id)? {
         atomic_write(
             &dir.join("engagement.json"),
@@ -2070,6 +2112,62 @@ async fn write_workflow_receipt(
         "pending_tasks": pending_tasks,
     });
     atomic_write(&path, &serde_json::to_vec_pretty(&receipt)?)
+}
+
+/// Persist the run's findings ledger (`findings.jsonl`) and run journal
+/// (`run.json`) next to the workflow state.
+///
+/// Findings previously existed only inside `state.json` and the final
+/// report: a run killed mid-flight left neither a readable findings
+/// record nor a statement of what it had been doing. The ledger is
+/// rewritten atomically at every checkpoint from the orchestrator's
+/// current verified/candidate sets, so any exit — including a kill
+/// between checkpoints — leaves the last checkpoint's findings on disk,
+/// and the state `--resume` continues from is the same state the ledger
+/// was written from. Ledger content passes through the same redaction
+/// the report export uses: a proof exchange can carry credentials a
+/// tool echoed.
+pub async fn write_run_ledger(orchestrator: &BugBountyOrchestrator, dir: &Path) -> Result<()> {
+    let verified = orchestrator.verified_findings.read().await;
+    let candidates = orchestrator.vulnerabilities.read().await;
+    let mut lines: Vec<String> = Vec::new();
+    let mut verified_sorted: Vec<_> = verified.values().collect();
+    verified_sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    for finding in verified_sorted {
+        lines.push(serde_json::to_string(&serde_json::json!({
+            "kind": "verified",
+            "id": finding.id,
+            "observations": finding.observations,
+            "proof": finding.proof,
+        }))?);
+    }
+    let mut candidate_sorted: Vec<_> = candidates.iter().collect();
+    candidate_sorted.sort_by(|a, b| a.0.cmp(b.0));
+    for (id, detail) in candidate_sorted {
+        lines.push(serde_json::to_string(&serde_json::json!({
+            "kind": "candidate",
+            "id": id,
+            "detail": detail,
+        }))?);
+    }
+    drop(verified);
+    drop(candidates);
+    let ledger_text = redact_export(lines.join("\n"));
+    atomic_write(&dir.join("findings.jsonl"), ledger_text.as_bytes())?;
+    let summary = orchestrator.get_summary().await;
+    let journal = serde_json::json!({
+        "target": orchestrator.target,
+        "target_profile": orchestrator.target_profile,
+        "updated_at": chrono::Utc::now().to_rfc3339(),
+        "tasks_completed": summary.completed_tasks,
+        "tasks_total": summary.total_tasks,
+        "verified_findings": summary.verified_findings_found,
+        "candidates": summary.vulnerabilities_found,
+        "urls": summary.urls_found,
+        "subdomains": summary.subdomains_found,
+    });
+    atomic_write(&dir.join("run.json"), &serde_json::to_vec_pretty(&journal)?)?;
+    Ok(())
 }
 
 /// Describe unresolved work after the executor returns without changing dispatch.
@@ -2442,6 +2540,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dnsx_hydration_gets_the_bare_host_for_a_url_target() {
+        // Regression (v1.1.36 Juice Shop benchmark): dnsx was hydrated
+        // with the raw target `http://127.0.0.1:3000` — an unresolvable
+        // string — and "succeeded" on its version banner. DNS tools get
+        // the bare host.
+        let dir = tempfile::tempdir().unwrap();
+        let orchestrator = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        let task = BountyTask {
+            id: "recon_dnsx".to_string(),
+            name: "recon_dnsx".to_string(),
+            description: String::new(),
+            tool: "dnsx".to_string(),
+            params: json!({"domain": "http://127.0.0.1:3000"}),
+            phase: BountyPhase::Reconnaissance,
+            completed: false,
+            result: None,
+            dependencies: vec![],
+            priority: 1,
+            estimated_duration: 60,
+            retry_count: 0,
+            max_retries: 1,
+        };
+        let run = WorkflowRun::load(&orchestrator, dir.path()).unwrap();
+        let seeds = Seeds::default();
+        let inputs = build_tool_inputs(&task, &orchestrator, dir.path(), &seeds, &run)
+            .await
+            .unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(
+            inputs[0].get("targets").and_then(|v| v.as_array()).cloned(),
+            Some(vec![json!("127.0.0.1")]),
+            "dnsx targets must be the bare host, not the URL"
+        );
+    }
+
+    #[tokio::test]
     async fn workflow_run_records_a_scope_decision_for_the_target() {
         // Spec Phase 2: every target gets a recorded scope decision
         // before testing, and the decision log persists to the run dir.
@@ -2567,6 +2701,7 @@ mod tests {
             target: "example.com".to_string(),
             task_id: "scan_idor".to_string(),
             tool: "httpx".to_string(),
+            resolved_tool: None,
             inputs_planned: 3,
             inputs_attempted: 2,
             successful_calls: 1,

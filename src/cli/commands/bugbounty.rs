@@ -228,6 +228,49 @@ async fn orchestrate(
         println!("Bug Bounty Orchestrator");
         println!("=======================");
         println!("Target: {}", target);
+        // Target profile + plan skips, printed before anything runs:
+        // the operator sees which playbook the target's shape selected
+        // and which steps were omitted as meaningless for it, instead
+        // of learning both from a wall of failures afterwards.
+        println!("Profile: {}", orchestrator.target_profile.describe());
+        for step in crate::alphacode_app_core::bugbounty_orchestrator::plan_skips(
+            &orchestrator.target_profile,
+        ) {
+            println!(
+                "Skipped: {} ({}) — {}",
+                step.task_id, step.tool, step.reason
+            );
+        }
+        // Tool preflight: missing binaries are named up front with the
+        // install command, not discovered one typed failure at a time.
+        // A throwaway orchestrator builds the exact plan for this
+        // profile so the preflight can never disagree with the run.
+        let preview = BugBountyOrchestrator::new(target);
+        if preview.initialize().await.is_ok() {
+            let mut planned_tools: Vec<String> = preview
+                .get_pending_tasks()
+                .await
+                .iter()
+                .map(|task| task.tool.clone())
+                .collect();
+            planned_tools.sort();
+            planned_tools.dedup();
+            let missing: Vec<&str> = planned_tools
+                .iter()
+                .map(String::as_str)
+                .filter(|tool| !matches!(bugbounty_doctor::which(tool), ToolStatus::Present { .. }))
+                .collect();
+            if !missing.is_empty() {
+                println!(
+                    "Preflight: {} planned tool(s) not installed: {} — affected steps fail \
+                     with a typed error unless a fallback substitutes; install with: \
+                     alphacode bugbounty install {}",
+                    missing.len(),
+                    missing.join(", "),
+                    missing.join(" ")
+                );
+            }
+        }
         // Hunt-start scope confirmation (P-7): the effective scope is
         // printed before anything runs, in the same summary form the
         // status area shows while the hunt runs.
@@ -353,13 +396,48 @@ async fn orchestrate(
             "\n{partial} task(s) finished with partial coverage (failed or deferred inputs). Re-run with --resume to attempt the rest."
         );
     }
-    // A run that left work failed or partial must not report success to
-    // scripts and CI: the report is written either way, but the exit
-    // code tells the truth about completeness.
+    // Exit status reflects coverage, not tool availability. A task that
+    // was attempted and failed with a typed error (a missing binary, a
+    // refused input) is a reported gap, not a failed run — the v1.1.36
+    // benchmark run exited 1 purely because recon tools were missing or
+    // mis-fed, even though the honest outcome was "these steps could
+    // not run". The run fails only when nothing completed at all, or
+    // when planned work was never even attempted (starved behind a
+    // dependency), because that is the outcome the report cannot
+    // explain from outcomes alone.
     if failed > 0 || partial > 0 {
-        anyhow::bail!(
-            "bug bounty workflow incomplete: {failed} failed, {partial} partial; re-run with --resume to retry only what did not complete"
-        );
+        let attempted: std::collections::HashSet<&str> =
+            outcomes.iter().map(|o| o.task_id.as_str()).collect();
+        let terminal = orchestrator.terminal_task_failures.read().await;
+        let starved: Vec<String> = orchestrator
+            .get_pending_tasks()
+            .await
+            .iter()
+            .filter(|task| {
+                !attempted.contains(task.id.as_str()) && !terminal.contains_key(&task.id)
+            })
+            .map(|task| task.id.clone())
+            .collect();
+        drop(terminal);
+        if summary.completed_tasks == 0 || !starved.is_empty() {
+            if !starved.is_empty() {
+                println!(
+                    "\n{} task(s) were never attempted: {}",
+                    starved.len(),
+                    starved.join(", ")
+                );
+            }
+            anyhow::bail!(
+                "bug bounty workflow incomplete: {failed} failed, {partial} partial; re-run with --resume to retry only what did not complete"
+            );
+        }
+        if !silent && !json {
+            println!(
+                "\nPartial success: every planned task was attempted; {} completed, \
+                 {failed} failed with typed errors (see report).",
+                summary.completed_tasks
+            );
+        }
     }
     Ok(())
 }

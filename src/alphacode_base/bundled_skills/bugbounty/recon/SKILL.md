@@ -119,6 +119,41 @@ authorization or business-logic coverage.
   stop at the first definitive answer per hypothesis (see runbook
   kill rules).
 
+### 4.1 SPEC FIRST — NEVER GUESS WHAT A SPEC CAN TELL YOU
+
+If the target exposes Swagger/OpenAPI, fetch the SPEC DOCUMENT, not
+the UI page: `/openapi.json`, `/swagger.json`, `/v3/api-docs`,
+`/api-docs`, `/swagger/v1/swagger.json`. The HTML UI at `/swagger`
+contains no endpoint data. Enumerate the API from the spec's `paths`
+— every operation, parameter, and schema — and diff it against what
+the JS bundle uses (spec-only routes are prime untested surface).
+Guessing REST paths from convention (`/rest/user/register`-style)
+after a spec was reachable is a process failure: three 404 guesses
+in a row means stop and go back to the spec or the bundle.
+
+### 4.2 STANDARD SURFACE CHECKLIST (EVERY WEB TARGET, NO EXCEPTIONS)
+
+Recon is not complete until each of these has a recorded answer
+(found / absent / blocked), not just the interesting ones:
+
+- `/robots.txt` and `/.well-known/security.txt` — disallowed paths
+  are a map of what the operator thinks is sensitive.
+- Static and file-serving roots: `/ftp/`, `/files/`, `/uploads/`,
+  `/download/` — directory listings here are findings, not trivia.
+- `/metrics`, `/debug`, `/actuator`, `/config` — observability and
+  config exposure.
+- Backup siblings of every discovered file and endpoint:
+  `.bak`, `.old`, `.orig`, `.save`, `~`, `.swp`, and archive forms
+  (`.zip`, `.tar.gz`) of served filenames.
+- Public key and key-material directories the app links or implies
+  (e.g. `/encryptionkeys/`, `/.well-known/jwks.json`).
+- Client JS route extraction (recon-js) — the bundle's route table
+  is part of the inventory, not an optional extra.
+
+An observed exposure from this list (a listing, a backup file, a
+public key) is FILED as a finding or explicitly dispositioned with
+a reason — it never stays only in working notes.
+
 ---
 
 ## 5. INVENTORY OUTPUT

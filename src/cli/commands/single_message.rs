@@ -262,7 +262,7 @@ pub(super) fn build_run_poke_message(incomplete: &[crate::todo::TodoItem]) -> St
     crate::todo::build_auto_poke_message(incomplete.len())
 }
 
-pub(super) fn build_run_todo_validation_message(
+pub(crate) fn build_run_todo_validation_message(
     todos: &[crate::todo::TodoItem],
     allow_confidence_spike_challenge: bool,
 ) -> Option<(String, bool)> {
@@ -289,10 +289,46 @@ pub(super) fn build_run_todo_validation_message(
 
     if completion_confidence_needs_validation {
         crate::telemetry::record_todo_gate(crate::telemetry::TodoGateKind::Completion);
-        Some((
-            crate::todo::TODO_COMPLETION_CONTINUATION_MESSAGE.to_string(),
-            false,
-        ))
+        // Name the exact todos whose completion is unvalidated. The
+        // bare generic nudge let the v1.1.36 benchmark hunt declare
+        // COMPLETED at 4.2% coverage: nothing said *which* claims were
+        // unproven, so the agent re-asserted confidence instead of
+        // checking evidence. The pushback now lists each unvalidated
+        // completion with its recorded confidence, and requires the
+        // reconciliation the gate exists for — evidence for the claim,
+        // or the todo reopens; observations recorded during the work
+        // must be filed or explicitly dispositioned, never dropped.
+        let mut message = crate::todo::TODO_COMPLETION_CONTINUATION_MESSAGE.to_string();
+        let unvalidated: Vec<&&crate::todo::TodoItem> = completed
+            .iter()
+            .filter(|todo| {
+                todo.completion_confidence
+                    .is_none_or(|score| score < RUN_TODO_CONFIDENCE_THRESHOLD)
+            })
+            .collect();
+        if !unvalidated.is_empty() {
+            message.push_str(
+                "\nUnvalidated completions — check each against concrete evidence \
+                 before this work counts as done:",
+            );
+            for todo in unvalidated.iter().take(8) {
+                let confidence = match todo.completion_confidence {
+                    Some(score) => format!("completion_confidence {score}"),
+                    None => "no completion_confidence recorded".to_string(),
+                };
+                let content: String = todo.content.chars().take(140).collect();
+                message.push_str(&format!("\n- \"{content}\" ({confidence})"));
+            }
+            if unvalidated.len() > 8 {
+                message.push_str(&format!("\n- …and {} more", unvalidated.len() - 8));
+            }
+            message.push_str(
+                "\nFor each: cite the evidence that proves it, or reopen it and do the \
+                 work. Anything you observed but never filed as a deliverable must be \
+                 filed or explicitly dispositioned with a reason.",
+            );
+        }
+        Some((message, false))
     } else {
         crate::telemetry::record_todo_gate(crate::telemetry::TodoGateKind::ConfidenceSpike);
         Some((
@@ -311,6 +347,7 @@ pub(super) async fn run_single_message_command_plain_with_auto_poke(
     let mut poke_progress = RunPokeProgressTracker::default();
     let mut turns_completed = 0usize;
     let mut confidence_spike_challenged = false;
+    let mut validation_poke_used = false;
     let mut gate_digest_delivered = false;
     loop {
         agent.run_once(&next_message).await?;
@@ -351,13 +388,25 @@ pub(super) async fn run_single_message_command_plain_with_auto_poke(
                 confidence_spike_challenge,
                 ..
             }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns)
+                    && validation_poke_used
+                {
                     if let Some(max_turns) = max_turns {
                         eprintln!(
                             "We stopped poking after {max_turns} turn(s); the agent's completion confidence still needs validation."
                         );
                     }
                     break;
+                }
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    // The completion-validation poke is the gate that
+                    // decides whether "done" is real; letting the work
+                    // budget starve it shipped an unvalidated COMPLETED
+                    // in the v1.1.36 benchmark hunt (25 work turns
+                    // consumed the cap before the validation could run).
+                    // It is delivered once past the cap — bounded, so a
+                    // persistently unvalidated completion still ends.
+                    validation_poke_used = true;
                 }
                 confidence_spike_challenged |= confidence_spike_challenge;
                 next_message = message;
@@ -405,6 +454,7 @@ pub(super) async fn run_single_message_command_capture_with_auto_poke(
     let mut outputs = Vec::new();
     let mut turns_completed = 0usize;
     let mut confidence_spike_challenged = false;
+    let mut validation_poke_used = false;
     let mut gate_digest_delivered = false;
     loop {
         outputs.push(agent.run_once_capture(&next_message).await?);
@@ -445,13 +495,21 @@ pub(super) async fn run_single_message_command_capture_with_auto_poke(
                 confidence_spike_challenge,
                 ..
             }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns)
+                    && validation_poke_used
+                {
                     if let Some(max_turns) = max_turns {
                         outputs.push(format!(
                             "We stopped poking after {max_turns} turn(s); the agent's completion confidence still needs validation."
                         ));
                     }
                     break;
+                }
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    // One validation poke past the cap, as in the plain
+                    // loop: the completion gate must not be starved by
+                    // the work budget it exists to judge.
+                    validation_poke_used = true;
                 }
                 confidence_spike_challenged |= confidence_spike_challenge;
                 next_message = message;
@@ -520,6 +578,7 @@ pub(super) async fn run_single_message_command_ndjson(
     let mut result: Result<()> = Ok(());
     let mut turns_completed = 0usize;
     let mut confidence_spike_challenged = false;
+    let mut validation_poke_used = false;
     let mut gate_digest_delivered = false;
     loop {
         let turn_result = {
@@ -593,7 +652,9 @@ pub(super) async fn run_single_message_command_ndjson(
                 message,
                 confidence_spike_challenge,
             }) => {
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns)
+                    && validation_poke_used
+                {
                     if let Some(max_turns) = max_turns {
                         write_json_line(
                             &mut stdout,
@@ -606,6 +667,12 @@ pub(super) async fn run_single_message_command_ndjson(
                         )?;
                     }
                     break;
+                }
+                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                    // One validation poke past the cap, as in the plain
+                    // loop: the completion gate must not be starved by
+                    // the work budget it exists to judge.
+                    validation_poke_used = true;
                 }
                 confidence_spike_challenged |= confidence_spike_challenge;
                 next_message = message;

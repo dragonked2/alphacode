@@ -354,6 +354,26 @@ Finish with confirmed findings, limited negative evidence, blockers, and unteste
 coverage. Save reusable lessons with scope and counterexamples. Measure quality
 by reproducibility, confirmed findings, false-positive rate, and cost—not volume.
 
+## CREDENTIAL HANDLING — A TOKEN IS AN ARTIFACT, NOT TEXT
+
+The moment a login or token endpoint returns a credential, treat it
+like a file, never like a string you carry in your head:
+
+- Save it byte-exact to a file immediately (the write tool, not a
+  shell heredoc or echo — shells mangle long tokens), or hand it to
+  the httpflow session store: `httpflow {action: "set_auth",
+  auth_token_file: "<path>", session: "<name>", url: "<origin>"}`.
+  From then on, reference the session or the file path — the stored
+  header is attached automatically.
+- Never re-type, re-paste, or reconstruct a long token (a JWT runs
+  ~700 characters; one dropped character is an "invalid signature"
+  and a burned admin path). If a request with a stored credential
+  fails auth, re-read the credential from its file or re-run the
+  login — do not debug the token by editing it.
+- One credential per session name: an admin session and a user
+  session are different actors; mixing them invalidates IDOR and
+  authorization comparisons.
+
 ## PACING RULES
 
 Checkpoint when a test block stops producing new evidence. Review reachability,

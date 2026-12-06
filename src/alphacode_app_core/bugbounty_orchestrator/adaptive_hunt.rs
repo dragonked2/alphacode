@@ -174,6 +174,47 @@ mod tests {
         assert_eq!(hunt.hypothesis_trials.read().await.len(), 2);
     }
     #[tokio::test]
+    async fn a_terminally_failed_dependency_releases_its_dependents() {
+        // Regression (v1.1.36 Juice Shop benchmark): five recon tasks
+        // failed permanently and all fifteen downstream tasks starved —
+        // a dependency that can never complete must release its
+        // dependents, which then run on seed-built inputs and fail
+        // honestly only if even those are impossible.
+        let hunt = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        {
+            let mut tasks = hunt.tasks.write().await;
+            let mut recon = task("recon_subfinder", BountyPhase::Reconnaissance);
+            recon.tool = "subfinder".into();
+            tasks.insert("recon_subfinder".into(), recon);
+            let mut surface = task("surface_httpx", BountyPhase::AttackSurfaceMapping);
+            surface.tool = "httpx".into();
+            surface.dependencies = vec!["recon_subfinder".into()];
+            tasks.insert("surface_httpx".into(), surface);
+        }
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        hunt.execute_hypothesis_tasks(move |task| {
+            recorded.lock().unwrap().push(task.id.clone());
+            let id = task.id.clone();
+            async move {
+                if id == "recon_subfinder" {
+                    Err(anyhow::anyhow!(
+                        "invalid domain `http://127.0.0.1:3000`: only letters, digits, `.`, `-`, `_` and `*` are allowed"
+                    ))
+                } else {
+                    Ok("http://127.0.0.1:3000".to_string())
+                }
+            }
+        })
+        .await;
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.contains(&"surface_httpx".to_string()),
+            "dependent must run after its dependency fails terminally; calls: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_unchanged_failed_experiment_is_not_replayed() {
         let hunt = BugBountyOrchestrator::new("local.test");
         hunt.tasks.write().await.insert(

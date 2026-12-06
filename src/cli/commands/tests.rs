@@ -10,6 +10,41 @@ fn todo(id: &str, status: &str) -> crate::todo::TodoItem {
     }
 }
 
+/// The completion-validation pushback must name the unvalidated todos.
+///
+/// Regression (v1.1.36 Juice Shop benchmark): the hunt declared
+/// COMPLETED with completed todos carrying completion_confidence 80 —
+/// below the validation threshold — and the gate's only response was a
+/// generic "validate more thoroughly" message that named nothing, so
+/// the agent re-asserted confidence instead of checking evidence. The
+/// message now lists each unvalidated completion with its score and
+/// requires unfiled observations to be filed or dispositioned.
+#[test]
+fn validation_message_names_the_unvalidated_todos() {
+    let mut weak = todo("weak", "completed");
+    weak.content = "Test for sensitive data exposure".to_string();
+    weak.completion_confidence = Some(80);
+    let mut strong = todo("strong", "completed");
+    strong.content = "Map the application".to_string();
+    strong.completion_confidence = Some(100);
+    let (message, spike) =
+        build_run_todo_validation_message(&[weak, strong], true).expect("validation must fire");
+    assert!(!spike);
+    assert!(
+        message.contains("Test for sensitive data exposure"),
+        "the unvalidated todo must be named: {message}"
+    );
+    assert!(message.contains("completion_confidence 80"));
+    assert!(
+        !message.contains("Map the application\" ("),
+        "validated todos must not be listed as unvalidated: {message}"
+    );
+    assert!(
+        message.contains("dispositioned"),
+        "unfiled observations must be called out: {message}"
+    );
+}
+
 /// The headless run auto-poke budget must be finite by default: an unset
 /// env var used to mean "poke forever" while any todo stayed incomplete.
 #[test]
