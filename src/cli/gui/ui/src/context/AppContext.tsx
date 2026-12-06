@@ -6,6 +6,7 @@ export type MainViewTab = 'chat' | 'terminal' | 'diff' | 'explorer' | 'recon' | 
 export type SettingsSection =
   | 'providers'
   | 'models'
+  | 'connectors'
   | 'config'
   | 'doctor'
   | 'memory'

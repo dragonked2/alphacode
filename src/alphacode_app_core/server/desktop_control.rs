@@ -230,6 +230,12 @@ pub(super) async fn execute(
             "completed": completed, "intention": intention, "swarm": swarm, "swarm_plan": swarm_plan}),
         );
     }
+    // MCP server statuses live in the MCP layer's process-level store, not
+    // in the agent, so this read stays available while the agent is busy.
+    if action == "mcp_status" {
+        let servers = crate::mcp::server_statuses();
+        return Ok(json!({ "servers": servers }));
+    }
     let agent = sessions
         .read()
         .await
@@ -295,7 +301,7 @@ pub(super) async fn execute(
             Ok(json!({"cancelled": true}))
         }
         "history" | "state" | "model_state" | "input_capabilities" | "refresh_auth" | "model"
-        | "model_route" | "effort" | "rename" | "save" | "unsave" | "tools" => {
+        | "model_route" | "effort" | "rename" | "save" | "unsave" | "tools" | "mcp_reload" => {
             let mut agent = agent
                 .try_lock()
                 .map_err(|_| anyhow::anyhow!("Chat is working; try again when it is ready"))?;
@@ -413,6 +419,28 @@ pub(super) async fn execute(
                     )
                     .await;
                     Ok(json!({"saved": saved, "label": label}))
+                }
+                "mcp_reload" => {
+                    // The connectors hub edits mcp.json on disk; picking the
+                    // change up in this live session is exactly the existing
+                    // `mcp` tool reload path, invoked through the registry.
+                    let registry = agent.registry();
+                    let ctx = crate::alphacode_tool_core::ToolContext {
+                        session_id: id.to_string(),
+                        message_id: "desktop-mcp-reload".to_string(),
+                        tool_call_id: "desktop-mcp-reload".to_string(),
+                        working_dir: agent.working_dir().map(std::path::PathBuf::from),
+                        stdin_request_tx: None,
+                        graceful_shutdown_signal: None,
+                        execution_mode: crate::alphacode_tool_core::ToolExecutionMode::Direct,
+                    };
+                    // The reload can take seconds (it respawns servers);
+                    // never hold the agent lock across it.
+                    drop(agent);
+                    let output = registry
+                        .execute("mcp", json!({ "action": "reload" }), ctx)
+                        .await?;
+                    Ok(json!({ "reloaded": true, "output": output.output }))
                 }
                 _ => {
                     // Unreachable by construction today: the outer match

@@ -27,6 +27,7 @@ import {
   Pause,
   Play,
   LogOut,
+  Plug,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp, type SettingsSection } from '../../context/AppContext';
@@ -43,6 +44,7 @@ import {
   type ScheduleResult,
 } from '../../services/bridge';
 import { cn } from '../../utils/helpers';
+import { ConnectorsHub } from './ConnectorsHub';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useRequestEpoch } from '../../utils/useRequestEpoch';
 import { buildModelChoices } from '../../utils/modelChoices';
@@ -458,6 +460,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const sections: { id: SettingsSection; labelEn: string; labelAr: string; icon: React.ReactNode }[] = [
     { id: 'providers', labelEn: 'Providers & Accounts', labelAr: 'المزودات والحسابات', icon: <Key size={15} /> },
     { id: 'models', labelEn: 'Models & Agent Roles', labelAr: 'النماذج وأدوار الوكلاء', icon: <Cpu size={15} /> },
+    { id: 'connectors', labelEn: 'Connectors', labelAr: 'الموصلات', icon: <Plug size={15} /> },
     { id: 'config', labelEn: 'Config & Arabic', labelAr: 'الإعدادات والعربية', icon: <Sliders size={15} /> },
     { id: 'doctor', labelEn: 'Doctor & Usage', labelAr: 'التشخيص والاستهلاك', icon: <Stethoscope size={15} /> },
     { id: 'memory', labelEn: 'Memory & Schedule', labelAr: 'الذاكرة والجدولة', icon: <Brain size={15} /> },
@@ -967,6 +970,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 )}
               </div>
             )}
+
+            {/* ── Section: Connectors (MCP hub) ── */}
+            {section === 'connectors' && <ConnectorsHub />}
 
             {/* ── Section: Models & Agent Role Mapping (/agents) ── */}
             {section === 'models' && (
