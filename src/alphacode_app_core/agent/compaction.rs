@@ -126,6 +126,7 @@ impl Agent {
                 // model to a 16K local server). Keep both its budget and its
                 // observed-token estimate aligned with the active provider.
                 manager.set_budget(context_limit);
+                manager.set_compaction_trigger_tokens(self.provider.compaction_trigger_tokens());
                 let (dropped, usage_pct) = {
                     let all_messages = self.session.provider_messages();
                     // Do NOT fake the observed token count up to the limit
@@ -212,7 +213,7 @@ impl Agent {
         if let Ok(mut manager) = compaction.try_write() {
             let provider_messages = self.session.messages_for_provider();
             manager.reset();
-            manager.set_budget(self.provider.context_window());
+            manager.sync_budget_for_provider(&*self.provider);
             if let Some(state) = self.session.compaction.as_ref() {
                 manager.restore_persisted_state_with(state, &provider_messages);
             } else {
@@ -334,8 +335,13 @@ impl Agent {
         let compaction = self.registry.compaction();
         let should_compact = match compaction.try_read() {
             Ok(manager) => {
-                let usage = manager.context_usage_with(self.session.provider_messages());
+                let messages = self.session.provider_messages();
+                let usage = manager.context_usage_with(messages);
+                // The percentage rule, or the model's absolute working-set
+                // trigger when it carries one (a 256k trigger inside a 2M
+                // window is only ~13% usage and would never reach 85%).
                 usage >= Self::PROACTIVE_COMPACTION_THRESHOLD
+                    || manager.soft_compaction_reached_with(messages)
             }
             Err(_) => return false,
         };

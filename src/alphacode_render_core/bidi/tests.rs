@@ -497,6 +497,113 @@ fn golden_buffer_mixed_arabic_code_and_numbers() {
 }
 
 #[test]
+fn golden_buffer_session_title_line() {
+    // The acceptance case from the field: a session titled "سلام عليكم"
+    // reached the session panel (and the window tab) letter-reversed while
+    // the transcript rendered it correctly. These are the two buffer shapes
+    // a grid surface may receive, one per shaping mode.
+    with_arabic_shaping_mode(ArabicShapingMode::StandardUnicode, || {
+        // Native-shaping terminals receive the logical text untouched.
+        assert_eq!(golden_row("سلام عليكم", 24), "سلام عليكم");
+    });
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        let row = golden_row("سلام عليكم", 24);
+        // The bug's signature is raw logical-order standard Arabic reaching
+        // the cells (an LTR buffer then paints it reversed). Correct legacy
+        // output is shaped presentation forms in visual order: no standard
+        // Arabic block codepoints may survive, and the row must not equal
+        // the logical string.
+        assert_ne!(row, "سلام عليكم", "logical order leaked into the buffer");
+        assert!(
+            !row.chars().any(|c| ('\u{0620}'..='\u{064A}').contains(&c)),
+            "unshaped standard Arabic reached the buffer: {row:?}"
+        );
+    });
+}
+
+#[test]
+fn golden_buffer_mixed_stats_line_keeps_latin_runs_intact() {
+    // The drift case from the field: an Arabic status sentence carrying
+    // Latin stats. Embedded runs keep their internal order and digits are
+    // never flipped, in both shaping modes.
+    let text = "اكتمل في 5.0s · avg 14.4 tok/s";
+    for mode in [
+        ArabicShapingMode::PresentationForms,
+        ArabicShapingMode::StandardUnicode,
+    ] {
+        with_arabic_shaping_mode(mode, || {
+            let row = golden_row(text, 48);
+            assert!(row.contains("5.0s"), "duration corrupted: {row:?}");
+            assert!(row.contains("14.4"), "rate corrupted: {row:?}");
+            assert!(row.contains("tok/s"), "unit corrupted: {row:?}");
+            assert!(!row.contains("s0.5"), "duration reversed: {row:?}");
+            assert!(!row.contains("4.41"), "rate reversed: {row:?}");
+        });
+    }
+}
+
+#[test]
+fn golden_buffer_arabic_question_mark_stays_with_its_word() {
+    // Arabic punctuation attaches to the Arabic run: the ؟ follows its word
+    // (in visual order it lands on the word's left, never detached at the
+    // row's leading edge or flipped to the wrong side of the sentence).
+    let text = "سألته: ليه؟";
+    with_arabic_shaping_mode(ArabicShapingMode::StandardUnicode, || {
+        assert_eq!(golden_row(text, 24), text);
+    });
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        let row = golden_row(text, 24);
+        let mark = row.find('؟').expect("question mark lost");
+        assert!(mark > 0, "question mark detached to the row edge: {row:?}");
+    });
+}
+
+#[test]
+fn golden_buffer_emoji_prefix_stays_attached() {
+    // A leading emoji in an Arabic line must occupy its two cells at the
+    // row's visual start, not detach or swallow the first Arabic glyph.
+    let text = "🎉 اكتمل العمل";
+    with_arabic_shaping_mode(ArabicShapingMode::StandardUnicode, || {
+        assert_eq!(golden_row(text, 24), text);
+    });
+    with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
+        let row = golden_row(text, 24);
+        assert!(row.contains('🎉'), "emoji lost or detached: {row:?}");
+        assert!(
+            !row.chars().any(|c| ('\u{0620}'..='\u{064A}').contains(&c)),
+            "unshaped standard Arabic reached the buffer: {row:?}"
+        );
+    });
+}
+
+#[test]
+fn visual_cursor_round_trips_on_mixed_code_switched_text() {
+    // Composer editing (code-switching mid-sentence is the normal pattern):
+    // every grapheme boundary's visual column must map back to the same
+    // logical byte offset, in both shaping modes, or the caret lands inside
+    // the wrong word while editing.
+    use unicode_segmentation::UnicodeSegmentation;
+    let text = "اكتب foo هنا 123";
+    for mode in [
+        ArabicShapingMode::PresentationForms,
+        ArabicShapingMode::StandardUnicode,
+    ] {
+        with_arabic_shaping_mode(mode, || {
+            for (byte, _) in text.grapheme_indices(true) {
+                let col = visual_cursor_col_for_text(text, byte);
+                assert_eq!(
+                    byte_offset_for_visual_col_in_text(text, col),
+                    byte,
+                    "cursor round-trip failed at byte {byte} in {text:?}"
+                );
+            }
+            let end = visual_cursor_col_for_text(text, text.len());
+            assert_eq!(byte_offset_for_visual_col_in_text(text, end), text.len());
+        });
+    }
+}
+
+#[test]
 fn golden_buffer_multiline_corpus_rows_are_independent() {
     with_arabic_shaping_mode(ArabicShapingMode::PresentationForms, || {
         let lines = prepare_rtl_lines(vec![
