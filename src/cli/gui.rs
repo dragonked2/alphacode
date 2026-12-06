@@ -316,6 +316,21 @@ struct BridgeRequest {
     /// Optional display name for `workspace_add`.
     #[serde(default)]
     name: Option<String>,
+    /// Original file name for `save_upload`.
+    #[serde(default)]
+    file_name: Option<String>,
+    /// Base64 chunk payload for `save_upload`.
+    #[serde(default)]
+    data: Option<String>,
+    /// Upload identifier grouping the chunks of one `save_upload` file.
+    #[serde(default)]
+    upload_id: Option<String>,
+    /// Zero-based chunk index for `save_upload`.
+    #[serde(default)]
+    chunk_index: Option<u32>,
+    /// Total chunk count for `save_upload`.
+    #[serde(default)]
+    chunk_count: Option<u32>,
 }
 
 struct DesktopInput {
@@ -1294,6 +1309,10 @@ use session_operations::{
 
 mod workspace_files;
 use workspace_files::{lexically_normalize_path, pick_folder};
+
+mod uploads;
+#[cfg(test)]
+use uploads::{UPLOAD_CHUNK_BYTES, save_upload_chunk};
 
 mod chat_lifecycle;
 

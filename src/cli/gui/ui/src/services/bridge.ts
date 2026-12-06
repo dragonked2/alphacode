@@ -1971,6 +1971,33 @@ class BridgeService {
     return { path: String(res.path), bytes_written: Number(res.bytes_written ?? 0) };
   }
 
+  /** Send one base64 chunk of a CAD upload to the daemon's `save_upload`
+   *  action. The composer drives the chunk loop; the daemon assembles the
+   *  chunks in its per-session uploads directory and, on the final chunk,
+   *  returns the absolute path the file was saved at. Bytes cross as
+   *  base64 and are never decoded as text, so binary formats (STL)
+   *  survive intact. */
+  async saveUploadChunk(args: {
+    fileName: string;
+    uploadId: string;
+    chunkIndex: number;
+    chunkCount: number;
+    data: string;
+  }): Promise<{ path?: string; bytes_written?: number; complete?: boolean }> {
+    return this.request<{ path?: string; bytes_written?: number; complete?: boolean }>(
+      {
+        action: 'save_upload',
+        file_name: args.fileName,
+        upload_id: args.uploadId,
+        chunk_index: args.chunkIndex,
+        chunk_count: args.chunkCount,
+        data: args.data,
+        session_id: this.activeSessionId,
+      },
+      120000,
+    );
+  }
+
   async createDir(path: string): Promise<{ path: string }> {
     const res = await this.request<{ path: string }>({
       action: 'create_dir',
