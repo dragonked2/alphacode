@@ -89,10 +89,10 @@ pub fn parse_stl(bytes: &[u8]) -> Result<StlReport> {
             triangles += 1;
         } else if let Some(rest) = line.strip_prefix("vertex ") {
             let mut it = rest.split_whitespace();
-            if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
-                if let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) {
-                    bounds.push(x, y, z);
-                }
+            if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next())
+                && let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse())
+            {
+                bounds.push(x, y, z);
             }
         }
     }
@@ -143,10 +143,10 @@ pub fn parse_obj(bytes: &[u8]) -> Result<ObjReport> {
                 saw_geometry = true;
                 report.vertices += 1;
                 let mut it = rest.split_whitespace();
-                if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next()) {
-                    if let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse()) {
-                        bounds.push(x, y, z);
-                    }
+                if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next())
+                    && let (Ok(x), Ok(y), Ok(z)) = (x.parse(), y.parse(), z.parse())
+                {
+                    bounds.push(x, y, z);
                 }
             }
             "vt" => report.texture_vertices += 1,

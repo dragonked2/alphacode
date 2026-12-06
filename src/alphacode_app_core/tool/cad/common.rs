@@ -41,19 +41,6 @@ impl Bounds {
     pub fn is_empty(&self) -> bool {
         !self.min[0].is_finite()
     }
-
-    /// `[width, depth, height]` once at least one point was seen.
-    pub fn size(&self) -> Option<[f64; 3]> {
-        if self.is_empty() {
-            None
-        } else {
-            Some([
-                self.max[0] - self.min[0],
-                self.max[1] - self.min[1],
-                self.max[2] - self.min[2],
-            ])
-        }
-    }
 }
 
 impl Default for Bounds {

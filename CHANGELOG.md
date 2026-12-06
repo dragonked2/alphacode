@@ -4,6 +4,159 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.38]
+
+This release folds five concurrent improvement branches into one cut. It is a
+reliability and capability release: the agent now detects and aborts stalled
+runs, checks its own citations against the files on disk, refuses to burn budget
+on identical verification loops, classifies browser `evaluate` failures by cause,
+and gains native CAD inspection — plus the depth pass on the bug-bounty ladders
+and a GUI-wide visual pass.
+
+### Added
+
+- **Native CAD/BIM tools: `cad_inspect` and `cad_dxf`.** `cad_inspect`
+  (read-only) parses the open formats with hand-rolled, bounded parsers — ASCII
+  DXF (layers, blocks, entity counts, dimension measurements, bounds), IFC
+  (schema, element counts by class, storeys), STL (ascii and binary), OBJ, and
+  SVG — treating every file as untrusted data with a 64 MiB cap and nothing
+  embedded ever executed; binary DXF and DWG are refused with actionable
+  "re-save as ASCII DXF" errors. `cad_dxf` writes deterministic R12 DXF from a
+  structured spec (layers with ACI colours; line/circle/arc/polyline/rect/text/
+  dimension), validating the whole spec before a byte is written and refusing to
+  overwrite unless asked. A bundled `cad` skill family (with `autocad`, `revit`,
+  `freecad-blender`, `sketchup`, and `file-analysis` references) documents the
+  honest support matrix: native parse/generate for open formats, script
+  generation for the licensed apps, and DWG/RVT/SKP/STEP/FBX parsing stated as
+  not supported.
+- **Run supervisor with stall detection and durable run records.** `alphacode
+  run` (plain, capture/JSON, and ndjson) now supervises on *agent progress*
+  (token usage, completed turns, activity marks), never socket chatter. No
+  progress for `ALPHACODE_RUN_STALL_SECS` (default 180s; 0 disables) aborts the
+  turn, finalizes the record as `stalled`, and exits non-zero with a message
+  that distinguishes "transport never responded" from "stalled after N turns".
+  A per-turn deadline (`ALPHACODE_RUN_TURN_DEADLINE_SECS`, default 3600s) bounds
+  trickling turns. Every run writes `sessions/<id>.run.json` (write-then-rename,
+  refreshed each poll) so a killed or stalled run leaves partial state on disk
+  and the session stays resumable via `--resume`.
+- **Citation checking for review output.** `claim_checker::check_citations`
+  resolves every `path:line` citation in a report against the file on disk
+  (Supported / Contradicted / Unverifiable). A claim whose cited line assigns or
+  receives the "undefined" variable is contradicted by its own citation; the
+  benchmark's fabricated `NameError` shape is reproduced as a fixture test.
+  Contradicted citations are surfaced by name in the quality gate.
+- **Verification-budget advisory.** `BudgetEnforcer` tracks identical successful
+  repeats (call + output fingerprints, bounded, cleared per turn). From the
+  second identical success the tool result carries a "treat the result as
+  verified and move on" note — advisory only, never a block; a re-run after a
+  real change produces different output and the fingerprint misses.
+- **Repetition cache and done latch.** A read-only call whose answer is already
+  on record this turn is served the recorded result instead of re-executing,
+  and a mission-less turn whose todo list transitions to fully completed latches
+  into "report only" (turn-start baseline, so a stale completed list cannot
+  latch a fresh turn). Both apply on the serial and streaming paths.
+- **Bug-bounty hunting depth.** A vulnerability-class coverage checklist ships
+  as data (37 classes seeded from the OWASP WSTG and the orchestrator's class
+  universe) with a not-tried / tried / confirmed / ruled-out(+reason) ledger, so
+  a run report names every not-tried class. Authorization observations gain a
+  normalised body hash (volatile tokens, UUIDs, timestamps and long hex values
+  normalised out) so matrix cells are comparable across principals, with the
+  systematic roles × objects procedure in `hunt-idor`. Per-hypothesis wall-clock
+  time boxes park an exhausted hypothesis as inconclusive-with-reason, never as
+  a negative. The evidence contract (exact request, response excerpt, replay
+  command, affected principal) promotes to the findings-lifecycle gate.
+- **Juice Shop capability ladders.** `hunt-jwt` gains a completion ladder
+  (inventory → alg=none → RS256→HS256 confusion → kid manipulation → claim
+  forgery proven at state level → coupon path end to end); a new
+  `hunt-anti-automation` skill maps gates and reuse; `hunt-business-logic` gains
+  workflow state chains with a per-actor ledger; `hunt-xss` gains the real-
+  frontend path (driving the browser tool, hash-fragment delivery, in-page
+  verification); `hunt-xxe` gains an expansion-DoS tuning ladder that stays
+  bounded-proof only in production; and the main skill gains hidden-surface and
+  input-validation procedures plus environment-bound classification (a wall is
+  ruled out with the exact missing prerequisite named, never reported as
+  "tested, nothing found").
+- **Environment-bound and input-validation coverage classes.** The coverage
+  checklist grows to 37 classes with `anti-automation`, `hidden-surface`,
+  `input-validation`, and `environment-bound`; the main skill rules a class out
+  with the missing prerequisite named (a Web3 proof needs a chain/RPC key, an
+  LLM-target proof needs the target-side endpoint) instead of recording an
+  untested class as a negative.
+- **`gate_corpus_tests.rs`.** The destructive-command classifier's benign/held/
+  catastrophic corpus now lives in the repo, so future gate changes are scored
+  against a measured baseline rather than ad-hoc probes.
+- **`httpflow set_auth`.** A bearer or API credential can be stored per session
+  and origin (read byte-exact from `auth_token_file`, never echoed) and attached
+  to later same-origin requests.
+
+### Changed
+
+- **Browser `evaluate` failures are classified by cause.** A conservative
+  pre-flight balance scanner (string/template/regex/comment aware) fails
+  definitely-broken scripts client-side as `[eval-error: syntax]` before they
+  are sent; a script that is balanced on its own but breaks in the bridge-
+  wrapped form is tagged `[eval-error: bridge]` (a wrapping/parser limit, not a
+  syntax error). Classification reads a comment-skipping view so comment-leading
+  and regex-leading expressions take the return-wrapped path, and every eval
+  failure preserves the full original message.
+- **Destructive-command gate stops over-firing.** The classifier now resolves
+  `$ALPHACODE_SCRATCH_DIR` and `TMPDIR` (a poisoned value is expanded and
+  graded, never exempted), skips `dd`'s `if=` read as a target, and tracks `cd`
+  segments for resolution while grading against the session's directory. The
+  in-repo corpus went from 21/32 to 36/36 correct with zero catastrophic misses.
+  The Prompt reason names the concrete targets, the refusal names the held
+  command, and the bash tool schema asks the model to include a substantive
+  `justification` on the first attempt.
+- **`open` recovers common argument aliases.** `url` and `path` are accepted as
+  serde aliases for `target`; the missing-required error now names the keys that
+  were received (never values) so a near-miss field name is visible; the tool
+  description states plainly that it opens files in desktop apps and is not the
+  browser tool's navigation.
+- **One severity vocabulary and token discipline in the GUI.** A new
+  `--ac-sev-{critical,high,medium}` scale in both themes, plus `--ac-info-border`
+  and `--ac-on-danger`, is applied to the vulnerability alert and recon
+  dashboard; `--ac-term-*` terminal-chrome tokens replace hard-coded pastels in
+  the terminal card and payload inset; and the diff viewer rides the existing
+  `--ac-diff-*` tokens. ToolCard and ReconDashboard are guarded by a test that
+  bans hard-coded hex so palette tints cannot creep back. The pinned todo band
+  default is locked off with a regression test.
+- **Settings and the GUI modals rewritten.** The Settings dialog has a fixed
+  height, grouped navigation with a search box (Enter jumps to the first match;
+  Escape clears before it closes), and reworked Providers/accounts, Usage &
+  health, Appearance, Workspace, and Memory & schedule sections on one quiet
+  field and button language; the command palette, tools catalogue, model picker,
+  command input, rewind, and quick-open dialogs share the same neutral style.
+  Icon-only buttons keep accessible names, provider rows and tool cards use
+  `aria-pressed`, labels are linked with `htmlFor`, and user-supplied names are
+  wrapped in `<bdi>` for RTL. Behaviour and handlers are unchanged.
+- **Parallel tool calls are spelled out in the system prompt.** The prompt now
+  instructs emitting all independent calls in one response (they execute
+  concurrently; serialising them multiplies round-trips and input tokens).
+
+### Fixed
+
+- **`-D warnings` is clean across the merged tree.** The DXF parser's nested
+  `match`es were collapsed to let-chains, and the clippy gates the individual
+  branches failed on CI (dead `record_path`, redundant closure, collapsible
+  `if`s, a nested `match` with `expect()`) are fixed in their own branches.
+  The `bash` command description was compressed back under the 100-token
+  per-parameter cap without losing the POSIX/forward-slash/prefix guidance.
+
+### Integration notes
+
+- **Five branches merged, no work dropped.** PRs #126–#130 were merged into the
+  release branch with conflicts resolved by keeping every side's behavior:
+  `budget_enforcer.rs` and `streamed_tool_results.rs` keep both the #125
+  repetition cache / done latch and the #126 verification-budget success note
+  (the streaming path records the read-only completion, refreshes the todo
+  latch, then appends the verification note); the bug-bounty skill sections and
+  the 4/37-class coverage checklist are strict supersets; and the Settings
+  rewrite (a wholesale replacement) wins over the two-line light-theme fix in
+  the old file because it moves both call sites onto the token classes anyway.
+- **Non-ASCII arrow preserved.** The verification checkpoint text and its tests
+  retain the `47 → 14` arrow; `cargo fmt`, `cargo check --workspace --tests`, and
+  the GUI suite (101 pass / 0 fail / 2 skipped) are the gates run on this cut.
+
 ## [1.1.37]
 
 ### Added

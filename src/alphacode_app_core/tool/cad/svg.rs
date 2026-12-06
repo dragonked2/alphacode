@@ -46,12 +46,11 @@ fn attr(tag_body: &str, name: &str) -> Option<String> {
             let rest = tag_body[i + name.len()..].trim_start();
             if let Some(rest) = rest.strip_prefix('=') {
                 let rest = rest.trim_start();
-                if let Some(q) = rest.chars().next() {
-                    if q == '"' || q == '\'' {
-                        if let Some(end) = rest[1..].find(q) {
-                            return Some(rest[1..1 + end].to_string());
-                        }
-                    }
+                if let Some(q) = rest.chars().next()
+                    && (q == '"' || q == '\'')
+                    && let Some(end) = rest[1..].find(q)
+                {
+                    return Some(rest[1..1 + end].to_string());
                 }
             }
         }
@@ -132,10 +131,10 @@ pub fn parse_svg(bytes: &[u8]) -> Result<SvgReport> {
                     // Searching "href" also matches the tail of "xlink:href"
                     // (the ':' is a word boundary), so one search counts both
                     // spellings exactly once.
-                    if let Some(v) = attr(tag, "href") {
-                        if !v.starts_with('#') {
-                            external += 1;
-                        }
+                    if let Some(v) = attr(tag, "href")
+                        && !v.starts_with('#')
+                    {
+                        external += 1;
                     }
                     i = j + gt + 1;
                     continue;
