@@ -188,3 +188,84 @@ fn eval_not_defined_suggests_page_world() {
     let message = error.to_string();
     assert!(message.contains("page_world"));
 }
+
+/// Indexing into an undefined value is a runtime error in a script that
+/// *did* run — unlike `is not defined`, switching worlds is not the first
+/// fix; the hint must send the agent to an existence check instead.
+#[test]
+fn eval_undefined_property_access_suggests_existence_check() {
+    let firefox = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!(
+            "Evaluate error: TypeError: can't access property 1, window.IJ_values is undefined"
+        ),
+    )
+    .to_string();
+    assert!(firefox.contains("indexed into is undefined"), "{firefox}");
+    assert!(firefox.contains("typeof window.IJ_values"), "{firefox}");
+    assert!(firefox.contains("window.IJ_values?.[1]"), "{firefox}");
+    assert!(
+        !firefox.contains("isolated eval world cannot see"),
+        "must not take the not-defined branch: {firefox}"
+    );
+
+    let chrome = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!(
+            "Evaluate error: TypeError: Cannot read properties of undefined (reading '1')"
+        ),
+    )
+    .to_string();
+    assert!(chrome.contains("indexed into is undefined"), "{chrome}");
+    assert!(chrome.contains("optional chaining"), "{chrome}");
+}
+
+/// The bridge's own page-world-restriction wording (and the classic CSP
+/// wording) must both land on the security-restriction branch, whose hint
+/// now names the isolated-world retry instead of only suggesting a snapshot.
+#[test]
+fn eval_page_world_restricted_suggests_isolated_world() {
+    let restricted = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!(
+            "Evaluate error: Page-world evaluation is restricted by Firefox or the page CSP. Use pageWorld: false instead."
+        ),
+    )
+    .to_string();
+    assert!(restricted.contains("'page_world': false"), "{restricted}");
+    assert!(restricted.contains("action='snapshot'"), "{restricted}");
+    assert!(
+        restricted.contains("unreachable on this page"),
+        "{restricted}"
+    );
+
+    let csp = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!(
+            "Evaluate error: Refused to evaluate a string as JavaScript because it violates the following Content Security Policy directive: \"script-src 'self'\""
+        ),
+    )
+    .to_string();
+    assert!(csp.contains("'page_world': false"), "{csp}");
+    assert!(csp.contains("action='snapshot'"), "{csp}");
+}
+
+/// The new restriction patterns are full phrases, not the bare word
+/// "restricted": an unrelated error that merely mentions restriction must
+/// still fall through to the generic eval fallback.
+#[test]
+fn eval_restricted_wording_does_not_swallow_unrelated_errors() {
+    let unrelated = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!("Evaluate error: Error: the addon restricted quota was exceeded"),
+    )
+    .to_string();
+    assert!(
+        !unrelated.contains("page-world evaluation is blocked"),
+        "{unrelated}"
+    );
+    assert!(
+        unrelated.contains("Firefox rejected the script"),
+        "{unrelated}"
+    );
+}

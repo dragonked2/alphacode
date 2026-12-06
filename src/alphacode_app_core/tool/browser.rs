@@ -1707,9 +1707,12 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
             || lower.contains("unsafe-eval")
             || lower.contains("page world is not supported")
             || lower.contains("main world is not supported")
+            || lower.contains("page-world evaluation is restricted")
+            || lower.contains("page world evaluation is restricted")
+            || lower.contains("page world is restricted")
         {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: Firefox reported a script security restriction for this document. Inspect the page with action='snapshot' if available."
+                "{msg}\n\nHint: page-world evaluation is blocked on this page — Firefox or the page CSP refused the injected script. Retry the same script with 'page_world': false; the isolated eval world can still read the DOM and most page state. You can also inspect the page with action='snapshot' if available. If the value you need exists only in the page's own JS world, it is unreachable on this page — do not keep retrying page-world eval."
             );
         }
         if lower.contains("evaluate timed out") {
@@ -1748,6 +1751,13 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
         if lower.contains("is not defined") || lower.contains("can't find variable") {
             return anyhow::anyhow!(
                 "{msg}\n\nHint: the script referenced something the isolated eval world cannot see (a page function, variable, or form handler). Retry the same script with 'page_world': true so it runs in the page's own JS context; if the error persists there, the symbol genuinely does not exist on the page."
+            );
+        }
+        if lower.contains("can't access property")
+            || (lower.contains("cannot read propert") && lower.contains("undefined"))
+        {
+            return anyhow::anyhow!(
+                "{msg}\n\nHint: the script ran, but the value it indexed into is undefined in this eval world — the page may not define it, may only set it once it has loaded, or it may live in another frame or the page world. Check it exists before indexing (for example `return typeof window.IJ_values`, or use optional chaining such as `window.IJ_values?.[1]`), wait for the page to finish loading or target the right frame, and do not retry the same indexing unchanged."
             );
         }
         if lower.contains("expected expression") {
