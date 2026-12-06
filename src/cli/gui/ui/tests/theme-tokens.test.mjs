@@ -126,6 +126,43 @@ test('shared shell classes the components rely on are defined', async () => {
   }
 });
 
+// ---- Full-polish pass: severity scale, terminal chrome, no-hex guard ----
+
+test('severity scale tokens are defined in both themes and meet AA on canvas', async () => {
+  const css = await cssText();
+  const themes = [
+    ['dark', hexTokens(tokenBlock(css, ':root {'))],
+    ['light', hexTokens(tokenBlock(css, 'html.light,'))],
+  ];
+  for (const [theme, tokens] of themes) {
+    for (const name of ['--ac-sev-critical', '--ac-sev-high', '--ac-sev-medium']) {
+      assert.ok(tokens[name], `${theme}: missing ${name}`);
+      const ratio = contrast(tokens[name], tokens['--ac-bg-canvas']);
+      assert.ok(ratio >= 4.5, `${theme}: ${name} on canvas is ${ratio.toFixed(2)}:1 (< 4.5)`);
+    }
+  }
+  for (const name of ['--ac-sev-critical-bg', '--ac-sev-critical-border', '--ac-sev-critical-solid',
+    '--ac-sev-high-bg', '--ac-sev-high-border', '--ac-sev-high-solid',
+    '--ac-sev-medium-bg', '--ac-sev-medium-border', '--ac-sev-medium-solid', '--ac-info-border']) {
+    assert.ok(css.includes(`${name}:`), `missing token ${name}`);
+  }
+});
+
+test('terminal chrome tokens are defined (dark in both themes by design)', async () => {
+  const css = await cssText();
+  const dark = hexTokens(tokenBlock(css, ':root {'));
+  for (const name of ['--ac-term-bg', '--ac-term-bar', '--ac-term-dot-close', '--ac-term-dot-min', '--ac-term-dot-max']) {
+    assert.ok(dark[name], `missing terminal token ${name}`);
+  }
+});
+
+test('tool card and recon dashboard carry no hard-coded hex colours', async () => {
+  for (const rel of ['tools/ToolCard.tsx', 'workbench/ReconDashboard.tsx']) {
+    const src = await readFile(new URL(`../src/components/${rel}`, import.meta.url), 'utf8');
+    assert.ok(!/#[0-9A-Fa-f]{6}\b/.test(src), `${rel} still contains a hard-coded hex colour`);
+  }
+});
+
 test('components do not bypass tokens with brand hex or decorative gradients', async () => {
   const files = await walk(new URL('../src/components/', import.meta.url));
   const offenders = [];
