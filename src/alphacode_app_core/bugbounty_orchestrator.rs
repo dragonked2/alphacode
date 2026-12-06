@@ -3352,10 +3352,7 @@ fn is_internal_task_tool(tool: &str) -> bool {
 /// Remove the availability-skipped tasks from `tasks` and drop every
 /// reference to them from the surviving tasks' dependency lists, so a
 /// released dependent does not keep waiting on an id that left the graph.
-fn prune_skipped_tasks(
-    tasks: &mut HashMap<String, BountyTask>,
-    skips: &[SkippedPlanStep],
-) {
+fn prune_skipped_tasks(tasks: &mut HashMap<String, BountyTask>, skips: &[SkippedPlanStep]) {
     if skips.is_empty() {
         return;
     }
@@ -3367,8 +3364,7 @@ fn prune_skipped_tasks(
     // comparison only needs the ids.
     let surviving: HashSet<String> = tasks.keys().cloned().collect();
     for task in tasks.values_mut() {
-        task.dependencies
-            .retain(|dep| surviving.contains(dep));
+        task.dependencies.retain(|dep| surviving.contains(dep));
     }
 }
 
@@ -3566,7 +3562,9 @@ mod tests {
         }
         // A dependent whose prerequisite was skipped is now runnable.
         if ids.contains("surface_httpx") {
-            let ready = orchestrator.ready_subset(&["surface_httpx".to_string()]).await;
+            let ready = orchestrator
+                .ready_subset(&["surface_httpx".to_string()])
+                .await;
             assert_eq!(
                 ready,
                 vec!["surface_httpx".to_string()],
