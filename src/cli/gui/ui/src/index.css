@@ -345,7 +345,7 @@ body.light {
 .ac-view-tab {
   min-inline-size: 0;
   flex: 0 0 auto;
-  min-block-size: 34px;
+  min-block-size: 32px;
   padding-inline: .65rem;
   border-radius: 8px;
   white-space: nowrap;
@@ -360,7 +360,7 @@ body.light {
   font-weight: 600;
 }
 .ac-view-tab[aria-current="page"] svg { color: var(--ac-gold); }
-.ac-header-actions button { min-block-size: 30px; }
+.ac-header-actions button { min-block-size: 32px; }
 
 /* Header buttons share one quiet style. "On" means a neutral lift, never a colour wash. */
 .ac-hbtn, .ac-conn {
@@ -377,11 +377,15 @@ body.light {
   -webkit-app-region: no-drag;
   transition: background-color var(--ac-motion-fast), color var(--ac-motion-fast);
 }
-.ac-hbtn--icon { padding-inline: .45rem; }
+.ac-hbtn--icon { inline-size: 32px; padding-inline: 0; justify-content: center; }
+/* Keep the button's own corners when focused instead of the global 4px. */
+.ac-hbtn:focus-visible, .ac-conn:focus-visible, .ac-view-tab:focus-visible { border-radius: 8px; }
+/* Space the three groups (views, status, utilities) apart without drawing lines. */
+.ac-conn { margin-inline: .5rem; }
 .ac-hbtn:hover, .ac-conn:hover { background: color-mix(in srgb, var(--ac-text) 8%, transparent); color: var(--ac-text); }
 .ac-hbtn[aria-pressed="true"] { background: color-mix(in srgb, var(--ac-text) 13%, transparent); color: var(--ac-text); }
 .ac-hbtn-count { font-size: 11px; font-variant-numeric: tabular-nums; color: var(--ac-text-dim); }
-.ac-conn { flex-shrink: 1; min-inline-size: 0; max-inline-size: 11rem; }
+.ac-conn { flex-shrink: 1; min-inline-size: 0; max-inline-size: 11rem; min-block-size: 32px; }
 .ac-conn-dot { inline-size: 7px; block-size: 7px; border-radius: 50%; flex-shrink: 0; }
 .ac-conn[data-status="connecting"] { color: var(--ac-warning); }
 .ac-conn[data-status="disconnected"] { color: var(--ac-danger); background: var(--ac-danger-bg); font-weight: 600; }

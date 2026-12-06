@@ -153,7 +153,7 @@ export function HeaderBar({
           style={drag as CSSProperties}
         >
           <BrandMark />
-          <span className="text-sm font-bold tracking-tight hidden sm:inline" style={{ color: 'var(--ac-text)' }}>
+          <span className="text-[13px] font-semibold tracking-tight hidden sm:inline" style={{ color: 'var(--ac-text)' }}>
             {t('appTitle')}
           </span>
         </div>
@@ -286,13 +286,13 @@ export function HeaderBar({
         </div>
 
         {nativeWindow && <>
-        <span className="w-[1px] h-4 bg-[var(--ac-border)] mx-0.5 shrink-0" />
+        <span aria-hidden="true" className="w-px h-4 bg-[var(--ac-border)] mx-2 shrink-0" />
 
         {/* Native Window Controls */}
         <div className="flex items-center gap-0.5 shrink-0" style={noDrag as CSSProperties}>
           <button
             onClick={() => sendWindowEvent('minimize')}
-            className="h-7 w-7 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
+            className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
             title={isAr ? 'تصغير' : 'Minimize'}
             aria-label={isAr ? 'تصغير' : 'Minimize'}
           >
@@ -300,7 +300,7 @@ export function HeaderBar({
           </button>
           <button
             onClick={() => sendWindowEvent('maximize')}
-            className="h-7 w-7 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
+            className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] transition cursor-pointer"
             title={isAr ? 'تكبير / استعادة' : 'Maximize / Restore'}
             aria-label={isAr ? 'تكبير / استعادة' : 'Maximize / Restore'}
           >
@@ -308,7 +308,7 @@ export function HeaderBar({
           </button>
           <button
             onClick={() => sendWindowEvent('close')}
-            className="h-7 w-7 flex items-center justify-center rounded-lg hover:bg-rose-600 hover:text-white text-[var(--ac-text-muted)] transition cursor-pointer"
+            className="h-8 w-8 flex items-center justify-center rounded-lg hover:bg-rose-600 hover:text-white text-[var(--ac-text-muted)] transition cursor-pointer"
             title={isAr ? 'إغلاق' : 'Close'}
             aria-label={isAr ? 'إغلاق' : 'Close'}
           >
