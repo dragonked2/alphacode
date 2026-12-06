@@ -408,6 +408,7 @@ impl Bridge {
             "preview_media" => self.preview_media(&request).await,
             "write_file" => self.write_file(&request).await,
             "create_file" => self.create_file(&request).await,
+            "save_upload" => self.save_upload(&request).await,
             "create_dir" => self.create_dir(&request).await,
             "delete_path" => self.delete_path(&request).await,
             "rename_path" => self.rename_path(&request).await,
