@@ -57,6 +57,52 @@ description: Account recovery lifecycle hunting — password reset tokens, email
 After any successful recovery, verify each of these is revoked; survivors are findings:
 existing web sessions · mobile refresh tokens · API keys / personal access tokens · passkeys (per program model — at minimum, their survival must be a *decision*, not an accident) · remembered-device cookies · active SSO sessions at the IdP-linked app · pending email-change requests · webhook secrets (no — these surviving is normal; sessions and login credentials are the test).
 
+## 8. SECURITY QUESTIONS / KNOWLEDGE-BASED RECOVERY
+
+Some flows still gate recovery on "something you know": a security
+question, a memorable word, the last transaction, a code from a
+letter. Treat the answer as a password with a tiny keyspace and test
+it like one:
+
+- **Entropy of the answer space:** most questions have a handful of
+  plausible answers (mother's maiden name, first pet, city of
+  birth). The finding is not "the question is guessable in theory" —
+  it is the *combination* of a small answer space with any of the
+  failures below.
+- **Attempt budget:** is the answer verify endpoint throttled like a
+  password (lockout, backoff, CAPTCHA after N failures)? An
+  unthrottled answer check against a ~100-answer space is a
+  brute-forceable credential. Measure the budget with your own
+  account: N wrong answers, record what changes.
+- **Oracle behaviour:** does the flow reveal *which* factor failed
+  (question right, answer wrong vs no such account), or grade
+  answers partially ("close")? Each distinction shrinks the search.
+- **Answer provenance:** answers harvested from the account itself —
+  the profile shows the pet's name, the public post names the
+  school — make the question a lookup, not a secret. Demonstrate
+  with your own two accounts: recover B using only facts visible
+  from A's view of B (or B's public surface).
+- **Case/format sensitivity as a tell:** an answer check that is
+  case-insensitive, whitespace-trimmed and punctuation-tolerant has
+  a smaller effective space than the same check done strictly; note
+  which one the target implements, from behaviour on your own
+  account.
+- **What a correct answer buys:** if the answer alone rotates the
+  password or clears MFA, the question *is* the authentication —
+  frame it at that severity. If it only opens a support ticket,
+  say so and downgrade.
+- **Recovery-question reset:** can the question/answer itself be
+  changed with only a live session (no password/MFA)? Then session
+  theft converts to permanent takeover via §2's rule — test it as
+  an email-change equivalent.
+
+Proof discipline: brute-force claims are demonstrated against your
+own account's answer with a bounded attempt count and the measured
+budget, never by actually recovering a stranger's account. The
+report states the answer space estimate, the measured attempt
+budget, and what a correct answer buys — those three numbers are
+the finding.
+
 ## REPORTING CHECKLIST
 - Draw the state machine in the report: which transition you attacked, what proof you supplied, what a legitimate owner would have supplied.
 - Two owned accounts for every cross-account claim; redact tokens after demonstrating validity (show prefix + server acceptance, rotate immediately).

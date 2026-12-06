@@ -357,6 +357,14 @@ pub struct AccessObservation {
     /// Whether this observation was repeated as an independent check (a second
     /// request after a cache-buster, or from a different session).
     pub independent_repeat: bool,
+    /// Hash of the response body after volatile values are normalised
+    /// out (see [`normalised_body_hash`]). Two cells of an authorization
+    /// matrix are only comparable when their bodies can be compared;
+    /// raw bytes almost never match across actors because tokens,
+    /// timestamps and request ids differ even when the protected
+    /// content is identical. `None` when no body was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
 }
 
 impl AccessObservation {
@@ -374,6 +382,7 @@ impl AccessObservation {
             protected_data_marker: None,
             exchange_id: String::new(),
             independent_repeat: false,
+            body_hash: None,
         }
     }
 
@@ -401,6 +410,93 @@ impl AccessObservation {
         self.independent_repeat = true;
         self
     }
+
+    /// Record the response body this observation was made from, as a
+    /// normalised hash (see [`normalised_body_hash`]). The body itself
+    /// is not retained: the matrix needs comparability, not a second
+    /// copy of protected content.
+    pub fn with_body(mut self, body: &str) -> Self {
+        self.body_hash = Some(normalised_body_hash(body));
+        self
+    }
+
+    /// Whether this observation's normalised body matches another's.
+    /// `None` when either side captured no body — incomparable is a
+    /// different statement from different, and the matrix must not
+    /// collapse the two.
+    pub fn same_body_as(&self, other: &AccessObservation) -> Option<bool> {
+        match (&self.body_hash, &other.body_hash) {
+            (Some(mine), Some(theirs)) => Some(mine == theirs),
+            _ => None,
+        }
+    }
+}
+
+/// Hash a response body so that two responses carrying the same
+/// protected content hash equally even though their volatile values
+/// differ.
+///
+/// A cross-principal comparison ("did account B receive the same body
+/// as account A?") is the load-bearing observation of an authorization
+/// matrix, and raw bytes defeat it: every response embeds fresh
+/// session tokens, JWTs, UUIDs, timestamps and request ids. This
+/// normalisation replaces those volatile shapes with placeholders,
+/// lowercases, and normalises whitespace and JSON punctuation
+/// spacing before hashing:
+///
+/// * JWT-shaped tokens (three base64url segments) → `<token>`
+/// * UUIDs → `<uuid>`
+/// * ISO-8601 timestamps and dates → `<ts>`
+/// * long hex strings (≥32 chars) → `<hex>`
+/// * long opaque tokens (≥40 chars) → `<token>`
+///
+/// What survives is the content's shape and substance: field names,
+/// values, lengths of ordinary strings. Two genuinely different
+/// bodies — different records, redacted fields, an error envelope
+/// instead of the object — hash differently. The hash is evidence for
+/// equality of content, never a substitute for the protected-data
+/// marker: a body can match because both actors were served the same
+/// *public* content, which is why the verdict logic still requires
+/// the marker/ownership side.
+pub fn normalised_body_hash(body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::sync::OnceLock;
+
+    fn compiled(pattern: &str) -> regex::Regex {
+        regex::Regex::new(pattern).expect("static normalisation pattern must compile")
+    }
+    static JWT: OnceLock<regex::Regex> = OnceLock::new();
+    static UUID: OnceLock<regex::Regex> = OnceLock::new();
+    static TIMESTAMP: OnceLock<regex::Regex> = OnceLock::new();
+    static LONG_HEX: OnceLock<regex::Regex> = OnceLock::new();
+    static LONG_TOKEN: OnceLock<regex::Regex> = OnceLock::new();
+    static WHITESPACE: OnceLock<regex::Regex> = OnceLock::new();
+    static PUNCT_SPACE: OnceLock<regex::Regex> = OnceLock::new();
+
+    let jwt =
+        JWT.get_or_init(|| compiled(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"));
+    let uuid = UUID.get_or_init(|| {
+        compiled(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+    });
+    let timestamp = TIMESTAMP.get_or_init(|| {
+        compiled(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?")
+    });
+    let long_hex = LONG_HEX.get_or_init(|| compiled(r"\b[0-9a-fA-F]{32,}\b"));
+    let long_token = LONG_TOKEN.get_or_init(|| compiled(r"[A-Za-z0-9+/=_-]{40,}"));
+    let whitespace = WHITESPACE.get_or_init(|| compiled(r"\s+"));
+    // Spacing around JSON structural punctuation is serialiser
+    // formatting (compact vs pretty-printed), not content.
+    let punct_space = PUNCT_SPACE.get_or_init(|| compiled(r"\s*([{}\[\],:])\s*"));
+
+    let normalised = jwt.replace_all(body, "<token>");
+    let normalised = uuid.replace_all(&normalised, "<uuid>");
+    let normalised = timestamp.replace_all(&normalised, "<ts>");
+    let normalised = long_hex.replace_all(&normalised, "<hex>");
+    let normalised = long_token.replace_all(&normalised, "<token>");
+    let normalised = normalised.to_lowercase();
+    let normalised = whitespace.replace_all(&normalised, " ");
+    let normalised = punct_space.replace_all(normalised.trim(), "$1");
+    format!("{:x}", Sha256::digest(normalised.as_bytes()))
 }
 
 /// A reason a candidate authorization finding is probably not real.
@@ -2581,5 +2677,61 @@ mod tests {
         assert_eq!(json, "{\"custom\":\"tenant-admin\"}");
         let back: Role = serde_json::from_str(&json).unwrap();
         assert_eq!(back, role);
+    }
+
+    #[test]
+    fn normalised_body_hash_ignores_volatile_values() {
+        // The same protected object served to two actors: identical
+        // content, but fresh token, uuid, timestamp and request id.
+        let body_a = r#"{"id":42,"owner":"alice","note":"canary-7f3","token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AAA","session":"3f9a1c44-1234-4abc-9def-0123456789ab","at":"2026-12-06T10:15:30Z","req":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#;
+        let body_b = r#"{"id":42,"owner":"alice","note":"canary-7f3","token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5ODc2NTQzMjEwIn0.AAAAryP4J3jVmNHl0w5N_XgL0n3zzzjgNd","session":"77b2e001-9999-4def-8abc-fedcba987654","at":"2026-12-06T10:16:02Z","req":"1b2b0b822cd15d6c15b0f00a089f86d081884c7d659a2feaa0c55ad015a3bf4f"}"#;
+        assert_eq!(normalised_body_hash(body_a), normalised_body_hash(body_b));
+    }
+
+    #[test]
+    fn normalised_body_hash_distinguishes_real_differences() {
+        let mine = r#"{"id":42,"owner":"alice","note":"canary-7f3"}"#;
+        let redacted = r#"{"id":42,"owner":"alice","note":null}"#;
+        let other_record = r#"{"id":43,"owner":"bob","note":"canary-9e1"}"#;
+        let error = r#"{"error":"not found"}"#;
+        assert_ne!(normalised_body_hash(mine), normalised_body_hash(redacted));
+        assert_ne!(
+            normalised_body_hash(mine),
+            normalised_body_hash(other_record)
+        );
+        assert_ne!(normalised_body_hash(mine), normalised_body_hash(error));
+        // Case and whitespace are formatting, not content.
+        let shouting = "{ \"ID\": 42,  \"OWNER\": \"alice\",\n\"note\": \"canary-7f3\" }";
+        assert_eq!(normalised_body_hash(mine), normalised_body_hash(shouting));
+    }
+
+    #[test]
+    fn observation_body_comparison_requires_both_sides() {
+        let with_body = AccessObservation::new(
+            "user-b",
+            "obj-42",
+            AccessOperation::Read,
+            ObservedOutcome::Returned,
+        )
+        .with_body(r#"{"id":42,"note":"canary-7f3"}"#);
+        let same = AccessObservation::new(
+            "user-a",
+            "obj-42",
+            AccessOperation::Read,
+            ObservedOutcome::Returned,
+        )
+        .with_body(r#"{"id":42,"note":"canary-7f3"}"#);
+        let no_body = AccessObservation::new(
+            "user-a",
+            "obj-42",
+            AccessOperation::Read,
+            ObservedOutcome::Returned,
+        );
+        assert_eq!(with_body.same_body_as(&same), Some(true));
+        assert_eq!(with_body.same_body_as(&no_body), None);
+        assert!(with_body.body_hash.is_some());
+        // The hash is not serialised as body content and absence stays absent.
+        let json = serde_json::to_string(&no_body).unwrap();
+        assert!(!json.contains("body_hash"));
     }
 }

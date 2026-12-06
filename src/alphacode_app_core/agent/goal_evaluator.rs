@@ -176,6 +176,108 @@ impl super::Agent {
         }
     }
 
+    /// The session's todo-list state as `(has_todos, all_completed)`.
+    /// An unreadable list reads as no tracked work: the latch machinery
+    /// must never engage on a guess.
+    fn todo_completion_state(&self) -> (bool, bool) {
+        match crate::todo::load_todos(&self.session.id) {
+            Ok(todos) => {
+                let has_todos = !todos.is_empty();
+                let all_completed = has_todos
+                    && todos
+                        .iter()
+                        .all(|todo| todo.status.eq_ignore_ascii_case("completed"));
+                (has_todos, all_completed)
+            }
+            Err(_) => (false, false),
+        }
+    }
+
+    /// Record the todo-list baseline at turn start, next to `begin_turn`.
+    /// A list already fully completed here is an earlier turn's leftovers
+    /// and must not latch this turn shut.
+    pub(super) fn note_todo_baseline(&mut self) {
+        let (has_todos, all_completed) = self.todo_completion_state();
+        self.budget_enforcer
+            .note_todo_baseline(has_todos, all_completed);
+    }
+
+    /// Re-read the todo list after one of this turn's own todo writes and
+    /// feed the done latch. Called from the tool-result recorders, so both
+    /// the serial and streaming paths observe the same transition.
+    pub(super) fn refresh_todo_latch(&mut self) {
+        let (has_todos, all_completed) = self.todo_completion_state();
+        if self
+            .budget_enforcer
+            .observe_todo_completion(has_todos, all_completed)
+        {
+            crate::logging::info("Done latch engaged: this turn's tracked work is fully completed");
+        }
+    }
+
+    /// Refuse new action calls once this turn's tracked work is done.
+    ///
+    /// Mission-less turns had no termination anchor at all: the contract
+    /// machinery above only exists when a mission is active, so a plain
+    /// task's "done" was purely the model's call — and a model that had
+    /// already written its final report kept assigning itself new work
+    /// (the 158-call security-page session: three completion declarations,
+    /// then thousands of lines of re-verification and a fresh todo list).
+    /// The latch is that anchor for mission-less turns. Report-adjacent
+    /// read-only tools stay allowed, mirroring the terminal-contract rule,
+    /// so the final summary can still verify what it cites.
+    pub(super) fn done_latch_rejection(&self, tool_name: &str) -> Option<String> {
+        if self.goal_contract.is_some() || !self.budget_enforcer.done_latched() {
+            return None;
+        }
+        let resolved = crate::alphacode_tool_types::resolve_tool_name(tool_name);
+        if matches!(
+            resolved,
+            "read" | "read_file" | "file_read" | "git_status" | "git_log" | "git_diff"
+        ) {
+            return None;
+        }
+        Some(
+            "This turn's tracked work is fully completed (every todo is marked completed). \
+             Do not start new work items or re-verify settled results in this turn: produce \
+             the final summary now. If the user wants more work, they will ask in a new turn."
+                .to_string(),
+        )
+    }
+
+    /// Serve a substantially identical read-only call from this turn's
+    /// recorded results instead of re-executing it.
+    ///
+    /// Repetition inside a turn is pure waste when the question and the
+    /// inputs are unchanged: the same page fetched sixteen times in one
+    /// session returned the same bytes fifteen times. Only read-only calls
+    /// are served — a mutating or external-effect call must really run
+    /// (or really be refused), never be replayed from a cache. The served
+    /// content names its provenance so the model knows it is looking at
+    /// the earlier observation, and can vary the input if it genuinely
+    /// needs a fresh one.
+    pub(super) async fn repetition_short_circuit(
+        &mut self,
+        call: &crate::alphacode_message_types::ToolCall,
+    ) -> Option<String> {
+        let (content, completed_at_call) = self
+            .budget_enforcer
+            .completed_call_content(&call.name, &call.input)?;
+        let class = self
+            .registry
+            .execution_class(&call.name, call.input.clone())
+            .await;
+        if class != crate::alphacode_tool_core::ToolExecutionClass::ReadOnly {
+            return None;
+        }
+        Some(format!(
+            "[Repeated call — not re-executed] This exact {} call already completed at call \
+             {completed_at_call} of this turn and its result is unchanged on record. Vary the \
+             input if you need a different or fresher observation.\n\n{content}",
+            crate::alphacode_tool_types::resolve_tool_name(&call.name),
+        ))
+    }
+
     /// Compose goal tracking identically for streaming and non-streaming turns.
     pub(super) fn initialize_goal_contract(&mut self) {
         let mission = match crate::mission::load(&self.session.id) {

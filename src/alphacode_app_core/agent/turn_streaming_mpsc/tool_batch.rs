@@ -191,6 +191,28 @@ impl Agent {
                             ));
                             continue;
                         }
+                        if let Some(message) = self.done_latch_rejection(&pt.call.name) {
+                            early_outcomes.push((
+                                pt.index,
+                                pt.call.clone(),
+                                StreamedToolOutcome::Notice {
+                                    content: message,
+                                    is_error: true,
+                                },
+                            ));
+                            continue;
+                        }
+                        if let Some(recorded) = self.repetition_short_circuit(&pt.call).await {
+                            early_outcomes.push((
+                                pt.index,
+                                pt.call.clone(),
+                                StreamedToolOutcome::Notice {
+                                    content: recorded,
+                                    is_error: false,
+                                },
+                            ));
+                            continue;
+                        }
                         let sem = std::sync::Arc::clone(&semaphore);
                         let registry = self.registry.clone();
                         let call = pt.call.clone();
@@ -364,6 +386,36 @@ impl Agent {
                                 StreamedToolOutcome::Notice {
                                     content: message,
                                     is_error: true,
+                                },
+                                pt.index,
+                                None,
+                                event_tx,
+                            )
+                            .await;
+                            tool_results_dirty = true;
+                            continue;
+                        }
+                        if let Some(message) = self.done_latch_rejection(&pt.call.name) {
+                            self.record_streamed_tool_outcome(
+                                &pt.call,
+                                StreamedToolOutcome::Notice {
+                                    content: message,
+                                    is_error: true,
+                                },
+                                pt.index,
+                                None,
+                                event_tx,
+                            )
+                            .await;
+                            tool_results_dirty = true;
+                            continue;
+                        }
+                        if let Some(recorded) = self.repetition_short_circuit(&pt.call).await {
+                            self.record_streamed_tool_outcome(
+                                &pt.call,
+                                StreamedToolOutcome::Notice {
+                                    content: recorded,
+                                    is_error: false,
                                 },
                                 pt.index,
                                 None,
