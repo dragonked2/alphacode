@@ -1,6 +1,6 @@
 # Provider icons
 
-Monochrome marks from `@lobehub/icons-static-svg` (MIT, https://github.com/lobehub/lobe-icons),
+Monochrome marks (plus `../brand/alphacode.svg`, the full-colour application icon used for Alphacode's own providers) from `@lobehub/icons-static-svg` (MIT, https://github.com/lobehub/lobe-icons),
 vendored so the GUI never loads them from a CDN (the app's CSP only allows `'self'` and `data:` images,
 and the app should work offline).
 

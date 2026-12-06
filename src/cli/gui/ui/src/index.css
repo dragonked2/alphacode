@@ -1356,3 +1356,5 @@ kbd {
 .ac-picon-tile[data-active] { color: var(--ac-gold-text); background: var(--ac-gold); }
 .ac-picon { display: block; inline-size: 1.125rem; block-size: 1.125rem; background-color: currentColor; -webkit-mask: var(--ac-picon) center / contain no-repeat; mask: var(--ac-picon) center / contain no-repeat; }
 .ac-picon-letter { font-size: .8125rem; font-weight: 600; }
+.ac-picon-brand { flex: none; inline-size: 2rem; block-size: 2rem; border-radius: .5rem; object-fit: cover; }
+.ac-msearch input::-webkit-search-cancel-button { display: none; }

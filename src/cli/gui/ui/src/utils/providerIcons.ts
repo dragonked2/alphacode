@@ -51,7 +51,25 @@ const SLUG_BY_PROVIDER: Record<string, string> = {
   minimax: 'minimax',
   'alibaba-coding-plan': 'alibaba',
   baseten: 'baseten',
+  muse: 'muse',
+  opencode: 'opencode',
+  'opencode-go': 'opencode',
+  gmicloud: 'gmicloud',
+  chutes: 'chutes',
+  '302ai': 'ai302',
+  musecode: 'muse',
 };
+
+const brandUrl: string = (Object.values(
+  import.meta.glob('../assets/brand/alphacode.svg', { query: '?no-inline', import: 'default', eager: true }),
+) as string[])[0];
+
+/** Providers that are Alphacode's own: they show the full-colour application icon instead of a mask. */
+const OWN_PROVIDERS = new Set(['alphacode', 'alphax-free']);
+
+export function providerBrandUrl(providerId: string | undefined | null): string | undefined {
+  return providerId && OWN_PROVIDERS.has(providerId.toLowerCase()) ? brandUrl : undefined;
+}
 
 export function providerIconUrl(providerId: string | undefined | null): string | undefined {
   if (!providerId) return undefined;
