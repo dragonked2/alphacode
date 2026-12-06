@@ -101,10 +101,10 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       }}
       dir={dir}
     >
-      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="ac-dialog w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col">
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label={isAr ? 'فتح ملف' : 'Quick open'} tabIndex={-1} className="ac-dialog ac-palette w-full max-w-2xl max-h-[calc(100dvh-2rem)] sm:max-h-[calc(100dvh-4rem)] overflow-hidden flex flex-col">
         {/* Search Input Bar */}
-        <div className="flex items-center gap-3 px-4 py-3 border-b border-[var(--ac-border)] bg-[var(--ac-bg-code)]">
-          <Search size={16} className="text-[var(--ac-gold)] shrink-0" />
+        <div className="ac-palette-head flex items-center gap-3 px-4">
+          <Search size={16} aria-hidden="true" className="text-[var(--ac-text-dim)] shrink-0" />
           <input
             type="text"
             autoComplete="off"
@@ -119,27 +119,27 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
             onChange={e => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder={isAr ? 'البحث عن ملف بالاسم أو المسار… (Ctrl+P)' : 'Type file name to open… (Ctrl+P)'}
-            className="min-w-0 flex-1 bg-transparent text-sm text-[var(--ac-text)] outline-none placeholder:text-[var(--ac-text-dim)] font-mono"
+            className="min-w-0 flex-1 bg-transparent text-sm text-[var(--ac-text)] outline-none placeholder:text-[var(--ac-text-dim)]"
           />
           {query && (
             <button
               type="button"
               aria-label={isAr ? 'مسح البحث' : 'Clear file search'}
               onClick={() => setQuery('')}
-              className="p-1 rounded text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]"
+              className="ac-mbtn ac-mbtn--icon"
             >
-              <X size={14} />
+              <X size={14} aria-hidden="true" />
             </button>
           )}
-          <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={onClose} className="p-1 rounded hover:bg-[var(--ac-control-hover)]">
-            <X size={16} />
+          <button type="button" aria-label={isAr ? 'إغلاق' : 'Close'} onClick={onClose} className="ac-mbtn ac-mbtn--icon">
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
 
         {/* Results List */}
-        <div ref={listRef} id={resultsId} role="listbox" aria-label={isAr ? 'الملفات' : 'Files'} className="min-h-0 max-h-[380px] overflow-y-auto p-2 space-y-1">
+        <div ref={listRef} id={resultsId} role="listbox" aria-label={isAr ? 'الملفات' : 'Files'} className="min-h-0 max-h-[380px] overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
-            <div className="p-8 text-center text-xs text-[var(--ac-text-dim)] font-mono italic">
+            <div className="p-8 text-center text-sm text-[var(--ac-text-dim)]">
               {!workingDir ? (isAr ? 'افتح مساحة عمل أولًا.' : 'Open a workspace to search its files.')
                 : loadState === 'loading' ? <span role="status">{isAr ? 'جاري تحميل الملفات…' : 'Loading files…'}</span>
                 : loadState === 'error' ? <span role="alert">{loadError}</span>
@@ -167,16 +167,11 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                     onOpenFile(filePath);
                   }}
                   onMouseEnter={() => setSelectedIndex(idx)}
-                  className={cn(
-                    'flex w-full text-start items-center justify-between px-3 py-2 rounded-xl text-xs font-mono cursor-pointer transition-all',
-                    isSelected
-                      ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-bold border border-[var(--ac-border-glow)] shadow-sm'
-                      : 'text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] border border-transparent'
-                  )}
+                  className="ac-palette-row flex w-full text-start items-center justify-between px-3 text-xs cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
                     {getFileIcon(fileName)}
-                    <span className={cn('text-xs truncate', isSelected ? 'text-[var(--ac-gold)]' : 'text-[var(--ac-text)]')}>
+                    <span className="text-[13px] truncate text-[var(--ac-text)]">
                       {fileName}
                     </span>
                     {dirPath && (
@@ -186,12 +181,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
                     )}
                   </div>
 
-                  {isSelected && (
-                    <div className="flex items-center gap-1 text-[11px] text-[var(--ac-gold)] shrink-0 font-sans">
-                      <span>{isAr ? 'فتح' : 'Open'}</span>
-                      <CornerDownLeft size={12} />
-                    </div>
-                  )}
+                  {isSelected && <CornerDownLeft size={14} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />}
                 </button>
               );
             })
@@ -200,23 +190,23 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
 
         {/* Modal Footer Key Hints */}
         {loadState === 'error' && (
-          <button type="button" onClick={() => setAttempt(value => value + 1)} className="self-center rounded-lg px-3 py-2 mb-2 text-xs text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]">
+          <button type="button" onClick={() => setAttempt(value => value + 1)} className="ac-mbtn self-center mb-2">
             {isAr ? 'إعادة تحميل الملفات' : 'Retry loading files'}
           </button>
         )}
-        <div className="px-4 py-2 border-t border-[var(--ac-border)] bg-[var(--ac-bg-code)] flex flex-wrap shrink-0 gap-2 items-center justify-between text-[11px] text-[var(--ac-text-dim)] select-none">
+        <div className="ac-palette-foot flex shrink-0 items-center justify-between gap-2 px-4 select-none">
           <div className="flex items-center gap-4">
             <span className="flex items-center gap-1">
-              <kbd className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px]">↑</kbd>
-              <kbd className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px]">↓</kbd>
+              <kbd className="ac-kbd">↑</kbd>
+              <kbd className="ac-kbd">↓</kbd>
               <span>{isAr ? 'للتنقل' : 'to navigate'}</span>
             </span>
             <span className="flex items-center gap-1">
-              <kbd className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px]">Enter</kbd>
+              <kbd className="ac-kbd">Enter</kbd>
               <span>{isAr ? 'للاختيار' : 'to open'}</span>
             </span>
             <span className="flex items-center gap-1">
-              <kbd className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10 text-[10px]">Esc</kbd>
+              <kbd className="ac-kbd">Esc</kbd>
               <span>{isAr ? 'للإغلاق' : 'to close'}</span>
             </span>
           </div>

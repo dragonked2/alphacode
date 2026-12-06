@@ -1167,3 +1167,67 @@ kbd {
 .ac-effort-btn:hover:not(:disabled) { color: var(--ac-text); }
 .ac-effort-btn[aria-pressed="true"] { color: var(--ac-text); background: var(--ac-bg-elevated); box-shadow: var(--ac-shadow-sm); }
 .ac-effort-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ── Settings content: one field language ─────────────────────────────
+   Sentence-case labels, one control height, neutral selected state and
+   switch-style checkboxes. Scoped so it cannot leak into other panels. */
+.ac-settings-content .uppercase { text-transform: none; letter-spacing: 0; font-size: 0.75rem; font-weight: 500; }
+.ac-settings-content :is(select, input:not([type=checkbox]):not([type=range]):not([type=radio]), textarea) {
+  font-family: inherit; border-color: var(--ac-border); border-radius: 0.5rem;
+  background-color: var(--ac-bg-surface);
+  transition: border-color .12s, box-shadow .12s;
+}
+.ac-settings-content select:not([multiple]) { min-block-size: 2.25rem; }
+.ac-settings-content :is(select, input, textarea):hover:not(:disabled) { border-color: var(--ac-border-glow); }
+.ac-settings-content :is(select, input, textarea):focus-visible { outline: none; border-color: var(--ac-border-glow); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-gold) 18%, transparent); }
+.ac-settings-content :is(select, input, textarea):disabled { opacity: .55; cursor: not-allowed; }
+.ac-seg-on {
+  color: var(--ac-text) !important; font-weight: 600;
+  background: color-mix(in srgb, var(--ac-text) 12%, transparent) !important;
+  border-color: color-mix(in srgb, var(--ac-text) 28%, transparent) !important;
+}
+.ac-settings-content input[type=checkbox] {
+  appearance: none; -webkit-appearance: none; position: relative; flex-shrink: 0;
+  inline-size: 2rem; block-size: 1.125rem; border-radius: 999px; cursor: pointer;
+  border: 0; background: color-mix(in srgb, var(--ac-text) 22%, transparent);
+  transition: background-color .15s;
+}
+.ac-settings-content input[type=checkbox]::after {
+  content: ''; position: absolute; inset-block-start: 2px; inset-inline-start: 2px;
+  inline-size: 0.875rem; block-size: 0.875rem; border-radius: 50%; background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: inset-inline-start .15s;
+}
+.ac-settings-content input[type=checkbox]:checked { background: var(--ac-gold); }
+.ac-settings-content input[type=checkbox]:checked::after { inset-inline-start: calc(100% - 0.875rem - 2px); }
+.ac-settings-content input[type=checkbox]:focus-visible { outline-offset: 2px; border-radius: 999px; }
+.ac-settings-content label.cursor-pointer:has(input[type=checkbox]):hover { background: color-mix(in srgb, var(--ac-text) 4%, var(--ac-bg-canvas)) !important; }
+
+/* Inline errors inside dialogs: a contained notice, not a full-bleed red bar. */
+.ac-settings-content .ac-inline-error, .ac-tools-dialog .ac-inline-error {
+  padding: .5rem .5rem .5rem .75rem; border: 1px solid var(--ac-danger-border);
+  border-radius: .625rem; font-size: .8125rem;
+}
+.ac-settings-content .ac-inline-error button { padding: .25rem .625rem; font-size: .75rem; }
+
+/* Small dialogs: primary action, text field, selectable row, prompt block. */
+.ac-pbtn {
+  display: inline-flex; align-items: center; justify-content: center; gap: .375rem;
+  block-size: 2rem; padding-inline: .875rem; border: 0; border-radius: .5rem;
+  background: var(--ac-gold); color: var(--ac-gold-text); font-size: .8125rem; font-weight: 600;
+  cursor: pointer; transition: filter .12s;
+}
+.ac-pbtn:hover:not(:disabled) { filter: brightness(1.06); }
+.ac-pbtn:focus-visible { border-radius: .5rem; outline-offset: 2px; }
+.ac-pbtn:disabled { opacity: .5; cursor: not-allowed; }
+.ac-field {
+  block-size: 2.5rem; padding-inline: .75rem; font-size: .875rem; color: var(--ac-text);
+  border: 1px solid var(--ac-border); border-radius: .625rem; background: var(--ac-bg-surface);
+  transition: border-color .12s, box-shadow .12s;
+}
+.ac-field:hover:not(:disabled) { border-color: var(--ac-border-glow); }
+.ac-field:focus-visible { outline: none; border-color: var(--ac-border-glow); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-gold) 18%, transparent); }
+.ac-prompt-block { padding: .75rem .875rem; border-radius: .625rem; background: var(--ac-bg-code); border: 1px solid var(--ac-border-subtle); }
+.ac-pick { border: 1px solid var(--ac-border-subtle); border-radius: .625rem; transition: background-color .12s, border-color .12s; }
+.ac-pick:hover { background: color-mix(in srgb, var(--ac-text) 5%, transparent); }
+.ac-pick[data-selected] { background: color-mix(in srgb, var(--ac-text) 9%, transparent); border-color: var(--ac-border-glow); }
+.ac-radio { accent-color: var(--ac-gold); }

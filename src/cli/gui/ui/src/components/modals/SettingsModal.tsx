@@ -633,7 +633,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             className={cn(
                               'flex items-center justify-between p-2.5 rounded-lg border text-xs gap-2',
                               acc.active
-                                ? 'bg-[var(--ac-gold-soft)] border-[var(--ac-gold)]/50 text-[var(--ac-text)]'
+                                ? 'ac-seg-on'
                                 : 'bg-[var(--ac-bg-canvas)] border-[var(--ac-border-subtle)] text-[var(--ac-text)]',
                             )}
                           >
@@ -751,7 +751,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             onClick={() => setAuthMethod('api_key')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'api_key' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                              authMethod === 'api_key' ? 'ac-seg-on border' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             API Key
@@ -762,7 +762,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             onClick={() => setAuthMethod('oauth')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'oauth' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                              authMethod === 'oauth' ? 'ac-seg-on border' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             OAuth / Browser
@@ -773,7 +773,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             onClick={() => setAuthMethod('local')}
                             className={cn(
                               'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'local' ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border border-[var(--ac-border-glow)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
+                              authMethod === 'local' ? 'ac-seg-on border' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
                             )}
                           >
                             Local Endpoint
@@ -1026,7 +1026,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             className={cn(
                               'py-2 px-3 rounded-xl text-xs font-bold capitalize transition-all border text-center cursor-pointer disabled:opacity-50',
                               active
-                                ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border-[var(--ac-gold)]'
+                                ? 'ac-seg-on'
                                 : 'bg-[var(--ac-bg-canvas)] text-[var(--ac-text-muted)] border-[var(--ac-border)] hover:border-zinc-600',
                             )}
                           >
@@ -1060,7 +1060,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                   <div className="space-y-2.5">
                     {agentRoleFields.map(role => (
                       <div key={role.key} className="flex items-center justify-between gap-3">
-                        <span className="text-xs font-mono text-[var(--ac-text)] w-48 truncate">{role.label}</span>
+                        <span className="text-xs text-[var(--ac-text)] w-48 truncate">{role.label}</span>
                         <select
                           aria-label={role.label}
                           value={role.value}
@@ -1728,7 +1728,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             className={cn(
                               'flex items-center justify-center gap-2.5 py-3 rounded-xl text-xs font-bold transition-all border cursor-pointer',
                               active
-                                ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] border-[var(--ac-gold)]'
+                                ? 'ac-seg-on'
                                 : 'bg-[var(--ac-bg-canvas)] text-[var(--ac-text-muted)] border-[var(--ac-border)]',
                             )}
                           >

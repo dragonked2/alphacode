@@ -36,7 +36,7 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
   const dialogRef = useDialogA11y(() => { void run(onCancel); });
 
   return (
-    <div className="fixed inset-0 z-[60] grid place-items-center bg-black/65 p-4" dir={dir}>
+    <div className="ac-backdrop fixed inset-0 z-[60] grid place-items-center p-4" dir={dir}>
       <form
         ref={dialogRef}
         role="dialog"
@@ -54,11 +54,11 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
         <h2 id="ac-command-input-title" className="text-base font-semibold">
           {isAr ? 'أمر بانتظار الإدخال' : 'Command awaiting input'}
         </h2>
-        <p id="ac-command-input-prompt" dir="auto" className="whitespace-pre-wrap break-words rounded-md bg-[var(--ac-bg-code)] p-3 font-mono text-sm">
+        <p id="ac-command-input-prompt" dir="auto" className="ac-prompt-block whitespace-pre-wrap break-words font-mono text-[13px]">
           {request.prompt}
         </p>
-        <div className="space-y-1.5">
-          <label htmlFor="ac-command-input-answer" className="text-sm font-medium">
+        <div className="space-y-2">
+          <label htmlFor="ac-command-input-answer" className="block text-xs font-medium text-[var(--ac-text-muted)]">
             {request.is_password ? (isAr ? 'كلمة المرور' : 'Password') : (isAr ? 'الرد' : 'Response')}
           </label>
           <input
@@ -69,7 +69,7 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
             spellCheck={false}
             readOnly={busy}
             dir="auto"
-            className="w-full rounded-md border border-[var(--ac-border)] bg-[var(--ac-bg-canvas)] px-3 py-2 text-sm"
+            className="ac-field w-full"
           />
         </div>
         {error && <p role="alert" className="break-words text-sm text-[var(--ac-danger)]">{error}</p>}
@@ -78,14 +78,14 @@ export function CommandInputModal({ request, onSubmit, onCancel }: CommandInputM
             type="button"
             disabled={busy}
             onClick={() => { void run(onCancel); }}
-            className="rounded-md px-3 py-2 text-sm hover:bg-[var(--ac-control-hover)] disabled:opacity-50"
+            className="ac-mbtn"
           >
             {isAr ? 'إيقاف الأمر' : 'Stop command'}
           </button>
           <button
             type="submit"
             disabled={busy}
-            className="rounded-md bg-[var(--ac-gold)] px-3 py-2 text-sm font-semibold text-[var(--ac-gold-text)] disabled:opacity-50"
+            className="ac-pbtn"
           >
             {isAr ? 'إرسال' : 'Send response'}
           </button>
