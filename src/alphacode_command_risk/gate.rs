@@ -167,10 +167,29 @@ pub fn gate_with_headless_opt_in(
             if !has_concrete_target || justification.is_substantive() || headless_opt_in {
                 GateOutcome::Allow
             } else {
+                // Name the concrete targets in the first line. The generic
+                // "a concrete target" phrasing forced the reader to dig
+                // through the findings list to learn *what* would be
+                // destroyed — and on a one-line status surface the message
+                // ended before the findings began, so the hold read as an
+                // unexplained refusal.
+                let mut targets: Vec<&str> = Vec::new();
+                for finding in &assessment.findings {
+                    if let Some(target) = &finding.target
+                        && !targets.contains(&target.as_str())
+                    {
+                        targets.push(target.as_str());
+                    }
+                }
+                let target_summary = if targets.len() > 3 {
+                    format!("{} and {} more", targets[..3].join(", "), targets.len() - 3)
+                } else {
+                    targets.join(", ")
+                };
                 GateOutcome::Prompt {
                     reason: format!(
                         "This command is held for justification before it runs: it would \
-                         destroy or overwrite a concrete target outside the working \
+                         destroy or overwrite {target_summary} — outside the working \
                          directory.\n\n{}\n\
                          If this is the work the user asked for, re-issue the same \
                          command with a substantive `justification` (at least \

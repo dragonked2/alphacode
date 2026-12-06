@@ -392,12 +392,19 @@ the minimum safe proof; it never narrows the coverage inventory. A finding close
 its proof, not independent applicable coverage.
 
 **Before the first active request, in this order:**
+0. **Instantiate the hunt scaffold — step zero, not optional.** Create the
+   todo list for this engagement (scope → recon → map → assess → validate →
+   report) and open the hypothesis ledger and coverage ledger as empty
+   skeletons in it. If the scaffold does not exist, the ledgers do not exist:
+   a hunt that reaches wrap-up with "no todos to complete" never started
+   properly, and its negatives and gaps were never tracked. This takes under
+   a minute and is the cheapest coverage insurance in the run.
 1. Resolve the authorization and policy conditions that apply to the proposed
    action. For a named bounty program, use its current official policy to verify
    assets, methods, access requirements, exclusions and limits; record the
    source and retrieval date when available.
 2. Track planned surfaces, hypotheses, budgets and stop/reopen conditions in
-   the existing task or engagement ledger. Repeated equivalent observations
+   the task or engagement ledger created at step zero. Repeated equivalent observations
    trigger control checks and a better experiment, not automatic refutation.
 3. Load prior knowledge (`memory`, `session_search`) for the target: previous
    findings, killed hypotheses, recon data and policy notes; verify it still
@@ -445,6 +452,27 @@ with adjusted input; permanent → alternative tool; unknown → one diagnostic
 probe of the tool itself. If the tool chain errors repeatedly, run
 tool-doctor — do not conclude anything about the target from a session of
 errors, and never report "clean" while the probing tooling is failing.
+
+**Capture the real auth contract before guessing it.** Against an API that
+answers 401, the first move is observation, not invention: capture one real
+authenticated request (browser network capture of the app's own calls, the
+official docs, or an OPTIONS/discovery response) and read the actual header
+names, token format, and signing scheme off it. **Header guessing is a named
+anti-pattern**: cycling invented header names (`X-Api-Key`, `X-Auth-Token`,
+`Api-Key`, …) against a 401 wall burns cycles and teaches nothing — six
+guesses cost more than one capture and still leave the contract unknown. If
+no capture is possible, say the auth contract is unobserved and treat it as
+a blocker (below), not as an invitation to keep guessing.
+
+**Two-strike rule for blocked prerequisites.** After two *materially
+different* failed attempts at the same prerequisite — an account, a trial
+provisioning, an access grant, a required integration — stop: record it in
+the ledger as BLOCKED with the reason and both attempts, and move to
+independent work. Return to it only on new information (a changed policy, a
+new credential or identity, a user decision), never on a third variation of
+the same attempt. A prerequisite chased eight ways over ninety minutes is
+a budget fire, not thoroughness; the honest BLOCKED entry is the
+deliverable, and it is what lets a later run resume instead of rediscover.
 
 ## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT
 
@@ -504,6 +532,15 @@ Three rules make this ledger do real work:
 - **`no_issue_found` requires evidence.** A missing parameter, a 403, or "the
   scanner found nothing" is not evidence the class is absent; it is evidence the
   test did not establish it. Downgrade to `needs_follow_up` instead.
+- **A negative needs a live positive control.** On an authenticated surface,
+  a negative is recordable only alongside a same-session positive control: a
+  known-good authenticated request that succeeded in the same window, proving
+  the session was alive when the negative was observed. Before writing a
+  batch of negatives to the ledger, re-verify session validity with that
+  control. A negative recorded against an expired session is not a negative
+  — it is `unverified`, and a batch of them is worse than none, because it
+  reads as coverage. (Field lesson: an entire negative batch had to be
+  redone because the session behind it had expired.)
 - **`ruled_out` and `not_applicable` require a reason.** "Not applicable" is a
   claim about the product, so it needs the product fact that makes it true.
 - **Gaps are the deliverable at wrap-up.** Before concluding — at budget, at a

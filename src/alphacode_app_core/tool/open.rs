@@ -25,6 +25,12 @@ impl OpenTool {
 struct OpenInput {
     #[serde(default)]
     action: Option<String>,
+    /// `url`/`path` are recovered aliases: in practice callers reach for
+    /// the thing they want to open and name the field after it, and a
+    /// hard "missing target" rejection for a call that carried the URL
+    /// under `url` teaches nothing. (This alias recovery is why `open`
+    /// sits on the schema-preflight exemption list.)
+    #[serde(alias = "url", alias = "path")]
     target: String,
 }
 
@@ -97,7 +103,7 @@ impl Tool for OpenTool {
     }
 
     fn description(&self) -> &str {
-        "Open or reveal a file, folder, or URL for the user."
+        "Open or reveal a local file, folder, or URL in the user's own desktop applications (the OS default browser, file manager, or associated app). This is for showing something to the user — it does NOT navigate the controlled browser used for web testing; to open a page you need to inspect, script, or screenshot, use the browser tool's open action instead."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -113,7 +119,7 @@ impl Tool for OpenTool {
                 },
                 "target": {
                     "type": "string",
-                    "description": "Open target."
+                    "description": "What to open: a local file path, a folder path, or a URL (http, https, mailto, or file). Also accepted under the aliases `url` and `path`. Example: {\"target\": \"https://example.com/report\"} or {\"target\": \"/tmp/findings.md\"}."
                 }
             }
         })
@@ -732,5 +738,23 @@ fn focus_browser_window_niri(ctx: &BrowserFocusContext) {
                 .status();
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_accepts_url_and_path_aliases() {
+        let by_url: OpenInput =
+            serde_json::from_value(json!({"url": "https://example.com"})).unwrap();
+        assert_eq!(by_url.target, "https://example.com");
+        let by_path: OpenInput = serde_json::from_value(json!({"path": "/tmp/x.md"})).unwrap();
+        assert_eq!(by_path.target, "/tmp/x.md");
+        let canonical: OpenInput =
+            serde_json::from_value(json!({"target": "/tmp/y", "action": "reveal"})).unwrap();
+        assert_eq!(canonical.target, "/tmp/y");
+        assert_eq!(canonical.action.as_deref(), Some("reveal"));
     }
 }
