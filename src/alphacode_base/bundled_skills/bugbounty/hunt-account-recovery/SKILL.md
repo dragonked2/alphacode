@@ -57,6 +57,99 @@ description: Account recovery lifecycle hunting — password reset tokens, email
 After any successful recovery, verify each of these is revoked; survivors are findings:
 existing web sessions · mobile refresh tokens · API keys / personal access tokens · passkeys (per program model — at minimum, their survival must be a *decision*, not an accident) · remembered-device cookies · active SSO sessions at the IdP-linked app · pending email-change requests · webhook secrets (no — these surviving is normal; sessions and login credentials are the test).
 
+## 8. SECURITY QUESTIONS / KNOWLEDGE-BASED RECOVERY
+
+Some flows still gate recovery on "something you know": a security
+question, a memorable word, the last transaction, a code from a
+letter. Treat the answer as a password with a tiny keyspace and test
+it like one:
+
+- **Entropy of the answer space:** most questions have a handful of
+  plausible answers (mother's maiden name, first pet, city of
+  birth). The finding is not "the question is guessable in theory" —
+  it is the *combination* of a small answer space with any of the
+  failures below.
+- **Attempt budget:** is the answer verify endpoint throttled like a
+  password (lockout, backoff, CAPTCHA after N failures)? An
+  unthrottled answer check against a ~100-answer space is a
+  brute-forceable credential. Measure the budget with your own
+  account: N wrong answers, record what changes.
+- **Oracle behaviour:** does the flow reveal *which* factor failed
+  (question right, answer wrong vs no such account), or grade
+  answers partially ("close")? Each distinction shrinks the search.
+- **Answer provenance:** answers harvested from the account itself —
+  the profile shows the pet's name, the public post names the
+  school — make the question a lookup, not a secret. Demonstrate
+  with your own two accounts: recover B using only facts visible
+  from A's view of B (or B's public surface).
+- **Case/format sensitivity as a tell:** an answer check that is
+  case-insensitive, whitespace-trimmed and punctuation-tolerant has
+  a smaller effective space than the same check done strictly; note
+  which one the target implements, from behaviour on your own
+  account.
+- **What a correct answer buys:** if the answer alone rotates the
+  password or clears MFA, the question *is* the authentication —
+  frame it at that severity. If it only opens a support ticket,
+  say so and downgrade.
+- **Recovery-question reset:** can the question/answer itself be
+  changed with only a live session (no password/MFA)? Then session
+  theft converts to permanent takeover via §2's rule — test it as
+  an email-change equivalent.
+
+Proof discipline: brute-force claims are demonstrated against your
+own account's answer with a bounded attempt count and the measured
+budget, never by actually recovering a stranger's account. The
+report states the answer space estimate, the measured attempt
+budget, and what a correct answer buys — those three numbers are
+the finding.
+
+## 9. THE SECURITY-QUESTION RESET — RUN IT AS A WORKFLOW
+
+§8 is the analysis; this is the procedure. Run it end to end
+against accounts you own (your second test account is the target)
+or a lab target whose scope says so — on a third-party program the
+deliverable is §8's three numbers measured on your *own* account,
+not a stranger's completed reset.
+
+1. **Identify the exact gate.** Start the reset for the target
+   account and record the precise question asked, the answer format
+   the form implies (free text, date picker, dropdown), and whether
+   the question itself is revealed before any proof — a flow that
+   shows the question to anyone who types an email has already
+   given away half the credential.
+2. **Enumerate the public data surfaces.** Before guessing
+   anything, list where this person's facts legitimately live:
+   the app's own public profile and public API views of the user
+   (reviews, posts, leaderboards under the account), social
+   profiles under the same handle, photo captions and comments,
+   public records for the question types that have them. Each
+   surface is either mined or recorded as checked-and-empty.
+3. **Build the candidate list, sourced.** Per question type,
+   candidates come from step 2's surfaces first (the pet named in
+   a post, the hometown in a profile, the favourite visible in a
+   review) — every candidate carries its source. Only when the
+   public surfaces are empty do generic high-frequency answers
+   (top pet names, top cities) enter the list, and they enter
+   labelled as generic, because their success proves a different
+   (weaker) claim than a sourced answer does.
+4. **Order and spend the budget.** §8 measured the attempt budget;
+   spend it strongest-provenance first, one candidate per attempt,
+   and stop at budget − 1 — the last attempt is never spent, so a
+   wrong measurement of the budget cannot lock the account as your
+   final act. Record every attempt and its response; a response
+   that changes shape mid-list (oracle behaviour from §8) reorders
+   the remaining candidates.
+5. **Proof is the completed reset.** A correct answer is proven
+   only by finishing the flow: password rotated, login with the
+   new password succeeds, and the post-recovery survivors from §7
+   are checked. "The form accepted an answer" without the login
+   is a candidate, not a recovery.
+6. **Record the dead ends.** Budget exhausted with sourced
+   candidates unspent, question not enumerable, or no public
+   surface yielding candidates — each closes the class with its
+   reason named, so the report distinguishes "the gate held
+   against a sourced attack" from "nobody tried the gate".
+
 ## REPORTING CHECKLIST
 - Draw the state machine in the report: which transition you attacked, what proof you supplied, what a legitimate owner would have supplied.
 - Two owned accounts for every cross-account claim; redact tokens after demonstrating validity (show prefix + server acceptance, rotate immediately).
