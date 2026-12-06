@@ -124,13 +124,54 @@ If the parser returns verbose errors, skip OOB exfil entirely:
 - **DOCX/XLSX:** unzip a valid file, inject the DOCTYPE into `word/document.xml` (or `[Content_Types].xml` in some parsers), rezip preserving structure. The parser that matters may be the preview/conversion service, not the upload handler.
 - **SAML:** an XXE in the assertion parser is pre-auth by design — high value, but test only on programs that list SSO in scope, and prove with OOB/file-read on the IdP-facing endpoint, never by tampering with a real login assertion beyond the agreed test account.
 
-## BILLION LAUGHS — CAUTION AND POLICY
+## EXPANSION DoS — MEASURE THE PARSER, THEN SIZE THE PAYLOAD
 
-Entity-expansion DoS (billion laughs / quadratic blowup) is real but is the **weakest and riskiest** XXE demonstration:
+Entity-expansion DoS (billion laughs / quadratic blowup) is the
+**weakest and riskiest** XXE demonstration on a production program:
+many classify pure DoS as low/informational or explicitly out of
+scope. Check policy *before* testing, and on production the bounded
+proof below (rungs 1–2 only, then stop) is the whole test — report
+expansion as a hardening note attached to the real XXE finding.
 
-- Many programs classify pure DoS as low/informational or explicitly out of scope — check policy *before* testing; never run an unbounded expansion against production.
-- If you test at all, use a tiny bounded expansion (a few KB → a few hundred KB), measure response time/memory behaviour once, and stop. You are proving the parser expands entities recursively, which the file-read/OOB payload already proves more safely.
-- Report expansion DoS as a hardening note attached to the real XXE finding, not as the headline.
+Where DoS *is* the objective — a lab/CTF target, or a program that
+explicitly scopes availability testing — an untuned payload is why
+this class false-negatives: the parser's amplification cap kills a
+payload sized by folklore before it crosses the target's
+execution-time limit, and the hunt records "didn't work". Tune it:
+
+1. **Baseline.** Time a benign document of similar size through the
+   same surface (median of 3). Every later number is relative to
+   this; a slow surface proves nothing by itself.
+2. **Graduated expansion.** Fire a ladder of nested-entity payloads
+   at increasing expansion factors (roughly ×10 per rung: 10³, 10⁴,
+   10⁵, 10⁶ expanded bytes), timing each. You are building the
+   parser's time-vs-expansion curve, and each rung is small enough
+   to be harmless if the curve is steeper than expected. Stop
+   climbing the moment a rung errors, truncates, or returns
+   materially less than it should have expanded.
+3. **Find the amplification cap.** The rung where expansion stops
+   growing (parser error, entity limit, truncated output) is the
+   cap — parsers differ (libxml2's amplification limits, .NET's
+   quotas, Java's JDK limits are all different numbers). Record the
+   measured cap; it, not the payload you wish worked, bounds the
+   class on this surface.
+4. **Size to the limit, under the cap.** From the curve in rung 2,
+   compute the expansion that crosses the target's execution-time
+   limit (the app's request timeout, gateway timeout, or the
+   challenge's stated threshold). If that size exceeds the cap from
+   rung 3, the class is *dead at this surface* — record the cap and
+   the required size side by side; that pair is the negative's
+   evidence, and no payload folklore reopens it.
+5. **One confirming shot.** Fire exactly one payload at the
+   computed size. Proof is the measured response: timeout, 503, or
+   response time over the limit, against the rung-1 baseline. Do
+   not repeat it to be sure, and do not climb past it — the
+   measurement was the finding.
+
+The same tuning applies to YAML anchor expansion (`&a` / `*a`
+nesting) on deserialization surfaces — see `hunt-deserialization`;
+the parser and its cap differ, the measure-then-size discipline
+is identical.
 
 ## PARSER HARDENING CHECKS (WHAT "FIXED" LOOKS LIKE)
 

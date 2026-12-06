@@ -298,6 +298,7 @@ the requested consequence; record compatible prerequisites and stop at sufficien
 | `.git`, `.env`, CI/CD, IaC state, dependency confusion | `supply-chain` |
 | CT logs, wayback, JS archaeology, ASN, dangling DNS | `recon-deep` |
 | Concurrency, TOCTOU, double-spend | `hunt-race` |
+| Captcha / one-shot-token reuse, throughput-gated actions | `hunt-anti-automation` |
 | Passkeys, WebAuthn, FIDO2 ceremonies | `hunt-passkeys` |
 | Password reset, email/phone change, backup codes, recovery-vs-MFA ordering | `hunt-account-recovery` |
 | Push fatigue, remember-device tokens, step-up gaps, factor lifecycle | `hunt-mfa` |
@@ -583,6 +584,112 @@ it yourself, and the discipline is:
   see exactly which doors were never opened. A run that tried
   everything says so explicitly; that sentence is earned, never
   assumed.
+
+### Environment-bound classes: classify the wall in the first recon pass
+
+Some classes cannot be proven against the target alone, no matter how
+long the hunt runs — their proof needs infrastructure that lives
+outside the target:
+
+- **Chain/Web3 surfaces** (wallet flows, NFT/token claims, on-chain
+  settlement): proof needs a funded test wallet, a working RPC/API
+  key, and often a specific chain state or deployed contract.
+- **LLM-target surfaces** (chatbots, AI search, prompt-driven
+  features): proof needs the target-side model endpoint actually
+  running and reachable from the app — a stub, a disabled feature
+  flag, or an absent backend key makes the class untestable, not
+  secure.
+- **Payment and messaging surfaces:** proof may need the provider's
+  sandbox credentials, a deliverable phone number or inbox the
+  program controls, or a KYC'd test identity.
+
+**Detect these in PHASE 0, not after hours of attempts.** During the
+first recon pass, for every surface in these families, establish the
+prerequisite explicitly: does the feature respond end-to-end (a real
+model answer, a real chain read), and do *you* hold what the proof
+needs (key, wallet, sandbox account)? Then:
+
+- Prerequisite present → the class is in scope normally; hunt it.
+- Prerequisite absent → record the class on the checklist as
+  **ruled-out with the reason naming the exact missing prerequisite**
+  ("needs a funded wallet + RPC key for chain X", "target-side LLM
+  endpoint returns 503 / not deployed"). That entry is a deliverable:
+  it tells the operator precisely what to supply to reopen the class.
+- Never spend hunt budget re-deriving the wall. Two materially
+  different attempts that both die on the same missing prerequisite
+  confirm the classification (the two-strike rule); after that, only
+  *new information* — the operator supplying the prerequisite — reopens
+  the class. A blocked-by-environment entry is not a negative and
+  must never be reported as "tested, nothing found".
+
+### Hidden surface: obscurity is a map gap, not a control
+
+Admin panels, debug endpoints, staging routes and "unlinked" pages
+are found by extraction, not by luck. Work these sources in PHASE 0/1
+and put every hit on the map:
+
+- **The shipped JS is a route table.** Extract routes, lazy chunk
+  names and API base paths from the bundles the app itself serves —
+  the frontend must know every route it can render, including the
+  ones no menu links to. A route that exists in the bundle but
+  returns an SPA catch-all in the browser is still a lead: test its
+  API twin directly.
+- **The standard files:** `robots.txt` (disallow entries are a
+  curated list of what the owner wanted hidden), `sitemap.xml`,
+  `.well-known/` contents, and any manifest the framework ships.
+- **Guessable paths, with discipline:** a bounded wordlist of
+  conventional admin/internal names (`/admin`, `/internal`,
+  `/debug`, `/manage`, framework defaults for the fingerprinted
+  stack) — bounded, rate-respecting, and every guess recorded. This
+  is mapping, not fuzzing-as-hope; when the list is exhausted the
+  surface is mapped, not "probably absent".
+- **Distinguish real from catch-all.** SPAs and edge configs answer
+  200 for *every* path. A "found" path is real only when its
+  response differs from the catch-all baseline (body, headers,
+  timing, the API behind it) — compare against a deliberately
+  nonexistent path first, or the map fills with phantoms and every
+  later negative on those paths is fiction.
+
+A hidden surface that turns out to be properly authenticated is a
+negative with evidence; a hidden surface never looked for is a
+not-tried class, and the checklist names it.
+
+### Input validation: depth is boundary × type, per field
+
+"Improper input validation" is not one test — it is a matrix run
+per field that crosses a trust boundary. For each field, vary one
+axis at a time:
+
+- **Boundary values:** 0, −1, the documented max, max+1, one past
+  the storage type's max (2³¹, 2⁵³), fractional where integers are
+  expected, precision edge cases (0.1 + 0.2 shapes, rounding at the
+  half-unit), empty string, whitespace-only, very long (10⁵ chars),
+  and the field *absent* vs *null* vs *empty* — three different
+  inputs that servers routinely handle three different ways.
+- **Type juggling:** string where a number is expected and the
+  reverse, boolean as `"true"`/`1`/`"yes"`, array where a scalar
+  is expected (`id[]=1`), object where a scalar is expected,
+  duplicate keys in one JSON body (first-wins vs last-wins vs the
+  validator and the handler disagreeing), and the same payload
+  re-encoded under a different content type (JSON ↔ form ↔
+  multipart) — each parser is a different validator.
+- **Normalisation seams:** Unicode case folding, overlong/encoded
+  forms, trailing spaces and dots, path separators in name fields —
+  the value the validator sees vs the value the storage/comparison
+  layer sees.
+- **Uploads are the same matrix with files:** extension × declared
+  content type × magic bytes × filename — run the full matrix via
+  `hunt-upload`'s three-way differential, not a single "bad file"
+  probe.
+
+Proof discipline: a rejected-or-500 response is an observation,
+not a finding. The class is proven when a boundary/type variant
+*changes persisted state or crosses the boundary* — a negative
+quantity that reaches the order total, a type-juggled flag that
+flips a boolean server-side, an oversized value that truncates
+into a different stored value. Record which cell of the matrix
+produced the state change; the rest of the matrix is the negative
+evidence that scopes it.
 
 ### Re-examine a negative at most once
 

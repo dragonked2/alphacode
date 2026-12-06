@@ -182,6 +182,82 @@ leakage surface is the realistic account-takeover chain.
   never reached the verifier; the 401 you see is the gateway's, and the
   200 you see may be too.
 
+## THE COMPLETION LADDER — RUN EVERY RUNG, IN ORDER, WITH THE TOOL
+
+JWT classes score zero when the hunt tries one rung, gets a 401, and
+moves on. The rungs are cheap and ordered; a rung is only *done* when
+it produced its proof or its recorded dead end. Use the `jwt` tool for
+every cryptographic step (actions: `decode`, `manipulate`, `forge`,
+`forge_secret`, `crack`) — never hand-roll base64 or signatures in
+shell, and install each forged token with httpflow `set_auth`
+(`auth_token_file`, byte-exact) instead of pasting it into headers by
+hand, where it gets re-typed and mangled.
+
+1. **Inventory.** `jwt decode` every token shape the app issues
+   (user, admin-shaped, refresh). Record `alg`, `kid`, `jku`/`x5u`,
+   and the claim set. Note which claims look load-bearing (role,
+   tenant, discount/coupon, membership tier) — rung 5 aims at those.
+2. **`alg=none`.** `jwt forge --algorithm none` with the admin-shaped
+   claim set (see the dedicated section above — trailing dot, three
+   segments). Proof: a privileged action succeeds. Dead end: every
+   verifier rejects the empty signature — record which endpoints you
+   proved it on, not "none doesn't work".
+3. **RS256→HS256 confusion.** Precondition: header says RS*. Fetch
+   the public key from the app itself, in this order: the JWKS
+   endpoint (`/.well-known/jwks.json` and whatever `jku`/discovery
+   document the app advertises), the app's dedicated key endpoint if
+   it exposes one (several apps serve their signing public key as a
+   static file — find it in recon's standard surface checklist and in
+   the JS bundle), then the TLS certificate. Sign the tampered
+   payload with `jwt forge_secret`, HS256, secret = the public key
+   bytes — try **both** encodings of the key: the full PEM text
+   (headers, line breaks and all) and the raw base64 body; the
+   formatting mismatch is the #1 reason this rung false-negatives.
+   Proof: a privileged action succeeds with the forged token. Dead
+   end: the verifier pins RS256 per key — name the evidence (error
+   shape, consistent rejection across both key encodings).
+4. **`kid` manipulation.** `jwt manipulate` / `forge` with `kid` set
+   to, in order: a path traversal to a known-empty file
+   (`../../dev/null` → empty-string HMAC, sign with `forge_secret`
+   and an empty secret), a SQL-injection string in the key lookup
+   (`' UNION SELECT 'secret'--` shape, adapted to the observed
+   errors), and an absolute URL pointing at a JWKS you control.
+   Each variant is a separate ledger line; "kid tested" without the
+   variants named is not a result.
+5. **Claim forgery against the load-bearing claim.** Take the claim
+   rung 1 flagged and mint for value, not access: a coupon/discount
+   claim at the maximum plausible value, a membership tier at the top
+   tier, an expiry far in the future. Proof is at the **state level**:
+   the forged claim changes a persisted outcome (the order total, the
+   account's tier on re-read) — a 200 that ignores the claim is the
+   false-positive trap from the section above, with money attached.
+6. **The coupon path (when the app issues coupon codes).** A coupon
+   code is a container, not a secret: identify its encoding before
+   attacking its content. Decode candidates in order — base64url,
+   then Z85 (the printable-ASCII encoding several coupon generators
+   use: length divisible by 5, alphabet without quotes), then plain
+   JSON. The decoded payload names the fields the server trusts
+   (discount %, validity window, product binding). Forge a coupon
+   with the discount at the top of the plausible range and the
+   validity window covering today, re-encode in the *same* container,
+   and redeem it against your own cart. Proof: the re-read cart/order
+   total reflects the forged discount. Dead ends to record: the code
+   carries a signature you cannot reproduce (say which rung of this
+   ladder you tried to get the key), or redemption re-validates
+   against a server-side table (the code is then a lookup key, not a
+   token — the class is dead, say so).
+7. **Weak secret.** Only now, and only on your own accounts' tokens:
+   `jwt crack` with a real wordlist (read the tool's degraded-mode
+   warning — a run against the built-in fallback list is not a
+   negative). A recovered secret promotes every rung above to
+   "mint any identity": prove it once, against your second test
+   account.
+
+**Ladder discipline.** One rung per ledger entry, each with its
+proof or its named dead end. A JWT section that ends "tried alg
+confusion, didn't work" without the key source, both key encodings,
+and the endpoints tested is an unfinished ladder, not a negative.
+
 ## REPORTING CHECKLIST
 
 - [ ] Algorithm/key-source inventory for every verifier that saw the token

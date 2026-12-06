@@ -226,6 +226,10 @@
     "path": "bundled_skills/bugbounty/hunt-race/SKILL.md"
    },
    {
+    "key": "hunt-anti-automation",
+    "path": "bundled_skills/bugbounty/hunt-anti-automation/SKILL.md"
+   },
+   {
     "key": "hunt-desync",
     "path": "bundled_skills/bugbounty/hunt-desync/SKILL.md"
    },

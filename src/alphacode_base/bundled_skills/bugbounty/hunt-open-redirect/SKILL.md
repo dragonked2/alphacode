@@ -55,6 +55,43 @@ Rejected at Gate 6: redirects that land on a warning interstitial, are
 limited to a same-site allowlist, or require an authenticated flow the program
 excludes. Those are the control working.
 
+## DISCOVERY — FIND EVERY REDIRECTOR BEFORE TESTING ANY
+
+Redirect bugs are missed at the map stage, not the test stage: the
+hunt tests the two redirect parameters it noticed and never learns
+the other nine exist. Build the inventory from evidence:
+
+1. **Mine the crawl.** Every 3xx in the recon/crawl output is a
+   redirector — list them all, with the `Location` each returned.
+   A redirector whose `Location` is fixed is a note; one whose
+   `Location` varies with *any* request input (parameter, path
+   segment, header, cookie) is a test target.
+2. **Probe the parameter names per flow.** For each flow in the
+   inventory below, try the full name set (`next`, `return`,
+   `returnUrl`, `redirect`, `redirect_uri`, `continue`, `dest`,
+   `url`, `target`, `callback`, `goto`, `r`, `u`) even when the
+   visible flow uses none — frameworks honour names the UI never
+   shows, especially on login/logout and error pages.
+3. **Grep the shipped JS.** Client routers and SPA guards read
+   redirect targets from the query string in code the server never
+   sees: search the bundles for `location.assign`, `location.replace`,
+   `window.location =`, `router.push` fed by `URLSearchParams`, and
+   meta-refresh templates. Each hit is a JS-sink redirector for the
+   taxonomy below.
+4. **Check the quiet flows.** Logout (post-logout landing), locale/
+   language switchers (`?lang=` with a return path), download and
+   export wrappers, click trackers and link shorteners on the brand
+   domain, email-verification and unsubscribe links, and the OAuth
+   *error* path (errors often redirect more loosely than successes).
+5. **Archived and documented URLs.** Wayback/Gau output and the
+   app's own docs/sitemap frequently name redirect endpoints that
+   no current page links to; an unlinked redirector is still a
+   redirector, and usually the least hardened one.
+
+Every redirector found enters the map as tested or ruled out with
+a reason — "no redirect parameters found" is a claim the five
+steps above either earn or expose.
+
 ## PARAMETER INVENTORY
 
 Redirect targets hide under many names: `next`, `return`, `returnUrl`,
