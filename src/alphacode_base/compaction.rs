@@ -1601,7 +1601,7 @@ mod tests {
     #[test]
     fn absolute_trigger_fires_at_the_working_set_limit_not_the_window_percentage() {
         // Alphax Free shape: 2M window, 256k working-set trigger.
-        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+        let manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
 
         // 255k estimated tokens: below the trigger, no compaction.
         let below = messages_with_total_chars(40, (255_000 - 18_000) * 4);
@@ -1619,7 +1619,7 @@ mod tests {
 
     #[test]
     fn without_a_trigger_the_percentage_rule_is_unchanged() {
-        let mut manager = manager_with_budget_and_trigger(2_000_000, None);
+        let manager = manager_with_budget_and_trigger(2_000_000, None);
 
         // The same 256k that fires with a trigger is far below 85% of 2M.
         let at_256k = messages_with_total_chars(40, (256_000 - 18_000) * 4);
