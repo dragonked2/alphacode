@@ -178,7 +178,7 @@ function ChatRow({
       onKeyDown={onKeyDown}
       onContextMenu={onContextMenu}
       className={cn(
-        'ac-conv-row flex items-center gap-1 ps-2 pe-1',
+        'ac-conv-row flex items-center ps-2 pe-0.5',
         active ? 'text-[var(--ac-text)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
       )}
     >
@@ -227,7 +227,7 @@ function ChatRow({
                 />
               )}
             </span>
-            <span className={cn('truncate', active && 'font-semibold')}>{chat.title}</span>
+            <span dir="auto" className={cn('truncate', active && 'font-semibold')}>{chat.title}</span>
             {chat.isLive && <span className="sr-only">{isAr ? 'نشطة' : 'Live'}</span>}
           </button>
           <div className="ac-conv-trail">
@@ -642,7 +642,7 @@ export function Sidebar({
           const target: MenuTarget = { kind: 'workspace', wsPath };
 
           return (
-            <section key={wsKey} className="mb-2">
+            <section key={wsKey} className="mb-1.5">
               <div
                 onKeyDown={event => openKeyboardMenu(event, target)}
                 onContextMenu={event => openPointerMenu(event, target)}

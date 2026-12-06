@@ -933,8 +933,10 @@ kbd {
   border-radius: var(--ac-radius-md);
   transition: background-color var(--ac-duration-fast) var(--ac-ease);
 }
-.ac-conv-row:hover { background: var(--ac-control-hover); }
-.ac-conv-row[data-active="true"] { background: var(--ac-gold-soft); }
+/* Neutral tints derived from the text colour, so they work in both themes and
+   never turn muddy the way a gold wash over a dark surface does. */
+.ac-conv-row:hover { background: color-mix(in srgb, var(--ac-text) 6%, transparent); }
+.ac-conv-row[data-active="true"] { background: color-mix(in srgb, var(--ac-text) 11%, transparent); }
 
 /* Search pill: the wrapper owns the focus state, so the bare input inside must
    not also draw the global keyboard outline (that produced a double ring). */
@@ -952,7 +954,7 @@ kbd {
 /* Loading placeholder rows: a calm pulse, no layout shift when real rows arrive. */
 .ac-skeleton {
   border-radius: 6px;
-  background: var(--ac-control);
+  background: color-mix(in srgb, var(--ac-text) 10%, transparent);
   animation: ac-skeleton-pulse 1.4s ease-in-out infinite;
 }
 @keyframes ac-skeleton-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
@@ -978,7 +980,7 @@ kbd {
 
 /* The trailing slot holds the relative time and the "more" button in the same
    box, so swapping them on hover never shifts the title. */
-.ac-conv-trail { position: relative; inline-size: 2.25rem; block-size: 1.5rem; flex-shrink: 0; }
+.ac-conv-trail { position: relative; inline-size: 2rem; block-size: 1.5rem; flex-shrink: 0; }
 .ac-conv-trail > * { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
 .ac-conv-time { font-size: 10.5px; color: var(--ac-text-dim); font-variant-numeric: tabular-nums; pointer-events: none; }
 .ac-conv-more { opacity: 0; transition: opacity var(--ac-duration-fast) var(--ac-ease); }
