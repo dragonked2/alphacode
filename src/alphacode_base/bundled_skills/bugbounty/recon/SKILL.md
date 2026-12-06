@@ -154,6 +154,35 @@ An observed exposure from this list (a listing, a backup file, a
 public key) is FILED as a finding or explicitly dispositioned with
 a reason — it never stays only in working notes.
 
+### 4.3 CANVAS / WASM APPS — WHEN THE DOM IS EMPTY, THE API IS THE SURFACE
+
+Some apps render everything into a `<canvas>` — Flutter web,
+game-engine and design-tool builds, WASM front-ends. The browser
+sees one canvas element and no widgets: `interactables` returns
+nothing actionable and a snapshot shows text at best.
+
+**Detection signal:** the page loads and holds state, but
+`interactables` is empty (or returns only the canvas itself) and
+the DOM carries a dominant `<canvas>` element or a WASM bootstrap
+script.
+
+**The switch is a procedure, not a preference:**
+
+1. Stop spending calls on `click` / `fill_form` / `select` against
+   the canvas. They cannot address canvas-internal widgets; every
+   attempt is budget burned re-proving it.
+2. Treat the network surface as the UI. Extract the endpoint map
+   from the JS bundles and route registries (recon-js — compiled
+   bundles carry the route table even when the DOM carries
+   nothing) and observe the API calls the app itself makes.
+3. Test those endpoints directly with `httpflow` sessions,
+   including the actor differentials — they never needed the UI in
+   the first place.
+4. Record the surface in the inventory as
+   `rendering=canvas; ui_automation=n/a`, its endpoints sourced
+   from `bundle`, so the wrap-up reports it as network-tested —
+   never as untested, and never as clean-by-emptiness.
+
 ---
 
 ## 5. INVENTORY OUTPUT

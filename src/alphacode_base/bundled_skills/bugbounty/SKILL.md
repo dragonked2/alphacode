@@ -179,6 +179,49 @@ sequentially without following redirects. Verify identities, ownership and
 intended sharing: response differences alone are not a vulnerability. Use
 separate controlled requests for header-token authentication or state changes.
 
+### Differential testing runs on httpflow sessions, not the browser
+
+Any test whose question is "does actor X get what actor Y gets" —
+IDOR/BOLA, BFLA, tenant isolation, role differentials, authenticated
+vs anonymous — runs on `httpflow`, in this order:
+
+1. **Establish one named session per actor first.** Log each actor
+   in through httpflow's own request flow so the cookies land in
+   that actor's jar; use `set_auth` (token file, never re-typed) for
+   bearer actors; use `import_cookies` when the login exists only in
+   the browser (SSO, MFA, federated identity) — capture the target
+   domain's cookies with the browser's `get_cookies` filtered by
+   `cookie_domain`, never the unfiltered full-store dump.
+2. **Prove each session is who it claims to be** — an entitled
+   control: the actor reaches its own object — before any
+   cross-actor request. A differential between two dead sessions is
+   not evidence.
+3. **Run the comparison inside the sessions**: `compare_actors` for
+   read differentials (test actor, owner control and missing-object
+   control, sessions kept isolated), paired `request` calls in the
+   two sessions for anything it cannot express. Take CSRF tokens
+   with `get_csrf` or from captured responses — never by scraping
+   page globals out of browser eval.
+4. **Record the exchanges** — actor, session, request fingerprint,
+   result — in the ledger as you go.
+
+Browser-eval `fetch()` is the fallback for API testing, not the
+default, and the ledger entry must say why it was used. Its failure
+modes are structural: page CSP can block page-world eval and
+cross-origin fetches outright; it keeps no session, so cookies are
+re-derived or hand-pasted per call (and a pasted cookie string is a
+credential being transcribed); it returns raw text, so comparisons
+are eyeballed instead of structured; and tokens scraped from page
+variables are brittle — the variable may not exist in the isolated
+eval world at all.
+
+**Ledger gate:** a differential-authorization class counts as
+`tried` in the coverage ledger only when the comparison ran through
+established httpflow sessions, where httpflow can express the test.
+A class probed only through browser eval or hand-pasted curl
+cookies is `needs_follow_up` with the reason recorded — not a
+negative.
+
 Record the actor, object ownership, workflow state, request fingerprint, and
 observed result with each completed experiment. On resume, reuse that evidence
 when the scope and prerequisites still match. Repeat a probe only to resolve a
@@ -435,10 +478,15 @@ its assumptions. Record the reason rather than repeating equivalent probes.
 **Evidence ledger per failed test.** Failed tests are deliverables too:
 
 ```
-PROBE <n>: hypothesis=<id> request=<minimal curl/one-liner>
-observed=<actual response> expected=<what a positive would look like>
-verdict=<confirms | kills | not-discriminating> next=<what to do differently>
+PROBE <n>: hypothesis=<id> request=<fingerprint: method, URL, actor, decisive parameter>
+response=<fingerprint: status + normalised hash / decisive observation>
+oracle=<result, stated against what a positive would show>
+verdict=<confirms | kills | not-discriminating>
+reopen_when=<condition that reopens it, or "none known"> next=<what to do differently>
 ```
+
+The full contract — all six fields mandatory before a surface may
+be called clean or a candidate closed — is findings-lifecycle §3c.
 
 **Tool failures are not negative results.** Classify: transient → retry once
 with adjusted input; permanent → alternative tool; unknown → one diagnostic
@@ -471,7 +519,9 @@ tools for a concrete question; do not run a default scanner pipeline.
 Maintain both an asset inventory and a behavior map. Record which service makes
 each decision, which actor can reach it, and what protected data, authority or
 value crosses the boundary. Missing tools should trigger a useful fallback,
-not an unsupported conclusion about the target.
+not an unsupported conclusion about the target. If the surface renders into a
+canvas and the DOM offers nothing to interact with, switch to network/API mode
+per recon §4.3 instead of spending calls on UI automation that cannot address it.
 
 ### PHASE 1: MAP (initial pass, then update continuously)
 ```
@@ -590,6 +640,12 @@ root cause with the smallest decisive experiment before expanding scope. For a
 stronger impact claim, verify each additional prerequisite within authorization.
 Concurrency tests require explicit applicability and a shared bounded budget;
 there is no universal safe parallel-request count.
+
+Differential tests run on established `httpflow` sessions (see
+"Differential testing runs on httpflow sessions, not the browser"):
+one named session per actor, session validity proven first, the
+comparison second. Browser-eval fetch is the documented fallback,
+never the default vehicle.
 
 Before running a test, state in one line what the **correct** behavior is.
 That is what turns a difference into evidence instead of a guess.

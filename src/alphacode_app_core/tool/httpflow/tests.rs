@@ -529,6 +529,213 @@ async fn cross_origin_redirect_does_not_forward_session_credentials() {
 }
 
 #[test]
+fn xssi_prefix_stripping_requires_the_full_framing() {
+    // The canonical Google-style framing: prefix + newline.
+    assert_eq!(
+        strip_xssi_prefix(")]}'\n[[\"wrb.fr\",1]]"),
+        Some("[[\"wrb.fr\",1]]")
+    );
+    // The comma variant and CRLF line endings occur in the wild.
+    assert_eq!(strip_xssi_prefix(")]}',\n{\"a\":1}"), Some("{\"a\":1}"));
+    assert_eq!(strip_xssi_prefix(")]}'\r\n[1]"), Some("[1]"));
+    // No line break after the bytes: not XSSI framing, leave it alone.
+    assert_eq!(strip_xssi_prefix(")]}' {\"a\":1}"), None);
+    assert_eq!(strip_xssi_prefix(")]}'"), None);
+    // Ordinary bodies are untouched.
+    assert_eq!(strip_xssi_prefix("{\"a\":1}"), None);
+    assert_eq!(strip_xssi_prefix(""), None);
+    assert_eq!(strip_xssi_prefix(")]}"), None);
+}
+
+#[tokio::test]
+async fn xssi_framed_responses_are_normalised_and_plain_ones_untouched() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = [0; 4096];
+            let n = socket.read(&mut bytes).await.unwrap();
+            let request = String::from_utf8_lossy(&bytes[..n]).to_ascii_lowercase();
+            let body: &[u8] = if request.starts_with("get /xssi ") {
+                b")]}'\n[[\"wrb.fr\",\"fixture-payload\"]]"
+            } else {
+                b"{\"plain\":true}"
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+    });
+    let tool = HttpFlowTool::new();
+    let ctx = ToolContext {
+        session_id: "xssi-fixture".into(),
+        message_id: "m".into(),
+        tool_call_id: "c".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: super::super::ToolExecutionMode::Direct,
+    };
+    let framed = tool
+        .execute(json!({"url": format!("{base}/xssi")}), ctx.clone())
+        .await
+        .unwrap();
+    assert!(framed.output.contains("XSSI prefix stripped"), "{framed:?}");
+    assert!(framed.output.contains("[[\"wrb.fr\",\"fixture-payload\"]]"));
+    assert!(
+        !framed.output.contains(")]}'"),
+        "the displayed body must not retain the prefix: {}",
+        framed.output
+    );
+    let plain = tool
+        .execute(json!({"url": format!("{base}/plain")}), ctx)
+        .await
+        .unwrap();
+    assert!(!plain.output.contains("XSSI"));
+    assert!(plain.output.contains("{\"plain\":true}"));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn imported_cookies_attach_to_their_origin_only() {
+    // One fixture server per origin; each captures the Cookie header
+    // of the single request it receives.
+    async fn capture_cookie_header(
+        listener: tokio::net::TcpListener,
+    ) -> tokio::task::JoinHandle<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut reader = tokio::io::BufReader::new((&mut socket).take(8192));
+                let mut bytes = Vec::new();
+                loop {
+                    let read = reader.read_until(b'\n', &mut bytes).await.unwrap();
+                    assert!(read > 0, "truncated fixture request");
+                    if bytes.ends_with(b"\r\n\r\n") {
+                        break bytes;
+                    }
+                }
+            })
+            .await
+            .expect("fixture request headers timed out");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&bytes).to_ascii_lowercase()
+        })
+    }
+    let origin_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_a = format!("http://{}", origin_a.local_addr().unwrap());
+    let origin_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_b = format!("http://{}", origin_b.local_addr().unwrap());
+    let capture_a = capture_cookie_header(origin_a).await;
+    let capture_b = capture_cookie_header(origin_b).await;
+
+    let tool = HttpFlowTool::new();
+    let ctx = ToolContext {
+        session_id: "import-fixture".into(),
+        message_id: "m".into(),
+        tool_call_id: "c".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: super::super::ToolExecutionMode::Direct,
+    };
+    // Seed the session from both input shapes at once: a name/value
+    // list and a raw Cookie header, as a browser export provides.
+    let imported = tool
+        .execute(
+            json!({"action": "import_cookies", "session": "browser-actor",
+                   "url": format!("{base_a}/account"),
+                   "import_cookies": [{"name": "sid", "value": "imported-secret-a"}],
+                   "cookie_header": "pref=dark; theme=light"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    // The confirmation names cookies; it must never carry a value.
+    assert!(imported.output.contains("sid"));
+    assert!(imported.output.contains("pref"));
+    assert!(
+        !imported.output.contains("imported-secret-a"),
+        "import confirmation leaked a cookie value: {}",
+        imported.output
+    );
+
+    tool.execute(
+        json!({"url": format!("{base_a}/api/me"), "session": "browser-actor"}),
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    tool.execute(
+        json!({"url": format!("{base_b}/api/me"), "session": "browser-actor"}),
+        ctx,
+    )
+    .await
+    .unwrap();
+
+    let request_a = capture_a.await.unwrap();
+    assert!(
+        request_a.contains("cookie:") && request_a.contains("sid=imported-secret-a"),
+        "imported cookies must attach to their origin: {request_a}"
+    );
+    assert!(request_a.contains("pref=dark"));
+    let request_b = capture_b.await.unwrap();
+    assert!(
+        !request_b.contains("cookie:"),
+        "imported cookies must never leak cross-origin: {request_b}"
+    );
+}
+
+#[tokio::test]
+async fn import_cookies_rejects_unsafe_or_missing_input() {
+    let tool = HttpFlowTool::new();
+    let context = || ToolContext {
+        session_id: "import-invalid".into(),
+        message_id: "m".into(),
+        tool_call_id: "c".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: super::super::ToolExecutionMode::Direct,
+    };
+    let base = json!({"action": "import_cookies", "url": "https://fixture.example/app"});
+    // No cookie source at all.
+    assert!(tool.execute(base.clone(), context()).await.is_err());
+    // A name that would corrupt the hand-built Cookie header.
+    let mut bad_name = base.clone();
+    bad_name["cookie_header"] = json!("bad name=value");
+    let error = tool.execute(bad_name, context()).await.unwrap_err();
+    assert!(error.to_string().contains("not a valid cookie name"));
+    // A value carrying a header separator.
+    let mut bad_value = base.clone();
+    bad_value["import_cookies"] = json!([{"name": "sid", "value": "a; injected=1"}]);
+    let error = tool.execute(bad_value, context()).await.unwrap_err();
+    assert!(error.to_string().contains("cannot be stored safely"));
+    assert!(
+        !error.to_string().contains("injected=1"),
+        "errors must not echo cookie values: {error}"
+    );
+    // A malformed Cookie header entry.
+    let mut no_equals = base.clone();
+    no_equals["cookie_header"] = json!("justaname");
+    assert!(tool.execute(no_equals, context()).await.is_err());
+    // Credentials embedded in the binding URL are refused.
+    let mut cred_url = base.clone();
+    cred_url["url"] = json!("https://user:pass@fixture.example/app");
+    cred_url["cookie_header"] = json!("sid=x");
+    assert!(tool.execute(cred_url, context()).await.is_err());
+}
+
+#[test]
 fn test_is_redirect() {
     assert!(is_redirect(301));
     assert!(is_redirect(302));

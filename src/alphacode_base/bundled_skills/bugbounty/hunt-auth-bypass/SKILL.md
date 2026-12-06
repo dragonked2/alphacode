@@ -87,6 +87,19 @@ X-Api-Key: <one of the "public" keys the mobile app or docs reveal>
 POST /oauth/token grant_type=refresh_token&refresh_token=YOURRT&client_id=VICTIMS
 ```
 
+## RUN THE AUTHORIZATION DIFFERENTIAL ON HTTPFLOW SESSIONS
+
+The curl lines in §4 and §6 show request *shape*. The differential itself —
+anonymous vs low-priv vs owner over the same endpoints — runs as named
+`httpflow` sessions: an empty session for anonymous, one session per
+controlled account (log in through httpflow's request flow, or `set_auth` /
+`import_cookies` from a domain-filtered browser `get_cookies` capture).
+That gives isolated cookie jars, repeatable exchanges and a structured
+comparison, instead of hand-pasted `-b "session=..."` strings — credentials
+transcribed through shell text, which drift out of sync with the browser and
+mangle in transit. Browser-eval `fetch()` is the fallback when httpflow
+cannot express the flow; record why in the ledger when you use it.
+
 ## 4. AUTHORIZATION ( logged-in-as-you reaching others' data )
 
 ```bash
@@ -117,6 +130,8 @@ curl -s -o /dev/null -w "%{http_code}\n" "https://target.com/admin/users"       
 curl -s -b "session=<LOWPRIV>" "https://target.com/admin/users"                     # low-priv session
 curl -s -b "session=<LOWPRIV>" -H "X-Forwarded-For: 127.0.0.1" "https://target.com/admin/users"  # IP-allowlist trust
 ```
+Replay the three ways through the httpflow sessions from the block above —
+the structured three-way diff is the deliverable, not terminal scrollback.
 - Direct object URLs from emails/docs: password-gated share links, `/invoice/<id>`, export/download endpoints that check "logged in" but never "owner".
 - Verb/path variants: GET blocked → try POST, trailing slash, `.json` suffix, `/api/v1` vs `/api/v2` (old version kept the weak check).
 - Detection signal: 200 with real data where the UI flow returns 401/403. Trap: SPA shells return 200 + HTML for EVERY route — check the API response body, not the shell status.
