@@ -25,6 +25,8 @@ import {
   SlidersHorizontal,
   ArrowUpRight,
   Loader2,
+  Clock,
+  XCircle,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -1233,6 +1235,18 @@ const MessageBubble = React.memo(function MessageBubble({
               {t('thinking')}
             </span>
           )}
+          {isUser && message.delivery === 'queued' && (
+            <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-gold)' }}>
+              <Clock size={11} />
+              {isAr ? 'في الانتظار' : 'Queued'}
+            </span>
+          )}
+          {isUser && message.delivery === 'discarded' && (
+            <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-text-dim)' }}>
+              <XCircle size={11} />
+              {isAr ? 'لم تُرسَل' : 'Not sent'}
+            </span>
+          )}
         </div>
 
         {/* Collapsible Thinking Process Card from structured live_thinking or <thinking> tags */}
@@ -1259,6 +1273,15 @@ const MessageBubble = React.memo(function MessageBubble({
                       boxShadow: 'var(--ac-surface-sheen)',
                       color: 'var(--ac-text)',
                       borderTopRightRadius: '4px',
+                      // A steer that has not reached the model yet reads
+                      // as provisional (dashed, softened); one that never
+                      // will is muted further. Both keep the user-bubble
+                      // tokens — only the delivery state changes.
+                      ...(message.delivery === 'queued'
+                        ? { borderStyle: 'dashed' as const, opacity: 0.78 }
+                        : message.delivery === 'discarded'
+                          ? { borderStyle: 'dashed' as const, opacity: 0.55 }
+                          : {}),
                     }
                   : {
                       background: 'var(--ac-bg-surface)',

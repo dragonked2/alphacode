@@ -15,6 +15,7 @@ import { WifiOff } from 'lucide-react';
 import { bridge } from './services/bridge';
 import { handleDesktopClose } from './utils/windowLifecycle';
 import { shouldAutoOpenWorkflow } from './utils/workflowState';
+import { mergeTranscriptMessages } from './utils/transcriptMerge';
 import type {
   ChatMessage,
   PromptImage,
@@ -488,6 +489,7 @@ export default function App() {
               existing.content === msg.content &&
               existing.isStreaming === msg.isStreaming &&
               existing.completed === msg.completed &&
+              existing.delivery === msg.delivery &&
               (msg.thinking ?? existing.thinking) === existing.thinking &&
               msg.thinkingActive === existing.thinkingActive &&
               sameTools &&
@@ -740,8 +742,14 @@ export default function App() {
       setChats(prev =>
         prev.map(c => {
           if (c.id !== t.sessionId) return c;
-          const nextMessages =
-            t.messages.length > 0 || c.messages.length === 0 ? t.messages : c.messages;
+          // Merge, never blindly replace: the payload is a truncated
+          // tail window of the history, while the chat may already hold
+          // the full live record (and its in-flight turn). The merge
+          // keeps local messages the window merely echoes, fills in
+          // what completed while the chat was in the background, and
+          // only lets the payload take over when the history shrank.
+          const nextMessages = mergeTranscriptMessages(c.messages, t);
+          if (nextMessages === c.messages) return c;
           const lastMsg = nextMessages[nextMessages.length - 1];
           return {
             ...c,
@@ -930,8 +938,11 @@ export default function App() {
         return;
       }
 
-      const needsLoad = targetChat.messages.length === 0 || !targetChat.isLive;
-      loadingChatIdRef.current = needsLoad ? id : null;
+      // A chat that already shows messages renders them instantly; its
+      // resume/transcript refresh runs in the background and merges in,
+      // so only a genuinely empty chat presents as loading (the loading
+      // state also gates actions against the active chat).
+      loadingChatIdRef.current = targetChat.messages.length === 0 ? id : null;
       setLoadingChatId(loadingChatIdRef.current);
       try {
         if (!targetChat.isLive) {
