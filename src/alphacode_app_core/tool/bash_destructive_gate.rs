@@ -51,13 +51,22 @@ pub(super) fn destructive_command_refusal(
         // result is what surfaces it. The command runs when the call is
         // re-issued with a substantive justification (or when the
         // headless opt-in is set); it never runs on this attempt.
+        //
+        // The held command itself is named at the end of the message: the
+        // gate's reason names the targets and the findings, but a hold the
+        // reader cannot tie to the exact command line they issued reads as
+        // an unexplained refusal — and on a long pipeline the *which
+        // command* question is the first one asked.
         crate::alphacode_command_risk::GateOutcome::Prompt { reason } => {
             crate::logging::warn(&format!(
                 "[bash] destructive command held for justification: {}",
                 summarize_command(command)
             ));
 
-            Some(reason)
+            Some(format!(
+                "{reason}\n\nHeld command: `{}`",
+                summarize_command(command)
+            ))
         }
 
         crate::alphacode_command_risk::GateOutcome::Deny { reason } => {
@@ -66,7 +75,10 @@ pub(super) fn destructive_command_refusal(
                 summarize_command(command)
             ));
 
-            Some(reason)
+            Some(format!(
+                "{reason}\n\nDenied command: `{}`",
+                summarize_command(command)
+            ))
         }
     }
 }
@@ -100,10 +112,18 @@ For PowerShell-specific operations, prefix with: \
 powershell -Command '...'. \
 For cmd.exe operations, prefix with: \
 cmd.exe /C '...'. \
-Never mix shell syntaxes."
+Never mix shell syntaxes. \
+If the command will delete or overwrite a concrete target outside the working directory, \
+include a substantive `justification` on this first attempt (at least 25 characters naming \
+the user request it serves); without one, the destructive-command gate holds the attempt \
+and the same command must be re-issued with the justification added."
     } else {
         "The bash command to execute. Put large temporary files under \
-`$ALPHACODE_SCRATCH_DIR`, not `/tmp`."
+`$ALPHACODE_SCRATCH_DIR`, not `/tmp`. \
+If the command will delete or overwrite a concrete target outside the working directory, \
+include a substantive `justification` on this first attempt (at least 25 characters naming \
+the user request it serves); without one, the destructive-command gate holds the attempt \
+and the same command must be re-issued with the justification added."
     };
 
     serde_json::json!({

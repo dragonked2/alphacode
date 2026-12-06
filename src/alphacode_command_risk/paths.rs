@@ -180,12 +180,82 @@ impl ProtectedPaths {
     }
 }
 
+/// The scratch directory a tool shell would actually see, before any
+/// disposable-root validation: `$ALPHACODE_SCRATCH_DIR` when the process
+/// carries it, else the derived `<alphacode home>/scratch` — the same
+/// derivation the bash tool's `tool_scratch_dir` performs before exporting
+/// the variable (and `TMPDIR`) to tool shells.
+///
+/// Expansion resolves to this value *unvalidated*, exactly as `$HOME`
+/// resolves to the home directory unvalidated: grading then decides what
+/// the resolved path deserves. A poisoned value (`ALPHACODE_SCRATCH_DIR=/`)
+/// therefore expands to `/` and is denied as catastrophic, instead of
+/// staying an opaque "runtime-computed" target that a justification could
+/// release. Validation ([`acceptable_temp_root`]) gates only the
+/// *disposable exemption* in [`is_disposable_path`], never the resolution.
+fn scratch_dir_candidate() -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("ALPHACODE_SCRATCH_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(value));
+    }
+    crate::storage::alphacode_dir()
+        .ok()
+        .map(|dir| dir.join("scratch"))
+}
+
+/// Whether `raw` still contains a substitution this crate cannot resolve.
+///
+/// The resolvable spellings — the home-indirection family plus `$TMPDIR`
+/// and `$ALPHACODE_SCRATCH_DIR`, which [`expand`] resolves — are stripped
+/// first. What remains (`$UNKNOWN`, `` `cmd` ``, `%FOO%`) is genuinely
+/// computed at runtime and cannot be graded in advance. Before the scratch
+/// and temp spellings were resolvable, every command that named a file
+/// through them (`rm -rf $ALPHACODE_SCRATCH_DIR/run-12` — the cleanup the
+/// bash tool's own guidance prescribes) graded as runtime-computed and was
+/// held for justification.
+pub fn has_unresolved_substitution(raw: &str) -> bool {
+    let mut remainder = raw.to_string();
+    for resolved in [
+        "${HOME}",
+        "$HOME",
+        "${USERPROFILE}",
+        "$USERPROFILE",
+        "$env:USERPROFILE",
+        "%USERPROFILE%",
+        "${TMPDIR}",
+        "$TMPDIR",
+        "${ALPHACODE_SCRATCH_DIR}",
+        "$ALPHACODE_SCRATCH_DIR",
+    ] {
+        remainder = remainder.replace(resolved, "");
+    }
+    remainder.contains(['$', '`', '%'])
+}
+
 /// Resolve `~`, `$HOME`, and relative paths into something comparable.
 ///
 /// This is lexical only: it never touches the filesystem, so it is safe to call
 /// on paths that do not exist and cannot be slowed down by a hostile argument.
 pub fn expand(raw: &str, ctx: &RiskContext) -> PathBuf {
     let mut text = raw.to_string();
+
+    // The tool-shell scratch spellings. Tool shells receive
+    // `TMPDIR=$ALPHACODE_SCRATCH_DIR=<scratch>` from the bash tool, so these
+    // variables have a known value at execution time; leaving them
+    // unresolved graded every scratch cleanup as an unknown runtime target.
+    // `$TMPDIR` prefers the process value when one is genuinely set (the
+    // macOS per-user temp dir), else the scratch dir the tool shell will
+    // actually see.
+    if let Some(scratch) = scratch_dir_candidate() {
+        let scratch_str = scratch.to_string_lossy().to_string();
+        text = text.replace("${ALPHACODE_SCRATCH_DIR}", &scratch_str);
+        text = text.replace("$ALPHACODE_SCRATCH_DIR", &scratch_str);
+        let tmpdir = std::env::var("TMPDIR")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| scratch_str.clone());
+        text = text.replace("${TMPDIR}", &tmpdir);
+        text = text.replace("$TMPDIR", &tmpdir);
+    }
 
     if let Some(home) = &ctx.home_dir {
         let home_str = home.to_string_lossy().to_string();
@@ -257,7 +327,12 @@ pub fn expand(raw: &str, ctx: &RiskContext) -> PathBuf {
         // components and bypassing the protected POSIX-root comparisons.
         return normalize(&path);
     }
-    match &ctx.working_dir {
+    // Relative paths resolve against the directory the shell is in when
+    // they run: the `cd`-tracked resolution base when a `cd` segment moved
+    // it, else the session's working directory. The *grading* comparisons
+    // (inside/outside the working directory) keep using `working_dir`.
+    let base = ctx.resolution_dir.as_ref().or(ctx.working_dir.as_ref());
+    match base {
         Some(cwd) => normalize(&cwd.join(path)),
         None => path,
     }
@@ -515,19 +590,28 @@ pub fn classify_target(
         let glob_parent_inside_working_dir = expanded
             .parent()
             .is_some_and(|parent_of_glob| is_inside_working_dir(parent_of_glob, ctx));
+        // A glob under a disposable root (temp or the tool scratch dir) has
+        // the same bounded blast radius as one inside the working directory:
+        // `$ALPHACODE_SCRATCH_DIR/*.log` can only match scratch files. It
+        // gets the same no-concrete-target treatment, or every scratch
+        // cleanup with a wildcard was held for justification.
+        let glob_parent_disposable = expanded
+            .parent()
+            .is_some_and(|parent_of_glob| is_disposable_path(parent_of_glob));
+        let glob_parent_routine = glob_parent_inside_working_dir || glob_parent_disposable;
         return Some(RiskFinding {
             level: RiskLevel::Confirm,
-            reason: if glob_parent_inside_working_dir {
-                "target contains a glob inside the working directory, so the exact \
-                 set of affected files is not known before execution (routine, \
-                 in-tree)"
+            reason: if glob_parent_routine {
+                "target contains a glob inside the working directory or a \
+                 disposable directory, so the exact set of affected files is \
+                 not known before execution (routine, bounded)"
                     .to_string()
             } else {
                 "target contains a glob, so the exact set of affected files \
                  is not known before execution"
                     .to_string()
             },
-            target: if glob_parent_inside_working_dir {
+            target: if glob_parent_routine {
                 None
             } else {
                 Some(raw.to_string())
@@ -554,7 +638,11 @@ pub fn classify_target(
     // was classified `Low` and allowed — while the shell deleted the home
     // directory. The finding it produced also named a path that was never
     // touched, so the report was affirmatively wrong, not merely unhelpful.
-    if raw.contains('$') || raw.contains('`') || raw.contains('%') {
+    //
+    // Only *unresolved* substitutions escalate: the spellings [`expand`]
+    // resolves (home family, `$TMPDIR`, `$ALPHACODE_SCRATCH_DIR`) have a
+    // known value and were graded on their merits above.
+    if has_unresolved_substitution(raw) {
         return Some(RiskFinding {
             level: RiskLevel::Confirm,
             reason: "target is computed at runtime (variable or command \
@@ -594,7 +682,7 @@ pub fn classify_target(
         });
     }
 
-    if is_temp_path(expanded) {
+    if is_disposable_path(expanded) {
         return None;
     }
 
@@ -734,6 +822,37 @@ pub fn is_temp_path(path: &Path) -> bool {
         let root = normalize(root);
         candidate == root || candidate.starts_with(&root)
     })
+}
+
+/// Whether `path` sits in a directory whose contents are disposable by
+/// construction: a system temp root ([`is_temp_path`]) or the tool scratch
+/// directory.
+///
+/// The scratch root is honoured only after the same validation temp roots
+/// get ([`acceptable_temp_root`]): the exemption returns early in
+/// classification, so an environment claiming the scratch dir is `/` or a
+/// system tree must not disarm anything. The catastrophic checks always run
+/// before this exemption is consulted, so a protected path that somehow
+/// sits under a claimed scratch root is still denied.
+///
+/// This exemption is what the bash tool's own guidance requires to be true:
+/// it tells the model to put large temporary files under
+/// `$ALPHACODE_SCRATCH_DIR` and the shells it spawns get `TMPDIR` set to
+/// that directory — grading scratch cleanups as outside-the-workspace
+/// destruction held the documented workflow for justification on every use.
+pub fn is_disposable_path(path: &Path) -> bool {
+    if is_temp_path(path) {
+        return true;
+    }
+    let Some(scratch) = scratch_dir_candidate() else {
+        return false;
+    };
+    if !acceptable_temp_root(&scratch) {
+        return false;
+    }
+    let candidate = normalize(path);
+    let root = normalize(&scratch);
+    candidate == root || candidate.starts_with(&root)
 }
 
 /// Test hook for the temp-root predicate, which is otherwise private.

@@ -48,6 +48,11 @@ mod bypass_tests;
 #[cfg(test)]
 #[path = "false_positive_tests.rs"]
 mod false_positive_tests;
+// End-to-end gate outcomes (runs / held / denied) on realistic command
+// lines, including the scratch-dir workflow the bash tool prescribes.
+#[cfg(test)]
+#[path = "gate_corpus_tests.rs"]
+mod gate_corpus_tests;
 
 pub use gate::{GateOutcome, Justification, gate};
 pub use paths::{ProtectedPaths, is_catastrophic_target};
@@ -137,10 +142,19 @@ impl RiskAssessment {
 /// crate deliberately does no I/O of its own beyond path inspection.
 #[derive(Debug, Clone, Default)]
 pub struct RiskContext {
-    /// The tool call's working directory, if any.
+    /// The tool call's working directory, if any. This is the *session's*
+    /// directory: the yardstick every "inside/outside the working directory"
+    /// judgement uses, and it never moves during a single assessment.
     pub working_dir: Option<std::path::PathBuf>,
     /// The user's home directory.
     pub home_dir: Option<std::path::PathBuf>,
+    /// The directory relative paths currently resolve against, when a
+    /// `cd` segment earlier in the same command moved the shell. Kept
+    /// separate from `working_dir` on purpose: `cd ~/other && rm -rf build`
+    /// *resolves* `build` inside `~/other`, but the delete is still outside
+    /// the session's working directory and must grade that way. Set only by
+    /// [`assess`]'s segment walk; callers leave it `None`.
+    pub resolution_dir: Option<std::path::PathBuf>,
 }
 
 impl RiskContext {
@@ -148,6 +162,7 @@ impl RiskContext {
         Self {
             working_dir,
             home_dir: dirs_home(),
+            resolution_dir: None,
         }
     }
 }
@@ -515,25 +530,15 @@ fn write_operands(program: &str, tokens: &[Token]) -> Vec<(String, OperandRole)>
 /// Whether a write destination has no statically known value.
 ///
 /// Mirrors the sigils [`paths::expand`] resolves (the home-indirection
-/// variables) and the ones it cannot (`$VAR`, `` `cmd` ``, `%VAR%`, globs).
-/// `$HOME` is *resolved* before this is consulted, so a home destination is
-/// graded as the protected path it really is rather than as merely unknown.
+/// variables, `$TMPDIR`, `$ALPHACODE_SCRATCH_DIR`) and the ones it cannot
+/// (`$VAR`, `` `cmd` ``, `%VAR%`, globs). `$HOME` is *resolved* before this
+/// is consulted, so a home destination is graded as the protected path it
+/// really is rather than as merely unknown.
 fn destination_is_unresolved(raw: &str) -> bool {
     if raw.contains(['*', '?']) {
         return true;
     }
-    let mut remainder = raw.to_string();
-    for resolved in [
-        "${HOME}",
-        "$HOME",
-        "${USERPROFILE}",
-        "$USERPROFILE",
-        "$env:USERPROFILE",
-        "%USERPROFILE%",
-    ] {
-        remainder = remainder.replace(resolved, "");
-    }
-    remainder.contains(['$', '`', '%'])
+    paths::has_unresolved_substitution(raw)
 }
 
 /// Whether a token is a `NAME=value` environment assignment rather than a word.
@@ -570,15 +575,61 @@ fn strip_leading_assignments(mut tokens: &[Token]) -> &[Token] {
     tokens
 }
 
+/// The directory a bare `cd` segment moves the shell to, if the segment is
+/// exactly that and nothing else.
+///
+/// Relative targets of later segments resolve against the directory the
+/// shell is *actually in* when they run. Grading them against the tool
+/// call's original working directory misjudged both directions:
+/// `cd /tmp && rm -rf probe` read as an in-project delete (it is a temp
+/// delete — same verdict, wrong reason), and `cd ~/other && rm -rf build`
+/// read as an in-project delete when the delete is really outside the
+/// project and deserves its Confirm. A `cd` with no argument goes home;
+/// `cd -` and flag forms are left untracked (the previous directory is not
+/// statically known), which falls back to grading against the original
+/// working directory.
+fn cd_target(tokens: &[Token], ctx: &RiskContext) -> Option<std::path::PathBuf> {
+    let tokens = strip_leading_assignments(tokens);
+    let first = tokens.first()?;
+    if first.basename() != "cd" || first.was_quoted {
+        return None;
+    }
+    match tokens.get(1) {
+        None => ctx.home_dir.clone(),
+        Some(target) => {
+            if target.is_operator || target.text == "-" || target.text.starts_with('-') {
+                return None;
+            }
+            // Anything after the directory (`cd dir extra`, a redirect) is
+            // not the plain form; leave the base unchanged rather than
+            // guess.
+            if tokens.len() > 2 {
+                return None;
+            }
+            Some(paths::expand(&target.text, ctx))
+        }
+    }
+}
+
 /// Assess a single shell command string.
 ///
 /// This is the crate's entry point and is intentionally total: any input,
 /// including garbage, produces an assessment rather than an error.
 pub fn assess(command: &str, ctx: &RiskContext) -> RiskAssessment {
     let mut findings = Vec::new();
+    // Segments run in order in one shell, so a `cd` in an early segment
+    // changes the base later segments resolve against.
+    let mut effective_ctx = ctx.clone();
 
     for segment in tokenize::split_segments(command) {
-        assess_segment(&segment, ctx, &mut findings);
+        if let Some(dir) = cd_target(&segment, &effective_ctx) {
+            // Only the resolution base moves. `working_dir` stays the
+            // session's directory, so a delete inside a directory the
+            // command merely passed through still grades as outside the
+            // working directory (see `RiskContext::resolution_dir`).
+            effective_ctx.resolution_dir = Some(dir);
+        }
+        assess_segment(&segment, &effective_ctx, &mut findings);
     }
 
     if findings.is_empty() {
@@ -948,7 +999,7 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
                 });
             } else if role == OperandRole::Written
                 && !paths::is_inside_working_dir(&expanded, ctx)
-                && !paths::is_temp_path(&expanded)
+                && !paths::is_disposable_path(&expanded)
             {
                 findings.push(RiskFinding {
                     level: RiskLevel::Confirm,
@@ -1041,6 +1092,18 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         .any(|t| t.is_recursive_flag_for(&program_name));
 
     for target in targets {
+        // `dd`'s `if=` operand is its *input*: grading it as a target denied
+        // `dd if=/dev/zero of=~/disk.img` as "writes directly to a device
+        // node" for reading the zero device. Only `of=` (and the value
+        // operands below) name something `dd` can destroy.
+        if program_name == "dd"
+            && target
+                .text
+                .split_once('=')
+                .is_some_and(|(key, _)| key == "if")
+        {
+            continue;
+        }
         // `dd`-style `key=value` operands hide the path from a naive scan.
         let raw = target
             .text

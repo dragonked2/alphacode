@@ -35,23 +35,53 @@ pub async fn run_single_message_command(
     let mut agent = crate::agent::Agent::new(provider.clone(), registry);
     restore_agent_session_if_requested(&mut agent, resume_session)?;
 
-    if emit_json {
-        let text = run_single_message_command_capture_with_auto_poke(&mut agent, message).await?;
-        let report = RunCommandReport {
-            session_id: agent.session_id().to_string(),
-            provider: provider.name().to_string(),
-            model: provider.model(),
-            text,
-            usage: agent.last_usage().clone(),
-        };
-        println!("{}", serde_json::to_string_pretty(&report)?);
+    // Progress-based stall supervision + the durable run record: a run
+    // whose transport hangs silently is aborted with a diagnosis and a
+    // non-zero exit instead of hanging forever (see run_supervisor).
+    let mode = if emit_json {
+        "capture"
     } else if emit_ndjson {
-        run_single_message_command_ndjson(&mut agent, provider.clone(), message).await?;
+        "ndjson"
     } else {
-        run_single_message_command_plain_with_auto_poke(&mut agent, message).await?;
+        "plain"
+    };
+    let mut supervisor = super::run_supervisor::RunSupervisor::new(agent.session_id(), mode);
+    let outcome: Result<()> = async {
+        if emit_json {
+            let text = run_single_message_command_capture_with_auto_poke(
+                &mut agent,
+                &mut supervisor,
+                message,
+            )
+            .await?;
+            let report = RunCommandReport {
+                session_id: agent.session_id().to_string(),
+                provider: provider.name().to_string(),
+                model: provider.model(),
+                text,
+                usage: agent.last_usage().clone(),
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else if emit_ndjson {
+            run_single_message_command_ndjson(
+                &mut agent,
+                &mut supervisor,
+                provider.clone(),
+                message,
+            )
+            .await?;
+        } else {
+            run_single_message_command_plain_with_auto_poke(&mut agent, &mut supervisor, message)
+                .await?;
+        }
+        Ok(())
     }
-
-    Ok(())
+    .await;
+    match &outcome {
+        Ok(()) => supervisor.finish("completed", None),
+        Err(err) => supervisor.finish("failed", Some(err.to_string())),
+    }
+    outcome
 }
 
 pub(super) fn run_command_auto_poke_enabled() -> bool {
@@ -340,6 +370,7 @@ pub(crate) fn build_run_todo_validation_message(
 
 pub(super) async fn run_single_message_command_plain_with_auto_poke(
     agent: &mut crate::agent::Agent,
+    supervisor: &mut super::run_supervisor::RunSupervisor,
     message: &str,
 ) -> Result<()> {
     let mut next_message = message.to_string();
@@ -350,7 +381,9 @@ pub(super) async fn run_single_message_command_plain_with_auto_poke(
     let mut validation_poke_used = false;
     let mut gate_digest_delivered = false;
     loop {
-        agent.run_once(&next_message).await?;
+        supervisor
+            .supervised_turn(agent.run_once(&next_message))
+            .await?;
         turns_completed += 1;
         if !run_command_auto_poke_enabled() {
             break;
@@ -446,6 +479,7 @@ pub(super) async fn run_single_message_command_plain_with_auto_poke(
 
 pub(super) async fn run_single_message_command_capture_with_auto_poke(
     agent: &mut crate::agent::Agent,
+    supervisor: &mut super::run_supervisor::RunSupervisor,
     message: &str,
 ) -> Result<String> {
     let mut next_message = message.to_string();
@@ -457,7 +491,11 @@ pub(super) async fn run_single_message_command_capture_with_auto_poke(
     let mut validation_poke_used = false;
     let mut gate_digest_delivered = false;
     loop {
-        outputs.push(agent.run_once_capture(&next_message).await?);
+        outputs.push(
+            supervisor
+                .supervised_turn(agent.run_once_capture(&next_message))
+                .await?,
+        );
         turns_completed += 1;
         if !run_command_auto_poke_enabled() {
             break;
@@ -552,6 +590,7 @@ pub(super) fn restore_agent_session_if_requested(
 
 pub(super) async fn run_single_message_command_ndjson(
     agent: &mut crate::agent::Agent,
+    supervisor: &mut super::run_supervisor::RunSupervisor,
     provider: std::sync::Arc<dyn crate::provider::Provider>,
     message: &str,
 ) -> Result<()> {
@@ -589,6 +628,12 @@ pub(super) async fn run_single_message_command_ndjson(
                 event_tx.clone(),
             ));
             let mut run_result: Option<Result<()>> = None;
+            // Stall supervision rides the same select loop: on each tick
+            // the progress probe runs, and a stall resolves the turn as
+            // an error (dropping the turn future) instead of hanging.
+            let watch = supervisor.begin_watch();
+            let mut ticker = tokio::time::interval(watch.poll_interval());
+            let mut watch = Some(watch);
             loop {
                 tokio::select! {
                     result = &mut run_future, if run_result.is_none() => {
@@ -598,6 +643,14 @@ pub(super) async fn run_single_message_command_ndjson(
                         match event {
                             Some(event) => emit_ndjson_event(&mut stdout, &mut state, event)?,
                             None => break,
+                        }
+                    }
+                    _ = ticker.tick(), if run_result.is_none() => {
+                        if let Some(watch_ref) = watch.as_mut() {
+                            if let Some(report) = watch_ref.check() {
+                                let watch = watch.take().expect("watch present");
+                                run_result = Some(Err(watch.into_stall_error(report)));
+                            }
                         }
                     }
                 }

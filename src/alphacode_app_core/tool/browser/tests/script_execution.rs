@@ -188,3 +188,120 @@ fn eval_not_defined_suggests_page_world() {
     let message = error.to_string();
     assert!(message.contains("page_world"));
 }
+
+/// A script that opens with a comment used to classify as a statement
+/// (the leading `/`), so its value was silently discarded. Classification
+/// now reads past leading comments; the shipped body keeps them.
+#[test]
+fn comment_leading_expression_is_auto_returned() {
+    let script = bridge_compatible_eval_script("// fetch the rows\nrows.length");
+    assert!(
+        script.contains("return (\n// fetch the rows\nrows.length\n);"),
+        "{script}"
+    );
+    let block = bridge_compatible_eval_script("/* totals */ items.map(x => x.total)");
+    assert!(block.contains("return ("), "{block}");
+}
+
+/// A leading regex literal is an expression, not a statement opener.
+#[test]
+fn regex_leading_expression_is_auto_returned() {
+    let script = bridge_compatible_eval_script(r"/^\d+$/.test(code)");
+    assert!(script.contains("return ("), "{script}");
+}
+
+/// The pre-flight balance check catches definite breakage locally and
+/// stays silent on valid scripts whose delimiters hide inside strings,
+/// regexes, templates, and comments.
+#[test]
+fn eval_balance_preflight_flags_only_definite_breakage() {
+    // Definite problems.
+    assert!(eval_script_balance_error("items.forEach(el => el.click()").is_some());
+    assert!(eval_script_balance_error("return foo(1];").is_some());
+    assert!(eval_script_balance_error("return 'unterminated").is_some());
+    assert!(eval_script_balance_error("return a)").is_some());
+    assert!(eval_script_balance_error("/* never closed").is_some());
+    // Valid scripts scan clean.
+    for ok in [
+        "document.title",
+        r"return items.filter(x => /^\d+\)$/.test(x.name)).length",
+        "const s = `total: ${a + (b * 2)} items`; return s",
+        "return a / b / c",
+        "// strip (everything)\nreturn x",
+        "if (ready) /^\\d+$/.test(code); return ok",
+        "return \"a ( b\"",
+        "return {a: [1, 2], b: {c: 3}}",
+        "await fetch(u).then(r => r.json())",
+    ] {
+        assert_eq!(eval_script_balance_error(ok), None, "false positive: {ok}");
+    }
+}
+
+/// End to end: a broken script never reaches the bridge; the error names
+/// the category and the exact problem instead.
+#[test]
+fn bridge_request_rejects_unbalanced_eval_script_client_side() {
+    let input = browser_input(json!({"action": "eval", "script": "foo(bar("}));
+    let error = bridge_request("eval", &input).expect_err("unbalanced script");
+    let message = error.to_string();
+    assert!(message.contains("[eval-error: syntax]"), "{message}");
+    assert!(message.contains("not sent to Firefox"), "{message}");
+}
+
+/// The two causes of "missing ) in parenthetical" must be separable in
+/// one glance. A bare-await script whose trailing line comment eats the
+/// wrapper's closing parens is valid JS that the *wrapping* breaks: it
+/// must be tagged `bridge`, never `syntax`, and say so.
+#[test]
+fn bridge_request_tags_wrapping_breakage_as_bridge_not_syntax() {
+    let input =
+        browser_input(json!({"action": "eval", "script": "await fetch('/v1/me') // load it"}));
+    let error = bridge_request("eval", &input).expect_err("wrapping breaks this script");
+    let message = error.to_string();
+    assert!(message.contains("[eval-error: bridge]"), "{message}");
+    assert!(
+        message.contains("not a syntax error in your script"),
+        "{message}"
+    );
+    // A plain bare await still ships.
+    let ok = browser_input(json!({"action": "eval", "script": "await fetch('/v1/me')"}));
+    assert!(bridge_request("eval", &ok).is_ok());
+}
+
+/// The reported live failure: the extension's generic message blames
+/// page permissions for what is a SpiderMonkey syntax error. The
+/// enriched error must tag it `syntax`, keep the full original text, and
+/// say plainly that permissions are not the problem.
+#[test]
+fn eval_syntax_error_is_not_reported_as_a_permission_problem() {
+    let error = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!(
+            "Firefox script evaluation failed: missing ) in parenthetical. Check page permissions and the script syntax."
+        ),
+    );
+    let message = error.to_string();
+    assert!(message.starts_with("[eval-error: syntax]"), "{message}");
+    assert!(
+        message
+            .contains("missing ) in parenthetical. Check page permissions and the script syntax."),
+        "{message}"
+    );
+    assert!(
+        message.contains("not a page-permission problem"),
+        "{message}"
+    );
+}
+
+#[test]
+fn eval_error_categories_tag_timeout_and_runtime() {
+    let timeout = enrich_browser_error("eval", anyhow::anyhow!("Evaluate timed out after 10000ms"))
+        .to_string();
+    assert!(timeout.starts_with("[eval-error: timeout]"), "{timeout}");
+    let runtime = enrich_browser_error(
+        "eval",
+        anyhow::anyhow!("Evaluate error: TypeError: Cannot read properties of null"),
+    )
+    .to_string();
+    assert!(runtime.starts_with("[eval-error: runtime]"), "{runtime}");
+}
