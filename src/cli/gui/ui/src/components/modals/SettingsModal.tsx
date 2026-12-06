@@ -834,7 +834,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     )}
 
                     {authMethod === 'oauth' && (
-                      <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-xs text-blue-300 space-y-1.5">
+                      <div className="p-3 rounded-xl bg-[var(--ac-info-bg)] border border-[var(--ac-info-border)] text-xs text-[var(--ac-info)] space-y-1.5">
                         <p className="font-semibold">{isAr ? 'تسجيل الدخول التفاعلي عبر المتصفح' : 'Interactive Browser OAuth / Device Code'}</p>
                         {selectedProvider.account && (
                           <div className="text-[11px] text-[var(--ac-success)] font-medium">
@@ -1574,7 +1574,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 {/* Scheduled Jobs (/schedule) */}
                 <div className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-xs font-bold text-purple-300">
+                    <div className="flex items-center gap-2 text-xs font-bold text-[var(--ac-violet)]">
                       <Calendar size={14} />
                       <span>{isAr ? 'المهام المجدولة (/schedule)' : 'Scheduled Jobs & Timers (/schedule)'}</span>
                     </div>

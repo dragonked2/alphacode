@@ -279,4 +279,17 @@ mod info_widget_config_tests {
         let display: DisplayConfig = toml::from_str("info_widget_position = \"flow\"").unwrap();
         assert_eq!(display.info_widget_position, InfoWidgetPosition::Flow);
     }
+
+    #[test]
+    fn pin_todos_defaults_to_off() {
+        // The pinned todo band stays off unless the user opts in with
+        // `/todos pin`: the side panel already shows the todo list, so the
+        // band must never take transcript space by default.
+        assert!(!DisplayConfig::default().pin_todos);
+        let display: DisplayConfig = toml::from_str("").unwrap();
+        assert!(!display.pin_todos);
+        // Opting in still works and round-trips through the same field.
+        let display: DisplayConfig = toml::from_str("pin_todos = true").unwrap();
+        assert!(display.pin_todos);
+    }
 }

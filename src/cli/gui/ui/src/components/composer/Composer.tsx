@@ -1254,7 +1254,7 @@ ${detail.prompt}` : detail.prompt;
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110"
                 style={{
                   background: 'var(--ac-danger-solid)',
-                  color: '#FFFFFF',
+                  color: 'var(--ac-on-danger)',
                   boxShadow: '0 4px 14px rgba(225, 29, 72, 0.35)',
                 }}
               >

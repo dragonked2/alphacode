@@ -63,6 +63,37 @@
   --ac-success-border:  rgba(92, 224, 168, 0.38);
   --ac-warning-bg:      rgba(245, 196, 81, 0.12);
   --ac-warning-border:  rgba(245, 196, 81, 0.38);
+  --ac-info-border:     rgba(139, 200, 255, 0.38);
+  --ac-on-danger:       #FFFFFF;
+
+  /* -- Severity scale: one vocabulary for recon findings, vuln alerts and
+        badges (critical / high / medium). Text values meet WCAG AA on
+        --ac-bg-canvas in both themes; solids pair with their -on colour. -- */
+  --ac-sev-critical:        #FB7185;
+  --ac-sev-critical-bg:     rgba(251, 113, 133, 0.15);
+  --ac-sev-critical-border: rgba(251, 113, 133, 0.42);
+  --ac-sev-critical-solid:  #E11D48;
+  --ac-sev-critical-on:     #FFFFFF;
+  --ac-sev-high:            #FB923C;
+  --ac-sev-high-bg:         rgba(251, 146, 60, 0.15);
+  --ac-sev-high-border:     rgba(251, 146, 60, 0.42);
+  --ac-sev-high-solid:      #F59E0B;
+  --ac-sev-high-on:         #1E1605;
+  --ac-sev-medium:          #FACC15;
+  --ac-sev-medium-bg:       rgba(250, 204, 21, 0.13);
+  --ac-sev-medium-border:   rgba(250, 204, 21, 0.40);
+  --ac-sev-medium-solid:    #EAB308;
+  --ac-sev-medium-on:       #1E1605;
+
+  /* -- Terminal chrome: the tool-card terminal stays dark in both themes
+        by design, so these are defined once and never overridden. -- */
+  --ac-term-bg:         #090B10;
+  --ac-term-bar:        #12151E;
+  --ac-term-border:     rgba(255, 255, 255, 0.08);
+  --ac-term-track:      rgba(0, 0, 0, 0.40);
+  --ac-term-dot-close:  #FF5F56;
+  --ac-term-dot-min:    #FFBD2E;
+  --ac-term-dot-max:    #27C93F;
 
   /* -- Syntax (code on --ac-bg-code) -- */
   --ac-code-keyword:    #FFD666;
@@ -165,6 +196,24 @@ body.light {
   --ac-success-border:  rgba(21, 128, 61, 0.32);
   --ac-warning-bg:      rgba(180, 83, 9, 0.09);
   --ac-warning-border:  rgba(180, 83, 9, 0.32);
+  --ac-info-border:     rgba(29, 98, 167, 0.32);
+
+  /* -- Severity scale (light): darker text/solids for AA on light canvas -- */
+  --ac-sev-critical:        #BE123C;
+  --ac-sev-critical-bg:     rgba(190, 18, 60, 0.10);
+  --ac-sev-critical-border: rgba(190, 18, 60, 0.35);
+  --ac-sev-critical-solid:  #BE123C;
+  --ac-sev-critical-on:     #FFFFFF;
+  --ac-sev-high:            #C2410C;
+  --ac-sev-high-bg:         rgba(194, 65, 12, 0.10);
+  --ac-sev-high-border:     rgba(194, 65, 12, 0.35);
+  --ac-sev-high-solid:      #C2410C;
+  --ac-sev-high-on:         #FFFFFF;
+  --ac-sev-medium:          #A16207;
+  --ac-sev-medium-bg:       rgba(161, 98, 7, 0.10);
+  --ac-sev-medium-border:   rgba(161, 98, 7, 0.35);
+  --ac-sev-medium-solid:    #A16207;
+  --ac-sev-medium-on:       #FFFFFF;
   --ac-code-keyword:    #845505;
   --ac-code-string:     #166534;
   --ac-code-number:     #9A3412;

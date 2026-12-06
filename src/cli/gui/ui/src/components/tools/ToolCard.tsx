@@ -202,24 +202,24 @@ function BashRenderer({
     <div
       className="rounded-lg overflow-hidden border shadow-inner"
       style={{
-        background: '#090B10',
-        borderColor: 'rgba(255,255,255,0.08)',
+        background: 'var(--ac-term-bg)',
+        borderColor: 'var(--ac-term-border)',
       }}
     >
       {/* Terminal Bar Chrome */}
       <div
         className="flex items-center justify-between px-3 py-1.5 border-b"
         style={{
-          background: '#12151E',
-          borderColor: 'rgba(255,255,255,0.06)',
+          background: 'var(--ac-term-bar)',
+          borderColor: 'var(--ac-term-border)',
         }}
       >
         <div className="flex items-center gap-2">
           {/* Traffic dots */}
           <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#FF5F56]/80" />
-            <span className="w-2.5 h-2.5 rounded-full bg-[#FFBD2E]/80" />
-            <span className="w-2.5 h-2.5 rounded-full bg-[#27C93F]/80" />
+            <span className="w-2.5 h-2.5 rounded-full opacity-80" style={{ background: 'var(--ac-term-dot-close)' }} />
+            <span className="w-2.5 h-2.5 rounded-full opacity-80" style={{ background: 'var(--ac-term-dot-min)' }} />
+            <span className="w-2.5 h-2.5 rounded-full opacity-80" style={{ background: 'var(--ac-term-dot-max)' }} />
           </div>
           <span className="font-mono text-[11px] text-[var(--ac-text-muted)] font-semibold ml-2">
             alphacode-sh
@@ -228,12 +228,12 @@ function BashRenderer({
 
         <div className="flex items-center gap-2">
           {/* Tabs */}
-          <div className="flex items-center bg-black/40 p-0.5 rounded">
+          <div className="flex items-center bg-[var(--ac-term-track)] p-0.5 rounded">
             <button
               onClick={() => setActiveTab('stdout')}
               className={cn(
                 'px-2 py-0.5 text-[10px] rounded transition-colors',
-                activeTab === 'stdout' ? 'bg-amber-400/20 text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
+                activeTab === 'stdout' ? 'bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
               )}
             >
               stdout
@@ -242,7 +242,7 @@ function BashRenderer({
               onClick={() => setActiveTab('stderr')}
               className={cn(
                 'px-2 py-0.5 text-[10px] rounded transition-colors',
-                activeTab === 'stderr' ? 'bg-amber-400/20 text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
+                activeTab === 'stderr' ? 'bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
               )}
             >
               stderr
@@ -253,7 +253,7 @@ function BashRenderer({
           <span
             className={cn(
               'px-1.5 py-0.5 rounded text-[10px] font-mono font-bold',
-              exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]'
+              exitCode === 0 ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)]' : 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)]'
             )}
           >
             exit: {exitCode}
@@ -278,7 +278,7 @@ function BashRenderer({
         )}
 
         <pre
-          className="text-[var(--ac-text)] whitespace-pre-wrap selection:bg-amber-400/30"
+          className="text-[var(--ac-text)] whitespace-pre-wrap selection:bg-[var(--ac-warning-bg)]"
           style={{ fontFamily: 'var(--ac-font-code)' }}
         >
           {result || (toolCall.status === 'running' ? 'Executing shell command...' : 'No output returned.')}
@@ -366,10 +366,10 @@ function CodeRenderer({
               let textColor = 'var(--ac-text)';
 
               if (isAdded) {
-                rowBg = 'rgba(126, 226, 184, 0.12)';
+                rowBg = 'var(--ac-success-bg)';
                 textColor = 'var(--ac-success)';
               } else if (isRemoved) {
-                rowBg = 'rgba(255, 172, 183, 0.15)';
+                rowBg = 'var(--ac-sev-critical-bg)';
                 textColor = 'var(--ac-danger)';
               } else if (isHunk) {
                 rowBg = 'var(--ac-gold-soft)';
@@ -502,7 +502,7 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
                 <td className="p-2 text-[var(--ac-text-dim)] text-[10px]">{idx + 1}</td>
                 <td className="p-2 text-[var(--ac-warning)] font-semibold">{item}</td>
                 <td className="p-2">
-                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/15 text-[var(--ac-success)] border border-emerald-500/20">
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--ac-success-bg)] text-[var(--ac-success)] border border-[var(--ac-success-border)]">
                     Active
                   </span>
                 </td>
@@ -527,25 +527,25 @@ function VulnAlertRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boole
 
   const severityStyle = {
     CRITICAL: {
-      bg: 'rgba(255, 172, 183, 0.15)',
-      border: 'rgba(255, 172, 183, 0.4)',
-      text: '#FFACB7',
-      pillBg: '#FF4D4D',
-      pillText: '#FFFFFF',
+      bg: 'var(--ac-sev-critical-bg)',
+      border: 'var(--ac-sev-critical-border)',
+      text: 'var(--ac-sev-critical)',
+      pillBg: 'var(--ac-sev-critical-solid)',
+      pillText: 'var(--ac-sev-critical-on)',
     },
     HIGH: {
-      bg: 'rgba(245, 204, 132, 0.15)',
-      border: 'rgba(245, 204, 132, 0.4)',
-      text: '#F5CC84',
-      pillBg: '#F59E0B',
-      pillText: '#000000',
+      bg: 'var(--ac-sev-high-bg)',
+      border: 'var(--ac-sev-high-border)',
+      text: 'var(--ac-sev-high)',
+      pillBg: 'var(--ac-sev-high-solid)',
+      pillText: 'var(--ac-sev-high-on)',
     },
     MEDIUM: {
-      bg: 'var(--ac-warning-bg)',
-      border: 'var(--ac-warning-border)',
-      text: 'var(--ac-gold)',
-      pillBg: '#EAB308',
-      pillText: '#000000',
+      bg: 'var(--ac-sev-medium-bg)',
+      border: 'var(--ac-sev-medium-border)',
+      text: 'var(--ac-sev-medium)',
+      pillBg: 'var(--ac-sev-medium-solid)',
+      pillText: 'var(--ac-sev-medium-on)',
     },
   }[severity];
 
@@ -580,8 +580,8 @@ function VulnAlertRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boole
       <div
         className="p-3 rounded-lg border font-mono text-xs whitespace-pre-wrap leading-relaxed"
         style={{
-          background: 'rgba(0,0,0,0.4)',
-          borderColor: 'rgba(255,255,255,0.08)',
+          background: 'var(--ac-term-track)',
+          borderColor: 'var(--ac-term-border)',
           color: 'var(--ac-text)',
         }}
       >
@@ -661,7 +661,7 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
     >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <div className="w-6 h-6 rounded-full bg-amber-400/20 text-[var(--ac-warning)] flex items-center justify-center font-bold text-[10px]">
+          <div className="w-6 h-6 rounded-full bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] flex items-center justify-center font-bold text-[10px]">
             @
           </div>
           <span className="font-mono font-bold text-[var(--ac-warning)]">@{name}</span>
