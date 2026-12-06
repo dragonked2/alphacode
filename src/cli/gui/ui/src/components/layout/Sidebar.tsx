@@ -26,6 +26,7 @@ import { cn } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
+import { createUndoDelete, type UndoDelete, type UndoDeleteState } from '../../utils/undoDelete';
 
 export interface Chat {
   id: string;
@@ -54,7 +55,8 @@ interface SidebarProps {
   onSelectWorkspace?: (wsPath: string) => void;
   onSelectChat: (id: string) => void;
   onNewChat: (workspaceDir?: string) => void;
-  onDeleteChat: (id: string, options?: { confirmed?: boolean }) => void;
+  /** May return a promise so the sidebar can keep the row hidden until the delete settles. */
+  onDeleteChat: (id: string, options?: { confirmed?: boolean }) => void | Promise<void>;
   onRenameChat?: (id: string, newTitle: string) => void;
   onPinChat?: (id: string, pinned: boolean) => void;
   onSwitchWorkspace?: (newDir: string) => Promise<boolean>;
@@ -292,38 +294,25 @@ export function Sidebar({
   const [unassignedCollapsed, setUnassignedCollapsed] = useState(true);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
 
-  // Delete is deferred for a few seconds so it can be undone. Only one chat waits at a time.
-  const [pendingDelete, setPendingDelete] = useState<Chat | null>(null);
-  const pendingRef = useRef<{ chat: Chat; timer: number } | null>(null);
+  // Delete is deferred for a few seconds so it can be undone. The behaviour lives in
+  // utils/undoDelete (tested on its own); this just connects it to the list and toast.
+  const [undoState, setUndoState] = useState<UndoDeleteState<Chat>>({ pending: null, hiddenIds: new Set() });
   const onDeleteChatRef = useRef(onDeleteChat);
   onDeleteChatRef.current = onDeleteChat;
-
-  const commitPendingDelete = useCallback(() => {
-    const pending = pendingRef.current;
-    if (!pending) return;
-    window.clearTimeout(pending.timer);
-    pendingRef.current = null;
-    setPendingDelete(null);
-    onDeleteChatRef.current(pending.chat.id, { confirmed: true });
-  }, []);
-
-  const requestDelete = (chat: Chat) => {
-    commitPendingDelete();
-    const timer = window.setTimeout(commitPendingDelete, UNDO_WINDOW_MS);
-    pendingRef.current = { chat, timer };
-    setPendingDelete(chat);
-  };
-
-  const undoDelete = () => {
-    const pending = pendingRef.current;
-    if (!pending) return;
-    window.clearTimeout(pending.timer);
-    pendingRef.current = null;
-    setPendingDelete(null);
-  };
+  const undoRef = useRef<UndoDelete<Chat> | null>(null);
+  if (!undoRef.current) {
+    undoRef.current = createUndoDelete<Chat>({
+      delayMs: UNDO_WINDOW_MS,
+      commit: chat => onDeleteChatRef.current(chat.id, { confirmed: true }),
+      onChange: setUndoState,
+    });
+  }
+  const pendingDelete = undoState.pending;
+  const requestDelete = (chat: Chat) => undoRef.current?.request(chat);
+  const undoDelete = () => undoRef.current?.undo();
 
   // Closing the sidebar means the user moved on: finish the delete rather than drop it.
-  useEffect(() => commitPendingDelete, [commitPendingDelete]);
+  useEffect(() => () => undoRef.current?.flush(), []);
 
   const noFolderLabel = tr('No folder open', 'لا يوجد مجلد مفتوح');
   const getFolderName = (pathStr: string) => folderName(pathStr, noFolderLabel);
@@ -395,7 +384,7 @@ export function Sidebar({
     const q = query.trim().toLowerCase();
     return chats
       .filter(c => {
-        if (pendingDelete && c.id === pendingDelete.id) return false;
+        if (undoState.hiddenIds.has(c.id)) return false;
         if (favoritesOnly && !c.saved) return false;
         if (!q) return true;
         return (
@@ -408,7 +397,7 @@ export function Sidebar({
         if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
         return (b.timestamp || 0) - (a.timestamp || 0);
       });
-  }, [chats, favoritesOnly, query, pendingDelete]);
+  }, [chats, favoritesOnly, query, undoState.hiddenIds]);
 
   const activeWsKey = useMemo(() => normalizeWsKey(workingDir), [workingDir]);
   const pinnedKeySet = useMemo(
