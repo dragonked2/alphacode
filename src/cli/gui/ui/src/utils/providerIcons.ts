@@ -73,6 +73,9 @@ export function providerBrandUrl(providerId: string | undefined | null): string 
 
 export function providerIconUrl(providerId: string | undefined | null): string | undefined {
   if (!providerId) return undefined;
-  const slug = SLUG_BY_PROVIDER[providerId.toLowerCase()];
+  const id = providerId.toLowerCase();
+  // An id with no logo of its own borrows the one for the name before its first "-"
+  // (openai-compatible -> openai, agentrouter-anthropic -> agentrouter).
+  const slug = SLUG_BY_PROVIDER[id] ?? SLUG_BY_PROVIDER[id.split('-')[0]];
   return slug ? urlBySlug.get(slug) : undefined;
 }
