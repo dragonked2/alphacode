@@ -101,6 +101,8 @@ impl Agent {
         self.initialize_goal_contract();
         self.budget_enforcer
             .begin_turn(self.goal_contract.as_ref().map(|c| c.phase));
+        // Baseline for the done latch, as in `run_turn_audited`.
+        self.note_todo_baseline();
         // Mark this session as actively streaming for presence UIs (e.g. the
         // macOS menu bar indicator). Cleared automatically on every exit path.
         let _streaming_guard = crate::session::StreamingGuard::new(self.session.id.clone());

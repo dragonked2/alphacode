@@ -81,6 +81,10 @@ impl Agent {
         // Reset the per-turn budget counters; see `run_turn_streaming_mpsc`.
         self.budget_enforcer
             .begin_turn(self.goal_contract.as_ref().map(|c| c.phase));
+        // Baseline for the done latch: the todo list as this turn found it.
+        // A list already fully completed here is an earlier turn's work and
+        // must not latch this turn shut before it starts.
+        self.note_todo_baseline();
         // Mark this session as actively streaming for presence UIs (e.g. the
         // macOS menu bar indicator). Cleared automatically on every exit path.
         let _streaming_guard = crate::session::StreamingGuard::new(self.session.id.clone());
@@ -1116,6 +1120,64 @@ impl Agent {
             return Ok(false);
         }
 
+        // Done latch (mission-less turns): this turn's tracked work is
+        // fully completed, so new action calls are refused — the final
+        // summary is the only remaining move. Same recording shape as the
+        // goal rejection above.
+        if let Some(rejection_msg) = self.done_latch_rejection(&tc.name) {
+            Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
+                session_id: self.session.id.clone(),
+                message_id: message_id.to_string(),
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                status: ToolStatus::Error,
+                intent: tc.intent.clone(),
+                title: None,
+            }));
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: tc.id.clone(),
+                    content: rejection_msg,
+                    is_error: Some(true),
+                }],
+            );
+            *tool_results_dirty = true;
+            return Ok(false);
+        }
+
+        // Repetition short-circuit: a substantially identical read-only
+        // call already completed this turn; serve its recorded result
+        // instead of re-executing it. Recorded as a normal (non-error)
+        // result — the answer is real, it is just not paid for twice.
+        if let Some(recorded) = self.repetition_short_circuit(tc).await {
+            if trace {
+                eprintln!(
+                    "[trace] repetition_short_circuit name={} id={}",
+                    tc.name, tc.id
+                );
+            }
+            Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
+                session_id: self.session.id.clone(),
+                message_id: message_id.to_string(),
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                status: ToolStatus::Completed,
+                intent: tc.intent.clone(),
+                title: None,
+            }));
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::ToolResult {
+                    tool_use_id: tc.id.clone(),
+                    content: recorded,
+                    is_error: None,
+                }],
+            );
+            *tool_results_dirty = true;
+            return Ok(false);
+        }
+
         Ok(true)
     }
 
@@ -1233,6 +1295,27 @@ impl Agent {
                 crate::telemetry::waste_metrics::record_tool_call();
 
                 let output = cap_tool_output_for_history(&tc.name, output);
+                // Repetition cache: a read-only call's result, exactly as
+                // it enters history, is this turn's recorded answer to
+                // that question. An identical repeat is served from here
+                // (see `repetition_short_circuit`) instead of re-executed.
+                if self
+                    .registry
+                    .execution_class(&tc.name, tc.input.clone())
+                    .await
+                    == ToolExecutionClass::ReadOnly
+                {
+                    self.budget_enforcer.record_completed_call(
+                        &tc.name,
+                        &tc.input,
+                        output.output.clone(),
+                    );
+                }
+                // A todo write may have completed this turn's tracked
+                // work; feed the done latch.
+                if crate::alphacode_tool_types::resolve_tool_name(&tc.name) == "todo" {
+                    self.refresh_todo_latch();
+                }
                 Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                     session_id: self.session.id.clone(),
                     message_id: message_id.to_string(),

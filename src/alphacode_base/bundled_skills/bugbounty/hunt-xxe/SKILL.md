@@ -56,6 +56,38 @@ For each surface, note the parser if you can fingerprint it (error messages name
 4. **Extract minimally:** one small, non-sensitive file or a single line as proof (`/etc/hostname`, first line of `/etc/passwd`). Full credential files are rarely needed and often against policy.
 5. **Test the sibling surfaces** with the working payload shape — the same parser config usually repeats across the upload, SOAP, and import paths.
 
+## THE FOLLOW-THROUGH LADDER — A WRITTEN PAYLOAD IS A COMMITMENT
+
+XXE hunts die in a specific way: the payload gets written to a file,
+the run moves on to something else, and the payload is never fired.
+A payload on disk is not a test. Walk the rungs in order, and do not
+leave a rung half-climbed:
+
+1. **Fire it.** Every payload you write gets sent to its surface in
+   the same work block that produced it. If firing is blocked
+   (surface gone, scope question, tool failure), record the blocker
+   against the surface in the coverage ledger — "payload written,
+   never sent" with no reason is a process failure, not a result.
+2. **Classify the channel** from the response (workflow step 3):
+   reflected, error-based, blind-OOB, or dead. "Dead" requires the
+   internal-entity baseline to have failed too — a dead *external*
+   entity with a live internal one is a channel problem, not a
+   negative.
+3. **Escalate along the channel you have.** Reflected → minimal file
+   read. Error-based → error-channel extraction of one line.
+   Blind-OOB → external-DTD chain for one line. Each step proves the
+   next is possible before attempting it; do not jump from "DOCTYPE
+   accepted" to a metadata URL.
+4. **Prove the minimum, then stop** (workflow step 4): one line, one
+   hostname, one config value. The ladder ends at proof, and the
+   proof requirement is a *response or callback you can cite* — a
+   payload that "should have worked" is a candidate, labelled as
+   such, never a finding.
+5. **Sweep the siblings** with the proven shape (workflow step 5)
+   before reporting: the same parser configuration usually guards
+   every XML surface, and a one-surface report understates a
+   parser-wide flaw.
+
 ## PARAMETER ENTITIES AND BLIND EXFILTRATION
 
 When general entities are blocked or nothing reflects, parameter entities (`%`) are the workhorse — they are evaluated inside the DTD, before most filters look:

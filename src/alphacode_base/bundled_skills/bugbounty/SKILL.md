@@ -518,6 +518,35 @@ Keep coverage *depth* subordinate to the goal: coverage is the floor for honesty
 not the objective. Once a high-value entry point is established, deepen it rather
 than flattening coverage by shallow-testing asset after asset.
 
+### The class checklist: name what you never tried
+
+The ledger above records what you did per surface. The checklist is
+the other half: the fixed universe of vulnerability classes a hunt
+must account for (shipped as data — `coverage_checklist` in the
+security core, seeded from the OWASP WSTG; the orchestrated run
+renders it into the report automatically). On the agent path you keep
+it yourself, and the discipline is:
+
+- **Every class ends in one of four states** — not-tried, tried,
+  confirmed, or ruled-out *with a reason*. A class with no entry is
+  not-tried by default; silence is never a fifth state called "fine".
+- **Choose the next action from the not-tried list.** When the
+  current line of investigation stalls or completes, the next probe
+  comes from an untried class on an in-scope surface before it comes
+  from re-testing a class that already has a tried entry. Depth on a
+  live lead still wins (see the ledger rules) — the checklist orders
+  the *next* choice, it does not flatten a promising hunt into
+  breadth-first box-ticking.
+- **Ruled-out needs a product fact.** "No XML parser anywhere in
+  scope", "the program excludes DoS and this class is DoS-only" —
+  a reason a reviewer could check. "Seems unlikely" is not a reason;
+  leave the class not-tried instead.
+- **The final report lists not-tried classes BY NAME.** Not a count,
+  not "some classes were not covered" — the names, so the reader can
+  see exactly which doors were never opened. A run that tried
+  everything says so explicitly; that sentence is earned, never
+  assumed.
+
 ### Re-examine a negative at most once
 
 A negative observation is a worker's *observation*, not a verdict. When a surface
