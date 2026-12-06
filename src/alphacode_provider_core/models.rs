@@ -318,6 +318,23 @@ pub fn context_limit_for_model_with_provider_and_cache(
         return Some(limit);
     }
 
+    // Free-pool metadata: the automatic free route's id is route-cloaked, so
+    // no family classifier can classify it and it used to fall through to the
+    // unknown-window sentinel (which the TUI renders as "no known window":
+    // no context bar, no percentage). Its window — and any catalog-learned
+    // member windows — live in the free-pool metadata, so consult it before
+    // the family fallbacks.
+    if let Some(limit) =
+        crate::alphacode_provider_metadata::free_pool::free_model_context_limit(model)
+    {
+        crate::logging::debug(&format!(
+            "Context limit [free-pool]: {} = {}k",
+            model,
+            limit / 1000
+        ));
+        return Some(limit);
+    }
+
     // Model-family fallbacks (ordered by specificity)
 
     // Spark variant has a smaller context window than the full codex model.

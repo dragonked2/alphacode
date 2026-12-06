@@ -555,8 +555,7 @@ impl Agent {
             }
         };
         manager.reset();
-        let budget = self.provider.context_window();
-        manager.set_budget(budget);
+        manager.sync_budget_for_provider(&*self.provider);
         if let Some(state) = self.session.compaction.as_ref() {
             manager.restore_persisted_stored_state_with(state, &self.session.messages);
         } else {
@@ -720,7 +719,7 @@ impl Agent {
         self.session.compaction = Some(state.clone());
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
-            manager.set_budget(self.provider.context_window());
+            manager.sync_budget_for_provider(&*self.provider);
             manager.restore_persisted_stored_state_with(&state, &self.session.messages);
         }
 

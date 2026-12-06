@@ -209,6 +209,7 @@ impl App {
         if let Ok(mut manager) = compaction.try_write() {
             manager.reset();
             manager.set_budget(self.context_limit as usize);
+            manager.set_compaction_trigger_tokens(self.provider.compaction_trigger_tokens());
             if let Some(state) = self.session.compaction.as_ref() {
                 manager.restore_persisted_state_with(state, &provider_messages);
             } else {
@@ -272,6 +273,7 @@ impl App {
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
             manager.set_budget(self.context_limit as usize);
+            manager.set_compaction_trigger_tokens(self.provider.compaction_trigger_tokens());
             manager.restore_persisted_state_with(&state, &provider_messages);
         }
 

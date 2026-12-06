@@ -180,6 +180,13 @@ pub struct CompactionManager {
     /// Token budget
     token_budget: usize,
 
+    /// Absolute soft-compaction trigger for the active model, when it
+    /// carries one. Models whose window is mostly headroom (the automatic
+    /// free route: a 2M window with a 256k working-set limit) compact when
+    /// usage passes this count instead of waiting for the percentage rule
+    /// to fire near the top of the window. `None` keeps the percentage rule.
+    compaction_trigger_tokens: Option<usize>,
+
     /// Measured system prompt + tool-schema tokens for the active request.
     /// `None` uses the conservative shared estimate until the first request is
     /// assembled; the agent refreshes this before each provider call.
@@ -240,6 +247,7 @@ impl CompactionManager {
             total_turns: 0,
             suppress_compaction_until_new_message: false,
             token_budget: DEFAULT_TOKEN_BUDGET,
+            compaction_trigger_tokens: None,
             prompt_overhead_tokens: None,
             observed_input_tokens: None,
             last_compaction: None,
@@ -280,6 +288,49 @@ impl CompactionManager {
             self.prompt_overhead_tokens = None;
         }
         self.token_budget = budget;
+    }
+
+    /// Set (or clear) the model's absolute soft-compaction trigger.
+    ///
+    /// Paired with [`Self::set_budget`] whenever the active model changes;
+    /// [`Self::sync_budget_for_provider`] does both from a provider.
+    pub fn set_compaction_trigger_tokens(&mut self, trigger: Option<usize>) {
+        self.compaction_trigger_tokens = trigger.filter(|tokens| *tokens > 0);
+    }
+
+    /// The active model's absolute soft-compaction trigger, if it has one.
+    pub fn compaction_trigger_tokens(&self) -> Option<usize> {
+        self.compaction_trigger_tokens
+    }
+
+    /// Align budget and compaction trigger with the provider's active model.
+    ///
+    /// Every budget seeding site used to copy `provider.context_window()`
+    /// alone, which is how a per-model trigger would silently go missing on
+    /// some paths (session seed, model switch, recovery) while present on
+    /// others. One call keeps the pair atomic.
+    pub fn sync_budget_for_provider(&mut self, provider: &dyn Provider) {
+        self.set_budget(provider.context_window());
+        self.set_compaction_trigger_tokens(provider.compaction_trigger_tokens());
+    }
+
+    /// Token count at which soft (background) compaction triggers: the
+    /// model's absolute trigger when it carries one, never above the
+    /// percentage-of-window rule, which stays as the safety net.
+    fn soft_threshold_tokens(&self) -> f64 {
+        let percentage = COMPACTION_THRESHOLD as f64 * self.token_budget as f64;
+        match self.compaction_trigger_tokens {
+            Some(trigger) => (trigger as f64).min(percentage),
+            None => percentage,
+        }
+    }
+
+    /// Whether the soft compaction threshold has been reached for the given
+    /// history. After a compaction lands, the effective count is recomputed
+    /// from the shrunken transcript, so the trigger re-arms on its own — it
+    /// cannot loop without new growth past the threshold.
+    pub fn soft_compaction_reached_with(&self, all_messages: &[Message]) -> bool {
+        self.effective_token_count_with(all_messages) as f64 >= self.soft_threshold_tokens()
     }
 
     /// Collapse the "unknown model" sentinel to a conservative real budget.
@@ -521,8 +572,15 @@ impl CompactionManager {
         }
 
         // 2. Context below the proactive floor — too early regardless of trend.
-        let usage = self.context_usage_with(all_messages);
-        if usage < cfg.proactive_floor {
+        // A model with an absolute trigger replaces the floor: below its
+        // working-set limit there is nothing to compact toward, and its
+        // usage fraction of a much larger window would sit under the floor
+        // forever.
+        let below_floor = match self.compaction_trigger_tokens {
+            Some(trigger) => self.effective_token_count_with(all_messages) < trigger,
+            None => self.context_usage_with(all_messages) < cfg.proactive_floor,
+        };
+        if below_floor {
             return true;
         }
 
@@ -571,8 +629,7 @@ impl CompactionManager {
         }
 
         let cfg = &self.compaction_config;
-        let budget = self.token_budget as f64;
-        let threshold = COMPACTION_THRESHOLD as f64 * budget;
+        let threshold = self.soft_threshold_tokens();
 
         // Compute EWMA of per-turn token deltas.
         // We need at least 2 snapshots to get a delta.
@@ -1518,5 +1575,82 @@ mod tests {
                 "uncovered message {i} missing from the next summarization input"
             );
         }
+    }
+
+    /// `count` messages whose text totals exactly `total_chars` characters.
+    /// With a 2M budget the estimator adds an 18k overhead, so the estimated
+    /// token count is `total_chars / 4 + 18_000`.
+    fn messages_with_total_chars(count: usize, total_chars: usize) -> Vec<Message> {
+        let per = total_chars / count;
+        let mut messages: Vec<Message> =
+            (0..count).map(|_| text_message(&"x".repeat(per))).collect();
+        let remainder = total_chars - per * count;
+        if remainder > 0 {
+            messages[0] = text_message(&"x".repeat(per + remainder));
+        }
+        messages
+    }
+
+    fn manager_with_budget_and_trigger(budget: usize, trigger: Option<usize>) -> CompactionManager {
+        let mut manager = CompactionManager::new();
+        manager.set_budget(budget);
+        manager.set_compaction_trigger_tokens(trigger);
+        manager
+    }
+
+    #[test]
+    fn absolute_trigger_fires_at_the_working_set_limit_not_the_window_percentage() {
+        // Alphax Free shape: 2M window, 256k working-set trigger.
+        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+
+        // 255k estimated tokens: below the trigger, no compaction.
+        let below = messages_with_total_chars(40, (255_000 - 18_000) * 4);
+        assert_eq!(manager.effective_token_count_with(&below), 255_000);
+        assert!(!manager.soft_compaction_reached_with(&below));
+        assert!(!manager.should_compact_with(&below));
+
+        // 256k estimated tokens: the trigger fires even though that is only
+        // ~13% of the 2M window (the percentage rule would wait for 1.7M).
+        let at = messages_with_total_chars(40, (256_000 - 18_000) * 4);
+        assert_eq!(manager.effective_token_count_with(&at), 256_000);
+        assert!(manager.soft_compaction_reached_with(&at));
+        assert!(manager.should_compact_with(&at));
+    }
+
+    #[test]
+    fn without_a_trigger_the_percentage_rule_is_unchanged() {
+        let mut manager = manager_with_budget_and_trigger(2_000_000, None);
+
+        // The same 256k that fires with a trigger is far below 85% of 2M.
+        let at_256k = messages_with_total_chars(40, (256_000 - 18_000) * 4);
+        assert!(!manager.soft_compaction_reached_with(&at_256k));
+        assert!(!manager.should_compact_with(&at_256k));
+
+        // 85% of 2M = 1_700_000: the percentage rule still fires there.
+        let at_85pct = messages_with_total_chars(40, (1_700_000 - 18_000) * 4);
+        assert!(manager.soft_compaction_reached_with(&at_85pct));
+        assert!(manager.should_compact_with(&at_85pct));
+    }
+
+    #[test]
+    fn trigger_rearms_after_compaction_shrinks_the_transcript() {
+        let mut manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
+
+        // The bulk sits in the oldest messages; the kept tail is small.
+        let mut messages = messages_with_total_chars(20, (256_000 - 18_000) * 4 - 2_000);
+        messages.extend(messages_with_total_chars(20, 2_000));
+        assert!(manager.should_compact_with(&messages));
+
+        // A hard compaction drops the old bulk; the trigger must not re-fire
+        // against the shrunken transcript (no compaction loop).
+        manager
+            .hard_compact_with(&messages)
+            .expect("hard compact should succeed");
+        assert!(
+            manager.effective_token_count_with(&messages) < 256_000,
+            "post-compaction estimate must fall below the trigger"
+        );
+        assert!(!manager.soft_compaction_reached_with(&messages));
+        assert!(!manager.should_compact_with(&messages));
     }
 }

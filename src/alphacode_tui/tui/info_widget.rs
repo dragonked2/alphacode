@@ -1727,6 +1727,12 @@ fn render_single_widget(frame: &mut Frame, placement: &WidgetPlacement, data: &I
     if lines.is_empty() {
         return;
     }
+    // Every widget's text passes through the shared bidi pipeline here, at
+    // the single render choke point: widget builders work in logical order
+    // (session titles, todo text, git lines), and without this the grid
+    // shows RTL text letter-reversed — the transcript was prepared by the
+    // markdown path, these surfaces were not.
+    let lines = crate::alphacode_render_core::prepare_rtl_lines(lines);
     frame.render_widget(block, rect);
     let para = Paragraph::new(lines);
     frame.render_widget(para, inner);
@@ -1824,7 +1830,11 @@ fn render_overview_widget(
     if layout.pages.is_empty() {
         return;
     }
-    let mut lines = render_page(selected, data, inner);
+    let lines = render_page(selected, data, inner);
+    // Same shared-pipeline pass as the generic widget path (see
+    // `render_single_widget`): the overview's session identity line is the
+    // surface that showed the Arabic session title letter-reversed.
+    let mut lines = crate::alphacode_render_core::prepare_rtl_lines(lines);
     lines.truncate(usize::from(inner.height));
     frame.render_widget(block, rect);
     frame.render_widget(Paragraph::new(lines), inner);
@@ -2032,7 +2042,12 @@ fn format_cache_turn_label(turn_number: usize, call_index: u16) -> String {
 
 fn compact_token_count(tokens: u64) -> String {
     if tokens >= 1_000_000 {
-        format!("{:.1}M", tokens as f32 / 1_000_000.0)
+        let millions = tokens as f64 / 1_000_000.0;
+        if millions.fract() == 0.0 {
+            format!("{}M", millions as u64)
+        } else {
+            format!("{:.1}M", millions)
+        }
     } else if tokens >= 1_000 {
         format!("{:.0}k", tokens as f32 / 1_000.0)
     } else {
@@ -2589,7 +2604,16 @@ fn overview_token_count(tokens: u64) -> String {
         0..=999 => tokens.to_string(),
         1_000..=9_999 => format!("{:.1}k", tokens as f64 / 1_000.0),
         10_000..=999_999 => format!("{}k", tokens / 1_000),
-        _ => format!("{:.1}m", tokens as f64 / 1_000_000.0),
+        // Whole millions render as `2M`, not `2.0M` — matching the usage
+        // widget's formatter so the same window reads identically everywhere.
+        _ => {
+            let millions = tokens as f64 / 1_000_000.0;
+            if millions.fract() == 0.0 {
+                format!("{}M", millions as u64)
+            } else {
+                format!("{:.1}M", millions)
+            }
+        }
     }
 }
 

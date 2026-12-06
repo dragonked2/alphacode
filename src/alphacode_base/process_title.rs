@@ -91,7 +91,10 @@ pub fn terminal_window_title(
     } else {
         format!("{icon} {branded}")
     };
-    crate::output_style::terminal_text(&title).into_owned()
+    // Host chrome: the terminal/OS renders this string itself, so it must
+    // stay in logical order (see `terminal_title_text`) — the grid pipeline's
+    // visual reordering is what letter-reversed Arabic titles in the tab.
+    crate::output_style::terminal_title_text(&title).into_owned()
 }
 
 /// Fallback window label for a session that has no human-authored title.
@@ -142,7 +145,8 @@ pub fn terminal_session_menu_title(
         (false, true) => icon.to_string(),
         (false, false) => format!("{icon} {body}"),
     };
-    crate::output_style::terminal_text(&title).into_owned()
+    // Menu entries are host chrome too: logical order, host-owned shaping.
+    crate::output_style::terminal_title_text(&title).into_owned()
 }
 
 pub fn terminal_session_label_for_id(session_id: &str) -> String {
@@ -256,6 +260,19 @@ mod tests {
         );
         // Window chrome must never fall back to the lowercase slug.
         assert!(!terminal_window_title("", Some("x"), None, false).contains("alphacode"));
+    }
+
+    /// Arabic session titles must reach the host chrome in logical order:
+    /// the terminal's own bidi shaping renders them, so any visual
+    /// reordering here shows up letter-reversed in the tab (the reported
+    /// "مكيلع مالس" bug). The greeting must survive verbatim, in standard
+    /// Arabic codepoints, after the brand prefix.
+    #[test]
+    fn terminal_window_title_keeps_arabic_in_logical_order() {
+        let title = terminal_window_title("", Some("سلام عليكم"), None, false);
+        assert_eq!(title, "AlphaCode \u{00b7} سلام عليكم");
+        let menu = terminal_session_menu_title("", Some("سلام عليكم"), false);
+        assert_eq!(menu, "سلام عليكم");
     }
 
     /// The fallback label must not repeat the product name.
