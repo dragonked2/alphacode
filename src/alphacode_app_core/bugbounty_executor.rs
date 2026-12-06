@@ -2534,7 +2534,7 @@ mod tests {
         dir: &Path,
         seeds: &Seeds,
     ) -> Result<Vec<Value>> {
-        let orchestrator = BugBountyOrchestrator::new("test.example");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("test.example");
         let task = BountyTask {
             id: id.to_string(),
             name: id.to_string(),
@@ -2561,7 +2561,7 @@ mod tests {
         // string — and "succeeded" on its version banner. DNS tools get
         // the bare host.
         let dir = tempfile::tempdir().unwrap();
-        let orchestrator = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("http://127.0.0.1:3000");
         let task = BountyTask {
             id: "recon_dnsx".to_string(),
             name: "recon_dnsx".to_string(),
@@ -2595,7 +2595,7 @@ mod tests {
         // Spec Phase 2: every target gets a recorded scope decision
         // before testing, and the decision log persists to the run dir.
         let dir = tempfile::tempdir().unwrap();
-        let orch = BugBountyOrchestrator::new("owned.example");
+        let orch = BugBountyOrchestrator::new_for_tests("owned.example");
         let run = WorkflowRun::load(&orch, dir.path()).unwrap();
         run.flush(dir.path()).unwrap();
         let decisions: serde_json::Value = serde_json::from_slice(
@@ -2615,7 +2615,7 @@ mod tests {
         // same summary the run actually enforces — target-derived when
         // no program file governs, the program's rules when one does.
         let dir = tempfile::tempdir().unwrap();
-        let orch = BugBountyOrchestrator::new("owned.example");
+        let orch = BugBountyOrchestrator::new_for_tests("owned.example");
         let summary = scope_summary_for_run(&orch, dir.path()).unwrap();
         assert!(summary.contains("owned.example"), "{summary}");
         assert!(summary.contains("fail-closed"), "{summary}");
@@ -2644,7 +2644,7 @@ mod tests {
             serde_json::to_string(&program).unwrap(),
         )
         .unwrap();
-        let orch = BugBountyOrchestrator::new("other.example");
+        let orch = BugBountyOrchestrator::new_for_tests("other.example");
         let run = WorkflowRun::load(&orch, dir.path()).unwrap();
         assert!(run.program.is_some());
         let log = run.decisions_snapshot().expect("decision log");
@@ -2656,7 +2656,7 @@ mod tests {
     async fn workflow_run_fails_loud_on_a_corrupt_persisted_ledger() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("failed-signatures.json"), "{not json").unwrap();
-        let orch = BugBountyOrchestrator::new("owned.example");
+        let orch = BugBountyOrchestrator::new_for_tests("owned.example");
         assert!(WorkflowRun::load(&orch, dir.path()).is_err());
     }
 
@@ -2679,7 +2679,7 @@ mod tests {
     async fn control_verdict_and_gap_survive_resume_and_reach_report() {
         use crate::alphacode_security_core::control_ledger::ControlOutcome;
         let dir = tempfile::tempdir().unwrap();
-        let orch = BugBountyOrchestrator::new("owned.example");
+        let orch = BugBountyOrchestrator::new_for_tests("owned.example");
         orch.initialize().await.unwrap();
         orch.classify_control(
             "owned.example",
@@ -2689,7 +2689,7 @@ mod tests {
         )
         .await;
         save_state(&orch, dir.path()).await.unwrap();
-        let revived = BugBountyOrchestrator::new("owned.example");
+        let revived = BugBountyOrchestrator::new_for_tests("owned.example");
         load_state(&revived, dir.path()).await.unwrap();
         assert_eq!(revived.control_ledger.read().await.invalid().len(), 1);
         let run = WorkflowRun::load(&revived, dir.path()).unwrap();
@@ -2711,7 +2711,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_resume_defers_indeterminate_inputs_without_replay() {
         let dir = tempfile::tempdir().unwrap();
-        let orch = BugBountyOrchestrator::new("example.com");
+        let orch = BugBountyOrchestrator::new_for_tests("example.com");
         let attempt = TaskCoverage {
             target: "example.com".to_string(),
             task_id: "scan_idor".to_string(),
@@ -2869,7 +2869,7 @@ mod tests {
     async fn state_round_trip_preserves_accumulators() {
         let dir = std::env::temp_dir().join(format!("alphacode-state-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let orch = BugBountyOrchestrator::new("rt.example");
+        let orch = BugBountyOrchestrator::new_for_tests("rt.example");
         orch.initialize().await.unwrap();
         orch.complete_task(
             "recon_subfinder",
@@ -2879,14 +2879,14 @@ mod tests {
         .unwrap();
         save_state(&orch, &dir).await.unwrap();
 
-        let revived = BugBountyOrchestrator::new("rt.example");
+        let revived = BugBountyOrchestrator::new_for_tests("rt.example");
         assert!(load_state(&revived, &dir).await.unwrap(), "restored");
         assert_eq!(revived.subdomains.read().await.len(), 2);
         let completed = revived.get_completed_tasks().await;
         assert!(completed.iter().any(|t| t.id == "recon_subfinder"));
 
         // Cross-target restore is refused rather than merged silently.
-        let wrong = BugBountyOrchestrator::new("other.example");
+        let wrong = BugBountyOrchestrator::new_for_tests("other.example");
         assert!(load_state(&wrong, &dir).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2903,7 +2903,7 @@ mod tests {
     #[tokio::test]
     async fn investigation_state_round_trips_and_legacy_snapshots_default() {
         let dir = tempfile::tempdir().unwrap();
-        let original = BugBountyOrchestrator::new("lab.example");
+        let original = BugBountyOrchestrator::new_for_tests("lab.example");
         original
             .ingest_tool_output("katana", "https://lab.example/api/object")
             .await;
@@ -2915,7 +2915,7 @@ mod tests {
             .await;
         assert_eq!(original.intelligence.read().await.leads().len(), 1);
         save_state(&original, dir.path()).await.unwrap();
-        let restored = BugBountyOrchestrator::new("lab.example");
+        let restored = BugBountyOrchestrator::new_for_tests("lab.example");
         assert!(load_state(&restored, dir.path()).await.unwrap());
         assert_eq!(restored.intelligence.read().await.leads().len(), 1);
         assert_eq!(restored.verified_finding_count().await, 0);
@@ -2924,7 +2924,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&snapshot_path).unwrap()).unwrap();
         legacy.as_object_mut().unwrap().remove("intelligence");
         std::fs::write(&snapshot_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        let legacy_runtime = BugBountyOrchestrator::new("lab.example");
+        let legacy_runtime = BugBountyOrchestrator::new_for_tests("lab.example");
         assert!(load_state(&legacy_runtime, dir.path()).await.unwrap());
         assert!(legacy_runtime.intelligence.read().await.leads().is_empty());
     }

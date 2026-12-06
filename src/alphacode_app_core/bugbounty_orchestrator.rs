@@ -722,6 +722,19 @@ pub struct VerifiedFinding {
     pub observations: Vec<String>,
 }
 
+/// A testable tool-presence probe: `true` when the named tool is usable.
+///
+/// Wrapped in a newtype so [`BugBountyOrchestrator`] keeps its `Debug`
+/// and `Clone` derives — a bare `Arc<dyn Fn>` satisfies neither.
+#[derive(Clone)]
+struct ToolProbe(Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for ToolProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolProbe")
+    }
+}
+
 /// The bug bounty orchestrator — manages the complete workflow.
 #[derive(Debug, Clone)]
 pub struct BugBountyOrchestrator {
@@ -817,6 +830,12 @@ pub struct BugBountyOrchestrator {
     /// so repeated waves cannot compound drift.
     base_priorities: Arc<RwLock<HashMap<String, u32>>>,
     task_pool: Arc<crate::alphacode_security_core::probe_runtime::ProbePool>,
+    /// Probe used for plan-time tool-availability binding. A plan built on
+    /// a host where a recon binary simply is not installed must still be
+    /// *buildable and testable* without depending on that host's PATH, so
+    /// this is a swappable field: production resolves the doctor's real
+    /// `which`, and tests pin whichever answers the case asserts.
+    tool_probe: ToolProbe,
 }
 
 /// Lifecycle mirror rows for the hypothesis set: (class, surface, blocker)
@@ -832,6 +851,7 @@ impl BugBountyOrchestrator {
         let target: String = target.into();
         Self {
             target_profile: classify_target(&target),
+            tool_probe: ToolProbe(Arc::new(doctor_is_present)),
             skipped_plan_steps: Arc::new(RwLock::new(Vec::new())),
             terminal_task_failures: Arc::new(RwLock::new(HashMap::new())),
             target: target.clone(),
@@ -861,6 +881,33 @@ impl BugBountyOrchestrator {
                 crate::alphacode_security_core::AdaptiveCycle::new(target),
             )),
         }
+    }
+
+    /// Test constructor: identical to [`Self::new`] except that plan-time
+    /// tool availability reports every tool present.
+    ///
+    /// Planning is a pure graph operation, and the shipped plan template
+    /// is not dependency-clean for every target shape (a non-domain target
+    /// never inserts `recon_subfinder`, yet the surface tasks still name
+    /// it). A test that ran the real `which` would grade the host's PATH
+    /// instead of the planner: on a runner without the recon binaries the
+    /// availability binding prunes those tasks and rewrites every
+    /// dependent's prerequisite list, so the assertions about *the plan*
+    /// fail for a reason unrelated to the code under test. Pinning presence
+    /// makes planning host-independent. Tests that exercise the binding
+    /// itself set [`Self::set_tool_probe`].
+    #[cfg(test)]
+    pub fn new_for_tests(target: impl Into<String>) -> Self {
+        let mut orchestrator = Self::new(target);
+        orchestrator.tool_probe = ToolProbe(Arc::new(|_| true));
+        orchestrator
+    }
+
+    /// Replace the tool-presence probe used by plan-time availability
+    /// binding. Returns `true` for a tool that is present.
+    #[cfg(test)]
+    pub fn set_tool_probe(&mut self, probe: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        self.tool_probe = ToolProbe(Arc::new(probe));
     }
 
     /// Record the verdict on one exercised security control.
@@ -1786,12 +1833,12 @@ impl BugBountyOrchestrator {
         // Plan-time tool-availability binding: tasks whose tool and
         // entire fallback chain are missing leave the plan now and are
         // recorded as skips, instead of failing one by one at runtime.
-        // Dependents are released by the same skipped-set mechanism the
-        // profile skips use.
-        let availability_skips = tool_availability_skips(&tasks, doctor_is_present);
-        for step in &availability_skips {
-            tasks.remove(&step.task_id);
-        }
+        // Dependents are released by pruning the removed ids, exactly as
+        // the profile skips above are handled: a task whose prerequisite
+        // departed the graph must not keep naming it in `dependencies`.
+        let probe = Arc::clone(&self.tool_probe.0);
+        let availability_skips = tool_availability_skips(&tasks, |name| probe(name));
+        prune_skipped_tasks(&mut tasks, &availability_skips);
         drop(tasks);
         if !availability_skips.is_empty() {
             self.skipped_plan_steps
@@ -1849,24 +1896,21 @@ impl BugBountyOrchestrator {
         }
         // The restored plan gets the same tool-availability binding as
         // a fresh plan: a tool uninstalled since the state was written
-        // must not resurrect doomed tasks on resume.
+        // must not resurrect doomed tasks on resume. A restore DOES
+        // prune dependencies, because the state file is an arbitrary
+        // historical graph whose dangling references are not the
+        // intended plan shape the fresh path preserves.
         let mut all_skips = skips;
         {
             let mut tasks = self.tasks.write().await;
-            let availability_skips = tool_availability_skips(&tasks, doctor_is_present);
+            let probe = Arc::clone(&self.tool_probe.0);
+            let availability_skips = tool_availability_skips(&tasks, |name| probe(name));
             if !availability_skips.is_empty() {
                 let doomed: Vec<String> = availability_skips
                     .iter()
                     .map(|step| step.task_id.clone())
                     .collect();
-                for id in &doomed {
-                    tasks.remove(id);
-                }
-                let surviving: HashSet<String> = tasks.keys().cloned().collect();
-                for task in tasks.values_mut() {
-                    task.dependencies
-                        .retain(|dep| surviving.contains(dep.as_str()));
-                }
+                prune_skipped_tasks(&mut tasks, &availability_skips);
                 removed.extend(doomed);
                 all_skips.extend(availability_skips);
             }
@@ -3305,6 +3349,29 @@ fn is_internal_task_tool(tool: &str) -> bool {
     matches!(tool, "noop" | "httpflow")
 }
 
+/// Remove the availability-skipped tasks from `tasks` and drop every
+/// reference to them from the surviving tasks' dependency lists, so a
+/// released dependent does not keep waiting on an id that left the graph.
+fn prune_skipped_tasks(
+    tasks: &mut HashMap<String, BountyTask>,
+    skips: &[SkippedPlanStep],
+) {
+    if skips.is_empty() {
+        return;
+    }
+    for step in skips {
+        tasks.remove(&step.task_id);
+    }
+    // Collect owned ids before the mutable pass: borrowing `tasks.keys()`
+    // while iterating `values_mut()` does not compile, and a dependency
+    // comparison only needs the ids.
+    let surviving: HashSet<String> = tasks.keys().cloned().collect();
+    for task in tasks.values_mut() {
+        task.dependencies
+            .retain(|dep| surviving.contains(dep));
+    }
+}
+
 /// The fallback chain for `tool` in probe order, starting with `tool`
 /// itself — the same walk `resolve_tool_with_availability` performs.
 fn tool_fallback_chain(tool: &str) -> Vec<String> {
@@ -3465,6 +3532,49 @@ mod tests {
         assert_eq!(ids, vec!["a", "b"]);
     }
 
+    /// Plan-time availability binding must release dependents: a task that
+    /// named a skipped tool as a prerequisite must not keep waiting on an id
+    /// that left the graph. This is the regression that failed the whole suite
+    /// on a host without the recon binaries installed — `initialize` removed
+    /// the skipped tasks but left their ids in every dependent's list, so
+    /// `recon_subfinder`'s absence surfaced as a prerequisite error.
+    #[tokio::test]
+    async fn plan_binding_releases_dependents_of_skipped_tools() {
+        // Domain target, so the recon chain is planned; then bind the recon
+        // binary away while keeping httpx, exactly the CI-runner shape.
+        let mut orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
+        orchestrator.set_tool_probe(|name| name == "httpx");
+        orchestrator.initialize().await.unwrap();
+
+        let pending = orchestrator.get_pending_tasks().await;
+        let ids: HashSet<&str> = pending.iter().map(|t| t.id.as_str()).collect();
+        // The skipped recon task left the plan...
+        assert!(
+            !ids.contains("recon_subfinder"),
+            "a fully-missing tool's task must be skipped from the plan"
+        );
+        // ...and no surviving task still names a departed id as a dependency.
+        for task in &pending {
+            for dep in &task.dependencies {
+                assert!(
+                    ids.contains(dep.as_str()),
+                    "task '{}' still depends on '{}', which left the plan",
+                    task.id,
+                    dep
+                );
+            }
+        }
+        // A dependent whose prerequisite was skipped is now runnable.
+        if ids.contains("surface_httpx") {
+            let ready = orchestrator.ready_subset(&["surface_httpx".to_string()]).await;
+            assert_eq!(
+                ready,
+                vec!["surface_httpx".to_string()],
+                "surface_httpx must not be blocked by its skipped prerequisite"
+            );
+        }
+    }
+
     #[test]
     fn classify_target_distinguishes_domains_from_single_hosts() {
         let domain = classify_target("example.com");
@@ -3507,7 +3617,7 @@ mod tests {
         // single-host target must contain no domain-recon steps, the
         // surface phase must be runnable immediately, and the seed URL
         // must be recorded before anything runs.
-        let orch = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        let orch = BugBountyOrchestrator::new_for_tests("http://127.0.0.1:3000");
         orch.initialize().await.unwrap();
         let tasks = orch.tasks.read().await;
         for absent in [
@@ -3535,7 +3645,7 @@ mod tests {
 
     #[tokio::test]
     async fn skipped_steps_are_recorded_with_reasons_for_url_targets() {
-        let orch = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        let orch = BugBountyOrchestrator::new_for_tests("http://127.0.0.1:3000");
         orch.initialize().await.unwrap();
         let skipped = orch.skipped_plan_steps.read().await;
         assert!(skipped.iter().any(|s| s.task_id == "recon_subfinder"));
@@ -3553,7 +3663,7 @@ mod tests {
         // phase depending on them. Repair must remove the unplanned
         // tasks, free the dependent, and re-seed — completed work is
         // history and stays.
-        let orch = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        let orch = BugBountyOrchestrator::new_for_tests("http://127.0.0.1:3000");
         {
             let mut tasks = orch.tasks.write().await;
             let mut legacy = BountyTask {
@@ -3595,7 +3705,7 @@ mod tests {
 
     #[tokio::test]
     async fn domain_target_plan_feeds_the_bare_domain_to_recon_tools() {
-        let orch = BugBountyOrchestrator::new("https://app.example.com:8443/login");
+        let orch = BugBountyOrchestrator::new_for_tests("https://app.example.com:8443/login");
         orch.initialize().await.unwrap();
         let tasks = orch.tasks.read().await;
         let subfinder = tasks.get("recon_subfinder").unwrap();
@@ -3632,7 +3742,7 @@ mod tests {
 
     #[tokio::test]
     async fn partial_task_is_ingested_but_not_completed() {
-        let orch = BugBountyOrchestrator::new("owned.example");
+        let orch = BugBountyOrchestrator::new_for_tests("owned.example");
         orch.initialize().await.unwrap();
         orch.record_partial_task("recon_subfinder", "https://owned.example/a".to_string())
             .await
@@ -3655,7 +3765,7 @@ mod tests {
         use crate::alphacode_security_core::effort_planner::{
             ImpactTier, OracleStrength, StateDepth,
         };
-        let orch = BugBountyOrchestrator::new("owned.example");
+        let orch = BugBountyOrchestrator::new_for_tests("owned.example");
         orch.initialize().await.unwrap();
         orch.gap_audit.write().await.insert(AuditCell::new(
             "owned.example",
@@ -3718,7 +3828,7 @@ mod tests {
     #[tokio::test]
     async fn state_changing_tasks_serialize_and_do_not_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let orch = BugBountyOrchestrator::new("owned.example");
+        let orch = BugBountyOrchestrator::new_for_tests("owned.example");
         orch.initialize().await.unwrap();
         let mut selected = orch.get_tasks_for_phase(BountyPhase::Reconnaissance).await;
         selected.truncate(2);
@@ -3750,7 +3860,7 @@ mod tests {
 
     #[tokio::test]
     async fn canaries_surround_the_actual_probe_execution() {
-        let orchestrator = BugBountyOrchestrator::new("owned.example");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("owned.example");
         let order = std::sync::Mutex::new(Vec::new());
         let verdict = orchestrator
             .probe_block(
@@ -3776,7 +3886,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_pre_canary_prevents_probe_dispatch() {
-        let orchestrator = BugBountyOrchestrator::new("owned.example");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("owned.example");
         let verdict = orchestrator
             .probe_block(
                 "s",
@@ -3792,13 +3902,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_orchestrator_creation() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         assert_eq!(orchestrator.target, "example.com");
     }
 
     #[tokio::test]
     async fn test_orchestrator_initialize() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         let tasks = orchestrator.get_pending_tasks().await;
         assert!(!tasks.is_empty());
@@ -3806,7 +3916,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_phase_advancement() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         let phase = orchestrator.get_current_phase().await;
         assert_eq!(phase, BountyPhase::Reconnaissance);
         orchestrator.advance_phase().await.unwrap();
@@ -3816,7 +3926,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_task_completion() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         orchestrator
             .complete_task("recon_subfinder", "Found 10 subdomains".to_string())
@@ -3830,7 +3940,7 @@ mod tests {
     /// indistinguishable from success — the CLI `?`s on this and cannot tell.
     #[tokio::test]
     async fn completing_an_unknown_task_is_an_error() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         let err = orchestrator
             .complete_task("recon_subfindr", "typo'd id".to_string())
@@ -3869,7 +3979,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         let phase = BountyPhase::AttackSurfaceMapping;
         {
             let mut tasks = orchestrator.tasks.write().await;
@@ -3922,7 +4032,7 @@ mod tests {
     /// work as blocked that could still have made progress.
     #[tokio::test]
     async fn a_failed_prerequisite_releases_its_dependent_and_both_are_reported() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         let phase = BountyPhase::VulnerabilityDiscovery;
         {
             let mut tasks = orchestrator.tasks.write().await;
@@ -3970,7 +4080,7 @@ mod tests {
     /// Re-running a phase must not report already-completed tasks as blocked.
     #[tokio::test]
     async fn a_resumed_phase_does_not_reflag_completed_tasks() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         let phase = BountyPhase::Reconnaissance;
         {
             let mut tasks = orchestrator.tasks.write().await;
@@ -3997,7 +4107,7 @@ mod tests {
     /// allowing the driver to advance into dependent testing/reporting phases.
     #[tokio::test]
     async fn workflow_stops_on_failed_or_blocked_phase_tasks() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             tasks.insert(
@@ -4078,7 +4188,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             let mut flaky = task("flaky", BountyPhase::Reconnaissance, &[]);
@@ -4124,7 +4234,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             let mut flaky = task("flaky", BountyPhase::Reconnaissance, &[]);
@@ -4162,7 +4272,7 @@ mod tests {
     /// summary reported zeros regardless of what recon found.
     #[tokio::test]
     async fn completing_a_task_populates_the_summary() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             let mut t = task("recon", BountyPhase::Reconnaissance, &[]);
@@ -4187,7 +4297,7 @@ mod tests {
 
     #[tokio::test]
     async fn summary_counts_each_discovery_kind() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator
             .ingest_tool_output("naabu", "example.com:80\n443/tcp open https\nnotaport\n")
             .await;
@@ -4286,7 +4396,7 @@ mod tests {
     /// promoted without a proof that verifies against observed exchanges.
     #[tokio::test]
     async fn scanner_output_produces_candidates_not_findings() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator
             .ingest_tool_output("nuclei", "[high] id: exposed-admin-panel\n")
             .await;
@@ -4302,7 +4412,7 @@ mod tests {
     /// A proof citing a request that was never observed is rejected.
     #[tokio::test]
     async fn an_unobserved_proof_is_not_recorded_as_a_finding() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         let treatment = exchange(
             "GET",
             "https://example.com/api/search?q=1",
@@ -4321,7 +4431,7 @@ mod tests {
     /// A proof backed by a genuinely observed exchange is recorded.
     #[tokio::test]
     async fn an_observed_proof_is_recorded_as_a_finding() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         let treatment = exchange(
             "GET",
             "https://example.com/api/search?q=1",
@@ -4343,7 +4453,7 @@ mod tests {
     /// the dedupe point for what was actually observed.
     #[tokio::test]
     async fn duplicate_exchanges_are_not_recorded_twice() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         let e = exchange("GET", "https://example.com/a", 403, "x");
         assert!(orchestrator.record_exchange(e.clone()).await);
         assert!(!orchestrator.record_exchange(e).await);
@@ -4352,7 +4462,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_reports_why_it_stopped() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
 
         // Nothing registered: the surface is exhausted.
         assert_eq!(
@@ -4389,7 +4499,7 @@ mod tests {
     /// already been going — stopping is not on a timer.
     #[tokio::test]
     async fn runnable_surface_means_continue() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             tasks.insert("a".into(), task("a", BountyPhase::Reconnaissance, &[]));
@@ -4406,7 +4516,7 @@ mod tests {
     /// an early dry patch cannot end a hunt that still has work to do.
     #[tokio::test]
     async fn no_new_signal_requires_the_surface_to_be_gone() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             tasks.insert("a".into(), task("a", BountyPhase::Reconnaissance, &[]));
@@ -4434,7 +4544,7 @@ mod tests {
     /// its ranking and stopping judgement ran on an empty history.
     #[tokio::test]
     async fn adaptive_cycle_is_fed_by_recorded_outcomes() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             tasks.insert(
@@ -4480,7 +4590,7 @@ mod tests {
     /// supersedes the partial journal.
     #[tokio::test]
     async fn retest_requeues_completed_but_partial_tasks() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             let mut scan = task("scan_idor", BountyPhase::Reconnaissance, &[]);
@@ -4507,7 +4617,7 @@ mod tests {
     /// candidate's class — while an uncovered partial task still is.
     #[tokio::test]
     async fn retest_skips_tasks_covered_by_followups() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.vulnerabilities.write().await.insert(
             "httpx:abc".to_string(),
             "possible idor in /api/users".to_string(),
@@ -4546,7 +4656,7 @@ mod tests {
     /// Coverage expansion landed only after the evidence gate.
     #[tokio::test]
     async fn coverage_tasks_are_registered() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         let ids: Vec<String> = {
             let tasks = orchestrator.tasks.read().await;
@@ -4578,7 +4688,7 @@ mod tests {
     /// "clean".
     #[tokio::test]
     async fn coverage_dashboard_distinguishes_untested_from_refuted() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.record_subdomain("a.example.com").await;
         orchestrator.record_subdomain("b.example.com").await;
         {
@@ -4652,7 +4762,7 @@ mod tests {
     /// Every mapped class in the plan remains untested until a test completes.
     #[tokio::test]
     async fn dashboard_reports_unrun_planned_classes_as_untested() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         {
             let mut tasks = orchestrator.tasks.write().await;
             for id in ["inventory", "check_headers", "check_cors_a", "check_cors_b"] {
@@ -4686,7 +4796,7 @@ mod tests {
     #[tokio::test]
     async fn typed_errors_decide_retries_without_string_matching() {
         use crate::alphacode_app_core::bugbounty_error::BountyError;
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         let task_id = {
             let mut tasks = orchestrator.tasks.write().await;
@@ -4734,7 +4844,7 @@ mod tests {
     #[tokio::test]
     async fn a_transient_failure_stays_queued_until_retries_are_exhausted() {
         use std::sync::atomic::{AtomicU32, Ordering};
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         {
             let mut tasks = orchestrator.tasks.write().await;
@@ -4789,7 +4899,7 @@ mod tests {
     /// local re-implementation.
     #[tokio::test]
     async fn a_successful_retry_supersedes_the_partial_attempt_it_replaced() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         let attempt = |successful: usize, partial: bool| TaskCoverage {
             target: "example.com".to_string(),
@@ -4843,7 +4953,7 @@ mod tests {
     /// task's audit.
     #[tokio::test]
     async fn recording_an_attempt_does_not_discard_other_tasks_audits() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         let attempt = |task: &str| TaskCoverage {
             target: "example.com".to_string(),
@@ -4874,7 +4984,7 @@ mod tests {
 
     #[tokio::test]
     async fn adaptive_priorities_promote_evidence_tools_and_demote_failing_tools() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         // Two pending tasks on different tools, same base priority band.
         let (good_id, bad_id) = {
@@ -4964,7 +5074,7 @@ mod tests {
 
     #[tokio::test]
     async fn verification_verdicts_feed_learning_stats() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         // A proof with no observed exchanges cannot verify: the gate is
         // fail-closed, and the failed verdict still counts as an outcome.
         let proof = crate::alphacode_security_core::ProofObject::new("f1");
@@ -4980,7 +5090,7 @@ mod tests {
 
     #[tokio::test]
     async fn followup_tasks_are_generated_from_findings_once() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         orchestrator
             .record_vulnerability("idor_orders", "IDOR in order details")
@@ -4995,7 +5105,7 @@ mod tests {
         // Idempotent: planning again creates nothing new.
         assert!(orchestrator.plan_followup_tasks().await.is_empty());
         // Unrelated findings generate nothing.
-        let orch2 = BugBountyOrchestrator::new("example.com");
+        let orch2 = BugBountyOrchestrator::new_for_tests("example.com");
         orch2.initialize().await.unwrap();
         orch2
             .record_vulnerability("tls_old", "TLS 1.0 enabled")
@@ -5005,7 +5115,7 @@ mod tests {
 
     #[tokio::test]
     async fn completing_a_task_clears_its_retry_debt() {
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         {
             let mut tasks = orchestrator.tasks.write().await;
@@ -5028,7 +5138,7 @@ mod tests {
     #[tokio::test]
     async fn a_permanent_failure_is_not_retried() {
         use std::sync::atomic::{AtomicU32, Ordering};
-        let orchestrator = BugBountyOrchestrator::new("example.com");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("example.com");
         orchestrator.initialize().await.unwrap();
         let attempts = AtomicU32::new(0);
         let results = orchestrator
@@ -5055,7 +5165,7 @@ mod tests {
 
     #[tokio::test]
     async fn unresolved_investigation_prevents_claiming_surface_exhaustion() {
-        let orchestrator = BugBountyOrchestrator::new("lab.example");
+        let orchestrator = BugBountyOrchestrator::new_for_tests("lab.example");
         orchestrator
             .ingest_tool_output(
                 "nuclei",
