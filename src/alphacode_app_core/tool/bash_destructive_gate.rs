@@ -105,25 +105,19 @@ fn summarize_command(command: &str) -> String {
 /// re-issued with a substantive `justification` to run.
 pub(super) fn bash_parameters_schema() -> serde_json::Value {
     let cmd_desc = if cfg!(windows) {
-        "The command to execute in Git Bash (POSIX-compatible). \
-Use POSIX syntax: ls, mv, rm, cp, grep, cat. \
-Forward slashes for paths (C:/Users not C:\\Users). \
-For PowerShell-specific operations, prefix with: \
-powershell -Command '...'. \
-For cmd.exe operations, prefix with: \
-cmd.exe /C '...'. \
-Never mix shell syntaxes. \
-If the command will delete or overwrite a concrete target outside the working directory, \
-include a substantive `justification` on this first attempt (at least 25 characters naming \
-the user request it serves); without one, the destructive-command gate holds the attempt \
-and the same command must be re-issued with the justification added."
+        // Kept under the repo's 100-token per-parameter cap (the `bash`
+        // schema is always-on prompt cost). The full wording of a held
+        // command lives in the runtime refusal message, which can afford
+        // to be verbose because it is only paid when a command is held.
+        "The command to execute in Git Bash (POSIX syntax: ls, mv, rm; forward slashes, \
+not backslashes). For PowerShell or cmd.exe, prefix with powershell -Command '...' or \
+cmd.exe /C '...'; never mix shell syntaxes. Deleting or overwriting a target outside the \
+working directory needs a substantive `justification` (25+ chars)."
     } else {
         "The bash command to execute. Put large temporary files under \
 `$ALPHACODE_SCRATCH_DIR`, not `/tmp`. \
-If the command will delete or overwrite a concrete target outside the working directory, \
-include a substantive `justification` on this first attempt (at least 25 characters naming \
-the user request it serves); without one, the destructive-command gate holds the attempt \
-and the same command must be re-issued with the justification added."
+Deleting or overwriting a target outside the working directory needs a \
+substantive `justification` (25+ chars)."
     };
 
     serde_json::json!({

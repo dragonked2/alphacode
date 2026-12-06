@@ -778,17 +778,27 @@ pub struct CitationCheck {
 /// read as citations.
 fn extract_citation(line: &str) -> Option<(String, usize)> {
     for word in line.split_whitespace() {
-        // Strip surrounding punctuation; a sentence-final period after the
-        // line number is punctuation too, but a leading '.' (./path) is
-        // part of the path, so periods are only trimmed from the end.
-        let word = word
-            .trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '*'
-                )
-            })
-            .trim_end_matches('.');
+        // Strip sentence punctuation from both ends. Order matters: a
+        // bracketed citation can be closed *and* then ended —
+        // "(`user_id` is undefined (app/reports.py:2)." — so periods and
+        // brackets are peeled together until neither end changes. A
+        // leading '.' (`./path`) is part of the path, so only the end is
+        // trimmed of dots.
+        let mut word = word;
+        loop {
+            let stripped = word
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '*'
+                    )
+                })
+                .trim_end_matches('.');
+            if stripped.len() == word.len() {
+                break;
+            }
+            word = stripped;
+        }
         let Some((head, tail)) = word.rsplit_once(':') else {
             continue;
         };
