@@ -939,18 +939,29 @@ async fn build_tool_inputs(
             let mut targets = if task.id == "surface_dns_watch" {
                 substrate_subdomains(orchestrator, run).await
             } else {
-                vec![dns_host.clone()]
+                Vec::new()
             };
-            if targets.is_empty() {
-                targets.push(dns_host);
-            }
             let policy = &run.policy;
+            // Subdomain enumeration only contributes hosts an explicit rule
+            // forbids dropping; `Pending` is kept because a bare host against a
+            // URL-prefix policy can never be anything else, and there is no
+            // `Denied` for it to be mistaken for. Previously a
+            // `retain(Allowed)` filter blanked every IP-literal target's list,
+            // so dnsx failed with "no inputs hydrated".
             targets.retain(|host| {
-                matches!(
+                !matches!(
                     crate::alphacode_security_core::decide(policy, host),
-                    crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+                    crate::alphacode_security_core::ScopeDecision::Denied { .. }
                 )
             });
+            // The target's own host is in scope by construction: the run was
+            // classified and scoped from it, and dnsx only ever receives the
+            // bare host (never the raw URL, which is not resolvable). It is
+            // always resolvable evidence the run owns, so it is guaranteed
+            // present regardless of what enumeration produced.
+            if !targets.iter().any(|host| host == &dns_host) {
+                targets.insert(0, dns_host);
+            }
             if let Some(obj) = params.as_object_mut() {
                 obj.remove("domain");
                 obj.insert("json_output".into(), Value::Bool(true));

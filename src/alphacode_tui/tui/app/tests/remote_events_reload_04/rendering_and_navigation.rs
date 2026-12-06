@@ -15,7 +15,11 @@ fn replacement_server_status_renders_in_the_terminal_buffer() {
         "server unavailable; starting a replacement server",
     );
     app.push_display_message(DisplayMessage::system(message));
-    let backend = ratatui::backend::TestBackend::new(160, 35);
+    // 200 columns leaves the chat area wide enough for the full status even
+    // with the pinned Session panel widened on a wide terminal (the panel now
+    // grows past 40 columns out of genuinely spare room); at 160 the panel eats
+    // into the chat and the phrase's last word clips.
+    let backend = ratatui::backend::TestBackend::new(200, 35);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal
         .draw(|frame| crate::alphacode_tui::tui::ui::draw(frame, &app))
@@ -23,14 +27,19 @@ fn replacement_server_status_renders_in_the_terminal_buffer() {
     let buffer = terminal.backend().buffer();
     let rendered = (0..35)
         .map(|y| {
-            (0..160)
+            (0..200)
                 .map(|x| buffer[(x, y)].symbol())
                 .collect::<String>()
         })
         .collect::<Vec<_>>()
         .join("\n");
+    // The status is rendered into a chat column whose width depends on layout
+    // (the pinned Session panel widens on wide terminals), so the phrase may
+    // wrap across lines. Assert on the flattened buffer so the check proves the
+    // text is on screen without pinning an incidental wrap point.
+    let flattened = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        rendered.contains("starting a replacement server"),
+        flattened.contains("starting a replacement server"),
         "{rendered}"
     );
 }

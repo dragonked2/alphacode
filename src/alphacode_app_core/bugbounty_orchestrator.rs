@@ -3703,10 +3703,13 @@ mod tests {
         assert_eq!(orchestrator.get_completed_tasks().await.len(), 2);
     }
 
-    /// A task whose dependency fails can never become ready. The wave loop must
-    /// report it rather than spinning forever.
+    /// A prerequisite that fails terminally releases its dependents rather than
+    /// starving them: the dependent runs on seed-built inputs and both the
+    /// failure and the released run are reported. Before v1.1.37 a permanently
+    /// failed dependency made every dependent unready, so the phase reported
+    /// work as blocked that could still have made progress.
     #[tokio::test]
-    async fn tasks_with_failed_prerequisites_are_reported_as_blocked() {
+    async fn a_failed_prerequisite_releases_its_dependent_and_both_are_reported() {
         let orchestrator = BugBountyOrchestrator::new("example.com");
         let phase = BountyPhase::VulnerabilityDiscovery;
         {
@@ -3726,7 +3729,7 @@ mod tests {
                     if id == "parent" {
                         Err(anyhow::anyhow!("deliberate failure"))
                     } else {
-                        Ok::<String, anyhow::Error>("unreachable".to_string())
+                        Ok::<String, anyhow::Error>("released".to_string())
                     }
                 }
             })
@@ -3735,12 +3738,20 @@ mod tests {
         assert_eq!(
             results.len(),
             2,
-            "blocked task must still be reported: {results:?}"
+            "both the failed prerequisite and its released dependent must be reported: {results:?}"
+        );
+        let parent = results
+            .iter()
+            .find(|(id, _)| id == "parent")
+            .expect("parent");
+        assert!(
+            parent.1.is_err(),
+            "the failed prerequisite is reported as an error"
         );
         let child = results.iter().find(|(id, _)| id == "child").expect("child");
         assert!(
-            child.1.is_err(),
-            "a task whose prerequisite failed must be reported as an error, not run"
+            child.1.is_ok(),
+            "a dependent of a terminally failed prerequisite must run, not be left blocked: {child:?}"
         );
     }
 
@@ -3808,11 +3819,21 @@ mod tests {
             error.to_string().contains("hypotheses could not be tested"),
             "{error}"
         );
-        assert!(!later_ran.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(
+        // The dependent of a terminally failed prerequisite is released and
+        // runs (v1.1.37): it must not be left silently blocked. The workflow
+        // still reports the failure above, so a released dependent is never
+        // mistaken for coverage the phase actually earned.
+        assert!(
+            later_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "a dependent of a terminally failed prerequisite must be released, not starved"
+        );
+        // The released dependent moves the display phase (that is how the UI
+        // shows progress), but the workflow still returned an error above, so
+        // an unresolved phase never reports as complete.
+        assert_ne!(
             orchestrator.get_current_phase().await,
-            BountyPhase::Reconnaissance,
-            "phase must not advance while coverage is unresolved"
+            BountyPhase::Complete,
+            "an unresolved workflow must not mark the run complete"
         );
     }
 

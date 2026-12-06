@@ -219,7 +219,7 @@ impl Tool for HttpFlowTool {
                 "action": {
                     "type": "string",
                     "enum": ["request", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth"],
-                    "description": "request sends HTTP; compare_actors uses two cookie sessions and a missing-object control; compare_preview compares already captured content offline; get_csrf extracts a token; clear_session and show_cookies manage a named session; set_auth stores a bearer/API credential on the session (prefer auth_token_file) so later requests attach it automatically — never re-type a long token into headers or shell commands."
+                    "description": "request sends HTTP; compare_actors uses two cookie sessions and a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential (prefer auth_token_file) attached to later same-origin requests."
                 },
                 "auth_token_file": {"type":"string", "description":"set_auth: path to a file containing the credential. Preferred over auth_token: the value is read byte-exact and never transcribed."},
                 "auth_token": {"type":"string", "description":"set_auth: the credential value directly (short tokens only)."},

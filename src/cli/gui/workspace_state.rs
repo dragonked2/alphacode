@@ -625,12 +625,12 @@ impl Bridge {
             // Rotate the parked chat's session through its own worker, like
             // the owned chat above, then release the worker before deleting
             // the stored files.
-            if let Some(parked) = self.take_parked_chat(id) {
-                if let Some(control_tx) = parked.control_tx.as_ref().filter(|tx| !tx.is_closed()) {
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    if control_tx.send(OwnedControl::Clear(reply_tx)).await.is_ok() {
-                        let _ = tokio::time::timeout(Duration::from_secs(20), reply_rx).await;
-                    }
+            if let Some(parked) = self.take_parked_chat(id)
+                && let Some(control_tx) = parked.control_tx.as_ref().filter(|tx| !tx.is_closed())
+            {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if control_tx.send(OwnedControl::Clear(reply_tx)).await.is_ok() {
+                    let _ = tokio::time::timeout(Duration::from_secs(20), reply_rx).await;
                 }
             }
         } else if targets_owned && let Some(owned_id) = owned_id.as_deref() {
