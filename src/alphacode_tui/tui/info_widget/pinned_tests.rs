@@ -30,6 +30,77 @@ fn pinned_column_needs_pinned_mode_and_room_for_the_chat() {
 }
 
 #[test]
+fn pinned_column_grows_on_wide_terminals_instead_of_truncating() {
+    // Growth starts only once the chat keeps PINNED_WIDE_CHAT_WIDTH columns,
+    // and stops at the wide ceiling; standard widths are unchanged.
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 121),
+        Some(PINNED_COLUMN_WIDTH + 1)
+    );
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 144),
+        Some(PINNED_COLUMN_MAX_WIDTH)
+    );
+    assert_eq!(
+        pinned_column_width_for(InfoWidgetPosition::Pinned, 300),
+        Some(PINNED_COLUMN_MAX_WIDTH)
+    );
+}
+
+#[test]
+fn pinned_todos_budget_includes_the_progress_bar_row() {
+    let mut data = session_data();
+    for name in [
+        "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf",
+    ] {
+        data.todos.push(TodoItem {
+            content: format!("{name} task"),
+            status: "pending".into(),
+            ..Default::default()
+        });
+    }
+    let column = Rect::new(0, 0, PINNED_COLUMN_WIDTH, 30);
+    let placements = stack_pinned(column, &data);
+    let first = placements.first().expect("overview placed");
+    let mut terminal = Terminal::new(TestBackend::new(column.width, column.height)).unwrap();
+    terminal
+        .draw(|frame| render_single_widget(frame, first, &data))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text: String = (0..column.height)
+        .flat_map(|y| (0..column.width).map(move |x| (x, y)))
+        .map(|(x, y)| buffer[(x, y)].symbol())
+        .collect();
+    // The bar row is budgeted, so all five promised item rows survive
+    // instead of the fifth being displaced by the progress bar.
+    assert!(text.contains("Echo task"), "{text}");
+    assert!(text.contains("+2 more"), "{text}");
+}
+
+#[test]
+fn wide_pinned_panel_shows_the_whole_todo_title() {
+    let mut data = session_data();
+    data.todos.push(TodoItem {
+        content: "Map attack surface for Sophos firewall rules".into(),
+        status: "pending".into(),
+        ..Default::default()
+    });
+    let column = Rect::new(0, 0, PINNED_COLUMN_MAX_WIDTH, 20);
+    let placements = stack_pinned(column, &data);
+    let first = placements.first().expect("overview placed");
+    let mut terminal = Terminal::new(TestBackend::new(column.width, column.height)).unwrap();
+    terminal
+        .draw(|frame| render_single_widget(frame, first, &data))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text: String = (0..column.height)
+        .flat_map(|y| (0..column.width).map(move |x| (x, y)))
+        .map(|(x, y)| buffer[(x, y)].symbol())
+        .collect();
+    assert!(text.contains("Sophos firewall rules"), "{text}");
+}
+
+#[test]
 fn pinned_widgets_stack_from_the_top_of_the_column() {
     let column = Rect::new(80, 2, PINNED_COLUMN_WIDTH, 30);
     let placements = stack_pinned(column, &session_data());

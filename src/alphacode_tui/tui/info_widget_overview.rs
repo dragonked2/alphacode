@@ -93,10 +93,15 @@ fn compact_overview_height(data: &InfoWidgetData, inner_width: usize) -> u16 {
 
 pub(super) fn pinned_todos_height(data: &InfoWidgetData) -> u16 {
     if data.todos.is_empty() {
-        0
-    } else {
-        1 + data.todos.len().min(5) as u16 + u16::from(data.todos.len() > 5)
+        return 0;
     }
+    // Header + up to five items + the "+N more" footer when the list
+    // overflows. The renderer also draws the progress bar whenever the
+    // section is at least five rows tall (`render_todos_widget`), and that
+    // row must be budgeted here: without it the bar silently eats one item
+    // row, so a list the widget promises five rows for shows only four.
+    let base = 1 + data.todos.len().min(5) as u16 + u16::from(data.todos.len() > 5);
+    if base >= 5 { base + 1 } else { base }
 }
 
 fn expanded_todos_height(data: &InfoWidgetData) -> u16 {
