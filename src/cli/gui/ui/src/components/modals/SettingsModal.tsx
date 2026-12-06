@@ -39,6 +39,7 @@ import {
   type ScheduleResult,
 } from '../../services/bridge';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { ProviderIcon } from './ProviderIcon';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useRequestEpoch } from '../../utils/useRequestEpoch';
 import { buildModelChoices } from '../../utils/modelChoices';
@@ -664,7 +665,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         const signingOut = loggingOutKey === (acc.switchable ? `${acc.provider}:${acc.label}` : acc.provider);
                         return (
                           <li key={`${acc.provider}-${acc.label}-${idx}`} className="ac-acct-row" data-active={acc.active || undefined}>
-                            <span className="ac-avatar" aria-hidden="true">{String(primaryIdentity).replace(/^@/, '').charAt(0).toUpperCase()}</span>
+                            <ProviderIcon id={acc.provider} name={primaryIdentity} active={acc.active} />
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-[13px] font-medium text-[var(--ac-text)]"><bdi>{primaryIdentity}</bdi></div>
                               <div className="truncate text-xs text-[var(--ac-text-dim)]">{subMeta}</div>
@@ -730,7 +731,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           aria-pressed={isSelected}
                           className="ac-prov-row text-start cursor-pointer"
                         >
-                          <span className="ac-dot" data-on={p.configured || undefined} aria-hidden="true" />
+                          <ProviderIcon id={p.id} name={p.name} />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-[13px] font-medium text-[var(--ac-text)]">{p.name}</span>
                             <span className="block truncate text-xs text-[var(--ac-text-dim)]" title={p.account || p.detail}>
@@ -739,6 +740,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 : (isAr ? 'غير مفعّل' : 'Not set up')}
                             </span>
                           </span>
+                          <span className="ac-dot" data-on={p.configured || undefined} title={p.configured ? (isAr ? 'مفعّل' : 'Configured') : (isAr ? 'غير مفعّل' : 'Not set up')} aria-hidden="true" />
                         </button>
                       );
                     })}
@@ -748,7 +750,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 {selectedProvider && (
                   <section aria-label={selectedProvider.name} className="ac-panel space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h4 className="text-sm font-semibold text-[var(--ac-text)]">{selectedProvider.name}</h4>
+                      <h4 className="flex items-center gap-2.5 text-sm font-semibold text-[var(--ac-text)]"><ProviderIcon id={selectedProvider.id} name={selectedProvider.name} />{selectedProvider.name}</h4>
                       <div role="group" aria-label={isAr ? 'طريقة المصادقة' : 'Authentication method'} className="ac-segmented">
                         {selectedProvider.api_key && (
                           <button type="button" aria-pressed={authMethod === 'api_key'} onClick={() => setAuthMethod('api_key')}>API key</button>
