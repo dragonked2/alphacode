@@ -143,6 +143,26 @@ impl Tool for DnsxTool {
 
         let (lines, total, truncated) = super::recon_common::parse_lines(&output.stdout);
 
+        // Zero resolutions is a failed task, not a completed one: the
+        // tool's declared output (resolutions) does not exist. The
+        // v1.1.36 orchestrate run counted dnsx as its single
+        // "completed" task when the binary had only printed its version
+        // banner for an unresolvable input — banner output is not
+        // completion.
+        if total == 0 {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let diagnostics = stderr.trim();
+            if diagnostics.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "dnsx resolved 0 domains: no input produced a DNS record"
+                ));
+            }
+            return Err(anyhow::anyhow!(
+                "dnsx resolved 0 domains; diagnostics: {}",
+                crate::alphacode_core::util::truncate_str(diagnostics, 500)
+            ));
+        }
+
         let mut result = format!("dnsx resolved {} domains:\n\n", total);
 
         for line in &lines {

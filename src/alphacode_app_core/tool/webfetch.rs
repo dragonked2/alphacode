@@ -647,6 +647,11 @@ enum Attempt {
 
 struct FetchedPage {
     url: String,
+    /// The HTTP status the server answered with. A status is a
+    /// completed fetch, not a tool failure: 404 means "this path does
+    /// not exist", which is information the caller acts on. Only
+    /// transport failures (DNS, connect, TLS, timeout) are errors.
+    status: u16,
     body: String,
     content_type: String,
     resp_headers: HashMap<String, String>,
@@ -695,6 +700,35 @@ fn transport_error(error: anyhow::Error) -> anyhow::Error {
 /// Methods the schema advertises, plus `HEAD` for callers that only want
 /// response metadata.
 const ALLOWED_METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"];
+
+/// Per-session cache of plain-GET URLs that already returned HTTP 404
+/// in this run, keyed by (session id, URL). The webfetch tool is a
+/// unit struct with no instance state, so the cache lives in a
+/// process-wide map scoped by session; it dies with the process,
+/// which is exactly the run boundary the dedup is meant to cover.
+/// (The provider-layer request dedup only coalesces concurrent
+/// identical requests — it does not remember sequential repeats.)
+static DEAD_GET_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), u16>>,
+> = std::sync::OnceLock::new();
+
+fn dead_get_status(session_id: &str, url: &str) -> Option<u16> {
+    let cache = DEAD_GET_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let guard = cache.lock().ok()?;
+    guard
+        .get(&(session_id.to_string(), url.to_string()))
+        .copied()
+}
+
+fn remember_dead_get(session_id: &str, url: &str) {
+    let cache = DEAD_GET_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 1024 {
+            guard.clear();
+        }
+        guard.insert((session_id.to_string(), url.to_string()), 404);
+    }
+}
 
 #[async_trait]
 impl Tool for WebFetchTool {
@@ -794,6 +828,28 @@ impl Tool for WebFetchTool {
         // the redirect loop can apply it.
         let mut drop_body = false;
 
+        // A plain GET that already returned 404 in this session is
+        // answered from the run cache instead of re-fetched: the same
+        // dead URL was fetched repeatedly in real hunts, burning turns
+        // on a settled fact. Authenticated or body-carrying requests
+        // are never cached — their answers can differ per caller.
+        let cacheable_get = method == "GET"
+            && params.body.is_none()
+            && params.headers.as_ref().is_none_or(|h| h.is_empty());
+        if cacheable_get && let Some(status) = dead_get_status(&ctx.session_id, &start_url) {
+            return Ok(ToolOutput::new(format!(
+                "{start_url} already returned HTTP {status} earlier in this session; \
+                 answered from the run cache instead of re-fetching. Treat the path as \
+                 absent unless you have new evidence it now exists."
+            ))
+            .with_metadata(json!({
+                "url": start_url,
+                "status": status,
+                "cached": true,
+                "tls_verification_disabled": false,
+            })));
+        }
+
         let mut current_url = start_url.clone();
         // Counted here rather than inside `attempt`, which knows nothing of the hops
         // that preceded it. The count is reported to the model, so it has to be the
@@ -813,9 +869,13 @@ impl Tool for WebFetchTool {
                 .await?
             {
                 Attempt::Done(page) => {
+                    if cacheable_get && page.status == 404 {
+                        remember_dead_get(&ctx.session_id, &start_url);
+                    }
                     return Ok(ToolOutput::new(render_page(&page, format, &start_url))
                         .with_metadata(json!({
                             "url": page.url,
+                            "status": page.status,
                             "redirects": page.hops,
                             "tls_verification_disabled": false,
                         })));
@@ -919,7 +979,25 @@ impl WebFetchTool {
                             .and_then(|status| reqwest::StatusCode::from_u16(status).ok())
                     });
                         if let Some(status) = status {
-                            return Err(e.context(format!("webfetch received HTTP {status}")));
+                            // The server answered with an HTTP status;
+                            // the retry layer consumed the response, so
+                            // no body is available — but a status is a
+                            // completed fetch, not a tool failure.
+                            // Return it as a result; only transport
+                            // failures (handled below) are errors.
+                            return Ok(Attempt::Done(FetchedPage {
+                                url: url.to_string(),
+                                status: status.as_u16(),
+                                body: format!(
+                                    "The server answered HTTP {status}; the response body was \
+                                     consumed by the transport retry layer and is not available."
+                                ),
+                                content_type: String::new(),
+                                resp_headers: HashMap::new(),
+                                byte_truncated: false,
+                                fallback_ua: attempt > 0,
+                                hops,
+                            }));
                         }
                         // Changing User-Agent cannot repair a failed TLS handshake,
                         // DNS lookup, or proxy connection. The transport retry
@@ -939,10 +1017,13 @@ impl WebFetchTool {
                 return Ok(Attempt::Redirect { status, location });
             }
 
-            if !status.is_success() {
-                return Err(anyhow::anyhow!("webfetch received HTTP {status} for {url}"));
-            }
-
+            // Any HTTP status — 404, 403, 500 — is a completed fetch
+            // with a negative or partial result, not a tool failure.
+            // The body is read and returned with the status recorded
+            // on the page; the anti-bot ladder below still gets its
+            // chance to re-try a challenge response with another
+            // User-Agent. Tool errors are reserved for transport
+            // failures (DNS, connect, TLS, timeout).
             let headers = response.headers().clone();
             let content_type = headers
                 .get(reqwest::header::CONTENT_TYPE)
@@ -1021,6 +1102,7 @@ impl WebFetchTool {
 
             return Ok(Attempt::Done(FetchedPage {
                 url: url.to_string(),
+                status: status.as_u16(),
                 body,
                 content_type,
                 resp_headers,
@@ -1124,6 +1206,15 @@ fn render_page(page: &FetchedPage, format: &str, start_url: &str) -> String {
         full_len as f64 / 1024.0,
         output.lines().count(),
     ));
+    if page.status >= 400 {
+        // A 4xx/5xx is a result the caller acts on ("this path does
+        // not exist"), stated plainly at the top — not a tool error.
+        let reason = reqwest::StatusCode::from_u16(page.status)
+            .ok()
+            .and_then(|code| code.canonical_reason())
+            .unwrap_or("");
+        header.push_str(&format!("HTTP {} {}\n", page.status, reason));
+    }
     if page.url != start_url {
         // Redirection is security-relevant, so say it happened rather than
         // silently reporting the final URL as if it were the requested one.
@@ -1733,6 +1824,7 @@ mod tests {
     fn render_page_reports_the_hop_count_it_was_given() {
         let page = |url: &str, hops: usize| FetchedPage {
             url: url.to_string(),
+            status: 200,
             body: "hello".to_string(),
             content_type: "text/plain".to_string(),
             resp_headers: HashMap::new(),
@@ -1756,6 +1848,43 @@ mod tests {
         assert!(
             redirected.contains("https://www.example.org/"),
             "final URL not reported: {redirected}"
+        );
+    }
+
+    #[test]
+    fn render_page_states_an_error_status_as_a_result() {
+        // A 404 is a completed fetch with a negative result; the
+        // rendered page states the status instead of the fetch
+        // failing as a tool error.
+        let page = FetchedPage {
+            url: "https://example.com/missing".to_string(),
+            status: 404,
+            body: "not here".to_string(),
+            content_type: "text/plain".to_string(),
+            resp_headers: HashMap::new(),
+            byte_truncated: false,
+            fallback_ua: false,
+            hops: 0,
+        };
+        let out = render_page(&page, "text", "https://example.com/missing");
+        assert!(out.contains("HTTP 404"), "status not stated: {out}");
+        assert!(out.contains("not here"), "body missing: {out}");
+    }
+
+    #[test]
+    fn dead_get_cache_is_scoped_by_session() {
+        remember_dead_get("session-a", "https://example.com/gone");
+        assert_eq!(
+            dead_get_status("session-a", "https://example.com/gone"),
+            Some(404)
+        );
+        assert_eq!(
+            dead_get_status("session-b", "https://example.com/gone"),
+            None
+        );
+        assert_eq!(
+            dead_get_status("session-a", "https://example.com/other"),
+            None
         );
     }
 

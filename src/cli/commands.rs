@@ -1191,3 +1191,6 @@ pub(crate) use single_message::parse_run_auto_poke_max_turns;
 
 #[cfg(test)]
 pub(crate) use single_message::run_command_auto_poke_limit_reached;
+
+#[cfg(test)]
+pub(crate) use single_message::build_run_todo_validation_message;

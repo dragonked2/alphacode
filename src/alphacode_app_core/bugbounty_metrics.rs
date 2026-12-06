@@ -233,6 +233,7 @@ mod tests {
             target: "example.test".into(),
             task_id: "t".into(),
             tool: "nuclei".into(),
+            resolved_tool: None,
             inputs_planned: attempted,
             inputs_attempted: attempted,
             successful_calls: attempted - failed.len(),

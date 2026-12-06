@@ -62,6 +62,26 @@ against your own test account is the whole proof.
 - Self-XSS only → **not reportable** (Gate 6); do not try to weaponize delivery
 - CSP blocks execution → not XSS (report the CSP gap separately, if at all)
 
+## CANDIDATE vs CONFIRMED — THE VERIFICATION GATE
+
+A payload that lands in a response or a stored field is a CANDIDATE,
+nothing more. It becomes a CONFIRMED finding only with browser
+execution evidence: render the page (or the stored-content view) in
+a real browser and observe the payload run — a dialog, a DOM marker
+you planted, or a callback to your listener. Rules that follow:
+
+- Never label an API-only observation "confirmed XSS". Record it as
+  a candidate with the exact sink and context, and name the browser
+  step that is still owed.
+- Never submit your own payload pre-encoded (`&lt;svg onload=…&gt;`)
+  as the test. If the value you sent was already encoded by you, the
+  response proves nothing about the application's encoding — resend
+  the raw payload and let the application show its hand.
+- If the application sanitises the payload (stored value comes back
+  stripped or emptied), that is a recorded NEGATIVE for that sink —
+  seal it and move to the next context instead of re-firing variants
+  at a sink that has already answered.
+
 ## CONTEXT INVENTORY — FIND THE SINK BEFORE THE PAYLOAD
 
 XSS hunting fails when you spray payloads before you know where input lands.
