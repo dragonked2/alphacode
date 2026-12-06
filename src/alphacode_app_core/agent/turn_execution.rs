@@ -537,6 +537,39 @@ impl Agent {
         } else {
             logging::info("Quality gate: all claims verified");
         }
+
+        // Cite-the-line check: every `path:line` citation in the report is
+        // resolved against the file on disk. A citation that contradicts
+        // its own claim — the line is past the end of the file, or an
+        // "undefined variable" claim names a variable assigned earlier in
+        // the same function — is the review-fabrication shape (a claimed
+        // NameError for a variable assigned two lines earlier) and is
+        // surfaced by name so the claim can be dropped or downgraded.
+        let citations = crate::agent::claim_checker::check_citations(&report, &working_dir);
+        let contradicted: Vec<&crate::agent::claim_checker::CitationCheck> = citations
+            .iter()
+            .filter(|check| {
+                matches!(
+                    check.verdict,
+                    crate::agent::claim_checker::CitationVerdict::Contradicted(_)
+                )
+            })
+            .collect();
+        if !contradicted.is_empty() {
+            let mut detail = String::from("Quality gate: citation check contradicted ");
+            detail.push_str(&format!("{} claim(s):\n", contradicted.len()));
+            for check in contradicted {
+                if let crate::agent::claim_checker::CitationVerdict::Contradicted(why) =
+                    &check.verdict
+                {
+                    detail.push_str(&format!(
+                        "  CONTRADICTED: {} (cited {}:{}) - {}\n",
+                        check.claim_text, check.path, check.line, why
+                    ));
+                }
+            }
+            logging::warn(&detail);
+        }
     }
 
     /// Clear conversation history

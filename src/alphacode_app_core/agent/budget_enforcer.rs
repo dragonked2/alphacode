@@ -42,6 +42,11 @@ pub struct BudgetEnforcer {
     /// While latched (and no mission contract governs the turn), new action
     /// calls are refused: the only remaining move is the final report.
     done_latched: bool,
+    /// Same discipline for successes: (call fingerprint, output
+    /// fingerprint, count). Powers the verification-budget advisory —
+    /// the mirror of `recent_failures` for calls that keep *succeeding*
+    /// identically, which is how verification loops burn budget.
+    recent_successes: VecDeque<(u64, u64, u32)>,
 }
 
 /// One read-only call's recorded result, retained for the rest of the turn.
@@ -84,6 +89,7 @@ impl BudgetEnforcer {
             todo_baseline_seen: false,
             todo_baseline_was_open: false,
             done_latched: false,
+            recent_successes: VecDeque::new(),
         }
     }
 
@@ -311,6 +317,46 @@ impl BudgetEnforcer {
         self.done_latched
     }
 
+    /// Verification-budget advisory: when the exact same call succeeds
+    /// with the exact same output for the second time in a turn, the
+    /// result is already verified — re-running it buys nothing. Returns a
+    /// note to append to the tool result from the second identical
+    /// success onward. Advisory only, never a block: a re-run after a
+    /// real change produces different output (or different inputs) and
+    /// the fingerprint misses, so legitimate re-verification is never
+    /// impeded. This generalises the discipline the benchmark measured
+    /// anecdotally (a verification loop shrinking 47 → 14 calls once the
+    /// agent stopped re-checking) into every turn.
+    pub fn success_note(
+        &mut self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        output: &str,
+    ) -> Option<String> {
+        let call = Self::call_fingerprint(tool_name, input);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        output.hash(&mut hasher);
+        let output_fingerprint = hasher.finish();
+        let prior = self
+            .recent_successes
+            .iter()
+            .position(|(key, out, _)| *key == call && *out == output_fingerprint)
+            .and_then(|index| self.recent_successes.remove(index));
+        let count = prior.map_or(1, |(_, _, count)| count.saturating_add(1));
+        self.recent_successes
+            .push_back((call, output_fingerprint, count));
+        if self.recent_successes.len() > 16 {
+            self.recent_successes.pop_front();
+        }
+        if count >= 2 {
+            Some(format!(
+                "Verification checkpoint: this exact call has now succeeded {count} times with identical output. Treat the result as verified and move on; re-run it only if something it depends on has changed since."
+            ))
+        } else {
+            None
+        }
+    }
+
     /// Mark the goal as achieved (called when terminal evidence arrives).
     pub fn mark_goal_achieved(&mut self) {
         if self.goal_achieved_at_call.is_none() {
@@ -348,6 +394,7 @@ impl BudgetEnforcer {
         self.todo_baseline_seen = false;
         self.todo_baseline_was_open = false;
         self.done_latched = false;
+        self.recent_successes.clear();
     }
 
     /// Get the budget for a phase.
@@ -484,6 +531,56 @@ mod tests {
         let repeated = enforcer.recovery_error("functions.shell_exec", &input, &error);
         assert!(repeated.contains("same inputs and error 2 times"));
         assert!(repeated.contains("change the inputs"));
+    }
+
+    #[test]
+    fn success_note_fires_only_on_identical_repeat_success() {
+        let mut enforcer = BudgetEnforcer::new();
+        let input = serde_json::json!({"command": "cargo test"});
+        // First success: no note.
+        assert!(enforcer.success_note("bash", &input, "42 passed").is_none());
+        // Identical repeat: the advisory fires and names the count.
+        let note = enforcer
+            .success_note("bash", &input, "42 passed")
+            .expect("second identical success should advise");
+        assert!(
+            note.contains("succeeded 2 times with identical output"),
+            "{note}"
+        );
+        assert!(note.contains("Treat the result as verified"), "{note}");
+        // Third identical success: still advisory, count advances.
+        let note = enforcer
+            .success_note("bash", &input, "42 passed")
+            .expect("third identical success should advise");
+        assert!(note.contains("succeeded 3 times"), "{note}");
+        // Changed output is a new observation, not a repeat.
+        assert!(enforcer.success_note("bash", &input, "43 passed").is_none());
+        // Changed inputs are a different call.
+        assert!(
+            enforcer
+                .success_note(
+                    "bash",
+                    &serde_json::json!({"command": "cargo build"}),
+                    "42 passed"
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn success_history_resets_each_turn_and_stays_bounded() {
+        let mut enforcer = BudgetEnforcer::new();
+        let input = serde_json::json!({"command": "verify"});
+        enforcer.success_note("bash", &input, "ok");
+        enforcer.begin_turn(None);
+        assert!(
+            enforcer.success_note("bash", &input, "ok").is_none(),
+            "a new turn starts with a clean verification slate"
+        );
+        for index in 0..100 {
+            enforcer.success_note("read", &serde_json::json!({"path": index}), "ok");
+        }
+        assert_eq!(enforcer.recent_successes.len(), 16);
     }
 
     #[test]
