@@ -585,9 +585,12 @@ mod tests {
         let message = no_progress.message("sess-9", None);
         assert!(
             message.contains("transport appears unavailable"),
-            "{message}"
+            "a no-progress stall must say the transport appears unavailable"
         );
-        assert!(message.contains("--resume sess-9"), "{message}");
+        assert!(
+            message.contains("--resume sess-9"),
+            "a no-progress stall must name the resume command"
+        );
         let late = StallReport {
             kind: StallKind::StalledAfterProgress,
             idle_for: Duration::from_secs(181),
@@ -597,7 +600,7 @@ mod tests {
         let message = late.message("sess-9", None);
         assert!(
             message.contains("after 3 turn(s), 4200 tokens"),
-            "{message}"
+            "a late stall must name the completed turns and token count"
         );
     }
 }
