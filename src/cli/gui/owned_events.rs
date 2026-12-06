@@ -261,8 +261,59 @@ pub(super) fn apply_owned_server_event(
             }
             None
         }
+        ServerEvent::SoftInterruptInjected { content, .. } => {
+            // A queued steering message reached the model. Retire it from
+            // the pending list (oldest match first — the server injects in
+            // queue order) and keep it with the turn so the next prompt
+            // rotation can fold it into the transcript in order.
+            if let Some(position) = guard
+                .queued_steers
+                .iter()
+                .position(|queued| queued == &content)
+            {
+                guard.queued_steers.remove(position);
+            }
+            guard.injected_steers.push(content);
+            guard.notify_live_change();
+            None
+        }
         other => Some(other),
     }
+}
+
+/// Send a steering message into the session's soft-interrupt queue and
+/// record it locally so the UI can show it as queued until the server
+/// reports the injection. Mirrors the CLI's interleave send: the message
+/// is delivered at the turn's next safe point, never by cancelling.
+pub(super) async fn queue_steer_for_turn(
+    client: &mut BridgeSocketClient,
+    state: &Arc<Mutex<OwnedChat>>,
+    content: String,
+    images: Vec<(String, String)>,
+) -> Result<Value, String> {
+    client
+        .soft_interrupt(content.clone(), images)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+    owned.queued_steers.push(content);
+    owned.notify_live_change();
+    Ok(json!({"ok": true, "queued": true, "queued_steers": owned.queued_steers.clone()}))
+}
+
+/// Drop every steering message still waiting in the server queue.
+pub(super) async fn clear_steers_for_turn(
+    client: &mut BridgeSocketClient,
+    state: &Arc<Mutex<OwnedChat>>,
+) -> Result<Value, String> {
+    client
+        .cancel_soft_interrupts()
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let mut owned = state.lock().unwrap_or_else(|error| error.into_inner());
+    owned.queued_steers.clear();
+    owned.notify_live_change();
+    Ok(json!({"ok": true, "queued_steers": owned.queued_steers.clone()}))
 }
 
 pub(super) fn rebuild_transcript_from_history(
@@ -335,6 +386,8 @@ pub(super) async fn handle_idle_control(
                             s.client_prompt_id = None;
                             s.reply.clear();
                             s.transcript.clear();
+                            s.queued_steers.clear();
+                            s.injected_steers.clear();
                             s.live_thinking = LiveThinking::default();
                             s.live_tools.clear();
                             s.side_pane_images.clear();
@@ -663,6 +716,21 @@ pub(super) async fn handle_idle_control(
             )
             .await;
         }
+        OwnedControl::QueueSteer {
+            content,
+            images,
+            reply,
+        } => {
+            // Between turns the server still accepts the queue — it holds
+            // the message for the next turn, exactly like the CLI's
+            // stranded-queue recovery.
+            let result = queue_steer_for_turn(client, state, content, images).await;
+            let _ = reply.send(result);
+        }
+        OwnedControl::ClearSteers { reply } => {
+            let result = clear_steers_for_turn(client, state).await;
+            let _ = reply.send(result);
+        }
     }
     Ok(())
 }
@@ -772,7 +840,7 @@ pub(super) async fn run_owned_chat(
                 state.generated_images.clear();
             }
             state.error = None;
-            state.turn_started_at = Some(Instant::now());
+            state.mark_turn_started();
             state.api_call_started_at = Some(Instant::now());
         }
         {
@@ -830,6 +898,17 @@ pub(super) async fn run_owned_chat(
                 }
                 Some(control) = controls.recv() => {
                     match control {
+                        OwnedControl::QueueSteer { content, images, reply } => {
+                            // Steering is the one control that exists *for*
+                            // the busy state: queue it into the running turn
+                            // instead of rejecting it like the others.
+                            let result = queue_steer_for_turn(&mut client, &state, content, images).await;
+                            let _ = reply.send(result);
+                        }
+                        OwnedControl::ClearSteers { reply } => {
+                            let result = clear_steers_for_turn(&mut client, &state).await;
+                            let _ = reply.send(result);
+                        }
                         OwnedControl::Ready(r)
                         | OwnedControl::Clear(r)
                         | OwnedControl::Compact(r)

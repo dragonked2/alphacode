@@ -14,6 +14,7 @@ import { useTranslation } from './i18n/useTranslation';
 import { WifiOff } from 'lucide-react';
 import { bridge } from './services/bridge';
 import { handleDesktopClose } from './utils/windowLifecycle';
+import { shouldAutoOpenWorkflow } from './utils/workflowState';
 import type {
   ChatMessage,
   PromptImage,
@@ -263,6 +264,8 @@ export default function App() {
   const guiStateHydratedRef = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowState>({ todos: [], agents: [], plan: '', swarmMessages: [] });
   const [isStreaming, setIsStreaming] = useState(false);
+  const wasStreamingRef = useRef(false);
+  const workflowClosedForTurnRef = useRef<number | null>(null);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(bridge.getModelInfo());
 
   const [capabilities, setCapabilities] = useState<CapabilitiesInfo>({
@@ -810,6 +813,36 @@ export default function App() {
   useEffect(() => {
     bridge.setWorkflowRequested(workflowOpen || activeTab === 'swarm');
   }, [workflowOpen, activeTab]);
+
+  // W-1: open the workflow panel when a turn starts. This is deliberately
+  // edge-triggered, not level-triggered: later activity in the same turn
+  // never re-opens it after the user closes it. The manual-close record is
+  // keyed by the turn's real start timestamp, so the next turn can open it
+  // again without confusing the two.
+  useEffect(() => {
+    const turnStartedAt = bridge.getTurnTiming().startedAt;
+    if (
+      shouldAutoOpenWorkflow({
+        wasStreaming: wasStreamingRef.current,
+        isStreaming,
+        closedForTurnStart: workflowClosedForTurnRef.current,
+        turnStartedAt,
+      })
+    ) {
+      setWorkflowOpen(true);
+    }
+    if (!isStreaming && wasStreamingRef.current) {
+      workflowClosedForTurnRef.current = null;
+    }
+    wasStreamingRef.current = isStreaming;
+  }, [isStreaming, setWorkflowOpen]);
+
+  const closeWorkflowPanel = useCallback(() => {
+    if (isStreaming) {
+      workflowClosedForTurnRef.current = bridge.getTurnTiming().startedAt;
+    }
+    setWorkflowOpen(false);
+  }, [isStreaming, setWorkflowOpen]);
 
   const allowWorkspaceChange = useCallback(() => !fileDirty.current || window.confirm(
     isAr ? 'هل تريد تجاهل تعديلات الملف غير المحفوظة؟' : 'Discard your unsaved file edits?',
@@ -1393,8 +1426,8 @@ export default function App() {
 
         {workflowOpen && (
           <>
-            <button type="button" className="ac-workflow-backdrop" aria-label={isAr ? 'إغلاق سير العمل' : 'Close workflow'} onClick={() => setWorkflowOpen(false)} />
-            <WorkflowPanel workflow={workflow} onClose={() => setWorkflowOpen(false)} />
+            <button type="button" className="ac-workflow-backdrop" aria-label={isAr ? 'إغلاق سير العمل' : 'Close workflow'} onClick={closeWorkflowPanel} />
+            <WorkflowPanel workflow={workflow} onClose={closeWorkflowPanel} />
           </>
         )}
       </div>

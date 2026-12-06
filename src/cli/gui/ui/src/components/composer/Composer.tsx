@@ -29,11 +29,17 @@ import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge'
 import { loadDrafts, saveDrafts, sessionDraftStorage, setDraft } from '../../utils/draftStore';
 import { insertFileMention } from '../../utils/composerText';
 import { buildModelChoices } from '../../utils/modelChoices';
+import {
+  PROMPT_BYTE_LIMIT,
+  composerPrimaryAction,
+  composedPromptBytes,
+  shouldFoldPaste,
+  utf8ByteLength,
+} from '../../utils/composerState';
+import { elapsedLabel, turnPhase, type TurnTiming } from '../../utils/turnTiming';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
-
-const PROMPT_BYTE_LIMIT = 64 * 1024;
 const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
 const ATTACHMENT_LIMIT = 6;
 const TEXT_EXTENSIONS = [
@@ -187,13 +193,34 @@ export function Composer({
   }, [draftKey]);
 
   const hasDraft = Boolean(text.trim() || attachments.length);
-  const attachmentText = useMemo(() => attachments.flatMap(file => {
-    const name = JSON.stringify(file.name);
-    if ('text' in file) return [`Attachment ${name}\n${file.text}`];
-    return file.restored ? [] : [`Image attachment ${name}`];
-  }).join('\n\n'), [attachments]);
-  const prompt = [text.trim(), attachmentText].filter(Boolean).join('\n\n');
-  const isTooLarge = new TextEncoder().encode(prompt).length > PROMPT_BYTE_LIMIT;
+  // The composed prompt is materialized only at send time. Joining a
+  // multi-megabyte attachment back into a string on every render — and
+  // re-encoding the whole thing just to measure it — made the composer
+  // lag on large pastes; the size gate below measures the parts instead.
+  const buildPrompt = useCallback(() => {
+    const attachmentText = attachments.flatMap(file => {
+      const name = JSON.stringify(file.name);
+      if ('text' in file) return [`Attachment ${name}\n${file.text}`];
+      return file.restored ? [] : [`Image attachment ${name}`];
+    }).join('\n\n');
+    return [text.trim(), attachmentText].filter(Boolean).join('\n\n');
+  }, [text, attachments]);
+  const isTooLarge = useMemo(
+    () =>
+      composedPromptBytes(
+        text,
+        attachments.map(file =>
+          'text' in file
+            ? { name: file.name, bytes: file.bytes, kind: 'text' as const }
+            : {
+                name: file.name,
+                bytes: file.bytes,
+                kind: file.restored ? ('restored-image' as const) : ('image' as const),
+              },
+        ),
+      ) > PROMPT_BYTE_LIMIT,
+    [text, attachments],
+  );
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
   const canSend = hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
@@ -479,12 +506,62 @@ ${detail.prompt}` : detail.prompt;
     }
 
     const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
-    if (!onSend(prompt, '', '', images.length ? images : undefined)) return;
+    if (!onSend(buildPrompt(), '', '', images.length ? images : undefined)) return;
     setAttachments(() => []);
     setText('');
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, prompt, setText, setAttachments]);
+  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, buildPrompt, setText, setAttachments]);
+
+  // Steering: while a turn runs, Send becomes Queue — the message goes to
+  // the server's soft-interrupt queue and the model receives it at the
+  // turn's next safe point, exactly like a mid-turn send in the CLI.
+  const [queuePending, setQueuePending] = useState(false);
+  const handleQueueSteer = useCallback(() => {
+    if (!canSend || !isStreaming || queuePending) return;
+    const content = buildPrompt();
+    if (!content) return;
+    const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
+    setQueuePending(true);
+    bridge
+      .queueSteer(content, images.length ? images : undefined)
+      .then(() => {
+        setAttachments(() => []);
+        setText('');
+        setSlashMenuOpen(false);
+        setFileMenuOpen(false);
+      })
+      .catch(error =>
+        setComposerError(error instanceof Error ? error.message : String(error)),
+      )
+      .finally(() => setQueuePending(false));
+  }, [canSend, isStreaming, queuePending, buildPrompt, attachments, setAttachments, setText]);
+
+  const [queuedSteers, setQueuedSteers] = useState<string[]>(() => bridge.getQueuedSteers());
+  useEffect(() => bridge.onQueuedSteers(setQueuedSteers), []);
+
+  // W-4: per-turn elapsed readout. The bridge supplies the owned turn's
+  // real start timestamp and, at the terminal event, its exact duration
+  // and outcome; this component only ticks the display while working.
+  const [turnTiming, setTurnTiming] = useState<TurnTiming>(() => bridge.getTurnTiming());
+  useEffect(() => bridge.onTurnTiming(setTurnTiming), []);
+  const [timerNow, setTimerNow] = useState(() => Date.now());
+  const fallbackTurnStart = useRef<number | null>(null);
+  const phase = turnPhase(isStreaming, turnTiming);
+  useEffect(() => {
+    if (isStreaming && turnTiming.startedAt === null && fallbackTurnStart.current === null) {
+      fallbackTurnStart.current = Date.now();
+    }
+    if (!isStreaming) fallbackTurnStart.current = null;
+    if (phase !== 'working') return;
+    setTimerNow(Date.now());
+    const interval = window.setInterval(() => setTimerNow(Date.now()), 500);
+    return () => window.clearInterval(interval);
+  }, [isStreaming, phase, turnTiming.startedAt]);
+  const timerElapsedMs = phase === 'working'
+    ? Math.max(0, timerNow - (turnTiming.startedAt ?? fallbackTurnStart.current ?? timerNow))
+    : turnTiming.durationMs ?? 0;
+  const timerLabel = elapsedLabel(phase, timerElapsedMs, isAr);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -549,10 +626,12 @@ ${detail.prompt}` : detail.prompt;
         return;
       }
 
-      // 4. Submit on Enter (without Shift)
+      // 4. Submit on Enter (without Shift). While a turn is running the
+      // same key queues a steering message into the turn instead.
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        handleSend();
+        if (isStreaming) handleQueueSteer();
+        else handleSend();
       }
     },
     [
@@ -565,6 +644,8 @@ ${detail.prompt}` : detail.prompt;
       promptHistory,
       historyIndex,
       handleSend,
+      handleQueueSteer,
+      isStreaming,
       setText,
     ]
   );
@@ -607,6 +688,25 @@ ${detail.prompt}` : detail.prompt;
         <div className="ac-inline-error mb-2">
           <span role="alert">{composerError}</span>
           <button type="button" onClick={() => setComposerError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
+        </div>
+      )}
+      {timerLabel && (
+        <div
+          role="timer"
+          aria-live="off"
+          className="mb-2 text-xs font-medium tabular-nums"
+          style={{
+            color:
+              phase === 'failed'
+                ? 'var(--ac-danger)'
+                : phase === 'cancelled'
+                  ? 'var(--ac-warning)'
+                  : phase === 'finished'
+                    ? 'var(--ac-success)'
+                    : 'var(--ac-gold)',
+          }}
+        >
+          {timerLabel}
         </div>
       )}
       {/* Floating Slash Commands Suggestion Menu */}
@@ -812,12 +912,7 @@ ${detail.prompt}` : detail.prompt;
                 id="composer-model-picker"
                 role="dialog"
                 aria-label={isAr ? 'اختيار النموذج' : 'Choose a model'}
-                className="absolute bottom-full mb-1.5 start-0 w-[min(19rem,calc(100vw-3rem))] rounded-xl shadow-2xl z-50 overflow-hidden slide-down"
-                style={{
-                  background: 'var(--ac-bg-elevated)',
-                  border: '1px solid var(--ac-border-glow)',
-                  boxShadow: '0 16px 40px var(--ac-shadow)',
-                }}
+                className="ac-menu-panel absolute bottom-full mb-1.5 start-0 w-[min(19rem,calc(100vw-3rem))] z-50 overflow-hidden slide-down"
               >
                 <div
                   className="flex items-center gap-2 px-2.5 py-2"
@@ -953,7 +1048,7 @@ ${detail.prompt}` : detail.prompt;
           )}
           {isTooLarge && (
             <span id="prompt-limit" role="status" className="text-xs" style={{ color: 'var(--ac-danger)' }}>
-              {isAr ? 'تتجاوز الرسالة والمرفقات النصية ٦٤ كيبيبايت. اختصر الرسالة أو أزل ملفًا.' : 'The message and text attachments exceed 64 KiB. Shorten the message or remove a file.'}
+              {isAr ? 'تتجاوز الرسالة والمرفقات النصية ٣ ميبيبايت. اختصر الرسالة أو أزل ملفًا.' : 'The message and text attachments exceed 3 MiB. Shorten the message or remove a file.'}
             </span>
           )}
           {hasUnsupportedImages && (
@@ -962,6 +1057,42 @@ ${detail.prompt}` : detail.prompt;
             </span>
           )}
         </div>
+
+        {queuedSteers.length > 0 && (
+          <div
+            aria-label={isAr ? 'رسائل توجيه في الانتظار' : 'Queued steering messages'}
+            className="flex flex-wrap items-center gap-2 px-3.5 pb-2"
+          >
+            <span
+              className="text-[11px] font-semibold uppercase tracking-wide"
+              style={{ color: 'var(--ac-gold)' }}
+            >
+              {isAr ? 'في الانتظار' : 'Queued'}
+            </span>
+            {queuedSteers.map((steer, index) => (
+              <span
+                key={`${index}-${steer.slice(0, 24)}`}
+                title={steer}
+                className="max-w-56 truncate rounded-lg border border-[var(--ac-border)] bg-[var(--ac-control)] px-2 py-1 text-xs text-[var(--ac-text)]"
+              >
+                {steer}
+              </span>
+            ))}
+            <button
+              type="button"
+              onClick={() =>
+                void bridge
+                  .clearSteers()
+                  .catch(error =>
+                    setComposerError(error instanceof Error ? error.message : String(error)),
+                  )
+              }
+              className="rounded-md px-1.5 py-1 text-[11px] font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
+            >
+              {isAr ? 'مسح الكل' : 'Clear all'}
+            </button>
+          </div>
+        )}
 
         {attachments.length > 0 && (
           <ul aria-label={isAr ? 'المرفقات' : 'Attachments'} className="flex flex-wrap gap-2 px-3.5 pb-2">
@@ -1013,6 +1144,35 @@ ${detail.prompt}` : detail.prompt;
             onChange={e => {
               setHistoryIndex(null);
               setText(e.target.value);
+            }}
+            onPaste={event => {
+              const pasted = event.clipboardData.getData('text');
+              if (!shouldFoldPaste(pasted)) return;
+              // Fold large pastes into a pasted-content attachment at paste
+              // time — before the text ever lands in the draft — so the
+              // composer never renders, encodes, or persists it inline
+              // (that was the whole-GUI lag, and it made the paste feel
+              // impossible to delete). The chip is removable like any
+              // attachment; its text is expanded into the prompt at send.
+              event.preventDefault();
+              if (attachments.length >= ATTACHMENT_LIMIT) {
+                setComposerError(isAr
+                  ? 'وصلت إلى الحد الأقصى للمرفقات. أزل مرفقًا للصق المزيد من المحتوى.'
+                  : 'The composer already has the maximum number of attachments. Remove one to paste more content.');
+                return;
+              }
+              const pastedCount = attachments.filter(
+                file => 'text' in file && file.name.startsWith('Pasted content'),
+              ).length;
+              setAttachments(previous => [
+                ...previous,
+                {
+                  id: crypto.randomUUID(),
+                  name: pastedCount ? `Pasted content ${pastedCount + 1}` : 'Pasted content',
+                  bytes: utf8ByteLength(pasted),
+                  text: pasted,
+                },
+              ]);
             }}
             onKeyDown={handleKeyDown}
             dir={textDir}
@@ -1078,13 +1238,17 @@ ${detail.prompt}` : detail.prompt;
               ? (isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…')
               : connection !== 'connected'
               ? (isAr ? 'يمكنك متابعة كتابة المسودة أثناء إعادة الاتصال.' : 'You can keep writing while the engine reconnects.')
+              : isStreaming
+              ? hasDraft
+                ? (isAr ? 'Enter يوجّه رسالة إلى الدور الجاري' : 'Enter queues a steering message for the running turn')
+                : (isAr ? 'الوكيل يعمل — اكتب لتوجيهه' : 'Agent is working — type to steer it')
               : activeWorkspacePath
               ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for newline')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
 
           <div className="flex items-center ms-auto">
-            {isStreaming ? (
+            {composerPrimaryAction(isStreaming, hasDraft) === 'stop' ? (
               <button
                 onClick={onStop}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110"
@@ -1097,6 +1261,36 @@ ${detail.prompt}` : detail.prompt;
                 <Square size={12} fill="currentColor" />
                 <span>{t('stop')}</span>
               </button>
+            ) : composerPrimaryAction(isStreaming, hasDraft) === 'queue' ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onStop}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all active:scale-95 cursor-pointer hover:brightness-110"
+                  style={{
+                    background: 'var(--ac-bg-elevated)',
+                    color: 'var(--ac-danger)',
+                    border: '1px solid var(--ac-border)',
+                  }}
+                >
+                  <Square size={12} fill="currentColor" />
+                  <span>{t('stop')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleQueueSteer}
+                  disabled={!canSend || queuePending}
+                  className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
+                  style={{
+                    background: 'var(--ac-gold)',
+                    color: 'var(--ac-gold-text)',
+                    boxShadow: '0 4px 16px rgba(245, 196, 81, 0.28)',
+                  }}
+                >
+                  <Send size={12} />
+                  <span>{isAr ? 'توجيه' : 'Queue'}</span>
+                </button>
+              </div>
             ) : (
               <button
                 onClick={handleSend}

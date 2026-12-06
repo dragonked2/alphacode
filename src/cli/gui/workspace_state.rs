@@ -587,7 +587,16 @@ impl Bridge {
             (owned.session_id.clone(), owned.busy)
         };
         let targets_owned = id == OWN_CHAT || owned_id.as_deref() == Some(id);
-        if targets_owned {
+        // A parked chat is this window's own background connection, not
+        // another window's: it gets the owned chat's delete rules, not the
+        // "close it in its other window" refusal.
+        let targets_parked = !targets_owned && self.parked_chat_busy(id).is_some();
+        if targets_owned || targets_parked {
+            let busy = if targets_owned {
+                busy
+            } else {
+                self.parked_chat_busy(id).unwrap_or(false)
+            };
             anyhow::ensure!(!busy, "Stop the current turn before deleting this chat");
         } else {
             anyhow::ensure!(
@@ -612,6 +621,18 @@ impl Bridge {
                 .is_some_and(|sender| !sender.is_closed());
         if rotated {
             self.send_owned_control(OwnedControl::Clear).await?;
+        } else if targets_parked {
+            // Rotate the parked chat's session through its own worker, like
+            // the owned chat above, then release the worker before deleting
+            // the stored files.
+            if let Some(parked) = self.take_parked_chat(id) {
+                if let Some(control_tx) = parked.control_tx.as_ref().filter(|tx| !tx.is_closed()) {
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    if control_tx.send(OwnedControl::Clear(reply_tx)).await.is_ok() {
+                        let _ = tokio::time::timeout(Duration::from_secs(20), reply_rx).await;
+                    }
+                }
+            }
         } else if targets_owned && let Some(owned_id) = owned_id.as_deref() {
             anyhow::ensure!(
                 !crate::session::user_session_presence()

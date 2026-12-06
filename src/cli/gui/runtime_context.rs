@@ -11,6 +11,10 @@ impl Bridge {
             self.model_options.clear();
             self.effort.clear();
             self.runtime_available = false;
+            // The catalog for the new selection is unknown until a probe
+            // answers for it; the last good catalog is kept so a failed
+            // probe can restore it instead of crying "unavailable".
+            self.runtime_catalog_known = false;
             self.runtime_for = Some(selected.to_string());
             self.last_runtime_probe = None;
         }
@@ -139,6 +143,17 @@ impl Bridge {
                         .map(|id| json!({"id": id, "provider": self.provider}))
                         .collect()
                 });
+            self.runtime_catalog_known = true;
+            self.last_good_catalog = Some(GoodCatalog {
+                auth_epoch,
+                model: self.model.clone(),
+                provider: self.provider.clone(),
+                effort: self.effort.clone(),
+                models: self.models.clone(),
+                model_options: self.model_options.clone(),
+            });
+        } else {
+            self.restore_last_good_catalog(auth_epoch);
         }
         // The list and the *selected* model must use the same mapping. Mapping
         // only the list left the selected row showing the raw internal id the
@@ -155,6 +170,37 @@ impl Bridge {
                 .iter()
                 .any(|choice| choice["id"].as_str() == Some(model.as_str()))
         });
+    }
+
+    /// Restore the last successfully probed catalog after a failed probe.
+    /// A probe that errors or times out — classically because the daemon is
+    /// busy running a turn, which is itself proof the model service works —
+    /// must never downgrade a known-good catalog into "unavailable". The
+    /// snapshot is only honoured for the auth epoch it was probed under.
+    fn restore_last_good_catalog(&mut self, auth_epoch: u64) {
+        let Some(good) = self.last_good_catalog.clone() else {
+            return;
+        };
+        if good.auth_epoch != auth_epoch {
+            return;
+        }
+        self.model = good.model;
+        self.provider = good.provider;
+        self.effort = good.effort;
+        self.models = good.models;
+        self.model_options = good.model_options;
+        self.runtime_available = true;
+        self.runtime_catalog_known = true;
+    }
+
+    /// The `model_catalog_available` value for status broadcasts: `Null`
+    /// while no probe has answered for the current selection (the UI reads
+    /// that as "still loading"), the probed boolean once one has.
+    pub(super) fn model_catalog_available_value(&self) -> Value {
+        if !self.runtime_catalog_known {
+            return Value::Null;
+        }
+        json!(self.runtime_available)
     }
 }
 
