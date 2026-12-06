@@ -1350,3 +1350,9 @@ kbd {
 .ac-check-icon--warn { background: var(--ac-warning); }
 .ac-check-icon--info { background: var(--ac-info); }
 .ac-tag { display: inline-flex; align-items: center; block-size: 1.125rem; padding-inline: .375rem; border-radius: .25rem; font-size: .6875rem; font-weight: 500; color: var(--ac-text-muted); background: color-mix(in srgb, var(--ac-text) 9%, transparent); }
+
+/* Provider logos: drawn as a mask so they take the text colour in both themes. */
+.ac-picon-tile { display: grid; place-items: center; flex: none; inline-size: 2rem; block-size: 2rem; border-radius: .5rem; color: var(--ac-text-muted); background: color-mix(in srgb, var(--ac-text) 8%, transparent); }
+.ac-picon-tile[data-active] { color: var(--ac-gold-text); background: var(--ac-gold); }
+.ac-picon { display: block; inline-size: 1.125rem; block-size: 1.125rem; background-color: currentColor; -webkit-mask: var(--ac-picon) center / contain no-repeat; mask: var(--ac-picon) center / contain no-repeat; }
+.ac-picon-letter { font-size: .8125rem; font-weight: 600; }
