@@ -54,10 +54,16 @@ struct SelfDevInput {
     #[serde(default)]
     command: Option<String>,
     /// Whether to notify the requesting agent when the queued background build completes.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     notify: Option<bool>,
     /// Whether to wake the requesting agent when the queued background build completes.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     wake: Option<bool>,
     /// Build request id for actions like cancel-build.
     #[serde(default)]

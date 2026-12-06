@@ -77,13 +77,22 @@ struct MemoryInput {
     #[serde(default)]
     to_id: Option<String>,
     /// For link action: relationship weight (0.0-1.0)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f32_from_string_or_number"
+    )]
     weight: Option<f32>,
     /// For related action: traversal depth (default: 2)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     depth: Option<usize>,
     /// For recall action: max results (default: 10)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     limit: Option<usize>,
     /// For recall action: retrieval mode
     #[serde(default)]

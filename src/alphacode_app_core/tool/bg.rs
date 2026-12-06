@@ -59,46 +59,82 @@ struct BgInput {
     #[serde(default)]
     task_ids: Option<Vec<String>>,
     /// Use the latest matching task when task_id is omitted
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     latest: Option<bool>,
     /// Restrict implicit selection/listing to this session. Defaults to false for list and true for implicit selection.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     session_only: Option<bool>,
     /// Status filter, either a string or array of strings: running/completed/failed/superseded/terminal/all
     #[serde(default)]
     status_filter: Option<Value>,
     /// Max age in hours for cleanup (default: 24)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     max_age_hours: Option<u64>,
     /// Dry-run cleanup without deleting files
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     dry_run: Option<bool>,
     /// Whether to notify on completion when using watch/delivery (default: true)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     notify: Option<bool>,
     /// Whether to wake on completion when using watch/delivery (default: true)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     wake: Option<bool>,
     /// Max seconds to block when using wait (default: 60, capped at 3600)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     max_wait_seconds: Option<u64>,
     /// Whether wait should return on progress/checkpoint events (default: true)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     return_on_progress: Option<bool>,
     /// Multi-task wait mode: any, all, first_failure
     #[serde(default)]
     wait_mode: Option<String>,
     /// Tail only the last N lines for output/tail and wait previews
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     tail_lines: Option<usize>,
     /// Alias for tail_lines
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     lines: Option<usize>,
     /// Include an output preview when wait returns; failed tasks preview by default
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     include_output_preview: Option<bool>,
     /// Optional grace period for detached cancellation before SIGKILL
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     graceful_timeout_ms: Option<u64>,
 }
 

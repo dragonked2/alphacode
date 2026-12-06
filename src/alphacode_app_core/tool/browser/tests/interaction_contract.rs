@@ -388,6 +388,55 @@ fn invalid_input_names_the_field_and_echoes_received() {
     assert!(message.contains("120"), "{message}");
 }
 
+/// Regression: a provider emitted `{"new_tab": "True"}` (string, capital T)
+/// for a boolean flag and serde rejected the whole call with
+/// `invalid type: string "True", expected a boolean`. Boolean flags accept
+/// the string forms the shared coercion helpers define; genuinely invalid
+/// strings still fail with the teaching error.
+#[test]
+fn string_booleans_are_coerced_for_browser_flags() {
+    let input =
+        browser_input(json!({"action": "open", "url": "https://example.test", "new_tab": "True"}));
+    assert_eq!(input.new_tab, Some(true));
+    let input = browser_input(json!({"action": "snapshot", "all_frames": "false"}));
+    assert_eq!(input.all_frames, Some(false));
+    let input = browser_input(json!({"action": "click", "selector": "button", "submit": "1"}));
+    assert_eq!(input.submit, Some(true));
+    let input = browser_input(json!({"action": "interactables", "includeHidden": "True"}));
+    assert_eq!(input.include_hidden, Some(true));
+    let input = browser_input(json!({"action": "eval", "script": "return 1", "page_world": "yes"}));
+    assert_eq!(input.page_world, Some(true));
+    // Native booleans are unchanged.
+    let input =
+        browser_input(json!({"action": "open", "url": "https://example.test", "new_tab": false}));
+    assert_eq!(input.new_tab, Some(false));
+}
+
+#[test]
+fn string_booleans_are_coerced_for_cookies_and_form_fields() {
+    let input = browser_input(json!({
+        "action": "set_cookies",
+        "cookies": [{"name": "sid", "value": "v", "secure": "True", "http_only": "false"}]
+    }));
+    let cookies = input.cookies.expect("cookies parsed");
+    assert_eq!(cookies[0].secure, Some(true));
+    assert_eq!(cookies[0].http_only, Some(false));
+    let input = browser_input(json!({
+        "action": "fill_form",
+        "fields": [{"selector": "#agree", "checked": "True"}]
+    }));
+    let fields = input.fields.expect("fields parsed");
+    assert_eq!(fields[0].checked, Some(true));
+}
+
+#[test]
+fn invalid_boolean_string_still_names_the_input_error() {
+    let bad = json!({"action": "click", "selector": "button", "wait": "banana"});
+    let error = serde_json::from_value::<BrowserInput>(bad.clone()).expect_err("banana bool");
+    let message = invalid_input_error(&bad, &error).to_string();
+    assert!(message.contains("Invalid browser tool input"), "{message}");
+}
+
 #[test]
 fn empty_html_shell_suggests_snapshot() {
     let shell = format_content_result(&json!({"html": "<html lang=\"en_us\"></html>"}));

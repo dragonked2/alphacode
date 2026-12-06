@@ -67,28 +67,55 @@ struct ComputerInput {
     #[serde(default)]
     category: Option<String>,
     // coordinates
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f64_from_string_or_number"
+    )]
     x: Option<f64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f64_from_string_or_number"
+    )]
     y: Option<f64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f64_from_string_or_number"
+    )]
     to_x: Option<f64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f64_from_string_or_number"
+    )]
     to_y: Option<f64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f64_from_string_or_number"
+    )]
     w: Option<f64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f64_from_string_or_number"
+    )]
     h: Option<f64>,
     // text / keys
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
     keys: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_i32_from_string_or_number"
+    )]
     dx: Option<i32>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_i32_from_string_or_number"
+    )]
     dy: Option<i32>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     depth: Option<u32>,
     // AX / scoping
     #[serde(default)]
@@ -106,21 +133,33 @@ struct ComputerInput {
     #[serde(default)]
     menu_path: Option<Vec<String>>,
     // windows
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_i64_from_string_or_number"
+    )]
     window_id: Option<i64>,
     // scripting / wait / system
     #[serde(default)]
     script: Option<String>,
     #[serde(default)]
     contains: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout_ms: Option<u64>,
     #[serde(default)]
     region: Option<[f64; 4]>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_f64_from_string_or_number"
+    )]
     level: Option<f64>,
     /// For mutating actions: resolve and report the target without acting.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     dry_run: Option<bool>,
 }
 

@@ -15,13 +15,22 @@ struct KxssInput {
     #[serde(default)]
     pattern: Option<String>,
     /// Case insensitive
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     case_insensitive: bool,
     /// Invert match
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     invert: bool,
     /// Max matches
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     max_matches: Option<usize>,
     /// Output file
     #[serde(default)]

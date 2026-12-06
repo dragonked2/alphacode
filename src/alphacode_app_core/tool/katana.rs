@@ -13,15 +13,30 @@ pub struct KatanaTool;
 #[derive(Deserialize, Debug)]
 struct KatanaInput {
     url: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     depth: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     threads: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     json_output: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     no_color: bool,
     #[serde(default)]
     f: Option<String>,
@@ -31,15 +46,24 @@ struct KatanaInput {
     /// silently overwrote the requested depth.
     #[serde(default)]
     domain_scope: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     robots: bool,
     /// Extra request headers as `Name: value` (katana `-H`). Was a bare bool,
     /// which could never produce a valid `-H` value.
     #[serde(default)]
     headers: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     include_body: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     include_params: bool,
 }
 

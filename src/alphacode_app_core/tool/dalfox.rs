@@ -15,7 +15,10 @@ struct DalfoxInput {
     #[serde(default)]
     param: Option<String>,
     /// Test all parameters
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     all_params: bool,
     /// Blind XSS
     #[serde(default)]
@@ -39,40 +42,70 @@ struct DalfoxInput {
     #[serde(default)]
     method: Option<String>,
     /// Timeout
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
     /// Delay
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     delay: Option<u64>,
     /// Retries
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     retries: Option<u64>,
     /// Concurrency
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     concurrency: Option<usize>,
     /// Output format
     #[serde(default)]
     output_format: Option<String>,
     /// Silent
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     silent: bool,
     /// JSON output
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     json: bool,
     /// Only discovery
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     only_discovery: bool,
     /// Mining
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     mining: bool,
     /// Mining dom
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     mining_dom: bool,
     /// Blind xss callback
     #[serde(default)]
     blind_xss_callback: Option<String>,
     /// Follow redirects
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     follow_redirects: bool,
     /// Proxy
     #[serde(default)]
@@ -90,7 +123,10 @@ struct DalfoxInput {
     #[serde(default)]
     wordlist: Option<String>,
     /// Fuzzing
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     fuzzing: bool,
     /// Parameter file
     #[serde(default)]
@@ -159,7 +195,10 @@ struct DalfoxInput {
     #[serde(default)]
     found_action_wordlist: Option<String>,
     /// Found action fuzzing
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     found_action_fuzzing: bool,
     /// Found action param file
     #[serde(default)]

@@ -20,11 +20,17 @@ struct Observation {
 #[derive(Deserialize)]
 struct Input {
     action: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::usize_from_string_or_number"
+    )]
     offset: usize,
     #[serde(default)]
     observations: Vec<Observation>,
-    #[serde(default = "default_limit")]
+    #[serde(
+        default = "default_limit",
+        deserialize_with = "super::serde_coerce::usize_from_string_or_number"
+    )]
     limit: usize,
 }
 
