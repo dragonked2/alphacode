@@ -168,3 +168,24 @@ Duplicate low-value entity (e.g. profile)      -> Low
 Use `severity-engine`. Report **base severity for what you proved**, and note
 the theoretical ceiling as an analyst note — the same base-vs-chain separation
 described in `chain-reasoning`.
+
+## ATTEMPT GUARANTEE — THE SINGLE-USE COUPON RACE
+
+When a hunt identifies a single-use instrument (coupon, voucher,
+gift card, invite, reset token, one-time discount), the parallel
+redemption attempt is a named, scheduled test — not an idea for
+later:
+
+```
+[ ] Obtain ONE instrument legitimately (your own account's coupon)
+[ ] Fire N parallel redemptions of that same instrument (N = 10–20,
+    single burst, the `http` tool or httpflow concurrent calls)
+[ ] Read back the resulting state from the application: discounts
+    applied / balance credited / orders created — the §9 proof is
+    the persisted double-effect, counted exactly
+[ ] Sequential double-redeem attempted too (the non-race twin: some
+    systems consume on read, some on use, some never)
+```
+A single-use surface with no race row in the ledger is UNTESTED for
+this class. Bound the blast radius: your own instrument, your own
+orders, stop at the first proof.

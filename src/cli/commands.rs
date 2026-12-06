@@ -1180,6 +1180,8 @@ mod server_commands;
 pub use server_commands::run_server_reload_command;
 pub use server_commands::run_server_stop_command;
 
+pub(crate) mod route_guard;
+
 mod single_message;
 pub use single_message::run_single_message_command;
 

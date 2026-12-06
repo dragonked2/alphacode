@@ -209,38 +209,6 @@ async fn doctor(tools: &[String], as_json: bool) {
     println!("{}", md.trim_end());
 }
 
-/// Whether an orchestrate run ended with **no executable coverage** of
-/// a single-URL target: the profile is one web service, nothing was
-/// found (no verified findings, not even unverified candidates), and
-/// at least one task failed because its tool was not found — i.e. the
-/// scanner chain never executed, so the zero is an environment fact,
-/// not a target fact.
-///
-/// The v1.1.37 benchmark run is the case this names: orchestrate
-/// exited 0 with an honest disposition but zero findings on a
-/// single-URL target, largely because the scanner binaries were
-/// absent from the machine. Without this verdict, that outcome reads
-/// as "target clean". With it, the operator gets the truth plus the
-/// playbook path (`alphacode run` with the bugbounty skill), which
-/// does not depend on the scanner toolchain.
-///
-/// Deliberately narrow: a domain target, a run that found anything,
-/// or a zero produced by tools that *did* execute (a genuinely quiet
-/// target) does not trigger it.
-fn no_executable_coverage(
-    profile: &crate::alphacode_app_core::bugbounty_orchestrator::TargetProfile,
-    summary: &crate::alphacode_app_core::bugbounty_orchestrator::OrchestratorSummary,
-    outcomes: &[crate::alphacode_app_core::bugbounty_executor::TaskOutcome],
-) -> bool {
-    use crate::alphacode_app_core::bugbounty_orchestrator::TargetShape;
-    profile.shape == TargetShape::Url
-        && summary.verified_findings_found == 0
-        && summary.vulnerabilities_found == 0
-        && outcomes
-            .iter()
-            .any(|outcome| outcome.error_category.as_deref() == Some("tool_not_found"))
-}
-
 async fn orchestrate(
     target: &str,
     output: &str,
@@ -301,6 +269,26 @@ async fn orchestrate(
                     missing.join(", "),
                     missing.join(" ")
                 );
+            }
+            // Plan-time tool-availability binding: steps initialize()
+            // already removed because their whole tool chain is
+            // missing. Printed from the preview's recorded skips (the
+            // profile skips were already printed above), so the plan
+            // the operator reads is the plan that will run.
+            let profile_skip_ids: std::collections::HashSet<String> =
+                crate::alphacode_app_core::bugbounty_orchestrator::plan_skips(
+                    &preview.target_profile,
+                )
+                .iter()
+                .map(|step| step.task_id.clone())
+                .collect();
+            for step in preview.skipped_plan_steps.read().await.iter() {
+                if !profile_skip_ids.contains(&step.task_id) {
+                    println!(
+                        "Skipped: {} ({}) — {}",
+                        step.task_id, step.tool, step.reason
+                    );
+                }
             }
         }
         // Hunt-start scope confirmation (P-7): the effective scope is
@@ -378,23 +366,29 @@ async fn orchestrate(
                     eprintln!("recovery: {hint}");
                 }
             }
+            // Partial emission: a failed or interrupted run must still
+            // say what it produced. The state snapshot in the output
+            // directory is resumable; name it, the progress so far, and
+            // the resume path instead of letting the run end on a bare
+            // error with its findings trapped in the state file.
+            let summary = orchestrator.get_summary().await;
+            eprintln!(
+                "STATUS: incomplete — partial results preserved in {}",
+                output_dir.display()
+            );
+            eprintln!("partial progress: {summary}");
+            eprintln!("re-run with --resume to continue from the preserved state");
             return Err(err);
         }
     };
 
     let summary = orchestrator.get_summary().await;
     let disposition = bugbounty_executor::workflow_disposition(&orchestrator).await;
-    let no_coverage = no_executable_coverage(&orchestrator.target_profile, &summary, &outcomes);
 
     if json {
         let payload = json!({
             "summary": summary,
             "workflow_disposition": disposition,
-            "coverage_verdict": if no_coverage {
-                json!("no_executable_coverage")
-            } else {
-                json!(null)
-            },
             "outcomes": outcomes
                 .iter()
                 .map(|o| json!({
@@ -422,22 +416,6 @@ async fn orchestrate(
     }
     println!("{}", summary);
     println!("Workflow disposition: {disposition}");
-    if no_coverage {
-        // A clean zero would be a lie about this run: the target was
-        // never hunted, because the scanner chain could not execute.
-        // Say so, and hand the operator the playbook path that does
-        // not depend on the scanner toolchain.
-        println!("\nCOVERAGE VERDICT: no executable coverage.");
-        println!(
-            "The scanner chain could not execute against this single-URL target \
-             (required tools were not found), and the run produced no findings \
-             or candidates. This is not a clean result — the target was not hunted."
-        );
-        println!("To hunt it with the agent playbook path instead, run:");
-        println!(
-            "  alphacode run \"Use the bugbounty skill to hunt {target} and report only verified findings\""
-        );
-    }
     let failed = outcomes.iter().filter(|o| !o.ok).count();
     let partial = outcomes.iter().filter(|o| o.ok && o.partial).count();
     if failed > 0 {
@@ -771,66 +749,4 @@ async fn install(tools: &[String], dry_run: bool, as_json: bool) -> anyhow::Resu
         anyhow::bail!("one or more tools failed to install");
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::no_executable_coverage;
-    use crate::alphacode_app_core::bugbounty_executor::TaskOutcome;
-    use crate::alphacode_app_core::bugbounty_orchestrator::{
-        BountyPhase, OrchestratorSummary, classify_target,
-    };
-
-    fn summary(verified: usize, candidates: usize) -> OrchestratorSummary {
-        OrchestratorSummary {
-            target: "http://127.0.0.1:3000".to_string(),
-            current_phase: BountyPhase::Complete,
-            total_tasks: 21,
-            completed_tasks: 20,
-            pending_tasks: 1,
-            subdomains_found: 0,
-            urls_found: 3,
-            vulnerabilities_found: candidates,
-            verified_findings_found: verified,
-            exchanges_observed: 0,
-            ports_found: 1,
-            services_found: 1,
-            partial_task_attempts: 0,
-            deferred_tool_calls: 0,
-        }
-    }
-
-    fn outcome(category: Option<&str>) -> TaskOutcome {
-        TaskOutcome {
-            task_id: "scan".to_string(),
-            ok: category.is_none(),
-            partial: false,
-            note: String::new(),
-            error_category: category.map(str::to_string),
-            summary: None,
-        }
-    }
-
-    #[test]
-    fn verdict_fires_for_the_benchmark_case() {
-        // Single-URL target, zero findings, scanner binary missing.
-        let profile = classify_target("http://127.0.0.1:3000");
-        let outcomes = vec![outcome(Some("tool_not_found")), outcome(None)];
-        assert!(no_executable_coverage(&profile, &summary(0, 0), &outcomes));
-    }
-
-    #[test]
-    fn verdict_stays_quiet_when_the_chain_executed_or_found_something() {
-        let profile = classify_target("http://127.0.0.1:3000");
-        // Tools ran and simply found nothing: a genuine quiet target.
-        let ran = vec![outcome(None), outcome(Some("tool_timeout"))];
-        assert!(!no_executable_coverage(&profile, &summary(0, 0), &ran));
-        // A candidate exists: the chain executed and produced a lead.
-        let missing = vec![outcome(Some("tool_not_found"))];
-        assert!(!no_executable_coverage(&profile, &summary(0, 1), &missing));
-        assert!(!no_executable_coverage(&profile, &summary(1, 0), &missing));
-        // Domain targets have recon value even when scanners are absent.
-        let domain = classify_target("example.com");
-        assert!(!no_executable_coverage(&domain, &summary(0, 0), &missing));
-    }
 }

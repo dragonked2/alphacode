@@ -181,6 +181,7 @@ pub fn tier_for(name: &str) -> ToolTier {
         "nmap",
         "naabu",
         "httpflow",
+        "http",
         "scrapling",
         "unfurl",
         "jwt",

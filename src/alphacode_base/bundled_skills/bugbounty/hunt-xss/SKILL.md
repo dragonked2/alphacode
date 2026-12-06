@@ -82,39 +82,6 @@ you planted, or a callback to your listener. Rules that follow:
   seal it and move to the next context instead of re-firing variants
   at a sink that has already answered.
 
-## THE EXECUTION VERIFICATION LADDER
-
-The gate above says what "confirmed" costs. This is how you pay it,
-rung by rung — a candidate climbs only by producing the next rung's
-evidence, and the rung it stopped at is what the report says:
-
-1. **Marker in place.** Your unique marker (`xssverify7f3` — unique
-   per sink, never `alert(1)` at this stage) lands in the page or
-   stored view, in a recorded context (body / attribute / JS string).
-   Reflection alone ends here: candidate.
-2. **Breakout shaped.** A payload built for that exact context
-   reaches the response unencoded — raw `<`, quotes and handler
-   intact, confirmed by diffing what you sent against what came
-   back. Still a candidate: unencoded is not executed.
-3. **Execution observed.** Render the page (or the victim view of
-   the stored content) in a real browser. Proof is one of: your DOM
-   marker node exists in the rendered DOM, a canary callback fires
-   at your listener carrying the per-sink token, or a dialog is
-   captured. Screenshot or DOM dump attached to the ledger entry.
-   **This rung is the confirmation.** Nothing below it is.
-4. **Victim context.** The same render under a *different* account
-   (or anonymous, if the surface allows) — this is what separates a
-   finding from self-XSS. For stored payloads, the second account's
-   ordinary view of the content is the test, not a crafted link.
-5. **Policy in force.** The execution from rung 3 happened with the
-   target's real CSP served — re-check the header on the proving
-   response. Execution with the policy stripped, absent, or on a
-   different host proves a different, lesser claim; say which.
-
-When no browser is available in the environment, the finding stops
-at rung 2 and the ledger entry names rung 3 as the owed step. Do
-not promote on confidence, payload reputation, or a scanner's say-so.
-
 ## CONTEXT INVENTORY — FIND THE SINK BEFORE THE PAYLOAD
 
 XSS hunting fails when you spray payloads before you know where input lands.
@@ -260,3 +227,23 @@ not just the injection.
 - [ ] Cookie flags checked; impact claimed = impact actually demonstrated
 - [ ] Self-XSS excluded explicitly (another account/role renders it)
 - [ ] Affected consumers listed (web, admin, mobile WebView, email, PDF)
+
+## ATTEMPT GUARANTEE — STORED XSS IS A TWO-STEP TEST
+
+The classic miss: the payload is reflected somewhere, the hunt moves
+on, and the stored sink is never exercised — or the payload is never
+submitted through the real create flow at all. A stored-XSS surface
+is recordable as tested only when BOTH steps are in the evidence:
+
+```
+[ ] SUBMIT: the payload is stored through the real user flow (post
+    the comment, save the profile, upload the file, set the name) —
+    with the account and object that will render it identified
+[ ] READ: the sink is then rendered or read in its consuming context
+    (the public page, the admin/moderation view, the email, the PDF)
+    and the execution — or the exact sanitised output — is captured
+```
+Reflection in the submission response is step zero, not the test.
+If the sink cannot be reached (no rendering role available), the
+surface is recorded as UNTESTED-sink, with the stored payload and
+the missing consumer named — never as "no XSS".

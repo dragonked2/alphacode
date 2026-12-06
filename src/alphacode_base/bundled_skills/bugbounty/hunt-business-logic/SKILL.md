@@ -311,3 +311,23 @@ and belong in one report as one root cause.
 - [ ] Preconditions stated (accounts, roles, payment state required)
 - [ ] Sibling transitions/endpoints on the same controller checked, one root cause per report
 - [ ] Testing stopped at first persisted proof; no real double-spend or drained inventory
+
+## ATTEMPT GUARANTEE — THE CLIENT-PRICE PROBE SET
+
+Wherever a cart, checkout, quote, or order endpoint exists, the
+client-controlled price probes in PAYMENT AND PRICE above are not a
+menu — the surface is recordable as tested only after:
+
+```
+[ ] price sent as 0, as a negative, and as a reduced value, each in
+    the field the real client uses (and in any parallel field the
+    API accepts: total, amount, unit_price, discount > price)
+[ ] quantity as 0 and negative, where the flow takes a quantity
+[ ] currency switched to a 0-decimal or devalued unit at the same
+    numeric price
+[ ] Each attempt's outcome read back from the application's own
+    record (order total, invoice, entitlement) — the §9 proof for
+    this class is the persisted state change, not the 200 response
+```
+No checkout surface in the plan ⇒ the probes were not "skipped",
+they were never scheduled: the coverage row says so explicitly.

@@ -121,6 +121,15 @@ curl -s -b "session=<LOWPRIV>" -H "X-Forwarded-For: 127.0.0.1" "https://target.c
 - Verb/path variants: GET blocked → try POST, trailing slash, `.json` suffix, `/api/v1` vs `/api/v2` (old version kept the weak check).
 - Detection signal: 200 with real data where the UI flow returns 401/403. Trap: SPA shells return 200 + HTML for EVERY route — check the API response body, not the shell status.
 
+**Attempt guarantee — the unlinked page.** Harvested routes only
+cover pages someone linked. Every hunt also probes the conventional
+unlinked set for the fingerprinted stack, unauthenticated and as the
+low-priv actor: `/admin`, `/internal`, `/manage`, `/staff`,
+`/console`, `/debug`, `/actuator`, `/metrics`, `/backup`, `/export`,
+plus the product's own documented admin paths. Each probed path is a
+ledger row with its status; a hunt that never requested an unlinked
+admin path records forced browsing as UNTESTED, not as clean.
+
 ## 7. PARAMETER TAMPERING — ROLE FLAGS THE SERVER TRUSTS
 
 ```http

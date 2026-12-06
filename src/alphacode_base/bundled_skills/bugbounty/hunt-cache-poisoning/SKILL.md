@@ -246,3 +246,29 @@ No headers? Assume a cache exists on any CDN-fronted host until timing +
 [ ] Benign payload only; no real user exposed; purge/TTL noted
 [ ] Fix stated: key the input, Vary correctly, or don't reflect it
 ```
+
+## ATTEMPT GUARANTEE — POISON, THEN PROVE THE CACHE SERVES IT
+
+Reflecting an unkeyed header is step one; the miss is stopping
+before the cache itself is proven to serve the poisoned entry to a
+clean request. The class is recordable as tested only after the
+full three-step attempt, per cacheable surface:
+
+```
+[ ] POISON: request a cache-busted URL (unique query value) with
+    the unkeyed input — X-Forwarded-Host, X-Forwarded-Scheme,
+    X-Original-URL and the stack's own unkeyed candidates — sent
+    with the raw `http` tool so the headers go verbatim; use a
+    benign marker value (your marker host/string), never a live
+    payload against a shared cache
+[ ] CONFIRM STORAGE: repeat the poisoned request until the cache
+    reports a hit (Age / X-Cache / CF-Cache-Status headers), or
+    record that the response never caches
+[ ] PROVE DELIVERY: re-request the SAME URL clean — no hostile
+    header, fresh connection — and show the marker served from the
+    cache entry. This clean re-request is the proof; without it the
+    result is "reflection observed", an observation, not poisoning
+```
+Safety bound: poison only URLs you cache-busted into existence,
+note the TTL, and request a purge where the program provides one.
+A surface where step 3 was never run is UNTESTED for this class.

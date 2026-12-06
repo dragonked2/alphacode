@@ -271,6 +271,24 @@ Escalation paths, in reliability order:
    allow_url_include is rare now, but the probe costs nothing.
 ```
 
+## ATTEMPT GUARANTEE — RFI IS ITS OWN PROBE, NOT A FOOTNOTE
+
+An include parameter tested with local paths only has NOT been
+tested for RFI. Whenever a parameter reaches an include/fetch of a
+file-like value, the ledger entry for this class requires:
+
+```
+[ ] One probe with a URL under your control (http:// and, where the
+    stack allows, https://, //, and a redirect from your server)
+[ ] The callback log checked: a fetch alone is SSRF-shaped; RFI is
+    proven when the remote content is EXECUTED — serve content whose
+    only effect is an unmistakable marker (a unique string in the
+    response, a second-stage callback) and record which happened
+[ ] Result recorded as one of: executed (RFI finding, §9 proof:
+    remote content executed) / fetched-not-executed (file under
+    hunt-ssrf) / not fetched (tested-not-vulnerable for RFI)
+```
+
 ## PROOF DISCIPLINE — READ THE MARKER, NOT THE VAULT
 
 ```

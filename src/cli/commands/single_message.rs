@@ -9,9 +9,31 @@ pub async fn run_single_message_command(
     emit_json: bool,
     emit_ndjson: bool,
 ) -> Result<()> {
+    // Session-layer route guard: cap concurrent sessions per route,
+    // queue visibly instead of piling onto a saturated route, and refuse
+    // to launch onto a route whose recent sessions kept stalling. Held
+    // for the whole run; dropping releases the slot. This is not part of
+    // the provider retry core — see route_guard.rs.
+    let mut route_guards = super::route_guard::acquire_for_choice(&format!("{choice:?}")).await?;
     // Scripted output modes must follow the same noninteractive provider
     // setup as plain runs, including when no credentials are available.
     let provider = super::super::provider_init::init_provider_for_validation(choice, model).await?;
+    // The resolved provider can reveal the free route under a key the
+    // pre-init route key did not name (a profile chosen outside the CLI
+    // flags); hold that route's slot too in that case.
+    if provider.name() == crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID
+        && route_guards.iter().all(|guard| {
+            guard.route() != crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID
+        })
+    {
+        route_guards.push(
+            super::route_guard::RouteGuard::acquire(
+                crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID,
+            )
+            .await?,
+        );
+    }
+    let _route_guards = route_guards;
     let registry = crate::tool::Registry::new(provider.clone()).await;
     // Load MCP servers from ~/.alphacode/mcp.json so headless `alphacode run` has the
     // same `mcp__*` tools as interactive/server sessions. This is non-blocking:
