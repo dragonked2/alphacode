@@ -728,7 +728,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </button>
                   </div>
                   <div className="ac-msearch relative">
-                    <Search size={14} aria-hidden="true" className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
+                    <Search size={15} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
                     <input
                       type="search"
                       value={providerQuery}
@@ -740,7 +740,19 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       aria-label={isAr ? 'ابحث في المزودات' : 'Filter providers'}
                       autoComplete="off"
                       spellCheck={false}
+                      className="w-full bg-transparent py-2 ps-9 pe-8 text-[13px] outline-none placeholder:text-[var(--ac-text-dim)]"
+                      style={{ color: 'var(--ac-text)' }}
                     />
+                    {providerQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setProviderQuery('')}
+                        aria-label={isAr ? 'مسح البحث' : 'Clear filter'}
+                        className="absolute end-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]"
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                   {providersStatus === 'loading' && providers.length === 0 && (
                     <p role="status" className="ac-notice">{isAr ? 'جاري تحميل المزودات…' : 'Loading providers…'}</p>
