@@ -241,6 +241,12 @@ fn failed_tool_batch_closes_only_unfinished_calls() {
 
 #[test]
 fn failed_turn_resume_reproduces_prefailure_session_exactly() {
+    // This test persists and reloads real session/todo state under the shared
+    // test `ALPHACODE_HOME`. A concurrent test that scopes its own temp home
+    // and restores the variable would otherwise point the loader at a home
+    // where the todos were never written (observed as a flaky 0-vs-1 on
+    // macOS), so hold the crate-wide env lock for the whole body.
+    let _env_lock = crate::storage::lock_test_env();
     let mut app = create_fast_test_app();
     // Completed work in the transcript: a prompt, a finished tool call, and
     // its completed output — plus plan state persisted for the session.
