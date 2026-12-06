@@ -9,6 +9,7 @@ import {
   Trash2,
   ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Folder,
   FolderOpen,
   Plus,
@@ -289,6 +290,10 @@ export function Sidebar({
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const closeMenu = useCallback(() => setContextMenu(null), []);
   const contextMenuRef = usePopupMenu(contextMenu, closeMenu);
+  // The folder switcher: a small popover anchored under the current-folder header.
+  const [switcher, setSwitcher] = useState<{ x: number; y: number; width: number } | null>(null);
+  const closeSwitcher = useCallback(() => setSwitcher(null), []);
+  const switcherRef = usePopupMenu(switcher, closeSwitcher);
   const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [unassignedCollapsed, setUnassignedCollapsed] = useState(true);
@@ -496,7 +501,12 @@ export function Sidebar({
   // While searching or filtering, hide groups with no matches instead of listing empty folders.
   const visibleGroups = filtersActive ? workspaceGroups.filter(([, group]) => group.chats.length > 0) : workspaceGroups;
   const noMatchLabel = tr('No chats match.', 'لا توجد محادثات مطابقة.');
-  const hasAnyContent = visibleGroups.length > 0 || unassignedChats.length > 0;
+  // Normally the sidebar is about the current folder only: its chats fill the list and the other
+  // folders sit behind the switcher. Searching or filtering shows matches from every folder instead.
+  const currentGroup = workspaceGroups.find(([key]) => key === activeWsKey);
+  const otherGroups = workspaceGroups.filter(([key]) => key !== activeWsKey);
+  const focusMode = !filtersActive && Boolean(currentGroup);
+  const hasAnyContent = focusMode || visibleGroups.length > 0 || unassignedChats.length > 0;
 
 
   return (
@@ -620,8 +630,77 @@ export function Sidebar({
         </div>
       )}
 
+      {focusMode && currentGroup && (() => {
+        const wsPath = currentGroup[1].displayPath;
+        const name = getFolderName(wsPath);
+        const target: MenuTarget = { kind: 'workspace', wsPath };
+        return (
+          <div
+            onContextMenu={event => openPointerMenu(event, target)}
+            className="ac-ws-head mx-2 mb-1 shrink-0 flex items-center gap-0.5 rounded-lg bg-[var(--ac-bg-surface)] ps-1 pe-1"
+          >
+            <button
+              type="button"
+              onPointerDown={event => event.stopPropagation()}
+              onClick={event => {
+                if (switcher) return closeSwitcher();
+                const rect = event.currentTarget.parentElement?.getBoundingClientRect() ?? event.currentTarget.getBoundingClientRect();
+                setSwitcher({ x: rect.left, y: rect.bottom + 4, width: rect.width });
+              }}
+              aria-haspopup="menu"
+              aria-expanded={Boolean(switcher)}
+              aria-label={tr(`Current folder ${name}. Switch folder`, `المجلد الحالي ${name}. تبديل المجلد`)}
+              data-nav
+              title={wsPath}
+              className="flex-1 min-w-0 flex items-center gap-2 py-2 ps-1.5 text-start cursor-pointer"
+            >
+              <FolderOpen size={16} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
+              <span className="flex-1 min-w-0">
+                <span className="block truncate text-[13px] font-semibold text-[var(--ac-text)]">{name}</span>
+                <span className="block truncate text-[10px] text-[var(--ac-text-dim)]" dir="ltr">{wsPath}</span>
+              </span>
+              {otherGroups.length > 0 && (
+                <span className="shrink-0 text-[10px] text-[var(--ac-text-dim)]">{otherGroups.length}</span>
+              )}
+              <ChevronsUpDown size={13} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onNewChat(wsPath)}
+              title={tr(`New chat in ${name}`, `بدء محادثة في ${name}`)}
+              aria-label={tr(`New chat in ${name}`, `بدء محادثة في ${name}`)}
+              className="p-1.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
+            >
+              <Plus size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={event => openMenuFromButton(event, target)}
+              aria-haspopup="menu"
+              title={tr('More', 'المزيد')}
+              aria-label={tr(`Actions for ${name}`, `خيارات ${name}`)}
+              className="p-1.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
+            >
+              <MoreHorizontal size={14} aria-hidden="true" />
+            </button>
+          </div>
+        );
+      })()}
+
       <div ref={listRef} onKeyDown={handleListKeyDown} className="flex-1 overflow-y-auto px-2 pb-4">
-        {visibleGroups.map(([wsKey, group]) => {
+        {focusMode && currentGroup && (
+          <div className="mt-1 space-y-px">
+            {currentGroup[1].chats.length === 0 ? (
+              <div className="px-3 py-8 text-center text-xs text-[var(--ac-text-muted)]">
+                {tr('No chats in this folder yet.', 'لا توجد محادثات في هذا المجلد بعد.')}
+              </div>
+            ) : (
+              currentGroup[1].chats.map(renderChat)
+            )}
+          </div>
+        )}
+
+        {!focusMode && visibleGroups.map(([wsKey, group]) => {
           const wsPath = group.displayPath;
           const items = group.chats;
           const isCollapsed = !filtersActive && !expanded[wsKey];
@@ -764,6 +843,67 @@ export function Sidebar({
           </div>
         )}
       </div>
+
+      {switcher && (
+        <div
+          ref={switcherRef}
+          role="menu"
+          aria-label={tr('Switch folder', 'تبديل المجلد')}
+          style={{
+            left: switcher.x,
+            top: switcher.y,
+            width: Math.max(switcher.width, 240),
+            background: 'var(--ac-bg-elevated)',
+            boxShadow: '0 12px 32px rgba(0, 0, 0, 0.32)',
+          }}
+          className="fixed z-50 max-w-[calc(100vw-1rem)] max-h-[min(70dvh,26rem)] overflow-y-auto rounded-xl p-1.5 text-xs"
+        >
+          {otherGroups.length === 0 ? (
+            <div className="px-2.5 py-2 text-[11px] text-[var(--ac-text-dim)]">
+              {tr('No other folders yet.', 'لا توجد مجلدات أخرى بعد.')}
+            </div>
+          ) : (
+            otherGroups.map(([wsKey, group]) => (
+              <button
+                key={wsKey}
+                type="button"
+                title={group.displayPath}
+                onClick={() => {
+                  closeSwitcher();
+                  selectWorkspace(group.displayPath);
+                }}
+                className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-start hover:bg-[var(--ac-control-hover)] cursor-pointer"
+              >
+                <Folder size={15} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />
+                <span className="flex-1 min-w-0">
+                  <span className="flex items-center gap-1.5">
+                    <span className="truncate text-[13px] font-medium text-[var(--ac-text)]">{getFolderName(group.displayPath)}</span>
+                    {pinnedKeySet.has(wsKey) && <Pin size={10} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />}
+                  </span>
+                  <span className="block truncate text-[10px] text-[var(--ac-text-dim)]" dir="ltr">{group.displayPath}</span>
+                </span>
+                {group.chats.length > 0 && (
+                  <span className="shrink-0 rounded-full bg-[var(--ac-control)] px-1.5 py-0.5 text-[10px] text-[var(--ac-text-muted)]">
+                    {group.chats.length}
+                  </span>
+                )}
+              </button>
+            ))
+          )}
+          <div className="my-1 h-px bg-[var(--ac-border-subtle)]" />
+          <button
+            type="button"
+            onClick={() => {
+              closeSwitcher();
+              void handlePickFolder();
+            }}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-start text-[13px] text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] cursor-pointer"
+          >
+            <FolderPlus size={15} aria-hidden="true" />
+            <span>{tr('Open folder…', 'فتح مجلد…')}</span>
+          </button>
+        </div>
+      )}
 
       {contextMenu && (
         <div
