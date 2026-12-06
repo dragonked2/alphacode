@@ -68,6 +68,8 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
   const section = initialSection ?? settingsSection;
   const [navQuery, setNavQuery] = useState('');
+  const [providerQuery, setProviderQuery] = useState('');
+  const [providerConnectedOnly, setProviderConnectedOnly] = useState(false);
   const [diagView, setDiagView] = useState<'usage' | 'health'>('usage');
   const sectionContent = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -253,6 +255,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   }, [section, loadDiagnosticsAndUsage, loadMemoryAndSchedule, loadConfig, loadAccounts, loadProviders]);
 
   const selectedProvider = providers.find(p => p.id === selectedProviderId) || providers[0];
+  const providerNeedle = providerQuery.trim().toLowerCase();
+  const filteredProviders = providers.filter(p =>
+    (!providerConnectedOnly || p.configured)
+    && (!providerNeedle || p.name.toLowerCase().includes(providerNeedle) || p.id.toLowerCase().includes(providerNeedle)));
 
   const providerId = selectedProvider?.id;
   const defaultAuthMethod = selectedProvider?.api_key ? 'api_key'
@@ -708,9 +714,34 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
                 {/* Providers */}
                 <section aria-labelledby="ac-providers-title" className="space-y-2">
-                  <h4 id="ac-providers-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
-                    {isAr ? 'المزودات' : 'Providers'}
-                  </h4>
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 id="ac-providers-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
+                      {isAr ? 'المزودات' : 'Providers'}
+                      {providers.length > 0 && (
+                        <span className="ms-1.5 text-[var(--ac-text-dim)]">
+                          {filteredProviders.length === providers.length ? providers.length : `${filteredProviders.length}/${providers.length}`}
+                        </span>
+                      )}
+                    </h4>
+                    <button type="button" className="ac-chip" aria-pressed={providerConnectedOnly} onClick={() => setProviderConnectedOnly(v => !v)}>
+                      {isAr ? 'المفعّلة فقط' : 'Connected only'}
+                    </button>
+                  </div>
+                  <div className="ac-msearch relative">
+                    <Search size={14} aria-hidden="true" className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
+                    <input
+                      type="search"
+                      value={providerQuery}
+                      onChange={e => setProviderQuery(e.target.value)}
+                      onKeyDownCapture={e => {
+                        if (e.key === 'Escape' && providerQuery) { e.preventDefault(); e.stopPropagation(); setProviderQuery(''); }
+                      }}
+                      placeholder={isAr ? 'ابحث في المزودات' : 'Filter providers'}
+                      aria-label={isAr ? 'ابحث في المزودات' : 'Filter providers'}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </div>
                   {providersStatus === 'loading' && providers.length === 0 && (
                     <p role="status" className="ac-notice">{isAr ? 'جاري تحميل المزودات…' : 'Loading providers…'}</p>
                   )}
@@ -721,7 +752,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </div>
                   )}
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 max-h-72 overflow-y-auto pe-1">
-                    {providers.map(p => {
+                    {filteredProviders.length === 0 && providers.length > 0 && (
+                      <p role="status" className="ac-notice sm:col-span-2">{isAr ? 'لا يوجد مزود مطابق' : 'No matching providers'}</p>
+                    )}
+                    {filteredProviders.map(p => {
                       const isSelected = selectedProvider?.id === p.id;
                       return (
                         <button
