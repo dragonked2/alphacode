@@ -47,6 +47,8 @@ interface SidebarProps {
   /** True while the engine is still connecting and nothing has loaded yet. */
   loading?: boolean;
   savedWorkspaces?: string[];
+  /** Folders removed from the list: not shown (with their chats) unless they are the active folder. */
+  hiddenWorkspaces?: string[];
   pinnedWorkspaces?: string[];
   collapsedWorkspaces?: Record<string, boolean>;
   onToggleCollapseWorkspace?: (wsPath: string) => void;
@@ -260,6 +262,7 @@ export function Sidebar({
   workingDir = '',
   loading = false,
   savedWorkspaces = [],
+  hiddenWorkspaces = [],
   pinnedWorkspaces = [],
   onPinWorkspace,
   onRemoveWorkspace,
@@ -408,11 +411,14 @@ export function Sidebar({
   // Each chat is grouped only under its own normalized workingDir, never the active one.
   const { workspaceGroups, unassignedChats } = useMemo(() => {
     const map = new Map<string, { displayPath: string; chats: Chat[] }>();
+    const hiddenKeys = new Set(hiddenWorkspaces.map(w => normalizeWsKey(w)));
+    const activeKey = normalizeWsKey(workingDir);
 
     const ensureBucket = (rawPath?: string) => {
       const trimmed = (rawPath || '').trim();
       const key = normalizeWsKey(trimmed);
       if (!key) return null;
+      if (hiddenKeys.has(key) && key !== activeKey) return null;
       let bucket = map.get(key);
       if (!bucket) {
         bucket = { displayPath: trimmed, chats: [] };
@@ -432,7 +438,7 @@ export function Sidebar({
     });
 
     return { workspaceGroups: Array.from(map.entries()), unassignedChats: unassigned };
-  }, [filtered, workingDir, savedWorkspaces, pinnedWorkspaces]);
+  }, [filtered, workingDir, savedWorkspaces, hiddenWorkspaces, pinnedWorkspaces]);
 
   const commitInlineRename = (chatId: string) => {
     const clean = renameDraft.trim();
