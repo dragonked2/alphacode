@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import ts from 'typescript';
+
+async function loadUtil(path) {
+  const source = await readFile(new URL(path, import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  });
+  return import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+}
+
+const workflow = await loadUtil('../src/utils/workflowState.ts');
+const timing = await loadUtil('../src/utils/turnTiming.ts');
+const { normalizeTodoStatus, shouldAutoOpenWorkflow, todoProgress, visibleActivity } = workflow;
+const { elapsedLabel, formatElapsed, turnPhase } = timing;
+
+test('workflow auto-open fires only on a turn-start edge', () => {
+  assert.equal(shouldAutoOpenWorkflow({
+    wasStreaming: false, isStreaming: true, closedForTurnStart: null, turnStartedAt: 100,
+  }), true);
+  assert.equal(shouldAutoOpenWorkflow({
+    wasStreaming: true, isStreaming: true, closedForTurnStart: null, turnStartedAt: 100,
+  }), false);
+  assert.equal(shouldAutoOpenWorkflow({
+    wasStreaming: false, isStreaming: false, closedForTurnStart: null, turnStartedAt: null,
+  }), false);
+});
+
+test('a manual close is respected for that turn and not the next', () => {
+  assert.equal(shouldAutoOpenWorkflow({
+    wasStreaming: false, isStreaming: true, closedForTurnStart: 100, turnStartedAt: 100,
+  }), false);
+  assert.equal(shouldAutoOpenWorkflow({
+    wasStreaming: false, isStreaming: true, closedForTurnStart: 100, turnStartedAt: 200,
+  }), true);
+});
+
+test('live activity presents only the newest three', () => {
+  const result = visibleActivity(['a', 'b', 'c', 'd', 'e']);
+  assert.deepEqual(result.visible, ['c', 'd', 'e']);
+  assert.equal(result.hiddenCount, 2);
+  assert.equal(result.total, 5);
+  assert.deepEqual(visibleActivity(['a']).visible, ['a']);
+});
+
+test('todo progress is completed over total, with real in-progress state', () => {
+  assert.deepEqual(todoProgress([
+    { status: 'completed' },
+    { status: 'in_progress' },
+    { status: 'pending' },
+    { done: true },
+  ]), { total: 4, done: 2, inProgress: 1, percent: 50 });
+  assert.deepEqual(todoProgress([]), { total: 0, done: 0, inProgress: 0, percent: 0 });
+  assert.equal(normalizeTodoStatus({ status: 'working' }), 'in_progress');
+  assert.equal(normalizeTodoStatus({ status: 'blocked' }), 'blocked');
+});
+
+test('turn timing formats and settles into terminal phases', () => {
+  assert.equal(formatElapsed(0), '00:00');
+  assert.equal(formatElapsed(65_000), '01:05');
+  assert.equal(formatElapsed(3_661_000), '1:01:01');
+  assert.equal(turnPhase(true, { startedAt: 10, durationMs: null, outcome: null }), 'working');
+  assert.equal(turnPhase(false, { startedAt: null, durationMs: 155_000, outcome: 'finished' }), 'finished');
+  assert.equal(turnPhase(false, { startedAt: null, durationMs: 5_000, outcome: 'cancelled' }), 'cancelled');
+  assert.equal(turnPhase(false, { startedAt: null, durationMs: 5_000, outcome: 'failed' }), 'failed');
+  assert.equal(turnPhase(false, { startedAt: null, durationMs: null, outcome: null }), 'idle');
+  assert.equal(elapsedLabel('finished', 155_000, false), 'Finished in 02:35');
+  assert.equal(elapsedLabel('working', 155_000, false), 'Working… 02:35');
+});

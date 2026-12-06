@@ -544,7 +544,7 @@ export function Sidebar({
 
                   {isCurrentWs && (
                     <>
-                      <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                      <span aria-hidden="true" className="w-1.5 h-1.5 rounded-full bg-[var(--ac-success)] animate-pulse" />
                       <span className="sr-only">{isAr ? 'مساحة العمل النشطة' : 'Active workspace'}</span>
                     </>
                   )}
@@ -599,21 +599,22 @@ export function Sidebar({
                               chat,
                             });
                           }}
+                          data-active={isActive || undefined}
                           className={cn(
-                            'group relative flex items-start justify-between px-2.5 py-2 rounded-lg text-start transition-all cursor-pointer',
+                            'ac-conv-row group relative flex items-start justify-between px-2.5 py-2 text-start cursor-pointer',
                             isActive
-                              ? 'bg-[var(--ac-bg-elevated)] border border-[var(--ac-border-glow)] text-[var(--ac-text)] font-semibold shadow-sm'
-                              : 'border border-transparent text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)]'
+                              ? 'text-[var(--ac-text)] font-semibold'
+                              : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]'
                           )}
                         >
                           <div className="flex items-start gap-2 min-w-0 flex-1">
                             {chat.pinned ? (
                               <Pin size={12} className="text-[var(--ac-gold)] mt-0.5 shrink-0" />
                             ) : chat.saved ? (
-                              <Star size={12} className="text-[var(--ac-warning)] fill-amber-400 mt-0.5 shrink-0" />
+                              <Star size={12} className="text-[var(--ac-warning)] fill-current mt-0.5 shrink-0" />
                             ) : chat.isLive ? (
                               <>
-                                <span aria-hidden="true" className="w-2 h-2 rounded-full bg-emerald-400 mt-1 shrink-0" />
+                                <span aria-hidden="true" className="w-2 h-2 rounded-full bg-[var(--ac-success)] mt-1 shrink-0" />
                                 <span className="sr-only">{isAr ? 'محادثة نشطة' : 'Live chat'}</span>
                               </>
                             ) : (
@@ -646,7 +647,7 @@ export function Sidebar({
                                   onClick={event => { event.stopPropagation(); onSelectChat(chat.id); }}>
                                   <span className="truncate">{chat.title}</span>
                                   {chat.pinned && chat.saved && (
-                                    <Star size={10} className="text-[var(--ac-warning)] fill-amber-400 shrink-0" />
+                                    <Star size={10} className="text-[var(--ac-warning)] fill-current shrink-0" />
                                   )}
                                 </button>
                               )}
@@ -761,11 +762,12 @@ export function Sidebar({
                           chat,
                         });
                       }}
+                      data-active={isActive || undefined}
                       className={cn(
-                        'group relative flex items-start justify-between px-2.5 py-2 rounded-lg text-start transition-all cursor-pointer',
+                        'ac-conv-row group relative flex items-start justify-between px-2.5 py-2 text-start cursor-pointer',
                         isActive
-                          ? 'bg-[var(--ac-bg-elevated)] border border-[var(--ac-border-glow)] text-[var(--ac-text)] font-semibold shadow-sm'
-                          : 'border border-transparent text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] hover:text-[var(--ac-text)]'
+                          ? 'text-[var(--ac-text)] font-semibold'
+                          : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]'
                       )}
                     >
                       <div className="flex items-start gap-2 min-w-0 flex-1">
@@ -971,7 +973,7 @@ export function Sidebar({
                     }}
                     className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-start text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
                   >
-                    <Star size={13} className={cn(chat.saved ? 'text-[var(--ac-warning)] fill-amber-400' : 'text-[var(--ac-text-muted)]', 'shrink-0')} />
+                    <Star size={13} className={cn(chat.saved ? 'text-[var(--ac-warning)] fill-current' : 'text-[var(--ac-text-muted)]', 'shrink-0')} />
                     <span>{chat.saved ? (isAr ? 'إزالة من المفضلة' : 'Remove from Favorites') : (isAr ? 'إضافة للمفضلة' : 'Add to Favorites')}</span>
                   </button>
                 )}

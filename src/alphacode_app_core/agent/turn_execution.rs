@@ -1243,7 +1243,16 @@ impl Agent {
             io::stdout().flush()?;
 
             let mut input = String::new();
-            io::stdin().read_line(&mut input)?;
+            let bytes_read = io::stdin().read_line(&mut input)?;
+            if bytes_read == 0 {
+                // EOF: stdin is closed (piped input exhausted, terminal
+                // detached). EOF is a state, not an empty line — treating
+                // it as one looped forever, printing a prompt every
+                // iteration (200KB of prompts in 5s against a closed
+                // pipe). Exit exactly like `quit`.
+                println!();
+                break;
+            }
 
             let input = input.trim();
             if input.is_empty() {

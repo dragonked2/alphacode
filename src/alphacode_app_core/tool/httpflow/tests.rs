@@ -584,3 +584,91 @@ fn test_extract_csrf_from_meta() {
     let token = tool.extract_csrf_token(html, None);
     assert_eq!(token.as_deref(), Some("meta_token_456"));
 }
+
+#[tokio::test]
+async fn set_auth_attaches_the_stored_credential_without_retyping_it() {
+    // Regression (v1.1.36 skills test): an agent re-typed a ~700-char
+    // admin JWT through shell commands three times, mangled it, and
+    // lost the admin path to "invalid signature". A credential is
+    // captured once — from a file, byte-exact — and afterwards
+    // referenced by session only.
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_auth_server = seen_auth.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut reader = tokio::io::BufReader::new((&mut socket).take(8192));
+            let mut bytes = Vec::new();
+            loop {
+                let read = reader.read_until(b'\n', &mut bytes).await.unwrap();
+                assert!(read > 0, "truncated fixture request");
+                if bytes.ends_with(b"\r\n\r\n") {
+                    break bytes;
+                }
+            }
+        })
+        .await
+        .expect("fixture request headers timed out");
+        let request = String::from_utf8_lossy(&bytes).to_string();
+        for line in request.lines() {
+            if line.to_ascii_lowercase().starts_with("authorization:") {
+                *seen_auth_server.lock().unwrap() = line
+                    .split_once(':')
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+            }
+        }
+        let body = "ok";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    // A long token with characters that shell heredocs and re-typing
+    // corrupt in practice.
+    let token = format!("eyJ{}.sig-_{}", "a".repeat(650), "b".repeat(40));
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("admin.jwt");
+    std::fs::write(&token_path, format!("{token}\n")).unwrap();
+
+    let tool = HttpFlowTool::new();
+    let ctx = ToolContext {
+        session_id: "auth-fixture".into(),
+        message_id: "m".into(),
+        tool_call_id: "c".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: super::super::ToolExecutionMode::Direct,
+    };
+    let stored = tool
+        .execute(
+            json!({"action": "set_auth", "session": "admin", "url": format!("{base}/login"),
+                   "auth_token_file": token_path.display().to_string()}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !stored.output.contains(&token),
+        "the stored credential must never be echoed back"
+    );
+
+    tool.execute(
+        json!({"action": "request", "session": "admin", "url": format!("{base}/api/Users")}),
+        ctx,
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(
+        seen_auth.lock().unwrap().as_str(),
+        format!("Bearer {token}"),
+        "the stored credential must reach the server byte-exact"
+    );
+}

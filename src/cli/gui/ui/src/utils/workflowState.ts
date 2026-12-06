@@ -1,0 +1,91 @@
+// Workflow-panel behaviour shared by the components and their tests:
+// turn-start auto-open, the last-three live-activity window, and todo
+// progress computed from the same state the TUI session card presents.
+
+export interface WorkflowAutoOpenInput {
+  wasStreaming: boolean;
+  isStreaming: boolean;
+  /** Start timestamp of the turn the user closed the panel during. */
+  closedForTurnStart: number | null;
+  /** Start timestamp of the currently starting turn, when known. */
+  turnStartedAt: number | null;
+}
+
+/** Auto-open fires only on the rising edge of a turn. A manual close is
+ *  keyed to that turn's start timestamp, so activity within the same turn
+ *  never re-opens the panel against the user's action; the next turn has a
+ *  different start timestamp and may auto-open again. */
+export function shouldAutoOpenWorkflow(input: WorkflowAutoOpenInput): boolean {
+  if (input.wasStreaming || !input.isStreaming) return false;
+  return (
+    input.turnStartedAt === null ||
+    input.closedForTurnStart === null ||
+    input.closedForTurnStart !== input.turnStartedAt
+  );
+}
+
+export interface VisibleActivity<T> {
+  visible: T[];
+  hiddenCount: number;
+  total: number;
+}
+
+/** The live feed is a rolling window of the three newest activities. The
+ *  underlying list stays complete; only its presentation is capped. */
+export function visibleActivity<T>(activity: readonly T[], limit = 3): VisibleActivity<T> {
+  const cap = Math.max(0, Math.floor(limit));
+  const visible = cap === 0 ? [] : activity.slice(-cap);
+  return { visible, hiddenCount: activity.length - visible.length, total: activity.length };
+}
+
+export type TodoDisplayStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'completed'
+  | 'failed'
+  | 'blocked';
+
+export interface TodoProgressInput {
+  status?: string;
+  done?: boolean;
+}
+
+export function normalizeTodoStatus(todo: TodoProgressInput): TodoDisplayStatus {
+  const status = (todo.status || '').toLowerCase();
+  if (todo.done || status === 'completed' || status === 'complete' || status === 'done') {
+    return 'completed';
+  }
+  if (status === 'in_progress' || status === 'in-progress' || status === 'running' || status === 'working' || status === 'active') {
+    return 'in_progress';
+  }
+  if (status === 'failed' || status === 'error') return 'failed';
+  if (status === 'blocked') return 'blocked';
+  return 'pending';
+}
+
+export interface TodoProgress {
+  total: number;
+  done: number;
+  inProgress: number;
+  percent: number;
+}
+
+/** Overall progress uses the same completed/total meaning as the TUI
+ *  progress bar. The todo model carries confidence separately; it does not
+ *  carry per-item completion percentages, so none are invented here. */
+export function todoProgress(todos: readonly TodoProgressInput[]): TodoProgress {
+  const total = todos.length;
+  let done = 0;
+  let inProgress = 0;
+  for (const todo of todos) {
+    const status = normalizeTodoStatus(todo);
+    if (status === 'completed') done += 1;
+    if (status === 'in_progress') inProgress += 1;
+  }
+  return {
+    total,
+    done,
+    inProgress,
+    percent: total === 0 ? 0 : Math.round((done / total) * 100),
+  };
+}

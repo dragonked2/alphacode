@@ -67,6 +67,32 @@ curl -s "https://target.com/api/users?id=' UNION SELECT table_name,NULL FROM inf
 curl -s "https://target.com/api/users?id=' UNION SELECT username,password FROM users--"
 ```
 
+## THE LADDER — DETECTION IS NOT THE FINDING
+
+Walk the rungs in order; do not stop at the first error message, and
+do not skip to bulk tooling before the manual rungs are proven:
+
+1. **Detect.** Error differential (a DBMS error string names the
+   engine — fingerprint it before choosing payloads) or boolean
+   differential.
+2. **Interpret the boolean.** A working `' OR '1'='1` that changes
+   the result set (more rows than the baseline query) IS injection
+   evidence — record the row counts. An uninterpreted full-table
+   response is a missed finding, not a negative.
+3. **Column count.** `ORDER BY n` bisection, or `UNION SELECT NULL`
+   with a growing NULL list, until the error disappears. A malformed
+   UNION (`near "UNION": syntax error`) means the shape is wrong —
+   fix the shape (count, comment terminator, quote balance) before
+   concluding anything.
+4. **UNION extraction.** One proof row per the STOP-AT-PROOF rules
+   above: engine version, then a single row from a sensitive table.
+5. **Blind fallback.** No UNION channel → boolean blind; no boolean
+   channel → timing (see BLIND EXTRACTION DISCIPLINE).
+6. **sqlmap handoff.** Only after the manual rungs: save the exact
+   working request to a file and hand it to `sqlmap -r <file>` with
+   the proven injection point marked — never let the tool re-discover
+   from zero what you already proved by hand.
+
 ## CHAINS
 ```
 SQLi read → data breach → High

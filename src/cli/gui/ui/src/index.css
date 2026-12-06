@@ -55,6 +55,7 @@
   --ac-motion-fast:     140ms;
   --ac-focus-ring:      0 0 0 3px var(--ac-gold-soft);
   --ac-shadow:          rgba(5, 8, 18, 0.55);
+  --ac-backdrop:        rgba(4, 6, 10, 0.55);
 
   /* -- Status surfaces (design-system scales) -- */
   --ac-info-bg:         rgba(139, 200, 255, 0.12);
@@ -156,6 +157,7 @@ body.light {
   --ac-control-hover:   rgba(15, 23, 42, 0.09);
 
   --ac-shadow:          rgba(15, 23, 42, 0.12);
+  --ac-backdrop:        rgba(15, 23, 42, 0.38);
 
   /* -- Status surfaces / syntax / interaction (design-system scales) -- */
   --ac-info-bg:         rgba(29, 98, 167, 0.09);
@@ -226,13 +228,27 @@ body.light {
 }
 
 /* ---- Slim scrollbars ---- */
-::-webkit-scrollbar { width: 5px; height: 5px; }
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ac-control-hover) transparent;
+}
+::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
   background: var(--ac-control-hover);
   border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
-::-webkit-scrollbar-thumb:hover { background: var(--ac-text-dim); }
+::-webkit-scrollbar-thumb:hover { background: var(--ac-text-dim); background-clip: padding-box; }
+::-webkit-scrollbar-corner { background: transparent; }
+
+/* Shared modal backdrop: one dim + blur language for every overlay. */
+.ac-backdrop {
+  background: var(--ac-backdrop);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+}
 
 /* ---- Utility classes ---- */
 .no-scrollbar::-webkit-scrollbar { display: none; }
@@ -431,7 +447,12 @@ kbd {
   white-space: nowrap;
 }
 .ac-transcript { scroll-padding-block: 1.5rem; }
-.ac-message-slot { overflow-wrap: anywhere; }
+.ac-message-slot {
+  overflow-wrap: anywhere;
+  /* New messages settle in softly; the global reduced-motion rule turns
+     this off for users who ask for that. */
+  animation: fadeIn var(--ac-duration-base) var(--ac-ease) backwards;
+}
 .ac-message-slot pre { overflow-wrap: normal; }
 .ac-sidebar, .ac-workflow-panel { overscroll-behavior: contain; }
 .ac-settings-dialog { max-block-size: 92dvh; }

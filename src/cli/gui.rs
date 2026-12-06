@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, OnceCell, mpsc, oneshot, watch};
 
@@ -44,6 +44,13 @@ static OWNED_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const OWN_CHAT: &str = "__companion__";
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
+/// Ceiling for a submitted prompt (message text plus expanded attachments).
+/// Matches the CLI's submit limit (`MAX_SUBMITTED_TEXT_BYTES` in the TUI):
+/// the daemon protocol carries multi-megabyte messages, so the desktop
+/// must not reject pastes and logs the CLI would have accepted. The 64 KiB
+/// `MAX_PROMPT_BYTES` above still bounds command *input* and slash-command
+/// output display, which are different surfaces.
+const MAX_SUBMIT_PROMPT_BYTES: usize = 3 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 24 * 1024;
 const MAX_THINKING_BYTES: usize = 24 * 1024;
 const MAX_TOOL_ARGS_BYTES: usize = 16 * 1024;
@@ -107,6 +114,14 @@ struct OwnedChat {
     title: Option<String>,
     saved: bool,
     input_request: Option<CommandInput>,
+    /// Steering messages queued into the running turn, in send order. The
+    /// server injects each at its next safe point; the entry leaves this
+    /// list when the matching `SoftInterruptInjected` event arrives.
+    queued_steers: Vec<String>,
+    /// Steering messages the server has injected into a finished turn, kept
+    /// until the next prompt rotation folds them into the transcript so the
+    /// conversation record keeps them in order.
+    injected_steers: Vec<String>,
     /// Workspace the next owned turn should subscribe in. Reset by `new_chat`.
     working_dir: Option<String>,
     live_thinking: LiveThinking,
@@ -114,6 +129,15 @@ struct OwnedChat {
     side_pane_images: Vec<Value>,
     generated_images: Vec<Value>,
     turn_started_at: Option<Instant>,
+    /// Wall-clock turn start (Unix epoch milliseconds), published so the
+    /// desktop can render a live elapsed-time readout from the real turn
+    /// boundary instead of guessing when streaming was first observed.
+    turn_started_epoch_ms: Option<u64>,
+    /// Exact duration and terminal outcome of the most recently finished
+    /// turn, published once so the readout can settle into a completion
+    /// line ("Finished in 02:35") rather than stopping mid-tick.
+    last_turn_duration_ms: Option<u64>,
+    last_turn_outcome: Option<&'static str>,
     api_call_started_at: Option<Instant>,
     tokens_per_sec: f64,
     last_context_tokens: usize,
@@ -123,7 +147,23 @@ struct OwnedChat {
     session_cache_creation_tokens: u64,
 }
 
+fn unix_epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl OwnedChat {
+    /// Stamp the real start of a turn: the monotonic clock (for exact
+    /// duration maths) and the wall clock (for the frontend's live tick).
+    fn mark_turn_started(&mut self) {
+        self.turn_started_at = Some(Instant::now());
+        self.turn_started_epoch_ms = Some(unix_epoch_millis());
+        self.last_turn_duration_ms = None;
+        self.last_turn_outcome = None;
+    }
+
     fn notify_live_change(&self) {
         if let Some(notify) = &self.live_notify {
             notify.notify_one();
@@ -140,6 +180,11 @@ impl OwnedChat {
             "owned_completed": !self.busy && self.detail == turn_state::RESPONSE_READY,
             "owned_error": self.error,
             "input_request": self.input_request,
+            "queued_steers": self.queued_steers,
+            "injected_steers": self.injected_steers,
+            "turn_started_epoch_ms": self.turn_started_epoch_ms,
+            "turn_duration_ms": self.last_turn_duration_ms,
+            "turn_outcome": self.last_turn_outcome,
             "live_reply": display_text_tail(&self.reply, MAX_REPLY_BYTES),
             "live_thinking": self.live_thinking,
             "live_tools": self.live_tools,
@@ -313,6 +358,19 @@ enum OwnedControl {
         transport: String,
         reply: oneshot::Sender<Result<Option<String>, String>>,
     },
+    /// Queue a steering message into the running turn (soft interrupt).
+    /// Unlike the other controls this one is valid *because* the session is
+    /// busy; the idle path accepts it too, since the server holds the queue
+    /// for the next turn.
+    QueueSteer {
+        content: String,
+        images: Vec<(String, String)>,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    /// Remove every queued steering message before injection.
+    ClearSteers {
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
 }
 
 struct BridgeSocketClient {
@@ -363,6 +421,33 @@ impl BridgeSocketClient {
     async fn cancel(&mut self) -> Result<u64> {
         let id = self.alloc_id();
         self.send_request(&Request::Cancel { id }).await?;
+        Ok(id)
+    }
+
+    /// Queue a steering message for injection at the turn's next safe
+    /// point — the same soft-interrupt the CLI sends when a message is
+    /// submitted mid-turn. Never cancels anything.
+    async fn soft_interrupt(
+        &mut self,
+        content: String,
+        images: Vec<(String, String)>,
+    ) -> Result<u64> {
+        let id = self.alloc_id();
+        self.send_request(&Request::SoftInterrupt {
+            id,
+            content,
+            images,
+            urgent: false,
+        })
+        .await?;
+        Ok(id)
+    }
+
+    /// Drop every queued steering message before the server injects it.
+    async fn cancel_soft_interrupts(&mut self) -> Result<u64> {
+        let id = self.alloc_id();
+        self.send_request(&Request::CancelSoftInterrupts { id })
+            .await?;
         Ok(id)
     }
 
@@ -514,6 +599,35 @@ impl Default for GuiPersistentState {
     }
 }
 
+/// A live owned chat the user navigated away from. Its worker task and daemon
+/// connection stay alive, so a turn in progress keeps running (and keeps
+/// streaming into `state`) while another chat is in front of the user.
+/// Switching back adopts the state and channels wholesale instead of
+/// reconnecting. Parked chats are keyed by their daemon session id.
+struct ParkedChat {
+    state: Arc<Mutex<OwnedChat>>,
+    prompt_tx: Option<mpsc::Sender<DesktopInput>>,
+    input_tx: Option<mpsc::Sender<DesktopCommandAnswer>>,
+    cancel_tx: Option<mpsc::Sender<()>>,
+    control_tx: Option<mpsc::Sender<OwnedControl>>,
+}
+
+/// Maximum number of chats kept live in the background. Beyond this, the
+/// oldest idle parked chat is released (its session persists on disk and can
+/// be resumed cold) before another one is parked.
+const MAX_PARKED_CHATS: usize = 8;
+
+/// A model catalog snapshot from the last successful runtime probe.
+#[derive(Clone)]
+struct GoodCatalog {
+    auth_epoch: u64,
+    model: String,
+    provider: String,
+    effort: String,
+    models: Vec<String>,
+    model_options: Vec<Value>,
+}
+
 #[derive(Default)]
 struct Bridge {
     connections: provider_connections::ProviderConnections,
@@ -524,6 +638,7 @@ struct Bridge {
     input_tx: Option<mpsc::Sender<DesktopCommandAnswer>>,
     cancel_tx: Option<mpsc::Sender<()>>,
     control_tx: Option<mpsc::Sender<OwnedControl>>,
+    parked_chats: Vec<ParkedChat>,
     sessions: BTreeMap<String, CompanionSession>,
     stored_ids: HashSet<String>,
     activity: Vec<String>,
@@ -534,6 +649,15 @@ struct Bridge {
     effort: String,
     runtime_for: Option<String>,
     runtime_available: bool,
+    /// Whether `runtime_available` reflects an actual probe answer for the
+    /// current selection. Until one arrives the catalog state is "unknown"
+    /// and must be published as such — never as a definitive unavailable.
+    runtime_catalog_known: bool,
+    /// The last catalog a probe successfully read, with the auth epoch it
+    /// belongs to. A failed probe (for example one that times out while the
+    /// daemon is busy running a turn) restores this instead of reporting
+    /// the model service as unavailable.
+    last_good_catalog: Option<GoodCatalog>,
     last_runtime_probe: Option<(Instant, u64)>,
     last_reconnect_attempt: Option<Instant>,
     workflow_requested: bool,
@@ -948,7 +1072,7 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                 "model": context.model, "provider": context.provider,
                 "effort": context.effort, "models": context.models,
                 "model_options": context.model_options,
-                "model_catalog_available": if context.model.is_empty() && context.owned.lock().unwrap_or_else(|e| e.into_inner()).session_id.is_none() { Value::Null } else { json!(context.runtime_available) },
+                "model_catalog_available": context.model_catalog_available_value(),
             });
             *model_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(response.clone());
             if model_output.send(response).is_err() {

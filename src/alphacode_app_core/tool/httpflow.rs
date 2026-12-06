@@ -30,10 +30,21 @@ async fn read_response_body(mut response: reqwest::Response) -> Result<String> {
 /// Shared cookie jar across requests in a session.
 type CookieJar = Arc<RwLock<HashMap<String, String>>>;
 type CookieSessions = HashMap<(String, String, String), CookieJar>;
+/// Stored auth headers: (owner, session, origin) -> (header name, value).
+type AuthHeaderStore = HashMap<(String, String, String), (String, String)>;
 
 pub struct HttpFlowTool {
     client: reqwest::Client,
     sessions: Arc<RwLock<CookieSessions>>,
+    /// Stored auth headers per (owner, session, origin): header name and
+    /// full header value. Set once via `set_auth` — from a file, so the
+    /// credential never has to be re-typed — and attached automatically
+    /// to same-origin requests in the session. This exists because an
+    /// agent that round-trips a ~700-character bearer token through
+    /// shell text mangles it (the v1.1.36 skills-test run lost its whole
+    /// admin path to three "invalid signature" retries): credentials
+    /// are referenced by session, never re-transcribed.
+    auth_headers: Arc<RwLock<AuthHeaderStore>>,
 }
 
 impl HttpFlowTool {
@@ -66,6 +77,7 @@ impl HttpFlowTool {
         Self {
             client,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            auth_headers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 }
@@ -94,6 +106,21 @@ struct HttpFlowInput {
     method: Option<String>,
     #[serde(default)]
     headers: Option<HashMap<String, String>>,
+    /// `set_auth`: read the credential from this file instead of
+    /// transcribing it through tool-call text.
+    #[serde(default)]
+    auth_token_file: Option<String>,
+    /// `set_auth`: the credential value, when it is short or already at
+    /// hand. Prefer `auth_token_file` for long tokens.
+    #[serde(default)]
+    auth_token: Option<String>,
+    /// `set_auth`: header to carry the credential (default Authorization).
+    #[serde(default)]
+    auth_header_name: Option<String>,
+    /// `set_auth`: scheme prefix for the header value (default "Bearer";
+    /// pass an empty string to store the raw token).
+    #[serde(default)]
+    auth_scheme: Option<String>,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
@@ -191,9 +218,13 @@ impl Tool for HttpFlowTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["request", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies"],
-                    "description": "request sends HTTP; compare_actors uses two cookie sessions and a missing-object control; compare_preview compares already captured content offline; get_csrf extracts a token; clear_session and show_cookies manage a named session."
+                    "enum": ["request", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth"],
+                    "description": "request sends HTTP; compare_actors uses two cookie sessions and a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential (prefer auth_token_file) attached to later same-origin requests."
                 },
+                "auth_token_file": {"type":"string", "description":"set_auth: path to a file containing the credential. Preferred over auth_token: the value is read byte-exact and never transcribed."},
+                "auth_token": {"type":"string", "description":"set_auth: the credential value directly (short tokens only)."},
+                "auth_header_name": {"type":"string", "description":"set_auth: header carrying the credential (default: Authorization)."},
+                "auth_scheme": {"type":"string", "description":"set_auth: scheme prefix for the header value (default: Bearer; empty string stores the raw token)."},
                 "session": {
                     "type": "string",
                     "description": "Session name for cookie persistence (default: 'default')."
@@ -282,7 +313,7 @@ impl Tool for HttpFlowTool {
             return Err(anyhow::anyhow!(
                 "httpflow needs `action` (or `url`). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \"method\": \"GET\"}}. \
-                 Valid actions: request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies."
+                 Valid actions: request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth."
             ));
         }
         let session_name = params.session.as_deref().unwrap_or("default");
@@ -299,8 +330,9 @@ impl Tool for HttpFlowTool {
             }
             "clear_session" => self.clear_session(session_name, &ctx.session_id).await,
             "show_cookies" => self.show_cookies(session_name, &ctx.session_id).await,
+            "set_auth" => self.set_auth(&params, session_name, &ctx.session_id).await,
             _ => Err(anyhow::anyhow!(
-                "Unknown action: {}. Use request, compare_actors, compare_preview, get_csrf, clear_session, or show_cookies.",
+                "Unknown action: {}. Use request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, or set_auth.",
                 action
             )),
         }
@@ -631,6 +663,31 @@ impl HttpFlowTool {
                 }
             }
 
+            // Attach the session's stored auth header (set via
+            // `set_auth`) when the caller did not set that header
+            // explicitly on this request. Same-origin only, like the
+            // cookie jar: a stored credential must never leak to a
+            // redirect target on another origin.
+            if same_origin {
+                let stored = {
+                    let auth = self.auth_headers.read().await;
+                    auth.get(&(
+                        ctx.session_id.clone(),
+                        session_name.to_string(),
+                        initial_origin.ascii_serialization(),
+                    ))
+                    .cloned()
+                };
+                if let Some((name, value)) = stored {
+                    let overridden = params.headers.as_ref().is_some_and(|headers| {
+                        headers.keys().any(|key| key.eq_ignore_ascii_case(&name))
+                    });
+                    if !overridden {
+                        request_builder = request_builder.header(name.as_str(), value.as_str());
+                    }
+                }
+            }
+
             // Add body for POST/PUT/PATCH
             if let Some(ref body) = current_body
                 && !body.is_empty()
@@ -887,12 +944,81 @@ impl HttpFlowTool {
         None
     }
 
+    /// Store an auth credential on the session, bound to the origin of
+    /// `url`. The value comes from `auth_token_file` when given (the
+    /// model writes the token to a file once, byte-exact, and never
+    /// transcribes it again) or from `auth_token` directly. The stored
+    /// value is never echoed back; the confirmation reports only the
+    /// header name and value length.
+    async fn set_auth(
+        &self,
+        params: &HttpFlowInput,
+        session_name: &str,
+        owner: &str,
+    ) -> Result<ToolOutput> {
+        let url = params
+            .url
+            .as_deref()
+            .context("set_auth requires `url` (its origin binds the credential)")?;
+        let parsed = Url::parse(url).context(format!("Invalid URL: {url}"))?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+            "set_auth requires an HTTP(S) URL"
+        );
+        let origin = parsed.origin().ascii_serialization();
+
+        let token = if let Some(file) = params.auth_token_file.as_deref() {
+            let raw = std::fs::read_to_string(file)
+                .with_context(|| format!("reading auth token file {file}"))?;
+            raw.trim().to_string()
+        } else if let Some(token) = params.auth_token.as_deref() {
+            token.trim().to_string()
+        } else {
+            anyhow::bail!("set_auth requires `auth_token_file` (preferred) or `auth_token`");
+        };
+        anyhow::ensure!(!token.is_empty(), "the auth credential is empty");
+        anyhow::ensure!(
+            !token.contains(char::is_whitespace),
+            "the auth credential contains whitespace; it was probably truncated or \
+             wrapped in transit — re-capture it to a file and retry"
+        );
+
+        let header_name = params
+            .auth_header_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Authorization")
+            .to_string();
+        let scheme = params.auth_scheme.as_deref().unwrap_or("Bearer").trim();
+        let value = if scheme.is_empty() {
+            token
+        } else {
+            format!("{scheme} {token}")
+        };
+        let value_len = value.len();
+        self.auth_headers.write().await.insert(
+            (owner.to_string(), session_name.to_string(), origin.clone()),
+            (header_name.clone(), value),
+        );
+        Ok(ToolOutput::new(format!(
+            "Auth stored for session '{session_name}' on {origin}: header {header_name} \
+             ({value_len} chars) will be attached automatically to same-origin requests \
+             in this session. The value is not echoed; reference the session, not the token."
+        )))
+    }
+
     async fn clear_session(&self, session_name: &str, owner: &str) -> Result<ToolOutput> {
         let mut sessions = self.sessions.write().await;
         sessions
             .retain(|(session_owner, name, _), _| session_owner != owner || name != session_name);
+        drop(sessions);
+        self.auth_headers
+            .write()
+            .await
+            .retain(|(session_owner, name, _), _| session_owner != owner || name != session_name);
         Ok(ToolOutput::new(format!(
-            "Session '{}' cleared. Cookies deleted.",
+            "Session '{}' cleared. Cookies and stored auth deleted.",
             session_name
         )))
     }

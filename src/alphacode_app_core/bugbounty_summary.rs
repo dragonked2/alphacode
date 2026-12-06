@@ -42,8 +42,12 @@ impl SummaryStatus {
 /// reports can be diffed and consumed mechanically across sessions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolRunSummary {
-    /// Tool that ran.
+    /// Tool the task declared.
     pub tool: String,
+    /// Binary that actually executed when resolution substituted a
+    /// fallback for the declared tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_tool: Option<String>,
     /// Task the run belonged to.
     pub task_id: String,
     /// completed | partial | failed.
@@ -103,6 +107,7 @@ impl ToolRunSummary {
         artifacts.extend(coverage.raw_artifacts.iter().cloned());
         Self {
             tool: coverage.tool.clone(),
+            resolved_tool: coverage.resolved_tool.clone(),
             task_id: coverage.task_id.clone(),
             status,
             targets_tested: coverage.inputs_attempted,
@@ -120,7 +125,7 @@ impl ToolRunSummary {
 
     /// The summary as a JSON value, in the specification's shape.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut value = json!({
             "tool": self.tool,
             "task_id": self.task_id,
             "status": self.status.as_str(),
@@ -134,7 +139,11 @@ impl ToolRunSummary {
             "artifacts": self.artifacts,
             "omitted_lines": self.omitted_lines,
             "stop_reason": self.stop_reason,
-        })
+        });
+        if let Some(resolved) = &self.resolved_tool {
+            value["resolved_tool"] = json!(resolved);
+        }
+        value
     }
 
     /// One-line rendering for reports and terminal output.
@@ -179,6 +188,7 @@ mod tests {
             target: "example.test".into(),
             task_id: "recon_subfinder".into(),
             tool: "subfinder".into(),
+            resolved_tool: None,
             inputs_planned: successful + failed.len() + deferred.len(),
             inputs_attempted: successful + failed.len(),
             successful_calls: successful,
@@ -210,6 +220,26 @@ mod tests {
         let value = summary.to_json();
         assert_eq!(value["status"], "partial");
         assert_eq!(value["tool"], "subfinder");
+    }
+
+    #[test]
+    fn summary_attributes_the_declared_tool_and_names_the_fallback() {
+        // Regression (v1.1.36 benchmark): an `amass` task whose binary
+        // was missing ran the `subfinder` fallback, and the summary
+        // reported the execution as subfinder's — the operator could
+        // not tell which tools had actually been exercised.
+        let mut cov = coverage(1, vec![], vec![]);
+        cov.tool = "amass".into();
+        cov.resolved_tool = Some("subfinder".into());
+        let summary = ToolRunSummary::from_coverage(&cov, vec![], 3);
+        assert_eq!(summary.tool, "amass");
+        assert_eq!(summary.resolved_tool.as_deref(), Some("subfinder"));
+        let value = summary.to_json();
+        assert_eq!(value["tool"], "amass");
+        assert_eq!(value["resolved_tool"], "subfinder");
+        // No substitution, no field.
+        let plain = ToolRunSummary::from_coverage(&coverage(1, vec![], vec![]), vec![], 1);
+        assert!(plain.to_json().get("resolved_tool").is_none());
     }
 
     #[test]

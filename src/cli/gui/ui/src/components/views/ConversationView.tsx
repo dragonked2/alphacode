@@ -36,6 +36,7 @@ import { BrandMark } from '../layout/BrandMark';
 import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
+import { ScrollFollower } from '../../utils/scrollFollow';
 import { ToolCallsCard } from '../tools';
 
 interface ConversationViewProps {
@@ -85,13 +86,21 @@ export function ConversationView({
   const isAr = lang === 'ar';
   const { activeTab, openSettingsSection, setToolsCatalogOpen } = useApp();
   const transcriptRef = useRef<HTMLDivElement>(null);
-  const followLatest = useRef(true);
+  const follower = useRef(new ScrollFollower());
   const [showLatest, setShowLatest] = useState(false);
 
   const scrollToLatest = useCallback(() => {
     const transcript = transcriptRef.current;
-    if (transcript) transcript.scrollTop = transcript.scrollHeight;
-    followLatest.current = true;
+    if (transcript) {
+      // Record the target height before scrolling so the scroll events the
+      // jump itself triggers cannot unpin the follow state (see
+      // utils/scrollFollow.ts).
+      follower.current.followLatest();
+      follower.current.noteProgrammaticScroll(transcript.scrollHeight);
+      transcript.scrollTop = transcript.scrollHeight;
+    } else {
+      follower.current.followLatest();
+    }
     setShowLatest(false);
   }, []);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -190,12 +199,26 @@ export function ConversationView({
   }, [chatId, scrollToLatest]);
 
   useEffect(() => {
-    if (activeTab === 'chat' && !searchOpen && followLatest.current && messages.length > 0) {
-      const frame = window.requestAnimationFrame(() => {
-        if (followLatest.current) scrollToLatest();
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }
+    if (activeTab !== 'chat' || searchOpen || messages.length === 0) return;
+    // A prompt the user just sent always re-pins the view to the bottom,
+    // even if they had scrolled up to read history before sending.
+    const last = messages[messages.length - 1];
+    if (last?.role === 'user') follower.current.followLatest();
+    if (!follower.current.isFollowing) return;
+    // Scroll now, once after the next frame, and once after late layout
+    // (markdown, images, tool cards) settles, so streamed growth cannot
+    // strand the view above the newest message.
+    scrollToLatest();
+    const frame = window.requestAnimationFrame(() => {
+      if (follower.current.isFollowing) scrollToLatest();
+    });
+    const timer = window.setTimeout(() => {
+      if (follower.current.isFollowing) scrollToLatest();
+    }, 90);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
   }, [activeTab, messages, searchOpen, scrollToLatest]);
 
   // Compute matching messages
@@ -615,9 +638,15 @@ export function ConversationView({
         onScroll={event => {
           if (activeTab !== 'chat') return;
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
-          const atLatest = scrollHeight - scrollTop - clientHeight < 48;
-          followLatest.current = atLatest;
-          setShowLatest(!atLatest);
+          const following = follower.current.handleScroll({ scrollHeight, scrollTop, clientHeight });
+          setShowLatest(!following);
+        }}
+        onLoadCapture={event => {
+          // Media inside a message finishing loading grows the transcript
+          // after the follow scroll; re-pin while following.
+          if ((event.target as HTMLElement).tagName === 'IMG' && follower.current.isFollowing) {
+            scrollToLatest();
+          }
         }}
         className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6 space-y-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
@@ -649,7 +678,7 @@ export function ConversationView({
 
               {/* Skeleton Message Bubbles */}
               <div className="space-y-4">
-                <div className="flex justify-end gap-3 animate-pulse">
+                <div className="flex justify-end gap-3">
                   <div
                     className="w-[58%] rounded-2xl p-4 space-y-2 border"
                     style={{
@@ -657,8 +686,8 @@ export function ConversationView({
                       borderColor: 'rgba(245, 196, 81, 0.18)',
                     }}
                   >
-                    <div className="h-3 w-3/4 rounded bg-white/10" />
-                    <div className="h-3 w-1/2 rounded bg-white/10" />
+                    <div className="h-3 w-3/4 rounded ac-skeleton ac-skeleton--shimmer" />
+                    <div className="h-3 w-1/2 rounded ac-skeleton ac-skeleton--shimmer" />
                   </div>
                   <div
                     className="w-7 h-7 rounded-full shrink-0"
@@ -666,7 +695,7 @@ export function ConversationView({
                   />
                 </div>
 
-                <div className="flex justify-start gap-3 animate-pulse">
+                <div className="flex justify-start gap-3">
                   <div
                     className="w-7 h-7 rounded-full shrink-0"
                     style={{ background: 'var(--ac-bg-elevated)', border: '1px solid var(--ac-border)' }}
@@ -679,13 +708,13 @@ export function ConversationView({
                     }}
                   >
                     <div className="h-3 w-1/3 rounded bg-amber-400/15" />
-                    <div className="h-3 w-full rounded bg-white/10" />
-                    <div className="h-3 w-5/6 rounded bg-white/10" />
-                    <div className="h-3 w-2/3 rounded bg-white/10" />
+                    <div className="h-3 w-full rounded ac-skeleton ac-skeleton--shimmer" />
+                    <div className="h-3 w-5/6 rounded ac-skeleton ac-skeleton--shimmer" />
+                    <div className="h-3 w-2/3 rounded ac-skeleton ac-skeleton--shimmer" />
                   </div>
                 </div>
 
-                <div className="flex justify-end gap-3 animate-pulse">
+                <div className="flex justify-end gap-3">
                   <div
                     className="w-[44%] rounded-2xl p-3.5 space-y-2 border"
                     style={{
@@ -693,7 +722,7 @@ export function ConversationView({
                       borderColor: 'rgba(245, 196, 81, 0.14)',
                     }}
                   >
-                    <div className="h-3 w-4/5 rounded bg-white/10" />
+                    <div className="h-3 w-4/5 rounded ac-skeleton ac-skeleton--shimmer" />
                   </div>
                   <div
                     className="w-7 h-7 rounded-full shrink-0"

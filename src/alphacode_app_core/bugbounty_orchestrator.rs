@@ -113,7 +113,16 @@ impl BountyTask {
 pub struct TaskCoverage {
     pub target: String,
     pub task_id: String,
+    /// The tool the task declared. Summaries attribute the attempt to
+    /// this tool; the binary that actually ran (a fallback substitute)
+    /// is `resolved_tool`. Before the split, a missing `amass` that fell
+    /// back to `subfinder` was reported as a subfinder execution, so the
+    /// run summary mislabelled which tools had actually been exercised.
     pub tool: String,
+    /// The binary that actually executed, when tool resolution
+    /// substituted a fallback for the declared tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_tool: Option<String>,
     pub inputs_planned: usize,
     pub inputs_attempted: usize,
     pub successful_calls: usize,
@@ -309,6 +318,205 @@ fn split_host_port(candidate: &str) -> Option<(String, u16)> {
 
     let port: u16 = port_text.trim().parse().ok()?;
     (port > 0).then(|| (host.to_string(), port))
+}
+
+/// The shape of the operator-supplied target, decided once at construction.
+///
+/// Until this existed the raw target string was fed verbatim to every tool:
+/// a URL target (`http://127.0.0.1:3000`) was handed to the subdomain
+/// enumerators as their `domain` argument, they rejected it, and every
+/// downstream task starved behind the failed dependencies. Classification
+/// is explicit now: the plan, the hydration and the report all read the
+/// profile instead of re-guessing the shape from the string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetShape {
+    /// A bare DNS name (`example.com`): subdomain enumeration applies.
+    Domain,
+    /// A single host/URL (`http://127.0.0.1:3000`, `example.com:8443`,
+    /// `localhost:3000`): one web service is the whole surface.
+    Url,
+}
+
+/// Everything the workflow needs to know about the target's shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetProfile {
+    /// The target exactly as supplied.
+    pub raw: String,
+    pub shape: TargetShape,
+    /// The URL surface tools seed from (`https://example.com` for a domain
+    /// target, the URL itself for a URL target).
+    pub root_url: String,
+    /// The bare host (no scheme, port, path or userinfo): `127.0.0.1`,
+    /// `app.example.com`. This is what DNS-shaped tools may receive.
+    pub dns_host: String,
+    /// The DNS name subdomain/archive tools may enumerate, when the host
+    /// is a dotted DNS name. `None` for IP literals, `localhost` and
+    /// single-label hosts — there is nothing to enumerate.
+    pub recon_domain: Option<String>,
+    /// Whether subdomain enumeration and archive mining can yield
+    /// anything at all for this target.
+    pub domain_recon_applicable: bool,
+}
+
+impl TargetProfile {
+    /// One-line operator-facing description, printed at run start.
+    pub fn describe(&self) -> String {
+        match self.shape {
+            TargetShape::Domain => format!(
+                "domain target {}; subdomain enumeration and archive mining apply",
+                self.raw
+            ),
+            TargetShape::Url if self.domain_recon_applicable => format!(
+                "URL target {}; host {} also gets domain recon",
+                self.raw,
+                self.recon_domain.as_deref().unwrap_or_default()
+            ),
+            TargetShape::Url => format!(
+                "single-host URL target {}; no subdomain enumeration or archive mining applies",
+                self.raw
+            ),
+        }
+    }
+}
+
+/// Classify the operator-supplied target string.
+///
+/// A scheme, a port, an IP literal or a single-label host all make the
+/// target a single host; only a bare dotted DNS name is a domain target.
+/// The classification never rewrites the target for scope purposes — the
+/// scope policy still sees the raw string — it only decides which plan
+/// steps and tool arguments make sense.
+pub fn classify_target(target: &str) -> TargetProfile {
+    let raw = target.trim().to_string();
+    let lower = raw.to_ascii_lowercase();
+    let has_scheme = lower.starts_with("http://") || lower.starts_with("https://");
+
+    // Authority: scheme and path/query/fragment removed, userinfo removed.
+    let after_scheme = if has_scheme {
+        raw.split_once("://").map(|(_, rest)| rest).unwrap_or(&raw)
+    } else {
+        raw.as_str()
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+
+    // Host without port (split_host_port keeps brackets on IPv6 hosts).
+    let (dns_host, has_port) = match split_host_port(authority) {
+        Some((host, _port)) => (host, true),
+        None => (authority.to_string(), false),
+    };
+    let dns_host = dns_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+
+    let is_ip = dns_host.parse::<std::net::IpAddr>().is_ok();
+    let is_localhost = dns_host.eq_ignore_ascii_case("localhost");
+    let recon_domain = if !is_ip && !is_localhost && is_hostname(&dns_host) {
+        Some(dns_host.clone())
+    } else {
+        None
+    };
+    let domain_recon_applicable = recon_domain.is_some();
+
+    if !has_scheme && !has_port && !is_ip && recon_domain.is_some() {
+        return TargetProfile {
+            root_url: format!("https://{raw}"),
+            shape: TargetShape::Domain,
+            dns_host,
+            recon_domain,
+            domain_recon_applicable,
+            raw,
+        };
+    }
+
+    // Single-host target. The scheme for a bare authority follows the
+    // host: loopback, IP literals and single-label hosts are plain HTTP
+    // in practice; a public DNS name with an explicit port keeps HTTPS.
+    let root_url = if has_scheme {
+        raw.clone()
+    } else if is_ip || is_localhost || recon_domain.is_none() {
+        format!("http://{raw}")
+    } else {
+        format!("https://{raw}")
+    };
+    TargetProfile {
+        raw,
+        shape: TargetShape::Url,
+        root_url,
+        dns_host,
+        recon_domain,
+        domain_recon_applicable,
+    }
+}
+
+/// A plan step the target's shape makes meaningless, recorded at plan
+/// time with its reason instead of being inserted to fail at runtime.
+///
+/// The v1.1.36 Juice Shop run inserted subdomain enumeration for a
+/// loopback URL target; the steps failed, the report counted the
+/// failures, and their dependents starved. A skipped step is stated up
+/// front and never counted as attempted work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedPlanStep {
+    pub task_id: String,
+    pub tool: String,
+    pub reason: String,
+}
+
+/// The plan steps skipped for a target profile, with reasons. Shared by
+/// `initialize` (which omits them from the graph) and the CLI (which
+/// prints them before the run), so the two can never disagree.
+pub fn plan_skips(profile: &TargetProfile) -> Vec<SkippedPlanStep> {
+    if profile.domain_recon_applicable {
+        return Vec::new();
+    }
+    let reason = format!(
+        "target {} is a single host ({}); there is no domain to enumerate",
+        profile.raw, profile.dns_host
+    );
+    let archive_reason = format!(
+        "archive mining needs a public domain; target {} is a single host ({})",
+        profile.raw, profile.dns_host
+    );
+    vec![
+        SkippedPlanStep {
+            task_id: "recon_subfinder".into(),
+            tool: "subfinder".into(),
+            reason: reason.clone(),
+        },
+        SkippedPlanStep {
+            task_id: "recon_amass".into(),
+            tool: "amass".into(),
+            reason: reason.clone(),
+        },
+        SkippedPlanStep {
+            task_id: "recon_assetfinder".into(),
+            tool: "assetfinder".into(),
+            reason: reason.clone(),
+        },
+        SkippedPlanStep {
+            task_id: "surface_dns_watch".into(),
+            tool: "dnsx".into(),
+            reason: "no discovered subdomains to watch; the seed host is probed directly".into(),
+        },
+        SkippedPlanStep {
+            task_id: "surface_gau".into(),
+            tool: "gau".into(),
+            reason: archive_reason.clone(),
+        },
+        SkippedPlanStep {
+            task_id: "surface_waybackurls".into(),
+            tool: "waybackurls".into(),
+            reason: archive_reason,
+        },
+    ]
 }
 
 /// Recover a port number from a scanner line.
@@ -522,6 +730,17 @@ pub struct BugBountyOrchestrator {
         Arc<RwLock<crate::alphacode_security_core::investigation::InvestigationIntelligence>>,
     /// The target domain or URL
     pub target: String,
+    /// The target's classified shape, computed once at construction.
+    pub target_profile: TargetProfile,
+    /// Plan steps omitted at `initialize` time because the target's
+    /// shape makes them meaningless, each with its reason.
+    pub skipped_plan_steps: Arc<RwLock<Vec<SkippedPlanStep>>>,
+    /// Tasks whose failure is final for this run (permanent error, or
+    /// retries exhausted), with the failure reason. A terminally failed
+    /// dependency no longer starves its dependents: they run with
+    /// whatever inputs hydration can build (the seed target at minimum)
+    /// and fail honestly if even that is impossible.
+    pub terminal_task_failures: Arc<RwLock<HashMap<String, String>>>,
     /// Durable experiment outcomes prevent replaying a dead end on unchanged evidence.
     pub hypothesis_trials: Arc<
         RwLock<
@@ -612,6 +831,9 @@ impl BugBountyOrchestrator {
     pub fn new(target: impl Into<String>) -> Self {
         let target: String = target.into();
         Self {
+            target_profile: classify_target(&target),
+            skipped_plan_steps: Arc::new(RwLock::new(Vec::new())),
+            terminal_task_failures: Arc::new(RwLock::new(HashMap::new())),
             target: target.clone(),
             hypothesis_trials: Arc::new(RwLock::new(Default::default())),
             program_rules: Arc::new(RwLock::new(Default::default())),
@@ -1093,68 +1315,92 @@ impl BugBountyOrchestrator {
     }
 
     /// Initialize the orchestrator with default tasks for the target.
+    ///
+    /// The plan is built from the target's classified profile: domain
+    /// tools receive the recon domain (never the raw target string,
+    /// which for a URL target is not a domain at all), steps the shape
+    /// makes meaningless are recorded in `skipped_plan_steps` instead of
+    /// being inserted to fail, and the seed URL is recorded up front so
+    /// surface hydration always has the target itself to start from.
     pub async fn initialize(&self) -> Result<()> {
         self.gap_audit.write().await.plan_surface(&self.target);
-        let target = self.target.clone();
+        let profile = self.target_profile.clone();
+        let domain_recon = profile.domain_recon_applicable;
+        let recon_domain = profile.recon_domain.clone().unwrap_or_default();
+        {
+            let mut skipped = self.skipped_plan_steps.write().await;
+            *skipped = plan_skips(&profile);
+        }
         let mut tasks = self.tasks.write().await;
 
-        // Phase 1: Reconnaissance
-        tasks.insert(
-            "recon_subfinder".to_string(),
-            BountyTask {
-                id: "recon_subfinder".to_string(),
-                name: "Subdomain Enumeration (subfinder)".to_string(),
-                description: "Passive subdomain enumeration using subfinder".to_string(),
-                tool: "subfinder".to_string(),
-                params: serde_json::json!({"domain": target, "all": true}),
-                phase: BountyPhase::Reconnaissance,
-                completed: false,
-                result: None,
-                dependencies: vec![],
-                priority: 1,
-                estimated_duration: 120,
-                retry_count: 0,
-                max_retries: 3,
-            },
-        );
+        // Phase 1: Reconnaissance (domain-shaped steps only when the
+        // target has a domain to enumerate)
+        if domain_recon {
+            tasks.insert(
+                "recon_subfinder".to_string(),
+                BountyTask {
+                    id: "recon_subfinder".to_string(),
+                    name: "Subdomain Enumeration (subfinder)".to_string(),
+                    description: "Passive subdomain enumeration using subfinder".to_string(),
+                    tool: "subfinder".to_string(),
+                    params: serde_json::json!({"domain": recon_domain, "all": true}),
+                    phase: BountyPhase::Reconnaissance,
+                    completed: false,
+                    result: None,
+                    dependencies: vec![],
+                    priority: 1,
+                    estimated_duration: 120,
+                    retry_count: 0,
+                    max_retries: 3,
+                },
+            );
 
-        tasks.insert(
-            "recon_amass".to_string(),
-            BountyTask {
-                id: "recon_amass".to_string(),
-                name: "Subdomain Enumeration (amass)".to_string(),
-                description: "In-depth subdomain enumeration using amass".to_string(),
-                tool: "amass".to_string(),
-                params: serde_json::json!({"domain": target, "passive": true}),
-                phase: BountyPhase::Reconnaissance,
-                completed: false,
-                result: None,
-                dependencies: vec![],
-                priority: 2,
-                estimated_duration: 300,
-                retry_count: 0,
-                max_retries: 3,
-            },
-        );
+            tasks.insert(
+                "recon_amass".to_string(),
+                BountyTask {
+                    id: "recon_amass".to_string(),
+                    name: "Subdomain Enumeration (amass)".to_string(),
+                    description: "In-depth subdomain enumeration using amass".to_string(),
+                    tool: "amass".to_string(),
+                    params: serde_json::json!({"domain": recon_domain, "passive": true}),
+                    phase: BountyPhase::Reconnaissance,
+                    completed: false,
+                    result: None,
+                    dependencies: vec![],
+                    priority: 2,
+                    estimated_duration: 300,
+                    retry_count: 0,
+                    max_retries: 3,
+                },
+            );
 
-        tasks.insert(
-            "recon_assetfinder".to_string(),
-            BountyTask {
-                id: "recon_assetfinder".to_string(),
-                name: "Asset Discovery (assetfinder)".to_string(),
-                description: "Find related domains and subdomains".to_string(),
-                tool: "assetfinder".to_string(),
-                params: serde_json::json!({"domain": target}),
-                phase: BountyPhase::Reconnaissance,
-                completed: false,
-                result: None,
-                dependencies: vec![],
-                priority: 3,
-                estimated_duration: 60,
-                retry_count: 0,
-                max_retries: 3,
-            },
-        );
+            tasks.insert(
+                "recon_assetfinder".to_string(),
+                BountyTask {
+                    id: "recon_assetfinder".to_string(),
+                    name: "Asset Discovery (assetfinder)".to_string(),
+                    description: "Find related domains and subdomains".to_string(),
+                    tool: "assetfinder".to_string(),
+                    params: serde_json::json!({"domain": recon_domain}),
+                    phase: BountyPhase::Reconnaissance,
+                    completed: false,
+                    result: None,
+                    dependencies: vec![],
+                    priority: 3,
+                    estimated_duration: 60,
+                    retry_count: 0,
+                    max_retries: 3,
+                },
+            );
+        }
+
+        // Dependencies the surface phase may legitimately wait on: the
+        // recon steps that were actually planned for this target shape.
+        let recon_deps: Vec<String> = if domain_recon {
+            vec!["recon_subfinder".to_string(), "recon_amass".to_string()]
+        } else {
+            Vec::new()
+        };
 
         tasks.insert(
             "recon_dnsx".to_string(),
@@ -1163,7 +1409,7 @@ impl BugBountyOrchestrator {
                 name: "DNS Enumeration (dnsx)".to_string(),
                 description: "DNS record enumeration and resolution".to_string(),
                 tool: "dnsx".to_string(),
-                params: serde_json::json!({"domain": target}),
+                params: serde_json::json!({"domain": profile.dns_host}),
                 phase: BountyPhase::Reconnaissance,
                 completed: false,
                 result: None,
@@ -1175,12 +1421,14 @@ impl BugBountyOrchestrator {
             },
         );
 
-        let mut dns_watch = tasks["recon_dnsx"].clone();
-        dns_watch.id = "surface_dns_watch".into();
-        dns_watch.name = "DNS watch over discovered in-scope hosts".into();
-        dns_watch.phase = BountyPhase::AttackSurfaceMapping;
-        dns_watch.dependencies = vec!["recon_subfinder".into(), "recon_amass".into()];
-        tasks.insert(dns_watch.id.clone(), dns_watch);
+        if domain_recon {
+            let mut dns_watch = tasks["recon_dnsx"].clone();
+            dns_watch.id = "surface_dns_watch".into();
+            dns_watch.name = "DNS watch over discovered in-scope hosts".into();
+            dns_watch.phase = BountyPhase::AttackSurfaceMapping;
+            dns_watch.dependencies = recon_deps.clone();
+            tasks.insert(dns_watch.id.clone(), dns_watch);
+        }
 
         // Phase 2: Attack Surface Mapping
         tasks.insert(
@@ -1194,7 +1442,7 @@ impl BugBountyOrchestrator {
                 phase: BountyPhase::AttackSurfaceMapping,
                 completed: false,
                 result: None,
-                dependencies: vec!["recon_subfinder".to_string(), "recon_amass".to_string()],
+                dependencies: recon_deps.clone(),
                 priority: 1,
                 estimated_duration: 120,
                 retry_count: 0,
@@ -1221,43 +1469,45 @@ impl BugBountyOrchestrator {
             },
         );
 
-        tasks.insert(
-            "surface_gau".to_string(),
-            BountyTask {
-                id: "surface_gau".to_string(),
-                name: "URL Discovery (gau)".to_string(),
-                description: "Get all URLs from Wayback Machine, Common Crawl, OTX".to_string(),
-                tool: "gau".to_string(),
-                params: serde_json::json!({"domain": target}),
-                phase: BountyPhase::AttackSurfaceMapping,
-                completed: false,
-                result: None,
-                dependencies: vec![],
-                priority: 3,
-                estimated_duration: 120,
-                retry_count: 0,
-                max_retries: 3,
-            },
-        );
+        if domain_recon {
+            tasks.insert(
+                "surface_gau".to_string(),
+                BountyTask {
+                    id: "surface_gau".to_string(),
+                    name: "URL Discovery (gau)".to_string(),
+                    description: "Get all URLs from Wayback Machine, Common Crawl, OTX".to_string(),
+                    tool: "gau".to_string(),
+                    params: serde_json::json!({"domain": recon_domain}),
+                    phase: BountyPhase::AttackSurfaceMapping,
+                    completed: false,
+                    result: None,
+                    dependencies: vec![],
+                    priority: 3,
+                    estimated_duration: 120,
+                    retry_count: 0,
+                    max_retries: 3,
+                },
+            );
 
-        tasks.insert(
-            "surface_waybackurls".to_string(),
-            BountyTask {
-                id: "surface_waybackurls".to_string(),
-                name: "Wayback URLs (waybackurls)".to_string(),
-                description: "Pull URLs from Wayback Machine".to_string(),
-                tool: "waybackurls".to_string(),
-                params: serde_json::json!({"domain": target}),
-                phase: BountyPhase::AttackSurfaceMapping,
-                completed: false,
-                result: None,
-                dependencies: vec![],
-                priority: 4,
-                estimated_duration: 60,
-                retry_count: 0,
-                max_retries: 3,
-            },
-        );
+            tasks.insert(
+                "surface_waybackurls".to_string(),
+                BountyTask {
+                    id: "surface_waybackurls".to_string(),
+                    name: "Wayback URLs (waybackurls)".to_string(),
+                    description: "Pull URLs from Wayback Machine".to_string(),
+                    tool: "waybackurls".to_string(),
+                    params: serde_json::json!({"domain": recon_domain}),
+                    phase: BountyPhase::AttackSurfaceMapping,
+                    completed: false,
+                    result: None,
+                    dependencies: vec![],
+                    priority: 4,
+                    estimated_duration: 60,
+                    retry_count: 0,
+                    max_retries: 3,
+                },
+            );
+        }
 
         tasks.insert(
             "surface_feroxbuster".to_string(),
@@ -1502,7 +1752,59 @@ impl BugBountyOrchestrator {
             },
         );
 
+        drop(tasks);
+        // The seed: the target's own root URL is in the URL accumulator
+        // from the start, so surface hydration has a starting point even
+        // before — or entirely without — subdomain discovery. The
+        // workflow previously never recorded it, which is why a target
+        // whose recon produced nothing left every crawler and scanner
+        // with an empty input set.
+        self.record_url(profile.root_url.clone()).await;
         Ok(())
+    }
+
+    /// Repair a restored plan against the current target profile.
+    ///
+    /// `--resume` restores the task graph from `state.json` verbatim.
+    /// A state file written before target classification existed (or by
+    /// a run whose plan was built for a different understanding of the
+    /// target) replays the dead plan exactly: the v1.1.36 loopback
+    /// state's resume re-printed the summary and exited
+    /// `tasks_remaining` without running anything, because the restored
+    /// graph still fed a URL to the domain tools and starved the rest.
+    /// Repair drops not-yet-completed tasks the current profile would
+    /// never plan, un-links dependents from removed tasks, refreshes
+    /// the recorded skips, and re-seeds the root URL. Completed tasks
+    /// are history and are never rewritten.
+    ///
+    /// Returns the ids of the tasks removed.
+    pub async fn repair_plan_for_profile(&self) -> Vec<String> {
+        let skips = plan_skips(&self.target_profile);
+        let skip_ids: HashSet<&str> = skips.iter().map(|step| step.task_id.as_str()).collect();
+        let mut removed: Vec<String> = Vec::new();
+        if !skip_ids.is_empty() {
+            let mut tasks = self.tasks.write().await;
+            let doomed: Vec<String> = tasks
+                .values()
+                .filter(|task| !task.completed && skip_ids.contains(task.id.as_str()))
+                .map(|task| task.id.clone())
+                .collect();
+            for id in &doomed {
+                tasks.remove(id);
+            }
+            if !doomed.is_empty() {
+                let surviving: HashSet<String> = tasks.keys().cloned().collect();
+                for task in tasks.values_mut() {
+                    task.dependencies
+                        .retain(|dep| surviving.contains(dep.as_str()));
+                }
+            }
+            removed = doomed;
+        }
+        *self.skipped_plan_steps.write().await = skips;
+        self.record_url(self.target_profile.root_url.clone()).await;
+        removed.sort();
+        removed
     }
 
     /// Get all tasks for a specific phase.
@@ -1749,6 +2051,10 @@ impl BugBountyOrchestrator {
             task.tool.clone()
         };
         self.ingest_tool_output(&tool, &result).await;
+        // A task that eventually succeeded has no outstanding terminal
+        // failure: an earlier attempt may have been recorded terminal
+        // before a later wave (new evidence, new fingerprint) re-ran it.
+        self.terminal_task_failures.write().await.remove(task_id);
         Ok(())
     }
 
@@ -2436,6 +2742,7 @@ impl BugBountyOrchestrator {
 
     /// Get all tasks that are ready to execute (all dependencies completed).
     pub async fn get_ready_tasks(&self) -> Vec<BountyTask> {
+        let (terminal, skipped) = self.dep_context().await;
         let tasks = self.tasks.read().await;
         let mut ready: Vec<_> = tasks
             .values()
@@ -2443,7 +2750,7 @@ impl BugBountyOrchestrator {
                 !t.completed
                     && t.dependencies
                         .iter()
-                        .all(|dep| tasks.get(dep).is_some_and(|d| d.completed))
+                        .all(|dep| Self::dep_is_satisfied(&tasks, &terminal, &skipped, dep))
             })
             .cloned()
             .collect();
@@ -2672,6 +2979,7 @@ impl BugBountyOrchestrator {
     /// to the legacy string markers in [`retry_is_safe`].
     async fn note_failed_attempts(&self, wave: &[(String, Result<String>)]) -> HashSet<String> {
         let mut retry_ids = HashSet::new();
+        let mut terminal: Vec<(String, String)> = Vec::new();
         let mut tasks = self.tasks.write().await;
         for (id, result) in wave {
             let Err(err) = result else { continue };
@@ -2680,29 +2988,81 @@ impl BugBountyOrchestrator {
                 RetryClass::Permanent => false,
                 RetryClass::Unknown => retry_is_safe(&err.to_string()),
             };
-            if !retryable {
-                continue;
+            let mut will_retry = false;
+            if retryable
+                && let Some(task) = tasks.get_mut(id)
+                && task.replay_safe()
+                && task.retry_count < task.max_retries
+            {
+                task.retry_count += 1;
+                tracing::warn!(
+                    "Task {} failed (attempt {}/{}); retrying: {err}",
+                    id,
+                    task.retry_count,
+                    task.max_retries,
+                );
+                retry_ids.insert(id.clone());
+                will_retry = true;
             }
-            let Some(task) = tasks.get_mut(id) else {
-                continue;
-            };
-            if !task.replay_safe() || task.retry_count >= task.max_retries {
-                continue;
+            if !will_retry {
+                // No further attempt will be made this run: permanent
+                // error, a non-replay-safe tool, or the retry budget is
+                // spent. Record the failure as terminal so dependents are
+                // released instead of starving behind it (the v1.1.36
+                // loopback run: five failed recon tasks silently blocked
+                // all fifteen downstream tasks for the whole run).
+                terminal.push((id.clone(), err.to_string()));
             }
-            task.retry_count += 1;
-            tracing::warn!(
-                "Task {} failed (attempt {}/{}); retrying: {err}",
-                id,
-                task.retry_count,
-                task.max_retries,
-            );
-            retry_ids.insert(id.clone());
+        }
+        drop(tasks);
+        if !terminal.is_empty() {
+            let mut failures = self.terminal_task_failures.write().await;
+            for (id, reason) in terminal {
+                failures.entry(id).or_insert(reason);
+            }
         }
         retry_ids
     }
 
+    /// Whether a dependency currently releases its dependents: the
+    /// dependency completed, it failed terminally (dependents proceed
+    /// with seed-built inputs), or it was skipped at plan time because
+    /// the target's shape made it meaningless.
+    fn dep_is_satisfied(
+        tasks: &HashMap<String, BountyTask>,
+        terminal: &HashSet<String>,
+        skipped: &HashSet<String>,
+        dep: &str,
+    ) -> bool {
+        match tasks.get(dep) {
+            Some(task) => task.completed || terminal.contains(dep),
+            None => skipped.contains(dep),
+        }
+    }
+
+    /// Snapshot the (terminal failures, skipped steps) id sets the
+    /// dependency checks consult.
+    async fn dep_context(&self) -> (HashSet<String>, HashSet<String>) {
+        let terminal = self
+            .terminal_task_failures
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        let skipped = self
+            .skipped_plan_steps
+            .read()
+            .await
+            .iter()
+            .map(|step| step.task_id.clone())
+            .collect();
+        (terminal, skipped)
+    }
+
     /// Subset of `candidate_ids` whose dependencies are all complete.
     async fn ready_subset(&self, candidate_ids: &[String]) -> Vec<String> {
+        let (terminal, skipped) = self.dep_context().await;
         let tasks = self.tasks.read().await;
         candidate_ids
             .iter()
@@ -2712,7 +3072,7 @@ impl BugBountyOrchestrator {
                         && task
                             .dependencies
                             .iter()
-                            .all(|dep| tasks.get(dep).is_some_and(|d| d.completed))
+                            .all(|dep| Self::dep_is_satisfied(&tasks, &terminal, &skipped, dep))
                 })
             })
             .cloned()
@@ -2891,6 +3251,148 @@ mod tests {
     fn fallback_prefers_the_requested_tool_when_present() {
         let resolved = resolve_tool_with_availability("nuclei", |_| true);
         assert_eq!(resolved, "nuclei");
+    }
+
+    #[test]
+    fn classify_target_distinguishes_domains_from_single_hosts() {
+        let domain = classify_target("example.com");
+        assert_eq!(domain.shape, TargetShape::Domain);
+        assert_eq!(domain.recon_domain.as_deref(), Some("example.com"));
+        assert!(domain.domain_recon_applicable);
+        assert_eq!(domain.root_url, "https://example.com");
+
+        // The benchmark case: a loopback URL is a single host, and no
+        // part of it is a domain.
+        let loopback = classify_target("http://127.0.0.1:3000");
+        assert_eq!(loopback.shape, TargetShape::Url);
+        assert_eq!(loopback.dns_host, "127.0.0.1");
+        assert_eq!(loopback.recon_domain, None);
+        assert!(!loopback.domain_recon_applicable);
+        assert_eq!(loopback.root_url, "http://127.0.0.1:3000");
+
+        // A URL on a public name keeps domain recon for its host.
+        let named = classify_target("https://app.example.com:8443/login");
+        assert_eq!(named.shape, TargetShape::Url);
+        assert_eq!(named.dns_host, "app.example.com");
+        assert_eq!(named.recon_domain.as_deref(), Some("app.example.com"));
+        assert!(named.domain_recon_applicable);
+
+        // Bare host:port and single-label hosts are single hosts too.
+        let bare = classify_target("localhost:3000");
+        assert_eq!(bare.shape, TargetShape::Url);
+        assert_eq!(bare.root_url, "http://localhost:3000");
+        assert!(!bare.domain_recon_applicable);
+        let ip = classify_target("192.0.2.10");
+        assert_eq!(ip.shape, TargetShape::Url);
+        assert!(!ip.domain_recon_applicable);
+    }
+
+    #[tokio::test]
+    async fn url_target_plan_skips_domain_recon_and_seeds_the_root_url() {
+        // Regression (v1.1.36 Juice Shop benchmark): the plan fed the
+        // raw URL to the subdomain enumerators as their domain, they
+        // failed, and every downstream task starved. The plan for a
+        // single-host target must contain no domain-recon steps, the
+        // surface phase must be runnable immediately, and the seed URL
+        // must be recorded before anything runs.
+        let orch = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        orch.initialize().await.unwrap();
+        let tasks = orch.tasks.read().await;
+        for absent in [
+            "recon_subfinder",
+            "recon_amass",
+            "recon_assetfinder",
+            "surface_gau",
+            "surface_waybackurls",
+            "surface_dns_watch",
+        ] {
+            assert!(!tasks.contains_key(absent), "{absent} must not be planned");
+        }
+        let httpx = tasks.get("surface_httpx").unwrap();
+        assert!(
+            httpx.dependencies.is_empty(),
+            "surface phase must not wait on skipped recon: {:?}",
+            httpx.dependencies
+        );
+        drop(tasks);
+        assert!(
+            orch.urls.read().await.contains("http://127.0.0.1:3000"),
+            "the seed URL must be recorded at plan time"
+        );
+    }
+
+    #[tokio::test]
+    async fn skipped_steps_are_recorded_with_reasons_for_url_targets() {
+        let orch = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        orch.initialize().await.unwrap();
+        let skipped = orch.skipped_plan_steps.read().await;
+        assert!(skipped.iter().any(|s| s.task_id == "recon_subfinder"));
+        assert!(skipped.iter().any(|s| s.task_id == "surface_gau"));
+        assert!(
+            skipped.iter().all(|s| !s.reason.is_empty()),
+            "every skipped step must carry its reason"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_repair_drops_unplanned_tasks_and_unlinks_dependents() {
+        // A state file from a pre-classification run holds the dead
+        // plan: domain tools planned for a loopback URL, the surface
+        // phase depending on them. Repair must remove the unplanned
+        // tasks, free the dependent, and re-seed — completed work is
+        // history and stays.
+        let orch = BugBountyOrchestrator::new("http://127.0.0.1:3000");
+        {
+            let mut tasks = orch.tasks.write().await;
+            let mut legacy = BountyTask {
+                id: "recon_subfinder".to_string(),
+                name: "legacy subfinder".to_string(),
+                description: String::new(),
+                tool: "subfinder".to_string(),
+                params: serde_json::json!({"domain": "http://127.0.0.1:3000"}),
+                phase: BountyPhase::Reconnaissance,
+                completed: false,
+                result: None,
+                dependencies: vec![],
+                priority: 1,
+                estimated_duration: 60,
+                retry_count: 0,
+                max_retries: 3,
+            };
+            tasks.insert(legacy.id.clone(), legacy.clone());
+            legacy.id = "surface_httpx".to_string();
+            legacy.tool = "httpx".to_string();
+            legacy.phase = BountyPhase::AttackSurfaceMapping;
+            legacy.dependencies = vec!["recon_subfinder".to_string()];
+            tasks.insert(legacy.id.clone(), legacy);
+        }
+        let removed = orch.repair_plan_for_profile().await;
+        assert_eq!(removed, vec!["recon_subfinder".to_string()]);
+        let tasks = orch.tasks.read().await;
+        assert!(!tasks.contains_key("recon_subfinder"));
+        assert!(
+            tasks["surface_httpx"].dependencies.is_empty(),
+            "the dependent must be un-linked from the removed task"
+        );
+        drop(tasks);
+        assert!(
+            orch.urls.read().await.contains("http://127.0.0.1:3000"),
+            "repair re-seeds the root URL"
+        );
+    }
+
+    #[tokio::test]
+    async fn domain_target_plan_feeds_the_bare_domain_to_recon_tools() {
+        let orch = BugBountyOrchestrator::new("https://app.example.com:8443/login");
+        orch.initialize().await.unwrap();
+        let tasks = orch.tasks.read().await;
+        let subfinder = tasks.get("recon_subfinder").unwrap();
+        assert_eq!(
+            subfinder.params.get("domain").and_then(|v| v.as_str()),
+            Some("app.example.com"),
+            "recon tools receive the host's domain, never the raw target"
+        );
+        assert!(orch.skipped_plan_steps.read().await.is_empty());
     }
 
     #[test]
@@ -3201,10 +3703,13 @@ mod tests {
         assert_eq!(orchestrator.get_completed_tasks().await.len(), 2);
     }
 
-    /// A task whose dependency fails can never become ready. The wave loop must
-    /// report it rather than spinning forever.
+    /// A prerequisite that fails terminally releases its dependents rather than
+    /// starving them: the dependent runs on seed-built inputs and both the
+    /// failure and the released run are reported. Before v1.1.37 a permanently
+    /// failed dependency made every dependent unready, so the phase reported
+    /// work as blocked that could still have made progress.
     #[tokio::test]
-    async fn tasks_with_failed_prerequisites_are_reported_as_blocked() {
+    async fn a_failed_prerequisite_releases_its_dependent_and_both_are_reported() {
         let orchestrator = BugBountyOrchestrator::new("example.com");
         let phase = BountyPhase::VulnerabilityDiscovery;
         {
@@ -3224,7 +3729,7 @@ mod tests {
                     if id == "parent" {
                         Err(anyhow::anyhow!("deliberate failure"))
                     } else {
-                        Ok::<String, anyhow::Error>("unreachable".to_string())
+                        Ok::<String, anyhow::Error>("released".to_string())
                     }
                 }
             })
@@ -3233,12 +3738,20 @@ mod tests {
         assert_eq!(
             results.len(),
             2,
-            "blocked task must still be reported: {results:?}"
+            "both the failed prerequisite and its released dependent must be reported: {results:?}"
+        );
+        let parent = results
+            .iter()
+            .find(|(id, _)| id == "parent")
+            .expect("parent");
+        assert!(
+            parent.1.is_err(),
+            "the failed prerequisite is reported as an error"
         );
         let child = results.iter().find(|(id, _)| id == "child").expect("child");
         assert!(
-            child.1.is_err(),
-            "a task whose prerequisite failed must be reported as an error, not run"
+            child.1.is_ok(),
+            "a dependent of a terminally failed prerequisite must run, not be left blocked: {child:?}"
         );
     }
 
@@ -3306,11 +3819,21 @@ mod tests {
             error.to_string().contains("hypotheses could not be tested"),
             "{error}"
         );
-        assert!(!later_ran.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(
+        // The dependent of a terminally failed prerequisite is released and
+        // runs (v1.1.37): it must not be left silently blocked. The workflow
+        // still reports the failure above, so a released dependent is never
+        // mistaken for coverage the phase actually earned.
+        assert!(
+            later_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "a dependent of a terminally failed prerequisite must be released, not starved"
+        );
+        // The released dependent moves the display phase (that is how the UI
+        // shows progress), but the workflow still returned an error above, so
+        // an unresolved phase never reports as complete.
+        assert_ne!(
             orchestrator.get_current_phase().await,
-            BountyPhase::Reconnaissance,
-            "phase must not advance while coverage is unresolved"
+            BountyPhase::Complete,
+            "an unresolved workflow must not mark the run complete"
         );
     }
 
@@ -3722,6 +4245,7 @@ mod tests {
             target: "example.com".to_string(),
             task_id: task_id.to_string(),
             tool: "noop".to_string(),
+            resolved_tool: None,
             inputs_planned: planned,
             inputs_attempted: successful,
             successful_calls: successful,
@@ -3861,6 +4385,7 @@ mod tests {
                 target: "a.example.com".to_string(),
                 task_id: "check_headers".to_string(),
                 tool: "noop".to_string(),
+                resolved_tool: None,
                 inputs_planned: 1,
                 inputs_attempted: 1,
                 successful_calls: 1,
@@ -3884,6 +4409,7 @@ mod tests {
                 target: "b.example.com".to_string(),
                 task_id: "check_cors".to_string(),
                 tool: "noop".to_string(),
+                resolved_tool: None,
                 inputs_planned: 2,
                 inputs_attempted: 1,
                 successful_calls: 0,
@@ -4057,6 +4583,7 @@ mod tests {
             target: "example.com".to_string(),
             task_id: "recon_subfinder".to_string(),
             tool: "subfinder".to_string(),
+            resolved_tool: None,
             inputs_planned: 2,
             inputs_attempted: if partial { 1 } else { 2 },
             successful_calls: successful,
@@ -4110,6 +4637,7 @@ mod tests {
             target: "example.com".to_string(),
             task_id: task.to_string(),
             tool: "subfinder".to_string(),
+            resolved_tool: None,
             inputs_planned: 1,
             inputs_attempted: 1,
             successful_calls: 1,

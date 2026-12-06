@@ -745,8 +745,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-4 sm:pt-16 md:pt-24 p-3 sm:p-4"
-      style={{ background: 'rgba(0,0,0,0.65)', backdropFilter: 'blur(6px)' }}
+      className="ac-backdrop fixed inset-0 z-50 flex items-start justify-center pt-4 sm:pt-16 md:pt-24 p-3 sm:p-4"
       dir={dir}
       onClick={e => e.target === e.currentTarget && onClose()}
     >

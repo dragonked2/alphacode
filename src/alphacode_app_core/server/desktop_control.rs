@@ -213,7 +213,7 @@ pub(super) async fn execute(
                 json!({
                     "id": todo.id, "content": crate::util::truncate_str(&todo.content, 2000),
                     "status": todo.status, "group": todo.group, "blocked_by": todo.blocked_by,
-                    "assigned_to": todo.assigned_to,
+                    "assigned_to": todo.assigned_to, "confidence": todo.confidence,
                 })
             })
             .collect();

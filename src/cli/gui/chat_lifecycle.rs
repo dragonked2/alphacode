@@ -46,6 +46,142 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// Whether the current owned chat holds a live conversation worth
+    /// keeping alive in the background: a turn is running in it, it is
+    /// attached to a daemon session, or its worker connection is open.
+    fn current_chat_is_live(&self) -> bool {
+        let state = self.owned.lock().unwrap_or_else(|error| error.into_inner());
+        state.busy
+            || state.session_id.is_some()
+            || self
+                .prompt_tx
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed())
+    }
+
+    /// Move the current owned chat into the background, keeping its worker
+    /// and daemon connection alive so a running turn continues while the
+    /// user looks at another chat. A chat that never connected is simply
+    /// released, as before. `protect` names a parked chat that must not be
+    /// evicted (the one the caller is about to re-activate).
+    pub(super) fn park_current_chat(&mut self, protect: Option<&str>) -> Result<()> {
+        if !self.current_chat_is_live() {
+            self.prompt_tx = None;
+            self.input_tx = None;
+            self.cancel_tx = None;
+            self.control_tx = None;
+            return Ok(());
+        }
+        if self.parked_chats.len() >= MAX_PARKED_CHATS {
+            // Release the oldest idle parked chat; its session persists on
+            // disk and can still be resumed cold afterwards.
+            let evict = self.parked_chats.iter().position(|parked| {
+                let state = parked
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                !state.busy && state.session_id.as_deref() != protect
+            });
+            match evict {
+                Some(index) => {
+                    self.parked_chats.remove(index);
+                }
+                None => bail!(
+                    "Every background chat is still working. Wait for one to finish, or cancel it, before opening another chat"
+                ),
+            }
+        }
+        let parked = ParkedChat {
+            state: Arc::clone(&self.owned),
+            prompt_tx: self.prompt_tx.take(),
+            input_tx: self.input_tx.take(),
+            cancel_tx: self.cancel_tx.take(),
+            control_tx: self.control_tx.take(),
+        };
+        self.parked_chats.push(parked);
+        Ok(())
+    }
+
+    pub(super) fn take_parked_chat(&mut self, session_id: &str) -> Option<ParkedChat> {
+        let index = self.parked_chats.iter().position(|parked| {
+            parked
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .session_id
+                .as_deref()
+                == Some(session_id)
+        })?;
+        Some(self.parked_chats.remove(index))
+    }
+
+    pub(super) fn parked_chat_busy(&self, session_id: &str) -> Option<bool> {
+        self.parked_chats
+            .iter()
+            .find(|parked| {
+                parked
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .session_id
+                    .as_deref()
+                    == Some(session_id)
+            })
+            .map(|parked| {
+                parked
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .busy
+            })
+    }
+
+    /// Make a parked chat the active owned chat again. Returns whether its
+    /// worker is still alive; when it is not, the chat state is adopted but
+    /// the caller must restart the worker (which reconnects to the same
+    /// daemon session), and a turn left marked as running is cleared —
+    /// the connection that owned it is gone, so it cannot still be running.
+    pub(super) fn adopt_parked_chat(&mut self, parked: ParkedChat) -> bool {
+        let worker_alive = parked
+            .prompt_tx
+            .as_ref()
+            .is_some_and(|sender| !sender.is_closed());
+        {
+            let mut state = parked
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.live_notify = self
+                .owned
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .live_notify
+                .clone();
+            if !worker_alive && state.busy {
+                state.busy = false;
+                state.live_thinking.active = false;
+                state.input_request = None;
+                state.turn_started_at = None;
+                state.turn_started_epoch_ms = None;
+                state.api_call_started_at = None;
+                state.detail = "Reconnected. Ready for your next task.".to_string();
+            }
+            state.notify_live_change();
+        }
+        self.owned = parked.state;
+        if let Some(sender) = &self.owned_watch {
+            sender.send_replace(Arc::clone(&self.owned));
+        }
+        self.prompt_tx = parked.prompt_tx;
+        self.input_tx = parked.input_tx;
+        self.cancel_tx = parked.cancel_tx;
+        self.control_tx = parked.control_tx;
+        self.runtime_for = None;
+        worker_alive
+    }
+}
+
+impl Bridge {
     pub(super) fn has_valid_owned_workspace(&self) -> bool {
         self.owned
             .lock()
@@ -582,17 +718,14 @@ impl Bridge {
     pub(super) async fn submit_new_chat(&mut self, working_dir: Option<&str>) -> Result<Value> {
         let prev_working_dir = {
             let state = self.owned.lock().unwrap_or_else(|error| error.into_inner());
-            if state.busy {
-                bail!("Finish or cancel the current turn before starting a new chat");
-            }
             state.working_dir.clone()
         };
-        // Dropping the senders releases the old connection. Give the new worker
-        // its own state so a late disconnect cannot overwrite the new chat.
-        self.prompt_tx = None;
-        self.input_tx = None;
-        self.cancel_tx = None;
-        self.control_tx = None;
+        // A running turn no longer traps the user in this chat: the current
+        // conversation is parked, and its worker keeps the connection (and
+        // the turn) alive in the background while the new chat opens. Give
+        // the new worker its own state so a late disconnect from the parked
+        // chat cannot overwrite the new chat.
+        self.park_current_chat(None)?;
         let explicit_dir = working_dir
             .map(str::trim)
             .filter(|dir| !dir.is_empty())
@@ -640,15 +773,28 @@ impl Bridge {
 impl Bridge {
     pub(super) async fn resume_stored_chat(&mut self, id: &str) -> Result<Value> {
         let id = id.trim();
+        // A chat that is still live in the background is re-activated, not
+        // reloaded: its worker never disconnected, so an in-flight turn and
+        // the live state are exactly where the user left them. The chat
+        // being left is parked in turn, busy or not.
+        if self.parked_chat_busy(id).is_some() {
+            self.park_current_chat(Some(id))?;
+            let parked = self
+                .take_parked_chat(id)
+                .context("The background chat closed before it could be reopened")?;
+            if !self.adopt_parked_chat(parked) {
+                self.ensure_owned_chat();
+            }
+            return Ok(json!({
+                "ok": true,
+                "action": "resume_chat",
+                "session_id": id,
+                "resumed_live": true,
+            }));
+        }
         let on_disk = is_safe_session_id(id) && crate::session::session_exists(id);
         if (!self.stored_ids.contains(id) && !on_disk) || self.sessions.contains_key(id) {
             bail!("Select a local AlphaCode chat from saved history to resume it");
-        }
-        {
-            let state = self.owned.lock().unwrap_or_else(|error| error.into_inner());
-            if state.busy {
-                bail!("Finish or cancel the current desktop turn before resuming another chat");
-            }
         }
 
         let id = id.to_string();
@@ -701,7 +847,10 @@ impl Bridge {
         restored.working_dir = working_dir;
 
         // Keep the previous conversation available until the daemon confirms
-        // that the new connection is attached to the requested session.
+        // that the new connection is attached to the requested session. Then
+        // park it instead of dropping its connection, so a turn still
+        // running in it continues in the background.
+        self.park_current_chat(None)?;
         self.replace_owned_chat(restored);
         self.runtime_for = None;
         self.start_owned_chat(Some(client));
@@ -787,6 +936,70 @@ impl Bridge {
 }
 
 impl Bridge {
+    /// Queue a steering message into the selected chat's running turn.
+    ///
+    /// This is the desktop counterpart of the CLI's interleave send: the
+    /// message goes to the server's per-session soft-interrupt queue and
+    /// the model receives it at the turn's next safe point. It is *not* a
+    /// second queue model — the server's queue, its persistence, and its
+    /// injection points are shared with the CLI. Only the companion chat
+    /// can be steered this way; other sessions are not live in this
+    /// process.
+    pub(super) async fn queue_steer(
+        &mut self,
+        session_id: Option<&str>,
+        prompt: &str,
+        images: Vec<(String, String)>,
+    ) -> Result<Value> {
+        if prompt.trim().is_empty() || prompt.len() > MAX_SUBMIT_PROMPT_BYTES {
+            bail!(
+                "Enter a steering message between 1 byte and {} bytes",
+                MAX_SUBMIT_PROMPT_BYTES
+            );
+        }
+        validate_prompt_images(&images)?;
+        if !self.is_owned_selected(session_id) {
+            bail!("Steering is available for the active chat while it is working");
+        }
+        self.send_owned_control(|reply| OwnedControl::QueueSteer {
+            content: prompt.to_string(),
+            images,
+            reply,
+        })
+        .await
+    }
+
+    /// Remove every steering message still waiting in the server queue
+    /// (the protocol clears the whole queue, as it does for the CLI).
+    pub(super) async fn clear_steers(&mut self, session_id: Option<&str>) -> Result<Value> {
+        if !self.is_owned_selected(session_id) {
+            bail!("Steering is available for the active chat while it is working");
+        }
+        self.send_owned_control(|reply| OwnedControl::ClearSteers { reply })
+            .await
+    }
+}
+
+/// The image rules shared by prompt submission and steering: up to six
+/// PNG/JPEG/WebP images, valid base64, at most ~4 MiB in total.
+pub(super) fn validate_prompt_images(images: &[(String, String)]) -> Result<()> {
+    const MAX_ENCODED_IMAGE_BYTES: usize = (4usize * 1024 * 1024).div_ceil(3) * 4 + 24;
+    if images.len() > 6
+        || images.iter().any(|(mime, data)| {
+            !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
+                || data.is_empty()
+                || !data
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        })
+        || images.iter().map(|(_, data)| data.len()).sum::<usize>() > MAX_ENCODED_IMAGE_BYTES
+    {
+        bail!("Attach up to six PNG, JPEG, or WebP images totaling at most 4 MiB");
+    }
+    Ok(())
+}
+
+impl Bridge {
     pub(super) async fn submit_with_images(
         &mut self,
         session_id: &str,
@@ -794,22 +1007,13 @@ impl Bridge {
         client_prompt_id: Option<&str>,
         images: Vec<(String, String)>,
     ) -> Result<()> {
-        if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_BYTES {
-            bail!("Enter a prompt between 1 and 65,536 bytes");
+        if prompt.trim().is_empty() || prompt.len() > MAX_SUBMIT_PROMPT_BYTES {
+            bail!(
+                "Enter a prompt between 1 byte and {} bytes",
+                MAX_SUBMIT_PROMPT_BYTES
+            );
         }
-        const MAX_ENCODED_IMAGE_BYTES: usize = (4usize * 1024 * 1024).div_ceil(3) * 4 + 24;
-        if images.len() > 6
-            || images.iter().any(|(mime, data)| {
-                !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
-                    || data.is_empty()
-                    || !data.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
-                    })
-            })
-            || images.iter().map(|(_, data)| data.len()).sum::<usize>() > MAX_ENCODED_IMAGE_BYTES
-        {
-            bail!("Attach up to six PNG, JPEG, or WebP images totaling at most 4 MiB");
-        }
+        validate_prompt_images(&images)?;
         let target_id = session_id.trim();
         if !self.is_owned_selected(Some(target_id))
             && !self.sessions.contains_key(target_id)
@@ -858,6 +1062,13 @@ impl Bridge {
                     append_reply(&mut state.transcript, &previous);
                     append_reply(&mut state.transcript, "\n\n");
                 }
+                // Steering messages injected during the previous turn join
+                // the record here, between that turn and this prompt — the
+                // closest linear placement; the server's own history keeps
+                // their exact mid-turn position.
+                for steer in std::mem::take(&mut state.injected_steers) {
+                    append_reply(&mut state.transcript, &format!("You\n{steer}\n\n"));
+                }
                 append_reply(
                     &mut state.transcript,
                     &format!("You\n{prompt}\n\nAlphaCode\n"),
@@ -871,7 +1082,7 @@ impl Bridge {
                 state.live_tools.clear();
                 state.side_pane_images.clear();
                 state.generated_images.clear();
-                state.turn_started_at = Some(Instant::now());
+                state.mark_turn_started();
                 state.api_call_started_at = Some(Instant::now());
                 state.detail = "Connecting to AlphaCode…".to_string();
                 state.notify_live_change();

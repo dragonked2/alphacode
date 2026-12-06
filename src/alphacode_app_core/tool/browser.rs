@@ -2783,6 +2783,41 @@ async fn recover_active_tab(params: &mut Value, ctx: &ToolContext) -> bool {
     true
 }
 
+/// Bounded settle-and-retry for a live tab whose document refused a
+/// bridge action. A loading document is polled (500 ms, ~10 s cap)
+/// until it settles; a settled document gets one short pause for
+/// late content-script injection. The original action is then
+/// retried exactly once against the same tab. Returns the retry's
+/// value on success, `None` when the document still refuses — the
+/// caller then reports the terminal error it has always reported.
+async fn retry_bridge_action_after_document_settles(
+    bridge_action: &str,
+    params: &Value,
+    tab_id: i64,
+    tab: &Value,
+    ctx: &ToolContext,
+) -> Option<Value> {
+    if tab["status"] == "loading" {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let Ok(fresh) =
+                firefox_run_bridge_command("getTab", json!({ "tabId": tab_id }), ctx).await
+            else {
+                break;
+            };
+            if fresh["status"] != "loading" || std::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(750)).await;
+    }
+    firefox_run_bridge_command(bridge_action, params.clone(), ctx)
+        .await
+        .ok()
+}
+
 async fn run_bridge_with_tab_recovery(
     logical_action: &str,
     bridge_action: &str,
@@ -2815,6 +2850,26 @@ async fn run_bridge_with_tab_recovery(
                 Ok(mut tab) => {
                     annotate_firefox_tab_load(&mut tab);
                     check_firefox_navigation(&tab, None, ctx).await?;
+                    // The tab is alive — the failure is in its current
+                    // document, and that state is usually transient: the
+                    // document is still loading, or the content script
+                    // has not injected yet. This used to be a terminal
+                    // dead end (the caller was told to wait, but nothing
+                    // waited). Wait for the document to settle, bounded,
+                    // and retry the action once against the SAME tab —
+                    // never repointed at the user's active tab (bug
+                    // fix #13 still holds).
+                    if let Some(value) = retry_bridge_action_after_document_settles(
+                        bridge_action,
+                        &params,
+                        dead_tab_id,
+                        &tab,
+                        ctx,
+                    )
+                    .await
+                    {
+                        return Ok(value);
+                    }
                     let hint = if tab["status"] == "loading" {
                         "Firefox reports that the tab is loading. Wait for navigation to finish."
                     } else {
@@ -2907,6 +2962,73 @@ async fn live_session_tabs_hint(ctx: &ToolContext) -> String {
     lines.join("\n")
 }
 
+/// Element-targeted mutations (click/hover/type). These are never
+/// retried after a failure that might have taken effect — but an
+/// "Element not found" failure is proof the mutation never ran: the
+/// bridge resolved no element, so nothing was clicked, hovered, or
+/// typed into. Dynamic pages render late, so that failure gets a
+/// bounded wait-and-retry instead of an instant dead end.
+const ELEMENT_TARGETED_ACTIONS: &[&str] = &["click", "hover", "type"];
+
+fn element_not_found_error(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("element not found")
+}
+
+/// Run an element-targeted action, polling for the element to appear
+/// when the bridge reports it missing (~7.5 s across 5 attempts).
+/// The final not-found error states what was waited and where the
+/// tab actually is now, so the caller can adapt (re-snapshot, fix
+/// the selector, wait for navigation) instead of guessing.
+async fn run_element_action_with_wait(
+    logical_action: &str,
+    bridge_action: &str,
+    params: Value,
+    ctx: &ToolContext,
+) -> Result<Value> {
+    const WAIT_DELAYS_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
+    let mut waited_ms: u64 = 0;
+    let mut result =
+        run_bridge_with_tab_recovery(logical_action, bridge_action, params.clone(), ctx).await;
+    for delay in WAIT_DELAYS_MS {
+        match result {
+            Ok(value) => return Ok(value),
+            Err(err) if element_not_found_error(&err.to_string()) => {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                waited_ms += delay;
+                result = run_bridge_with_tab_recovery(
+                    logical_action,
+                    bridge_action,
+                    params.clone(),
+                    ctx,
+                )
+                .await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let mut message = format!(
+                "{err}\n\nWaited {waited_ms} ms across {} attempts for the element to appear \
+                 before reporting it not found.",
+                WAIT_DELAYS_MS.len() + 1
+            );
+            if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64)
+                && let Ok(tab) =
+                    firefox_run_bridge_command("getTab", json!({ "tabId": tab_id }), ctx).await
+            {
+                let url = tab["url"].as_str().unwrap_or("unknown URL");
+                let status = tab["status"].as_str().unwrap_or("unknown");
+                message.push_str(&format!(
+                    "\nTab {tab_id} is now at {url} (load status: {status})."
+                ));
+            }
+            Err(anyhow::anyhow!(message))
+        }
+    }
+}
+
 /// Retry only idempotent bridge reads. Writes may already have taken effect.
 async fn firefox_run_bridge_command_with_retry(
     logical_action: &str,
@@ -2914,6 +3036,9 @@ async fn firefox_run_bridge_command_with_retry(
     params: Value,
     ctx: &ToolContext,
 ) -> Result<Value> {
+    if ELEMENT_TARGETED_ACTIONS.contains(&logical_action) {
+        return run_element_action_with_wait(logical_action, bridge_action, params, ctx).await;
+    }
     if !RETRYABLE_ACTIONS.contains(&logical_action) {
         return run_bridge_with_tab_recovery(logical_action, bridge_action, params, ctx).await;
     }

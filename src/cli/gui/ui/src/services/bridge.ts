@@ -2,6 +2,9 @@
 // Connects directly to the real AlphaCode backend engine via WebSocket JSON-line protocol.
 // Zero mock data: live streaming responses, live tools execution, live sessions, live models.
 
+import type { TodoDisplayStatus } from '../utils/workflowState';
+import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
+
 export type PromptImage = [mime: string, data: string];
 
 export interface ChatMessage {
@@ -41,6 +44,17 @@ export interface TodoItem {
   id: string;
   title: string;
   done: boolean;
+  status: TodoDisplayStatus;
+  /** Model confidence (0–100) when the todo state carries it. This is not
+   *  a completion percentage; completion is represented by status. */
+  confidence?: number;
+}
+
+export interface ToolStream {
+  id: string;
+  name: string;
+  detail?: string;
+  status: 'running';
 }
 
 export interface SwarmMessageItem {
@@ -52,7 +66,10 @@ export interface SwarmMessageItem {
 }
 
 export interface WorkflowState {
-  activity?: Array<{ id: string; name: string; status: string }>;
+  activity?: Array<{ id: string; name: string; status: string; detail?: string }>;
+  /** Tool executions in the runtime's `running` state right now. Each one
+   *  is a genuinely concurrent stream; pending/serial work is not counted. */
+  streams?: ToolStream[];
   available?: boolean;
   detail?: string;
   todos: TodoItem[];
@@ -153,6 +170,10 @@ export interface ProviderDescriptor {
   detail: string;
   oauth: boolean;
   api_key: boolean;
+  /** Whether this provider actually requires an API key to connect.
+   *  Absent on older backends; treat absence as "required" only when the
+   *  provider is not already configured. */
+  key_required?: boolean;
   local: boolean;
   endpoint: boolean;
   setup_label: string;
@@ -445,6 +466,40 @@ function safeParseJson(raw: string): Record<string, unknown> {
   }
 }
 
+const EMPTY_TURN_TIMING: TurnTiming = { startedAt: null, durationMs: null, outcome: null };
+
+/** Map the persisted todo status onto the GUI's display states. Kept in
+ *  step with `normalizeTodoStatus` in utils/workflowState.ts, which the
+ *  test suite pins directly. */
+function todoDisplayStatus(status: unknown, done: unknown): TodoDisplayStatus {
+  const value = typeof status === 'string' ? status.toLowerCase() : '';
+  if (done === true || value === 'completed' || value === 'complete' || value === 'done') return 'completed';
+  if (value === 'in_progress' || value === 'in-progress' || value === 'running' || value === 'working' || value === 'active') return 'in_progress';
+  if (value === 'failed' || value === 'error') return 'failed';
+  if (value === 'blocked') return 'blocked';
+  return 'pending';
+}
+
+/** A compact, human-readable description of what a live tool call is acting
+ *  on, taken only from arguments the runtime actually supplied. */
+function liveToolDetail(tool: Record<string, unknown>): string | undefined {
+  const args =
+    tool.args && typeof tool.args === 'object'
+      ? (tool.args as Record<string, unknown>)
+      : typeof tool.args_raw === 'string' && tool.args_raw.trim()
+        ? safeParseJson(tool.args_raw)
+        : {};
+  const keys = ['path', 'file_path', 'filepath', 'file', 'command', 'cmd', 'query', 'url', 'pattern', 'target'];
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === 'string' && value.trim()) {
+      const compact = value.trim().replace(/\s+/g, ' ');
+      return compact.length > 96 ? `${compact.slice(0, 93)}…` : compact;
+    }
+  }
+  return undefined;
+}
+
 class BridgeService {
   private ws: WebSocket | null = null;
   private status: ConnectionStatus = 'disconnected';
@@ -472,6 +527,7 @@ class BridgeService {
   private workflowRequested = false;
   private workflowState: WorkflowState = { todos: [], agents: [], plan: '' };
   private workflowActivity: NonNullable<WorkflowState['activity']> = [];
+  private workflowStreams: ToolStream[] = [];
   private workflowSnapshot = '';
   private modelSnapshot = '';
   private sessionsSnapshot = '';
@@ -480,6 +536,10 @@ class BridgeService {
   private sessionsHandlers = new Set<SessionsHandler>();
   private activityHandlers = new Set<ActivityHandler>();
   private inputRequestHandlers = new Set<InputRequestHandler>();
+  private steerHandlers = new Set<(steers: string[]) => void>();
+  private lastQueuedSteers: string[] = [];
+  private turnTimingHandlers = new Set<(timing: TurnTiming) => void>();
+  private turnTiming: TurnTiming = EMPTY_TURN_TIMING;
   private modelInfoHandlers = new Set<ModelInfoHandler>();
   private workingDirHandlers = new Set<WorkingDirHandler>();
   private capabilitiesHandlers = new Set<CapabilitiesHandler>();
@@ -732,6 +792,7 @@ class BridgeService {
       this.activeSessionId = sessionId;
       this.submittedPromptId = undefined;
       this.publishInputRequest(null);
+      this.resetTurnTiming();
       this.resetWorkflow();
       this.activeAssistantMsgId = null;
       this.lastAssistantSignature = '';
@@ -755,10 +816,12 @@ class BridgeService {
   private resetWorkflow(detail?: string) {
     this.workflowSnapshot = '';
     this.workflowActivity = [];
+    this.workflowStreams = [];
     const state: WorkflowState = {
       todos: [],
       agents: [],
       plan: '',
+      streams: [],
       ...(detail ? { available: false, detail } : {}),
     };
     this.workflowState = state;
@@ -853,6 +916,7 @@ class BridgeService {
       if (!this.acceptOwnedTurnSnapshot(data)) return;
       this.updateOwnedSessionId(data.owned_session_id);
       this.publishInputRequest(data.input_request);
+      this.publishQueuedSteers(data.queued_steers);
       this.processLiveStatusTurn(data, Boolean(data.owned_busy));
       return;
     }
@@ -937,6 +1001,38 @@ class BridgeService {
     if (this.lastInputRequest?.request_id === input?.request_id) return;
     this.lastInputRequest = input;
     this.notify(this.inputRequestHandlers, handler => handler(input));
+  }
+
+  private resetTurnTiming() {
+    if (
+      this.turnTiming.startedAt === null &&
+      this.turnTiming.durationMs === null &&
+      this.turnTiming.outcome === null
+    ) return;
+    this.turnTiming = EMPTY_TURN_TIMING;
+    this.notify(this.turnTimingHandlers, handler => handler(this.turnTiming));
+  }
+
+  private publishTurnTiming(data: Record<string, unknown>) {
+    const startedAt = typeof data.turn_started_epoch_ms === 'number' ? data.turn_started_epoch_ms : null;
+    const durationMs = typeof data.turn_duration_ms === 'number' ? data.turn_duration_ms : null;
+    const outcome =
+      data.turn_outcome === 'finished' || data.turn_outcome === 'cancelled' || data.turn_outcome === 'failed'
+        ? (data.turn_outcome as TurnOutcome)
+        : null;
+    // While busy, the start boundary is authoritative and any settled value
+    // belongs to an earlier turn. Once idle, only a complete settled pair
+    // replaces the timing; partial status polls must not erase it.
+    const next: TurnTiming = data.owned_busy
+      ? { startedAt, durationMs: null, outcome: null }
+      : durationMs !== null && outcome !== null
+        ? { startedAt: null, durationMs, outcome }
+        : this.turnTiming.startedAt !== null && durationMs === null
+          ? this.turnTiming
+          : { startedAt: null, durationMs, outcome };
+    if (JSON.stringify(next) === JSON.stringify(this.turnTiming)) return;
+    this.turnTiming = next;
+    this.notify(this.turnTimingHandlers, handler => handler(next));
   }
 
   private applyBroadcastFields(data: Record<string, unknown>) {
@@ -1166,7 +1262,11 @@ class BridgeService {
     }
 
     // Input/permission request
-    if (currentOwnedTurn) this.publishInputRequest(data.input_request);
+    if (currentOwnedTurn) {
+      this.publishInputRequest(data.input_request);
+      this.publishQueuedSteers(data.queued_steers);
+      this.publishTurnTiming(data);
+    }
 
     // Workflow state
     if (this.workflowRequested && data.workflow && typeof data.workflow === 'object') {
@@ -1189,11 +1289,19 @@ class BridgeService {
         const workflowState: WorkflowState = {
           available: wf.available !== false,
           detail: typeof wf.detail === 'string' ? wf.detail : undefined,
-          todos: rawTodos.map((item: Record<string, unknown>, index: number) => ({
-            id: String(item.id ?? index),
-            title: String(item.content || item.title || ''),
-            done: item.status === 'completed' || item.done === true,
-          })),
+          todos: rawTodos.map((item: Record<string, unknown>, index: number) => {
+            const status = todoDisplayStatus(item.status, item.done);
+            return {
+              id: String(item.id ?? index),
+              title: String(item.content || item.title || ''),
+              done: status === 'completed',
+              status,
+              confidence:
+                typeof item.confidence === 'number' && Number.isFinite(item.confidence)
+                  ? Math.max(0, Math.min(100, Math.round(item.confidence)))
+                  : undefined,
+            };
+          }),
           agents: rawSwarm.map((member: Record<string, unknown>) => ({
             id: String(member.session_id || member.id || ''),
             name: String(member.friendly_name || member.name || member.session_id || 'Agent'),
@@ -1212,6 +1320,7 @@ class BridgeService {
           })),
           plan: planStr || rawTodos.map((item: Record<string, unknown>) => `• ${String(item.content || item.title || '')}`).join('\n'),
           activity: this.workflowActivity,
+          streams: this.workflowStreams,
           swarmMessages: rawMessages.map((m: Record<string, unknown>, idx: number) => ({
             seq: Number(m.seq ?? idx + 1),
             agent: String(m.agent || 'agent'),
@@ -1239,12 +1348,38 @@ class BridgeService {
       this.activeSessionId === '__companion__' ||
       (typeof data.owned_session_id === 'string' && data.owned_session_id === this.activeSessionId);
     if (this.workflowRequested && isOwnedActive && Array.isArray(data.live_tools)) {
-      const activity = (data.live_tools as Array<Record<string, unknown>>).slice(-100).map((tool, index) => ({
-        id: String(tool.id || index), name: String(tool.name || 'tool'), status: String(tool.status || 'running'),
-      }));
-      if (JSON.stringify(activity) !== JSON.stringify(this.workflowActivity)) {
+      const rawTools = data.live_tools as Array<Record<string, unknown>>;
+      const activity = rawTools.slice(-100).map((tool, index) => {
+        const detail = liveToolDetail(tool);
+        return {
+          id: String(tool.id || index),
+          name: String(tool.name || 'tool'),
+          status: String(tool.status || 'running'),
+          ...(detail ? { detail } : {}),
+        };
+      });
+      // The Agents view is wired to the dispatch layer's real execution
+      // state, not to the session list: only calls whose status is
+      // `running` (ToolExec received, ToolDone not yet received) are live
+      // streams. Pending calls have not started and completed calls are
+      // history, so neither is dressed up as a parallel agent.
+      const streams: ToolStream[] = rawTools
+        .filter(tool => tool.status === 'running')
+        .map((tool, index) => {
+          const detail = liveToolDetail(tool);
+          return {
+            id: String(tool.id || `running-${index}`),
+            name: String(tool.name || 'tool'),
+            ...(detail ? { detail } : {}),
+            status: 'running' as const,
+          };
+        });
+      const activityChanged = JSON.stringify(activity) !== JSON.stringify(this.workflowActivity);
+      const streamsChanged = JSON.stringify(streams) !== JSON.stringify(this.workflowStreams);
+      if (activityChanged || streamsChanged) {
         this.workflowActivity = activity;
-        this.workflowState = { ...this.workflowState, activity };
+        this.workflowStreams = streams;
+        this.workflowState = { ...this.workflowState, activity, streams };
         this.notify(this.workflowHandlers, handler => handler(this.workflowState));
       }
     }
@@ -1530,6 +1665,7 @@ class BridgeService {
     this.activeSessionId = '__companion__';
     this.submittedPromptId = undefined;
     this.publishInputRequest(null);
+    this.resetTurnTiming();
     this.resetWorkflow();
     this.minValidStatusSeq = this.statusSeq;
     this.activeAssistantMsgId = null;
@@ -1595,7 +1731,10 @@ class BridgeService {
     this.lastAssistantStreaming = false;
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = false;
-    if (this.activeSessionId !== sessionId) this.resetWorkflow();
+    if (this.activeSessionId !== sessionId) {
+      this.resetTurnTiming();
+      this.resetWorkflow();
+    }
     this.activeSessionId = sessionId;
 
     const res = await this.request({ action: 'resume_chat', session_id: sessionId });
@@ -2188,6 +2327,55 @@ class BridgeService {
     return () => {
       this.inputRequestHandlers.delete(h);
     };
+  }
+
+  onQueuedSteers(h: (steers: string[]) => void) {
+    this.steerHandlers.add(h);
+    if (this.lastQueuedSteers.length) h(this.lastQueuedSteers);
+    return () => {
+      this.steerHandlers.delete(h);
+    };
+  }
+
+  getQueuedSteers(): string[] {
+    return this.lastQueuedSteers;
+  }
+
+  onTurnTiming(h: (timing: TurnTiming) => void) {
+    this.turnTimingHandlers.add(h);
+    h(this.turnTiming);
+    return () => {
+      this.turnTimingHandlers.delete(h);
+    };
+  }
+
+  getTurnTiming(): TurnTiming {
+    return this.turnTiming;
+  }
+
+  private publishQueuedSteers(value: unknown) {
+    if (!Array.isArray(value)) return;
+    const steers = value.filter((item): item is string => typeof item === 'string');
+    if (JSON.stringify(steers) === JSON.stringify(this.lastQueuedSteers)) return;
+    this.lastQueuedSteers = steers;
+    this.notify(this.steerHandlers, handler => handler(steers));
+  }
+
+  /** Queue a steering message into the active chat's running turn. The
+   *  server injects it at the turn's next safe point (soft interrupt) —
+   *  the same mechanism the CLI uses for mid-turn sends. */
+  async queueSteer(content: string, images?: [string, string][]): Promise<void> {
+    await this.request({
+      action: 'queue_steer',
+      session_id: this.activeSessionId,
+      prompt: content,
+      images: images ?? [],
+    });
+  }
+
+  /** Remove every steering message still waiting in the server queue. */
+  async clearSteers(): Promise<void> {
+    await this.request({ action: 'clear_steers', session_id: this.activeSessionId });
   }
 
   onModelInfo(h: ModelInfoHandler) {
