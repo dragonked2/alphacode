@@ -42,12 +42,40 @@ struct ChecklistData {
     classes: Vec<ChecklistClass>,
 }
 
+/// Parse the shipped checklist. Split out so the sentinel below and the
+/// `shipped_data_parses_with_unique_slugs` test exercise the same path.
+fn parse_shipped_checklist() -> Result<Vec<ChecklistClass>, serde_json::Error> {
+    serde_json::from_str::<ChecklistData>(CHECKLIST_JSON).map(|data| data.classes)
+}
+
+/// The class a hunt reports when the shipped checklist could not be
+/// parsed at all. It exists so that a corrupt payload degrades into a
+/// *named* gap instead of an empty ledger: an empty `Vec` renders as
+/// "every class was at least attempted", which is precisely the false
+/// claim this module exists to prevent.
+fn unloadable_checklist_class(reason: &str) -> ChecklistClass {
+    ChecklistClass {
+        slug: "coverage-checklist-unavailable".to_string(),
+        name: "Coverage checklist unavailable".to_string(),
+        surfaces: vec!["web_app".to_string(), "api".to_string(), "auth".to_string()],
+        wstg: "n/a".to_string(),
+        probe: format!(
+            "coverage_checklist.json did not parse ({reason}); treat every class as unexamined"
+        ),
+    }
+}
+
 fn all_classes() -> &'static [ChecklistClass] {
     static CLASSES: OnceLock<Vec<ChecklistClass>> = OnceLock::new();
-    CLASSES.get_or_init(|| {
-        serde_json::from_str::<ChecklistData>(CHECKLIST_JSON)
-            .expect("coverage_checklist.json must parse; it is shipped data")
-            .classes
+    CLASSES.get_or_init(|| match parse_shipped_checklist() {
+        Ok(classes) => classes,
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "coverage_checklist.json failed to parse; reporting every class as unexamined"
+            );
+            vec![unloadable_checklist_class(&err.to_string())]
+        }
     })
 }
 
@@ -258,6 +286,10 @@ mod tests {
 
     #[test]
     fn shipped_data_parses_with_unique_slugs() {
+        // The runtime loader degrades to a single sentinel class on a
+        // parse failure, so it cannot fail a test. Assert the shipped
+        // data itself parses before trusting anything derived from it.
+        parse_shipped_checklist().expect("coverage_checklist.json must parse; it is shipped data");
         let classes = checklist_classes();
         assert!(
             classes.len() >= 30,

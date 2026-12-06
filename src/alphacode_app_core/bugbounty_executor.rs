@@ -2332,7 +2332,7 @@ async fn write_report(
     )?;
     // Class-level accounting (I-13): which checklist classes this run
     // actually tried or confirmed, and — by name — which it never did.
-    md.push_str("\n");
+    md.push('\n');
     md.push_str(&orchestrator.coverage_checklist_section().await);
     {
         let intelligence = orchestrator.intelligence.read().await;

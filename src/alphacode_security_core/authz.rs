@@ -432,6 +432,73 @@ impl AccessObservation {
     }
 }
 
+/// Volatile shapes a response body carries that say nothing about the
+/// content: `(pattern, placeholder)` in application order. JWT comes
+/// before the general long-token rule so a three-segment token is named
+/// as one thing instead of three.
+const BODY_NORMALISATIONS: &[(&str, &str)] = &[
+    (
+        r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
+        "<token>",
+    ),
+    (
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        "<uuid>",
+    ),
+    (
+        r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?",
+        "<ts>",
+    ),
+    (r"\b[0-9a-fA-F]{32,}\b", "<hex>"),
+    (r"[A-Za-z0-9+/=_-]{40,}", "<token>"),
+];
+
+/// The compiled form of [`BODY_NORMALISATIONS`], plus the two formatting
+/// passes.
+///
+/// Compilation is fallible, and a pattern that failed to compile is
+/// stored as `None` and skipped rather than unwrapped: leaving a
+/// volatile shape unmatched can only make two bodies hash *apart*,
+/// never together, which is the conservative direction for an evidence
+/// gate. `normalisation_patterns_compile` pins every pattern so a typo
+/// fails in CI rather than silently degrading comparability.
+struct BodyNormalisers {
+    substitutions: Vec<(regex::Regex, &'static str)>,
+    whitespace: Option<regex::Regex>,
+    punct_space: Option<regex::Regex>,
+}
+
+impl BodyNormalisers {
+    fn get() -> &'static Self {
+        static NORMALISERS: std::sync::LazyLock<BodyNormalisers> =
+            std::sync::LazyLock::new(|| BodyNormalisers {
+                substitutions: BODY_NORMALISATIONS
+                    .iter()
+                    .filter_map(|(pattern, placeholder)| {
+                        regex::Regex::new(pattern)
+                            .ok()
+                            .map(|regex| (regex, *placeholder))
+                    })
+                    .collect(),
+                whitespace: regex::Regex::new(r"\s+").ok(),
+                // Spacing around JSON structural punctuation is
+                // serialiser formatting (compact vs pretty-printed),
+                // not content.
+                punct_space: regex::Regex::new(r"\s*([{}\[\],:])\s*").ok(),
+            });
+        &NORMALISERS
+    }
+}
+
+/// Replace every match, or hand the text back untouched when the
+/// pattern could not be compiled.
+fn apply_normalisation(pattern: &Option<regex::Regex>, text: String, replacement: &str) -> String {
+    match pattern {
+        Some(regex) => regex.replace_all(&text, replacement).into_owned(),
+        None => text,
+    }
+}
+
 /// Hash a response body so that two responses carrying the same
 /// protected content hash equally even though their volatile values
 /// differ.
@@ -460,42 +527,19 @@ impl AccessObservation {
 /// the marker/ownership side.
 pub fn normalised_body_hash(body: &str) -> String {
     use sha2::{Digest, Sha256};
-    use std::sync::OnceLock;
 
-    fn compiled(pattern: &str) -> regex::Regex {
-        regex::Regex::new(pattern).expect("static normalisation pattern must compile")
+    let normalisers = BodyNormalisers::get();
+    let mut normalised = body.to_string();
+    for (regex, placeholder) in &normalisers.substitutions {
+        normalised = regex.replace_all(&normalised, *placeholder).into_owned();
     }
-    static JWT: OnceLock<regex::Regex> = OnceLock::new();
-    static UUID: OnceLock<regex::Regex> = OnceLock::new();
-    static TIMESTAMP: OnceLock<regex::Regex> = OnceLock::new();
-    static LONG_HEX: OnceLock<regex::Regex> = OnceLock::new();
-    static LONG_TOKEN: OnceLock<regex::Regex> = OnceLock::new();
-    static WHITESPACE: OnceLock<regex::Regex> = OnceLock::new();
-    static PUNCT_SPACE: OnceLock<regex::Regex> = OnceLock::new();
-
-    let jwt =
-        JWT.get_or_init(|| compiled(r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"));
-    let uuid = UUID.get_or_init(|| {
-        compiled(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
-    });
-    let timestamp = TIMESTAMP.get_or_init(|| {
-        compiled(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?")
-    });
-    let long_hex = LONG_HEX.get_or_init(|| compiled(r"\b[0-9a-fA-F]{32,}\b"));
-    let long_token = LONG_TOKEN.get_or_init(|| compiled(r"[A-Za-z0-9+/=_-]{40,}"));
-    let whitespace = WHITESPACE.get_or_init(|| compiled(r"\s+"));
-    // Spacing around JSON structural punctuation is serialiser
-    // formatting (compact vs pretty-printed), not content.
-    let punct_space = PUNCT_SPACE.get_or_init(|| compiled(r"\s*([{}\[\],:])\s*"));
-
-    let normalised = jwt.replace_all(body, "<token>");
-    let normalised = uuid.replace_all(&normalised, "<uuid>");
-    let normalised = timestamp.replace_all(&normalised, "<ts>");
-    let normalised = long_hex.replace_all(&normalised, "<hex>");
-    let normalised = long_token.replace_all(&normalised, "<token>");
-    let normalised = normalised.to_lowercase();
-    let normalised = whitespace.replace_all(&normalised, " ");
-    let normalised = punct_space.replace_all(normalised.trim(), "$1");
+    normalised = normalised.to_lowercase();
+    normalised = apply_normalisation(&normalisers.whitespace, normalised, " ");
+    let normalised = apply_normalisation(
+        &normalisers.punct_space,
+        normalised.trim().to_string(),
+        "$1",
+    );
     format!("{:x}", Sha256::digest(normalised.as_bytes()))
 }
 
@@ -2686,6 +2730,39 @@ mod tests {
         let body_a = r#"{"id":42,"owner":"alice","note":"canary-7f3","token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3AAA","session":"3f9a1c44-1234-4abc-9def-0123456789ab","at":"2026-12-06T10:15:30Z","req":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#;
         let body_b = r#"{"id":42,"owner":"alice","note":"canary-7f3","token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5ODc2NTQzMjEwIn0.AAAAryP4J3jVmNHl0w5N_XgL0n3zzzjgNd","session":"77b2e001-9999-4def-8abc-fedcba987654","at":"2026-12-06T10:16:02Z","req":"1b2b0b822cd15d6c15b0f00a089f86d081884c7d659a2feaa0c55ad015a3bf4f"}"#;
         assert_eq!(normalised_body_hash(body_a), normalised_body_hash(body_b));
+    }
+
+    #[test]
+    fn normalisation_patterns_compile() {
+        // The normaliser skips a pattern that fails to compile, which is
+        // safe for the evidence gate but silently degrades comparability.
+        // This pins every pattern so a typo fails loudly here instead.
+        let normalisers = {
+            // Reach the same compiled set through the public entry point,
+            // then assert the observable effect of each substitution.
+            normalised_body_hash(
+                r#"{"a":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlX2hlcmU",
+                    "b":"3f9a1c44-1234-4abc-9def-0123456789ab",
+                    "c":"2026-12-06T10:15:30Z",
+                    "d":"9f86d081884c7d659a2feaa0c55ad015",
+                    "e":"abcdefghijklmnopqrstuvwxyz0123456789ABCD"}"#,
+            )
+        };
+        let placeholders = {
+            // The same payload with the volatile values already replaced by
+            // hand. If any pattern failed to compile, the two differ.
+            normalised_body_hash(
+                r#"{"a":"<token>",
+                    "b":"<uuid>",
+                    "c":"<ts>",
+                    "d":"<hex>",
+                    "e":"<token>"}"#,
+            )
+        };
+        assert_eq!(
+            normalisers, placeholders,
+            "every normalisation pattern must compile and apply"
+        );
     }
 
     #[test]
