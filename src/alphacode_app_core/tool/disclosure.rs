@@ -149,6 +149,9 @@ pub fn tier_for(name: &str) -> ToolTier {
         // Desktop / OS integration.
         "open",
         "clipboard",
+        // CAD / BIM design files.
+        "cad_inspect",
+        "cad_dxf",
         "image_generation",
         "gmail",
         // Recon / offensive binaries.

@@ -25,6 +25,7 @@ pub(crate) fn family(name: &str) -> &'static str {
         "bash" | "bg" | "batch" => "Commands and parallel execution",
         "webfetch" | "websearch" | "browser" | "scrapling" => "Web research and browser",
         "image_generation" => "Image creation",
+        "cad_inspect" | "cad_dxf" => "CAD and BIM design files",
         "desktop" | "macos_computer_use" | "clipboard" | "open" => "Desktop interaction",
         "memory" | "session_search" | "conversation_search" | "skill_manage" => "Memory and skills",
         "swarm" | "communicate" | "todo" | "plan" | "cron" | "schedule" => {
@@ -102,6 +103,10 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
             "http request response replay headers cookies actor comparison authorization sessions paywall preview content comparison"
         }
         "jwt" => "json web token inspect decode",
+        "cad_inspect" => {
+            "cad bim dxf ifc stl obj svg drawing model inspect layers storeys floor plan"
+        }
+        "cad_dxf" => "cad dxf generate drawing floor plan layers dimensions autocad",
         "authorization_review" => {
             "offline authorization evidence matrix ownership tenant idor bola false positive controls"
         }
