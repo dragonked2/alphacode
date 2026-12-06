@@ -22,6 +22,7 @@ pub async fn read_browser_cookies(
 ) -> anyhow::Result<serde_json::Value> {
     browser::read_cookies_for_url(url, session_id).await
 }
+mod cad;
 pub(crate) mod capabilities;
 mod cariddi;
 mod clipboard;
@@ -1220,6 +1221,8 @@ impl Registry {
                 qsreplace::QsreplaceTool::new,
             );
             Self::insert_tool_timed(&mut m, &mut timings, "jwt", || jwt::JwtTool);
+            Self::insert_tool_timed(&mut m, &mut timings, "cad_inspect", || cad::CadInspectTool);
+            Self::insert_tool_timed(&mut m, &mut timings, "cad_dxf", || cad::CadDxfTool);
             Self::insert_tool_timed(&mut m, &mut timings, "invalid", invalid::InvalidTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "todo", todo::TodoTool::new);
             Self::insert_tool_timed(

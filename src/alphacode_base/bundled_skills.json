@@ -1251,5 +1251,31 @@
   "name": "design-director",
   "body": "bundled_skills/design-director/SKILL.md",
   "references": []
+ },
+ {
+  "name": "cad",
+  "body": "bundled_skills/cad/SKILL.md",
+  "references": [
+   {
+    "key": "file-analysis",
+    "path": "bundled_skills/cad/file-analysis/SKILL.md"
+   },
+   {
+    "key": "autocad",
+    "path": "bundled_skills/cad/autocad/SKILL.md"
+   },
+   {
+    "key": "revit",
+    "path": "bundled_skills/cad/revit/SKILL.md"
+   },
+   {
+    "key": "freecad-blender",
+    "path": "bundled_skills/cad/freecad-blender/SKILL.md"
+   },
+   {
+    "key": "sketchup",
+    "path": "bundled_skills/cad/sketchup/SKILL.md"
+   }
+  ]
  }
 ]
