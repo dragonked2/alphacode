@@ -9,10 +9,25 @@ const EMPTY_RESPONSE_MESSAGE: &str =
 
 impl OwnedChat {
     pub(super) fn finish_turn(&mut self, detail: &str, error: Option<String>) {
+        // Settle the turn timer from the real start boundary before it is
+        // cleared: the frontend's elapsed readout switches from its live
+        // tick to this exact duration and outcome (finished / cancelled /
+        // failed) and never keeps ticking past a terminal state.
+        if let Some(started) = self.turn_started_at {
+            self.last_turn_duration_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        self.last_turn_outcome = Some(if detail == "Interrupted" {
+            "cancelled"
+        } else if error.is_some() {
+            "failed"
+        } else {
+            "finished"
+        });
         self.busy = false;
         self.live_thinking.active = false;
         self.input_request = None;
         self.turn_started_at = None;
+        self.turn_started_epoch_ms = None;
         self.api_call_started_at = None;
         self.detail = detail.to_owned();
         self.error = error;
@@ -87,6 +102,31 @@ mod tests {
         assert!(state.transcript.contains(EMPTY_RESPONSE_MESSAGE));
         assert_eq!(state.error.as_deref(), Some(EMPTY_RESPONSE_MESSAGE));
         assert!(state.turn_started_at.is_none() && state.api_call_started_at.is_none());
+    }
+
+    #[test]
+    fn finish_turn_settles_exact_duration_and_terminal_outcome() {
+        let mut state = OwnedChat::default();
+        state.mark_turn_started();
+        assert!(state.turn_started_epoch_ms.is_some());
+        assert!(state.last_turn_duration_ms.is_none());
+        state.turn_started_at = Some(Instant::now() - std::time::Duration::from_secs(65));
+        state.finish_turn(
+            "Interrupted",
+            Some("The response was interrupted before it finished.".into()),
+        );
+        assert_eq!(state.last_turn_outcome, Some("cancelled"));
+        assert!(state.last_turn_duration_ms.is_some_and(|ms| ms >= 64_900));
+        assert!(state.turn_started_at.is_none());
+        assert!(state.turn_started_epoch_ms.is_none());
+
+        let mut failed = OwnedChat {
+            turn_started_at: Some(Instant::now()),
+            ..Default::default()
+        };
+        failed.finish_turn("Response failed", Some("provider error".into()));
+        assert_eq!(failed.last_turn_outcome, Some("failed"));
+        assert!(failed.last_turn_duration_ms.is_some());
     }
 
     #[test]

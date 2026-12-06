@@ -267,6 +267,25 @@ impl Bridge {
                     json!({"ok": false, "action": "cancel", "error": format!("{error:#}")})
                 }
             },
+            "queue_steer" => match self
+                .queue_steer(
+                    request.session_id.as_deref(),
+                    request.prompt.as_deref().unwrap_or_default(),
+                    request.images.clone(),
+                )
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    json!({"ok": false, "action": "queue_steer", "error": format!("{error:#}")})
+                }
+            },
+            "clear_steers" => match self.clear_steers(request.session_id.as_deref()).await {
+                Ok(value) => value,
+                Err(error) => {
+                    json!({"ok": false, "action": "clear_steers", "error": format!("{error:#}")})
+                }
+            },
             "rename" => {
                 match self
                     .submit_rename(request.session_id.as_deref(), request.title.as_deref())

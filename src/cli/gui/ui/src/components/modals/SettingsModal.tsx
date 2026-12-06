@@ -469,7 +469,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const providerCfg = configState.provider || {};
   const agentsCfg = configState.agents || {};
 
-  const modelControlsDisabled = modelSaving || chatBusy || bridgeStatus !== 'connected' || !modelInfo.catalogAvailable;
+  // Only a *definitive* "catalog unavailable" disables model controls. An
+  // unknown catalog (undefined: no probe has answered yet) must not freeze
+  // the tab — that conflation is what made this whole section feel dead.
+  const modelControlsDisabled = modelSaving || chatBusy || bridgeStatus !== 'connected' || modelInfo.catalogAvailable === false;
   const modelChoices = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
   const choicesByProvider = useMemo(() => {
     const groups = new Map<string, Array<(typeof modelChoices)[number] & { index: number }>>();
@@ -490,8 +493,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6"
-      style={{ background: 'rgba(0,0,0,0.55)' }}
+      className="ac-backdrop fixed inset-0 z-50 flex items-center justify-center p-3 md:p-6"
       dir={dir}
       onClick={e => e.target === e.currentTarget && onClose()}
     >
@@ -797,6 +799,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       <div>
                         <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
                           {isAr ? 'مفتاح الـ API' : 'API Key'}
+                          {selectedProvider.key_required === false && (
+                            <span className="ml-2 normal-case tracking-normal text-[var(--ac-text-dim)]">
+                              {isAr ? '(اختياري لهذا المزوّد)' : '(optional for this provider)'}
+                            </span>
+                          )}
                         </label>
                         <div className="relative">
                           <input
@@ -805,7 +812,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             autoComplete="off"
                             value={apiKey}
                             onChange={e => setApiKey(e.target.value)}
-                            placeholder={selectedProvider.configured ? 'Key configured (leave blank to keep)' : 'sk-...'}
+                            placeholder={selectedProvider.configured
+                              ? (isAr ? 'المفتاح محفوظ (اتركه فارغاً للإبقاء عليه)' : 'Key configured (leave blank to keep)')
+                              : selectedProvider.key_required === false
+                                ? (isAr ? 'لا يلزم مفتاح — اتركه فارغاً للاتصال' : 'No key needed — leave blank to connect')
+                                : 'sk-...'}
                             className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-xs font-mono outline-none"
                             style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
                           />
@@ -1783,7 +1794,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
           style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-surface)' }}
         >
           <div className="flex items-center gap-2 text-xs text-[var(--ac-text-muted)]">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span className="w-2 h-2 rounded-full bg-[var(--ac-success)] animate-pulse" />
             <span>
               {isAr
                 ? `${providers.filter(p => p.configured).length} مزود جاهز`

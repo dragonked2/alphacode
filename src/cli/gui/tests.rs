@@ -234,6 +234,40 @@ fn session_bookmark_from_another_client_updates_owned_saved_state() {
 }
 
 #[test]
+fn injected_steer_retires_the_oldest_matching_queue_entry() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        queued_steers: vec!["first".into(), "second".into(), "first".into()],
+        ..Default::default()
+    }));
+    let returned = apply_owned_server_event(
+        &state,
+        ServerEvent::SoftInterruptInjected {
+            content: "first".into(),
+            display_role: None,
+            point: "C".into(),
+            tools_skipped: None,
+        },
+    );
+    assert!(returned.is_none());
+    let state = state.lock().unwrap();
+    assert_eq!(state.queued_steers, vec!["second", "first"]);
+    assert_eq!(state.injected_steers, vec!["first"]);
+}
+
+#[tokio::test]
+async fn queue_steer_validates_before_touching_the_session() {
+    let mut bridge = Bridge::default();
+    assert!(bridge.queue_steer(None, "  ", Vec::new()).await.is_err());
+    assert!(
+        bridge
+            .queue_steer(Some("missing-session"), "Redirect the work", Vec::new())
+            .await
+            .is_err()
+    );
+    assert!(bridge.clear_steers(Some("missing-session")).await.is_err());
+}
+
+#[test]
 fn bounded_reply_keeps_unicode_and_latest_result() {
     let mut reply = "ç•Œ".repeat(MAX_REPLY_BYTES);
     append_reply(&mut reply, "\nLatest result");
@@ -275,7 +309,7 @@ async fn rename_rejects_overlong_titles_before_any_io() {
 }
 
 #[tokio::test]
-async fn new_chat_resets_the_owned_chat_and_rejects_busy() {
+async fn new_chat_resets_the_owned_chat_and_parks_a_live_predecessor() {
     let mut bridge = Bridge::default();
     {
         let mut state = bridge.owned.lock().unwrap();
@@ -296,11 +330,77 @@ async fn new_chat_resets_the_owned_chat_and_rejects_busy() {
         assert!(state.error.is_none());
         assert_eq!(state.working_dir.as_deref(), Some("C:/work"));
     }
-    // A running turn must not be silently discarded by "New chat". The
-    // guard is dropped at the end of the block above so the lock is not
-    // held across the await below (clippy::await_holding_lock).
+    // The previous chat was attached to a session, so it is parked in the
+    // background instead of being discarded.
+    assert_eq!(bridge.parked_chat_busy("session_stale"), Some(false));
+}
+
+#[tokio::test]
+async fn new_chat_parks_a_busy_chat_and_resume_reactivates_it() {
+    let mut bridge = Bridge::default();
+    // Keep the receiver alive so the parked worker counts as still running.
+    let (prompt_tx, _prompt_rx) = mpsc::channel(1);
+    bridge.prompt_tx = Some(prompt_tx);
+    {
+        let mut state = bridge.owned.lock().unwrap();
+        state.session_id = Some("session_busy".to_string());
+        state.busy = true;
+        state.reply = "streaming answer".to_string();
+    }
+    // "New chat" must not refuse, and must not kill the running turn: the
+    // busy chat is parked with its connection and live state intact.
+    let value = bridge.submit_new_chat(None).await.unwrap();
+    assert_eq!(value["ok"], true);
+    {
+        let state = bridge.owned.lock().unwrap();
+        assert!(state.session_id.is_none());
+        assert!(!state.busy);
+    }
+    assert_eq!(bridge.parked_chat_busy("session_busy"), Some(true));
+
+    // Resuming the parked chat re-activates it instead of reloading it:
+    // the turn is still marked running and its streamed reply is intact.
+    let value = bridge.resume_stored_chat("session_busy").await.unwrap();
+    assert_eq!(value["resumed_live"], true);
+    let state = bridge.owned.lock().unwrap();
+    assert_eq!(state.session_id.as_deref(), Some("session_busy"));
+    assert!(state.busy);
+    assert_eq!(state.reply, "streaming answer");
+}
+
+#[tokio::test]
+async fn parking_evicts_the_oldest_idle_chat_and_refuses_when_all_are_busy() {
+    let mut bridge = Bridge::default();
+    for index in 0..MAX_PARKED_CHATS {
+        bridge.owned.lock().unwrap().session_id = Some(format!("session_{index}"));
+        bridge.park_current_chat(None).unwrap();
+        bridge.replace_owned_chat(OwnedChat::default());
+    }
+    assert_eq!(bridge.parked_chats.len(), MAX_PARKED_CHATS);
+    // One more idle chat evicts the oldest parked one (its session persists
+    // on disk), keeping the background set bounded.
+    bridge.owned.lock().unwrap().session_id = Some("session_new".to_string());
+    bridge.park_current_chat(None).unwrap();
+    assert_eq!(bridge.parked_chats.len(), MAX_PARKED_CHATS);
+    assert_eq!(bridge.parked_chat_busy("session_0"), None);
+    assert_eq!(bridge.parked_chat_busy("session_new"), Some(false));
+
+    // When every parked chat is still working there is nothing to evict:
+    // parking one more busy chat is refused honestly instead of killing a
+    // running turn.
+    let mut bridge = Bridge::default();
+    for index in 0..MAX_PARKED_CHATS {
+        {
+            let mut state = bridge.owned.lock().unwrap();
+            state.session_id = Some(format!("busy_{index}"));
+            state.busy = true;
+        }
+        bridge.park_current_chat(None).unwrap();
+        bridge.replace_owned_chat(OwnedChat::default());
+    }
+    bridge.owned.lock().unwrap().session_id = Some("busy_extra".to_string());
     bridge.owned.lock().unwrap().busy = true;
-    assert!(bridge.submit_new_chat(None).await.is_err());
+    assert!(bridge.park_current_chat(None).is_err());
 }
 
 #[tokio::test]
@@ -314,6 +414,50 @@ async fn archive_requires_a_live_or_owned_session_and_a_short_label() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn failed_probe_after_switching_chats_keeps_the_last_good_catalog() {
+    let mut bridge = Bridge::default();
+    bridge
+        .owned
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session_id = Some("session_probe".to_string());
+    // A catalog probed successfully for the previously selected chat.
+    let epoch = provider_connections::auth_completed_epoch();
+    bridge.runtime_for = Some("other_session".to_string());
+    bridge.runtime_available = true;
+    bridge.runtime_catalog_known = true;
+    bridge.last_auth_epoch = epoch;
+    bridge.model = "model-a".to_string();
+    bridge.provider = "provider-a".to_string();
+    bridge.effort = "medium".to_string();
+    bridge.models = vec!["model-a".to_string()];
+    bridge.model_options = vec![json!({"id": "model-a", "provider": "provider-a"})];
+    bridge.last_good_catalog = Some(GoodCatalog {
+        auth_epoch: epoch,
+        model: "model-a".to_string(),
+        provider: "provider-a".to_string(),
+        effort: "medium".to_string(),
+        models: vec!["model-a".to_string()],
+        model_options: vec![json!({"id": "model-a", "provider": "provider-a"})],
+    });
+    // Switching the selection clears the catalog and re-probes. No daemon
+    // is reachable in this test, so the probe fails — and the last good
+    // catalog must come back instead of a definitive "unavailable", which
+    // is what used to paint "Model service unavailable" over a chat whose
+    // agent was in fact running fine.
+    bridge.refresh_runtime_context(Some(OWN_CHAT)).await;
+    assert_eq!(bridge.model, "model-a");
+    assert!(bridge.runtime_available);
+    assert_eq!(bridge.model_catalog_available_value(), json!(true));
+}
+
+#[tokio::test]
+async fn catalog_availability_is_unknown_until_a_probe_answers() {
+    let bridge = Bridge::default();
+    assert_eq!(bridge.model_catalog_available_value(), Value::Null);
 }
 
 #[tokio::test]
@@ -341,7 +485,7 @@ async fn gui_rejects_empty_oversized_and_unknown_targets_without_connecting() {
     assert!(bridge.submit(OWN_CHAT, " ", None).await.is_err());
     assert!(
         bridge
-            .submit(OWN_CHAT, &"x".repeat(MAX_PROMPT_BYTES + 1), None)
+            .submit(OWN_CHAT, &"x".repeat(MAX_SUBMIT_PROMPT_BYTES + 1), None)
             .await
             .is_err()
     );

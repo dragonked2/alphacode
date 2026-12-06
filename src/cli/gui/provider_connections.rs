@@ -151,6 +151,55 @@ fn login_arguments(
     Ok(args)
 }
 
+/// Whether connecting `provider` with `method` genuinely requires the user
+/// to type an API key. Credential requirements are per provider: an
+/// OpenAI-compatible profile declares its own (`requires_api_key`), and the
+/// CLI login flow already treats the key as optional for keyless profiles —
+/// the desktop must not demand one the CLI itself would never ask for.
+fn provider_requires_api_key(provider: &LoginProviderDescriptor, method: &str) -> bool {
+    if method != "api_key" {
+        return false;
+    }
+    match provider.target {
+        LoginProviderTarget::OpenAiCompatible(profile) => profile.requires_api_key,
+        _ => true,
+    }
+}
+
+/// What `ProviderConnections::start` should do with a connect request,
+/// decided up front so the rules are testable without spawning a sign-in.
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectGate {
+    /// Run the CLI sign-in flow.
+    Proceed,
+    /// The provider is already configured and no new key was typed: keep the
+    /// stored credential and report success without a fresh sign-in.
+    AlreadyConfigured,
+    /// Refuse with a user-facing reason.
+    Reject(String),
+}
+
+fn connect_gate(
+    provider: &LoginProviderDescriptor,
+    method: &str,
+    key: &str,
+    already_configured: bool,
+) -> ConnectGate {
+    if key.len() > 16_000 || key.contains(['\r', '\n']) {
+        return ConnectGate::Reject("Enter a single-line API key".to_string());
+    }
+    if method == "api_key" && key.trim().is_empty() {
+        if !provider_requires_api_key(provider, method) {
+            return ConnectGate::Proceed;
+        }
+        if already_configured {
+            return ConnectGate::AlreadyConfigured;
+        }
+        return ConnectGate::Reject("Enter an API key".to_string());
+    }
+    ConnectGate::Proceed
+}
+
 impl ProviderConnections {
     pub fn status(&self) -> ConnectionStatus {
         self.status
@@ -171,6 +220,7 @@ impl ProviderConnections {
                     "account": assessment.account_summary,
                     "detail": assessment.health_summary(),
                     "oauth": supports_browser(provider), "api_key": supports_key(provider),
+                    "key_required": provider_requires_api_key(&provider, "api_key"),
                     "local": provider.auth_kind == LoginProviderAuthKind::Local,
                     "endpoint": matches!(provider.target, LoginProviderTarget::OpenAiCompatible(_) | LoginProviderTarget::Azure),
                     "setup_label": match provider.target { LoginProviderTarget::Azure => "Deployment/model name (required)", LoginProviderTarget::Bedrock => "AWS region (default: us-east-2)", _ => "" }})
@@ -191,11 +241,26 @@ impl ProviderConnections {
         }
         let provider = provider_for_id(id).context("Unknown provider")?;
         let args = login_arguments(provider, method, base)?;
-        if key.len() > 16_000 || key.contains(['\r', '\n']) {
-            bail!("Enter a single-line API key");
-        }
-        if method == "api_key" && key.trim().is_empty() {
-            bail!("Enter an API key");
+        let already_configured = crate::alphacode_base::auth::AuthStatus::check()
+            .assessment_for_provider(provider)
+            .is_configured();
+        match connect_gate(&provider, method, &key, already_configured) {
+            ConnectGate::Proceed => {}
+            ConnectGate::AlreadyConfigured => {
+                // Saving an already-connected provider without typing a new
+                // key keeps the stored credential — the settings UI has
+                // always promised "leave blank to keep"; honour it instead
+                // of failing with "Enter an API key".
+                crate::alphacode_base::auth::AuthStatus::invalidate_cached_status();
+                bump_auth_completed_epoch();
+                *self.status.lock().unwrap_or_else(|e| e.into_inner()) = ConnectionStatus {
+                    provider: id.into(),
+                    phase: "completed".into(),
+                    detail: "Already connected — your saved credential was kept.".into(),
+                };
+                return Ok(());
+            }
+            ConnectGate::Reject(reason) => bail!("{reason}"),
         }
         let initial_input = initial_answers(provider, method, &key, base, setup)?;
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
@@ -473,6 +538,50 @@ mod tests {
         assert!(input.ends_with("\ndeployment\n2\nsecret\n"));
         assert!(initial_answers(azure, "api_key", "secret", None, "deployment").is_err());
         assert!(initial_answers(bedrock, "api_key", "secret", None, "region\nanswer").is_err());
+    }
+
+    #[test]
+    fn keyless_providers_connect_without_demanding_a_key() {
+        // The free provider's profile declares that no API key is required,
+        // so an empty key field must proceed (the CLI treats it as an
+        // optional prompt), never fail with "Enter an API key".
+        let free = provider_for_id("alphax-free").expect("free provider exists");
+        assert!(!provider_requires_api_key(&free, "api_key"));
+        assert_eq!(
+            connect_gate(&free, "api_key", "", false),
+            ConnectGate::Proceed
+        );
+        assert_eq!(
+            connect_gate(&free, "api_key", "", true),
+            ConnectGate::Proceed
+        );
+    }
+
+    #[test]
+    fn configured_providers_keep_their_key_when_the_field_is_blank() {
+        let openai = provider_for_id("openai").expect("OpenAI login exists");
+        assert!(provider_requires_api_key(&openai, "api_key"));
+        // Not configured yet: a key really is required.
+        assert_eq!(
+            connect_gate(&openai, "api_key", "", false),
+            ConnectGate::Reject("Enter an API key".to_string())
+        );
+        // Already configured: saving again with a blank field keeps the
+        // stored credential instead of demanding it be typed again.
+        assert_eq!(
+            connect_gate(&openai, "api_key", "", true),
+            ConnectGate::AlreadyConfigured
+        );
+        // A freshly typed key always proceeds to the sign-in flow.
+        assert_eq!(
+            connect_gate(&openai, "api_key", "sk-test", false),
+            ConnectGate::Proceed
+        );
+        // Non-key methods never demand a key.
+        assert_eq!(
+            connect_gate(&openai, "oauth", "", false),
+            ConnectGate::Proceed
+        );
     }
 
     #[test]
