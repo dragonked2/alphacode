@@ -241,6 +241,124 @@ pub fn load_cached_sessions_grouped() -> Option<(Vec<ServerGroup>, Vec<SessionIn
     Some((cache.server_groups, cache.orphan_sessions))
 }
 
+// ── Per-session summary cache ───────────────────────────────────────────────
+//
+// The summary pass below is a full byte scan of every candidate snapshot
+// plus its journal (and the todo/plan files behind the display title). On a
+// corpus of hundreds of multi-MB sessions that made every session-list load
+// — CLI picker, TUI refresh, and the desktop index alike — cost linear in
+// total transcript bytes. This cache memoises the derived `SessionInfo` per
+// session under `cache/session-summaries/<stem>.json`, validated by a
+// fingerprint of every file the summary is derived from (snapshot, journal,
+// todo title sources). A fingerprint hit reads back a few KB instead of
+// re-scanning the transcript; a miss re-derives and rewrites the entry, so
+// the cache is self-maintaining and needs no invalidation calls.
+
+const SESSION_SUMMARY_CACHE_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct SessionSummaryCacheEntry {
+    version: u32,
+    fingerprint: String,
+    info: SessionInfo,
+}
+
+fn summary_cache_entry_path(sessions_dir: &Path, stem: &str) -> Option<PathBuf> {
+    let base = sessions_dir.parent()?;
+    Some(
+        base.join("cache")
+            .join("session-summaries")
+            .join(format!("{stem}.json")),
+    )
+}
+
+/// (mtime, len) stamp for one file; "absent" when it cannot be stat'ed.
+fn summary_file_stamp(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            format!("{mtime_nanos}:{}", meta.len())
+        }
+        Err(_) => "absent".to_string(),
+    }
+}
+
+/// Fingerprint of every file the summary for `stem` is derived from: the
+/// snapshot, its journal, and the todo/plan files behind the display title.
+fn session_summary_fingerprint(sessions_dir: &Path, stem: &str) -> String {
+    let snapshot_path = sessions_dir.join(format!("{stem}.json"));
+    let journal_path = session::session_journal_path_from_snapshot(&snapshot_path);
+    format!(
+        "{}|{}|{}",
+        summary_file_stamp(&snapshot_path),
+        summary_file_stamp(&journal_path),
+        crate::todo::session_title_source_stamp(stem),
+    )
+}
+
+fn read_summary_cache_entry(
+    sessions_dir: &Path,
+    stem: &str,
+    fingerprint: &str,
+) -> Option<SessionSummaryCacheEntry> {
+    let path = summary_cache_entry_path(sessions_dir, stem)?;
+    let entry: SessionSummaryCacheEntry = storage::read_json(&path).ok()?;
+    if entry.version != SESSION_SUMMARY_CACHE_VERSION || entry.fingerprint != fingerprint {
+        return None;
+    }
+    Some(entry)
+}
+
+fn cached_session_info(
+    sessions_dir: &Path,
+    stem: &str,
+    fingerprint: &str,
+    catchup_seen: &crate::catchup::CatchupSeenSnapshot,
+) -> Option<SessionInfo> {
+    let entry = read_summary_cache_entry(sessions_dir, stem, fingerprint)?;
+    let mut info = entry.info;
+    // `needs_catchup` depends on the caller's seen-state snapshot, not on the
+    // session files, so it is always recomputed rather than cached.
+    info.needs_catchup = catchup_seen.needs_catchup(stem, info.last_message_time, &info.status);
+    Some(info)
+}
+
+/// The cached `saved` flag for the Phase-2 tail gate, when a valid cache
+/// entry exists. Lets the gate skip its bounded tail scans on warm loads.
+fn cached_summary_saved_flag(sessions_dir: &Path, stem: &str) -> Option<bool> {
+    let fingerprint = session_summary_fingerprint(sessions_dir, stem);
+    let entry = read_summary_cache_entry(sessions_dir, stem, &fingerprint)?;
+    Some(entry.info.saved)
+}
+
+fn store_summary_cache_entry(
+    sessions_dir: &Path,
+    stem: &str,
+    fingerprint: &str,
+    info: &SessionInfo,
+) {
+    let Some(path) = summary_cache_entry_path(sessions_dir, stem) else {
+        return;
+    };
+    let entry = SessionSummaryCacheEntry {
+        version: SESSION_SUMMARY_CACHE_VERSION,
+        fingerprint: fingerprint.to_string(),
+        info: info.clone(),
+    };
+    if let Err(err) = storage::write_json_fast(&path, &entry) {
+        crate::logging::debug(&format!(
+            "failed to write session summary cache {}: {}",
+            path.display(),
+            err
+        ));
+    }
+}
+
 fn push_with_byte_budget(dst: &mut String, src: &str, budget: &mut usize) {
     if *budget == 0 || src.is_empty() {
         return;
@@ -1365,10 +1483,40 @@ pub(super) fn crashed_sessions_from_all_sessions(
     })
 }
 
+/// Resolve one session's [`SessionInfo`], serving the per-session summary
+/// cache when the session's source files are unchanged since the entry was
+/// written and deriving (then caching) the summary otherwise.
+fn parse_alphacode_session_info(
+    sessions_dir: &Path,
+    stem: &str,
+    catchup_seen: &crate::catchup::CatchupSeenSnapshot,
+) -> Option<SessionInfo> {
+    // Keep the imported-stem exclusion ahead of the cache lookup so a cache
+    // entry can never resurrect a session the uncached path would skip.
+    if stem.starts_with("imported_cc_")
+        || stem.starts_with("imported_codex_")
+        || stem.starts_with("imported_pi_")
+        || stem.starts_with("imported_opencode_")
+        || stem.starts_with("imported_cursor_")
+    {
+        return None;
+    }
+    // Fingerprint before parsing: the stored entry must describe the file
+    // state the summary was derived from, so a session file written while
+    // this load was in flight invalidates the entry instead of matching it.
+    let fingerprint = session_summary_fingerprint(sessions_dir, stem);
+    if let Some(info) = cached_session_info(sessions_dir, stem, &fingerprint, catchup_seen) {
+        return Some(info);
+    }
+    let info = parse_alphacode_session_info_uncached(sessions_dir, stem, catchup_seen)?;
+    store_summary_cache_entry(sessions_dir, stem, &fingerprint, &info);
+    Some(info)
+}
+
 /// Parse a single alphacode session snapshot (+ journal) into a [`SessionInfo`],
 /// returning `None` for empty/imported sessions or read/parse errors. Pulled out
 /// of `load_sessions` so the summary pass can run across a scoped thread pool.
-fn parse_alphacode_session_info(
+fn parse_alphacode_session_info_uncached(
     sessions_dir: &Path,
     stem: &str,
     catchup_seen: &crate::catchup::CatchupSeenSnapshot,
@@ -1563,6 +1711,11 @@ pub fn load_sessions() -> Result<Vec<SessionInfo>> {
         if boundary < candidates.len() {
             let tail: Vec<String> = candidates[boundary..].to_vec();
             let gate_passers: Vec<String> = parallel_map(tail, move |stem| {
+                // A valid summary-cache entry answers the saved check
+                // directly; only cache misses pay the bounded tail scans.
+                if let Some(saved) = cached_summary_saved_flag(sessions_dir_ref, &stem) {
+                    return saved.then_some(stem);
+                }
                 let path = sessions_dir_ref.join(format!("{stem}.json"));
                 session_snapshot_or_journal_has_saved_metadata(&path).then_some(stem)
             })
@@ -2721,4 +2874,75 @@ pub fn load_sessions_grouped() -> Result<(Vec<ServerGroup>, Vec<SessionInfo>)> {
     write_grouped_session_list_disk_cache(&sessions_dir, scan_limit, &groups, &orphan_sessions);
 
     Ok((groups, orphan_sessions))
+}
+
+#[cfg(test)]
+mod summary_cache_tests {
+    use super::*;
+
+    #[test]
+    fn summary_cache_serves_unchanged_sessions_and_invalidates_on_change() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prev_home = std::env::var_os("ALPHACODE_HOME");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+        let sessions_dir = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+        let stem = "session_cachetest_1";
+        let body_v1 = "{\"id\":\"session_cachetest_1\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-02T00:00:00Z\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello cache\"}]}]}";
+        let path = sessions_dir.join(format!("{stem}.json"));
+        std::fs::write(&path, body_v1).expect("write session file");
+        let catchup = crate::catchup::CatchupSeenSnapshot::load();
+
+        let first =
+            parse_alphacode_session_info(&sessions_dir, stem, &catchup).expect("first parse");
+        assert_eq!(first.message_count, 1);
+        assert_eq!(first.first_user_prompt.as_deref(), Some("hello cache"));
+        assert!(
+            summary_cache_entry_path(&sessions_dir, stem)
+                .expect("cache path")
+                .exists(),
+            "first parse writes the summary cache entry"
+        );
+
+        // Same length, different content, original mtime restored: the
+        // fingerprint still matches, so the cached summary must be served —
+        // proving the second call did not re-read the transcript.
+        let original_mtime = std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let body_v2 = body_v1.replace("hello cache", "hello CACHE");
+        assert_eq!(body_v1.len(), body_v2.len());
+        std::fs::write(&path, &body_v2).expect("rewrite session file");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open session file");
+        file.set_modified(original_mtime).expect("restore mtime");
+        drop(file);
+
+        let second =
+            parse_alphacode_session_info(&sessions_dir, stem, &catchup).expect("cached parse");
+        assert_eq!(second.first_user_prompt.as_deref(), Some("hello cache"));
+
+        // A journal append changes the fingerprint: the summary is
+        // re-derived and now counts the appended message.
+        let journal_path = session::session_journal_path_from_snapshot(&path);
+        std::fs::write(
+            &journal_path,
+            "{\"meta\":{\"updated_at\":\"2026-01-03T00:00:00Z\"},\"append_messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"reply\"}]}]}\n",
+        )
+        .expect("write journal");
+
+        let third = parse_alphacode_session_info(&sessions_dir, stem, &catchup)
+            .expect("reparse after journal append");
+        assert_eq!(third.message_count, 2);
+
+        match prev_home {
+            Some(prev) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
+    }
 }
