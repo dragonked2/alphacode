@@ -3,8 +3,11 @@ use crate::alphacode_tool_types::ToolOutput;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::io::Read as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Stdio;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 const MAX_CLIPBOARD_BYTES: usize = 1024 * 1024;
@@ -140,19 +143,15 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        // Windows: use clip command
-        use std::io::Write;
-        let mut child = crate::alphacode_base::platform::helper_command("clip.exe")
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-        if let Some(ref mut stdin) = child.stdin {
-            // Windows clip expects UTF-16LE
-            let utf16: Vec<u16> = text.encode_utf16().collect();
-            let bytes: Vec<u8> = utf16.iter().flat_map(|w| w.to_le_bytes()).collect();
-            stdin.write_all(&bytes)?;
-        }
-        let status = child.wait()?;
-        anyhow::ensure!(status.success(), "clip.exe exited with {status}");
+        // Windows: write in-process via arboard (the backend the TUI already
+        // uses) instead of spawning clip.exe. Same clipboard text, no child
+        // process: a desktop binary that shells out to move clipboard data
+        // carries process-spawn noise it does not need.
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| anyhow::anyhow!("failed to open the clipboard: {error}"))?;
+        clipboard
+            .set_text(text.to_string())
+            .map_err(|error| anyhow::anyhow!("failed to write the clipboard: {error}"))?;
         Ok(())
     }
 }
@@ -193,22 +192,34 @@ fn paste_from_clipboard() -> Result<(String, bool)> {
     }
     #[cfg(target_os = "windows")]
     {
-        // -NoProfile skips user profile scripts: measurably faster on every
-        // call and keeps the paste isolated from profile-side side effects.
-        run_clipboard_reader(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-Clipboard -Raw",
-            ],
-        )
+        // Windows: read in-process via arboard instead of spawning
+        // `powershell -Command "Get-Clipboard -Raw"`. The text returned is
+        // the same, but no PowerShell child process is created to obtain
+        // it: spawning a shell to read the clipboard is the process shape
+        // clipboard-theft heuristics look for, and it also paid a cold
+        // PowerShell start on every paste.
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| anyhow::anyhow!("failed to open the clipboard: {error}"))?;
+        let text = clipboard
+            .get_text()
+            .map_err(|error| anyhow::anyhow!("failed to read the clipboard: {error}"))?;
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            let mut end = MAX_CLIPBOARD_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            Ok((text[..end].to_string(), true))
+        } else {
+            Ok((text, false))
+        }
     }
 }
 
 /// Capture clipboard output with a hard byte cap and timeout. Readers continue
 /// draining after the cap so a large paste cannot deadlock its producer.
+/// Only the macOS/Linux paste paths use an external reader; Windows reads
+/// in-process (see `paste_from_clipboard`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_clipboard_reader(program: &str, args: &[&str]) -> Result<(String, bool)> {
     let mut child = crate::alphacode_base::platform::helper_command(program)
         .args(args)
