@@ -4,6 +4,72 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.37]
+
+### Added
+
+- **Wider Session panel on wide terminals.** When the terminal has room for an
+  eighty-column transcript, the pinned Session panel grows up to 64 columns out
+  of that spare space instead of clipping the session title and todo rows at a
+  fixed 40, and the todo-height budget now counts the progress-bar row so the
+  promised items are the items shown.
+- **Session credentials as artifacts.** `httpflow` gains `set_auth`, which
+  stores a bearer or API credential per session and origin (read byte-exact from
+  `auth_token_file`, never echoed) and attaches it to later same-origin
+  requests. A long token no longer has to be re-typed through a shell command,
+  where re-encoding corrupted it in the benchmark run.
+- **Incremental hunt ledger.** Orchestrate writes `findings.jsonl` (verified
+  findings and redacted candidates) and `run.json` at every checkpoint, so a run
+  that dies mid-flight leaves an auditable ledger instead of a blank.
+- **Spec-first recon and surface checklist.** The bug-bounty skill now requires
+  reading a reachable OpenAPI/Swagger spec before guessing paths, walks the
+  standard exposed-surface checklist (robots, file roots, `/metrics`, backups,
+  key material, JS routes), and treats an observed exposure as filed-or-
+  dispositioned rather than a note.
+
+### Changed
+
+- **Orchestrate targets are classified before planning.** A bare dotted DNS
+  name plans domain recon; anything with a scheme, port, IP literal, `localhost`,
+  or a single label is a URL target and domain-only steps are recorded as
+  plan-skips with a reason instead of being inserted to fail. dnsx receives the
+  bare host, httpx and crawlers receive URLs, and the seed root URL is recorded
+  at start so the crawl begins from the target itself.
+- **A terminal failure releases its dependents.** A task that fails permanently
+  (non-retryable validation, or retries exhausted) is recorded once and its
+  dependents proceed on seed-built inputs and fail honestly only if those are
+  impossible — one dead tool can no longer starve the rest of the graph. An
+  unresolved phase still reports its failure and never marks the run complete.
+- **Completion gate names its gaps.** The validation poke lists the specific
+  unvalidated completions (content and recorded confidence) and is now always
+  delivered once past the auto-poke turn cap instead of being throttled away.
+- **A partial-success hunt exits 0.** The CLI prints missing tools with the
+  `bugbounty install` hint up front and reserves a non-zero exit for a run that
+  completed nothing or starved its plan.
+- **Reconnect status is one canonical format.** The TUI card parser and the
+  status line agree on the retry wording.
+- **Desktop GUI fixes.** The chat lock no longer lingers, the "unavailable"
+  state reflects resolvable credentials, settings and effort changes are wired
+  through, queued steering is delivered in order, and the workflow panel and
+  paste-fold behaviours are made consistent.
+
+### Fixed
+
+- **dnsx no longer silently resolves nothing.** The tool errors when it resolves
+  zero inputs instead of returning success on a version banner, and hydration no
+  longer blanks the target list for an IP-literal or URL target.
+- **`httpflow` parameter description** was trimmed back under the token cap it is
+  guarded by, so it stops expanding every request's prompt.
+- **webfetch treats an HTTP status as a result.** A 404/403/500 returns the body
+  with the status stated instead of being reported as a tool error; transport
+  failures are still errors, and a plain GET that already 404'd is answered from
+  a per-run cache rather than re-fetched.
+- **Browser dead ends become bounded recoveries.** A mutating action on a live
+  tab waits for the document to settle and retries once, and element-targeted
+  actions poll for the element before reporting not-found, with the tab URL and
+  load status in the error.
+- **The orchestrate REPL exits on EOF** instead of re-printing its prompt.
+
 ## [1.1.36]
 
 ### Added
