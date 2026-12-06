@@ -3,8 +3,6 @@ import {
   Globe,
   Moon,
   Sun,
-  Wifi,
-  WifiOff,
   Loader2,
   SlidersHorizontal,
   PanelLeftClose,
@@ -68,30 +66,9 @@ export function HeaderBar({
   const isAr = lang === 'ar';
 
   const statusConfig = {
-    connected: {
-      label: t('connected'),
-      color: 'var(--ac-success)',
-      dotBg: 'var(--ac-success)',
-      borderColor: 'rgba(92, 224, 168, 0.32)',
-      pillBg: 'rgba(92, 224, 168, 0.10)',
-      Icon: Wifi,
-    },
-    connecting: {
-      label: t('connecting'),
-      color: 'var(--ac-warning)',
-      dotBg: 'var(--ac-warning)',
-      borderColor: 'rgba(245, 196, 81, 0.35)',
-      pillBg: 'rgba(245, 196, 81, 0.10)',
-      Icon: Loader2,
-    },
-    disconnected: {
-      label: t('disconnected'),
-      color: 'var(--ac-danger)',
-      dotBg: 'var(--ac-danger)',
-      borderColor: 'var(--ac-danger-border)',
-      pillBg: 'var(--ac-danger-bg)',
-      Icon: WifiOff,
-    },
+    connected: { label: t('connected'), dot: 'var(--ac-success)' },
+    connecting: { label: t('connecting'), dot: 'var(--ac-warning)' },
+    disconnected: { label: t('disconnected'), dot: 'var(--ac-danger)' },
   }[connectionStatus];
 
   const ipc = (window as Window & { ipc?: { postMessage?: (message: string) => void } }).ipc;
@@ -203,9 +180,7 @@ export function HeaderBar({
               title={tab.label}
               className={cn(
                 'ac-view-tab flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer',
-                isActive
-                  ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] font-semibold'
-                  : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]',
+                isActive ? 'text-[var(--ac-text)]' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
               )}
             >
               <Icon size={15} aria-hidden="true" />
@@ -216,128 +191,73 @@ export function HeaderBar({
       </nav>
 
       <div className="ac-header-actions flex items-center justify-end gap-1 min-w-0">
-        {/* Tools Catalog Trigger */}
         <button
+          type="button"
           onClick={() => setToolsCatalogOpen(true)}
-          style={{
-            ...(noDrag as CSSProperties),
-            background: toolsCatalogOpen ? 'var(--ac-gold-soft)' : 'var(--ac-bg-surface)',
-            borderColor: 'var(--ac-border-glow)',
-            color: 'var(--ac-gold)',
-          }}
-          className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold transition-all border shrink-0 cursor-pointer hover:brightness-110 shadow-sm"
+          aria-pressed={toolsCatalogOpen}
+          aria-label={isAr ? 'كتالوج الأدوات' : 'Tools'}
           title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
+          className="ac-hbtn"
         >
-          <Wrench size={13} style={{ color: 'var(--ac-gold)' }} />
+          <Wrench size={15} aria-hidden="true" />
           <span className="hidden lg:inline">{isAr ? 'كتالوج الأدوات' : 'Tools'}</span>
-          {toolCount > 0 && (
-            <span
-              className="px-1.5 py-0.2 rounded-md text-[10px] font-mono font-bold"
-              style={{
-                background: 'var(--ac-gold-soft)',
-                color: 'var(--ac-gold)',
-                border: '1px solid var(--ac-border-glow)',
-              }}
-            >
-              {toolCount}
-            </span>
-          )}
+          {toolCount > 0 && <span className="ac-hbtn-count">{toolCount}</span>}
         </button>
 
-        {/* Workflow Drawer toggle */}
         <button
+          type="button"
           onClick={() => setWorkflowOpen(!workflowOpen)}
-          style={{
-            ...(noDrag as CSSProperties),
-            background: workflowOpen ? 'var(--ac-gold-soft)' : 'transparent',
-            borderColor: workflowOpen ? 'var(--ac-border-glow)' : 'transparent',
-            color: workflowOpen ? 'var(--ac-gold)' : 'var(--ac-text-muted)',
-          }}
-          className="flex items-center gap-1.5 px-2 py-1 rounded-xl text-xs font-medium transition-all border shrink-0 cursor-pointer hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
-          aria-expanded={workflowOpen}
+          aria-pressed={workflowOpen}
           aria-controls={workflowOpen ? 'workflow-panel' : undefined}
+          aria-label={t('workflowPanel')}
           title={t('workflowPanel')}
+          className="ac-hbtn"
         >
-          <LayoutList size={14} />
+          <LayoutList size={15} aria-hidden="true" />
           <span className="hidden xl:inline">{t('workflowPanel')}</span>
         </button>
 
-        {/* Connection + Signed-In Account pill */}
+        {/* Connection: quiet while healthy, loud only when something needs attention. */}
         {(() => {
           const configuredOAuth = providers.filter(p => p.configured && p.account);
-          const normActive = activeProvider.trim().toLowerCase();
-          const activeMatch =
-            configuredOAuth.find(
-              p =>
-                p.id.toLowerCase() === normActive ||
-                p.name.toLowerCase() === normActive ||
-                normActive.startsWith(p.id.toLowerCase() + '/'),
-            );
-          const pillLabel =
-            connectionStatus === 'connected' && activeMatch?.account
-              ? `${activeProvider || activeMatch.name} · ${activeMatch.account}`
-              : connectionStatus === 'connected' && activeProvider
-                ? `${statusConfig.label} · ${activeProvider}`
-                : statusConfig.label;
-          const pillTooltip =
-            configuredOAuth.length > 0
-              ? configuredOAuth.map(p => `${p.name}: ${p.account}`).join('\n')
-              : statusConfig.label;
+          const label =
+            connectionStatus === 'connected' && activeProvider ? activeProvider : statusConfig.label;
+          const accounts = configuredOAuth.map(p => `${p.name}: ${p.account}`).join('\n');
+          const tooltip = [statusConfig.label, activeProvider, accounts].filter(Boolean).join('\n');
           return (
             <button
               type="button"
               onClick={() => openSettingsSection('providers')}
-              title={pillTooltip}
-              aria-label={pillLabel}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold min-w-0 ac-header-connection max-w-[165px] xl:max-w-[220px] shrink hover:brightness-110 transition cursor-pointer"
-              style={{
-                background: statusConfig.pillBg,
-                border: `1px solid ${statusConfig.borderColor}`,
-                color: statusConfig.color,
-                ...noDrag,
-              } as CSSProperties}
+              title={tooltip}
+              aria-label={`${statusConfig.label}${activeProvider ? ` · ${activeProvider}` : ''}`}
+              data-status={connectionStatus}
+              className="ac-conn ac-header-connection"
             >
               {connectionStatus === 'connecting' ? (
-                <statusConfig.Icon size={11} className="spin shrink-0" />
+                <Loader2 size={12} aria-hidden="true" className="spin shrink-0" />
               ) : (
-                <span
-                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                  style={{
-                    background: statusConfig.dotBg,
-                    boxShadow: `0 0 8px ${statusConfig.dotBg}`,
-                  }}
-                />
+                <span aria-hidden="true" className="ac-conn-dot" style={{ background: statusConfig.dot }} />
               )}
-              <span className="ac-connection-label truncate">{pillLabel}</span>
+              <span className="ac-connection-label truncate">{label}</span>
             </button>
           );
         })()}
 
-        {/* Quick Controls */}
-        <div
-          className="flex items-center gap-1 shrink-0"
-          style={noDrag as CSSProperties}
-        >
-          {/* Prominent Light / Dark Theme Switcher Pill */}
+        <div className="flex items-center gap-1 shrink-0" style={noDrag as CSSProperties}>
           <button
+            type="button"
             onClick={toggleTheme}
-            className="ac-optional-header-control flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold border transition-all cursor-pointer hover:brightness-110"
-            style={{
-              background: 'var(--ac-bg-elevated)',
-              borderColor: 'var(--ac-border)',
-              color: theme === 'dark' ? 'var(--ac-gold)' : 'var(--ac-text)',
-            }}
+            className="ac-hbtn ac-hbtn--icon ac-optional-header-control"
             title={t('themeToggle')}
+            aria-label={t('themeToggle')}
           >
-            {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
-            <span className="hidden 2xl:inline text-[11px]">
-              {theme === 'dark' ? t('themeLight') : t('themeDark')}
-            </span>
+            {theme === 'dark' ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}
           </button>
 
           <button
+            type="button"
             onClick={() => setCommandPaletteOpen(true)}
-            className="ac-optional-header-control p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
+            className="ac-hbtn ac-hbtn--icon ac-optional-header-control"
             title={`${t('commandPalette')} (Ctrl+Shift+P)`}
             aria-label={t('commandPalette')}
           >
@@ -345,8 +265,9 @@ export function HeaderBar({
           </button>
 
           <button
+            type="button"
             onClick={toggleLang}
-            className="ac-optional-header-control p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
+            className="ac-hbtn ac-hbtn--icon ac-optional-header-control"
             title={t('langToggle')}
             aria-label={t('langToggle')}
           >
@@ -354,8 +275,9 @@ export function HeaderBar({
           </button>
 
           <button
+            type="button"
             onClick={() => setSettingsOpen(true)}
-            className="p-1.5 rounded-lg transition-colors hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] cursor-pointer"
+            className="ac-hbtn ac-hbtn--icon"
             title={t('settings')}
             aria-label={t('settings')}
           >
