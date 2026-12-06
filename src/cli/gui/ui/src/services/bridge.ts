@@ -146,6 +146,13 @@ export interface CapabilitySkillDescriptor {
   auto_invoke?: boolean;
 }
 
+export type McpServerState =
+  | 'connected'
+  | 'connecting'
+  | 'failed'
+  | 'disabled'
+  | 'blocked_project';
+
 export interface CapabilityMcpDescriptor {
   name: string;
   command?: string;
@@ -156,6 +163,57 @@ export interface CapabilityMcpDescriptor {
   project_local?: boolean;
   connected?: boolean;
   tools?: string[];
+  /** Recorded lifecycle state from the backend status store (payload v2).
+   * Absent on older backends — fall back to `connected`. */
+  state?: McpServerState;
+  /** Why the last connection attempt failed, when `state` is 'failed'. */
+  error?: string | null;
+  /** Env variable names only. Values never cross the bridge. */
+  env_keys?: string[];
+  shared?: boolean;
+}
+
+export interface McpProbeTool {
+  name: string;
+  description?: string | null;
+  inputSchema?: unknown;
+}
+
+export interface McpProbeError {
+  kind: string;
+  message: string;
+  detail?: string | null;
+}
+
+export interface McpProbeResult {
+  ok: boolean;
+  name?: string;
+  tools: McpProbeTool[];
+  error: McpProbeError | null;
+}
+
+export interface McpEnvRowPayload {
+  key: string;
+  mode: 'keep' | 'literal' | 'reference';
+  value?: string;
+}
+
+export interface McpServerDraftPayload {
+  command: string;
+  args: string[];
+  env: McpEnvRowPayload[];
+  shared: boolean;
+  enabled: boolean;
+}
+
+export interface McpMutationResult {
+  ok: boolean;
+  name?: string;
+  /** Whether the live session reloaded its MCP config immediately. When
+   * false the change is saved and applies to new sessions. */
+  reloaded?: boolean;
+  enabled?: boolean;
+  error?: string;
 }
 
 export interface CapabilitiesInfo {
@@ -2199,6 +2257,77 @@ class BridgeService {
       value,
       session_id: this.activeSessionId,
     });
+  }
+
+  /** Test a connector draft: the backend spawns it, lists its tools, and
+   * kills it. Nothing is saved. */
+  async probeMcpServer(name: string, draft: McpServerDraftPayload): Promise<McpProbeResult> {
+    const res = await this.request<Record<string, unknown>>(
+      {
+        action: 'mcp_probe',
+        value: { name, draft },
+        session_id: this.activeSessionId,
+      },
+      45000,
+    );
+    const rawError = res.error as McpProbeError | string | undefined;
+    return {
+      ok: res.ok === true,
+      name: typeof res.name === 'string' ? res.name : name,
+      tools: Array.isArray(res.tools) ? (res.tools as McpProbeTool[]) : [],
+      error:
+        typeof rawError === 'string'
+          ? { kind: 'invalid', message: rawError, detail: null }
+          : (rawError ?? null),
+    };
+  }
+
+  /** Save a connector (add or edit) into the user's MCP config. */
+  async saveMcpServer(name: string, draft: McpServerDraftPayload): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_save',
+        value: { name, draft },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
+  }
+
+  /** Install a copy of a project-defined connector into the user's own
+   * config. The copy happens entirely on the backend; no env values cross
+   * the bridge in either direction. */
+  async copyProjectMcpServer(name: string): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_save',
+        value: { name, copy_project: true },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
+  }
+
+  async removeMcpServer(name: string): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_remove',
+        value: { name },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
+  }
+
+  async setMcpServerEnabled(name: string, enabled: boolean): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_set_enabled',
+        value: { name, enabled },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
   }
 
   async copySession(): Promise<string> {

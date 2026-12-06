@@ -245,11 +245,21 @@ pub(super) fn apply(
             false
         }
         ServerEvent::McpStatus { servers } => {
+            // Entries are "name:count", or "name:failed" for a server whose
+            // connection failed. Failed servers are tracked separately so
+            // they never render as zero-tool "connecting" entries.
+            app.mcp_failed_servers = servers
+                .iter()
+                .filter_map(|s| {
+                    let (name, state) = s.split_once(':')?;
+                    (state == "failed").then(|| name.to_string())
+                })
+                .collect();
             app.mcp_server_names = servers
                 .iter()
                 .filter_map(|s| {
                     let (name, count_str) = s.split_once(':')?;
-                    let count = count_str.parse::<usize>().unwrap_or(0);
+                    let count = count_str.parse::<usize>().ok()?;
                     Some((name.to_string(), count))
                 })
                 .collect();
