@@ -25,7 +25,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -187,37 +187,75 @@ fn claude_code_session_info_from_file(
     })
 }
 
-/// Where a Claude Code transcript was recorded.
+/// How much of a transcript is read to find where it was recorded. The first user entry carries the
+/// `cwd` and sits near the top; a bigger read would make listing many sessions slow.
+const CWD_PROBE_BYTES: u64 = 8 * 1024;
+
+/// Works out the folder a Claude Code transcript was recorded in, once per project folder.
 ///
 /// The transcript's own `cwd` is exact, so it wins. Claude names each project folder after the path
 /// with every non-alphanumeric character turned into `-`, which cannot be reversed blindly (a folder
 /// called `my-app` and a nested `my/app` look the same), so that name is only decoded as a fallback and
-/// is checked against the disk.
-fn claude_project_path(project_dir: &Path, session_file: &Path) -> Option<String> {
-    if let Some(cwd) = cwd_from_transcript(session_file) {
-        return Some(cwd);
-    }
-    let name = project_dir.file_name()?.to_str()?;
-    Some(decode_claude_project_dir_name(name, |candidate| {
-        candidate.is_dir()
-    }))
+/// is checked against the disk. Transcripts in one project folder were all started in the same
+/// directory, so the first `cwd` found (or the decoded name) is reused for the rest.
+struct ProjectPathResolver<'a> {
+    project_dir: &'a Path,
+    cwd: Option<String>,
+    decoded: Option<Option<String>>,
 }
 
+impl<'a> ProjectPathResolver<'a> {
+    fn new(project_dir: &'a Path) -> Self {
+        Self {
+            project_dir,
+            cwd: None,
+            decoded: None,
+        }
+    }
+
+    fn resolve(&mut self, session_file: &Path) -> Option<String> {
+        if self.cwd.is_none() {
+            self.cwd = cwd_from_transcript(session_file);
+        }
+        if let Some(cwd) = &self.cwd {
+            return Some(cwd.clone());
+        }
+        let project_dir = self.project_dir;
+        self.decoded
+            .get_or_insert_with(|| {
+                let name = project_dir.file_name()?.to_str()?;
+                Some(decode_claude_project_dir_name(name, |candidate| {
+                    candidate.is_dir()
+                }))
+            })
+            .clone()
+    }
+}
+
+/// The `cwd` of the first transcript entry that has one, looking only at the start of the file.
 fn cwd_from_transcript(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    BufReader::new(file)
-        .lines()
-        .take(64)
-        .map_while(|line| line.ok())
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
-        .find_map(|value| {
-            value
-                .get("cwd")
-                .and_then(|cwd| cwd.as_str())
-                .map(str::trim)
-                .filter(|cwd| !cwd.is_empty())
-                .map(str::to_string)
-        })
+    let mut buffer = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(CWD_PROBE_BYTES)
+        .read_to_end(&mut buffer)
+        .ok()?;
+    let truncated = buffer.len() as u64 == CWD_PROBE_BYTES;
+    let text = String::from_utf8_lossy(&buffer);
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    if truncated {
+        // The last line was cut off mid-way and cannot be parsed.
+        lines.pop();
+    }
+    lines.into_iter().find_map(|line| {
+        let value = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+        value
+            .get("cwd")?
+            .as_str()
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_string)
+    })
 }
 
 /// Best-effort inverse of Claude's project folder naming. `exists` says whether a candidate directory
@@ -354,6 +392,7 @@ pub fn list_claude_code_sessions_lazy(scan_limit: usize) -> Result<Vec<ClaudeCod
             }
         }
 
+        let mut project_paths = ProjectPathResolver::new(&project_dir);
         for path in collect_recent_files_recursive(&project_dir, "jsonl", scan_limit) {
             let Some(session_id) = path
                 .file_stem()
@@ -371,7 +410,7 @@ pub fn list_claude_code_sessions_lazy(scan_limit: usize) -> Result<Vec<ClaudeCod
                 .and_then(|meta| meta.modified())
                 .ok()
                 .map(DateTime::<Utc>::from);
-            let project_path = claude_project_path(&project_dir, &path);
+            let project_path = project_paths.resolve(&path);
             let label = format!(
                 "Claude Code session {}",
                 crate::alphacode_core::util::truncate_str(&session_id, 8)
@@ -1597,6 +1636,36 @@ mod project_path_tests {
             cwd_from_transcript(&file).as_deref(),
             Some(r"C:\Users\me\my-app")
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_cut_off_last_line_is_ignored_and_a_late_cwd_falls_back() {
+        let dir = std::env::temp_dir().join(format!("ac-claude-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.jsonl");
+        // The only cwd sits after the probe window, so it must not be read.
+        let filler = "x".repeat(CWD_PROBE_BYTES as usize);
+        let content = format!("{{\"pad\":\"{filler}\"}}\n{{\"cwd\":\"/late\"}}\n");
+        std::fs::write(&file, content).unwrap();
+        assert_eq!(cwd_from_transcript(&file), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn one_project_folder_reuses_the_first_cwd_found() {
+        let dir = std::env::temp_dir().join(format!("ac-claude-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.jsonl");
+        let real = dir.join("real.jsonl");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&real, "{\"cwd\":\"/work/app\"}\n").unwrap();
+        let mut resolver = ProjectPathResolver::new(&dir);
+        // An empty transcript first: falls back, then the next one supplies the real cwd...
+        assert!(resolver.resolve(&empty).is_some());
+        assert_eq!(resolver.resolve(&real).as_deref(), Some("/work/app"));
+        // ...and later transcripts reuse it without being read.
+        assert_eq!(resolver.resolve(&empty).as_deref(), Some("/work/app"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
