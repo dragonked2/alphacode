@@ -1085,8 +1085,27 @@ mod tests {
             )
             .await
         });
-        // Let the wait commit (and disarm) before releasing the task.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait until the wait has actually committed and disarmed the wake
+        // before releasing the task. A fixed sleep raced on loaded runners:
+        // if the task finished before the wait processed `disarm`, the
+        // completion published `wake=true` and the assertion below failed
+        // even though the code was correct. Polling the observable state
+        // (the task's `wake` flag flipping to false) makes the rendezvous
+        // deterministic without depending on scheduler timing.
+        let mut disarmed = false;
+        for _ in 0..200 {
+            if let Some(status) = manager.status(&task.task_id).await
+                && !status.wake
+            {
+                disarmed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            disarmed,
+            "the blocking wait must disarm the completion wake before it returns"
+        );
         release.send(()).unwrap();
         let output = wait.await??;
         assert_eq!(
