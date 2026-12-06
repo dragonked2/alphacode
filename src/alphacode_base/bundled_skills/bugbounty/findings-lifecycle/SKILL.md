@@ -162,6 +162,54 @@ score that was not computed from recorded metrics)
 
 ---
 
+## 3b. THE EVIDENCE CONTRACT — WHAT "VERIFIED" COSTS ON THE AGENT PATH
+
+The states above are only as strong as the record behind them. On the
+agent path a finding enters the ledger **as it is confirmed**, not in
+a write-up phase at the end, and promotion to VERIFIED requires one
+ledger entry carrying all four fields:
+
+```
+1. EXACT REQUEST      method, URL, the headers that matter (actor's
+                      auth included), and the body — verbatim, not a
+                      paraphrase of the payload.
+2. RESPONSE EXCERPT   status plus the decisive bytes: the marker,
+                      the other principal's field, the evaluated
+                      expression's result. Not "returned data".
+3. REPLAY COMMAND     one runnable command (curl or the httpflow
+                      call) that reproduces the observation from a
+                      fresh session. A reviewer runs this, not your
+                      summary of it.
+4. AFFECTED PRINCIPAL whose object, data or session this is — the
+                      actor who sent the request AND the principal
+                      it belongs to. Cross-principal claims without
+                      both names are not claims yet.
+```
+
+Rules that follow:
+
+- **Missing a field → the finding stays CANDIDATE/OBSERVED**, and the
+  entry says which field is missing. "Verified, evidence to follow"
+  is not a state.
+- **Non-replayable by nature** (a race window, a one-shot state
+  transition, a timing oracle): the entry is labelled
+  `non-replayable` and carries the observation record instead —
+  timestamps, the parallel-vs-sequential outcome sets, the control
+  runs. It can reach VERIFIED on that record; it can never borrow a
+  replay command it does not have.
+- **The report is generated FROM the ledger.** A claim that is not a
+  ledger entry does not enter the report, and the report must be
+  producible mid-run from the ledger alone — if the run stopped
+  right now, the ledger is the report's entire evidence base. This
+  is what makes an interrupted hunt resumable instead of a pile of
+  chat transcript.
+- **Candidates are reported as candidates.** The wrap-up lists them
+  with their missing fields named, under the same honesty rule as
+  the coverage checklist: an unverified lead is a gap with a name,
+  not a finding and not a silence.
+
+---
+
 ## 4. STATE TRANSITIONS
 
 ### Promoting a Finding
@@ -173,7 +221,9 @@ CANDIDATE → OBSERVED:
   ✓ You can show the specific issue
 
 OBSERVED → VERIFIED:
-  ✓ You have a full PoC
+  ✓ The evidence contract (§3b) is satisfied: exact request, response
+    excerpt, replay command, affected principal — or the entry is
+    labelled non-replayable with its observation record
   ✓ Impact is demonstrated
   ✓ False positive checks passed
   ✓ You can show exploit steps

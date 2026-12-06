@@ -11,6 +11,7 @@ pub mod concurrency_audit;
 pub mod context;
 pub mod control_ledger;
 pub mod coverage;
+pub mod coverage_checklist;
 pub mod dedup;
 pub mod dns_watch;
 pub mod doctrine;

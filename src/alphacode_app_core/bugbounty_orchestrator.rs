@@ -1210,6 +1210,37 @@ impl BugBountyOrchestrator {
         self.verified_findings.read().await.len()
     }
 
+    /// The I-13 coverage-checklist section for the run report.
+    ///
+    /// Maps this run's own records onto the shipped class checklist:
+    /// a class counts as *tried* when an execution-coverage record
+    /// names a task for it, and *confirmed* when a verified finding's
+    /// id maps to it. Everything else stays not-tried and is rendered
+    /// by name, so the report can never present an unexamined class
+    /// as a clean one. Pure bookkeeping over recorded state — it runs
+    /// no probes and invents no coverage.
+    pub async fn coverage_checklist_section(&self) -> String {
+        use crate::alphacode_security_core::coverage_checklist::CoverageChecklist;
+        let mut checklist = CoverageChecklist::all();
+        {
+            let coverage = self.execution_coverage.read().await;
+            for attempt in coverage.iter() {
+                if let Some(class) = vuln_class_for_task(&attempt.task_id) {
+                    checklist.mark_tried(&class);
+                }
+            }
+        }
+        {
+            let findings = self.verified_findings.read().await;
+            for finding in findings.values() {
+                if let Some(class) = vuln_class_for_task(&finding.id) {
+                    checklist.mark_confirmed(&class);
+                }
+            }
+        }
+        checklist.render_markdown()
+    }
+
     /// Check if a tool is available and provide alternatives if not.
     ///
     /// Returns the tool to use (either the original or an alternative).
