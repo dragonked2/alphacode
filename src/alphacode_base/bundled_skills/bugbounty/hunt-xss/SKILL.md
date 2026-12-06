@@ -82,6 +82,86 @@ you planted, or a callback to your listener. Rules that follow:
   seal it and move to the next context instead of re-firing variants
   at a sink that has already answered.
 
+## THE EXECUTION VERIFICATION LADDER
+
+The gate above says what "confirmed" costs. This is how you pay it,
+rung by rung — a candidate climbs only by producing the next rung's
+evidence, and the rung it stopped at is what the report says:
+
+1. **Marker in place.** Your unique marker (`xssverify7f3` — unique
+   per sink, never `alert(1)` at this stage) lands in the page or
+   stored view, in a recorded context (body / attribute / JS string).
+   Reflection alone ends here: candidate.
+2. **Breakout shaped.** A payload built for that exact context
+   reaches the response unencoded — raw `<`, quotes and handler
+   intact, confirmed by diffing what you sent against what came
+   back. Still a candidate: unencoded is not executed.
+3. **Execution observed.** Render the page (or the victim view of
+   the stored content) in a real browser. Proof is one of: your DOM
+   marker node exists in the rendered DOM, a canary callback fires
+   at your listener carrying the per-sink token, or a dialog is
+   captured. Screenshot or DOM dump attached to the ledger entry.
+   **This rung is the confirmation.** Nothing below it is.
+4. **Victim context.** The same render under a *different* account
+   (or anonymous, if the surface allows) — this is what separates a
+   finding from self-XSS. For stored payloads, the second account's
+   ordinary view of the content is the test, not a crafted link.
+5. **Policy in force.** The execution from rung 3 happened with the
+   target's real CSP served — re-check the header on the proving
+   response. Execution with the policy stripped, absent, or on a
+   different host proves a different, lesser claim; say which.
+
+When no browser is available in the environment, the finding stops
+at rung 2 and the ledger entry names rung 3 as the owed step. Do
+not promote on confidence, payload reputation, or a scanner's say-so.
+
+## THE REAL-FRONTEND PATH — DOM CHALLENGES LIVE IN THE BROWSER
+
+When the target ships a real frontend (an SPA served to browsers,
+not an API stub), a whole class of XSS is *unreachable from curl*:
+the source never crosses the wire. `location.hash` is not sent to
+the server, client routers parse it in-page, and the sink fires
+only when the application's own JavaScript runs. API-only testing
+of these surfaces produces candidates at best and false negatives
+at worst. Drive the actual UI with the browser tool:
+
+1. **Load the real app first.** Open the target's frontend, let the
+   SPA boot, and map its client routes from the shipped JS (route
+   table, lazy chunks) — the route that reads `location.hash`,
+   `location.search`, or `window.name` is the surface; the API
+   endpoint behind it usually is not.
+2. **Deliver through the fragment.** Craft the URL the way a victim
+   would receive it: `https://target/#/route/<payload>` (or the
+   app's actual hash-routing shape). The payload rides the fragment,
+   so no server log will ever show it — if your only evidence is a
+   request log, you have not tested this class.
+3. **Trigger the render.** Navigate the route in the browser,
+   perform the UI action that makes the app read the source (route
+   change, search submit, tab switch), and wait for the client code
+   to process it. A payload that fires only after a specific
+   in-page action is still a finding — record the action.
+4. **Verify in page context.** Execution proof is the verification
+   ladder's rung 3, observed from inside the page: your DOM marker
+   node present in the rendered DOM, or your canary callback fired.
+   Use the browser tool's evaluate to inspect the DOM state — and
+   read the error tag before retrying a failed evaluate: a
+   `syntax` tag means *your script* is malformed (fix the script),
+   a `bridge` tag means the transport mangled it (change the
+   script's shape — leading comment, trailing line comment, regex
+   first character — or split it). Retrying the identical script
+   against a bridge error is a wasted cycle.
+5. **Use the app's own verification hooks when they exist.** Some
+   apps (training targets especially) expose a challenge/verify
+   mechanism — a socket event, a verify endpoint, a scoreboard
+   callback — that confirms client-side execution server-side.
+   Fire it only *after* the in-browser execution from step 4; the
+   hook confirms the proof, it is not a substitute for it, and
+   calling it with an unexecuted payload teaches you nothing.
+6. **Record the owed rung honestly.** If the environment has no
+   working browser path, DOM candidates stop at ladder rung 2 with
+   rung 3 named as owed — the same discipline as the gate above.
+   "The API reflected it" is never a DOM-XSS conclusion.
+
 ## CONTEXT INVENTORY — FIND THE SINK BEFORE THE PAYLOAD
 
 XSS hunting fails when you spray payloads before you know where input lands.
