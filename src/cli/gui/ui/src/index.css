@@ -930,12 +930,76 @@ kbd {
 /* Sidebar rows: denser, with a reserved active marker so selection never
    shifts the label sideways. */
 .ac-conv-row {
-  border-inline-start: 2px solid transparent;
   border-radius: var(--ac-radius-md);
-  transition: background-color var(--ac-duration-fast) var(--ac-ease), border-color var(--ac-duration-fast) var(--ac-ease);
+  transition: background-color var(--ac-duration-fast) var(--ac-ease);
 }
-.ac-conv-row:hover { background: var(--ac-hover); }
-.ac-conv-row[data-active="true"] {
+/* Neutral tints derived from the text colour, so they work in both themes and
+   never turn muddy the way a gold wash over a dark surface does. */
+.ac-conv-row:hover { background: color-mix(in srgb, var(--ac-text) 6%, transparent); }
+.ac-conv-row[data-active="true"] { background: color-mix(in srgb, var(--ac-text) 11%, transparent); }
+
+/* Search pill: the wrapper owns the focus state, so the bare input inside must
+   not also draw the global keyboard outline (that produced a double ring). */
+.ac-search {
+  background: var(--ac-bg-surface);
+  transition: background-color var(--ac-duration-fast) var(--ac-ease), box-shadow var(--ac-duration-fast) var(--ac-ease);
+}
+.ac-search:hover { background: var(--ac-control-hover); }
+.ac-search:focus-within {
   background: var(--ac-bg-elevated);
-  border-inline-start-color: var(--ac-gold);
+  box-shadow: 0 0 0 1px var(--ac-gold), var(--ac-focus-ring);
+}
+.ac-sidebar input:focus-visible { outline: none; }
+
+/* Loading placeholder rows: a calm pulse, no layout shift when real rows arrive. */
+.ac-skeleton {
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ac-text) 10%, transparent);
+  animation: ac-skeleton-pulse 1.4s ease-in-out infinite;
+}
+@keyframes ac-skeleton-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .ac-skeleton { animation: none; } }
+
+/* Undo toast shown after deleting a chat; the bar drains over the undo window. */
+.ac-undo-toast {
+  background: var(--ac-bg-elevated);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+}
+.ac-undo-bar {
+  block-size: 2px;
+  background: var(--ac-gold);
+  transform-origin: left;
+  animation: ac-undo-drain linear forwards;
+}
+[dir="rtl"] .ac-undo-bar { transform-origin: right; }
+@keyframes ac-undo-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .ac-undo-bar { animation: none; } }
+
+/* One icon style for the whole sidebar: slightly thinner strokes read softer. */
+.ac-sidebar svg { stroke-width: 1.75; }
+
+/* The trailing slot holds the relative time and the "more" button in the same
+   box, so swapping them on hover never shifts the title. */
+.ac-conv-trail { position: relative; inline-size: 2rem; block-size: 1.5rem; flex-shrink: 0; }
+.ac-conv-trail > * { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+.ac-conv-time { font-size: 10.5px; color: var(--ac-text-dim); font-variant-numeric: tabular-nums; pointer-events: none; }
+.ac-conv-more { opacity: 0; transition: opacity var(--ac-duration-fast) var(--ac-ease); }
+.ac-conv-row:hover .ac-conv-time,
+.ac-conv-row:focus-within .ac-conv-time { opacity: 0; }
+.ac-conv-row:hover .ac-conv-more,
+.ac-conv-row:focus-within .ac-conv-more { opacity: 1; }
+
+/* The open chat always shows its menu button so the actions are discoverable. */
+.ac-conv-row[data-active="true"] .ac-conv-time { opacity: 0; }
+.ac-conv-row[data-active="true"] .ac-conv-more { opacity: 1; }
+
+/* Workspace header actions follow the same reveal rule. */
+.ac-ws-actions { opacity: 0; transition: opacity var(--ac-duration-fast) var(--ac-ease); }
+.ac-ws-head:hover .ac-ws-actions,
+.ac-ws-head:focus-within .ac-ws-actions { opacity: 1; }
+
+/* No hover on touch screens: keep the controls reachable. */
+@media (hover: none) {
+  .ac-conv-time { opacity: 0; }
+  .ac-conv-more, .ac-ws-actions { opacity: 1; }
 }
