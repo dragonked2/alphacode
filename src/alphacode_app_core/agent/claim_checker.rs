@@ -806,10 +806,10 @@ fn extract_citation(line: &str) -> Option<(String, usize)> {
         if !last_component.contains('.') || path.contains("://") {
             continue;
         }
-        if let Ok(line_no) = line_no.parse::<usize>() {
-            if line_no > 0 {
-                return Some((path.to_string(), line_no));
-            }
+        if let Ok(line_no) = line_no.parse::<usize>()
+            && line_no > 0
+        {
+            return Some((path.to_string(), line_no));
         }
     }
     None
@@ -829,27 +829,27 @@ fn undefined_variable_claim(line: &str) -> Option<String> {
         return None;
     }
     // Prefer a backticked identifier: `row` is undefined …
-    if let Some((_, rest)) = line.split_once('`') {
-        if let Some((ident, _)) = rest.split_once('`') {
-            let ident = ident.trim();
-            if !ident.is_empty()
-                && ident
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-                && ident.chars().next().is_some_and(|c| !c.is_ascii_digit())
-            {
-                return Some(ident.to_string());
-            }
+    if let Some((_, rest)) = line.split_once('`')
+        && let Some((ident, _)) = rest.split_once('`')
+    {
+        let ident = ident.trim();
+        if !ident.is_empty()
+            && ident
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+            && ident.chars().next().is_some_and(|c| !c.is_ascii_digit())
+        {
+            return Some(ident.to_string());
         }
     }
     // … else the word right before "is undefined" / "is not defined".
     for marker in [" is undefined", " is not defined", " is undeclared"] {
-        if let Some((head, _)) = lower.split_once(marker) {
-            if let Some(word) = head.split_whitespace().last() {
-                let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-                if !word.is_empty() {
-                    return Some(word.to_string());
-                }
+        if let Some((head, _)) = lower.split_once(marker)
+            && let Some(word) = head.split_whitespace().last()
+        {
+            let word = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            if !word.is_empty() {
+                return Some(word.to_string());
             }
         }
     }

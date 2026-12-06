@@ -60,6 +60,9 @@ pub async fn run_single_message_command(
                 model: provider.model(),
                 text,
                 usage: agent.last_usage().clone(),
+                run_record: supervisor
+                    .record_path()
+                    .map(|path| path.display().to_string()),
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else if emit_ndjson {
@@ -646,11 +649,17 @@ pub(super) async fn run_single_message_command_ndjson(
                         }
                     }
                     _ = ticker.tick(), if run_result.is_none() => {
-                        if let Some(watch_ref) = watch.as_mut() {
-                            if let Some(report) = watch_ref.check() {
-                                let watch = watch.take().expect("watch present");
-                                run_result = Some(Err(watch.into_stall_error(report)));
-                            }
+                        // `watch` is still `Some` here: the select arm's
+                        // guard requires `run_result.is_none()`, and the
+                        // only place that clears `watch` also sets
+                        // `run_result`. Take the report out first so the
+                        // borrow ends before `watch` is taken, and let a
+                        // future reordering degrade to a no-op instead of
+                        // a panic.
+                        if let Some(report) = watch.as_mut().and_then(|watch| watch.check())
+                            && let Some(watch) = watch.take()
+                        {
+                            run_result = Some(Err(watch.into_stall_error(report)));
                         }
                     }
                 }

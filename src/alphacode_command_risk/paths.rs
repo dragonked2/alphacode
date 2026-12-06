@@ -595,9 +595,7 @@ pub fn classify_target(
         // `$ALPHACODE_SCRATCH_DIR/*.log` can only match scratch files. It
         // gets the same no-concrete-target treatment, or every scratch
         // cleanup with a wildcard was held for justification.
-        let glob_parent_disposable = expanded
-            .parent()
-            .is_some_and(|parent_of_glob| is_disposable_path(parent_of_glob));
+        let glob_parent_disposable = expanded.parent().is_some_and(is_disposable_path);
         let glob_parent_routine = glob_parent_inside_working_dir || glob_parent_disposable;
         return Some(RiskFinding {
             level: RiskLevel::Confirm,

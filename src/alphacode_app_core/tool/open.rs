@@ -717,24 +717,6 @@ fn query_niri_windows() -> Result<Vec<NiriWindow>> {
     Ok(windows)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn target_accepts_url_and_path_aliases() {
-        let by_url: OpenInput =
-            serde_json::from_value(json!({"url": "https://example.com"})).unwrap();
-        assert_eq!(by_url.target, "https://example.com");
-        let by_path: OpenInput = serde_json::from_value(json!({"path": "/tmp/x.md"})).unwrap();
-        assert_eq!(by_path.target, "/tmp/x.md");
-        let canonical: OpenInput =
-            serde_json::from_value(json!({"target": "/tmp/y", "action": "reveal"})).unwrap();
-        assert_eq!(canonical.target, "/tmp/y");
-        assert_eq!(canonical.action.as_deref(), Some("reveal"));
-    }
-}
-
 #[cfg(all(unix, not(target_os = "macos")))]
 fn focus_browser_window_niri(ctx: &BrowserFocusContext) {
     // The browser may need a moment to create/update its window after the open;
@@ -756,5 +738,23 @@ fn focus_browser_window_niri(ctx: &BrowserFocusContext) {
                 .status();
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_accepts_url_and_path_aliases() {
+        let by_url: OpenInput =
+            serde_json::from_value(json!({"url": "https://example.com"})).unwrap();
+        assert_eq!(by_url.target, "https://example.com");
+        let by_path: OpenInput = serde_json::from_value(json!({"path": "/tmp/x.md"})).unwrap();
+        assert_eq!(by_path.target, "/tmp/x.md");
+        let canonical: OpenInput =
+            serde_json::from_value(json!({"target": "/tmp/y", "action": "reveal"})).unwrap();
+        assert_eq!(canonical.target, "/tmp/y");
+        assert_eq!(canonical.action.as_deref(), Some("reveal"));
     }
 }
