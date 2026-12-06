@@ -1231,3 +1231,25 @@ kbd {
 .ac-pick:hover { background: color-mix(in srgb, var(--ac-text) 5%, transparent); }
 .ac-pick[data-selected] { background: color-mix(in srgb, var(--ac-text) 9%, transparent); border-color: var(--ac-border-glow); }
 .ac-radio { accent-color: var(--ac-gold); }
+
+/* ── Providers & accounts ───────────────────────────────────────────── */
+.ac-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--ac-border-subtle); border-radius: .75rem; background: var(--ac-bg-surface); overflow: hidden; }
+.ac-acct-row { display: flex; align-items: center; gap: .75rem; padding: .625rem .75rem; }
+.ac-acct-row + .ac-acct-row { border-block-start: 1px solid var(--ac-border-subtle); }
+.ac-avatar { display: grid; place-items: center; flex: none; inline-size: 2rem; block-size: 2rem; border-radius: 50%; font-size: .8125rem; font-weight: 600; color: var(--ac-text-muted); background: color-mix(in srgb, var(--ac-text) 10%, transparent); }
+.ac-acct-row[data-active] .ac-avatar { color: var(--ac-gold-text); background: var(--ac-gold); }
+.ac-status { font-size: .75rem; font-weight: 500; padding-inline: .5rem; block-size: 1.25rem; display: inline-flex; align-items: center; border-radius: 999px; }
+.ac-status--ok { color: var(--ac-success); background: color-mix(in srgb, var(--ac-success) 14%, transparent); }
+.ac-status--warn { color: var(--ac-warning); background: color-mix(in srgb, var(--ac-warning) 14%, transparent); }
+.ac-mbtn--danger:hover:not(:disabled) { color: var(--ac-danger); background: color-mix(in srgb, var(--ac-danger) 12%, transparent); }
+.ac-notice { padding: .625rem .75rem; border: 1px solid var(--ac-border-subtle); border-radius: .625rem; background: color-mix(in srgb, var(--ac-text) 4%, transparent); font-size: .8125rem; color: var(--ac-text-muted); }
+.ac-prov-row { display: flex; align-items: center; gap: .625rem; padding: .625rem .75rem; border: 1px solid var(--ac-border-subtle); border-radius: .625rem; background: var(--ac-bg-surface); transition: background-color .12s, border-color .12s; }
+.ac-prov-row:hover { border-color: var(--ac-border); background: color-mix(in srgb, var(--ac-text) 4%, var(--ac-bg-surface)); }
+.ac-prov-row[aria-pressed="true"] { border-color: var(--ac-border-glow); background: color-mix(in srgb, var(--ac-text) 8%, var(--ac-bg-surface)); }
+.ac-dot { flex: none; inline-size: .5rem; block-size: .5rem; border-radius: 50%; background: color-mix(in srgb, var(--ac-text) 28%, transparent); }
+.ac-dot[data-on] { background: var(--ac-success); }
+.ac-panel { padding: 1rem; border: 1px solid var(--ac-border-subtle); border-radius: .75rem; background: var(--ac-bg-surface); }
+.ac-segmented { display: inline-flex; gap: 2px; padding: 2px; border-radius: .5rem; background: color-mix(in srgb, var(--ac-text) 7%, transparent); }
+.ac-segmented button { block-size: 1.625rem; padding-inline: .625rem; border: 0; border-radius: .375rem; background: transparent; color: var(--ac-text-dim); font-size: .75rem; font-weight: 500; cursor: pointer; transition: background-color .12s, color .12s; }
+.ac-segmented button:hover { color: var(--ac-text); }
+.ac-segmented button[aria-pressed="true"] { color: var(--ac-text); background: var(--ac-bg-elevated); box-shadow: var(--ac-shadow-sm); }

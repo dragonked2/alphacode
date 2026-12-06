@@ -6,7 +6,6 @@ import {
   FolderOpen,
   Key,
   Sliders,
-  CheckCircle2,
   AlertCircle,
   Loader2,
   ShieldCheck,
@@ -22,7 +21,6 @@ import {
   Users,
   Calendar,
   BarChart3,
-  UserCheck,
   Pause,
   Play,
   LogOut,
@@ -553,65 +551,56 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
           <div ref={sectionContent} className="ac-settings-content min-w-0 flex-1 overflow-auto p-4 sm:p-6 space-y-6 bg-[var(--ac-bg-canvas)]">
             {/* ── Section: Providers & Multi-Account Auth ── */}
             {section === 'providers' && (
-              <div className="space-y-6">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-sm font-bold text-[var(--ac-text)]">
-                      {isAr ? 'مزودات الذكاء الاصطناعي والحسابات' : 'AI Providers & Multi-Account Auth'}
+              <div className="space-y-7">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-semibold text-[var(--ac-text)]">
+                      {isAr ? 'المزودات والحسابات' : 'Providers & accounts'}
                     </h3>
-                    <p className="text-xs text-[var(--ac-text-muted)] mt-0.5">
-                      {isAr ? 'ربط المزودات وتبديل الحسابات المسجلة' : 'Configure API keys, OAuth, local endpoints, and switch active accounts'}
+                    <p className="mt-0.5 text-xs text-[var(--ac-text-muted)]">
+                      {isAr ? 'ربط المزودات وتبديل الحسابات المسجلة' : 'Connect a provider, then switch between signed-in accounts.'}
                     </p>
                   </div>
-                  <div className="flex flex-wrap justify-end gap-2">
+                  <div className="flex items-center gap-1">
                     {providers.some(provider => provider.configured) && (
-                      <button
-                        type="button"
-                        onClick={() => setSection('models')}
-                        className="flex items-center gap-1.5 rounded-lg bg-[var(--ac-control)] px-2.5 py-1 text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]"
-                      >
-                        <Cpu size={13} aria-hidden="true" />
+                      <button type="button" onClick={() => setSection('models')} className="ac-mbtn">
+                        <Cpu size={14} aria-hidden="true" />
                         {isAr ? 'اختيار نموذج' : 'Choose model'}
                       </button>
                     )}
-                  <button
-                    onClick={() => { loadProviders(); loadAccounts(); }}
-                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition-colors cursor-pointer"
-                  >
-                    <RefreshCw size={13} />
-                    <span>{isAr ? 'تحديث' : 'Refresh'}</span>
-                  </button>
+                    <button type="button" onClick={() => { loadProviders(); loadAccounts(); }} className="ac-mbtn">
+                      <RefreshCw size={14} aria-hidden="true" />
+                      <span>{isAr ? 'تحديث' : 'Refresh'}</span>
+                    </button>
                   </div>
                 </div>
 
-                <div className="p-4 rounded-xl border space-y-2.5" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-bold text-[var(--ac-text)]">
-                      <UserCheck size={14} className="text-[var(--ac-gold)]" />
-                      <span>{isAr ? 'حسابات OAuth المتصلة حالياً' : 'Signed-In OAuth Accounts'}</span>
-                    </div>
-                    <span className="text-[11px] font-mono text-[var(--ac-text-muted)]">
-                      {accounts.length} {isAr ? 'حساب' : accounts.length === 1 ? 'account' : 'accounts'}
-                    </span>
+                {/* Accounts */}
+                <section aria-labelledby="ac-accounts-title" className="space-y-2">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h4 id="ac-accounts-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
+                      {isAr ? 'الحسابات المتصلة' : 'Signed-in accounts'}
+                    </h4>
+                    {accounts.length > 0 && (
+                      <span className="text-xs text-[var(--ac-text-dim)]">{accounts.length}</span>
+                    )}
                   </div>
                   {accountError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{accountError}</p>}
                   {accountsStatus === 'loading' && accounts.length === 0 ? (
-                    <p className="px-4 py-3 text-sm text-[var(--ac-text-muted)]" role="status">
-                      {isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}
-                    </p>
+                    <p className="ac-notice" role="status">{isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}</p>
                   ) : accountsStatus === 'error' ? (
                     <div className="ac-inline-error">
                       <span role="alert">{isAr ? 'تعذر تحميل الحسابات' : 'Could not load accounts.'}</span>
                       <button type="button" onClick={loadAccounts}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
                     </div>
                   ) : accounts.length === 0 ? (
-                    <div className="text-xs text-[var(--ac-text-muted)] py-1">
+                    <p className="ac-notice">
                       {isAr
-                        ? 'لا توجد حسابات OAuth مسجلة حالياً. اختر أي مزود بالأسفل وسجل الدخول بالمتصفح ليظهر إيميلك وحالته هنا.'
-                        : 'No OAuth accounts signed in yet. Select a provider below to connect and see your exact email/account here.'}
-                    </div>
+                        ? 'لا توجد حسابات مسجلة. اختر مزودًا بالأسفل وسجّل الدخول ليظهر حسابك هنا.'
+                        : 'No accounts yet. Pick a provider below and sign in to see it here.'}
+                    </p>
                   ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <ul className="ac-list">
                       {accounts.map((acc, idx) => {
                         const primaryIdentity =
                           acc.email ||
@@ -627,192 +616,142 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         ]
                           .filter(Boolean)
                           .join(' · ');
+                        const signingOut = loggingOutKey === (acc.switchable ? `${acc.provider}:${acc.label}` : acc.provider);
                         return (
-                          <div
-                            key={`${acc.provider}-${acc.label}-${idx}`}
-                            className={cn(
-                              'flex items-center justify-between p-2.5 rounded-lg border text-xs gap-2',
-                              acc.active
-                                ? 'ac-seg-on'
-                                : 'bg-[var(--ac-bg-canvas)] border-[var(--ac-border-subtle)] text-[var(--ac-text)]',
-                            )}
-                          >
-                            <div className="min-w-0">
-                              <div className="font-semibold truncate">{primaryIdentity}</div>
-                              <div className="text-[10px] font-mono text-[var(--ac-text-muted)] truncate mt-0.5">
-                                {subMeta}
-                              </div>
+                          <li key={`${acc.provider}-${acc.label}-${idx}`} className="ac-acct-row" data-active={acc.active || undefined}>
+                            <span className="ac-avatar" aria-hidden="true">{String(primaryIdentity).replace(/^@/, '').charAt(0).toUpperCase()}</span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13px] font-medium text-[var(--ac-text)]"><bdi>{primaryIdentity}</bdi></div>
+                              <div className="truncate text-xs text-[var(--ac-text-dim)]">{subMeta}</div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex shrink-0 items-center gap-1">
                               {acc.valid === false && (
-                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-[var(--ac-warning)] border border-amber-500/30">
-                                  {isAr ? 'منتهي' : 'Expired'}
-                                </span>
+                                <span className="ac-status ac-status--warn">{isAr ? 'منتهي' : 'Expired'}</span>
                               )}
                               {acc.active ? (
-                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-[var(--ac-success)] border border-emerald-500/30">
-                                  {isAr ? 'نشط الآن' : 'Active'}
-                                </span>
+                                <span className="ac-status ac-status--ok">{isAr ? 'نشط' : 'Active'}</span>
                               ) : acc.switchable ? (
                                 <button
                                   type="button"
                                   disabled={switchingAccount || loggingOutKey !== null || isSubmitting || chatBusy || bridgeStatus !== 'connected'}
                                   onClick={() => handleSwitchAccount(acc)}
-                                  className="px-2 py-1 rounded-md text-[11px] font-semibold bg-[var(--ac-control)] hover:bg-white/15 text-[var(--ac-gold)] cursor-pointer"
+                                  className="ac-mbtn"
                                 >
                                   {isAr ? 'تبديل' : 'Switch'}
                                 </button>
                               ) : (
-                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-[var(--ac-control)] text-[var(--ac-text-muted)] border border-[var(--ac-border)]">
-                                  {isAr ? 'محفوظ' : 'Saved'}
-                                </span>
+                                <span className="text-xs text-[var(--ac-text-dim)]">{isAr ? 'محفوظ' : 'Saved'}</span>
                               )}
                               <button
                                 type="button"
                                 onClick={() => handleLogoutProvider(acc.provider, acc.switchable ? acc.label : undefined)}
                                 disabled={loggingOutKey !== null || switchingAccount || isSubmitting || bridgeStatus !== 'connected'}
                                 title={isAr ? 'تسجيل الخروج من هذا الحساب' : 'Sign out of this account'}
-                                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-red-500/10 hover:bg-red-500/20 text-[var(--ac-danger)] border border-red-500/25 disabled:opacity-50 cursor-pointer"
+                                aria-label={`${isAr ? 'تسجيل الخروج' : 'Sign out'}: ${primaryIdentity}`}
+                                className="ac-mbtn ac-mbtn--icon ac-mbtn--danger"
                               >
-                                {loggingOutKey === (acc.switchable ? `${acc.provider}:${acc.label}` : acc.provider) ? (
-                                  <Loader2 size={11} className="animate-spin" />
-                                ) : (
-                                  <LogOut size={11} />
-                                )}
-                                <span>{isAr ? 'خروج' : 'Sign Out'}</span>
+                                {signingOut ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <LogOut size={14} aria-hidden="true" />}
                               </button>
                             </div>
-                          </div>
+                          </li>
                         );
                       })}
+                    </ul>
+                  )}
+                </section>
+
+                {/* Providers */}
+                <section aria-labelledby="ac-providers-title" className="space-y-2">
+                  <h4 id="ac-providers-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
+                    {isAr ? 'المزودات' : 'Providers'}
+                  </h4>
+                  {providersStatus === 'loading' && providers.length === 0 && (
+                    <p role="status" className="ac-notice">{isAr ? 'جاري تحميل المزودات…' : 'Loading providers…'}</p>
+                  )}
+                  {providersStatus === 'error' && (
+                    <div className="ac-inline-error">
+                      <span role="alert">{isAr ? 'تعذر تحميل المزودات' : 'Could not refresh providers.'}</span>
+                      <button type="button" onClick={loadProviders}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
                     </div>
                   )}
-                </div>
-
-                {providersStatus === 'loading' && providers.length === 0 && (
-                  <p role="status" className="text-sm text-[var(--ac-text-muted)]">
-                    {isAr ? 'جاري تحميل المزودات…' : 'Loading providers…'}
-                  </p>
-                )}
-                {providersStatus === 'error' && (
-                  <div className="ac-inline-error">
-                    <span role="alert">{isAr ? 'تعذر تحميل المزودات' : 'Could not refresh providers.'}</span>
-                    <button type="button" onClick={loadProviders}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 max-h-72 overflow-y-auto pe-1">
+                    {providers.map(p => {
+                      const isSelected = selectedProvider?.id === p.id;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => setSelectedProviderId(p.id)}
+                          aria-pressed={isSelected}
+                          className="ac-prov-row text-start cursor-pointer"
+                        >
+                          <span className="ac-dot" data-on={p.configured || undefined} aria-hidden="true" />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate text-[13px] font-medium text-[var(--ac-text)]">{p.name}</span>
+                            <span className="block truncate text-xs text-[var(--ac-text-dim)]" title={p.account || p.detail}>
+                              {p.configured
+                                ? (p.account || (isAr ? 'مفعّل' : 'Configured'))
+                                : (isAr ? 'غير مفعّل' : 'Not set up')}
+                            </span>
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
-                )}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-64 overflow-y-auto pe-1">
-                  {providers.map(p => {
-                    const isSelected = selectedProvider?.id === p.id;
-                    return (
-                      <button
-                        key={p.id}
-                        onClick={() => setSelectedProviderId(p.id)}
-                        className={cn(
-                          'flex items-center justify-between p-3 rounded-xl border text-start transition-all cursor-pointer gap-2',
-                          isSelected
-                            ? 'bg-[var(--ac-bg-elevated)] border-[var(--ac-gold)] shadow-md ring-1 ring-[var(--ac-gold)]'
-                            : 'bg-[var(--ac-bg-surface)] border-[var(--ac-border)] hover:border-zinc-600',
-                        )}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="font-semibold text-xs text-[var(--ac-text)] truncate">{p.name}</div>
-                          <div className="text-[11px] text-[var(--ac-text-muted)] truncate mt-0.5">
-                            {p.account ? `${p.account} · ${p.detail}` : p.detail}
-                          </div>
-                        </div>
-                        {p.configured ? (
-                          <div
-                            title={p.account || p.detail}
-                            className="flex items-center gap-1 text-[11px] font-medium text-[var(--ac-success)] shrink-0 bg-emerald-500/10 px-2 py-0.5 rounded-full border border-emerald-500/20 max-w-[140px]"
-                          >
-                            <CheckCircle2 size={12} className="shrink-0" />
-                            <span className="truncate">{p.account || (isAr ? 'مفعل' : 'Configured')}</span>
-                          </div>
-                        ) : (
-                          <div className="text-[11px] font-medium text-[var(--ac-text-dim)] shrink-0">
-                            {isAr ? 'غير مفعل' : 'Not setup'}
-                          </div>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
+                </section>
 
                 {selectedProvider && (
-                  <div className="p-4 rounded-xl border space-y-4" style={{ background: 'var(--ac-bg-surface)', borderColor: 'var(--ac-border)' }}>
-                    <div className="flex items-center justify-between border-b pb-3 border-[var(--ac-border-subtle)]">
-                      <div className="flex items-center gap-2">
-                        <Key size={15} style={{ color: 'var(--ac-gold)' }} />
-                        <span className="font-bold text-xs text-[var(--ac-text)]">{selectedProvider.name}</span>
-                      </div>
-                      <div className="flex items-center gap-1 text-xs">
+                  <section aria-label={selectedProvider.name} className="ac-panel space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-sm font-semibold text-[var(--ac-text)]">{selectedProvider.name}</h4>
+                      <div role="group" aria-label={isAr ? 'طريقة المصادقة' : 'Authentication method'} className="ac-segmented">
                         {selectedProvider.api_key && (
-                          <button
-                            onClick={() => setAuthMethod('api_key')}
-                            className={cn(
-                              'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'api_key' ? 'ac-seg-on border' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
-                            )}
-                          >
-                            API Key
-                          </button>
+                          <button type="button" aria-pressed={authMethod === 'api_key'} onClick={() => setAuthMethod('api_key')}>API key</button>
                         )}
                         {selectedProvider.oauth && (
-                          <button
-                            onClick={() => setAuthMethod('oauth')}
-                            className={cn(
-                              'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'oauth' ? 'ac-seg-on border' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
-                            )}
-                          >
-                            OAuth / Browser
+                          <button type="button" aria-pressed={authMethod === 'oauth'} onClick={() => setAuthMethod('oauth')}>
+                            {isAr ? 'تسجيل عبر المتصفح' : 'Browser sign-in'}
                           </button>
                         )}
                         {selectedProvider.local && (
-                          <button
-                            onClick={() => setAuthMethod('local')}
-                            className={cn(
-                              'px-2.5 py-1 rounded-lg text-xs font-semibold cursor-pointer',
-                              authMethod === 'local' ? 'ac-seg-on border' : 'text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]',
-                            )}
-                          >
-                            Local Endpoint
+                          <button type="button" aria-pressed={authMethod === 'local'} onClick={() => setAuthMethod('local')}>
+                            {isAr ? 'نقطة محلية' : 'Local endpoint'}
                           </button>
                         )}
                       </div>
                     </div>
 
                     {authMethod === 'api_key' && (
-                      <div>
-                        <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
-                          {isAr ? 'مفتاح الـ API' : 'API Key'}
+                      <div className="space-y-1.5">
+                        <label htmlFor="ac-api-key" className="block text-xs font-medium text-[var(--ac-text-muted)]">
+                          {isAr ? 'مفتاح الـ API' : 'API key'}
                           {selectedProvider.key_required === false && (
-                            <span className="ml-2 normal-case tracking-normal text-[var(--ac-text-dim)]">
+                            <span className="ms-2 font-normal text-[var(--ac-text-dim)]">
                               {isAr ? '(اختياري لهذا المزوّد)' : '(optional for this provider)'}
                             </span>
                           )}
                         </label>
                         <div className="relative">
                           <input
+                            id="ac-api-key"
                             type={showApiKey ? 'text' : 'password'}
-                            aria-label={isAr ? 'مفتاح الـ API' : 'API Key'}
                             autoComplete="off"
+                            spellCheck={false}
                             value={apiKey}
                             onChange={e => setApiKey(e.target.value)}
                             placeholder={selectedProvider.configured
-                              ? (isAr ? 'المفتاح محفوظ (اتركه فارغاً للإبقاء عليه)' : 'Key configured (leave blank to keep)')
+                              ? (isAr ? 'المفتاح محفوظ (اتركه فارغاً للإبقاء عليه)' : 'Key saved — leave blank to keep it')
                               : selectedProvider.key_required === false
                                 ? (isAr ? 'لا يلزم مفتاح — اتركه فارغاً للاتصال' : 'No key needed — leave blank to connect')
-                                : 'sk-...'}
-                            className="w-full px-3.5 py-2.5 pr-10 rounded-xl text-xs font-mono outline-none"
-                            style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
+                                : 'sk-…'}
+                            className="ac-field w-full pe-10 font-mono"
                           />
                           <button
                             type="button"
                             onClick={() => setShowApiKey(!showApiKey)}
                             aria-label={showApiKey ? (isAr ? 'إخفاء مفتاح الـ API' : 'Hide API key') : (isAr ? 'إظهار مفتاح الـ API' : 'Show API key')}
                             aria-pressed={showApiKey}
-                            className="absolute right-3 top-1/2 -translate-y-1/2 text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
+                            className="ac-mbtn ac-mbtn--icon absolute end-1 top-1/2 -translate-y-1/2"
                           >
                             {showApiKey ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
                           </button>
@@ -821,49 +760,48 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     )}
 
                     {authMethod === 'oauth' && (
-                      <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-xs text-blue-300 space-y-1.5">
-                        <p className="font-semibold">{isAr ? 'تسجيل الدخول التفاعلي عبر المتصفح' : 'Interactive Browser OAuth / Device Code'}</p>
-                        {selectedProvider.account && (
-                          <div className="text-[11px] text-[var(--ac-success)] font-medium">
-                            {isAr ? 'متصل حالياً بحساب:' : 'Currently signed in as:'}{' '}
-                            <span className="font-mono text-[var(--ac-text)]">{selectedProvider.account}</span>
-                          </div>
-                        )}
-                        <p className="text-[11px] text-[var(--ac-text-muted)]">
-                          {isAr ? 'سيفتح المحرك تدفق المصادقة الرسمي في المتصفح.' : 'Clicking Connect initiates the OAuth authorization flow.'}
+                      <div className="ac-notice space-y-1">
+                        <p className="font-medium text-[var(--ac-text)]">
+                          {isAr ? 'تسجيل الدخول عبر المتصفح' : 'Sign in with your browser'}
                         </p>
+                        {selectedProvider.account && (
+                          <p>
+                            {isAr ? 'متصل حالياً بحساب:' : 'Signed in as'}{' '}
+                            <span className="font-mono text-[var(--ac-text)]">{selectedProvider.account}</span>
+                          </p>
+                        )}
+                        <p>{isAr ? 'سيفتح المحرك تدفق المصادقة الرسمي في المتصفح.' : 'Connect opens the provider’s authorization page.'}</p>
                       </div>
                     )}
 
                     {(selectedProvider.endpoint || authMethod === 'local') && (
-                      <div>
-                        <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
-                          {isAr ? 'نقطة النهاية' : 'API Endpoint URL'}
+                      <div className="space-y-1.5">
+                        <label htmlFor="ac-api-endpoint" className="block text-xs font-medium text-[var(--ac-text-muted)]">
+                          {isAr ? 'نقطة النهاية' : 'Endpoint URL'}
                         </label>
                         <input
+                          id="ac-api-endpoint"
                           type="text"
-                          aria-label={isAr ? 'نقطة النهاية' : 'API Endpoint URL'}
+                          spellCheck={false}
                           value={apiBase}
                           onChange={e => setApiBase(e.target.value)}
                           placeholder={isAr ? 'عنوان المزود الافتراضي' : 'Use provider default'}
-                          className="w-full px-3.5 py-2.5 rounded-xl text-xs font-mono outline-none"
-                          style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
+                          className="ac-field w-full font-mono"
                         />
                       </div>
                     )}
 
                     {selectedProvider.setup_label && (
-                      <div>
-                        <label className="block text-xs font-semibold text-[var(--ac-text-muted)] mb-1.5 uppercase tracking-wider">
+                      <div className="space-y-1.5">
+                        <label htmlFor="ac-setup-value" className="block text-xs font-medium text-[var(--ac-text-muted)]">
                           {selectedProvider.setup_label}
                         </label>
                         <input
+                          id="ac-setup-value"
                           type="text"
-                          aria-label={selectedProvider.setup_label}
                           value={setupValue}
                           onChange={e => setSetupValue(e.target.value)}
-                          className="w-full px-3.5 py-2.5 rounded-xl text-xs font-mono outline-none"
-                          style={{ background: 'var(--ac-bg-canvas)', border: '1px solid var(--ac-border)', color: 'var(--ac-text)' }}
+                          className="ac-field w-full font-mono"
                         />
                       </div>
                     )}
@@ -878,28 +816,27 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                             connectionStatus.detail || '',
                           ));
                       return (
-                        <div className="p-3 rounded-xl border border-[var(--ac-border)] bg-black/20 text-xs space-y-2">
+                        <div className="ac-notice space-y-2" role="status">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold capitalize">{connectionStatus.phase}</span>
-                            <div className="flex items-center gap-2">
+                            <span className="flex items-center gap-2 font-medium capitalize text-[var(--ac-text)]">
+                              {connectionStatus.phase === 'connecting' && <Loader2 size={13} className="animate-spin" aria-hidden="true" />}
+                              {connectionStatus.phase}
+                            </span>
+                            <div className="flex items-center gap-1">
                               {authUrl && connectionStatus.phase === 'connecting' && (
-                                <button
-                                  type="button"
-                                  onClick={() => window.open(authUrl, '_blank', 'noopener')}
-                                  className="px-2 py-0.5 rounded bg-[var(--ac-control-hover)] hover:bg-white/15 text-[11px] text-[var(--ac-gold)] cursor-pointer"
-                                >
-                                  {isAr ? 'فتح رابط الدخول' : 'Open Login URL'}
+                                <button type="button" onClick={() => window.open(authUrl, '_blank', 'noopener')} className="ac-mbtn">
+                                  {isAr ? 'فتح رابط الدخول' : 'Open login page'}
                                 </button>
                               )}
                               {connectionStatus.phase === 'connecting' && (
-                                <button onClick={handleCancelProvider} className="text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] underline cursor-pointer">
+                                <button type="button" onClick={handleCancelProvider} className="ac-mbtn">
                                   {isAr ? 'إلغاء' : 'Cancel'}
                                 </button>
                               )}
                             </div>
                           </div>
                           {connectionStatus.detail && (
-                            <div className="text-[11px] font-mono text-[var(--ac-text)] whitespace-pre-wrap break-all max-h-48 overflow-y-auto">
+                            <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[11px] text-[var(--ac-text)]">
                               {connectionStatus.detail}
                             </div>
                           )}
@@ -911,11 +848,11 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 value={interactiveInput}
                                 onChange={e => setInteractiveInput(e.target.value)}
                                 onKeyDown={e => e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && handleSendInteractiveInput()}
-                                placeholder={isAr ? 'أدخل الرمز أو رابط الاستجابة…' : 'Paste callback URL or verification code...'}
-                                className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-[var(--ac-bg-code)] border border-purple-500/30 text-[var(--ac-text)] outline-none"
+                                placeholder={isAr ? 'أدخل الرمز أو رابط الاستجابة…' : 'Paste the callback URL or verification code…'}
+                                className="ac-field min-w-0 flex-1"
                               />
-                              <button type="button" onClick={handleSendInteractiveInput} aria-label={isAr ? 'إرسال الرمز' : 'Submit code'} className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 text-white cursor-pointer">
-                                <Send size={13} aria-hidden="true" />
+                              <button type="button" onClick={handleSendInteractiveInput} aria-label={isAr ? 'إرسال الرمز' : 'Submit code'} className="ac-pbtn">
+                                <Send size={14} aria-hidden="true" />
                               </button>
                             </div>
                           )}
@@ -923,34 +860,33 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       );
                     })()}
 
-                    <div className="flex justify-end gap-2 pt-2">
+                    <div className="flex justify-end gap-2 pt-1">
                       {selectedProvider.configured && (
                         <button
                           type="button"
                           onClick={() => handleLogoutProvider(selectedProvider.id)}
                           disabled={isSubmitting || loggingOutKey !== null || switchingAccount || bridgeStatus !== 'connected'}
-                          className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 text-[var(--ac-danger)] border border-red-500/25 disabled:opacity-50 cursor-pointer"
+                          className="ac-mbtn ac-mbtn--danger"
                         >
                           {loggingOutKey === selectedProvider.id ? (
-                            <Loader2 size={13} className="animate-spin" />
+                            <Loader2 size={14} className="animate-spin" aria-hidden="true" />
                           ) : (
-                            <LogOut size={13} />
+                            <LogOut size={14} aria-hidden="true" />
                           )}
-                          <span>{isAr ? 'تسجيل الخروج' : 'Sign Out'}</span>
+                          <span>{isAr ? 'تسجيل الخروج' : 'Sign out'}</span>
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={handleConnectProvider}
                         disabled={isSubmitting || loggingOutKey !== null || switchingAccount || bridgeStatus !== 'connected'}
-                        className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold shadow-md cursor-pointer"
-                        style={{ background: 'var(--ac-gold)', color: 'var(--ac-gold-text)' }}
+                        className="ac-pbtn"
                       >
-                        {isSubmitting ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={14} />}
-                        <span>{isSubmitting ? (isAr ? 'جارٍ الربط…' : 'Connecting…') : (isAr ? 'تأكيد وحفظ الربط' : 'Save & Connect')}</span>
+                        {isSubmitting ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <ShieldCheck size={14} aria-hidden="true" />}
+                        <span>{isSubmitting ? (isAr ? 'جارٍ الربط…' : 'Connecting…') : (isAr ? 'حفظ وربط' : 'Save & connect')}</span>
                       </button>
                     </div>
-                  </div>
+                  </section>
                 )}
               </div>
             )}
