@@ -57,7 +57,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
   };
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/65 p-4" dir={dir}>
+    <div className="ac-backdrop fixed inset-0 z-50 grid place-items-center p-4" dir={dir}>
       <form
         ref={dialogRef}
         role="dialog"
@@ -71,13 +71,14 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
           {isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}
         </h2>
         {points && points.length > 0 ? (
-          <fieldset disabled={busy} className="min-h-0 space-y-2 overflow-y-auto p-1">
+          <fieldset disabled={busy} className="min-h-0 space-y-1.5 overflow-y-auto p-1">
             <legend className="mb-2 text-sm text-[var(--ac-text-muted)]">
               {isAr ? 'اختر آخر رسالة تريد الاحتفاظ بها.' : 'Choose the last message to keep.'}
             </legend>
             {points.map(point => (
-              <label key={point.index} className="flex gap-3 rounded-md border border-[var(--ac-border)] p-3 hover:bg-[var(--ac-control-hover)]">
+              <label key={point.index} className="ac-pick flex gap-3 p-3 cursor-pointer" data-selected={selected === point.index || undefined}>
                 <input
+                  className="ac-radio mt-0.5"
                   type="radio"
                   name="rewind-point"
                   checked={selected === point.index}
@@ -105,7 +106,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="rounded-md px-3 py-2 text-sm hover:bg-[var(--ac-control-hover)] disabled:opacity-50"
+            className="ac-mbtn"
           >
             {isAr ? 'إلغاء' : 'Cancel'}
           </button>
@@ -113,7 +114,7 @@ export function RewindModal({ sessionId, onClose, onRefreshError }: RewindModalP
             <button
               type="submit"
               disabled={busy || selected === undefined}
-              className="rounded-md bg-[var(--ac-gold)] px-3 py-2 text-sm font-semibold text-[var(--ac-gold-text)] disabled:opacity-50"
+              className="ac-pbtn"
             >
               {busy ? (isAr ? 'جارٍ التراجع…' : 'Rewinding…') : (isAr ? 'التراجع إلى هذه الرسالة' : 'Rewind to this message')}
             </button>

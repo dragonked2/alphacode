@@ -20,6 +20,7 @@ import {
   FolderOpen,
   Paperclip,
   X,
+  Check,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -882,29 +883,18 @@ ${detail.prompt}` : detail.prompt;
               onClick={() => setModelOpen(v => !v)}
               aria-expanded={modelOpen}
               aria-controls={modelOpen ? 'composer-model-picker' : undefined}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer hover:brightness-110"
-              style={{
-                background: 'var(--ac-bg-elevated)',
-                border: `1px solid ${modelOpen ? 'var(--ac-border-glow)' : 'var(--ac-border)'}`,
-                color: 'var(--ac-text)',
-              }}
+              aria-haspopup="dialog"
+              className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
             >
-              <span style={{ color: 'var(--ac-gold)' }}>◆</span>
               <span className="max-w-[180px] truncate">
                 {connection === 'connected' && selectedModel ? selectedModel.name : modelStatus}
               </span>
               {selectedModel?.provider && (
-                <span
-                  className="hidden sm:inline px-1.5 py-0.2 rounded text-[10px] font-medium"
-                  style={{
-                    background: 'var(--ac-control)',
-                    color: 'var(--ac-text-dim)',
-                  }}
-                >
+                <span className="hidden sm:inline text-[11px] font-normal" style={{ color: 'var(--ac-text-dim)' }}>
                   {selectedModel.provider}
                 </span>
               )}
-              {modelOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              {modelOpen ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
             </button>
 
             {modelOpen && (
@@ -912,13 +902,10 @@ ${detail.prompt}` : detail.prompt;
                 id="composer-model-picker"
                 role="dialog"
                 aria-label={isAr ? 'اختيار النموذج' : 'Choose a model'}
-                className="ac-menu-panel absolute bottom-full mb-1.5 start-0 w-[min(19rem,calc(100vw-3rem))] z-50 overflow-hidden slide-down"
+                className="ac-menu-panel ac-model-menu absolute bottom-full mb-1.5 start-0 w-[min(21rem,calc(100vw-3rem))] z-50 overflow-hidden slide-down"
               >
-                <div
-                  className="flex items-center gap-2 px-2.5 py-2"
-                  style={{ borderBottom: '1px solid var(--ac-border)' }}
-                >
-                  <Search size={12} style={{ color: 'var(--ac-text-dim)' }} />
+                <div className="ac-model-search flex items-center gap-2 px-3">
+                  <Search size={14} aria-hidden="true" style={{ color: 'var(--ac-text-dim)' }} />
                   <input
                     autoFocus
                     type="text"
@@ -926,11 +913,11 @@ ${detail.prompt}` : detail.prompt;
                     onChange={e => setModelSearch(e.target.value)}
                     aria-label={t('modelSearch')}
                     placeholder={t('modelSearch')}
-                    className="flex-1 bg-transparent text-xs outline-none"
+                    className="flex-1 bg-transparent text-sm outline-none"
                     style={{ color: 'var(--ac-text)' }}
                   />
                 </div>
-                <div className="max-h-[min(16rem,35dvh)] overflow-y-auto p-1 space-y-0.5">
+                <div className="max-h-[min(18rem,40dvh)] overflow-y-auto p-1">
                   {filteredModels.length === 0 ? (
                     <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
                       {modelList.length === 0
@@ -946,39 +933,44 @@ ${detail.prompt}` : detail.prompt;
                       )}
                     </div>
                   ) : (
-                    filteredModels.map(m => (
-                      <button
-                        key={m.key}
-                        type="button"
-                        data-model-option
-                        disabled={modelControlsDisabled}
-                        aria-current={m.id === model || undefined}
-                        onClick={() => {
-                          void updateModelSettings(() => bridge.switchModel(m.id, undefined, m.route));
-                          setModelOpen(false);
-                          setModelSearch('');
-                          modelToggleRef.current?.focus();
-                        }}
-                        className="w-full text-start px-2.5 py-2 rounded-lg text-xs transition-colors cursor-pointer flex items-center justify-between gap-2 hover:bg-[var(--ac-control-hover)]"
-                        style={{
-                          color: m.id === model ? 'var(--ac-gold)' : 'var(--ac-text-muted)',
-                          background: m.id === model ? 'var(--ac-gold-soft)' : 'transparent',
-                        }}
-                      >
-                        <span className="truncate font-semibold">{m.label}</span>
-                        {m.provider && (
-                          <span
-                            className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-                            style={{
-                              background: 'var(--ac-control)',
-                              color: 'var(--ac-text-dim)',
-                            }}
-                          >
-                            {m.provider}
-                          </span>
-                        )}
-                      </button>
-                    ))
+                    (() => {
+                      const groups = new Map<string, typeof filteredModels>();
+                      for (const m of filteredModels) {
+                        const key = m.provider || '';
+                        groups.set(key, [...(groups.get(key) ?? []), m]);
+                      }
+                      const showHeaders = groups.size > 1;
+                      return [...groups.entries()].map(([provider, items]) => (
+                        <div key={provider || 'models'} role="group" aria-label={provider || undefined}>
+                          {showHeaders && provider && <div className="ac-model-group">{provider}</div>}
+                          {items.map(m => {
+                            const current = m.id === model;
+                            return (
+                              <button
+                                key={m.key}
+                                type="button"
+                                data-model-option
+                                disabled={modelControlsDisabled}
+                                aria-current={current || undefined}
+                                onClick={() => {
+                                  void updateModelSettings(() => bridge.switchModel(m.id, undefined, m.route));
+                                  setModelOpen(false);
+                                  setModelSearch('');
+                                  modelToggleRef.current?.focus();
+                                }}
+                                className="ac-model-option w-full text-start cursor-pointer flex items-center justify-between gap-2"
+                              >
+                                <span className="truncate">{m.label}</span>
+                                {current && <Check size={14} aria-hidden="true" className="shrink-0" />}
+                                {!showHeaders && m.provider && !current && (
+                                  <span className="shrink-0 text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{m.provider}</span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ));
+                    })()
                   )}
                 </div>
               </div>
@@ -988,8 +980,7 @@ ${detail.prompt}` : detail.prompt;
           <div
             role="group"
             aria-label={isAr ? 'جهد الاستدلال' : 'Reasoning effort'}
-            className="flex items-center gap-0.5 rounded-lg p-0.5"
-            style={{ background: 'var(--ac-bg-elevated)', border: '1px solid var(--ac-border)' }}
+            className="ac-effort flex items-center gap-0.5"
           >
             {EFFORTS.map(e => {
               const isSelected = effort === e;
@@ -999,16 +990,7 @@ ${detail.prompt}` : detail.prompt;
                   disabled={modelControlsDisabled}
                   aria-pressed={isSelected}
                   onClick={() => void updateModelSettings(() => bridge.switchEffort(e.toLowerCase()))}
-                  className="px-2 py-0.5 rounded-md text-xs font-semibold transition-all cursor-pointer hover:text-[var(--ac-text)]"
-                  style={
-                    isSelected
-                      ? {
-                          background: 'var(--ac-gold-soft)',
-                          color: 'var(--ac-gold)',
-                          border: '1px solid var(--ac-border-glow)',
-                        }
-                      : { color: 'var(--ac-text-dim)', border: '1px solid transparent' }
-                  }
+                  className="ac-effort-btn cursor-pointer"
                 >
                   {effortLabels[e]}
                 </button>
@@ -1020,15 +1002,11 @@ ${detail.prompt}` : detail.prompt;
           <button
             type="button"
             onClick={() => setToolsCatalogOpen(true)}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all border cursor-pointer hover:brightness-110"
-            style={{
-              background: 'var(--ac-gold-soft)',
-              borderColor: 'var(--ac-border-glow)',
-              color: 'var(--ac-gold)',
-            }}
+            className="ac-model-trigger flex items-center gap-1.5 cursor-pointer"
+            style={{ color: 'var(--ac-text-muted)' }}
             title={isAr ? 'تصفح أدوات ومهارات AlphaCode (Ctrl+T)' : 'Browse AlphaCode Tools & Skills (Ctrl+T)'}
           >
-            <Wrench size={11} />
+            <Wrench size={12} aria-hidden="true" />
             <span>{toolCount > 0 ? `${toolCount} ${isAr ? 'أداة' : 'Tools'}` : (isAr ? 'الأدوات' : 'Tools')}</span>
           </button>
 
