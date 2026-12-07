@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { PanelBoundary } from './components/layout/PanelBoundary';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
@@ -279,6 +279,16 @@ export default function App() {
   const storedIdsRef = useRef<Set<string>>(new Set());
   const initialDirRef = useRef('');
   const [startupChatId, setStartupChatId] = useState<string | null>(null);
+  // True from launch until the saved chats have loaded and any restore has finished. During it the blank draft is
+  // neither listed nor shown, so it does not flash for a moment and then vanish when your last chat opens.
+  const [startupSettling, setStartupSettling] = useState(true);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setStartupSettling(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, []);
+  useEffect(() => {
+    if (connectionStatus === 'disconnected') setStartupSettling(false);
+  }, [connectionStatus]);
   const ownedSessionIdRef = useRef<string>('');
   const guiStateHydratedRef = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowState>({ todos: [], agents: [], plan: '', swarmMessages: [] });
@@ -344,6 +354,12 @@ export default function App() {
 
 
   const activeChat = chats.find(c => c.id === activeChatId) ?? chats[0] ?? null;
+  const sidebarChats = useMemo(
+    () => startupSettling
+      ? chats.filter(c => !(c.messages.length === 0 && (c.id === '__companion__' || c.id === ownedSessionIdRef.current)))
+      : chats,
+    [chats, startupSettling],
+  );
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
   const hasWorkspace = Boolean(activeWorkspacePath);
   useEffect(() => {
@@ -723,7 +739,12 @@ export default function App() {
         if (target) {
           startupRestoreRef.current = false;
           setStartupChatId(target.id);
+        } else {
+          setStartupSettling(false);
         }
+      } else if (startupRestoreRef.current && storedList.length === 0) {
+        // Nothing saved: the blank draft is the right place to start.
+        setStartupSettling(false);
       }
       setChats(prev => {
         const updated = [...prev];
@@ -1013,13 +1034,17 @@ export default function App() {
     const draft = chats.find(c => c.id === activeChatIdRef.current);
     const isUntouchedDraft = Boolean(draft) && draft!.messages.length === 0 &&
       (draft!.id === '__companion__' || draft!.id === ownedSessionIdRef.current);
-    if (userInteractedRef.current || !isUntouchedDraft || draft!.id === startupChatId) return;
+    if (userInteractedRef.current || !isUntouchedDraft || draft!.id === startupChatId) {
+      setStartupSettling(false);
+      return;
+    }
     const draftId = draft!.id;
     void handleSelectChat(startupChatId).then(() => {
       // Leave no empty "New chat" row behind. An empty session is not saved, and ignoring its id keeps the
       // live-session list from adding it back.
       if (draftId !== '__companion__') deletedChatIds.current.add(draftId);
       setChats(prev => prev.filter(c => c.id !== draftId || c.messages.length > 0));
+      setStartupSettling(false);
     });
   }, [startupChatId, chats, handleSelectChat]);
 
@@ -1350,7 +1375,7 @@ export default function App() {
             />
             <Sidebar
               onClose={() => setSidebarOpen(false)}
-              chats={chats}
+              chats={sidebarChats}
               activeChatId={activeChatId}
               workingDir={workingDir}
               loading={connectionStatus === 'connecting'}
@@ -1387,7 +1412,7 @@ export default function App() {
                 viewKey={activeChat?.draftKey || activeChat?.id}
                 chatTitle={activeChat?.title}
                 isBookmarked={activeChat?.saved}
-                isLoadingChat={activeChat?.id === loadingChatId}
+                isLoadingChat={activeChat?.id === loadingChatId || (startupSettling && (activeChat?.messages.length ?? 0) === 0)}
                 hasWorkspace={hasWorkspace}
                 activeWorkspacePath={activeWorkspacePath}
                 onOpenWorkspace={handleSelectWorkspace}
