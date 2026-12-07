@@ -361,11 +361,15 @@ export default function App() {
 
   chatsRef.current = chats;
   const activeChat = chats.find(c => c.id === activeChatId) ?? chats[0] ?? null;
+  // An empty chat that is not saved is a draft, not a conversation. It is listed only while it is the chat you
+  // have open (and not at all while the app is still settling at launch), so a warmed or abandoned draft never
+  // appears as a row that later disappears.
   const sidebarChats = useMemo(
-    () => startupSettling
-      ? chats.filter(c => !(c.messages.length === 0 && (c.id === '__companion__' || !storedIdsRef.current.has(c.id))))
-      : chats,
-    [chats, startupSettling],
+    () => chats.filter(c => {
+      if (c.messages.length > 0 || storedIdsRef.current.has(c.id)) return true;
+      return !startupSettling && c.id === activeChatId;
+    }),
+    [chats, startupSettling, activeChatId],
   );
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
   const hasWorkspace = Boolean(activeWorkspacePath);
