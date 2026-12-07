@@ -270,6 +270,12 @@ export default function App() {
   const pinnedChatsRef = useRef<string[]>(pinnedChats);
   pinnedChatsRef.current = pinnedChats;
   const userInteractedRef = useRef(false);
+  // Opening the app lands on a chat that already exists, not a blank draft. Cleared once that has happened
+  // (or the user has acted first). The draft stays only when there is nothing saved to open.
+  const startupRestoreRef = useRef(true);
+  const lastSessionIdRef = useRef<string | null>(null);
+  const initialDirRef = useRef('');
+  const [startupChatId, setStartupChatId] = useState<string | null>(null);
   const ownedSessionIdRef = useRef<string>('');
   const guiStateHydratedRef = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowState>({ todos: [], agents: [], plan: '', swarmMessages: [] });
@@ -395,6 +401,8 @@ export default function App() {
             setChats(prev => prev.map(c => ({ ...c, pinned: pinSet.has(c.id) })));
           }
           const initialDir = st.active_workspace || res.active_working_dir || st.last_working_dir || '';
+          lastSessionIdRef.current = st.last_session_id || null;
+          initialDirRef.current = initialDir;
           if (initialDir && !userInteractedRef.current) {
             setWorkingDir(prev => prev || initialDir);
             bridge.setActiveWorkingDir(initialDir);
@@ -694,6 +702,25 @@ export default function App() {
 
     const offStored = bridge.onStoredSessions((storedList: StoredSession[]) => {
       const pinSet = new Set(pinnedChatsRef.current);
+      if (
+        startupRestoreRef.current &&
+        !userInteractedRef.current &&
+        activeChatIdRef.current === '__companion__' &&
+        storedList.length > 0
+      ) {
+        const candidates = storedList.filter(s => !deletedChatIds.current.has(s.id));
+        const normalizedDir = normalizeWsKey(initialDirRef.current);
+        const newest = (list: StoredSession[]) =>
+          list.reduce<StoredSession | null>((best, s) => (!best || (s.modified ?? 0) > (best.modified ?? 0) ? s : best), null);
+        const target =
+          candidates.find(s => s.id === lastSessionIdRef.current) ??
+          (normalizedDir ? newest(candidates.filter(s => s.working_dir && normalizeWsKey(s.working_dir) === normalizedDir)) : null) ??
+          newest(candidates);
+        if (target) {
+          startupRestoreRef.current = false;
+          setStartupChatId(target.id);
+        }
+      }
       setChats(prev => {
         const updated = [...prev];
         const indices = new Map(updated.map((chat, index) => [chat.id, index]));
@@ -972,6 +999,13 @@ export default function App() {
     },
     [chatError?.id, chats, workingDir, setActiveTab, setSidebarOpen],
   );
+
+  // Opens the chat chosen at startup once it is in the list (the list update and this render are separate).
+  useEffect(() => {
+    if (!startupChatId || !chats.some(c => c.id === startupChatId)) return;
+    setStartupChatId(null);
+    if (!userInteractedRef.current && activeChatIdRef.current === '__companion__') void handleSelectChat(startupChatId);
+  }, [startupChatId, chats, handleSelectChat]);
 
   const handlePinWorkspace = useCallback(async (wsPath: string, pin: boolean) => {
     const key = normalizeWsKey(wsPath);
