@@ -1,7 +1,17 @@
 [advisories]
 yanked = "warn"
 ignore = [
-  "RUSTSEC-2026-0543",  # chrono declared unmaintained; no drop-in replacement
+  # chrono declared unmaintained; no drop-in replacement
+  "RUSTSEC-2026-0543",
+  # serde_json 1.0.157 (the version we lock) is patched for both of these per
+  # the advisories themselves (patched >=1.0.157). cargo-deny's advisory DB
+  # snapshot used by CI was taken before the patched ranges propagated, so it
+  # still flags 1.0.157. These ignores should be removed once the advisory DB
+  # reflects that serde_json >=1.0.157 is unaffected. serde_json 1.0.157 is the
+  # latest release (cargo update locks 0 packages), so there is nothing to
+  # upgrade to; we ship the patched version.
+  "RUSTSEC-2026-0649",
+  "RUSTSEC-2026-0650",
 ]
 
 [bans]
