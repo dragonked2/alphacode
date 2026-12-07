@@ -146,7 +146,7 @@ pub(crate) fn save_upload_chunk(
     let part_path = dir.join(format!("{upload_id}.part"));
     let meta_path = dir.join(format!("{upload_id}.meta"));
 
-    let mut meta: Option<UploadMeta> = if meta_path.exists() {
+    let meta: Option<UploadMeta> = if meta_path.exists() {
         let raw = std::fs::read(&meta_path)
             .with_context(|| format!("Failed to read {}", meta_path.display()))?;
         Some(
