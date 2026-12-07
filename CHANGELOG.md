@@ -115,6 +115,13 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **One bidi pipeline for every TUI surface.** Arabic/RTL shaping is applied by a
   single pipeline across the transcript, composer, and dialogs, with the Alphax
   Free context window raised to 2M and auto-compaction at 256k.
+- **Sidebar focuses the current folder.** The desktop sidebar now centres on the
+  folder you are working in — a header with the folder name/path and an actions
+  menu, chats split into Pinned / Today / Yesterday / Previous 7 days / Older,
+  and a folder switcher popover for the other folders plus "Open folder…".
+  Searching still spans every folder. Contributions from @iiMrDark; its new
+  strings go through the shared `en`/`ar` dictionaries rather than inlined
+  per-component pairs.
 - **httpflow-first differential testing.** The `bugbounty` skill now requires
   differential-authorization comparisons to run through established httpflow
   sessions (one named session per actor) rather than browser-eval `fetch()`, with
