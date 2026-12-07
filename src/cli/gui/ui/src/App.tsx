@@ -249,7 +249,7 @@ export default function App() {
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const activeChatIdRef = useRef<string | null>(null);
   activeChatIdRef.current = activeChatId;
-  const [chatError, setChatError] = useState<{ id: string; message: string } | null>(null);
+  const [chatError, setChatError] = useState<{ id: string; message: string; retryId?: string } | null>(null);
   const [loadingChatId, setLoadingChatId] = useState<string | null>(null);
   const loadingChatIdRef = useRef<string | null>(null);
   loadingChatIdRef.current = loadingChatId;
@@ -977,6 +977,7 @@ export default function App() {
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       if (id === activeChatIdRef.current && chatError?.id !== id) return;
+      const previousChatId = activeChatIdRef.current;
       userInteractedRef.current = true;
       setIsStreaming(false);
       streamingMsgIdRef.current = null;
@@ -1023,8 +1024,23 @@ export default function App() {
           if (targetChat.messages.length === 0) await bridge.fetchTranscript(id);
         }
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
         if (activeChatIdRef.current === id) {
-          setChatError({ id, message: error instanceof Error ? error.message : String(error) });
+          if (!targetChat.isLive && previousChatId && previousChatId !== id && chats.some(c => c.id === previousChatId)) {
+            // The backend is still attached to the chat we came from. Showing the chat that failed to open while
+            // it stays attached sends every message to the wrong conversation, so go back to the one it has.
+            setActiveChatId(previousChatId);
+            activeChatIdRef.current = previousChatId;
+            bridge.setActiveSessionId(previousChatId);
+            bridge.saveGuiState({ last_session_id: previousChatId }).catch(() => {});
+            setChatError({
+              id: previousChatId,
+              message: isAr ? `تعذر فتح المحادثة: ${message}` : `Could not open that chat: ${message}`,
+              retryId: id,
+            });
+          } else {
+            setChatError({ id, message });
+          }
         }
       } finally {
         if (loadingChatIdRef.current === id) {
@@ -1033,7 +1049,7 @@ export default function App() {
         }
       }
     },
-    [chatError?.id, chats, workingDir, setActiveTab, setSidebarOpen],
+    [chatError?.id, chats, workingDir, isAr, setActiveTab, setSidebarOpen],
   );
 
   // Opens the chat chosen at startup once it is in the list (the list update and this render are separate).
@@ -1415,7 +1431,7 @@ export default function App() {
               {chatError?.id === activeChatId && (
                 <div className="ac-inline-error">
                   <span role="alert">{chatError.message}</span>
-                  <button type="button" onClick={() => handleSelectChat(chatError.id)}>
+                  <button type="button" onClick={() => handleSelectChat(chatError.retryId ?? chatError.id)}>
                     {isAr ? 'إعادة المحاولة' : 'Retry'}
                   </button>
                 </div>
