@@ -490,7 +490,10 @@ body.light {
   color: var(--ac-text);
 }
 .ac-term-input { transition: border-color 120ms ease, box-shadow 120ms ease; }
-.ac-term-input:focus-within { border-color: var(--ac-border-glow); box-shadow: 0 0 0 3px var(--ac-gold-soft); }
+.ac-term-input:focus-within { border-color: var(--ac-border-glow); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-gold) 18%, transparent); }
+/* The frame shows focus, so the field inside must not draw the global outline on top of it. */
+.ac-term-input input:focus-visible { outline: none; }
+.ac-term-input input { caret-color: var(--ac-gold); }
 .ac-term-btn {
   display: inline-flex;
   align-items: center;
