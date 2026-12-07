@@ -455,6 +455,48 @@ body.light {
   box-shadow: var(--ac-focus-ring), var(--ac-composer-glow) !important;
 }
 .ac-composer-editor :disabled { cursor: not-allowed; }
+/* The editor frame carries the focus ring, so the field inside must not draw the global outline on top of it. */
+.ac-composer-editor textarea:focus-visible { outline: none; }
+/* Each line picks its own direction, so an Arabic message with English in it (or the reverse) reads correctly
+   as it is typed; Arabic gets the extra line height its script needs. */
+.ac-composer-editor textarea { unicode-bidi: plaintext; text-align: start; scrollbar-width: thin; }
+.ac-composer-editor textarea:dir(rtl) { line-height: 1.85; }
+.ac-attachment-chip {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  max-inline-size: 100%;
+  padding: .25rem .25rem .25rem .25rem;
+  border: 1px solid var(--ac-border);
+  border-radius: .75rem;
+  background: var(--ac-control);
+}
+.ac-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--ac-bg-canvas) 78%, transparent);
+  backdrop-filter: blur(2px);
+}
+.ac-drop-card {
+  display: grid;
+  justify-items: center;
+  gap: .5rem;
+  max-inline-size: min(26rem, calc(100vw - 3rem));
+  padding: 2rem 2.5rem;
+  border: 2px dashed var(--ac-gold);
+  border-radius: 1.25rem;
+  background: var(--ac-bg-surface);
+  color: var(--ac-gold);
+  text-align: center;
+  animation: fadeIn var(--ac-duration-base) var(--ac-ease) backwards;
+}
+.ac-drop-card strong { color: var(--ac-text); font-size: 1rem; font-weight: 650; }
+.ac-drop-card span { color: var(--ac-text-muted); font-size: .8rem; }
+.ac-drop-overlay[data-blocked="true"] .ac-drop-card { border-color: var(--ac-danger); color: var(--ac-danger); }
 .ac-settings-dialog { min-block-size: min(42rem, 88dvh); }
 .ac-settings-content { scrollbar-gutter: stable; }
 .ac-sidebar-backdrop, .ac-workflow-backdrop { display: none; }
