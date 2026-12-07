@@ -312,10 +312,20 @@ export function Sidebar({
   }
   const pendingDelete = undoState.pending;
   const requestDelete = (chat: Chat) => {
-    // Deleting the chat that is open: leave it for a fresh chat now. Otherwise the deleted chat stays on
-    // screen for the whole undo window and then swaps abruptly. Undo brings the row back in the list; it
-    // does not reopen it. (An unsent draft has nothing to leave: it is the fresh chat already.)
-    if (chat.id === activeChatId && chat.id !== '__companion__') onNewChat(workingDir || undefined);
+    // Deleting the chat that is open moves you on right away, instead of leaving the deleted chat on screen
+    // for the whole undo window: to the next chat in the same folder as listed (the previous one when it was
+    // last), and to a fresh chat only when nothing else is left. Undo restores the row; it does not reopen it.
+    if (chat.id === activeChatId && chat.id !== '__companion__') {
+      const group = workspaceGroups.find(([, value]) => value.chats.some(c => c.id === chat.id));
+      const ordered = group
+        ? groupChatsByRecency(group[1].chats).flatMap(section => section.chats)
+        : [];
+      const at = ordered.findIndex(c => c.id === chat.id);
+      const neighbour = [...ordered.slice(at + 1), ...ordered.slice(0, at).reverse()]
+        .find(c => c.id !== chat.id && c.id !== '__companion__');
+      if (neighbour) onSelectChat(neighbour.id);
+      else onNewChat(workingDir || undefined);
+    }
     undoRef.current?.request(chat);
   };
   const undoDelete = () => undoRef.current?.undo();
