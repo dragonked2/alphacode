@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, memo, KeyboardEvent } from 'react';
+import { useState, useRef, useEffect, useCallback, memo, KeyboardEvent } from 'react';
 import {
   Terminal,
   Play,
@@ -8,6 +8,9 @@ import {
   Minimize2,
   Trash2,
   Loader2,
+  ChevronDown,
+  ChevronUp,
+  ArrowDown,
 } from 'lucide-react';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
@@ -48,6 +51,44 @@ function renderAnsi(text: string) {
   ));
 }
 
+
+const HISTORY_KEY = 'alphacode.gui.terminalHistory';
+const HISTORY_LIMIT = 100;
+/** Output taller than this starts collapsed so one noisy command can't bury the rest. */
+const COLLAPSE_LINES = 40;
+
+function loadCommandHistory(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string').slice(-HISTORY_LIMIT) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCommandHistory(commands: string[]) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(commands.slice(-HISTORY_LIMIT)));
+  } catch {
+    /* storage unavailable: recall just won't survive a restart */
+  }
+}
+
+function folderName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, '');
+  return trimmed.split(/[\\/]/).pop() || trimmed || 'workspace';
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+}
+
+function blockText(item: CommandHistoryItem): string {
+  return [`$ ${item.command}`, item.stdout, item.stderr].filter(Boolean).join('\n');
+}
+
 export function TerminalPane({
   className,
   active = true,
@@ -65,6 +106,8 @@ export function TerminalPane({
   const [isRunning, setIsRunning] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [isMaximized, setIsMaximized] = useState(false);
+  const commandHistory = useRef<string[]>(loadCommandHistory());
+  const inputRef = useRef<HTMLInputElement>(null);
 
   const runningRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -89,7 +132,22 @@ export function TerminalPane({
 
   useEffect(() => {
     if (!active) setIsMaximized(false);
+    else inputRef.current?.focus({ preventScroll: true });
   }, [active]);
+
+  useEffect(() => {
+    if (!isMaximized) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMaximized(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isMaximized]);
+
+  const clearScreen = useCallback(() => {
+    setHistory([]);
+    setHistoryIndex(null);
+  }, []);
 
   const execute = async (cmdText: string) => {
     const trimmed = cmdText.trim();
@@ -100,10 +158,14 @@ export function TerminalPane({
 
     if (trimmed === 'clear' || trimmed === 'cls') {
       setInputVal('');
-      setHistory([]);
-      setHistoryIndex(null);
+      clearScreen();
       return;
     }
+
+    const recalled = commandHistory.current.filter(c => c !== trimmed);
+    recalled.push(trimmed);
+    commandHistory.current = recalled.slice(-HISTORY_LIMIT);
+    saveCommandHistory(commandHistory.current);
 
     setInputVal('');
     setHistoryIndex(null);
@@ -247,220 +309,363 @@ export function TerminalPane({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const commands = commandHistory.current;
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'l') {
+        e.preventDefault();
+        clearScreen();
+      } else if (key === 'c' && inputRef.current?.selectionStart === inputRef.current?.selectionEnd) {
+        // Like a shell: abandon the current line (a real selection still copies normally).
+        e.preventDefault();
+        setInputVal('');
+        setHistoryIndex(null);
+      }
+      return;
+    }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       execute(inputVal);
+    } else if (e.key === 'Escape') {
+      if (inputVal) {
+        e.preventDefault();
+        setInputVal('');
+        setHistoryIndex(null);
+      }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (history.length === 0) return;
+      if (commands.length === 0) return;
       if (historyIndex === null) draftBeforeHistory.current = inputVal;
-      const nextIdx = historyIndex === null ? history.length - 1 : Math.max(0, historyIndex - 1);
+      const nextIdx = historyIndex === null ? commands.length - 1 : Math.max(0, historyIndex - 1);
       setHistoryIndex(nextIdx);
-      setInputVal(history[nextIdx]?.command ?? '');
+      setInputVal(commands[nextIdx] ?? '');
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (historyIndex === null) return;
       const nextIdx = historyIndex + 1;
-      if (nextIdx >= history.length) {
+      if (nextIdx >= commands.length) {
         setHistoryIndex(null);
         setInputVal(draftBeforeHistory.current);
       } else {
         setHistoryIndex(nextIdx);
-        setInputVal(history[nextIdx]?.command ?? '');
+        setInputVal(commands[nextIdx] ?? '');
       }
     }
   };
 
   const handleCopyHistory = async () => {
-    const raw = history.map(h => `$ ${h.command}\n${h.stdout}${h.stderr ? `\nERR: ${h.stderr}` : ''}`).join('\n\n');
+    const raw = history.map(blockText).join('\n\n');
     const copied = await copyTextToClipboard(raw);
     setCopyState(copied ? 'copied' : 'failed');
     window.setTimeout(() => setCopyState('idle'), 2000);
   };
 
+  const cwdName = folderName(workingDir || '');
+
   return (
-    <div
-      className={cn(
-        'flex flex-col bg-[var(--ac-bg-window)] border border-[var(--ac-border)] ac-terminal overflow-hidden h-full',
-        isMaximized && 'fixed inset-4 z-40',
-        className,
+    <>
+      {isMaximized && (
+        <div className="fixed inset-0 z-30 bg-black/50" aria-hidden="true" onClick={() => setIsMaximized(false)} />
       )}
-      dir={dir}
-    >
-      {/* Top Header */}
-      <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)] shrink-0 select-none">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ac-text)] min-w-0">
-            <Terminal size={14} className="text-ac-gold shrink-0" />
-            <span>{isAr ? 'طرفية مساحة العمل الحية' : 'Workspace Terminal'}</span>
-            <span className="text-[11px] font-mono text-[var(--ac-text-dim)] truncate">
-              ({workingDir || 'workspace'})
+      <div
+        className={cn(
+          'flex flex-col bg-[var(--ac-bg-window)] border border-[var(--ac-border)] ac-terminal overflow-hidden h-full',
+          isMaximized && 'fixed inset-4 z-40 shadow-2xl',
+          className,
+        )}
+        dir={dir}
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)] shrink-0 select-none">
+          <div className="flex items-center gap-2.5 min-w-0 text-xs">
+            <Terminal size={14} className="text-ac-gold shrink-0" aria-hidden="true" />
+            <span className="font-semibold text-[var(--ac-text)] shrink-0">{isAr ? 'الطرفية' : 'Terminal'}</span>
+            <span
+              className="min-w-0 truncate rounded-md bg-[var(--ac-control)] px-2 py-0.5 font-mono text-[11px] text-[var(--ac-text-muted)]"
+              title={workingDir || undefined}
+              dir="ltr"
+            >
+              {cwdName}
             </span>
+            {isRunning && (
+              <span className="flex items-center gap-1 text-[11px] text-[var(--ac-text-dim)] shrink-0" role="status">
+                <Loader2 size={11} className="animate-spin text-ac-gold" aria-hidden="true" />
+                {isAr ? 'قيد التنفيذ' : 'Running'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {onOpenChat && (
+              <button type="button" onClick={onOpenChat} className="ac-term-btn">
+                {isAr ? 'فتح المحادثة' : 'Open Chat'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleCopyHistory}
+              disabled={history.length === 0}
+              className="ac-term-btn"
+              title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy all terminal output'}
+            >
+              {copyState === 'copied' ? <Check size={13} className="text-[var(--ac-success)]" /> : <Copy size={13} />}
+              <span aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
+            </button>
+            <button
+              type="button"
+              disabled={isRunning || history.length === 0}
+              onClick={clearScreen}
+              className="ac-term-btn hover:!text-[var(--ac-danger)]"
+              title={isAr ? 'مسح الشاشة (Ctrl+L)' : 'Clear screen (Ctrl+L)'}
+            >
+              <Trash2 size={13} />
+              <span className="hidden sm:inline">{isAr ? 'مسح' : 'Clear'}</span>
+            </button>
+            <button
+              type="button"
+              aria-label={isAr ? 'حجم الطرفية' : 'Toggle terminal size'}
+              aria-pressed={isMaximized}
+              title={isMaximized ? (isAr ? 'تصغير (Esc)' : 'Restore (Esc)') : (isAr ? 'تكبير' : 'Maximize')}
+              onClick={() => setIsMaximized(!isMaximized)}
+              className="ac-term-btn"
+            >
+              {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {onOpenChat && (
-            <button type="button" onClick={onOpenChat} className="px-2.5 py-1 rounded-lg text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]">
-              {isAr ? 'فتح المحادثة' : 'Open Chat'}
+        {/* Output */}
+        <div className="relative flex-1 min-h-0">
+          <div
+            ref={scrollRef}
+            onScroll={event => {
+              const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+              const atLatest = scrollHeight - scrollTop - clientHeight < 48;
+              followLatest.current = atLatest;
+              setShowLatest(!atLatest);
+            }}
+            onClick={() => {
+              // Clicking empty output focuses the prompt, but never steals an in-progress text selection.
+              if (window.getSelection()?.toString()) return;
+              inputRef.current?.focus({ preventScroll: true });
+            }}
+            className="absolute inset-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-relaxed space-y-3 select-text"
+            style={{ fontFamily: 'var(--ac-font-code)' }}
+            dir="ltr"
+            role="log"
+            aria-label={isAr ? 'مخرجات الطرفية' : 'Terminal output'}
+          >
+            {history.length === 0 ? (
+              <EmptyState isAr={isAr} disabled={isRunning} onRun={execute} />
+            ) : (
+              history.map(item => <TerminalOutput key={item.id} item={item} isAr={isAr} />)
+            )}
+          </div>
+          {showLatest && (
+            <button
+              type="button"
+              onClick={() => {
+                followLatest.current = true;
+                setShowLatest(false);
+                const output = scrollRef.current;
+                if (output) output.scrollTop = output.scrollHeight;
+              }}
+              className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs text-[var(--ac-text)] border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] shadow-lg hover:bg-[var(--ac-control-hover)]"
+            >
+              <ArrowDown size={12} aria-hidden="true" />
+              {isAr ? 'الانتقال إلى الأحدث' : 'Jump to latest'}
             </button>
           )}
-          <button
-            onClick={handleCopyHistory}
-            disabled={history.length === 0}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5 transition-colors cursor-pointer"
-            title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy terminal output'}
-          >
-            {copyState === 'copied' ? <Check size={13} className="text-[var(--ac-success)]" /> : <Copy size={13} />}
-            <span aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
-          </button>
+        </div>
 
-          <button
-            disabled={isRunning || history.length === 0}
-            onClick={() => { setHistory([]); setHistoryIndex(null); }}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] hover:bg-rose-500/10 transition-colors cursor-pointer"
-            title={isAr ? 'مسح الشاشة' : 'Clear terminal buffer'}
-          >
-            <Trash2 size={13} />
-            <span className="hidden sm:inline">{isAr ? 'مسح' : 'Clear'}</span>
-          </button>
+        {/* Quick commands */}
+        {history.length > 0 && (
+          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--ac-bg-code)] border-t border-[var(--ac-border)] overflow-x-auto no-scrollbar shrink-0">
+            {QUICK_COMMANDS.map(qc => (
+              <button
+                key={qc.cmd}
+                type="button"
+                disabled={isRunning}
+                onClick={() => execute(qc.cmd)}
+                className="ac-term-chip"
+                title={qc.desc}
+              >
+                {qc.label}
+              </button>
+            ))}
+          </div>
+        )}
 
+        {/* Prompt */}
+        <div className="px-4 py-2.5 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] shrink-0 flex items-center gap-2 font-mono text-xs" dir="ltr">
+          <span className="select-none text-ac-gold font-semibold max-w-[10rem] truncate" title={workingDir || undefined}>{cwdName}</span>
+          <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
+          <input
+            ref={inputRef}
+            type="text"
+            value={inputVal}
+            onChange={e => {
+              setInputVal(e.target.value);
+              setHistoryIndex(null);
+            }}
+            onKeyDown={handleKeyDown}
+            aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
+            placeholder={isRunning ? (isAr ? 'جارٍ تنفيذ أمر…' : 'Waiting for the running command…') : (isAr ? 'أدخل أمرًا أو /help' : 'Enter a shell command or /help')}
+            readOnly={isRunning}
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+            autoComplete="off"
+            className="min-w-0 flex-1 bg-transparent text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none font-mono"
+          />
           <button
-            aria-label={isAr ? 'حجم الطرفية' : 'Toggle terminal size'}
-            aria-pressed={isMaximized}
-            onClick={() => setIsMaximized(!isMaximized)}
-            className="p-1 rounded-lg text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5 transition-colors cursor-pointer"
+            type="button"
+            onClick={() => execute(inputVal)}
+            disabled={isRunning || !inputVal.trim()}
+            aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
+            title={isAr ? 'تنفيذ (Enter)' : 'Run (Enter)'}
+            className="p-1.5 rounded-lg bg-[var(--ac-gold)] text-ac-gold-text font-bold disabled:opacity-40 hover:brightness-110 transition-all cursor-pointer"
           >
-            {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            {isRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} className="fill-current" />}
           </button>
         </div>
       </div>
+    </>
+  );
+}
 
-      {/* Quick Command Pills */}
-      <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--ac-bg-code)] border-b border-white/5 overflow-x-auto no-scrollbar shrink-0">
+function EmptyState({ isAr, disabled, onRun }: { isAr: boolean; disabled: boolean; onRun: (cmd: string) => void }) {
+  return (
+    <div className="flex h-full min-h-[10rem] flex-col items-center justify-center gap-4 text-center font-sans" dir={isAr ? 'rtl' : 'ltr'}>
+      <div className="grid size-10 place-items-center rounded-xl bg-[var(--ac-control)] text-ac-gold">
+        <Terminal size={20} aria-hidden="true" />
+      </div>
+      <div className="space-y-1">
+        <p className="text-sm font-semibold text-[var(--ac-text)]">{isAr ? 'طرفية مساحة العمل' : 'Workspace terminal'}</p>
+        <p className="max-w-sm text-xs text-[var(--ac-text-muted)]">
+          {isAr
+            ? 'نفّذ أوامر النظام داخل مجلد المشروع. لإرسال رسالة إلى AlphaCode، افتح المحادثة.'
+            : 'Run shell commands inside the project folder. To message AlphaCode, open Chat.'}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center justify-center gap-1.5">
         {QUICK_COMMANDS.map(qc => (
-          <button
-            key={qc.cmd}
-            disabled={isRunning}
-            onClick={() => execute(qc.cmd)}
-            className="px-2.5 py-0.5 rounded-full bg-white/5 hover:bg-[var(--ac-gold-soft)] hover:text-[var(--ac-gold)] hover:border-[var(--ac-border-glow)] text-[var(--ac-text-muted)] text-xs font-mono transition-all border border-transparent whitespace-nowrap shrink-0 cursor-pointer"
-            title={qc.desc}
-          >
+          <button key={qc.cmd} type="button" disabled={disabled} onClick={() => onRun(qc.cmd)} className="ac-term-chip" title={qc.desc}>
             {qc.label}
           </button>
         ))}
       </div>
-
-      {/* Terminal Output Area */}
-      <div
-        ref={scrollRef}
-        onScroll={event => {
-          const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
-          const atLatest = scrollHeight - scrollTop - clientHeight < 48;
-          followLatest.current = atLatest;
-          setShowLatest(!atLatest);
-        }}
-        className="flex-1 overflow-y-auto p-4 font-mono text-xs leading-relaxed space-y-4 select-text"
-        style={{ fontFamily: 'var(--ac-font-code)' }}
-        dir="ltr"
-      >
-        {history.length === 0 && (
-          <p className="text-[var(--ac-text-muted)]">
-            {isAr
-              ? 'نفّذ أوامر النظام مثل git status هنا. لإرسال رسالة إلى AlphaCode، افتح المحادثة.'
-              : 'Run shell commands such as git status here. To message AlphaCode, open Chat.'}
-          </p>
-        )}
-        {history.map(item => (
-          <TerminalOutput key={item.id} item={item} isAr={isAr} />
-        ))}
-      </div>
-
-      {/* Command Input Bar */}
-      {showLatest && (
-        <button
-          type="button"
-          onClick={() => {
-            followLatest.current = true;
-            setShowLatest(false);
-            const output = scrollRef.current;
-            if (output) output.scrollTop = output.scrollHeight;
-          }}
-          className="self-center px-3 py-1.5 my-1 rounded-lg text-xs text-[var(--ac-gold)] border border-[var(--ac-border)] bg-[var(--ac-bg-surface)]"
-        >
-          {isAr ? 'الانتقال إلى أحدث مخرجات' : 'Jump to latest output'}
-        </button>
-      )}
-      <div className="px-4 py-2.5 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] shrink-0 flex items-center gap-2 font-mono text-xs" dir="ltr">
-        <span className="text-[var(--ac-success)] font-bold select-none">➜</span>
-        <input
-          type="text"
-          value={inputVal}
-          onChange={e => {
-            setInputVal(e.target.value);
-            setHistoryIndex(null);
-          }}
-          onKeyDown={handleKeyDown}
-          aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
-          placeholder={isAr ? 'أدخل أمرًا مثل git status' : 'Enter a shell command or /help'}
-          readOnly={isRunning}
-          className="min-w-0 flex-1 bg-transparent text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none font-mono"
-        />
-        <button
-          onClick={() => execute(inputVal)}
-          disabled={isRunning || !inputVal.trim()}
-          aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
-          className="p-1.5 rounded-lg bg-[var(--ac-gold)] text-ac-gold-text font-bold disabled:opacity-40 hover:brightness-110 transition-all cursor-pointer"
-        >
-          {isRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} className="fill-current" />}
-        </button>
-      </div>
+      <p className="text-[11px] text-[var(--ac-text-dim)]">
+        {isAr ? '↑ ↓ للأوامر السابقة · Ctrl+L للمسح · Ctrl+C لإلغاء السطر' : '↑ ↓ history · Ctrl+L clear · Ctrl+C cancel line'}
+      </p>
     </div>
   );
 }
 
-const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: CommandHistoryItem; isAr: boolean }) {
-  return (
-    <div className="ac-terminal-output space-y-1">
-      <div className="flex items-center gap-2 text-[var(--ac-text-muted)]">
-      <span className="text-[var(--ac-success)] font-bold select-none">➜</span>
-      <span className="text-ac-gold font-semibold select-none">alphacode:</span>
-      <span className="min-w-0 break-all text-[var(--ac-text)] font-semibold">{item.command}</span>
-      <div className="ml-auto shrink-0 flex items-center gap-2 text-[10px] select-none">
-        {item.exitCode >= 0 && (
-          <span
-            className={cn(
-              'px-1.5 py-0.2 rounded font-bold',
-              item.exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]',
-            )}
-          >
-            exit {item.exitCode}
-          </span>
-        )}
-        {item.durationMs > 0 && <span className="text-[var(--ac-text-dim)]">{item.durationMs}ms</span>}
-      </div>
-    </div>
+function useElapsed(running: boolean): number {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!running) return;
+    const start = performance.now();
+    setElapsed(0);
+    const id = window.setInterval(() => setElapsed(Math.round(performance.now() - start)), 200);
+    return () => window.clearInterval(id);
+  }, [running]);
+  return elapsed;
+}
 
-    {item.exitCode === -1 ? (
-      <div className="flex items-center gap-2 text-[var(--ac-text-dim)] py-1 pl-4">
-        <Loader2 size={13} className="animate-spin text-ac-gold" />
-        <span>{isAr ? 'جاري التنفيذ…' : 'Running…'} {item.workingDir}</span>
+const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: CommandHistoryItem; isAr: boolean }) {
+  const running = item.exitCode === -1;
+  const elapsed = useElapsed(running);
+  const [copied, setCopied] = useState(false);
+  const lineCount = (item.stdout.match(/\n/g)?.length ?? 0) + (item.stdout ? 1 : 0);
+  const long = lineCount > COLLAPSE_LINES;
+  const [expanded, setExpanded] = useState(false);
+  const hidden = long && !expanded;
+
+  const copyBlock = async () => {
+    const ok = await copyTextToClipboard(blockText(item));
+    if (!ok) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <div className="ac-terminal-output group space-y-1">
+      <div className="flex items-center gap-2 text-[var(--ac-text-muted)]">
+        <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
+        <span className="min-w-0 break-all text-[var(--ac-text)] font-semibold">{item.command}</span>
+        <div className="ml-auto shrink-0 flex items-center gap-2 text-[10px] select-none">
+          {!running && (
+            <button
+              type="button"
+              onClick={copyBlock}
+              aria-label={isAr ? 'نسخ هذا الأمر ومخرجاته' : 'Copy this command and its output'}
+              title={isAr ? 'نسخ' : 'Copy'}
+              className="rounded p-1 text-[var(--ac-text-dim)] opacity-0 transition-opacity hover:text-[var(--ac-text)] focus-visible:opacity-100 group-hover:opacity-100"
+            >
+              {copied ? <Check size={12} className="text-[var(--ac-success)]" /> : <Copy size={12} />}
+            </button>
+          )}
+          {!running && (
+            <span
+              className={cn(
+                'px-1.5 rounded font-bold leading-4',
+                item.exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]',
+              )}
+            >
+              {item.exitCode === 0 ? 'ok' : `exit ${item.exitCode}`}
+            </span>
+          )}
+          {(running ? elapsed > 0 : item.durationMs > 0) && (
+            <span className="text-[var(--ac-text-dim)] tabular-nums">{formatDuration(running ? elapsed : item.durationMs)}</span>
+          )}
+        </div>
       </div>
-    ) : (
-      <>
-        {item.stdout && (
-          <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-text)] leading-relaxed overflow-x-auto">
-            {renderAnsi(item.stdout)}
-          </pre>
-        )}
-        {item.stderr && (
-          <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] p-2 rounded border border-[var(--ac-danger-border)]">
-            {renderAnsi(item.stderr)}
-          </pre>
-        )}
-      </>
-    )}
+
+      {running ? (
+        <div className="flex items-center gap-2 text-[var(--ac-text-dim)] py-1 pl-4">
+          <Loader2 size={13} className="animate-spin text-ac-gold" aria-hidden="true" />
+          <span>{isAr ? 'جاري التنفيذ…' : 'Running…'}</span>
+        </div>
+      ) : (
+        <>
+          {item.stdout && (
+            <div className="relative">
+              <pre
+                className={cn(
+                  'whitespace-pre-wrap pl-4 text-[var(--ac-text)] leading-relaxed overflow-x-auto',
+                  hidden && 'max-h-[calc(1.625em*16)] overflow-y-hidden',
+                )}
+              >
+                {renderAnsi(item.stdout)}
+              </pre>
+            </div>
+          )}
+          {long && (
+            <button
+              type="button"
+              onClick={() => setExpanded(v => !v)}
+              aria-expanded={expanded}
+              className="ml-4 flex items-center gap-1 text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
+            >
+              {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+              {expanded
+                ? (isAr ? 'عرض أقل' : 'Show less')
+                : (isAr ? `عرض كل ${lineCount} سطرًا` : `Show all ${lineCount} lines`)}
+            </button>
+          )}
+          {item.stderr && (
+            <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] p-2 rounded border border-[var(--ac-danger-border)]">
+              {renderAnsi(item.stderr)}
+            </pre>
+          )}
+          {!item.stdout && !item.stderr && (
+            <p className="pl-4 text-[var(--ac-text-dim)]">{isAr ? '(لا توجد مخرجات)' : '(no output)'}</p>
+          )}
+        </>
+      )}
     </div>
   );
 });
