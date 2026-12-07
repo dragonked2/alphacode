@@ -705,7 +705,7 @@ export default function App() {
       if (
         startupRestoreRef.current &&
         !userInteractedRef.current &&
-        activeChatIdRef.current === '__companion__' &&
+        (activeChatIdRef.current === '__companion__' || activeChatIdRef.current === ownedSessionIdRef.current) &&
         storedList.length > 0
       ) {
         const candidates = storedList.filter(s => !deletedChatIds.current.has(s.id));
@@ -1004,7 +1004,19 @@ export default function App() {
   useEffect(() => {
     if (!startupChatId || !chats.some(c => c.id === startupChatId)) return;
     setStartupChatId(null);
-    if (!userInteractedRef.current && activeChatIdRef.current === '__companion__') void handleSelectChat(startupChatId);
+    // The backend warms a real session while the app opens, so the untouched draft may already carry a real
+    // id. Either way it is only a draft while it has no messages and the user has not acted.
+    const draft = chats.find(c => c.id === activeChatIdRef.current);
+    const isUntouchedDraft = Boolean(draft) && draft!.messages.length === 0 &&
+      (draft!.id === '__companion__' || draft!.id === ownedSessionIdRef.current);
+    if (userInteractedRef.current || !isUntouchedDraft || draft!.id === startupChatId) return;
+    const draftId = draft!.id;
+    void handleSelectChat(startupChatId).then(() => {
+      // Leave no empty "New chat" row behind. An empty session is not saved, and ignoring its id keeps the
+      // live-session list from adding it back.
+      if (draftId !== '__companion__') deletedChatIds.current.add(draftId);
+      setChats(prev => prev.filter(c => c.id !== draftId || c.messages.length > 0));
+    });
   }, [startupChatId, chats, handleSelectChat]);
 
   const handlePinWorkspace = useCallback(async (wsPath: string, pin: boolean) => {
