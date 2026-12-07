@@ -173,6 +173,13 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `#[serde(default)]` — `bash.auto_background`, `HashcatInput.mode`,
   `investigation.max_cost`/`max_risk` — are fixed), and a genuinely invalid
   value (`"banana"`) is still rejected rather than silently becoming `false`.
+- **A held destructive command reads as an action, not a wall.** The destructive
+  gate's hold ("re-issue with a substantive `justification`…") had no concise
+  row summary, so the TUI tailed its explanation into an 80-character fragment
+  (`… /tmp/x — outside the working directory.`) that read as an unexplained
+  refusal. It now summarizes as `held for justification · re-issue the same
+  command with one`, matching the sibling denial's `blocked: protected path`
+  wording.
 
 ### Integration notes
 

@@ -245,6 +245,13 @@ pub fn concise_tool_error_summary(content: &str) -> Option<String> {
     if let Some(code) = detail.strip_prefix("Command exited with status ") {
         return Some(format!("exit {code}"));
     }
+    if detail.starts_with("This command is held for justification") {
+        // A held command is actionable, not a dead end. Without this the row
+        // fell through to the 80-char tail of the explanation ("... destroy or
+        // overwrite /tmp/foo — outside the working directory."), which reads as
+        // an unexplained wall instead of "re-issue this with a justification".
+        return Some("held for justification · re-issue the same command with one".to_string());
+    }
     if detail.starts_with("This command is blocked because") {
         return Some("blocked: protected path · inspect the target before retrying".to_string());
     }
@@ -333,6 +340,28 @@ fn failure_summary_prefers_python_cause() {
     assert_eq!(
         concise_tool_error_summary("Error: Command exited with status 1").as_deref(),
         Some("exit 1")
+    );
+}
+
+#[test]
+fn failure_summary_names_the_destructive_gate_hold() {
+    // Held for justification: the row must say what to do, not tail the
+    // explanation. Both the bare error and the tool-labeled form the renderer
+    // sees are covered.
+    let held = "Error: This command is held for justification before it runs: it would \
+                destroy or overwrite /tmp/scratch/alphacode-target — outside the working \
+                directory.\n\n[risk] targeted destructive command\n\nHeld command: `rm -rf /tmp/scratch/alphacode-target`";
+    let summary = concise_tool_error_summary(held).unwrap();
+    assert!(summary.starts_with("held for justification"), "{summary}");
+    assert!(summary.contains("re-issue"), "{summary}");
+
+    // The sibling denial keeps its own wording.
+    assert_eq!(
+        concise_tool_error_summary(
+            "Error: This command is blocked because it would destroy a protected path"
+        )
+        .as_deref(),
+        Some("blocked: protected path · inspect the target before retrying")
     );
 }
 
