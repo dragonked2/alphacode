@@ -447,6 +447,14 @@ fn check_resolved_addrs_with_policy(
 
 /// Refuse a target that points at loopback, RFC 1918 space, link-local, or a
 /// cloud metadata endpoint — as a literal *or* as whatever the name resolves to.
+///
+/// Every production fetch threads the session-scoped `allow_loopback` decision
+/// through [`guard_target_with_policy`] (see the call sites in `run`), so this
+/// fixed-false variant is exercised only by the SSRF regression tests below.
+/// The expectation is conditional on `not(test)`: the plain lib build sees it as
+/// dead code under `-D warnings`, while the `--all-targets` build uses it and an
+/// unconditional `expect` would itself warn as unfulfilled.
+#[cfg_attr(not(test), expect(dead_code))]
 async fn guard_target(raw_url: &str) -> Result<String> {
     guard_target_with_policy(raw_url, false).await
 }
