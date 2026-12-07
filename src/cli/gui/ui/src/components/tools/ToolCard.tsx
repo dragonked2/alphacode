@@ -24,12 +24,18 @@ import {
   Server,
   Layers,
   Sparkles,
+  Eye,
+  FilePlus2,
+  Pencil,
+  CircleDot,
+  CircleSlash,
 } from 'lucide-react';
 import type { ToolCall } from '../../services/bridge';
 import { getToolById } from '../../data/toolsRegistry';
 import { ToolIcon } from './ToolIcon';
 import { useTranslation } from '../../i18n/useTranslation';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { todoItems, todoProgress, editView, fileLabel, codeAction, type TodoItem } from '../../utils/toolView';
 
 export interface ToolCardProps {
   toolCall: ToolCall;
@@ -75,11 +81,11 @@ export function ToolCard({
   return (
     <div
       className={cn(
-        'w-full rounded-xl overflow-hidden border text-xs transition-all duration-200 shadow-sm',
+        'w-full rounded-xl overflow-hidden border text-xs',
         className
       )}
       style={{
-        background: 'var(--ac-bg-elevated)',
+        background: 'var(--ac-bg-code)',
         borderColor: 'var(--ac-border)',
       }}
       dir={dir}
@@ -88,7 +94,6 @@ export function ToolCard({
       <div
         className="flex items-center justify-between px-3.5 py-2.5 select-none cursor-pointer border-b"
         style={{
-          background: 'rgba(255, 255, 255, 0.02)',
           borderColor: isExpanded ? 'var(--ac-border)' : 'transparent',
         }}
         onClick={() => setIsExpanded(prev => !prev)}
@@ -141,7 +146,7 @@ export function ToolCard({
               e.stopPropagation();
               copyResult();
             }}
-            className="p-1 rounded-md hover:bg-white/10 transition-colors"
+            className="p-1 rounded-md hover:bg-[var(--ac-control-hover)] transition-colors"
             style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-dim)' }}
             title={copied ? 'Copied!' : 'Copy tool output'}
             aria-label={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
@@ -300,96 +305,125 @@ function CodeRenderer({
   onCopy: () => void;
   copied: boolean;
 }) {
-  const path =
-    (toolCall.args.path as string) ||
-    (toolCall.args.file as string) ||
-    (toolCall.args.target as string) ||
-    'file';
-
+  const { lang } = useTranslation();
+  const isAr = lang === 'ar';
+  const [expanded, setExpanded] = useState(false);
+  const action = codeAction(toolCall.name);
+  const file = fileLabel(toolCall.args);
+  const diff = action === 'edit' ? editView(toolCall.args) : null;
   const content =
-    toolCall.result ||
-    (toolCall.args.content as string) ||
-    (toolCall.args.patch_content as string) ||
-    '';
+    action === 'write'
+      ? String(toolCall.args.content ?? toolCall.result ?? '')
+      : String(toolCall.result || toolCall.args.content || toolCall.args.patch_content || '');
+  const bodyLines = content === '' ? [] : content.replace(/\r\n/g, '\n').split('\n');
+  const startLine = action === 'read' && typeof toolCall.args.offset === 'number' ? Number(toolCall.args.offset) + 1 : 1;
+  const rowCount = diff ? diff.rows.length : bodyLines.length;
+  const COLLAPSED_ROWS = 14;
+  const collapsible = rowCount > COLLAPSED_ROWS;
+  const visible = (n: number) => (collapsible && !expanded ? Math.min(n, COLLAPSED_ROWS) : n);
 
-  const lines = content.split('\n');
+  const ActionIcon = action === 'read' ? Eye : action === 'write' ? FilePlus2 : action === 'edit' ? Pencil : FileCode;
+  const actionLabel =
+    action === 'read' ? (isAr ? 'قراءة' : 'Read')
+    : action === 'write' ? (isAr ? 'كتابة' : 'Write')
+    : action === 'edit' ? (isAr ? 'تعديل' : 'Edit')
+    : (isAr ? 'تصحيح' : 'Patch');
 
   return (
-    <div
-      className="rounded-lg overflow-hidden border"
-      style={{
-        background: 'var(--ac-bg-code)',
-        borderColor: 'var(--ac-border)',
-      }}
-    >
-      {/* File info bar */}
-      <div
-        className="flex items-center justify-between px-3 py-1.5 border-b"
-        style={{
-          background: 'rgba(255,255,255,0.02)',
-          borderColor: 'var(--ac-border)',
-        }}
-      >
-        <div className="flex items-center gap-2">
-          <FileCode className="w-3.5 h-3.5" style={{ color: 'var(--ac-gold)' }} />
-          <span className="font-mono text-xs font-semibold" style={{ color: 'var(--ac-text)' }}>
-            {path}
-          </span>
-          <span className="text-[10px] px-1.5 py-0.2 rounded font-mono bg-white/5 text-[var(--ac-text-muted)]">
-            {lines.length} lines
+    <div className="rounded-lg overflow-hidden border" style={{ borderColor: 'var(--ac-border)' }}>
+      {/* File bar */}
+      <div className="flex items-center justify-between gap-3 px-3 py-1.5 border-b" style={{ borderColor: 'var(--ac-border)' }}>
+        <div className="flex min-w-0 items-center gap-2" dir="ltr">
+          <ActionIcon className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac-gold)' }} aria-hidden="true" />
+          <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide" style={{ color: 'var(--ac-text-dim)' }}>{actionLabel}</span>
+          <span className="min-w-0 truncate font-mono text-xs" title={file.full}>
+            <span style={{ color: 'var(--ac-text-dim)' }}>{file.dir}</span>
+            <span className="font-semibold" style={{ color: 'var(--ac-text)' }}>{file.name}</span>
           </span>
         </div>
+        <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-muted)' }}>
+          {diff ? (
+            <>
+              <span style={{ color: 'var(--ac-success)' }}>+{diff.added}</span>
+              <span style={{ color: 'var(--ac-danger)' }}>−{diff.removed}</span>
+            </>
+          ) : (
+            rowCount > 0 && <span>{rowCount} {isAr ? 'سطر' : rowCount === 1 ? 'line' : 'lines'}</span>
+          )}
+          <button
+            type="button"
+            onClick={onCopy}
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--ac-control-hover)]"
+            style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-muted)' }}
+          >
+            {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+            <span>{copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
+          </button>
+        </div>
+      </div>
 
+      {/* Body */}
+      <div className="overflow-x-auto py-2 font-mono text-xs leading-relaxed" style={{ fontFamily: 'var(--ac-font-code)' }} dir="ltr">
+        {rowCount === 0 ? (
+          <p className="px-3 py-1 font-sans" style={{ color: 'var(--ac-text-dim)' }}>
+            {action === 'write' ? (isAr ? 'ملف فارغ' : 'Empty file') : (isAr ? 'لا توجد مخرجات' : 'No output')}
+          </p>
+        ) : diff ? (
+          diff.rows.slice(0, visible(diff.rows.length)).map((row, idx) =>
+            row.kind === 'sep' ? (
+              <div key={idx} className="my-1 border-t border-dashed" style={{ borderColor: 'var(--ac-border)' }} />
+            ) : (
+              <div
+                key={idx}
+                className="flex"
+                style={{
+                  background: row.kind === 'add' ? 'var(--ac-success-bg)' : 'var(--ac-sev-critical-bg)',
+                  color: row.kind === 'add' ? 'var(--ac-success)' : 'var(--ac-danger)',
+                }}
+              >
+                <span className="w-6 shrink-0 select-none text-center" aria-hidden="true">{row.kind === 'add' ? '+' : '−'}</span>
+                <span className="whitespace-pre pe-3">{row.text || ' '}</span>
+              </div>
+            ),
+          )
+        ) : (
+          bodyLines.slice(0, visible(bodyLines.length)).map((line, idx) => {
+            const isAdded = action === 'patch' && line.startsWith('+') && !line.startsWith('+++');
+            const isRemoved = action === 'patch' && line.startsWith('-') && !line.startsWith('---');
+            const isHunk = action === 'patch' && line.startsWith('@@');
+            return (
+              <div
+                key={idx}
+                className="flex"
+                style={{
+                  background: isAdded ? 'var(--ac-success-bg)' : isRemoved ? 'var(--ac-sev-critical-bg)' : isHunk ? 'var(--ac-gold-soft)' : 'transparent',
+                  color: isAdded ? 'var(--ac-success)' : isRemoved ? 'var(--ac-danger)' : isHunk ? 'var(--ac-gold)' : 'var(--ac-text)',
+                }}
+              >
+                <span className="w-10 shrink-0 select-none pe-3 text-end text-[10px] leading-[1.7]" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true">
+                  {startLine + idx}
+                </span>
+                <span className="whitespace-pre pe-3">{line || ' '}</span>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {collapsible && (
         <button
-          onClick={onCopy}
-          className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:bg-white/10"
-          style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-gold)' }}
+          type="button"
+          onClick={() => setExpanded(v => !v)}
+          aria-expanded={expanded}
+          className="flex w-full items-center justify-center gap-1 border-t py-1.5 text-[11px] hover:bg-[var(--ac-control)]"
+          style={{ borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}
         >
-          {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+          {expanded ? <ChevronDown className="w-3 h-3 rotate-180" aria-hidden="true" /> : <ChevronDown className="w-3 h-3" aria-hidden="true" />}
+          {expanded
+            ? (isAr ? 'عرض أقل' : 'Show less')
+            : (isAr ? `عرض كل ${rowCount} سطرًا` : `Show all ${rowCount} lines`)}
         </button>
-      </div>
-
-      {/* Code with Line Numbers and Diff Colors */}
-      <div
-        className="p-3 overflow-x-auto font-mono text-xs leading-relaxed max-h-72"
-        style={{ fontFamily: 'var(--ac-font-code)' }}
-      >
-        <table className="w-full border-collapse">
-          <tbody>
-            {lines.map((line, idx) => {
-              const isAdded = line.startsWith('+') && !line.startsWith('+++');
-              const isRemoved = line.startsWith('-') && !line.startsWith('---');
-              const isHunk = line.startsWith('@@');
-
-              let rowBg = 'transparent';
-              let textColor = 'var(--ac-text)';
-
-              if (isAdded) {
-                rowBg = 'var(--ac-success-bg)';
-                textColor = 'var(--ac-success)';
-              } else if (isRemoved) {
-                rowBg = 'var(--ac-sev-critical-bg)';
-                textColor = 'var(--ac-danger)';
-              } else if (isHunk) {
-                rowBg = 'var(--ac-gold-soft)';
-                textColor = 'var(--ac-gold)';
-              }
-
-              return (
-                <tr key={idx} style={{ background: rowBg }}>
-                  <td className="w-8 pr-3 text-right select-none text-[var(--ac-text-dim)] font-mono text-[10px] align-top">
-                    {idx + 1}
-                  </td>
-                  <td className="whitespace-pre font-mono" style={{ color: textColor }}>
-                    {line || ' '}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+      )}
     </div>
   );
 }
@@ -430,7 +464,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
             if (match) {
               const [, file, lineNum, text] = match;
               return (
-                <div key={idx} className="p-2.5 flex items-start gap-2 hover:bg-white/5 transition-colors">
+                <div key={idx} className="p-2.5 flex items-start gap-2 hover:bg-[var(--ac-control)] transition-colors">
                   <span
                     className="px-1.5 py-0.5 rounded text-[10px] font-mono font-bold shrink-0"
                     style={{ background: 'var(--ac-gold-soft)', color: 'var(--ac-gold)' }}
@@ -446,7 +480,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
             }
 
             return (
-              <div key={idx} className="p-2 font-mono text-xs text-[var(--ac-text)] hover:bg-white/5 truncate">
+              <div key={idx} className="p-2 font-mono text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control)] truncate">
                 {item}
               </div>
             );
@@ -489,16 +523,16 @@ function ReconRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }
           <thead>
             <tr
               className="border-b text-[10px] uppercase font-bold text-[var(--ac-text-muted)]"
-              style={{ background: 'rgba(255,255,255,0.03)', borderColor: 'var(--ac-border)' }}
+              style={{ background: 'var(--ac-control)', borderColor: 'var(--ac-border)' }}
             >
               <th className="p-2.5">#</th>
               <th className="p-2.5">{isAr ? 'الهدف / النطاق' : 'Target Host / Endpoint'}</th>
               <th className="p-2.5">{isAr ? 'الحالة' : 'Status'}</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-white/5 font-mono">
+          <tbody className="divide-y divide-[var(--ac-border-subtle)] font-mono">
             {lines.map((item, idx) => (
-              <tr key={idx} className="hover:bg-white/5">
+              <tr key={idx} className="hover:bg-[var(--ac-control)]">
                 <td className="p-2 text-[var(--ac-text-dim)] text-[10px]">{idx + 1}</td>
                 <td className="p-2 text-[var(--ac-warning)] font-semibold">{item}</td>
                 <td className="p-2">
@@ -594,51 +628,102 @@ function VulnAlertRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boole
 // ----------------------------------------------------
 // 6. Todo / Plan Task Checklist
 // ----------------------------------------------------
+function TodoStatusIcon({ status }: { status: TodoItem['status'] }) {
+  if (status === 'completed') return <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--ac-success)' }} aria-hidden="true" />;
+  if (status === 'in_progress') return <Loader2 className="w-4 h-4 shrink-0 animate-spin" style={{ color: 'var(--ac-gold)' }} aria-hidden="true" />;
+  if (status === 'cancelled') return <CircleSlash className="w-4 h-4 shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />;
+  return <CircleDot className="w-4 h-4 shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />;
+}
+
 function TaskChecklistRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }) {
-  const result = toolCall.result || '';
-  const lines = result.split('\n').filter(l => l.trim().length > 0);
+  const items = useMemo(() => todoItems(toolCall.args, toolCall.result), [toolCall.args, toolCall.result]);
+  const { done, total } = todoProgress(items);
+  const statusWord = (s: TodoItem['status']) =>
+    s === 'completed' ? (isAr ? 'مكتملة' : 'completed')
+    : s === 'in_progress' ? (isAr ? 'قيد التنفيذ' : 'in progress')
+    : s === 'cancelled' ? (isAr ? 'ملغاة' : 'cancelled')
+    : (isAr ? 'معلّقة' : 'pending');
+
+  if (items.length === 0) {
+    return (
+      <p style={{ color: 'var(--ac-text-dim)' }}>
+        {isAr ? 'لا توجد مهام بعد.' : 'No tasks yet.'}
+      </p>
+    );
+  }
+
+  // Keep the order the agent wrote, but show a group heading whenever the group changes.
+  const rows: Array<{ heading?: string; item: TodoItem }> = [];
+  let lastGroup: string | undefined;
+  for (const item of items) {
+    rows.push({ heading: item.group !== lastGroup && item.group ? item.group : undefined, item });
+    lastGroup = item.group;
+  }
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between text-xs font-semibold" style={{ color: 'var(--ac-text-muted)' }}>
-        <div className="flex items-center gap-1.5">
-          <CheckSquare className="w-3.5 h-3.5 text-[var(--ac-warning)]" />
-          <span>{isAr ? 'متابعة قائمة المهام والمراحل' : 'Task Milestones Checklist'}</span>
+    <div className="space-y-2.5">
+      <div className="flex items-center gap-3">
+        <div
+          className="h-1.5 flex-1 overflow-hidden rounded-full"
+          style={{ background: 'var(--ac-control-hover)' }}
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={total}
+          aria-valuenow={done}
+          aria-label={isAr ? 'تقدم المهام' : 'Task progress'}
+        >
+          <div className="h-full rounded-full" style={{ width: total ? `${(done / total) * 100}%` : '0%', background: 'var(--ac-success)', transition: 'width 240ms ease' }} />
         </div>
+        <span className="shrink-0 text-[11px] font-semibold tabular-nums" style={{ color: 'var(--ac-text-muted)' }}>
+          {done}/{total}
+        </span>
       </div>
 
-      <div
-        className="p-3 rounded-lg border divide-y divide-white/5 space-y-1.5"
-        style={{
-          background: 'var(--ac-bg-window)',
-          borderColor: 'var(--ac-border)',
-        }}
-      >
-        {lines.map((line, idx) => {
-          const isDone = line.includes('[✓]') || line.includes('[done]') || line.includes('✓');
-          const isInProgress = line.includes('[⏳]') || line.includes('[in_progress]') || line.includes('▶');
-
-          return (
-            <div key={idx} className="flex items-start gap-2.5 pt-1.5 text-xs">
-              {isDone ? (
-                <CheckCircle2 className="w-4 h-4 text-[var(--ac-success)] shrink-0 mt-0.5" />
-              ) : isInProgress ? (
-                <Loader2 className="w-4 h-4 text-[var(--ac-warning)] shrink-0 mt-0.5 animate-spin" />
-              ) : (
-                <Square className="w-4 h-4 text-[var(--ac-text-dim)] shrink-0 mt-0.5" />
-              )}
+      <ul className="space-y-0.5">
+        {rows.map(({ heading, item }) => (
+          <React.Fragment key={item.id}>
+            {heading && (
+              <li className="pt-2 pb-0.5 text-[10px] font-semibold uppercase tracking-wide" style={{ color: 'var(--ac-text-dim)' }}>
+                {heading}
+              </li>
+            )}
+            <li
+              className="flex items-start gap-2.5 rounded-md px-1.5 py-1"
+              style={item.status === 'in_progress' ? { background: 'var(--ac-gold-soft)' } : undefined}
+            >
+              <span className="mt-0.5"><TodoStatusIcon status={item.status} /></span>
               <span
+                dir="auto"
                 className={cn(
-                  'leading-relaxed font-medium',
-                  isDone ? 'line-through text-[var(--ac-text-dim)]' : isInProgress ? 'text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text)]'
+                  'min-w-0 flex-1 leading-relaxed [overflow-wrap:anywhere]',
+                  item.status === 'completed' && 'line-through',
                 )}
+                style={{
+                  color:
+                    item.status === 'in_progress' ? 'var(--ac-text)'
+                    : item.status === 'pending' ? 'var(--ac-text)'
+                    : 'var(--ac-text-dim)',
+                  fontWeight: item.status === 'in_progress' ? 600 : 400,
+                }}
               >
-                {line.replace(/\[✓\]|\[done\]|\[⏳\]|\[in_progress\]|\[ \]/g, '').trim()}
+                {item.content}
+                <span className="sr-only"> ({statusWord(item.status)})</span>
               </span>
-            </div>
-          );
-        })}
-      </div>
+              {item.priority && item.priority !== 'medium' && item.status !== 'completed' && (
+                <span
+                  className="shrink-0 rounded px-1.5 text-[10px] font-semibold uppercase leading-4"
+                  style={{
+                    background: item.priority === 'high' ? 'var(--ac-danger-bg)' : 'var(--ac-control)',
+                    color: item.priority === 'high' ? 'var(--ac-danger)' : 'var(--ac-text-dim)',
+                  }}
+                >
+                  {item.priority}
+                </span>
+              )}
+            </li>
+          </React.Fragment>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -665,7 +750,7 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
             @
           </div>
           <span className="font-mono font-bold text-[var(--ac-warning)]">@{name}</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded uppercase font-bold bg-white/10 text-[var(--ac-text)]">
+          <span className="text-[10px] px-1.5 py-0.5 rounded uppercase font-bold bg-[var(--ac-control-hover)] text-[var(--ac-text)]">
             {action}
           </span>
         </div>
@@ -679,7 +764,7 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
       )}
 
       {toolCall.result && (
-        <pre className="font-mono text-xs text-[var(--ac-text-muted)] whitespace-pre-wrap bg-black/30 p-2.5 rounded-lg border border-white/5">
+        <pre className="font-mono text-xs text-[var(--ac-text-muted)] whitespace-pre-wrap bg-[var(--ac-control)] p-2.5 rounded-lg border border-[var(--ac-border-subtle)]">
           <code>{toolCall.result}</code>
         </pre>
       )}
@@ -806,7 +891,7 @@ export function ToolCallsCard({
         aria-expanded={expanded}
         aria-controls={expanded ? listId : undefined}
         onClick={() => setExpanded(v => !v)}
-        className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all hover:bg-white/5"
+        className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all hover:bg-[var(--ac-control)]"
         style={{
           background: 'var(--ac-bg-elevated)',
           border: '1px solid var(--ac-border)',

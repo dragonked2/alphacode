@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+import ts from 'typescript';
+
+const source = await readFile(new URL('../src/utils/toolView.ts', import.meta.url), 'utf8');
+const { outputText } = ts.transpileModule(source, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const m = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+
+test('structured todos are normalised and counted', () => {
+  const items = m.todoItems({
+    todos: [
+      { id: 'a', content: 'Map the API', status: 'completed', priority: 'High', group: 'Recon' },
+      { id: 'b', content: 'Test auth', status: 'in-progress' },
+      { id: 'c', content: 'Report', status: 'something-else' },
+      { id: 'd', content: 'Dropped', status: 'cancelled' },
+    ],
+  });
+  assert.deepEqual(items.map(i => i.status), ['completed', 'in_progress', 'pending', 'cancelled']);
+  assert.equal(items[0].priority, 'high');
+  assert.equal(items[0].group, 'Recon');
+  assert.deepEqual(m.todoProgress(items), { done: 1, total: 3 });
+});
+
+test('todos fall back to the result text', () => {
+  const items = m.todoItems(undefined, '[✓] first\n[⏳] second\n[ ] third\n');
+  assert.deepEqual(items.map(i => [i.content, i.status]), [
+    ['first', 'completed'],
+    ['second', 'in_progress'],
+    ['third', 'pending'],
+  ]);
+});
+
+test('edit becomes a diff', () => {
+  const v = m.editView({ file_path: 'a.rs', old_string: 'let a = 1;\nlet b = 2;', new_string: 'let a = 1;\nlet b = 3;\nlet c = 4;' });
+  assert.equal(v.removed, 2);
+  assert.equal(v.added, 3);
+  assert.deepEqual(v.rows[0], { kind: 'del', text: 'let a = 1;' });
+});
+
+test('multiedit separates its edits', () => {
+  const v = m.editView({ edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: 'd' }] });
+  assert.deepEqual(v.rows.map(r => r.kind), ['del', 'add', 'sep', 'del', 'add']);
+});
+
+test('no edit arguments, no diff', () => {
+  assert.equal(m.editView({ file_path: 'a' }), null);
+  assert.equal(m.editView(undefined), null);
+});
+
+test('file label and action', () => {
+  assert.deepEqual(m.fileLabel({ file_path: 'src/a/b.rs' }), { dir: 'src/a/', name: 'b.rs', full: 'src/a/b.rs' });
+  assert.equal(m.fileLabel({ path: 'C:\\x\\y.txt' }).name, 'y.txt');
+  assert.equal(m.fileLabel({}).name, 'file');
+  assert.equal(m.codeAction('MultiEdit'), 'edit');
+  assert.equal(m.codeAction('apply_patch'), 'patch');
+});

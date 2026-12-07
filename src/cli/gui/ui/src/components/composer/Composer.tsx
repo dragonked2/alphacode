@@ -824,7 +824,7 @@ ${detail.prompt}` : detail.prompt;
     <div
       ref={rootRef}
       className="ac-composer shrink-0 px-4 pb-4 pt-2.5 relative"
-      style={{ background: 'var(--ac-bg-canvas)', borderTop: '1px solid var(--ac-border)' }}
+      style={{ background: 'var(--ac-bg-canvas)' }}
     >
       {dragActive && createPortal(
         <div className="ac-drop-overlay" data-blocked={dropReason ? 'true' : undefined} aria-hidden="true">
