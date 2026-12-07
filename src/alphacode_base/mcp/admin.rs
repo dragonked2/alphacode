@@ -451,6 +451,15 @@ pub fn set_server_enabled(name: &str, enabled: bool) -> Result<()> {
 /// happens entirely on this side: env values never cross to a UI.
 pub fn copy_project_server(name: &str, project_dir: Option<&Path>) -> Result<()> {
     validate_server_name(name)?;
+    // A name the user already owns must not be re-copied (and a project
+    // definition must never silently overwrite a user-trusted one). This
+    // reads the user file directly rather than the merged view: the merged
+    // view lets a project entry shadow the user's copy, so `is_project_local`
+    // below stays true and a second copy would otherwise look like a first.
+    let (_, user) = load_user_config()?;
+    if user.servers.contains_key(name.trim()) {
+        bail!("'{name}' is already defined in your own config.");
+    }
     let merged = McpConfig::load_for_dir(project_dir);
     let Some(entry) = merged.servers.get(name) else {
         bail!("No connector named '{name}' was found.");

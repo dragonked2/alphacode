@@ -1783,22 +1783,13 @@ impl BugBountyOrchestrator {
             },
         );
 
-        // Plan-time tool-availability binding: tasks whose tool and
-        // entire fallback chain are missing leave the plan now and are
-        // recorded as skips, instead of failing one by one at runtime.
-        // Dependents are released by the same skipped-set mechanism the
-        // profile skips use.
-        let availability_skips = tool_availability_skips(&tasks, doctor_is_present);
-        for step in &availability_skips {
-            tasks.remove(&step.task_id);
-        }
+        // Tool-availability binding is *not* applied here. `initialize` is a
+        // pure function of the target: it must build the same plan (and the
+        // same task set) on every host, independent of which recon tools
+        // happen to be installed. Binding belongs to the run entry points
+        // (see [`Self::bind_tool_availability`]) so the plan itself stays
+        // deterministic and testable.
         drop(tasks);
-        if !availability_skips.is_empty() {
-            self.skipped_plan_steps
-                .write()
-                .await
-                .extend(availability_skips);
-        }
         // The seed: the target's own root URL is in the URL accumulator
         // from the start, so surface hydration has a starting point even
         // before — or entirely without — subdomain discovery. The
@@ -1847,32 +1838,51 @@ impl BugBountyOrchestrator {
             }
             removed = doomed;
         }
-        // The restored plan gets the same tool-availability binding as
-        // a fresh plan: a tool uninstalled since the state was written
-        // must not resurrect doomed tasks on resume.
-        let mut all_skips = skips;
-        {
-            let mut tasks = self.tasks.write().await;
-            let availability_skips = tool_availability_skips(&tasks, doctor_is_present);
-            if !availability_skips.is_empty() {
-                let doomed: Vec<String> = availability_skips
-                    .iter()
-                    .map(|step| step.task_id.clone())
-                    .collect();
-                for id in &doomed {
-                    tasks.remove(id);
-                }
-                let surviving: HashSet<String> = tasks.keys().cloned().collect();
-                for task in tasks.values_mut() {
-                    task.dependencies
-                        .retain(|dep| surviving.contains(dep.as_str()));
-                }
-                removed.extend(doomed);
-                all_skips.extend(availability_skips);
+        // Tool-availability binding is applied by the run entry points, not
+        // here: `repair_plan_for_profile` keeps the same host-independent
+        // contract as `initialize` (profile skips only), so a restored plan
+        // can be tested without depending on the machine's installed tools.
+        *self.skipped_plan_steps.write().await = skips;
+        self.record_url(self.target_profile.root_url.clone()).await;
+        removed.sort();
+        removed
+    }
+
+    /// Remove from the plan every not-yet-completed task whose tool — and
+    /// entire fallback chain — is missing on this host, recording each as a
+    /// skipped step and un-linking its dependents.
+    ///
+    /// This is the plan-time half of tool-availability binding. It is a
+    /// no-op on a host with the tools installed, and on a plan built by
+    /// [`Self::initialize`] it is the *only* step that depends on the host.
+    /// Call it from the run entry points (before executing a fresh plan, and
+    /// when resuming a plan that may predate an uninstall), never from
+    /// `initialize`/`repair_plan_for_profile`, so plan construction stays a
+    /// pure function of the target and the plan stays testable.
+    ///
+    /// Returns the ids of the tasks removed, sorted.
+    pub async fn bind_tool_availability(&self) -> Vec<String> {
+        let mut tasks = self.tasks.write().await;
+        let availability_skips = tool_availability_skips(&tasks, doctor_is_present);
+        let mut removed: Vec<String> = Vec::new();
+        if !availability_skips.is_empty() {
+            for step in &availability_skips {
+                tasks.remove(&step.task_id);
+                removed.push(step.task_id.clone());
+            }
+            let surviving: HashSet<String> = tasks.keys().cloned().collect();
+            for task in tasks.values_mut() {
+                task.dependencies
+                    .retain(|dep| surviving.contains(dep.as_str()));
             }
         }
-        *self.skipped_plan_steps.write().await = all_skips;
-        self.record_url(self.target_profile.root_url.clone()).await;
+        drop(tasks);
+        if !availability_skips.is_empty() {
+            self.skipped_plan_steps
+                .write()
+                .await
+                .extend(availability_skips);
+        }
         removed.sort();
         removed
     }
