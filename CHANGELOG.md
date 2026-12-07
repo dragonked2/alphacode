@@ -6,12 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.1.38]
 
-This release folds five concurrent improvement branches into one cut. It is a
+This release folds seven concurrent improvement branches into one cut. It is a
 reliability and capability release: the agent now detects and aborts stalled
 runs, checks its own citations against the files on disk, refuses to burn budget
 on identical verification loops, classifies browser `evaluate` failures by cause,
-and gains native CAD inspection — plus the depth pass on the bug-bounty ladders
-and a GUI-wide visual pass.
+and gains native CAD inspection — plus the depth pass on the bug-bounty ladders,
+httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Added
 
@@ -88,6 +88,27 @@ and a GUI-wide visual pass.
 - **`httpflow set_auth`.** A bearer or API credential can be stored per session
   and origin (read byte-exact from `auth_token_file`, never echoed) and attached
   to later same-origin requests.
+- **Browser → `httpflow` session import.** A new `import_cookies` action seeds a
+  named session from cookies captured outside the tool — `import_cookies`
+  name/value pairs and/or a raw `cookie_header` — bound to the origin of `url`
+  with the same (owner, session, origin) scoping the tool's own `Set-Cookie`
+  captures get, and never echoed back. A browser `get_cookies` call records the
+  requested `cookie_domain` filter on the result so the local filter always
+  applies even when the bridge does not echo that metadata.
+- **XSSI-normalised responses.** An httpflow body framed with the Google-style
+  XSSI prefix (`)]}'` plus a line break, comma variant included) is displayed
+  with the prefix stripped and a note giving the prefix length, so a framed JSON
+  response parses without hand-editing inside browser eval. Non-XSSI bodies are
+  byte-unchanged, and similar-leading bytes without a following line break are
+  not treated as framed.
+- **httpflow-first differential testing.** The `bugbounty` skill now requires
+  differential-authorization comparisons to run through established httpflow
+  sessions (one named session per actor) rather than browser-eval `fetch()`, with
+  the browser named as the fallback and its structural failure modes stated; a
+  differential class counts as `tried` only when the comparison ran through
+  sessions. `findings-lifecycle` gains the six-field PROBE record for every
+  negative or refuted result; `hunt-idor`, `hunt-auth-bypass`, and `recon` carry
+  the matching session-establishment steps.
 
 ### Changed
 
@@ -139,12 +160,23 @@ and a GUI-wide visual pass.
   `match`es were collapsed to let-chains, and the clippy gates the individual
   branches failed on CI (dead `record_path`, redundant closure, collapsible
   `if`s, a nested `match` with `expect()`) are fixed in their own branches.
-  The `bash` command description was compressed back under the 100-token
-  per-parameter cap without losing the POSIX/forward-slash/prefix guidance.
+  The `bash` command and `httpflow` `action` descriptions were compressed back
+  under the 100-token per-parameter cap without losing the POSIX/forward-slash/
+  prefix guidance or any action name.
+- **String-typed tool arguments no longer kill a call.** A provider that emits a
+  boolean or numeric argument as a JSON string (`"True"` for `true`, `"100"` for
+  `100`) used to fail deserialisation outright, because `serde_json` is strict
+  and the lenient coercion helpers were only applied to some fields. The helpers
+  now cover every exposed boolean/numeric tool field across 55 tool-input files.
+  An optional field that is absent, null, or an empty string still deserialises
+  to `None` (three fields that gained a custom deserialiser without
+  `#[serde(default)]` — `bash.auto_background`, `HashcatInput.mode`,
+  `investigation.max_cost`/`max_risk` — are fixed), and a genuinely invalid
+  value (`"banana"`) is still rejected rather than silently becoming `false`.
 
 ### Integration notes
 
-- **Five branches merged, no work dropped.** PRs #126–#130 were merged into the
+- **Seven branches merged, no work dropped.** PRs #126–#130 were merged into the
   release branch with conflicts resolved by keeping every side's behavior:
   `budget_enforcer.rs` and `streamed_tool_results.rs` keep both the #125
   repetition cache / done latch and the #126 verification-budget success note
@@ -153,6 +185,8 @@ and a GUI-wide visual pass.
   the 4/37-class coverage checklist are strict supersets; and the Settings
   rewrite (a wholesale replacement) wins over the two-line light-theme fix in
   the old file because it moves both call sites onto the token classes anyway.
+  PRs #139 (tool-input coercion) and #141 (httpflow-first hunting) were then
+  folded in cleanly on top; no file in the tree was reverted or dropped.
 - **Non-ASCII arrow preserved.** The verification checkpoint text and its tests
   retain the `47 → 14` arrow; `cargo fmt`, `cargo check --workspace --tests`, and
   the GUI suite (101 pass / 0 fail / 2 skipped) are the gates run on this cut.
