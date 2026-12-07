@@ -235,7 +235,7 @@ impl Tool for AlphaGrepTool {
                 },
                 "type": {
                     "type": "string",
-                    "description": "Optional file type filter, such as rs, py, js, ts, or md."
+                    "description": "Optional file type filter: a language/extension such as rs, py, js, ts, or md. This is not the mode — use `mode` for grep/find/outline/trace."
                 },
                 "max_files": {
                     "type": "integer",
@@ -259,6 +259,22 @@ impl Tool for AlphaGrepTool {
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
         let mut params: AlphaGrepInput = serde_json::from_value(input)?;
+        // A model sometimes passes a mode name (`find`, `trace`) as the `type`
+        // file-type filter — the two fields read alike and the schema is the
+        // only guidance. `find`/`trace` are not languages, so the underlying
+        // type filter rejects them with a bare "unknown file type". Recognise
+        // the intent: adopt the mode and drop the bogus filter, instead of
+        // failing a call whose meaning is unambiguous.
+        let (redirected_mode, kept_type) =
+            redirect_mode_from_file_type(&params.mode, params.file_type.as_deref());
+        if let Some(mode) = redirected_mode {
+            logging::warn(&format!(
+                "alphagrep: interpreting file type {:?} as mode={mode}",
+                params.file_type.as_deref().unwrap_or_default()
+            ));
+            params.mode = mode;
+        }
+        params.file_type = kept_type;
         if let Some(raw_type) = params.file_type.take() {
             let normalized = normalize_file_type_value(&raw_type);
             if normalized.as_deref() != Some(raw_type.trim()) {
@@ -282,6 +298,27 @@ impl Tool for AlphaGrepTool {
             .await
             .map_err(|err| anyhow::anyhow!("alphagrep task failed to join: {err}"))?
     }
+}
+
+/// When `type` holds a mode name rather than a language — `find`, `outline`,
+/// `trace`, or `smart` — treat it as the mode the caller meant and drop the
+/// bogus file-type filter. Only applies when the mode was not set explicitly
+/// (i.e. left at its `grep` default), so an explicit `mode` is never
+/// overridden. Returns `(mode_override, kept_file_type)`.
+fn redirect_mode_from_file_type(
+    mode: &str,
+    file_type: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Some(raw_type) = file_type else {
+        return (None, None);
+    };
+    let lowered = raw_type.trim().to_ascii_lowercase();
+    if mode == default_alphagrep_mode()
+        && matches!(lowered.as_str(), "find" | "outline" | "trace" | "smart")
+    {
+        return (Some(lowered), None);
+    }
+    (None, Some(raw_type.to_string()))
 }
 
 /// Repair only punctuation that can be left behind when a model truncates or
@@ -549,7 +586,39 @@ fn is_match_all_glob(glob: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AlphaGrepTool, Tool, normalize_file_type_value};
+    use super::{AlphaGrepTool, Tool, normalize_file_type_value, redirect_mode_from_file_type};
+
+    #[test]
+    fn a_mode_name_passed_as_the_type_filter_is_redirected_to_the_mode() {
+        // `type:"find"` is a mode-name confusion, not a language.
+        let redirected = redirect_mode_from_file_type("grep", Some("find"));
+        assert_eq!(redirected, (Some("find".to_string()), None));
+        // Case/whitespace variants and the other mode names are recognised too.
+        assert_eq!(
+            redirect_mode_from_file_type("grep", Some("  Trace ")),
+            (Some("trace".to_string()), None)
+        );
+        // A real language filter is untouched.
+        assert_eq!(
+            redirect_mode_from_file_type("grep", Some("rust")),
+            (None, Some("rust".to_string()))
+        );
+        // An explicit non-default mode wins; a stray `type` is left for the
+        // normalizer rather than silently reinterpreting the request.
+        assert_eq!(
+            redirect_mode_from_file_type("find", Some("find")),
+            (None, Some("find".to_string()))
+        );
+    }
+
+    #[test]
+    fn type_field_description_points_at_mode() {
+        let schema = AlphaGrepTool::new().parameters_schema();
+        let description = schema["properties"]["type"]["description"]
+            .as_str()
+            .expect("type description");
+        assert!(description.contains("not the mode"), "{description}");
+    }
 
     #[test]
     fn outline_schema_distinguishes_target_file_from_search_root() {

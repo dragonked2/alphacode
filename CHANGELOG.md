@@ -180,6 +180,29 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   refusal. It now summarizes as `held for justification · re-issue the same
   command with one`, matching the sibling denial's `blocked: protected path`
   wording.
+- **Image generation uses the active provider, not only OpenAI.** `image_generation`
+  was hardwired to OpenAI's images API and failed with "needs an OpenAI image API
+  key" even when the selected model could produce images. It now resolves a
+  backend at call time: the active OpenAI-compatible profile (the free tier,
+  NVIDIA NIM, DeepSeek, a custom endpoint, …) is used first — its own API base,
+  key, and model — via a `modalities: ["image","text"]` chat request, and only
+  when no compatible route exists does it fall back to `OPENAI_API_KEY`. The
+  response parser accepts either wire shape (an `images/generations`
+  `b64_json` payload, or an image data-URI anywhere in a chat response), and a
+  backend that returns no image still produces no placeholder file.
+- **A held blocking `bg wait` no longer races its completion.** `update_delivery`
+  persisted the new `wake` flag to the status file before it told the running
+  task, so a blocking wait that disarmed the wake could observe the disarmed
+  file and release the task while the task's finalize still read the stale
+  `wake=true` — republishing the wake and double-reporting the completion on
+  loaded runners. The live task is now updated first, and a regression test
+  pins the ordering.
+- **`alphagrep` no longer rejects a mode name passed as `type`.** A model that
+  sent `{"type":"find"}` (or `trace`) as the file-type filter got a bare
+  "unknown file type" failure. The intent is now recognised: the call adopts the
+  mode and drops the bogus filter, the `type` parameter description says plainly
+  that it is the language filter and not the mode, and a real language (say
+  `rust`) is left untouched.
 
 ### Integration notes
 

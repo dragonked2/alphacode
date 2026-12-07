@@ -1051,7 +1051,6 @@ struct ModelListRouteReport {
 struct RunCommandReport {
     session_id: String,
     provider: String,
-    model: String,
     text: String,
     usage: crate::agent::TokenUsage,
     /// Where the durable run record lives, when supervision was able to

@@ -57,7 +57,6 @@ pub async fn run_single_message_command(
             let report = RunCommandReport {
                 session_id: agent.session_id().to_string(),
                 provider: provider.name().to_string(),
-                model: provider.model(),
                 text,
                 usage: agent.last_usage().clone(),
                 run_record: supervisor
@@ -610,7 +609,6 @@ pub(super) async fn run_single_message_command_ndjson(
             "type": "start",
             "session_id": session_id,
             "provider": provider.name(),
-            "model": provider.model(),
         }),
     )?;
 
@@ -800,7 +798,6 @@ pub(super) async fn run_single_message_command_ndjson(
                     "type": "done",
                     "session_id": session_id,
                     "provider": provider.name(),
-                    "model": provider.model(),
                     "text": state.text,
                     "usage": state.usage,
                     "upstream_provider": state.upstream_provider,
@@ -818,7 +815,6 @@ pub(super) async fn run_single_message_command_ndjson(
                     "type": "error",
                     "session_id": session_id,
                     "provider": provider.name(),
-                    "model": provider.model(),
                     "message": format!("{err:#}"),
                 }),
             )?;
