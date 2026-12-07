@@ -42,19 +42,71 @@ export function utf8ByteLength(text: string): number {
   return encoder.encode(text).length;
 }
 
+/** CAD formats the `cad_inspect` tool parses. The composer accepts these
+ *  by extension (their MIME types are unreliable — a `.dxf` may report as
+ *  text, an `.stl` as nothing at all), so classification is name-based,
+ *  never type-based. */
+export const CAD_EXTENSIONS = ['dxf', 'ifc', 'stl', 'obj', 'svg'];
+
+/** `accept` attribute entries for the CAD group of the file picker. */
+export const CAD_FILE_TYPES = CAD_EXTENSIONS.map(ext => `.${ext}`).join(',');
+
+/** CAD upload ceiling — the same 64 MiB cap `cad_inspect` enforces, so a
+ *  file the composer accepts is always a file the tool will read. */
+export const CAD_BYTE_LIMIT = 64 * 1024 * 1024;
+
+/** Raw bytes per upload chunk. Base64 inflates this to ~5.3 MiB on the
+ *  wire, comfortably under the bridge WebSocket's frame/message limits;
+ *  the daemon enforces the same chunk size for non-final chunks, so this
+ *  value is part of the protocol and must match `UPLOAD_CHUNK_BYTES` in
+ *  the daemon's upload handler. */
+export const CAD_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+
+export function isCadFileName(name: string): boolean {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0) return false;
+  return CAD_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase());
+}
+
+/** Number of upload chunks for a CAD file of `size` bytes (0 when empty;
+ *  empty CAD files are rejected before upload). */
+export function cadChunkCount(size: number): number {
+  if (size <= 0) return 0;
+  return Math.ceil(size / CAD_UPLOAD_CHUNK_BYTES);
+}
+
+/** The prompt reference a saved CAD attachment contributes. The file's
+ *  bytes never enter the prompt — the agent is pointed at the path and
+ *  reads the model with `cad_inspect`. `buildPrompt` emits this string
+ *  verbatim and `composedPromptBytes` measures it, so the two can never
+ *  drift apart. */
+export function cadAttachmentReference(name: string, path: string, bytes: number): string {
+  return (
+    `CAD attachment ${JSON.stringify(name)}\n` +
+    `Saved at: ${path}\n` +
+    `Size: ${bytes} bytes. The file was saved to disk, not inlined in this prompt. ` +
+    `Inspect it with the cad_inspect tool at that path.`
+  );
+}
+
 export interface PromptPart {
   name: string;
-  /** Exact UTF-8 byte length of a text part's payload; unused for images. */
+  /** Exact UTF-8 byte length of a text part's payload; unused for images.
+   *  For CAD parts this is the file's byte size, used only inside the
+   *  reference text — the prompt itself carries just the reference. */
   bytes: number;
-  kind: 'text' | 'image' | 'restored-image';
+  kind: 'text' | 'image' | 'restored-image' | 'cad';
+  /** Saved-on-disk path for 'cad' parts. */
+  path?: string;
 }
 
 /** Byte length of the composed prompt, computed from its parts so a huge
  *  text attachment never has to be joined and re-encoded on every
  *  keystroke just to measure it. Mirrors the send-time assembly:
- *  `Attachment "<name>"\n<text>` per text attachment and
+ *  `Attachment "<name>"\n<text>` per text attachment,
  *  `Image attachment "<name>"` per image (restored images contribute
- *  nothing), joined with blank lines behind the trimmed draft. */
+ *  nothing), and the fixed reference string per CAD attachment, joined
+ *  with blank lines behind the trimmed draft. */
 export function composedPromptBytes(draft: string, parts: PromptPart[]): number {
   const segments: number[] = [];
   const trimmed = draft.trim();
@@ -64,6 +116,8 @@ export function composedPromptBytes(draft: string, parts: PromptPart[]): number 
       segments.push(utf8ByteLength(`Attachment ${JSON.stringify(part.name)}\n`) + part.bytes);
     } else if (part.kind === 'image') {
       segments.push(utf8ByteLength(`Image attachment ${JSON.stringify(part.name)}`));
+    } else if (part.kind === 'cad') {
+      segments.push(utf8ByteLength(cadAttachmentReference(part.name, part.path ?? '', part.bytes)));
     }
   }
   if (!segments.length) return 0;
