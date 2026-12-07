@@ -1,6 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
-  User,
   Copy,
   Check,
   Search,
@@ -1211,78 +1210,56 @@ const MessageBubble = React.memo(function MessageBubble({
       id={`msg-${message.id}`}
       onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
       className={cn(
-        'ac-message-slot group/msg flex gap-3 rounded-xl p-1 select-text',
+        'ac-message-slot group/msg flex gap-3 rounded-xl px-1 py-2 select-text',
         entering && 'ac-message-slot--enter',
         isUser ? 'flex-row-reverse' : 'flex-row',
-        isActiveMatch && 'ring-2 ring-[var(--ac-gold)] bg-[rgba(245,196,81,0.08)] shadow-lg'
+        isActiveMatch && 'ring-2 ring-[var(--ac-gold)] bg-[var(--ac-gold-soft)]'
       )}
     >
-      {/* Avatar */}
-      <div
-        className="shrink-0 w-7 h-7 rounded-full flex items-center justify-center mt-0.5"
-        style={
-          isErrorBanner
-            ? { background: 'var(--ac-danger-bg)', border: '1px solid var(--ac-danger-border)' }
-            : isUser
-              ? { background: 'var(--ac-gold-soft)', border: '1px solid var(--ac-border-glow)' }
+      {/* Avatar: only the assistant has one; your own messages are identified by their alignment. */}
+      {!isUser && (
+        <div
+          className="shrink-0 w-7 h-7 rounded-full flex items-center justify-center mt-0.5"
+          style={
+            isErrorBanner
+              ? { background: 'var(--ac-danger-bg)', border: '1px solid var(--ac-danger-border)' }
               : { background: 'var(--ac-bg-elevated)', border: '1px solid var(--ac-border)' }
-        }
-      >
-        {isErrorBanner ? (
-          <AlertTriangle size={14} style={{ color: 'var(--ac-danger)' }} />
-        ) : isUser ? (
-          <User size={14} style={{ color: 'var(--ac-gold)' }} />
-        ) : (
-          <BrandMark size={22} />
-        )}
-      </div>
+          }
+        >
+          {isErrorBanner ? <AlertTriangle size={14} style={{ color: 'var(--ac-danger)' }} /> : <BrandMark size={22} />}
+        </div>
+      )}
 
       {/* Content */}
-      <div className={cn('flex min-w-0 max-w-[92%] sm:max-w-[82%] flex-col gap-1.5', isUser ? 'items-end' : 'items-start')}>
-        {/* Header */}
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold" style={{ color: isErrorBanner ? 'var(--ac-danger)' : 'var(--ac-text-muted)' }}>
-            {isUser ? t('you') : t('assistant')}
-          </span>
-          <span className="text-xs" style={{ color: 'var(--ac-text-dim)' }}>
-            {formatTime(message.timestamp)}
-          </span>
-          {cleanContent.trim().length > 0 && !message.isStreaming && !isErrorBanner && (
-            <button
-              type="button"
-              onClick={async () => {
-                if (await copyTextToClipboard(cleanContent)) {
-                  setCopiedMsg(true);
-                  window.setTimeout(() => setCopiedMsg(false), 1600);
-                }
-              }}
-              className="opacity-0 group-hover/msg:opacity-100 focus:opacity-100 flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] hover:text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] transition cursor-pointer"
-              style={{ color: 'var(--ac-text-dim)' }}
-              title={isAr ? 'نسخ الرد' : 'Copy message'}
-            >
-              {copiedMsg ? <Check size={11} style={{ color: 'var(--ac-success)' }} /> : <Copy size={11} />}
-              <span>{copiedMsg ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
-            </button>
-          )}
-          {message.isStreaming && (
-            <span className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-gold)' }}>
-              <Sparkles size={11} className="animate-spin" />
-              {t('thinking')}
-            </span>
-          )}
-          {isUser && message.delivery === 'queued' && (
-            <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-gold)' }}>
-              <Clock size={11} />
-              {isAr ? 'في الانتظار' : 'Queued'}
-            </span>
-          )}
-          {isUser && message.delivery === 'discarded' && (
-            <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-text-dim)' }}>
-              <XCircle size={11} />
-              {isAr ? 'لم تُرسَل' : 'Not sent'}
-            </span>
-          )}
-        </div>
+      <div className={cn('flex min-w-0 flex-col gap-1.5', isUser ? 'max-w-[92%] sm:max-w-[80%] items-end' : 'max-w-full flex-1 items-start')}>
+        {/* Header: the assistant is named; state badges show for either side. */}
+        {(!isUser || message.isStreaming || message.delivery === 'queued' || message.delivery === 'discarded') && (
+          <div className="flex min-h-5 items-center gap-2">
+            {!isUser && (
+              <span className="text-xs font-semibold" style={{ color: isErrorBanner ? 'var(--ac-danger)' : 'var(--ac-text-muted)' }}>
+                {t('assistant')}
+              </span>
+            )}
+            {message.isStreaming && (
+              <span className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-gold)' }}>
+                <Sparkles size={11} className="animate-spin" />
+                {t('thinking')}
+              </span>
+            )}
+            {isUser && message.delivery === 'queued' && (
+              <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-gold)' }}>
+                <Clock size={11} />
+                {isAr ? 'في الانتظار' : 'Queued'}
+              </span>
+            )}
+            {isUser && message.delivery === 'discarded' && (
+              <span role="status" className="text-xs flex items-center gap-1 font-medium" style={{ color: 'var(--ac-text-dim)' }}>
+                <XCircle size={11} />
+                {isAr ? 'لم تُرسَل' : 'Not sent'}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Collapsible Thinking Process Card from structured live_thinking or <thinking> tags */}
         {structuredThinking && (
@@ -1299,15 +1276,16 @@ const MessageBubble = React.memo(function MessageBubble({
         ) : (
           (cleanContent.trim().length > 0 || message.isStreaming) && (
             <div
-              className="max-w-full rounded-2xl px-4 py-3 text-sm leading-relaxed [overflow-wrap:anywhere] select-text cursor-text"
+              className={cn(
+                'max-w-full text-sm leading-relaxed [overflow-wrap:anywhere] select-text cursor-text',
+                isUser ? 'rounded-2xl rounded-ee-md px-4 py-2.5' : 'min-w-0 w-full py-0.5',
+              )}
               style={
                 isUser
                   ? {
                       background: 'var(--ac-bg-user-msg)',
-                      border: '1px solid rgba(245, 196, 81, 0.24)',
-                      boxShadow: 'var(--ac-surface-sheen)',
+                      border: '1px solid var(--ac-border)',
                       color: 'var(--ac-text)',
-                      borderTopRightRadius: '4px',
                       // A steer that has not reached the model yet reads
                       // as provisional (dashed, softened); one that never
                       // will is muted further. Both keep the user-bubble
@@ -1318,13 +1296,7 @@ const MessageBubble = React.memo(function MessageBubble({
                           ? { borderStyle: 'dashed' as const, opacity: 0.55 }
                           : {}),
                     }
-                  : {
-                      background: 'var(--ac-bg-surface)',
-                      border: '1px solid var(--ac-border)',
-                      boxShadow: 'var(--ac-surface-sheen)',
-                      color: 'var(--ac-text)',
-                      borderTopLeftRadius: '4px',
-                    }
+                  : { color: 'var(--ac-text)' }
               }
             >
               {cleanContent.trim().length > 0 ? (
@@ -1377,9 +1349,34 @@ const MessageBubble = React.memo(function MessageBubble({
             defaultExpanded={Boolean(message.isStreaming) || message.toolCalls.some(tc => tc.status === 'running' || tc.status === 'error')}
           />
         )}
-        {message.completed && (
-          <div className="mt-2 text-xs text-[var(--ac-text-muted)]" role="status">
-            {isAr ? 'اكتمل الرد' : 'Response complete'}
+        {message.completed && <span className="sr-only" role="status">{isAr ? 'اكتمل الرد' : 'Response complete'}</span>}
+
+        {/* Quiet actions: time and copy appear on hover or keyboard focus, never as permanent clutter. */}
+        {!message.isStreaming && !isErrorBanner && (
+          <div
+            className={cn(
+              'flex items-center gap-1 text-[11px] opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100',
+              isUser && 'flex-row-reverse',
+            )}
+            style={{ color: 'var(--ac-text-dim)' }}
+          >
+            <span className="px-1 tabular-nums">{formatTime(message.timestamp)}</span>
+            {cleanContent.trim().length > 0 && (
+              <button
+                type="button"
+                onClick={async () => {
+                  if (await copyTextToClipboard(cleanContent)) {
+                    setCopiedMsg(true);
+                    window.setTimeout(() => setCopiedMsg(false), 1600);
+                  }
+                }}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition cursor-pointer"
+                title={isAr ? 'نسخ الرد' : 'Copy message'}
+              >
+                {copiedMsg ? <Check size={11} style={{ color: 'var(--ac-success)' }} /> : <Copy size={11} />}
+                <span>{copiedMsg ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ' : 'Copy')}</span>
+              </button>
+            )}
           </div>
         )}
       </div>
