@@ -8,7 +8,6 @@
 //! without a separately configured OpenAI key.
 use super::{Tool, ToolContext, ToolExecutionClass, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, SidePanelUpdated};
-use crate::provider::Provider;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
