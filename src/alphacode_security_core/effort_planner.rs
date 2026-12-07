@@ -174,6 +174,20 @@ pub struct EvidencedHypothesis {
     /// Whether a proven-negative on this class has already been recorded for the
     /// same surface. Prevents re-testing ruled-out ground.
     pub previously_ruled_out: bool,
+    /// Wall-clock time box in seconds, when the caller set one (I-17
+    /// residual). Attempt budgets alone cannot bound a hypothesis whose
+    /// probes are slow: eight tool calls can be eight minutes. A
+    /// hypothesis that exceeds its box is parked as *inconclusive* —
+    /// never as a negative — because the box expiring says something
+    /// about the clock, not about the surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<u64>,
+    /// RFC 3339 timestamp of the first probe against this hypothesis,
+    /// set by [`EvidencedHypothesis::note_started`]. The box runs from
+    /// here, not from construction: a hypothesis can sit queued for
+    /// most of a run without spending any of its box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
 }
 
 impl EvidencedHypothesis {
@@ -197,6 +211,8 @@ impl EvidencedHypothesis {
             blocker: None,
             reopen_condition: None,
             previously_ruled_out: false,
+            max_seconds: None,
+            started_at: None,
         }
     }
 
@@ -218,6 +234,57 @@ impl EvidencedHypothesis {
     pub fn blocked_by(mut self, reason: impl Into<String>) -> Self {
         self.blocker = Some(reason.into());
         self
+    }
+
+    /// Give this hypothesis a wall-clock time box (see `max_seconds`).
+    /// The brief's starting calibration is ~180s or ~8 tool calls,
+    /// whichever the caller reaches first; the attempt budget remains
+    /// the call-count half of that pair.
+    pub fn with_time_budget(mut self, seconds: u64) -> Self {
+        self.max_seconds = Some(seconds);
+        self
+    }
+
+    /// Start the time box at the first actual probe. Idempotent: a
+    /// resumed or re-queued hypothesis keeps its original start, so
+    /// the box measures total probing time, not queue position.
+    pub fn note_started(&mut self, now: chrono::DateTime<chrono::Utc>) {
+        if self.started_at.is_none() {
+            self.started_at = Some(now.to_rfc3339());
+        }
+    }
+
+    /// Whether the time box has run out at `now`. False whenever the
+    /// box was never set or never started, and false on an unparseable
+    /// start timestamp — bookkeeping must fail open, because parking a
+    /// live hypothesis on a formatting error would silently shrink
+    /// coverage.
+    pub fn time_budget_exhausted(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        let (Some(max_seconds), Some(started_at)) = (self.max_seconds, self.started_at.as_deref())
+        else {
+            return false;
+        };
+        let Ok(started) = chrono::DateTime::parse_from_rfc3339(started_at) else {
+            return false;
+        };
+        let elapsed = now.signed_duration_since(started.with_timezone(&chrono::Utc));
+        elapsed.num_seconds() >= 0 && (elapsed.num_seconds() as u64) >= max_seconds
+    }
+
+    /// The park reason when the time box is exhausted at `now`, worded
+    /// as what it is: inconclusive. A hypothesis parked this way may
+    /// be returned to only if budget remains (the caller extends the
+    /// box or raises the run budget); the report carries this reason
+    /// so the gap is visible rather than absorbed into "no issue".
+    pub fn time_box_reason(&self, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+        if !self.time_budget_exhausted(now) {
+            return None;
+        }
+        Some(format!(
+            "time box exhausted ({}s box spent without a discriminating result; \
+             inconclusive, not a negative — reopens only if budget remains)",
+            self.max_seconds.unwrap_or(0)
+        ))
     }
 
     /// A hypothesis with no discriminating observation cannot be tested, and
@@ -264,6 +331,9 @@ impl EvidencedHypothesis {
     /// probe from producing an unbounded score that starves everything else.
     pub fn priority(&self) -> f64 {
         if !self.is_admissible() {
+            return 0.0;
+        }
+        if self.time_budget_exhausted(chrono::Utc::now()) {
             return 0.0;
         }
         let numerator = self.impact.base()
@@ -476,11 +546,15 @@ pub fn plan_with_budget(
 pub fn plan(hypotheses: impl IntoIterator<Item = EvidencedHypothesis>) -> EffortPlan {
     let mut plan = EffortPlan::default();
     for h in hypotheses {
-        if let Some(reason) = h.not_actionable_reason() {
+        let inactive_reason = h
+            .not_actionable_reason()
+            .map(str::to_string)
+            .or_else(|| h.time_box_reason(chrono::Utc::now()));
+        if let Some(reason) = inactive_reason {
             plan.inactive.push(InactiveEffort {
                 id: h.id.clone(),
                 statement: h.statement.clone(),
-                reason: reason.to_string(),
+                reason,
                 reopen_condition: h.reopen_condition.clone(),
             });
             continue;
@@ -527,6 +601,50 @@ mod tests {
             depth,
             OracleStrength::Direct,
         )
+    }
+
+    #[test]
+    fn time_box_parks_as_inconclusive_not_negative() {
+        let start = chrono::Utc::now() - chrono::Duration::seconds(600);
+        let mut hypothesis = h(
+            "slow-oracle",
+            ImpactTier::Serious,
+            StateDepth::Authenticated,
+        )
+        .with_time_budget(180);
+        hypothesis.note_started(start);
+        // Ten minutes into a three-minute box: exhausted.
+        assert!(hypothesis.time_budget_exhausted(chrono::Utc::now()));
+        let reason = hypothesis
+            .time_box_reason(chrono::Utc::now())
+            .expect("exhausted box must give a park reason");
+        assert!(
+            reason.contains("inconclusive"),
+            "reason must not read as a negative: {reason}"
+        );
+        // And the planner parks it as inactive instead of ordering it.
+        let plan = plan([hypothesis]);
+        assert!(plan.ordered.is_empty());
+        assert_eq!(plan.inactive.len(), 1);
+        assert!(plan.inactive[0].reason.contains("time box exhausted"));
+    }
+
+    #[test]
+    fn time_box_only_runs_from_the_first_probe() {
+        let mut hypothesis =
+            h("queued", ImpactTier::Serious, StateDepth::Authenticated).with_time_budget(180);
+        // Never started: no box is spent, however old the hypothesis is.
+        assert!(!hypothesis.time_budget_exhausted(chrono::Utc::now()));
+        assert!(hypothesis.time_box_reason(chrono::Utc::now()).is_none());
+        hypothesis.note_started(chrono::Utc::now());
+        assert!(!hypothesis.time_budget_exhausted(chrono::Utc::now()));
+        // note_started is idempotent — a re-queue must not reset the box.
+        let started = hypothesis.started_at.clone();
+        hypothesis.note_started(chrono::Utc::now() + chrono::Duration::seconds(3600));
+        assert_eq!(hypothesis.started_at, started);
+        // No budget at all: never exhausted.
+        let unboxed = h("unboxed", ImpactTier::Serious, StateDepth::Authenticated);
+        assert!(!unboxed.time_budget_exhausted(chrono::Utc::now()));
     }
 
     #[test]

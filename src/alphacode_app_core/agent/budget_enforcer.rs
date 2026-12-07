@@ -24,12 +24,47 @@ pub struct BudgetEnforcer {
     goal_achieved_at_call: Option<u32>,
     /// Bounded fingerprints only: never retain tool inputs or error payloads.
     recent_failures: VecDeque<(u64, u64, u32)>,
+    /// Results of read-only calls already completed this turn, keyed by the
+    /// same call fingerprint as `recent_failures`. A substantially identical
+    /// repeat of a read-only call is re-execution of a question that already
+    /// has an answer on record; the turn loop serves the recorded result
+    /// instead of paying for the call again. Bounded and cleared per turn.
+    completed_calls: VecDeque<(u64, CompletedCall)>,
+    /// Whether a todo-list baseline has been observed this turn. The done
+    /// latch may only engage on a *transition* observed during the turn: a
+    /// list that was already fully completed when the turn began is stale
+    /// state from an earlier turn, not this turn's finish line.
+    todo_baseline_seen: bool,
+    /// Whether the turn began with open (or no) tracked work. Only then can
+    /// a later fully-completed list be this turn's finish line.
+    todo_baseline_was_open: bool,
+    /// Latched once the turn's tracked work transitions to fully completed.
+    /// While latched (and no mission contract governs the turn), new action
+    /// calls are refused: the only remaining move is the final report.
+    done_latched: bool,
     /// Same discipline for successes: (call fingerprint, output
     /// fingerprint, count). Powers the verification-budget advisory —
     /// the mirror of `recent_failures` for calls that keep *succeeding*
     /// identically, which is how verification loops burn budget.
     recent_successes: VecDeque<(u64, u64, u32)>,
 }
+
+/// One read-only call's recorded result, retained for the rest of the turn.
+#[derive(Debug, Clone)]
+pub(crate) struct CompletedCall {
+    /// The result content exactly as it entered the conversation history
+    /// (already bounded by the history cap), so re-serving it is identical
+    /// to what re-execution would have produced this turn.
+    content: String,
+    /// `total_calls` value when the call completed.
+    completed_at_call: u32,
+}
+
+/// How many completed read-only calls a turn retains for repetition checks.
+/// A turn that repeats a call usually does so within a handful of steps;
+/// 48 distinct calls is far past any plausible working set, and the bound
+/// keeps a pathological turn from growing the map without limit.
+const COMPLETED_CALL_CACHE_CAP: usize = 48;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -50,6 +85,10 @@ impl BudgetEnforcer {
             total_calls: 0,
             goal_achieved_at_call: None,
             recent_failures: VecDeque::new(),
+            completed_calls: VecDeque::new(),
+            todo_baseline_seen: false,
+            todo_baseline_was_open: false,
+            done_latched: false,
             recent_successes: VecDeque::new(),
         }
     }
@@ -184,6 +223,100 @@ impl BudgetEnforcer {
         self.recent_failures.retain(|(key, _, _)| *key != call);
     }
 
+    /// Record a read-only call's result for the rest of the turn.
+    ///
+    /// Only the turn loop's read-only executions are recorded (the caller
+    /// checks the execution class): re-serving a mutating or external-effect
+    /// call's result would pretend a side effect happened twice, or once
+    /// more than it did. A repeat recording of the same fingerprint replaces
+    /// the older entry — the newest observation of the same question wins.
+    pub fn record_completed_call(
+        &mut self,
+        tool_name: &str,
+        input: &serde_json::Value,
+        content: String,
+    ) {
+        let call = Self::call_fingerprint(tool_name, input);
+        self.completed_calls.retain(|(key, _)| *key != call);
+        self.completed_calls.push_back((
+            call,
+            CompletedCall {
+                content,
+                completed_at_call: self.total_calls,
+            },
+        ));
+        if self.completed_calls.len() > COMPLETED_CALL_CACHE_CAP {
+            self.completed_calls.pop_front();
+        }
+    }
+
+    /// The recorded result for a substantially identical call, if one
+    /// completed earlier this turn: the content as it entered history and
+    /// the call number it completed at.
+    pub fn completed_call_content(
+        &self,
+        tool_name: &str,
+        input: &serde_json::Value,
+    ) -> Option<(&str, u32)> {
+        let call = Self::call_fingerprint(tool_name, input);
+        self.completed_calls
+            .iter()
+            .find(|(key, _)| *key == call)
+            .map(|(_, record)| (record.content.as_str(), record.completed_at_call))
+    }
+
+    /// Record the todo-list state as it stood when the turn began.
+    ///
+    /// A list that is already fully completed at this point is a previous
+    /// turn's leftovers: it establishes the baseline and can never, by
+    /// itself, engage the latch — the user's new request must not be
+    /// blocked by work that was finished before they sent it.
+    pub fn note_todo_baseline(&mut self, has_todos: bool, all_completed: bool) {
+        self.todo_baseline_seen = true;
+        if !(has_todos && all_completed) {
+            // The turn started with open (or no) tracked work: any later
+            // fully-completed observation is this turn's own finish line.
+            self.todo_baseline_was_open = true;
+        }
+    }
+
+    /// Feed a todo-list state observed after one of this turn's own todo
+    /// writes into the done latch.
+    ///
+    /// The latch engages when the list is non-empty and fully completed
+    /// and the turn began with open tracked work (or the baseline was
+    /// never recorded, in which case a todo write this turn is itself the
+    /// evidence the list is this turn's). It then stays engaged until
+    /// `begin_turn`. Returns `true` only on the call where the latch
+    /// newly engages.
+    pub fn observe_todo_completion(&mut self, has_todos: bool, all_completed: bool) -> bool {
+        if !self.todo_baseline_seen {
+            // No turn-start baseline was recorded. This observation follows
+            // one of this turn's own todo writes, so the list is this
+            // turn's live state, not a leftover: treat the baseline as open.
+            self.todo_baseline_seen = true;
+            self.todo_baseline_was_open = true;
+        }
+        if has_todos && !all_completed {
+            // The list currently holds open work observed after one of
+            // this turn's own writes: whatever the turn started with,
+            // it now has its own finish line. (Without this, a stale
+            // fully-completed list from an earlier turn would disarm
+            // the latch for work this turn genuinely created.)
+            self.todo_baseline_was_open = true;
+        }
+        if has_todos && all_completed && self.todo_baseline_was_open && !self.done_latched {
+            self.done_latched = true;
+            return true;
+        }
+        false
+    }
+
+    /// Whether the done latch has engaged this turn.
+    pub fn done_latched(&self) -> bool {
+        self.done_latched
+    }
+
     /// Verification-budget advisory: when the exact same call succeeds
     /// with the exact same output for the second time in a turn, the
     /// result is already verified — re-running it buys nothing. Returns a
@@ -257,6 +390,10 @@ impl BudgetEnforcer {
         self.checkpoint_reported = false;
         self.phase_start = Instant::now();
         self.recent_failures.clear();
+        self.completed_calls.clear();
+        self.todo_baseline_seen = false;
+        self.todo_baseline_was_open = false;
+        self.done_latched = false;
         self.recent_successes.clear();
     }
 
@@ -631,6 +768,110 @@ mod tests {
 
         assert_eq!(enforcer.post_goal_calls(), 2);
         assert_eq!(enforcer.total_calls(), 7);
+    }
+
+    #[test]
+    fn completed_call_result_is_served_for_an_identical_repeat() {
+        let mut enforcer = BudgetEnforcer::new();
+        let input = serde_json::json!({"path": "src/main.rs"});
+        enforcer.record_completed_call("read", &input, "fn main() {}".to_string());
+        let (content, _) = enforcer
+            .completed_call_content("read", &input)
+            .expect("identical repeat must hit the cache");
+        assert_eq!(content, "fn main() {}");
+        // A different input is a different question.
+        let other = serde_json::json!({"path": "src/lib.rs"});
+        assert!(enforcer.completed_call_content("read", &other).is_none());
+        // Aliases resolve to the same tool, so they share the record.
+        assert!(
+            enforcer
+                .completed_call_content("read_file", &input)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn completed_call_cache_is_bounded_and_turn_scoped() {
+        let mut enforcer = BudgetEnforcer::new();
+        for index in 0..(COMPLETED_CALL_CACHE_CAP + 8) {
+            enforcer.record_completed_call(
+                "read",
+                &serde_json::json!({"path": index}),
+                format!("contents {index}"),
+            );
+        }
+        assert_eq!(enforcer.completed_calls.len(), COMPLETED_CALL_CACHE_CAP);
+        // The oldest entries were evicted; the newest survive.
+        assert!(
+            enforcer
+                .completed_call_content("read", &serde_json::json!({"path": 0}))
+                .is_none()
+        );
+        assert!(
+            enforcer
+                .completed_call_content(
+                    "read",
+                    &serde_json::json!({"path": COMPLETED_CALL_CACHE_CAP + 7})
+                )
+                .is_some()
+        );
+        // A new turn starts with an empty cache: last turn's answers are
+        // not this turn's evidence.
+        enforcer.begin_turn(None);
+        assert!(
+            enforcer
+                .completed_call_content(
+                    "read",
+                    &serde_json::json!({"path": COMPLETED_CALL_CACHE_CAP + 7})
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn done_latch_engages_when_this_turns_work_completes() {
+        let mut enforcer = BudgetEnforcer::new();
+        enforcer.note_todo_baseline(true, false);
+        assert!(!enforcer.done_latched());
+        assert!(enforcer.observe_todo_completion(true, true));
+        assert!(enforcer.done_latched());
+        // The latch reports its engagement once.
+        assert!(!enforcer.observe_todo_completion(true, true));
+    }
+
+    #[test]
+    fn done_latch_ignores_a_list_completed_before_the_turn_began() {
+        let mut enforcer = BudgetEnforcer::new();
+        // Stale leftovers: everything was already done when the turn began.
+        enforcer.note_todo_baseline(true, true);
+        assert!(!enforcer.observe_todo_completion(true, true));
+        assert!(!enforcer.done_latched());
+        // But work this turn adds on top of the stale list is its own:
+        // once the list shows open work and then completes, the latch
+        // engages.
+        assert!(!enforcer.observe_todo_completion(true, false));
+        assert!(enforcer.observe_todo_completion(true, true));
+        assert!(enforcer.done_latched());
+    }
+
+    #[test]
+    fn done_latch_covers_work_created_and_finished_within_the_turn() {
+        let mut enforcer = BudgetEnforcer::new();
+        enforcer.note_todo_baseline(false, false);
+        assert!(enforcer.observe_todo_completion(true, true));
+        assert!(enforcer.done_latched());
+        // And a fresh turn releases it.
+        enforcer.begin_turn(None);
+        assert!(!enforcer.done_latched());
+    }
+
+    #[test]
+    fn done_latch_needs_a_nonempty_fully_completed_list() {
+        let mut enforcer = BudgetEnforcer::new();
+        enforcer.note_todo_baseline(true, false);
+        assert!(!enforcer.observe_todo_completion(false, true));
+        assert!(!enforcer.observe_todo_completion(true, false));
+        assert!(!enforcer.done_latched());
     }
 
     #[test]

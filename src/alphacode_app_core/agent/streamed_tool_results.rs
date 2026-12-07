@@ -59,7 +59,6 @@ impl Agent {
     /// history, a `ToolDone` event is emitted, side-pane images are
     /// extracted for image-producing tools, and the result is appended to
     /// the conversation history as a `ToolResult` block.
-    ///
     /// `index` is the position of the call inside the current batch and is
     /// used only for logging/diagnostics. `tool_elapsed` is measured by the
     /// executor; omit it when unavailable instead of timing result recording.
@@ -77,6 +76,25 @@ impl Agent {
                 self.budget_enforcer
                     .record_recovery_success(&call.name, &call.input);
                 let mut output = cap_tool_output_for_history(&call.name, output);
+                // Repetition cache + done latch, mirroring the serial
+                // path's `record_tool_result`: read-only results are this
+                // turn's recorded answers, and a todo write may have
+                // completed the turn's tracked work.
+                if self
+                    .registry
+                    .execution_class(&call.name, call.input.clone())
+                    .await
+                    == crate::alphacode_tool_core::ToolExecutionClass::ReadOnly
+                {
+                    self.budget_enforcer.record_completed_call(
+                        &call.name,
+                        &call.input,
+                        output.output.clone(),
+                    );
+                }
+                if crate::alphacode_tool_types::resolve_tool_name(&call.name) == "todo" {
+                    self.refresh_todo_latch();
+                }
                 // Verification-budget advisory: an identical repeat of a
                 // successful call carries a "treat as verified" note.
                 if let Some(note) =
@@ -132,7 +150,6 @@ impl Agent {
                     output: error_msg.clone(),
                     error: Some(error_msg.clone()),
                 });
-
                 self.add_message_with_duration(
                     Role::User,
                     vec![ContentBlock::ToolResult {

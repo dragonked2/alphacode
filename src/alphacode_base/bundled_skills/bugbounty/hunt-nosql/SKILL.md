@@ -54,6 +54,34 @@ Watch for partial sanitization: apps that strip `$` keys at the top level but no
 
 ---
 
+## 5b. THE LADDER — DETECTION IS NOT THE FINDING
+
+Walk the rungs in order; a 500 or a rejected operator is rung 1,
+not a conclusion:
+
+1. **Detect.** One operator variant per parser the endpoint accepts
+   (JSON body, querystring, form). A driver error naming the engine
+   confirms the injection point exists; it proves nothing about
+   effect yet.
+2. **Interpret the differential.** Run the must-be-true /
+   must-be-false pair (§5) on a lookup you control. A pair that
+   tracks your operator IS the injection evidence — an uninterpreted
+   "weird response" is a missed finding, not a negative. If both
+   variants equal the baseline, check the silent-strip trap (§7)
+   before recording a negative.
+3. **Escalate to the cheapest proof.** In order: auth bypass against
+   a named test account (`$ne`/`$gt` on the password field) → a
+   boolean oracle proven on your own account's field → one character
+   of a sensitive field via that oracle. Stop at the first that
+   lands; each is a complete proof of its tier.
+4. **Prove, don't extract.** One character position, one named test
+   account, one canary document — the report's evidence is the
+   differential pair plus that single demonstration. Full extraction
+   adds program-rules risk and zero severity.
+5. **Name the untested parsers.** If only the JSON body carried the
+   operator, the entry says the querystring and form parsers are
+   untested — the seam you did not check is part of the result.
+
 ## 6. WORKED ENGINE SECTIONS
 
 ### Redis — RESP and Lua injection

@@ -1050,11 +1050,11 @@ export default function App() {
     bridge.cancel();
   }, []);
 
-  const handleDeleteChat = useCallback(async (id: string) => {
+  const handleDeleteChat = useCallback(async (id: string, options?: { confirmed?: boolean }) => {
     const chat = chats.find(item => item.id === id);
     if (!chat || pendingChatDeletes.current.has(id)) return;
     const shouldConfirm = id !== '__companion__' || chat.messages.length > 0;
-    if (shouldConfirm && !window.confirm(isAr
+    if (shouldConfirm && !options?.confirmed && !window.confirm(isAr
       ? 'هل تريد حذف هذه المحادثة نهائيًا؟'
       : 'Permanently delete this conversation?')) return;
 
@@ -1303,6 +1303,7 @@ export default function App() {
               chats={chats}
               activeChatId={activeChatId}
               workingDir={workingDir}
+              loading={connectionStatus === 'connecting'}
               savedWorkspaces={savedWorkspaces}
               pinnedWorkspaces={pinnedWorkspaces}
               collapsedWorkspaces={collapsedWorkspaces}
