@@ -1148,7 +1148,11 @@ class BridgeService {
     if (data.stored && typeof data.stored === 'object') {
       const storedObj = data.stored as Record<string, unknown>;
       if (Array.isArray(storedObj.sessions)) {
-        this.storedSessionsList = (storedObj.sessions as Array<Record<string, unknown>>).map(s => {
+        // Only chats this app can open are listed. Another tool's chat (a `claude:…` style id, or a
+        // non-native source) cannot be resumed here, so it never reaches the sidebar.
+        this.storedSessionsList = (storedObj.sessions as Array<Record<string, unknown>>)
+          .filter(s => /^[A-Za-z0-9_-]+$/.test(String(s.id || '')) && (!s.source || s.source === 'alphacode'))
+          .map(s => {
           let modified = typeof s.modified === 'number' ? s.modified : undefined;
           if (!modified && typeof s.last_message_time === 'string') {
             const parsedMs = Date.parse(s.last_message_time);

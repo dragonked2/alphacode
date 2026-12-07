@@ -1611,9 +1611,18 @@ fn parse_alphacode_session_info_uncached(
 }
 
 pub fn load_sessions() -> Result<Vec<SessionInfo>> {
+    load_sessions_with(include_external_sessions())
+}
+
+/// Only AlphaCode's own sessions. Skips every external scan (Claude Code, Codex, Pi, OpenCode,
+/// Cursor), for callers such as the desktop sidebar that cannot open those chats anyway.
+pub fn load_native_sessions() -> Result<Vec<SessionInfo>> {
+    load_sessions_with(false)
+}
+
+fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
     let sessions_dir = storage::alphacode_dir()?.join("sessions");
     let scan_limit = session_scan_limit();
-    let want_external = include_external_sessions();
 
     if let Ok(cache) = session_list_cache().lock()
         && let Some(entry) = cache.as_ref()
