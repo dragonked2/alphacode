@@ -20,22 +20,40 @@ struct NaabuInput {
     #[serde(default)]
     ports: Option<String>,
     /// Scan top N ports
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     top_ports: Option<u32>,
     /// Rate limit
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     rate: Option<u64>,
     /// Threads
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     threads: Option<usize>,
     /// JSON output
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     json: bool,
     /// Silent
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     silent: bool,
     /// Scan all IPs
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     scan_all: bool,
 }
 

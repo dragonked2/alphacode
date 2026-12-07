@@ -10,9 +10,15 @@ pub struct AssetfinderTool;
 #[derive(Deserialize)]
 struct AssetfinderInput {
     domain: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     subs_only: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     #[allow(dead_code)]
     silent: bool,
 }

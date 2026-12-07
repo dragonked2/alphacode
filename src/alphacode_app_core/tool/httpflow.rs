@@ -11,6 +11,13 @@ use url::Url;
 
 const MAX_RESPONSE_SIZE: usize = 5 * 1024 * 1024; // 5MB
 const MAX_REDIRECTS: usize = 10;
+/// Bounds for one `import_cookies` call. A browser's full cookie
+/// store runs to thousands of entries across every domain; an import
+/// is a target-domain capture, so anything past these bounds is the
+/// unfiltered store leaking in, not a session seed.
+const MAX_IMPORTED_COOKIES: usize = 200;
+const MAX_IMPORTED_COOKIE_NAME_LEN: usize = 256;
+const MAX_IMPORTED_COOKIE_VALUE_LEN: usize = 8192;
 
 async fn read_response_body(mut response: reqwest::Response) -> Result<String> {
     let mut body = Vec::new();
@@ -114,6 +121,15 @@ struct HttpFlowInput {
     /// hand. Prefer `auth_token_file` for long tokens.
     #[serde(default)]
     auth_token: Option<String>,
+    /// `import_cookies`: cookies captured outside httpflow (typically
+    /// exported from the browser) as name/value pairs, used to seed
+    /// this session. Bound to the origin of `url`.
+    #[serde(default)]
+    import_cookies: Option<Vec<ImportedCookie>>,
+    /// `import_cookies`: the same cookies as one raw `Cookie` header
+    /// value ("a=1; b=2"), when the capture is in that shape.
+    #[serde(default)]
+    cookie_header: Option<String>,
     /// `set_auth`: header to carry the credential (default Authorization).
     #[serde(default)]
     auth_header_name: Option<String>,
@@ -123,9 +139,15 @@ struct HttpFlowInput {
     auth_scheme: Option<String>,
     #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     follow_redirects: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     extract_csrf: Option<bool>,
     #[serde(default)]
     csrf_selector: Option<String>,
@@ -134,6 +156,12 @@ struct HttpFlowInput {
         deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
     )]
     timeout: Option<u64>,
+}
+
+#[derive(Clone, Deserialize)]
+struct ImportedCookie {
+    name: String,
+    value: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -198,9 +226,11 @@ impl Tool for HttpFlowTool {
 
     fn description(&self) -> &str {
         "Stateful HTTP flow tool with cookie-jar sessions, CSRF token extraction, and correct \
-         redirect handling. Maintains session state across requests. Handles POST→303→GET \
-         redirect chains correctly (unlike curl -L which re-POSTs). Use for multi-step web \
-         workflows: login, form submission, API chaining, authenticated testing."
+         redirect handling. Maintains session state across requests, can seed a session with \
+         cookies captured in the browser (import_cookies), and normalises XSSI-prefixed JSON \
+         responses. Handles POST→303→GET redirect chains correctly (unlike curl -L which \
+         re-POSTs). Use for multi-step web workflows: login, form submission, API chaining, \
+         authenticated testing."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -218,9 +248,19 @@ impl Tool for HttpFlowTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["request", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth"],
-                    "description": "request sends HTTP; compare_actors uses two cookie sessions and a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential (prefer auth_token_file) attached to later same-origin requests."
+                    "enum": ["request", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
+                    "description": "request sends HTTP; compare_actors compares two cookie sessions with a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential for same-origin requests; import_cookies seeds a session from externally captured cookies."
                 },
+                "import_cookies": {
+                    "type": "array",
+                    "description": "import_cookies: cookies captured outside httpflow (e.g. exported from the browser after an interactive login) as name/value pairs. They are stored in the session's jar for the origin of url — the same scoping as cookies the tool captures itself — and are never echoed back.",
+                    "items": {
+                        "type": "object",
+                        "required": ["name", "value"],
+                        "properties": {"name": {"type": "string"}, "value": {"type": "string"}}
+                    }
+                },
+                "cookie_header": {"type": "string", "description": "import_cookies: the same cookies as one raw Cookie header value (\"a=1; b=2\"), when the capture is in that shape. Either import_cookies or cookie_header (or both) must be given."},
                 "auth_token_file": {"type":"string", "description":"set_auth: path to a file containing the credential. Preferred over auth_token: the value is read byte-exact and never transcribed."},
                 "auth_token": {"type":"string", "description":"set_auth: the credential value directly (short tokens only)."},
                 "auth_header_name": {"type":"string", "description":"set_auth: header carrying the credential (default: Authorization)."},
@@ -292,7 +332,7 @@ impl Tool for HttpFlowTool {
                 "httpflow arguments not understood ({err}). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \
                  \"method\": \"GET\"}}. `action` is one of \
-                 request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies (defaults to \
+                 request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies (defaults to \
                  `request` when `url` is given)."
             )
         })?;
@@ -313,7 +353,7 @@ impl Tool for HttpFlowTool {
             return Err(anyhow::anyhow!(
                 "httpflow needs `action` (or `url`). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \"method\": \"GET\"}}. \
-                 Valid actions: request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth."
+                 Valid actions: request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies."
             ));
         }
         let session_name = params.session.as_deref().unwrap_or("default");
@@ -331,8 +371,9 @@ impl Tool for HttpFlowTool {
             "clear_session" => self.clear_session(session_name, &ctx.session_id).await,
             "show_cookies" => self.show_cookies(session_name, &ctx.session_id).await,
             "set_auth" => self.set_auth(&params, session_name, &ctx.session_id).await,
+            "import_cookies" => self.import_cookies(&params, session_name, &ctx).await,
             _ => Err(anyhow::anyhow!(
-                "Unknown action: {}. Use request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, or set_auth.",
+                "Unknown action: {}. Use request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
                 action
             )),
         }
@@ -833,7 +874,24 @@ impl HttpFlowTool {
                 output.push_str(&format!("\nCSRF token: {}\n", token));
             }
 
-            output.push_str(&format!("\n{}", truncate_body(&body, 30000)));
+            // XSSI framing breaks JSON parsers and used to push
+            // agents into hand-stripping it inside browser eval.
+            // Display the normalised payload and say so; the raw
+            // body is exactly the noted prefix followed by what is
+            // shown, so the normalisation hides nothing.
+            let (display_body, xssi_prefix_len) = match strip_xssi_prefix(&body) {
+                Some(stripped) => (stripped, body.len() - stripped.len()),
+                None => (body.as_str(), 0),
+            };
+            if xssi_prefix_len > 0 {
+                output.push_str(&format!(
+                    "XSSI prefix stripped: the raw body began with a {xssi_prefix_len}-byte \
+                     XSSI anti-script prefix; the raw body is that prefix followed by \
+                     the body below.\n"
+                ));
+            }
+
+            output.push_str(&format!("\n{}", truncate_body(display_body, 30000)));
 
             return Ok(ToolOutput::new(output));
         }
@@ -1008,6 +1066,97 @@ impl HttpFlowTool {
         )))
     }
 
+    /// Seed a named session with cookies captured outside httpflow —
+    /// typically the browser's cookies for a target the agent already
+    /// logged into interactively, where re-running the login through
+    /// httpflow is impractical (SSO, MFA, federated identity). The
+    /// cookies bind to the origin of `url` and land in exactly the jar
+    /// later same-origin requests in this session draw from: the jar
+    /// key is (owner, session, origin), the same scoping the tool's
+    /// own `Set-Cookie` captures get, so an imported cookie can never
+    /// be attached to a different origin. Cookie values are
+    /// credentials: they are stored, never logged and never echoed —
+    /// the confirmation reports the origin, the count and the cookie
+    /// names only, like `set_auth`.
+    async fn import_cookies(
+        &self,
+        params: &HttpFlowInput,
+        session_name: &str,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput> {
+        let url = params
+            .url
+            .as_deref()
+            .context("import_cookies requires `url` (its origin binds the imported cookies)")?;
+        let parsed = Url::parse(url).context(format!("Invalid URL: {url}"))?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none(),
+            "import_cookies requires an HTTP(S) URL without embedded credentials"
+        );
+        super::scope::enforce_call(ctx, self.name(), &json!({"url": url}))
+            .map_err(anyhow::Error::msg)?;
+
+        let mut cookies: Vec<(String, String)> = Vec::new();
+        if let Some(list) = &params.import_cookies {
+            for cookie in list {
+                cookies.push((cookie.name.clone(), cookie.value.clone()));
+            }
+        }
+        if let Some(header) = params.cookie_header.as_deref() {
+            for pair in header.split(';') {
+                let pair = pair.trim();
+                if pair.is_empty() {
+                    continue;
+                }
+                let (name, value) = pair.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "a cookie_header entry has no '='; \
+                         send \"name=value; name2=value2\""
+                    )
+                })?;
+                cookies.push((name.trim().to_string(), value.trim().to_string()));
+            }
+        }
+        anyhow::ensure!(
+            !cookies.is_empty(),
+            "import_cookies requires `import_cookies` (name/value pairs) or `cookie_header`"
+        );
+        anyhow::ensure!(
+            cookies.len() <= MAX_IMPORTED_COOKIES,
+            "too many cookies in one import (max {MAX_IMPORTED_COOKIES}); \
+             filter the capture to the target domain first"
+        );
+        for (name, value) in &cookies {
+            validate_imported_cookie(name, value)?;
+        }
+
+        let origin = parsed.origin().ascii_serialization();
+        let jar = self
+            .get_session_cookies(&ctx.session_id, session_name, url)
+            .await?;
+        let imported = cookies.len();
+        let mut names: Vec<String> = Vec::new();
+        {
+            let mut jar = jar.write().await;
+            for (name, value) in cookies {
+                if !names.contains(&name) {
+                    names.push(name.clone());
+                }
+                jar.insert(name, value);
+            }
+        }
+        names.sort();
+        Ok(ToolOutput::new(format!(
+            "Imported {imported} cookie(s) into session '{session_name}' for {origin}: {}. \
+             Values are stored, never echoed; they attach only to same-origin requests \
+             in this session.",
+            names.join(", ")
+        )))
+    }
+
     async fn clear_session(&self, session_name: &str, owner: &str) -> Result<ToolOutput> {
         let mut sessions = self.sessions.write().await;
         sessions
@@ -1094,6 +1243,57 @@ impl HttpFlowTool {
                 || (provider_marker && body.contains("challenge"))
         }
     }
+}
+
+/// Validate one externally captured cookie before it enters a
+/// session jar. The jar is later serialised by hand into a `Cookie`
+/// header (`name=value; name2=value2`), so anything that could break
+/// that framing — a separator or a control character in the name, a
+/// `;` or control character in the value — is rejected here, at the
+/// boundary, rather than corrupting or splitting a later request's
+/// header. Error messages name the rule, never the value.
+fn validate_imported_cookie(name: &str, value: &str) -> Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.len() <= MAX_IMPORTED_COOKIE_NAME_LEN
+            && name.bytes().all(is_cookie_name_byte),
+        "imported cookie name {name:?} is not a valid cookie name \
+         (letters, digits and !#$%&'*+-.^_`|~ only)"
+    );
+    anyhow::ensure!(
+        value.len() <= MAX_IMPORTED_COOKIE_VALUE_LEN
+            && !value.bytes().any(|b| b == b';' || b < 0x20 || b == 0x7f),
+        "imported cookie {name:?} has a value that cannot be stored safely \
+         (no ';' or control characters, max {MAX_IMPORTED_COOKIE_VALUE_LEN} bytes)"
+    );
+    Ok(())
+}
+
+/// RFC 7230 `token` characters — the legal cookie-name alphabet,
+/// which by construction excludes `=`, `;`, whitespace and controls.
+fn is_cookie_name_byte(b: u8) -> bool {
+    matches!(b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+        | b'^' | b'_' | b'`' | b'|' | b'~'
+        | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z')
+}
+
+/// Strip the XSSI (cross-site script inclusion) prefix some JSON
+/// APIs prepend to every response: `)]}'` followed by a line break
+/// (some deployments insert a comma first: `)]}',`). Large
+/// federated web apps whose APIs answer with protobuf-shaped JSON
+/// are the common source. The prefix exists to stop the body being
+/// executed as a script; to a JSON parser it is garbage that fails
+/// the parse, which is how agents end up hand-stripping it inside
+/// browser eval. Returns the body without the prefix when the
+/// framing is present, `None` otherwise — a body that merely starts
+/// with similar bytes but has no line break after them is not
+/// XSSI-framed and is left untouched.
+fn strip_xssi_prefix(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix(")]}'")?;
+    let rest = rest.strip_prefix(',').unwrap_or(rest);
+    rest.strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
 }
 
 fn is_redirect(status: u16) -> bool {

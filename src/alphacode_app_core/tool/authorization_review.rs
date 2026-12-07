@@ -11,7 +11,10 @@ pub struct AuthorizationReviewTool;
 #[derive(Deserialize)]
 struct Input {
     case: AccessCase,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::usize_from_string_or_number"
+    )]
     offset: usize,
 }
 

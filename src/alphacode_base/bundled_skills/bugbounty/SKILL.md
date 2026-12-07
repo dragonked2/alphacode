@@ -179,6 +179,49 @@ sequentially without following redirects. Verify identities, ownership and
 intended sharing: response differences alone are not a vulnerability. Use
 separate controlled requests for header-token authentication or state changes.
 
+### Differential testing runs on httpflow sessions, not the browser
+
+Any test whose question is "does actor X get what actor Y gets" —
+IDOR/BOLA, BFLA, tenant isolation, role differentials, authenticated
+vs anonymous — runs on `httpflow`, in this order:
+
+1. **Establish one named session per actor first.** Log each actor
+   in through httpflow's own request flow so the cookies land in
+   that actor's jar; use `set_auth` (token file, never re-typed) for
+   bearer actors; use `import_cookies` when the login exists only in
+   the browser (SSO, MFA, federated identity) — capture the target
+   domain's cookies with the browser's `get_cookies` filtered by
+   `cookie_domain`, never the unfiltered full-store dump.
+2. **Prove each session is who it claims to be** — an entitled
+   control: the actor reaches its own object — before any
+   cross-actor request. A differential between two dead sessions is
+   not evidence.
+3. **Run the comparison inside the sessions**: `compare_actors` for
+   read differentials (test actor, owner control and missing-object
+   control, sessions kept isolated), paired `request` calls in the
+   two sessions for anything it cannot express. Take CSRF tokens
+   with `get_csrf` or from captured responses — never by scraping
+   page globals out of browser eval.
+4. **Record the exchanges** — actor, session, request fingerprint,
+   result — in the ledger as you go.
+
+Browser-eval `fetch()` is the fallback for API testing, not the
+default, and the ledger entry must say why it was used. Its failure
+modes are structural: page CSP can block page-world eval and
+cross-origin fetches outright; it keeps no session, so cookies are
+re-derived or hand-pasted per call (and a pasted cookie string is a
+credential being transcribed); it returns raw text, so comparisons
+are eyeballed instead of structured; and tokens scraped from page
+variables are brittle — the variable may not exist in the isolated
+eval world at all.
+
+**Ledger gate:** a differential-authorization class counts as
+`tried` in the coverage ledger only when the comparison ran through
+established httpflow sessions, where httpflow can express the test.
+A class probed only through browser eval or hand-pasted curl
+cookies is `needs_follow_up` with the reason recorded — not a
+negative.
+
 Record the actor, object ownership, workflow state, request fingerprint, and
 observed result with each completed experiment. On resume, reuse that evidence
 when the scope and prerequisites still match. Repeat a probe only to resolve a
@@ -298,6 +341,7 @@ the requested consequence; record compatible prerequisites and stop at sufficien
 | `.git`, `.env`, CI/CD, IaC state, dependency confusion | `supply-chain` |
 | CT logs, wayback, JS archaeology, ASN, dangling DNS | `recon-deep` |
 | Concurrency, TOCTOU, double-spend | `hunt-race` |
+| Captcha / one-shot-token reuse, throughput-gated actions | `hunt-anti-automation` |
 | Passkeys, WebAuthn, FIDO2 ceremonies | `hunt-passkeys` |
 | Password reset, email/phone change, backup codes, recovery-vs-MFA ordering | `hunt-account-recovery` |
 | Push fatigue, remember-device tokens, step-up gaps, factor lifecycle | `hunt-mfa` |
@@ -392,12 +436,19 @@ the minimum safe proof; it never narrows the coverage inventory. A finding close
 its proof, not independent applicable coverage.
 
 **Before the first active request, in this order:**
+0. **Instantiate the hunt scaffold — step zero, not optional.** Create the
+   todo list for this engagement (scope → recon → map → assess → validate →
+   report) and open the hypothesis ledger and coverage ledger as empty
+   skeletons in it. If the scaffold does not exist, the ledgers do not exist:
+   a hunt that reaches wrap-up with "no todos to complete" never started
+   properly, and its negatives and gaps were never tracked. This takes under
+   a minute and is the cheapest coverage insurance in the run.
 1. Resolve the authorization and policy conditions that apply to the proposed
    action. For a named bounty program, use its current official policy to verify
    assets, methods, access requirements, exclusions and limits; record the
    source and retrieval date when available.
 2. Track planned surfaces, hypotheses, budgets and stop/reopen conditions in
-   the existing task or engagement ledger. Repeated equivalent observations
+   the task or engagement ledger created at step zero. Repeated equivalent observations
    trigger control checks and a better experiment, not automatic refutation.
 3. Load prior knowledge (`memory`, `session_search`) for the target: previous
    findings, killed hypotheses, recon data and policy notes; verify it still
@@ -435,16 +486,42 @@ its assumptions. Record the reason rather than repeating equivalent probes.
 **Evidence ledger per failed test.** Failed tests are deliverables too:
 
 ```
-PROBE <n>: hypothesis=<id> request=<minimal curl/one-liner>
-observed=<actual response> expected=<what a positive would look like>
-verdict=<confirms | kills | not-discriminating> next=<what to do differently>
+PROBE <n>: hypothesis=<id> request=<fingerprint: method, URL, actor, decisive parameter>
+response=<fingerprint: status + normalised hash / decisive observation>
+oracle=<result, stated against what a positive would show>
+verdict=<confirms | kills | not-discriminating>
+reopen_when=<condition that reopens it, or "none known"> next=<what to do differently>
 ```
+
+The full contract — all six fields mandatory before a surface may
+be called clean or a candidate closed — is findings-lifecycle §3c.
 
 **Tool failures are not negative results.** Classify: transient → retry once
 with adjusted input; permanent → alternative tool; unknown → one diagnostic
 probe of the tool itself. If the tool chain errors repeatedly, run
 tool-doctor — do not conclude anything about the target from a session of
 errors, and never report "clean" while the probing tooling is failing.
+
+**Capture the real auth contract before guessing it.** Against an API that
+answers 401, the first move is observation, not invention: capture one real
+authenticated request (browser network capture of the app's own calls, the
+official docs, or an OPTIONS/discovery response) and read the actual header
+names, token format, and signing scheme off it. **Header guessing is a named
+anti-pattern**: cycling invented header names (`X-Api-Key`, `X-Auth-Token`,
+`Api-Key`, …) against a 401 wall burns cycles and teaches nothing — six
+guesses cost more than one capture and still leave the contract unknown. If
+no capture is possible, say the auth contract is unobserved and treat it as
+a blocker (below), not as an invitation to keep guessing.
+
+**Two-strike rule for blocked prerequisites.** After two *materially
+different* failed attempts at the same prerequisite — an account, a trial
+provisioning, an access grant, a required integration — stop: record it in
+the ledger as BLOCKED with the reason and both attempts, and move to
+independent work. Return to it only on new information (a changed policy, a
+new credential or identity, a user decision), never on a third variation of
+the same attempt. A prerequisite chased eight ways over ninety minutes is
+a budget fire, not thoroughness; the honest BLOCKED entry is the
+deliverable, and it is what lets a later run resume instead of rediscover.
 
 ## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT
 
@@ -471,7 +548,9 @@ tools for a concrete question; do not run a default scanner pipeline.
 Maintain both an asset inventory and a behavior map. Record which service makes
 each decision, which actor can reach it, and what protected data, authority or
 value crosses the boundary. Missing tools should trigger a useful fallback,
-not an unsupported conclusion about the target.
+not an unsupported conclusion about the target. If the surface renders into a
+canvas and the DOM offers nothing to interact with, switch to network/API mode
+per recon §4.3 instead of spending calls on UI automation that cannot address it.
 
 ### PHASE 1: MAP (initial pass, then update continuously)
 ```
@@ -504,6 +583,15 @@ Three rules make this ledger do real work:
 - **`no_issue_found` requires evidence.** A missing parameter, a 403, or "the
   scanner found nothing" is not evidence the class is absent; it is evidence the
   test did not establish it. Downgrade to `needs_follow_up` instead.
+- **A negative needs a live positive control.** On an authenticated surface,
+  a negative is recordable only alongside a same-session positive control: a
+  known-good authenticated request that succeeded in the same window, proving
+  the session was alive when the negative was observed. Before writing a
+  batch of negatives to the ledger, re-verify session validity with that
+  control. A negative recorded against an expired session is not a negative
+  — it is `unverified`, and a batch of them is worse than none, because it
+  reads as coverage. (Field lesson: an entire negative batch had to be
+  redone because the session behind it had expired.)
 - **`ruled_out` and `not_applicable` require a reason.** "Not applicable" is a
   claim about the product, so it needs the product fact that makes it true.
 - **Gaps are the deliverable at wrap-up.** Before concluding — at budget, at a
@@ -546,6 +634,112 @@ it yourself, and the discipline is:
   see exactly which doors were never opened. A run that tried
   everything says so explicitly; that sentence is earned, never
   assumed.
+
+### Environment-bound classes: classify the wall in the first recon pass
+
+Some classes cannot be proven against the target alone, no matter how
+long the hunt runs — their proof needs infrastructure that lives
+outside the target:
+
+- **Chain/Web3 surfaces** (wallet flows, NFT/token claims, on-chain
+  settlement): proof needs a funded test wallet, a working RPC/API
+  key, and often a specific chain state or deployed contract.
+- **LLM-target surfaces** (chatbots, AI search, prompt-driven
+  features): proof needs the target-side model endpoint actually
+  running and reachable from the app — a stub, a disabled feature
+  flag, or an absent backend key makes the class untestable, not
+  secure.
+- **Payment and messaging surfaces:** proof may need the provider's
+  sandbox credentials, a deliverable phone number or inbox the
+  program controls, or a KYC'd test identity.
+
+**Detect these in PHASE 0, not after hours of attempts.** During the
+first recon pass, for every surface in these families, establish the
+prerequisite explicitly: does the feature respond end-to-end (a real
+model answer, a real chain read), and do *you* hold what the proof
+needs (key, wallet, sandbox account)? Then:
+
+- Prerequisite present → the class is in scope normally; hunt it.
+- Prerequisite absent → record the class on the checklist as
+  **ruled-out with the reason naming the exact missing prerequisite**
+  ("needs a funded wallet + RPC key for chain X", "target-side LLM
+  endpoint returns 503 / not deployed"). That entry is a deliverable:
+  it tells the operator precisely what to supply to reopen the class.
+- Never spend hunt budget re-deriving the wall. Two materially
+  different attempts that both die on the same missing prerequisite
+  confirm the classification (the two-strike rule); after that, only
+  *new information* — the operator supplying the prerequisite — reopens
+  the class. A blocked-by-environment entry is not a negative and
+  must never be reported as "tested, nothing found".
+
+### Hidden surface: obscurity is a map gap, not a control
+
+Admin panels, debug endpoints, staging routes and "unlinked" pages
+are found by extraction, not by luck. Work these sources in PHASE 0/1
+and put every hit on the map:
+
+- **The shipped JS is a route table.** Extract routes, lazy chunk
+  names and API base paths from the bundles the app itself serves —
+  the frontend must know every route it can render, including the
+  ones no menu links to. A route that exists in the bundle but
+  returns an SPA catch-all in the browser is still a lead: test its
+  API twin directly.
+- **The standard files:** `robots.txt` (disallow entries are a
+  curated list of what the owner wanted hidden), `sitemap.xml`,
+  `.well-known/` contents, and any manifest the framework ships.
+- **Guessable paths, with discipline:** a bounded wordlist of
+  conventional admin/internal names (`/admin`, `/internal`,
+  `/debug`, `/manage`, framework defaults for the fingerprinted
+  stack) — bounded, rate-respecting, and every guess recorded. This
+  is mapping, not fuzzing-as-hope; when the list is exhausted the
+  surface is mapped, not "probably absent".
+- **Distinguish real from catch-all.** SPAs and edge configs answer
+  200 for *every* path. A "found" path is real only when its
+  response differs from the catch-all baseline (body, headers,
+  timing, the API behind it) — compare against a deliberately
+  nonexistent path first, or the map fills with phantoms and every
+  later negative on those paths is fiction.
+
+A hidden surface that turns out to be properly authenticated is a
+negative with evidence; a hidden surface never looked for is a
+not-tried class, and the checklist names it.
+
+### Input validation: depth is boundary × type, per field
+
+"Improper input validation" is not one test — it is a matrix run
+per field that crosses a trust boundary. For each field, vary one
+axis at a time:
+
+- **Boundary values:** 0, −1, the documented max, max+1, one past
+  the storage type's max (2³¹, 2⁵³), fractional where integers are
+  expected, precision edge cases (0.1 + 0.2 shapes, rounding at the
+  half-unit), empty string, whitespace-only, very long (10⁵ chars),
+  and the field *absent* vs *null* vs *empty* — three different
+  inputs that servers routinely handle three different ways.
+- **Type juggling:** string where a number is expected and the
+  reverse, boolean as `"true"`/`1`/`"yes"`, array where a scalar
+  is expected (`id[]=1`), object where a scalar is expected,
+  duplicate keys in one JSON body (first-wins vs last-wins vs the
+  validator and the handler disagreeing), and the same payload
+  re-encoded under a different content type (JSON ↔ form ↔
+  multipart) — each parser is a different validator.
+- **Normalisation seams:** Unicode case folding, overlong/encoded
+  forms, trailing spaces and dots, path separators in name fields —
+  the value the validator sees vs the value the storage/comparison
+  layer sees.
+- **Uploads are the same matrix with files:** extension × declared
+  content type × magic bytes × filename — run the full matrix via
+  `hunt-upload`'s three-way differential, not a single "bad file"
+  probe.
+
+Proof discipline: a rejected-or-500 response is an observation,
+not a finding. The class is proven when a boundary/type variant
+*changes persisted state or crosses the boundary* — a negative
+quantity that reaches the order total, a type-juggled flag that
+flips a boolean server-side, an oversized value that truncates
+into a different stored value. Record which cell of the matrix
+produced the state change; the rest of the matrix is the negative
+evidence that scopes it.
 
 ### Re-examine a negative at most once
 
@@ -590,6 +784,12 @@ root cause with the smallest decisive experiment before expanding scope. For a
 stronger impact claim, verify each additional prerequisite within authorization.
 Concurrency tests require explicit applicability and a shared bounded budget;
 there is no universal safe parallel-request count.
+
+Differential tests run on established `httpflow` sessions (see
+"Differential testing runs on httpflow sessions, not the browser"):
+one named session per actor, session validity proven first, the
+comparison second. Browser-eval fetch is the documented fallback,
+never the default vehicle.
 
 Before running a test, state in one line what the **correct** behavior is.
 That is what turns a difference into evidence instead of a guess.

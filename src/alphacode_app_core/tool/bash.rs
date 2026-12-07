@@ -1344,16 +1344,26 @@ struct BashInput {
         deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
     )]
     timeout: Option<u64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     run_in_background: Option<bool>,
     /// Foreground only: opt out of automatic backgrounding when the command is
     /// silent past the idle window. `None` (the default) allows the hand-off;
     /// `false` keeps the command in the foreground until it finishes or its
     /// timeout is reached.
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     auto_background: Option<bool>,
     #[serde(default = "default_true", deserialize_with = "default_true_if_null")]
     notify: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     wake: Option<bool>,
     /// Set only when re-issuing a call the gate refused (#604).
     #[serde(default)]

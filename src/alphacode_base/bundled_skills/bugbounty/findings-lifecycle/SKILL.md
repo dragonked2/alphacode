@@ -210,6 +210,67 @@ Rules that follow:
 
 ---
 
+## 3c. THE PROBE RECORD — WHAT A NEGATIVE COSTS
+
+§3b prices a positive: no ledger entry, no finding. Negatives carry
+the same obligation. Every tested class or surface that produced
+**no** finding — and every candidate closed as REJECTED — requires
+a PROBE record carrying all six fields:
+
+```
+1. HYPOTHESIS_ID       the hypothesis this experiment tested, in
+                       the hunt ledger's H<...>#<n> form.
+2. REQUEST_FINGERPRINT method, URL, actor/session, and the
+                       decisive parameter or payload shape —
+                       enough to rerun the exact test, not a
+                       transcript of it.
+3. RESPONSE_FINGERPRINT status plus the decisive observation in
+                       comparable form: the normalised body hash,
+                       the marker's absence, the settled state.
+4. ORACLE_RESULT       what the experiment's oracle concluded,
+                       stated against what a positive would have
+                       shown ("owner canary absent, status family
+                       matches the missing-object control; a
+                       positive would have returned the canary").
+5. VERDICT             refuted | no_issue_found | inconclusive.
+                       `inconclusive` is a result, not a failure:
+                       blocked, masked and non-discriminating
+                       tests land here with the blocker named.
+6. REOPEN_WHEN         the explicit condition that reopens this
+                       hypothesis: a second account becoming
+                       available, a new token type, a version,
+                       state or code-path change. If no condition
+                       is known, the field says `none known` — it
+                       is never omitted.
+```
+
+Rules that follow:
+
+- **No PROBE record → the surface is not clean.** A class or
+  surface whose only trace is "tested, nothing found" in prose
+  downgrades to `needs_follow_up` in the coverage ledger — the
+  mirror of §3b's missing-field rule for positives. The wrap-up may
+  not call a surface clean, and a candidate may not be closed
+  REJECTED, on less than this record.
+- **The structured rendering is one line**, so records stay
+  greppable and diffable across a long hunt:
+
+  ```
+  PROBE: hypothesis=<id> | request=<fingerprint> | response=<fingerprint> | oracle=<result> | verdict=<verdict> | reopen_when=<condition>
+  ```
+
+  This format is specified here, in the contract only: no runtime
+  renderer for probe records exists, and the finding-side
+  structured renderer is not on this branch either. Until a
+  renderer lands, the ledger line above *is* the record — write it
+  verbatim, do not paraphrase it into prose.
+- **A refuted hypothesis is closed only for the claim tested.**
+  The record's fingerprints bound what was refuted: a different
+  actor, state or route shape is a new hypothesis — and its
+  `reopen_when` may already be satisfied.
+
+---
+
 ## 4. STATE TRANSITIONS
 
 ### Promoting a Finding

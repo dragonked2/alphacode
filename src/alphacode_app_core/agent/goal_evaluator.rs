@@ -405,6 +405,13 @@ impl super::Agent {
             Ok(mut output) => {
                 self.budget_enforcer
                     .record_recovery_success(&call.name, &call.input);
+                if let Some(note) =
+                    self.budget_enforcer
+                        .success_note(&call.name, &call.input, &output.output)
+                {
+                    output.output.push_str("\n\n");
+                    output.output.push_str(&note);
+                }
                 if let Some(reminder) = reminder {
                     output.output.push_str("\n\n");
                     output.output.push_str(&reminder);

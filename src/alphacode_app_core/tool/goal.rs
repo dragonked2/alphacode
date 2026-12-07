@@ -75,7 +75,10 @@ struct GoalInput {
     blockers: Option<Vec<String>>,
     #[serde(default)]
     current_milestone_id: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u8_from_string_or_number"
+    )]
     progress_percent: Option<u8>,
     #[serde(default)]
     checkpoint_summary: Option<String>,

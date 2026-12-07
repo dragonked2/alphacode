@@ -208,3 +208,40 @@ fn list_cookies_explains_that_the_cookies_parameter_is_an_array() {
     );
     browser_input(json!({"action": "list_cookies", "cookies": []}));
 }
+
+#[test]
+fn get_cookies_domain_filter_reaches_the_bridge() {
+    let input = browser_input(json!({"action": "get_cookies", "cookie_domain": "example.com"}));
+    let (_, params, _) = bridge_request("get_cookies", &input).expect("bridge request");
+    assert_eq!(params["domain"], json!("example.com"));
+
+    // Unfiltered unless asked for, so the full-store read is a
+    // deliberate choice, never the accidental default shape.
+    let plain = browser_input(json!({"action": "get_cookies"}));
+    let (_, params, _) = bridge_request("get_cookies", &plain).expect("bridge request");
+    assert!(params.get("domain").is_none());
+}
+
+#[test]
+fn get_cookies_render_honours_the_domain_filter() {
+    let result = json!({"cookies": [
+        {"name": "sid", "value": "a", "domain": ".example.com"},
+        {"name": "pref", "value": "b", "domain": "sub.example.com"},
+        {"name": "tracker", "value": "c", "domain": ".other.test"}
+    ]});
+    let filtered = format_cookies_result(&result, Some("example.com"));
+    assert!(filtered.contains("sid="), "{filtered}");
+    assert!(filtered.contains("pref="), "{filtered}");
+    assert!(!filtered.contains("tracker="), "{filtered}");
+    assert!(filtered.contains("2 of 3 total"), "{filtered}");
+
+    let unfiltered = format_cookies_result(&result, None);
+    assert!(unfiltered.contains("tracker="), "{unfiltered}");
+    assert!(unfiltered.contains("Cookies (3 total):"), "{unfiltered}");
+
+    let none = format_cookies_result(&result, Some("absent.test"));
+    assert!(
+        none.contains("No cookies found for domain filter 'absent.test'"),
+        "{none}"
+    );
+}

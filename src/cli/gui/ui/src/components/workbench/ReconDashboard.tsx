@@ -355,26 +355,26 @@ export function ReconDashboard({
     switch (sev) {
       case 'Critical':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-rose-500/20 text-[var(--ac-danger)] border border-rose-500/40">
-            <span className="w-1.5 h-1.5 rounded-full bg-rose-400 animate-pulse" />
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-bold bg-[var(--ac-sev-critical-bg)] text-[var(--ac-sev-critical)] border border-[var(--ac-sev-critical-border)]">
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--ac-sev-critical)] animate-pulse" />
             Critical {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'High':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-[var(--ac-warning)] border border-amber-500/40">
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-[var(--ac-sev-high-bg)] text-[var(--ac-sev-high)] border border-[var(--ac-sev-high-border)]">
             High {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'Medium':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-yellow-500/20 text-yellow-300 border border-yellow-500/40">
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--ac-sev-medium-bg)] text-[var(--ac-sev-medium)] border border-[var(--ac-sev-medium-border)]">
             Medium {cvss ? `(${cvss})` : ''}
           </span>
         );
       case 'Info':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-sky-500/20 text-[var(--ac-info)] border border-sky-500/40">
+          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium bg-[var(--ac-info-bg)] text-[var(--ac-info)] border border-[var(--ac-info-border)]">
             Info
           </span>
         );
@@ -384,15 +384,15 @@ export function ReconDashboard({
   const getStatusBadge = (code: number) => {
     if (!code) return <span className="text-[11px] font-mono text-[var(--ac-text-dim)]">—</span>;
     if (code >= 200 && code < 300) {
-      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-emerald-500/20 text-[var(--ac-success)] border border-emerald-500/30">{code}</span>;
+      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-[var(--ac-success-bg)] text-[var(--ac-success)] border border-[var(--ac-success-border)]">{code}</span>;
     }
     if (code >= 300 && code < 400) {
-      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-sky-500/20 text-[var(--ac-info)] border border-sky-500/30">{code}</span>;
+      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-[var(--ac-info-bg)] text-[var(--ac-info)] border border-[var(--ac-info-border)]">{code}</span>;
     }
     if (code >= 400 && code < 500) {
-      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-amber-500/20 text-[var(--ac-warning)] border border-amber-500/30">{code}</span>;
+      return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] border border-[var(--ac-warning-border)]">{code}</span>;
     }
-    return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-rose-500/20 text-[var(--ac-danger)] border border-rose-500/30">{code}</span>;
+    return <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-[var(--ac-danger-bg)] text-[var(--ac-danger)] border border-[var(--ac-danger-border)]">{code}</span>;
   };
 
   const installedCount = binaries.filter(b => b.present).length;
@@ -652,11 +652,11 @@ export function ReconDashboard({
           </button>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {([
-              ['serious', 'serious', counts.critical + counts.high, 'Critical + High', 'var(--ac-danger, #fb7185)'],
-              ['critical', 'critical', counts.critical, 'Critical', '#fb7185'],
-              ['high', 'high', counts.high, 'High', '#fb923c'],
-              ['medium', 'medium', counts.medium, 'Medium', '#facc15'],
-              ['info', 'info', counts.info, 'Info', 'var(--ac-text-dim)'],
+              ['serious', 'serious', counts.critical + counts.high, 'Critical + High', 'var(--ac-sev-critical)'],
+              ['critical', 'critical', counts.critical, 'Critical', 'var(--ac-sev-critical)'],
+              ['high', 'high', counts.high, 'High', 'var(--ac-sev-high)'],
+              ['medium', 'medium', counts.medium, 'Medium', 'var(--ac-sev-medium)'],
+              ['info', 'info', counts.info, 'Info', 'var(--ac-info)'],
             ] as const)
               .filter(([, , n]) => n > 0)
               .map(([filter, key, n, label, color]) => (

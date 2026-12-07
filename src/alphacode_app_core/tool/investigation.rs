@@ -37,9 +37,13 @@ pub struct InvestigationTool {
 
 #[derive(Deserialize)]
 struct Priority {
+    #[serde(deserialize_with = "super::serde_coerce::u32_from_string_or_number")]
     information_gain: u32,
+    #[serde(deserialize_with = "super::serde_coerce::u32_from_string_or_number")]
     impact_potential: u32,
+    #[serde(deserialize_with = "super::serde_coerce::u32_from_string_or_number")]
     cost: u32,
+    #[serde(deserialize_with = "super::serde_coerce::u32_from_string_or_number")]
     risk: u32,
 }
 
@@ -133,7 +137,10 @@ struct Input {
     input: Value,
     #[serde(default)]
     evidence_id: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     supports: bool,
     #[serde(default)]
     reason: String,
@@ -146,7 +153,15 @@ struct Input {
     reviewed_attempts: std::collections::BTreeSet<String>,
     cause: Option<NegativeCause>,
     disposition: Option<ReassessmentDisposition>,
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     max_cost: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     max_risk: Option<u32>,
     priority: Option<Priority>,
     session_guard: Option<runtime::SessionGuard>,

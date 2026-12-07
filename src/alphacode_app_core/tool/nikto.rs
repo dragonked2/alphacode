@@ -12,16 +12,25 @@ struct NiktoInput {
     /// Target URL
     url: String,
     /// Port
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u16_from_string_or_number"
+    )]
     port: Option<u16>,
     /// SSL
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     ssl: bool,
     /// Tuning: 1-9 (1=interesting, 2=all, etc.)
     #[serde(default)]
     tuning: Option<String>,
     /// Timeout
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
     /// User agent
     #[serde(default)]
@@ -39,10 +48,16 @@ struct NiktoInput {
     #[serde(default)]
     evasion: Option<String>,
     /// Follow redirects
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     follow_redirects: bool,
     /// Max time
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     max_time: Option<u64>,
 }
 

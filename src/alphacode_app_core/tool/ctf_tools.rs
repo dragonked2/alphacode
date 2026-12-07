@@ -162,7 +162,10 @@ struct PwntoolsInput {
     #[serde(default)]
     host: Option<String>,
     /// Optional remote port
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u16_from_string_or_number"
+    )]
     port: Option<u16>,
     /// Working directory for the script
     #[serde(default)]
@@ -268,13 +271,22 @@ struct BinwalkInput {
     /// File to analyze
     file: String,
     /// Extract embedded files (-e flag)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     extract: bool,
     /// Deep recursive extraction (-M flag)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     recursive: bool,
     /// Show signature analysis only (--run-as=signature)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     signatures_only: bool,
 }
 
@@ -451,7 +463,10 @@ struct Radare2Input {
     /// radare2 commands to execute (semicolon-separated)
     commands: String,
     /// Analyze binary before running commands (-A flag)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     analyze: bool,
 }
 
@@ -529,7 +544,10 @@ struct Z3Input {
     /// Z3 SMT-LIB2 script to execute
     script: String,
     /// Optional timeout in seconds
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout_secs: Option<u64>,
 }
 
@@ -627,7 +645,10 @@ struct ExiftoolInput {
     #[serde(default)]
     tag: Option<String>,
     /// Output in JSON format
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     json: bool,
 }
 
@@ -889,7 +910,10 @@ struct GhidraInput {
     #[serde(default)]
     script_args: Option<String>,
     /// Analysis timeout in seconds
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout_secs: Option<u64>,
 }
 
@@ -1089,18 +1113,28 @@ struct HashcatInput {
     /// Hash file or hash string
     hash: String,
     /// Hash mode (-m)
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     mode: Option<u32>,
     /// Wordlist path
     #[serde(default)]
     wordlist: Option<String>,
     /// Attack mode (-a): 0=straight, 1=combo, 3=brute-force
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     attack_mode: Option<u32>,
     /// Rules file
     #[serde(default)]
     rules: Option<String>,
     /// Show cracked hashes (--show)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     show: bool,
 }
 
@@ -1216,10 +1250,16 @@ struct JohnInput {
     #[serde(default)]
     format: Option<String>,
     /// Rules
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     rules: bool,
     /// Show cracked passwords (--show)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     show: bool,
 }
 
@@ -1320,10 +1360,16 @@ struct FlagScannerInput {
     #[serde(default)]
     pattern: Option<String>,
     /// Search in binary files too
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     binary: bool,
     /// Maximum file size to scan (MB), defaulting to a bounded size
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     max_size_mb: Option<u64>,
 }
 
@@ -1722,7 +1768,10 @@ struct CtfAutoSolverInput {
     #[serde(default)]
     ctf_token: Option<String>,
     /// Challenge ID on platform
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     challenge_id: Option<u32>,
 }
 

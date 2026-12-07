@@ -20,10 +20,16 @@ struct NmapInput {
     #[serde(default)]
     scan_type: Option<String>,
     /// Service version detection
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     service_version: bool,
     /// OS detection
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     os_detection: bool,
     /// Script scan
     #[serde(default)]
@@ -32,41 +38,71 @@ struct NmapInput {
     #[serde(default)]
     timing: Option<String>,
     /// Top ports
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     top_ports: Option<u32>,
     /// All ports
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     all_ports: bool,
     /// No ping
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     no_ping: bool,
     /// Treat all hosts as online
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     treat_all_online: bool,
     /// Output format
     #[serde(default)]
     #[allow(dead_code)]
     output_format: Option<String>,
     /// Verbose
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     verbose: bool,
     /// Fragment packets
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     fragment: bool,
     /// Source port
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u16_from_string_or_number"
+    )]
     source_port: Option<u16>,
     /// Max retries
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u8_from_string_or_number"
+    )]
     max_retries: Option<u8>,
     /// Host timeout
     #[serde(default)]
     host_timeout: Option<String>,
     /// Min rate
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     min_rate: Option<u32>,
     /// Max rate
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     max_rate: Option<u32>,
 }
 

@@ -15,10 +15,16 @@ struct UnfurlInput {
     #[serde(default = "default_mode")]
     mode: String,
     /// Unique only
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     unique: bool,
     /// Sort
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     sort: bool,
 }
 

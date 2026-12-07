@@ -13,15 +13,30 @@ pub struct KatanaTool;
 #[derive(Deserialize, Debug)]
 struct KatanaInput {
     url: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     depth: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     threads: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     json_output: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     no_color: bool,
     #[serde(default)]
     f: Option<String>,
@@ -31,15 +46,24 @@ struct KatanaInput {
     /// silently overwrote the requested depth.
     #[serde(default)]
     domain_scope: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     robots: bool,
     /// Extra request headers as `Name: value` (katana `-H`). Was a bare bool,
     /// which could never produce a valid `-H` value.
     #[serde(default)]
     headers: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     include_body: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     include_params: bool,
 }
 
@@ -330,9 +354,10 @@ mod tests {
         assert!(params.robots);
     }
 
-    /// A single mistyped optional field must not take the whole crawl down: the
-    /// field is dropped and the rest is honoured, because abandoning a crawl
-    /// costs far more than ignoring one flag.
+    /// A model that string-types an int is coerced (the exact provider quirk
+    /// this branch exists to absorb). A value that cannot be coerced by any
+    /// reading is dropped rather than taking the whole crawl down, because
+    /// abandoning a crawl costs far more than ignoring one flag.
     #[test]
     fn a_mistyped_optional_field_is_dropped_not_fatal() {
         let params = normalize_katana_input(&json!({
@@ -343,7 +368,18 @@ mod tests {
         }))
         .expect("crawl should start despite the bad field");
         assert_eq!(params.depth, Some(5));
-        // The unusable field is ignored rather than guessed at.
+        // A string-typed int is the common provider quirk and is coerced.
+        assert_eq!(params.threads, Some(20));
+
+        // A value that is not an int in any representation is ignored rather
+        // than guessed at.
+        let params = normalize_katana_input(&json!({
+            "url": "https://a.com",
+            "depth": 5,
+            "threads": "banana",
+        }))
+        .expect("crawl should start despite the unusable field");
+        assert_eq!(params.depth, Some(5));
         assert_eq!(params.threads, None);
     }
 

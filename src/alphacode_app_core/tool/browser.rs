@@ -281,7 +281,10 @@ struct BrowserInput {
     cookie_store_id: Option<String>,
     #[serde(default, alias = "frameId", deserialize_with = "optional_browser_id")]
     frame_id: Option<i64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     all_frames: Option<bool>,
     #[serde(default)]
     selector: Option<String>,
@@ -318,21 +321,43 @@ struct BrowserInput {
     /// otherwise, so an element inside a collapsed section, a `display:none`
     /// widget, or an off-screen menu item resolved to nothing at all. Reaching
     /// those is sometimes exactly what is needed.
-    #[serde(default, alias = "includeHidden")]
+    #[serde(
+        default,
+        alias = "includeHidden",
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     include_hidden: Option<bool>,
     #[serde(default)]
     format: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     wait: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     new_tab: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     focus: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     clear: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     submit: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     page_world: Option<bool>,
     #[serde(default)]
     position: Option<String>,
@@ -391,7 +416,10 @@ struct BrowserField {
     value: Option<String>,
     #[serde(default)]
     values: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     checked: Option<bool>,
 }
 
@@ -411,9 +439,15 @@ struct CookieInput {
     domain: Option<String>,
     #[serde(default)]
     path: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     secure: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     http_only: Option<bool>,
     #[serde(default)]
     expires: Option<f64>,
@@ -720,9 +754,12 @@ impl Tool for BrowserTool {
             ),
             (
                 "cookie_name",
-                json!({"type": "string", "description": "Cookie name, for delete_cookie."}),
+                json!({"type": "string", "description": "Cookie name: for get_cookies (return only that cookie) and delete_cookie."}),
             ),
-            ("cookie_domain", json!({"type": "string"})),
+            (
+                "cookie_domain",
+                json!({"type": "string", "description": "For get_cookies: return only cookies whose domain contains this string. Pass it whenever the target domain is known — an unfiltered get_cookies returns every cookie in the browser, thousands across all domains. For delete_cookie: the domain the cookie belongs to."}),
+            ),
             ("cookie_path", json!({"type": "string"})),
             (
                 "cookies",
@@ -1559,6 +1596,20 @@ async fn execute_firefox_action(
         _ => {}
     }
 
+    // The render-side cookie filter keys off the result's `domain`
+    // field, but the bridge is not obliged to echo the requested
+    // filter back. Record the caller's filter here so the local
+    // filter in `format_cookies_result` always applies: an unfiltered
+    // get_cookies render can dump every cookie in the browser
+    // (thousands, across every domain) into the model's context.
+    if action == "get_cookies"
+        && let Some(domain) = input.cookie_domain.as_deref()
+        && let Value::Object(map) = &mut result
+    {
+        map.entry("domain".to_string())
+            .or_insert_with(|| json!(domain));
+    }
+
     let result = if pinned {
         annotate_pinned_targeting(result)
     } else {
@@ -1679,6 +1730,68 @@ fn annotate_pinned_targeting(mut result: Value) -> Value {
 /// errors now — `press` uses the extension's native key handling — so the
 /// eval-specific hints are keyed on the action or on the bridge's own
 /// `Evaluate error:` prefix.
+/// Category tag for an eval failure: `syntax`, `timeout`, `restricted`,
+/// `runtime`, or `bridge`.
+///
+/// The extension collapses every evaluation failure into one message —
+/// "Firefox script evaluation failed: … Check page permissions and the
+/// script syntax." — whose advice points at permissions even when the
+/// failure is a plain syntax error in the script itself (SpiderMonkey's
+/// "missing ) in parenthetical" is exactly that). The tag names the real
+/// failure class so the caller can self-correct in one step; the full
+/// original message is always preserved alongside it. Takes the
+/// lowercased message text.
+fn eval_error_category(lower: &str) -> &'static str {
+    if lower.contains("evaluate timed out") || lower.contains("evaluation_timeout") {
+        return "timeout";
+    }
+    if lower.contains("content security policy")
+        || lower.contains("unsafe-eval")
+        || lower.contains("page world is not supported")
+        || lower.contains("main world is not supported")
+        || lower.contains("evaluation_restricted")
+        || lower.contains("restricted_page")
+        || lower.contains("page_world_eval_restricted")
+        || lower.contains("missing host permission")
+    {
+        return "restricted";
+    }
+    const SYNTAX_MARKERS: &[&str] = &[
+        "syntaxerror",
+        "syntax error",
+        "missing ) in parenthetical",
+        "missing ) after argument list",
+        "missing ] in index expression",
+        "missing } in compound statement",
+        "missing : after property",
+        "missing ; before statement",
+        "missing operand",
+        "missing formal parameter",
+        "unexpected token",
+        "unexpected end of input",
+        "invalid or unexpected token",
+        "unterminated string",
+        "unterminated comment",
+        "invalid regular expression",
+        "expected expression",
+        "redeclaration of",
+    ];
+    if SYNTAX_MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return "syntax";
+    }
+    if lower.contains("illegal return")
+        || lower.contains("'return' outside of function")
+        || lower.contains("\"return\" outside of function")
+        || lower.contains("await is only valid in async")
+        || lower.contains("unknown action")
+    {
+        return "bridge";
+    }
+    // Everything else — ReferenceError, TypeError, a page-side throw, the
+    // bridge's EVALUATION_SCRIPT_ERROR — is the script's runtime behaviour.
+    "runtime"
+}
+
 fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
@@ -1709,22 +1822,22 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
             || lower.contains("main world is not supported")
         {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: Firefox reported a script security restriction for this document. Inspect the page with action='snapshot' if available."
+                "[eval-error: restricted] {msg}\n\nHint: Firefox reported a script security restriction for this document. Inspect the page with action='snapshot' if available."
             );
         }
         if lower.contains("evaluate timed out") {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: the script did not finish before its deadline. Use 'timeout_ms' for a longer deadline, or split the operation into smaller steps. A timed-out script may still have performed actions; inspect the page before retrying."
+                "[eval-error: timeout] {msg}\n\nHint: the script did not finish before its deadline. Use 'timeout_ms' for a longer deadline, or split the operation into smaller steps. A timed-out script may still have performed actions; inspect the page before retrying."
             );
         }
         if lower.contains("not a valid url") || lower.contains("invalid url") {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: relative fetch URLs may be resolved against the extension context. Use an absolute URL (for example, new URL(path, location.href).href), or explicitly use 'page_world': true if page-origin execution is needed. Check the target and permissions before retrying a request that can change state."
+                "[eval-error: runtime] {msg}\n\nHint: relative fetch URLs may be resolved against the extension context. Use an absolute URL (for example, new URL(path, location.href).href), or explicitly use 'page_world': true if page-origin execution is needed. Check the target and permissions before retrying a request that can change state."
             );
         }
         if lower.contains("await is only valid in async") {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: top-level `await` is supported by a current bridge, but this error came from an old extension. Update with action='setup', or wrap manually: `return (async () => {{ ... return await fetch(u).then(r => r.text()); }})()`."
+                "[eval-error: bridge] {msg}\n\nHint: top-level `await` is supported by a current bridge, but this error came from an old extension. Update with action='setup', or wrap manually: `return (async () => {{ ... return await fetch(u).then(r => r.text()); }})()`."
             );
         }
         if lower.contains("illegal return statement")
@@ -1732,35 +1845,41 @@ fn enrich_browser_error(action: &str, err: anyhow::Error) -> anyhow::Error {
             || lower.contains("\"return\" outside of function")
         {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: this Firefox extension used an older raw-eval path that rejected `return` and top-level `await`. Run browser action='setup' to install the current extension; AlphaCode also wraps new eval calls for backward compatibility."
+                "[eval-error: bridge] {msg}\n\nHint: this Firefox extension used an older raw-eval path that rejected `return` and top-level `await`. Run browser action='setup' to install the current extension; AlphaCode also wraps new eval calls for backward compatibility."
             );
         }
         if lower.contains("unmatched") && lower.contains("regular expression") {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: a regex literal has an unescaped `)` or `/`. Escape literal parens (`\\(`, `\\)`) and slashes (`\\/`) inside `/.../`, or use `new RegExp(\"...\")` to avoid literal parsing."
+                "[eval-error: syntax] {msg}\n\nHint: a regex literal has an unescaped `)` or `/`. Escape literal parens (`\\(`, `\\)`) and slashes (`\\/`) inside `/.../`, or use `new RegExp(\"...\")` to avoid literal parsing."
             );
         }
         if lower.contains("is not a function") {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: `.text()` exists on fetch Response objects, not on plain strings/arrays. Use `await (await fetch(url)).text()`, and for many URLs use `await Promise.all(urls.map(u => fetch(u).then(r => r.text())))` — `.map(...).catch` is invalid because arrays have no `.catch`."
+                "[eval-error: runtime] {msg}\n\nHint: `.text()` exists on fetch Response objects, not on plain strings/arrays. Use `await (await fetch(url)).text()`, and for many URLs use `await Promise.all(urls.map(u => fetch(u).then(r => r.text())))` — `.map(...).catch` is invalid because arrays have no `.catch`."
             );
         }
         if lower.contains("is not defined") || lower.contains("can't find variable") {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: the script referenced something the isolated eval world cannot see (a page function, variable, or form handler). Retry the same script with 'page_world': true so it runs in the page's own JS context; if the error persists there, the symbol genuinely does not exist on the page."
+                "[eval-error: runtime] {msg}\n\nHint: the script referenced something the isolated eval world cannot see (a page function, variable, or form handler). Retry the same script with 'page_world': true so it runs in the page's own JS context; if the error persists there, the symbol genuinely does not exist on the page."
             );
         }
         if lower.contains("expected expression") {
             return anyhow::anyhow!(
-                "{msg}\n\nHint: JS syntax error — usually a stray `)` / `}}` or an unfinished arrow function. End eval scripts with `return <value>` and check bracket balance. Prefer small scripts: snapshot first, then one focused eval."
+                "[eval-error: syntax] {msg}\n\nHint: JS syntax error — usually a stray `)` / `}}` or an unfinished arrow function. End eval scripts with `return <value>` and check bracket balance. Prefer small scripts: snapshot first, then one focused eval."
+            );
+        }
+        if eval_error_category(&lower) == "syntax" {
+            return anyhow::anyhow!(
+                "[eval-error: syntax] {msg}\n\nHint: Firefox's parser rejected the script — not a page-permission problem (the extension's generic 'check page permissions' advice does not apply here). Two causes look identical in this message; separate them before retrying: (1) a real syntax error in the script — check delimiter balance and string/regex escaping, and end the script with `return <value>`; (2) a bridge/parser limit — eval scripts pass a client-side balance check before they are sent, so if the script's delimiters balance, the extension's own wrapping/parser rejected a valid construct: simplify the script, split it into smaller expressions, or retry with 'page_world': true. Prefer small scripts: snapshot first, then one focused eval."
             );
         }
         // Preserve the bridge's full diagnostic and always provide a concrete
         // recovery route for errors whose browser/extension wording we do not
         // recognize yet. The TUI status row is intentionally compact, but the
         // tool result now remains useful instead of ending at "Firefox script…".
+        let category = eval_error_category(&lower);
         return anyhow::anyhow!(
-            "{msg}\n\nHint: Firefox rejected the script. Run a snapshot to confirm the selected tab and page state, then retry one small expression ending in `return <value>`. If the script uses page-defined variables or functions, set `page_world: true`; otherwise leave it false. Eval is never auto-retried because the first attempt may already have changed the page."
+            "[eval-error: {category}] {msg}\n\nHint: Firefox rejected the script. Run a snapshot to confirm the selected tab and page state, then retry one small expression ending in `return <value>`. If the script uses page-defined variables or functions, set `page_world: true`; otherwise leave it false. Eval is never auto-retried because the first attempt may already have changed the page."
         );
     }
     if (action == "select" || action == "fill_form") && lower.contains("no element") {
@@ -1807,6 +1926,37 @@ fn bridge_is_evaluate(msg: &str) -> bool {
         || lower.contains("firefox script")
 }
 
+/// The classification view of an eval script: the source with leading
+/// whitespace and comments skipped.
+///
+/// Classification ("is this a statement or an expression?") used to look
+/// at the first character of the raw script, so a script that opens with
+/// a comment — `// fetch the rows\nrows.length` — classified as a
+/// *statement* (the `/`), was wrapped verbatim, and its value was silently
+/// discarded: the caller got `undefined` for a perfectly good expression.
+/// A leading regex literal hit the same path. The body that ships is still
+/// built from the original source; only the classification reads the view.
+fn skip_leading_js_comments(source: &str) -> &str {
+    let mut rest = source.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("//") {
+            rest = match after.split_once('\n') {
+                Some((_, tail)) => tail.trim_start(),
+                None => "",
+            };
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            match after.split_once("*/") {
+                Some((_, tail)) => rest = tail.trim_start(),
+                // Unterminated block comment: nothing classifiable follows.
+                // The pre-flight balance check reports the real problem.
+                None => return "",
+            }
+        } else {
+            return rest;
+        }
+    }
+}
+
 /// Convert the public eval forms (`expr`, `return expr`, and top-level
 /// `await`) into one expression that older bridge builds can evaluate too.
 ///
@@ -1825,8 +1975,9 @@ fn bridge_compatible_eval_script(script: &str) -> String {
         trimmed
     }
     .trim();
+    let view = skip_leading_js_comments(source);
     let starts_with_keyword = |keyword: &str| {
-        source.strip_prefix(keyword).is_some_and(|rest| {
+        view.strip_prefix(keyword).is_some_and(|rest| {
             rest.chars()
                 .next()
                 .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '$')
@@ -1839,10 +1990,10 @@ fn bridge_compatible_eval_script(script: &str) -> String {
     let starts_with_statement = STATEMENT_KEYWORDS
         .iter()
         .any(|keyword| starts_with_keyword(keyword))
-        || matches!(source.chars().next(), Some('{' | ';' | '/'))
-        || source.starts_with("\"use strict\"")
-        || source.starts_with("'use strict'");
-    let body = if let Some(awaited) = bare_await_expression(source) {
+        || matches!(view.chars().next(), Some('{' | ';'))
+        || view.starts_with("\"use strict\"")
+        || view.starts_with("'use strict'");
+    let body = if let Some(awaited) = bare_await_expression(view) {
         // A bare `await expr` is a *statement*, so its value was discarded and
         // the caller got `null` back from every
         // "await fetch(u).then(r => r.text())" style script. Returning the
@@ -1876,6 +2027,274 @@ fn bare_await_expression(source: &str) -> Option<&str> {
         return None;
     }
     Some(rest)
+}
+
+/// Pre-flight delimiter/string sanity check for eval scripts.
+///
+/// The bridge wraps the script and ships it to Firefox; a mangled script
+/// (a dropped parenthesis, an unterminated string) came back as a generic
+/// "script evaluation failed" that conflated syntax with page
+/// permissions, costing a full round-trip and a guessing game. This
+/// scanner catches *definite* problems locally: an unbalanced or
+/// mismatched delimiter, an unterminated string/template/regex/comment.
+/// It is deliberately conservative — anything ambiguous scans clean and
+/// Firefox remains the authority — so a clean result never blocks a valid
+/// script. Returns a description of the first definite problem.
+fn eval_script_balance_error(script: &str) -> Option<String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Code,
+        LineComment,
+        BlockComment,
+        SingleQuote,
+        DoubleQuote,
+        Template,
+        Regex,
+        RegexClass,
+    }
+    struct Open {
+        ch: char,
+        at: usize,
+        template_expr: bool,
+        control_head: bool,
+    }
+    const CONTROL_HEADS: &[&str] = &["if", "for", "while", "with", "catch", "switch"];
+    const REGEX_PREFIX_KEYWORDS: &[&str] = &[
+        "return",
+        "typeof",
+        "instanceof",
+        "in",
+        "of",
+        "new",
+        "delete",
+        "void",
+        "do",
+        "else",
+        "case",
+        "yield",
+        "await",
+        "throw",
+    ];
+
+    let chars: Vec<(usize, char)> = script.char_indices().collect();
+    let mut stack: Vec<Open> = Vec::new();
+    let mut state = State::Code;
+    let mut state_start = 0usize;
+    let mut class_fresh = false;
+    // Previous significant token, for the regex-vs-division call.
+    let mut last_word = String::new();
+    let mut word_buf = String::new();
+    let mut last_char: Option<char> = None;
+    let mut last_close_was_control = false;
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (at, ch) = chars[i];
+        let next = chars.get(i + 1).map(|(_, c)| *c);
+        match state {
+            State::LineComment => {
+                if ch == '\n' {
+                    state = State::Code;
+                }
+            }
+            State::BlockComment => {
+                if ch == '*' && next == Some('/') {
+                    state = State::Code;
+                    i += 1;
+                }
+            }
+            State::SingleQuote | State::DoubleQuote => {
+                let quote = if state == State::SingleQuote {
+                    '\''
+                } else {
+                    '"'
+                };
+                if ch == '\\' {
+                    i += 1;
+                } else if ch == quote {
+                    state = State::Code;
+                    last_char = Some('x');
+                    last_word.clear();
+                } else if ch == '\n' {
+                    return Some(format!(
+                        "unterminated string literal starting at character {state_start}"
+                    ));
+                }
+            }
+            State::Template => match ch {
+                '\\' => i += 1,
+                '`' => {
+                    state = State::Code;
+                    last_char = Some('x');
+                    last_word.clear();
+                }
+                '$' if next == Some('{') => {
+                    stack.push(Open {
+                        ch: '{',
+                        at,
+                        template_expr: true,
+                        control_head: false,
+                    });
+                    state = State::Code;
+                    i += 1;
+                }
+                _ => {}
+            },
+            State::Regex => match ch {
+                '\\' => i += 1,
+                '[' => {
+                    state = State::RegexClass;
+                    class_fresh = true;
+                }
+                '/' => {
+                    state = State::Code;
+                    last_char = Some('x');
+                    last_word.clear();
+                }
+                '\n' => {
+                    return Some(format!(
+                        "unterminated regular expression starting at character {state_start}"
+                    ));
+                }
+                _ => {}
+            },
+            State::RegexClass => match ch {
+                '\\' => {
+                    i += 1;
+                    class_fresh = false;
+                }
+                ']' if !class_fresh => state = State::Regex,
+                '\n' => {
+                    return Some(format!(
+                        "unterminated regular expression starting at character {state_start}"
+                    ));
+                }
+                _ => class_fresh = false,
+            },
+            State::Code => {
+                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
+                    word_buf.push(ch);
+                    i += 1;
+                    continue;
+                }
+                if !word_buf.is_empty() {
+                    last_word = std::mem::take(&mut word_buf);
+                    last_char = Some('x');
+                    last_close_was_control = false;
+                }
+                match ch {
+                    '/' if next == Some('/') => {
+                        state = State::LineComment;
+                        i += 1;
+                    }
+                    '/' if next == Some('*') => {
+                        state = State::BlockComment;
+                        state_start = at;
+                        i += 1;
+                    }
+                    '/' => {
+                        let regex_allowed = match last_char {
+                            None => true,
+                            Some(')') => last_close_was_control,
+                            Some('x') => REGEX_PREFIX_KEYWORDS.contains(&last_word.as_str()),
+                            Some(c) => "(,=:[!&|?;{}+-*%<>~^".contains(c),
+                        };
+                        if regex_allowed {
+                            state = State::Regex;
+                            state_start = at;
+                        } else {
+                            last_char = Some('/');
+                        }
+                    }
+                    '\'' => {
+                        state = State::SingleQuote;
+                        state_start = at;
+                    }
+                    '"' => {
+                        state = State::DoubleQuote;
+                        state_start = at;
+                    }
+                    '`' => {
+                        state = State::Template;
+                        state_start = at;
+                    }
+                    '(' | '[' | '{' => {
+                        stack.push(Open {
+                            ch,
+                            at,
+                            template_expr: false,
+                            control_head: ch == '(' && CONTROL_HEADS.contains(&last_word.as_str()),
+                        });
+                        last_char = Some(ch);
+                        last_close_was_control = false;
+                    }
+                    ')' | ']' | '}' => {
+                        let want = match ch {
+                            ')' => '(',
+                            ']' => '[',
+                            _ => '{',
+                        };
+                        match stack.pop() {
+                            None => {
+                                return Some(format!(
+                                    "unexpected '{ch}' at character {at} with nothing open to close"
+                                ));
+                            }
+                            Some(open) if open.ch != want => {
+                                return Some(format!(
+                                    "'{ch}' at character {at} closes the '{}' opened at character {}",
+                                    open.ch, open.at
+                                ));
+                            }
+                            Some(open) => {
+                                if open.template_expr {
+                                    state = State::Template;
+                                }
+                                last_close_was_control = open.control_head;
+                                last_char = Some(ch);
+                            }
+                        }
+                    }
+                    c if c.is_whitespace() => {}
+                    c => {
+                        last_char = Some(c);
+                        last_close_was_control = false;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    match state {
+        State::SingleQuote | State::DoubleQuote => {
+            return Some(format!(
+                "unterminated string literal starting at character {state_start}"
+            ));
+        }
+        State::Template => {
+            return Some(format!(
+                "unterminated template literal starting at character {state_start}"
+            ));
+        }
+        State::Regex | State::RegexClass => {
+            return Some(format!(
+                "unterminated regular expression starting at character {state_start}"
+            ));
+        }
+        State::BlockComment => {
+            return Some(format!(
+                "unterminated block comment starting at character {state_start}"
+            ));
+        }
+        _ => {}
+    }
+    if let Some(open) = stack.last() {
+        return Some(format!(
+            "unclosed '{}' opened at character {} (end of script reached)",
+            open.ch, open.at
+        ));
+    }
+    None
 }
 
 /// Which bridge action backs a given logical action.
@@ -2332,10 +2751,36 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             if script.trim().is_empty() {
                 anyhow::bail!("eval requires a non-empty script");
             }
-            params.insert(
-                "script".into(),
-                json!(bridge_compatible_eval_script(script)),
-            );
+            // Pre-flight: a definitely-broken script (unbalanced delimiter,
+            // unterminated string) fails here with the exact problem and
+            // position instead of after a bridge round-trip as a generic
+            // "script evaluation failed" that blames page permissions.
+            if let Some(problem) = eval_script_balance_error(script) {
+                anyhow::bail!(
+                    "[eval-error: syntax] the script was not sent to Firefox: {problem}. \
+                     This is a syntax error in the script itself. \
+                     Fix the script and re-issue the eval."
+                );
+            }
+            // The wrapped form is checked too, and the two failures are
+            // tagged differently on purpose: a script can be perfectly
+            // valid while the bridge-compatible wrapping breaks it (a
+            // trailing line comment inside a bare-await expression eats
+            // the wrapper's closing parens). Six consecutive field
+            // failures read identically ("missing ) in parenthetical")
+            // because nothing separated "your JS is wrong" from "the
+            // wrapping/parser rejected valid JS" — the tags now do.
+            let wrapped = bridge_compatible_eval_script(script);
+            if let Some(problem) = eval_script_balance_error(&wrapped) {
+                anyhow::bail!(
+                    "[eval-error: bridge] the script was not sent to Firefox: the script itself \
+                     is balanced, but the bridge-wrapped form is not ({problem}). This is a \
+                     wrapping/parser limit, not a syntax error in your script — simplify it \
+                     (move a trailing comment out of the expression, split it into smaller \
+                     steps) and re-issue the eval."
+                );
+            }
+            params.insert("script".into(), json!(wrapped));
             if let Some(page_world) = input.page_world {
                 params.insert("pageWorld".into(), json!(page_world));
             }

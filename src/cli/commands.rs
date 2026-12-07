@@ -1051,9 +1051,15 @@ struct ModelListRouteReport {
 struct RunCommandReport {
     session_id: String,
     provider: String,
-    model: String,
     text: String,
     usage: crate::agent::TokenUsage,
+    /// Where the durable run record lives, when supervision was able to
+    /// create one. A supervising caller (a CI wrapper, a harness, an
+    /// editor) otherwise has to derive the path from the session id and
+    /// the config directory; naming it here keeps that path an output of
+    /// the run instead of a private convention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_record: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1179,6 +1185,8 @@ pub use cloud_sessions::run_cloud_command;
 mod server_commands;
 pub use server_commands::run_server_reload_command;
 pub use server_commands::run_server_stop_command;
+
+mod run_supervisor;
 
 mod single_message;
 pub use single_message::run_single_message_command;

@@ -126,6 +126,65 @@ async fn update_delivery_applies_to_running_task_completion() -> Result<()> {
 }
 
 #[tokio::test]
+async fn update_delivery_to_a_running_task_is_visible_before_the_status_file() -> Result<()> {
+    // A blocking wait disarms the wake and treats the status file flipping to
+    // `wake=false` as proof the running task saw the update before it lets the
+    // task finish. That only holds if `update_delivery` hands the flag to the
+    // live task *first* and persists to the status file after - otherwise the
+    // observer could release the task while its finalize still read the stale
+    // `wake=true`, republishing the wake and double-reporting the completion.
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+
+    let info = manager
+        .spawn_with_notify(
+            "bash",
+            None,
+            "session-delivery-order",
+            true,
+            true,
+            |_output_path| async move {
+                finish_rx.await?;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+
+    manager
+        .update_delivery(&info.task_id, true, false)
+        .await
+        .map_err(|err| anyhow!("update delivery should succeed: {err}"))?;
+    // Immediately after the await returns, the persisted file must already say
+    // `wake=false` (status is written before it returns) *and* the live task
+    // must already hold the disarmed handle - both, with no window between.
+    let persisted = manager
+        .status(&info.task_id)
+        .await
+        .ok_or_else(|| anyhow!("status should exist"))?;
+    assert!(!persisted.wake, "the persisted status must be disarmed");
+    let live = manager
+        .try_is_live_task(&info.task_id)
+        .ok_or_else(|| anyhow!("registry should be readable"))?;
+    assert!(live, "the task must still be registered while running");
+
+    finish_tx
+        .send(())
+        .map_err(|_| anyhow!("task should be waiting"))?;
+    let completed = manager
+        .wait(&info.task_id, Duration::from_secs(5), false)
+        .await
+        .ok_or_else(|| anyhow!("status should exist"))?;
+    assert_eq!(completed.reason, BackgroundTaskWaitReason::Finished);
+    assert!(
+        !completed.task.wake,
+        "a completion disarmed before it finished must not wake the session"
+    );
+    assert_eq!(completed.task.status, BackgroundTaskStatus::Completed);
+    Ok(())
+}
+
+#[tokio::test]
 async fn update_progress_persists_status_and_emits_bus_event() -> Result<()> {
     let tmp = tempdir()?;
     let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());

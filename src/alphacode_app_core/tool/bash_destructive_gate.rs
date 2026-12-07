@@ -51,13 +51,22 @@ pub(super) fn destructive_command_refusal(
         // result is what surfaces it. The command runs when the call is
         // re-issued with a substantive justification (or when the
         // headless opt-in is set); it never runs on this attempt.
+        //
+        // The held command itself is named at the end of the message: the
+        // gate's reason names the targets and the findings, but a hold the
+        // reader cannot tie to the exact command line they issued reads as
+        // an unexplained refusal — and on a long pipeline the *which
+        // command* question is the first one asked.
         crate::alphacode_command_risk::GateOutcome::Prompt { reason } => {
             crate::logging::warn(&format!(
                 "[bash] destructive command held for justification: {}",
                 summarize_command(command)
             ));
 
-            Some(reason)
+            Some(format!(
+                "{reason}\n\nHeld command: `{}`",
+                summarize_command(command)
+            ))
         }
 
         crate::alphacode_command_risk::GateOutcome::Deny { reason } => {
@@ -66,7 +75,10 @@ pub(super) fn destructive_command_refusal(
                 summarize_command(command)
             ));
 
-            Some(reason)
+            Some(format!(
+                "{reason}\n\nDenied command: `{}`",
+                summarize_command(command)
+            ))
         }
     }
 }
@@ -93,17 +105,19 @@ fn summarize_command(command: &str) -> String {
 /// re-issued with a substantive `justification` to run.
 pub(super) fn bash_parameters_schema() -> serde_json::Value {
     let cmd_desc = if cfg!(windows) {
-        "The command to execute in Git Bash (POSIX-compatible). \
-Use POSIX syntax: ls, mv, rm, cp, grep, cat. \
-Forward slashes for paths (C:/Users not C:\\Users). \
-For PowerShell-specific operations, prefix with: \
-powershell -Command '...'. \
-For cmd.exe operations, prefix with: \
-cmd.exe /C '...'. \
-Never mix shell syntaxes."
+        // Kept under the repo's 100-token per-parameter cap (the `bash`
+        // schema is always-on prompt cost). The full wording of a held
+        // command lives in the runtime refusal message, which can afford
+        // to be verbose because it is only paid when a command is held.
+        "The command to execute in Git Bash (POSIX syntax: ls, mv, rm; forward slashes, \
+not backslashes). For PowerShell or cmd.exe, prefix with powershell -Command '...' or \
+cmd.exe /C '...'; never mix shell syntaxes. Deleting or overwriting a target outside the \
+working directory needs a substantive `justification` (25+ chars)."
     } else {
         "The bash command to execute. Put large temporary files under \
-`$ALPHACODE_SCRATCH_DIR`, not `/tmp`."
+`$ALPHACODE_SCRATCH_DIR`, not `/tmp`. \
+Deleting or overwriting a target outside the working directory needs a \
+substantive `justification` (25+ chars)."
     };
 
     serde_json::json!({

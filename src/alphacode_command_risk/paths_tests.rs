@@ -43,6 +43,7 @@ fn ctx() -> RiskContext {
     RiskContext {
         working_dir: Some(cwd()),
         home_dir: Some(home()),
+        resolution_dir: None,
     }
 }
 

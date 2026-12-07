@@ -22,7 +22,10 @@ struct GobusterInput {
     #[serde(default)]
     wordlist: Option<String>,
     /// Threads
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     threads: Option<usize>,
     /// Status codes to match
     #[serde(default)]
@@ -31,10 +34,16 @@ struct GobusterInput {
     #[serde(default)]
     exclude_status: Option<String>,
     /// Follow redirects
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     follow_redirects: bool,
     /// Timeout seconds
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     #[allow(dead_code)]
     timeout: Option<u64>,
     /// Extra headers
@@ -47,7 +56,10 @@ struct GobusterInput {
     #[serde(default)]
     user_agent: Option<String>,
     /// Wildcard detection
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     wildcard: bool,
 }
 

@@ -18,6 +18,15 @@ Use the engagement's scope, request budget and permitted actions throughout.
    ownership through fixture creation or an entitled control, never the ID shape.
 3. Record the public/shared baseline. A public preview, deliberately shared object
    or administrative permission is not an object-authorization bypass.
+4. Establish one named `httpflow` session per actor before any differential
+   request: log in through httpflow's own request flow so the cookies land in
+   that actor's jar, use `set_auth` for bearer actors, or use `import_cookies`
+   with the browser's domain-filtered `get_cookies` capture when the login
+   exists only in the browser. Every cell of the matrix below is recorded from
+   httpflow exchanges. A cell probed through browser-eval `fetch()` or
+   hand-pasted cookies is marked as such in the record and does not close the
+   cell: eval fetch keeps no session, is CSP-blocked on some pages, and yields
+   no structured comparison.
 
 ## Run the differential
 

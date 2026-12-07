@@ -230,6 +230,7 @@ pub(super) fn validate_call(tool: &str, schema: &Value, input: &Value) -> Result
             | "batch"
             | "skill_manage"
             | "alphagrep"
+            | "open"
     ) {
         // These tools perform their own alias/required-field recovery, but a
         // value whose declared structural type is wrong is still not safely
@@ -261,8 +262,19 @@ fn check(schema: &Value, input: &Value, path: &str, depth: usize) -> Result<(), 
             .filter(|key| !object.contains_key(*key))
             .collect();
         if !missing.is_empty() {
+            // Name the keys that WERE received (never values): the common
+            // case is a near-miss field name — `url` sent where `target`
+            // is required — and the received list is what lets the caller
+            // see the mismatch in one glance instead of re-reading the
+            // schema.
+            let received: Vec<&str> = object.keys().map(String::as_str).collect();
+            let received_note = if received.is_empty() {
+                "No arguments were received.".to_string()
+            } else {
+                format!("Received arguments: {}.", received.join(", "))
+            };
             return Err(format!(
-                "Missing required arguments at {path}: {}. Correct the arguments before retrying.",
+                "Missing required arguments at {path}: {}. {received_note} Correct the arguments before retrying.",
                 missing.join(", ")
             ));
         }
@@ -636,6 +648,50 @@ mod tests {
             validate_call("skill_manage", &schema, &input).is_ok(),
             "skill_manage must accept the `skill` alias it advertises recovery for"
         );
+    }
+
+    /// `open` accepts `url`/`path` as aliases for `target`: in a hunt the
+    /// model reaches for the URL it wants to open and names the field
+    /// `url`, and the desktop opener's own parser is the layer that
+    /// recovers it.
+    #[test]
+    fn open_alias_recovery_is_not_blocked_by_preflight() {
+        let schema = json!({
+            "required": ["target"],
+            "properties": {
+                "target": {"type": "string"},
+                "action": {"type": "string"}
+            }
+        });
+        assert!(validate_call("open", &schema, &json!({"url": "https://example.com"})).is_ok());
+        assert!(validate_call("open", &schema, &json!({"path": "/tmp/x"})).is_ok());
+        // A non-exempt tool with the same schema keeps the strict check.
+        assert!(
+            validate_call(
+                "other_tool",
+                &schema,
+                &json!({"url": "https://example.com"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn missing_required_error_names_received_keys_not_values() {
+        let schema = json!({"required": ["target"]});
+        let error =
+            validate_required(&schema, &json!({"url": "https://secret.example"})).unwrap_err();
+        assert!(
+            error.contains("Missing required arguments at $: target"),
+            "{error}"
+        );
+        assert!(error.contains("Received arguments: url"), "{error}");
+        assert!(
+            !error.contains("secret.example"),
+            "values stay private: {error}"
+        );
+        let error = validate_required(&schema, &json!({})).unwrap_err();
+        assert!(error.contains("No arguments were received."), "{error}");
     }
 
     /// `alphagrep` accepts `pattern`/`file_path`/`include` aliases for the

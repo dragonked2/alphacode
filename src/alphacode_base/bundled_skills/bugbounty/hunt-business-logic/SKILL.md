@@ -302,6 +302,67 @@ and belong in one report as one root cause.
   cart: the invariant that matters is the charged total, not the cart
   echo.
 
+## CHAINING — MULTI-STEP WORKFLOWS AS ONE ATTACK
+
+The invariant tables test one transition at a time. The expensive
+bugs live *between* transitions: a state created at step 1 is trusted
+at step 4 by code that never re-checks how it got there. Model the
+whole workflow as a chain and attack the links.
+
+**Draw the chain before testing it.** For each revenue-bearing flow
+write the state sequence and what each step trusts from the last:
+
+```
+cart ──apply coupon──▶ discounted cart ──checkout──▶ pending order
+     ──payment──▶ paid order ──fulfil──▶ entitlement / membership
+```
+
+Per step, record: the state the step *requires*, the state it
+*produces*, and which fields of the produced state the next step
+takes on faith (price, discount, tier, quantity, account binding).
+
+**Keep a state ledger, not a request log.** One row per step per
+actor: session used, state snapshot re-read after the step (cart
+total, applied coupons, order status, tier), and the token/session
+rotations the step performed. Sessions persist across the whole
+chain — one httpflow session per actor, carried end to end; when a
+step rotates a credential (login, payment, tier change), install the
+new one in that session at that step and note the rotation, because
+a chain tested with a stale session proves the stale session, not
+the workflow.
+
+**Prerequisite chains per attack.** Every chain attack names what
+must be true before it starts; if a prerequisite is missing, build
+it through the legitimate flow first — never assume it:
+
+| Attack | Prerequisite chain | Final-state proof |
+| --- | --- | --- |
+| Coupon forged/replayed at checkout | cart with eligible items → coupon state known (rung: hunt-jwt coupon path or C-table) → checkout endpoint identified | re-read order total reflects a discount never legitimately issued |
+| Pay at one tier, receive another | account at tier A → payment flow for tier B reachable → fulfilment reads tier from a client-influenced state | entitlement re-read shows tier B while payment record shows tier A (or none) |
+| Refund the money, keep the goods/state | paid order → refund completes → fulfilment/entitlement state captured before *and* after | post-refund state still carries the paid benefit |
+| Skip the payment link | order in pending state → fulfil/confirm endpoint callable → no payment record exists | order reads PAID/fulfilled with zero payment rows beside it |
+| Cross-actor step splice | A's chain paused mid-state → B's session presents A's state id at the next step | the step executes against A's state under B's authority |
+
+**The three chain moves** (each is one variable changed from the
+legitimate chain, everything else identical):
+
+1. **Skip** — call step N+1 without step N (the state-machine table
+   above, executed as a chain rather than a single probe).
+2. **Replay** — execute a step twice with the same pre-state
+   (coupon apply, payment confirm, fulfil) and read the end state.
+3. **Splice** — carry an identifier/state from one actor's chain
+   (or an earlier, cheaper chain of your own) into a later step of
+   another chain.
+
+**Proof is at the final state, never the request.** A chain attack
+is proven when the *end* of the workflow persists wrong: the order
+total, the membership tier on re-read, the entitlement list — read
+fresh after the chain settles, control account's identical chain
+beside it. A 200 mid-chain is a link flexing, not the chain broken.
+Dead ends are recorded per link ("step 3 re-validates the discount
+server-side — chain dead at the payment link"), so the next run
+knows which link held instead of re-walking the whole chain.
+
 ## REPORTING CHECKLIST
 
 - [ ] Invariant stated as a rule, with the table cell that failed

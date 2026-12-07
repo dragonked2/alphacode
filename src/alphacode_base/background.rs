@@ -1215,6 +1215,17 @@ impl BackgroundTaskManager {
         let Some(mut status) = self.read_status_file(&status_path).await else {
             return Ok(None);
         };
+        // Tell the live task first. A running task reads these flags at
+        // finalize time to decide whether its completion wakes the session, so
+        // a blocking wait that disarms the wake must have the flag in effect
+        // *before* it can observe the disarmed status file and stop waiting.
+        // Persisting first left a window where an observer saw `wake=false` in
+        // the file and released the task, yet the task's finalize still read
+        // the stale `wake=true` flag and republished the wake - the double
+        // report the disarm exists to prevent.
+        if let Some(task) = self.tasks.read().await.get(task_id) {
+            let _ = task.delivery_flags.send((notify, wake));
+        }
         status.notify = notify;
         status.wake = wake;
         let event_status = status.status.clone();
@@ -1232,10 +1243,6 @@ impl BackgroundTaskManager {
             },
         );
         self.write_status_file(&status_path, &status).await;
-
-        if let Some(task) = self.tasks.read().await.get(task_id) {
-            let _ = task.delivery_flags.send((notify, wake));
-        }
 
         Ok(Some(status))
     }

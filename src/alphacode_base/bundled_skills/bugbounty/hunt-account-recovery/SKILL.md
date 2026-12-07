@@ -103,6 +103,53 @@ report states the answer space estimate, the measured attempt
 budget, and what a correct answer buys — those three numbers are
 the finding.
 
+## 9. THE SECURITY-QUESTION RESET — RUN IT AS A WORKFLOW
+
+§8 is the analysis; this is the procedure. Run it end to end
+against accounts you own (your second test account is the target)
+or a lab target whose scope says so — on a third-party program the
+deliverable is §8's three numbers measured on your *own* account,
+not a stranger's completed reset.
+
+1. **Identify the exact gate.** Start the reset for the target
+   account and record the precise question asked, the answer format
+   the form implies (free text, date picker, dropdown), and whether
+   the question itself is revealed before any proof — a flow that
+   shows the question to anyone who types an email has already
+   given away half the credential.
+2. **Enumerate the public data surfaces.** Before guessing
+   anything, list where this person's facts legitimately live:
+   the app's own public profile and public API views of the user
+   (reviews, posts, leaderboards under the account), social
+   profiles under the same handle, photo captions and comments,
+   public records for the question types that have them. Each
+   surface is either mined or recorded as checked-and-empty.
+3. **Build the candidate list, sourced.** Per question type,
+   candidates come from step 2's surfaces first (the pet named in
+   a post, the hometown in a profile, the favourite visible in a
+   review) — every candidate carries its source. Only when the
+   public surfaces are empty do generic high-frequency answers
+   (top pet names, top cities) enter the list, and they enter
+   labelled as generic, because their success proves a different
+   (weaker) claim than a sourced answer does.
+4. **Order and spend the budget.** §8 measured the attempt budget;
+   spend it strongest-provenance first, one candidate per attempt,
+   and stop at budget − 1 — the last attempt is never spent, so a
+   wrong measurement of the budget cannot lock the account as your
+   final act. Record every attempt and its response; a response
+   that changes shape mid-list (oracle behaviour from §8) reorders
+   the remaining candidates.
+5. **Proof is the completed reset.** A correct answer is proven
+   only by finishing the flow: password rotated, login with the
+   new password succeeds, and the post-recovery survivors from §7
+   are checked. "The form accepted an answer" without the login
+   is a candidate, not a recovery.
+6. **Record the dead ends.** Budget exhausted with sourced
+   candidates unspent, question not enumerable, or no public
+   surface yielding candidates — each closes the class with its
+   reason named, so the report distinguishes "the gate held
+   against a sourced attack" from "nobody tried the gate".
+
 ## REPORTING CHECKLIST
 - Draw the state machine in the report: which transition you attacked, what proof you supplied, what a legitimate owner would have supplied.
 - Two owned accounts for every cross-account claim; redact tokens after demonstrating validity (show prefix + server acceptance, rotate immediately).

@@ -292,3 +292,25 @@ Optional — only if you're touching this code anyway.
 - ✅ "This works, but might be clearer as..."
 - ✅ "Great solution! One thing to consider..."
 - ✅ "I'm not sure I understand this part — can you explain?"
+
+## 8. Evidence Discipline — Cite the Line, Never Invent
+
+A review finding is a claim about code. Every claim must be earned from the text, not from what the code *probably* does.
+
+### The no-invention rule
+
+- **Every finding carries a `file:line` citation** to the exact line that proves it. No citation, no finding — downgrade it to a question or drop it.
+- **Re-read the cited region before filing.** Open the file at the citation and read the enclosing function end to end. Most fabricated findings die here: the "undefined" variable that is assigned two lines earlier, the "missing" null check that sits three lines above, the "unhandled" error that the caller handles.
+- **Never assert a runtime error you have not traced.** Before claiming a `NameError`/`ReferenceError`/undefined variable, scan the whole enclosing scope — parameters, assignments, loop variables, imports — for a definition. Before claiming a crash, name the exact input that reaches the exact line.
+- **Distinguish "I read this" from "I infer this."** If a finding rests on behaviour in code you did not open (a library, another service, a generated file), say so and mark it unverified instead of stating it as fact.
+- A citation check runs over final reports: a citation that is past the end of the file, or whose cited function assigns the "undefined" variable, is flagged as contradicted. Write findings that survive it.
+
+### The intended-behaviour logic pass
+
+Syntax-level review misses the defects that ship: code that runs fine but does the wrong thing. After the checklists, walk each changed function once more asking only "does this compute what it intends?"
+
+- **Pagination and slicing** — page/offset arithmetic: does page 2 start exactly where page 1 ended? `offset = page * size` vs `(page - 1) * size`; `items[offset..offset + size]` vs an inclusive end; a `limit + 1` probe row leaking into results. Off-by-one here passes every happy-path test with one page of data.
+- **Boundary arithmetic** — first/last element, empty input, exactly-at-limit input, `<` vs `<=` against a maximum, half-open vs closed ranges, 0-based vs 1-based IDs crossing a boundary.
+- **Inverted or drifted conditions** — negated predicates after refactors, `&&`/`||` swaps, early-return guards that now exclude the case they protected, flags whose meaning flipped at one call site but not the other.
+- **Accumulation and state** — counters that reset per page/chunk instead of per run, caches keyed without the tenant/user dimension, retries that re-apply non-idempotent effects.
+- For each candidate defect, state the concrete input and the wrong output it produces ("with 21 items and page size 10, page 3 returns item 21 twice and never returns item 20"). If you cannot construct that example, it is a question, not a finding.
