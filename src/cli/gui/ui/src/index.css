@@ -860,10 +860,17 @@ kbd {
   }
 }
 
+/* The composer band spans the whole column in the canvas colour; its content is centred in a readable
+   width by padding, so nothing of a different shade shows beside the input. */
 .ac-composer {
-  inline-size: min(100%, 56rem);
-  margin-inline: auto;
+  inline-size: 100%;
+  padding-inline: max(1rem, calc((100% - 56rem) / 2)) !important;
 }
+@keyframes acBusy { 0%, 100% { border-color: var(--ac-border); } 50% { border-color: var(--ac-border-glow); } }
+.ac-composer-editor[data-busy] { animation: acBusy 1.8s ease-in-out infinite; }
+/* Paragraph margins belong between blocks, not around the first and last one in a bubble. */
+.ac-markdown > :first-child { margin-block-start: 0; }
+.ac-markdown > :last-child { margin-block-end: 0; }
 
 .ac-transcript :is(pre, table) { max-inline-size: 100%; }
 .ac-transcript pre { overscroll-behavior-inline: contain; }

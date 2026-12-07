@@ -991,6 +991,7 @@ ${detail.prompt}` : detail.prompt;
 
       <div
         className="ac-composer-editor rounded-2xl overflow-visible transition-colors"
+        data-busy={isStreaming || undefined}
         style={{
           background: 'var(--ac-bg-surface)',
           border: '1px solid var(--ac-border)',
@@ -1045,7 +1046,7 @@ ${detail.prompt}` : detail.prompt;
               <span className="max-w-[180px] truncate">
                 {connection === 'connected' && selectedModel ? selectedModel.name : modelStatus}
               </span>
-              {selectedModel?.provider && (
+              {selectedModel?.provider && !selectedModel.name.toLowerCase().includes(selectedModel.provider.toLowerCase()) && (
                 <span className="hidden sm:inline text-[11px] font-normal" style={{ color: 'var(--ac-text-dim)' }}>
                   {selectedModel.provider}
                 </span>
@@ -1165,13 +1166,6 @@ ${detail.prompt}` : detail.prompt;
             <Wrench size={12} aria-hidden="true" />
             <span>{toolCount > 0 ? `${toolCount} ${isAr ? 'أداة' : 'Tools'}` : (isAr ? 'الأدوات' : 'Tools')}</span>
           </button>
-
-          {/* History prompt indicator hint */}
-          {promptHistory.length > 0 && !text && (
-            <span className="hidden sm:inline-block text-[10px] font-mono" style={{ color: 'var(--ac-text-dim)' }}>
-              (↑ {isAr ? 'السجل' : 'history'})
-            </span>
-          )}
 
           <div className="flex-1" />
 
@@ -1408,7 +1402,7 @@ ${detail.prompt}` : detail.prompt;
                 ? (isAr ? 'Enter يوجّه رسالة إلى الدور الجاري' : 'Enter queues a steering message for the running turn')
                 : (isAr ? 'الوكيل يعمل — اكتب لتوجيهه' : 'Agent is working — type to steer it')
               : activeWorkspacePath
-              ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد · اسحب الملفات هنا' : 'Enter to send · Shift+Enter for newline · drop files to attach')
+              ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for a new line')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
 
