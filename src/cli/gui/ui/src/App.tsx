@@ -266,7 +266,6 @@ export default function App() {
     setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev.filter(w => normalizeWsKey(w) !== key) : prev));
   }, []);
   useEffect(() => { saveHiddenWorkspaces(hiddenWorkspaces); }, [hiddenWorkspaces]);
-  const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
   const [pinnedChats, setPinnedChats] = useState<string[]>([]);
   const pinnedChatsRef = useRef<string[]>(pinnedChats);
   pinnedChatsRef.current = pinnedChats;
@@ -388,13 +387,6 @@ export default function App() {
           }
           if (Array.isArray(st.pinned_workspaces)) {
             setPinnedWorkspaces(st.pinned_workspaces);
-          }
-          if (Array.isArray(st.collapsed_workspaces)) {
-            const nextCollapsed: Record<string, boolean> = {};
-            st.collapsed_workspaces.forEach(p => {
-              nextCollapsed[p] = true;
-            });
-            setCollapsedWorkspaces(nextCollapsed);
           }
           if (Array.isArray(st.pinned_chats)) {
             setPinnedChats(st.pinned_chats);
@@ -981,18 +973,6 @@ export default function App() {
     [chatError?.id, chats, workingDir, setActiveTab, setSidebarOpen],
   );
 
-  const handleToggleCollapseWorkspace = useCallback(async (wsPath: string) => {
-    const key = normalizeWsKey(wsPath);
-    const collapsed = !(collapsedWorkspaces[wsPath] || collapsedWorkspaces[key]);
-    setWorkspaceError('');
-    try {
-      await bridge.collapseWorkspace(wsPath, collapsed);
-      setCollapsedWorkspaces(prev => ({ ...prev, [wsPath]: collapsed, [key]: collapsed }));
-    } catch (error) {
-      setWorkspaceError(error instanceof Error ? error.message : String(error));
-    }
-  }, [collapsedWorkspaces]);
-
   const handlePinWorkspace = useCallback(async (wsPath: string, pin: boolean) => {
     const key = normalizeWsKey(wsPath);
     setWorkspaceError('');
@@ -1017,9 +997,6 @@ export default function App() {
       setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev : [...prev, wsPath]));
       setSavedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
       setPinnedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
-      setCollapsedWorkspaces(prev => Object.fromEntries(
-        Object.entries(prev).filter(([path]) => normalizeWsKey(path) !== key),
-      ));
       if (normalizeWsKey(bridge.getActiveWorkingDir()) === key) bridge.setActiveWorkingDir('');
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
@@ -1330,8 +1307,6 @@ export default function App() {
               savedWorkspaces={savedWorkspaces}
               hiddenWorkspaces={hiddenWorkspaces}
               pinnedWorkspaces={pinnedWorkspaces}
-              collapsedWorkspaces={collapsedWorkspaces}
-              onToggleCollapseWorkspace={handleToggleCollapseWorkspace}
               onPinWorkspace={handlePinWorkspace}
               onRemoveWorkspace={handleRemoveWorkspace}
               onSelectWorkspace={handleSelectWorkspace}
