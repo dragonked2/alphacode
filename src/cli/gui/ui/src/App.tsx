@@ -256,6 +256,12 @@ export default function App() {
   const [workingDir, setWorkingDir] = useState<string>('');
   const [savedWorkspaces, setSavedWorkspaces] = useState<string[]>([]);
   const [pinnedWorkspaces, setPinnedWorkspaces] = useState<string[]>([]);
+  const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
+  const [pinnedChats, setPinnedChats] = useState<string[]>([]);
+  const pinnedChatsRef = useRef<string[]>(pinnedChats);
+  pinnedChatsRef.current = pinnedChats;
+  const userInteractedRef = useRef(false);
+  const ownedSessionIdRef = useRef<string>('');
   // Folders the user removed from the sidebar. Their chats still exist; the folder just stops being listed
   // until it is opened or used again.
   const [hiddenWorkspaces, setHiddenWorkspaces] = useState<string[]>(loadHiddenWorkspaces);
@@ -265,12 +271,6 @@ export default function App() {
     setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev.filter(w => normalizeWsKey(w) !== key) : prev));
   }, []);
   useEffect(() => { saveHiddenWorkspaces(hiddenWorkspaces); }, [hiddenWorkspaces]);
-  const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
-  const [pinnedChats, setPinnedChats] = useState<string[]>([]);
-  const pinnedChatsRef = useRef<string[]>(pinnedChats);
-  pinnedChatsRef.current = pinnedChats;
-  const userInteractedRef = useRef(false);
-  const ownedSessionIdRef = useRef<string>('');
   const guiStateHydratedRef = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowState>({ todos: [], agents: [], plan: '', swarmMessages: [] });
   const [isStreaming, setIsStreaming] = useState(false);
