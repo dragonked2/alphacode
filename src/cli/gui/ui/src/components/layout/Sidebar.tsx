@@ -311,7 +311,13 @@ export function Sidebar({
     });
   }
   const pendingDelete = undoState.pending;
-  const requestDelete = (chat: Chat) => undoRef.current?.request(chat);
+  const requestDelete = (chat: Chat) => {
+    // Deleting the chat that is open: leave it for a fresh chat now. Otherwise the deleted chat stays on
+    // screen for the whole undo window and then swaps abruptly. Undo brings the row back in the list; it
+    // does not reopen it. (An unsent draft has nothing to leave: it is the fresh chat already.)
+    if (chat.id === activeChatId && chat.id !== '__companion__') onNewChat(workingDir || undefined);
+    undoRef.current?.request(chat);
+  };
   const undoDelete = () => undoRef.current?.undo();
 
   // Closing the sidebar means the user moved on: finish the delete rather than drop it.
