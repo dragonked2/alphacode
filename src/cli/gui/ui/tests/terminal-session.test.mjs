@@ -18,6 +18,10 @@ test('cd forms', () => {
   assert.deepEqual(m.parseBuiltin('cd my folder'), { kind: 'cd', arg: 'my folder' });
 });
 
+test('an unclosed quote from folder completion still parses', () => {
+  assert.deepEqual(m.parseBuiltin('cd "my stuff/'), { kind: 'cd', arg: 'my stuff/' });
+});
+
 test('exit, pwd, open, help', () => {
   assert.deepEqual(m.parseBuiltin('exit'), { kind: 'exit' });
   assert.deepEqual(m.parseBuiltin('pwd'), { kind: 'pwd' });

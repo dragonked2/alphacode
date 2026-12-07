@@ -11,6 +11,9 @@ import {
   ChevronDown,
   ChevronUp,
   ArrowDown,
+  Folder,
+  Clock,
+  Command,
 } from 'lucide-react';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
@@ -24,6 +27,14 @@ import {
   folderName,
   type TerminalBuiltin,
 } from '../../utils/terminalSession';
+import {
+  commandSuggestions,
+  folderSuggestions,
+  pathContext,
+  listDirScript,
+  type Suggestion,
+  type SlashCommandInfo,
+} from '../../utils/terminalSuggest';
 
 export interface CommandHistoryItem {
   id: string;
@@ -121,6 +132,13 @@ export function TerminalPane({
   const [isMaximized, setIsMaximized] = useState(false);
   const commandHistory = useRef<string[]>(loadCommandHistory());
   const inputRef = useRef<HTMLInputElement>(null);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [selected, setSelected] = useState(-1);
+  const [dismissed, setDismissed] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const slashCommands = useRef<SlashCommandInfo[] | null>(null);
+  const dirCache = useRef(new Map<string, string[]>());
+  const suggestSeq = useRef(0);
 
   const runningRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -144,6 +162,77 @@ export function TerminalPane({
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [active, history, isRunning]);
+
+  // The assistant: suggest commands as you type, and folder names after `cd` / `open`.
+  useEffect(() => {
+    const seq = ++suggestSeq.current;
+    const show = (list: Suggestion[]) => {
+      if (seq !== suggestSeq.current) return;
+      setSuggestions(list);
+      setSelected(-1);
+    };
+    if (isRunning || historyIndex !== null || !inputVal.trim()) {
+      show([]);
+      return;
+    }
+    const pathCtx = pathContext(inputVal);
+    if (!pathCtx) {
+      if (inputVal.startsWith('/') && slashCommands.current === null) {
+        slashCommands.current = [];
+        bridge
+          .fetchSlashCommands()
+          .then(list => {
+            slashCommands.current = list.map(c => ({ name: c.name, help: c.help }));
+            if (seq === suggestSeq.current) {
+              show(commandSuggestions(inputVal, { history: commandHistory.current, slash: slashCommands.current }));
+            }
+          })
+          .catch(() => undefined);
+      }
+      show(commandSuggestions(inputVal, { history: commandHistory.current, slash: slashCommands.current ?? [] }));
+      return;
+    }
+    const from = cwd || workingDir;
+    const windows = from ? isWindowsPath(from) : /win/i.test(navigator.platform);
+    const key = `${from}|${pathCtx.dirPart}`;
+    const cached = dirCache.current.get(key);
+    if (cached) {
+      show(folderSuggestions(pathCtx, cached, windows));
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await bridge.shellExec(listDirScript(pathCtx.dirPart, windows), from || undefined, 6000);
+        const entries =
+          res.exit_code === 0
+            ? (res.stdout || '')
+                .split(/[\r\n]+/)
+                .map(l => l.trim())
+                .filter(Boolean)
+            : [];
+        dirCache.current.set(key, entries);
+        show(folderSuggestions(pathCtx, entries, windows));
+      } catch {
+        show([]);
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [inputVal, cwd, workingDir, isRunning, historyIndex]);
+
+  const popupOpen = inputFocused && !dismissed && suggestions.length > 0;
+
+  const acceptSuggestion = useCallback(
+    (index: number) => {
+      const choice = suggestions[index];
+      if (!choice) return;
+      setInputVal(choice.insert);
+      setHistoryIndex(null);
+      setDismissed(false);
+      setSelected(-1);
+      inputRef.current?.focus({ preventScroll: true });
+    },
+    [suggestions],
+  );
 
   /** Put the caret back in the prompt, unless the user is in the middle of selecting output to copy. */
   const focusPrompt = useCallback(() => {
@@ -258,6 +347,7 @@ export function TerminalPane({
       return;
     }
 
+    dirCache.current.clear();
     const recalled = commandHistory.current.filter(c => c !== trimmed);
     recalled.push(trimmed);
     commandHistory.current = recalled.slice(-HISTORY_LIMIT);
@@ -444,6 +534,34 @@ export function TerminalPane({
       return;
     }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (popupOpen) {
+      const count = suggestions.length;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelected(i => (i + 1) % count);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelected(i => (i <= 0 ? count - 1 : i - 1));
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        acceptSuggestion(selected >= 0 ? selected : 0);
+        return;
+      }
+      if (e.key === 'Enter' && selected >= 0) {
+        e.preventDefault();
+        acceptSuggestion(selected);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissed(true);
+        return;
+      }
+    }
     if (e.key === 'Enter') {
       e.preventDefault();
       execute(inputVal);
@@ -596,7 +714,28 @@ export function TerminalPane({
         </div>
 
         {/* Prompt */}
-        <div className="shrink-0 border-t border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] px-3 pt-2 pb-3 space-y-2">
+        <div className="relative shrink-0 border-t border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] px-3 pt-2 pb-3 space-y-2">
+          {popupOpen && (
+            <div className="absolute inset-x-3 bottom-full z-10 mb-1 overflow-hidden rounded-lg border border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] shadow-xl">
+              <ul id="terminal-suggestions" role="listbox" aria-label={isAr ? 'اقتراحات' : 'Suggestions'} className="max-h-56 overflow-y-auto py-1 font-mono text-[13px]" dir="ltr">
+                {suggestions.map((sug, i) => (
+                  <SuggestionRow
+                    key={sug.id}
+                    suggestion={sug}
+                    index={i}
+                    active={i === selected}
+                    typed={sug.kind === 'folder' ? (pathContext(inputVal)?.partial ?? '') : inputVal.trimStart()}
+                    onPick={() => acceptSuggestion(i)}
+                  />
+                ))}
+              </ul>
+              <div className="flex items-center gap-3 border-t border-[var(--ac-term-border)] px-3 py-1 text-[10px] text-[var(--ac-text-dim)] font-sans select-none">
+                <span><kbd className="font-mono">Tab</kbd> {isAr ? 'إكمال' : 'complete'}</span>
+                <span><kbd className="font-mono">↑↓</kbd> {isAr ? 'اختيار' : 'choose'}</span>
+                <span><kbd className="font-mono">Esc</kbd> {isAr ? 'إغلاق' : 'close'}</span>
+              </div>
+            </div>
+          )}
           {history.length > 0 && (
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
               {QUICK_COMMANDS.map(qc => (
@@ -616,7 +755,15 @@ export function TerminalPane({
               onChange={e => {
                 setInputVal(e.target.value);
                 setHistoryIndex(null);
+                setDismissed(false);
               }}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
+              role="combobox"
+              aria-expanded={popupOpen}
+              aria-controls="terminal-suggestions"
+              aria-autocomplete="list"
+              aria-activedescendant={popupOpen && selected >= 0 ? `terminal-suggestion-${selected}` : undefined}
               onKeyDown={handleKeyDown}
               aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
               placeholder={isRunning ? (isAr ? 'جارٍ تنفيذ أمر…' : 'Waiting for the running command…') : (isAr ? 'أدخل أمرًا أو /help' : 'Type a command or /help')}
@@ -642,6 +789,46 @@ export function TerminalPane({
         </div>
       </div>
     </>
+  );
+}
+
+function SuggestionRow({
+  suggestion,
+  index,
+  active,
+  typed,
+  onPick,
+}: {
+  suggestion: Suggestion;
+  index: number;
+  active: boolean;
+  typed: string;
+  onPick: () => void;
+}) {
+  const matched = suggestion.label.toLowerCase().startsWith(typed.toLowerCase()) ? typed.length : 0;
+  const Icon = suggestion.kind === 'folder' ? Folder : suggestion.kind === 'history' ? Clock : suggestion.kind === 'slash' ? Command : Terminal;
+  return (
+    <li
+      id={`terminal-suggestion-${index}`}
+      role="option"
+      aria-selected={active}
+      // mousedown, not click: the input must not lose focus when a row is picked.
+      onMouseDown={e => {
+        e.preventDefault();
+        onPick();
+      }}
+      className={cn(
+        'flex cursor-pointer items-center gap-2 px-3 py-1',
+        active ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-text)]' : 'text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)]',
+      )}
+    >
+      <Icon size={13} className={cn('shrink-0', suggestion.kind === 'folder' ? 'text-ac-gold' : 'text-[var(--ac-text-dim)]')} aria-hidden="true" />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-semibold text-[var(--ac-text)]">{suggestion.label.slice(0, matched)}</span>
+        {suggestion.label.slice(matched)}
+      </span>
+      {suggestion.detail && <span className="shrink-0 font-sans text-[11px] text-[var(--ac-text-dim)]">{suggestion.detail}</span>}
+    </li>
   );
 }
 

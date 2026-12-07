@@ -10,9 +10,10 @@ export type TerminalBuiltin =
 /** Split a line into words, honouring single and double quotes. */
 function words(line: string): string[] {
   const out: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  // The third alternative accepts a quote that was never closed, which folder completion leaves open.
+  const re = /"([^"]*)"|'([^']*)'|"([^"]*)$|(\S+)/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(line)) !== null) out.push(m[1] ?? m[2] ?? m[3] ?? '');
+  while ((m = re.exec(line)) !== null) out.push(m[1] ?? m[2] ?? m[3] ?? m[4] ?? '');
   return out;
 }
 
