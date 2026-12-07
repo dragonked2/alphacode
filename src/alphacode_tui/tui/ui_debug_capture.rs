@@ -188,6 +188,29 @@ mod tests {
     }
 
     #[test]
+    fn session_panel_over_full_width_rtl_rows_is_dropped() {
+        // The reported Arabic-session geometry: the transcript's tail lines
+        // are wrapped Arabic prose running the full terminal width, so the
+        // measured right margin is 0 on every covered row. A bottom-right
+        // Session (Overview) placement seated there — as the screenshot
+        // showed it, painted over the latest message — must be suppressed,
+        // never rendered over the text.
+        let area = Rect::new(0, 0, 120, 10);
+        let margins = Margins {
+            right_widths: vec![0; 10],
+            left_widths: vec![0; 10],
+            centered: false,
+            ..Default::default()
+        };
+        let panel = placement(Side::Right, 84, 4, 36, 6);
+        assert!(widget_overlaps_content(&panel, area, &margins));
+        assert!(
+            retain_margin_safe_widgets(vec![panel], area, &margins).is_empty(),
+            "a panel over full-width rows must be dropped, not painted"
+        );
+    }
+
+    #[test]
     fn widget_on_row_without_recorded_margin_intrudes() {
         let area = Rect::new(0, 0, 80, 5);
         let margins = Margins {

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -49,6 +49,42 @@ pub(super) struct SyncStats {
     pub synced: usize,
     pub removed: usize,
     pub skipped: usize,
+    /// Files whose (mtime, len) stamp matched the previous sync and were
+    /// therefore not re-read or re-parsed.
+    pub unchanged: usize,
+}
+
+/// App-state key holding the per-file (mtime, len) stamps recorded by the
+/// last `sync_sessions_index`, keyed by session file stem.
+const SESSION_INDEX_STAMPS_KEY: &str = "session_index_file_stamps_v1";
+
+/// (mtime, len) stamp for one file; "absent" when it cannot be stat'ed.
+fn file_stamp(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            format!("{mtime_nanos}:{}", meta.len())
+        }
+        Err(_) => "absent".to_string(),
+    }
+}
+
+/// Combined stamp over a session's snapshot AND its journal. The journal
+/// must be included: `Session::load_from_path` replays it, and a session
+/// whose recent activity was appended to the journal without a snapshot
+/// checkpoint would otherwise look unchanged to the incremental sync.
+fn session_files_stamp(snapshot_path: &Path) -> String {
+    let journal_path = crate::session::session_journal_path_from_snapshot(snapshot_path);
+    format!(
+        "{}|{}",
+        file_stamp(snapshot_path),
+        file_stamp(&journal_path)
+    )
 }
 
 pub(super) fn db_path() -> Result<PathBuf> {
@@ -710,11 +746,28 @@ impl GuiDb {
     }
 
     /// Synchronize the `chats` table with `~/.alphacode/sessions/<id>.json`.
+    ///
+    /// Incremental: a session file whose (mtime, len) stamp matches the stamp
+    /// recorded by the previous sync is not re-read or re-parsed — its row is
+    /// already in the table. Only new or changed files pay the full
+    /// `Session::load_from_path` parse, so listing chats costs in proportion
+    /// to what changed instead of to total transcript bytes. The resulting
+    /// table is identical to a full sync.
     pub fn sync_sessions_index(&self, sessions_dir: &Path) -> Result<SyncStats> {
         let mut stats = SyncStats::default();
         if !sessions_dir.is_dir() {
             return Ok(stats);
         }
+
+        let mut stamps: HashMap<String, String> = self
+            .get_app_state(SESSION_INDEX_STAMPS_KEY)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let existing_ids: HashSet<String> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM chats")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<HashSet<_>, _>>()?
+        };
 
         let mut seen_ids = HashSet::new();
         let mut parsed_rows = Vec::new();
@@ -738,9 +791,17 @@ impl GuiDb {
                 continue;
             }
             seen_ids.insert(stem.to_string());
+            let stamp = session_files_stamp(&path);
+            if existing_ids.contains(stem)
+                && stamps.get(stem).map(String::as_str) == Some(stamp.as_str())
+            {
+                stats.unchanged += 1;
+                continue;
+            }
             match crate::session::Session::load_from_path(&path) {
                 Ok(session) => {
                     seen_ids.insert(session.id.clone());
+                    stamps.insert(stem.to_string(), stamp);
                     parsed_rows.push(chat_row_from_session(&session));
                 }
                 Err(_) => {
@@ -782,18 +843,20 @@ impl GuiDb {
             stats.synced += 1;
         }
 
-        let existing_ids: Vec<String> = {
-            let mut stmt = tx.prepare("SELECT id FROM chats")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        for id in existing_ids {
-            if !seen_ids.contains(&id) {
+        for id in &existing_ids {
+            if !seen_ids.contains(id) {
                 tx.execute("DELETE FROM chats WHERE id = ?1", params![id])?;
                 stats.removed += 1;
             }
         }
         tx.commit()?;
+
+        // Persist the stamps for the next sync, pruned to files that still
+        // exist so the map cannot grow past the live corpus.
+        stamps.retain(|stem, _| seen_ids.contains(stem));
+        if let Ok(raw) = serde_json::to_string(&stamps) {
+            self.set_app_state(SESSION_INDEX_STAMPS_KEY, &raw)?;
+        }
         Ok(stats)
     }
 
@@ -1245,5 +1308,74 @@ mod tests {
         let beta_chats = db.list_chats(Some(&ws2_norm), 50).unwrap();
         assert_eq!(beta_chats.len(), 1);
         assert_eq!(beta_chats[0].id, "chat_b1");
+    }
+
+    #[test]
+    fn sync_sessions_index_skips_unchanged_files() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        let prev_home = std::env::var_os("ALPHACODE_HOME");
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+        let sessions_dir = temp.path().join("sessions");
+        let session_id = "sync_perf_session_1";
+        let mut session = crate::session::Session::create_with_id(
+            session_id.to_string(),
+            None,
+            Some("Sync Perf".to_string()),
+        );
+        session.add_message(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "hello sync".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().unwrap();
+
+        let db = GuiDb::open(&temp.path().join("alphacode.db")).unwrap();
+
+        let first = db.sync_sessions_index(&sessions_dir).unwrap();
+        assert_eq!(first.synced, 1);
+        assert_eq!(first.unchanged, 0);
+        assert_eq!(
+            db.get_chat(session_id)
+                .unwrap()
+                .map(|chat| chat.message_count),
+            Some(1)
+        );
+
+        let second = db.sync_sessions_index(&sessions_dir).unwrap();
+        assert_eq!(second.synced, 0, "unchanged files must not be re-parsed");
+        assert_eq!(second.unchanged, 1);
+
+        // New activity — whether it lands as a snapshot rewrite or a journal
+        // append — changes the stamp and is picked up again.
+        session.add_message(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "reply".to_string(),
+                cache_control: None,
+            }],
+        );
+        session.save().unwrap();
+        let third = db.sync_sessions_index(&sessions_dir).unwrap();
+        assert_eq!(third.synced, 1);
+        assert_eq!(
+            db.get_chat(session_id)
+                .unwrap()
+                .map(|chat| chat.message_count),
+            Some(2)
+        );
+
+        std::fs::remove_file(crate::session::session_path(session_id).unwrap()).unwrap();
+        let fourth = db.sync_sessions_index(&sessions_dir).unwrap();
+        assert_eq!(fourth.removed, 1);
+        assert!(db.get_chat(session_id).unwrap().is_none());
+
+        match prev_home {
+            Some(prev) => crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_HOME"),
+        }
     }
 }

@@ -2,6 +2,7 @@ import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react'
 import { PanelBoundary } from './components/layout/PanelBoundary';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
+import { loadHiddenWorkspaces, saveHiddenWorkspaces } from './utils/hiddenWorkspaces';
 import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
 import { WorkflowPanel } from './components/workflow/WorkflowPanel';
@@ -15,6 +16,7 @@ import { WifiOff } from 'lucide-react';
 import { bridge } from './services/bridge';
 import { handleDesktopClose } from './utils/windowLifecycle';
 import { shouldAutoOpenWorkflow } from './utils/workflowState';
+import { mergeTranscriptMessages } from './utils/transcriptMerge';
 import type {
   ChatMessage,
   PromptImage,
@@ -255,6 +257,15 @@ export default function App() {
   const [workingDir, setWorkingDir] = useState<string>('');
   const [savedWorkspaces, setSavedWorkspaces] = useState<string[]>([]);
   const [pinnedWorkspaces, setPinnedWorkspaces] = useState<string[]>([]);
+  // Folders the user removed from the sidebar. Their chats still exist; the folder just stops being listed
+  // until it is opened or used again.
+  const [hiddenWorkspaces, setHiddenWorkspaces] = useState<string[]>(loadHiddenWorkspaces);
+  const unhideWorkspace = useCallback((path: string) => {
+    const key = normalizeWsKey(path);
+    if (!key) return;
+    setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev.filter(w => normalizeWsKey(w) !== key) : prev));
+  }, []);
+  useEffect(() => { saveHiddenWorkspaces(hiddenWorkspaces); }, [hiddenWorkspaces]);
   const [pinnedChats, setPinnedChats] = useState<string[]>([]);
   const pinnedChatsRef = useRef<string[]>(pinnedChats);
   pinnedChatsRef.current = pinnedChats;
@@ -480,6 +491,7 @@ export default function App() {
               existing.content === msg.content &&
               existing.isStreaming === msg.isStreaming &&
               existing.completed === msg.completed &&
+              existing.delivery === msg.delivery &&
               (msg.thinking ?? existing.thinking) === existing.thinking &&
               msg.thinkingActive === existing.thinkingActive &&
               sameTools &&
@@ -732,8 +744,14 @@ export default function App() {
       setChats(prev =>
         prev.map(c => {
           if (c.id !== t.sessionId) return c;
-          const nextMessages =
-            t.messages.length > 0 || c.messages.length === 0 ? t.messages : c.messages;
+          // Merge, never blindly replace: the payload is a truncated
+          // tail window of the history, while the chat may already hold
+          // the full live record (and its in-flight turn). The merge
+          // keeps local messages the window merely echoes, fills in
+          // what completed while the chat was in the background, and
+          // only lets the payload take over when the history shrank.
+          const nextMessages = mergeTranscriptMessages(c.messages, t);
+          if (nextMessages === c.messages) return c;
           const lastMsg = nextMessages[nextMessages.length - 1];
           return {
             ...c,
@@ -850,6 +868,7 @@ export default function App() {
     setWorkspaceError('');
     try {
       await bridge.selectWorkspace(trimmed);
+      unhideWorkspace(trimmed);
       return true;
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
@@ -857,7 +876,7 @@ export default function App() {
     } finally {
       workspaceSwitchPending.current = false;
     }
-  }, [allowWorkspaceChange, workingDir]);
+  }, [allowWorkspaceChange, unhideWorkspace, workingDir]);
 
   const handleNewChat = useCallback(
     async (targetWorkspaceDir?: string) => {
@@ -922,8 +941,11 @@ export default function App() {
         return;
       }
 
-      const needsLoad = targetChat.messages.length === 0 || !targetChat.isLive;
-      loadingChatIdRef.current = needsLoad ? id : null;
+      // A chat that already shows messages renders them instantly; its
+      // resume/transcript refresh runs in the background and merges in,
+      // so only a genuinely empty chat presents as loading (the loading
+      // state also gates actions against the active chat).
+      loadingChatIdRef.current = targetChat.messages.length === 0 ? id : null;
       setLoadingChatId(loadingChatIdRef.current);
       try {
         if (!targetChat.isLive) {
@@ -972,6 +994,7 @@ export default function App() {
     setWorkspaceError('');
     try {
       await bridge.removeWorkspace(wsPath);
+      setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev : [...prev, wsPath]));
       setSavedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
       setPinnedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
       if (normalizeWsKey(bridge.getActiveWorkingDir()) === key) bridge.setActiveWorkingDir('');
@@ -1282,6 +1305,7 @@ export default function App() {
               workingDir={workingDir}
               loading={connectionStatus === 'connecting'}
               savedWorkspaces={savedWorkspaces}
+              hiddenWorkspaces={hiddenWorkspaces}
               pinnedWorkspaces={pinnedWorkspaces}
               onPinWorkspace={handlePinWorkspace}
               onRemoveWorkspace={handleRemoveWorkspace}

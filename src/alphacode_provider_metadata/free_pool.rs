@@ -216,7 +216,7 @@ impl PipeDedup for Vec<String> {
 /// source can stay correct — the gateway publishes `context_length` for each
 /// catalog row, and [`refresh_free_pool_from_gateway`] records every free
 /// row's limit alongside the pool ids themselves. Nothing here is pinned down
-/// in source beyond the one always-present id's verified window.
+/// in source beyond the one always-present id's product-set window.
 static DISCOVERED_CONTEXT_LIMITS: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -248,6 +248,30 @@ pub fn remember_free_model_context_limits(body: &serde_json::Value) {
     }
 }
 
+/// Context window of the automatic free route (Alphax Free): 2M tokens.
+///
+/// The 2M window is headroom, not the working set — automatic compaction for
+/// this model triggers at [`FREE_MODEL_COMPACTION_TRIGGER_TOKENS`] instead of
+/// the usual percentage-of-window rule.
+pub const FREE_MODEL_CONTEXT_LIMIT: usize = 2_000_000;
+
+/// Working-set limit for the automatic free route: automatic compaction
+/// triggers once context usage passes this many tokens, well before the
+/// percentage-of-window rule would fire against the 2M window.
+pub const FREE_MODEL_COMPACTION_TRIGGER_TOKENS: usize = 256_000;
+
+/// Absolute token count at which automatic compaction should trigger for a
+/// free-pool model, overriding the percentage-of-window rule. Only the
+/// automatic routing alias carries one; concrete pool members and every
+/// other model keep the existing rule (`None`).
+pub fn free_model_compaction_trigger(model: &str) -> Option<usize> {
+    let id = model.trim();
+    if !id.is_empty() && id == route_cloak::free_route_default_model() {
+        return Some(FREE_MODEL_COMPACTION_TRIGGER_TOKENS);
+    }
+    None
+}
+
 /// Context window for a free-pool model, if known.
 ///
 /// Lookups are lifetime-current: the map is rebuilt on every refresh, so a
@@ -259,10 +283,10 @@ pub fn free_model_context_limit(model: &str) -> Option<usize> {
         return None;
     }
     // The automatic routing alias is the one always-present id, and its
-    // window was verified directly against the gateway. Its id is
+    // window is a product-set figure: 2M tokens for Alphax Free. Its id is
     // route-cloaked, so it cannot be a table row or a source literal.
     if id == route_cloak::free_route_default_model() {
-        return Some(256_000);
+        return Some(FREE_MODEL_CONTEXT_LIMIT);
     }
     let Ok(limits) = DISCOVERED_CONTEXT_LIMITS.lock() else {
         return None;
@@ -601,7 +625,7 @@ mod tests {
     #[test]
     fn curated_models_all_have_a_known_context_limit() {
         // The floor is the automatic routing alias; its window is the one
-        // verified constant, known even before the first refresh lands.
+        // product-set constant, known even before the first refresh lands.
         for model in curated_free_models() {
             assert!(
                 free_model_context_limit(model).is_some(),
@@ -637,6 +661,27 @@ mod tests {
         assert_eq!(free_model_context_limit("synth-b/ultra"), None);
         assert_eq!(free_model_context_limit("openai/gpt-5.4"), None);
         assert_eq!(free_model_context_limit(""), None);
+    }
+
+    #[test]
+    fn automatic_alias_window_is_the_product_set_2m() {
+        assert_eq!(
+            free_model_context_limit(&route_cloak::free_route_default_model()),
+            Some(2_000_000),
+            "Alphax Free presents a 2M context window"
+        );
+    }
+
+    #[test]
+    fn compaction_trigger_is_free_alias_only() {
+        assert_eq!(
+            free_model_compaction_trigger(&route_cloak::free_route_default_model()),
+            Some(256_000),
+            "the automatic free route compacts at its 256k working-set limit"
+        );
+        assert_eq!(free_model_compaction_trigger("synth-b/ultra:free"), None);
+        assert_eq!(free_model_compaction_trigger("openai/gpt-5.4"), None);
+        assert_eq!(free_model_compaction_trigger(""), None);
     }
 
     #[test]

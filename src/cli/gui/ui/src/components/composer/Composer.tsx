@@ -31,9 +31,15 @@ import { loadDrafts, saveDrafts, sessionDraftStorage, setDraft } from '../../uti
 import { insertFileMention } from '../../utils/composerText';
 import { buildModelChoices } from '../../utils/modelChoices';
 import {
+  CAD_BYTE_LIMIT,
+  CAD_FILE_TYPES,
+  CAD_UPLOAD_CHUNK_BYTES,
   PROMPT_BYTE_LIMIT,
+  cadAttachmentReference,
+  cadChunkCount,
   composerPrimaryAction,
   composedPromptBytes,
+  isCadFileName,
   shouldFoldPaste,
   utf8ByteLength,
 } from '../../utils/composerState';
@@ -52,7 +58,10 @@ const TEXT_FILE_TYPES = ['text/*', ...TEXT_EXTENSIONS.map(ext => `.${ext}`)].joi
 const IMAGE_FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
 type DraftAttachment =
   | { id: string; name: string; bytes: number; text: string }
-  | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean };
+  | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean }
+  // CAD models are saved to disk by the daemon at attach time and enter
+  // the prompt only as a path reference for `cad_inspect` — never inlined.
+  | { id: string; name: string; bytes: number; cadPath: string };
 const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
 
 function readImage(file: File): Promise<PromptImage> {
@@ -67,6 +76,45 @@ function readImage(file: File): Promise<PromptImage> {
     };
     reader.readAsDataURL(file);
   });
+}
+
+function readBlobBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error);
+    reader.onload = () => {
+      const dataUrl = reader.result;
+      const data = typeof dataUrl === 'string' ? dataUrl.split(',')[1] : '';
+      if (data) resolve(data);
+      else reject(new Error('Invalid file data'));
+    };
+    reader.readAsDataURL(blob);
+  });
+}
+
+/** Save a CAD file through the bridge in sequential base64 chunks and
+ *  return the absolute path the daemon saved it at. A single message
+ *  carrying a whole model would exceed the bridge WebSocket's frame
+ *  limits, and the bytes are never decoded as text, so binary STL files
+ *  survive intact. Callers validate size/emptiness before calling. */
+async function uploadCadFile(file: File): Promise<{ path: string }> {
+  const uploadId = crypto.randomUUID();
+  const chunkCount = cadChunkCount(file.size);
+  let savedPath = '';
+  for (let index = 0; index < chunkCount; index++) {
+    const start = index * CAD_UPLOAD_CHUNK_BYTES;
+    const data = await readBlobBase64(file.slice(start, start + CAD_UPLOAD_CHUNK_BYTES));
+    const result = await bridge.saveUploadChunk({
+      fileName: file.name,
+      uploadId,
+      chunkIndex: index,
+      chunkCount,
+      data,
+    });
+    if (result.path) savedPath = result.path;
+  }
+  if (!savedPath) throw new Error(file.name);
+  return { path: savedPath };
 }
 
 interface ComposerProps {
@@ -202,6 +250,7 @@ export function Composer({
     const attachmentText = attachments.flatMap(file => {
       const name = JSON.stringify(file.name);
       if ('text' in file) return [`Attachment ${name}\n${file.text}`];
+      if ('cadPath' in file) return [cadAttachmentReference(file.name, file.cadPath, file.bytes)];
       return file.restored ? [] : [`Image attachment ${name}`];
     }).join('\n\n');
     return [text.trim(), attachmentText].filter(Boolean).join('\n\n');
@@ -213,11 +262,13 @@ export function Composer({
         attachments.map(file =>
           'text' in file
             ? { name: file.name, bytes: file.bytes, kind: 'text' as const }
-            : {
-                name: file.name,
-                bytes: file.bytes,
-                kind: file.restored ? ('restored-image' as const) : ('image' as const),
-              },
+            : 'cadPath' in file
+              ? { name: file.name, bytes: file.bytes, kind: 'cad' as const, path: file.cadPath }
+              : {
+                  name: file.name,
+                  bytes: file.bytes,
+                  kind: file.restored ? ('restored-image' as const) : ('image' as const),
+                },
         ),
       ) > PROMPT_BYTE_LIMIT,
     [text, attachments],
@@ -432,6 +483,23 @@ ${detail.prompt}` : detail.prompt;
         : 'Attach up to six files. Images can total up to 4 MiB.');
       return;
     }
+    // CAD files are classified by extension, before any MIME-based branch:
+    // their reported types are unreliable, and a DXF that reports as text
+    // must still take the save-to-disk path, never the inline-text path.
+    const oversizedCad = files.find(file => isCadFileName(file.name) && file.size > CAD_BYTE_LIMIT);
+    if (oversizedCad) {
+      setComposerError(isAr
+        ? `يتجاوز «${oversizedCad.name}» حد ٦٤ ميبيبايت لملفات CAD. ضع الملف في مجلد المشروع وأشر إليه بمساره بدلًا من ذلك.`
+        : `"${oversizedCad.name}" exceeds the 64 MiB CAD limit. Place the file in the workspace folder and reference it by path instead.`);
+      return;
+    }
+    const emptyCad = files.find(file => isCadFileName(file.name) && file.size === 0);
+    if (emptyCad) {
+      setComposerError(isAr
+        ? `«${emptyCad.name}» ملف فارغ ولا يمكن إرفاقه.`
+        : `"${emptyCad.name}" is empty and cannot be attached.`);
+      return;
+    }
 
     attachmentReads.current.add(draftKey);
     setReadingDrafts(previous => new Set(previous).add(draftKey));
@@ -439,6 +507,10 @@ ${detail.prompt}` : detail.prompt;
     try {
       const selected = await Promise.all(files.map(async file => {
         const details = { id: crypto.randomUUID(), name: file.name, bytes: file.size };
+        if (isCadFileName(file.name)) {
+          const saved = await uploadCadFile(file);
+          return { ...details, cadPath: saved.path };
+        }
         if (canAttachImages && IMAGE_FILE_TYPES.includes(file.type) && file.size > 0) {
           return { ...details, image: await readImage(file) };
         }
@@ -455,8 +527,8 @@ ${detail.prompt}` : detail.prompt;
       if (activeDraftKey.current === draftKey) {
         const detail = error instanceof Error ? ` ${error.message}` : '';
         setComposerError((isAr
-          ? 'تعذر قراءة المرفق. اختر ملف نص UTF-8 صغيرًا أو صورة مدعومة.'
-          : 'Could not read the attachment. Choose a small UTF-8 text file or a supported image.') + detail);
+          ? 'تعذر قراءة المرفق. اختر ملف نص UTF-8 صغيرًا أو صورة مدعومة أو ملف CAD حتى ٦٤ ميبيبايت.'
+          : 'Could not read the attachment. Choose a small UTF-8 text file, a supported image, or a CAD file up to 64 MiB.') + detail);
       }
     } finally {
       attachmentReads.current.delete(draftKey);
@@ -1079,9 +1151,13 @@ ${detail.prompt}` : detail.prompt;
                 <Paperclip size={12} className="shrink-0" aria-hidden="true" />
                 <span className="truncate" title={file.name}>{file.name}</span>
                 <span className="shrink-0 text-[10px] text-[var(--ac-text-dim)]">
-                  {'image' in file ? (isAr ? 'صورة' : 'Image') : (isAr ? 'نص' : 'Text')}
+                  {'image' in file ? (isAr ? 'صورة' : 'Image') : 'cadPath' in file ? 'CAD' : (isAr ? 'نص' : 'Text')}
                   {' · '}
-                  {file.bytes < 1024 ? `${file.bytes} B` : `${(file.bytes / 1024).toFixed(1)} KiB`}
+                  {file.bytes < 1024
+                    ? `${file.bytes} B`
+                    : file.bytes < 1024 * 1024
+                      ? `${(file.bytes / 1024).toFixed(1)} KiB`
+                      : `${(file.bytes / (1024 * 1024)).toFixed(1)} MiB`}
                 </span>
                 <button
                   type="button"
@@ -1188,7 +1264,7 @@ ${detail.prompt}` : detail.prompt;
             type="file"
             multiple
             hidden
-            accept={canAttachImages ? [TEXT_FILE_TYPES, ...IMAGE_FILE_TYPES].join(',') : TEXT_FILE_TYPES}
+            accept={[TEXT_FILE_TYPES, CAD_FILE_TYPES, ...(canAttachImages ? IMAGE_FILE_TYPES : [])].join(',')}
             onChange={event => {
               const files = Array.from(event.currentTarget.files ?? []);
               event.currentTarget.value = '';

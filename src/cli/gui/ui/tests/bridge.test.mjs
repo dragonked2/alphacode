@@ -8,8 +8,22 @@ const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
 
+// bridge.ts imports the steer reconciliation from utils/steerQueue; a
+// data: URL cannot resolve a relative specifier, so inline that module
+// (itself import-free) as a data URL in the transpiled bridge source.
+const steerSource = await readFile(new URL('../src/utils/steerQueue.ts', import.meta.url), 'utf8');
+const { outputText: steerOutputText } = ts.transpileModule(steerSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const steerModuleUrl =
+  'data:text/javascript;base64,' + Buffer.from(steerOutputText).toString('base64');
+const bridgeOutputText = outputText.replace(
+  "from '../utils/steerQueue'",
+  `from '${steerModuleUrl}'`,
+);
+
 async function loadBridge(testName) {
-  const url = 'data:text/javascript;base64,' + Buffer.from(outputText).toString('base64');
+  const url = 'data:text/javascript;base64,' + Buffer.from(bridgeOutputText).toString('base64');
   return (await import(url + '#' + testName)).bridge;
 }
 
@@ -607,4 +621,61 @@ test('configured free chat can queue its first prompt before catalog discovery',
   bridge.sendMessage('Write a Python script.', '', '');
   assert.equal(sent[0].action, 'prompt');
   assert.equal(sent[0].prompt, 'Write a Python script.');
+});
+
+test('live status re-anchors turn timing to the server turn start after navigation', async t => {
+  const bridge = await loadBridge('turn-timing-reanchor');
+  t.after(() => bridge.stopPolling());
+  const startedAt = 1_700_000_000_000;
+  bridge.handleBackendResponse({ action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 1,
+    owned_busy: true, turn_started_epoch_ms: startedAt, queued_steers: [], injected_steers: [] });
+  assert.equal(bridge.getTurnTiming().startedAt, startedAt);
+  // Switching chats resets the readout (resumeChat / setActiveSessionId);
+  // the still-running turn's next live snapshot must restore the real
+  // start instead of leaving the composer to anchor at re-observation.
+  bridge.resetTurnTiming();
+  assert.equal(bridge.getTurnTiming().startedAt, null);
+  bridge.handleBackendResponse({ action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: 2,
+    owned_busy: true, turn_started_epoch_ms: startedAt, queued_steers: [], injected_steers: [] });
+  assert.equal(bridge.getTurnTiming().startedAt, startedAt);
+});
+
+test('queued steers live in the transcript: queued, then delivered, then not sent', async t => {
+  const bridge = await loadBridge('steer-transcript-lifecycle');
+  t.after(() => bridge.stopPolling());
+  const userMessages = [];
+  bridge.onMessage(message => { if (message.role === 'user') userMessages.push(message); });
+  const live = (seq, queued_steers, injected_steers) => bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: seq,
+    owned_busy: true, queued_steers, injected_steers,
+  });
+
+  live(1, ['redirect the work'], []);
+  assert.equal(userMessages.length, 1);
+  assert.equal(userMessages[0].content, 'redirect the work');
+  assert.equal(userMessages[0].delivery, 'queued');
+  assert.equal(userMessages[0].sessionId, 'owned');
+  const steerId = userMessages[0].id;
+
+  // The model receives it: the same entry transitions, no duplicate.
+  live(2, [], ['redirect the work']);
+  assert.equal(userMessages.length, 2);
+  assert.equal(userMessages[1].id, steerId);
+  assert.equal(userMessages[1].delivery, undefined);
+
+  // A second steer that is cleared before injection is marked not sent.
+  live(3, ['second steer'], ['redirect the work']);
+  assert.equal(userMessages.length, 3);
+  assert.equal(userMessages[2].delivery, 'queued');
+  const secondId = userMessages[2].id;
+  live(4, [], ['redirect the work']);
+  assert.equal(userMessages.length, 4);
+  assert.equal(userMessages[3].id, secondId);
+  assert.equal(userMessages[3].delivery, 'discarded');
+});
+
+test('app wires transcript merges and delivery-aware message updates', async () => {
+  const appSource = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.match(appSource, /mergeTranscriptMessages\(c\.messages, t\)/);
+  assert.match(appSource, /existing\.delivery === msg\.delivery/);
 });

@@ -1279,3 +1279,299 @@ async fn transcript_loads_stored_session_fast_from_disk_and_session_renamed_sync
         crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
     }
 }
+
+fn upload_b64(bytes: &[u8]) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    STANDARD.encode(bytes)
+}
+
+#[test]
+fn save_upload_assembles_chunks_into_the_session_upload_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let first = vec![0xABu8; UPLOAD_CHUNK_BYTES];
+    let tail = b"solid tail".to_vec();
+
+    let part = save_upload_chunk(
+        root,
+        "session_1",
+        "up-1",
+        "model.stl",
+        0,
+        2,
+        &upload_b64(&first),
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(part["complete"], false);
+    assert_eq!(part["received_bytes"], UPLOAD_CHUNK_BYTES as u64);
+
+    let done = save_upload_chunk(
+        root,
+        "session_1",
+        "up-1",
+        "model.stl",
+        1,
+        2,
+        &upload_b64(&tail),
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(done["complete"], true);
+    assert_eq!(
+        done["bytes_written"],
+        (UPLOAD_CHUNK_BYTES + tail.len()) as u64
+    );
+    let saved = root.join("session_1").join("model.stl");
+    assert_eq!(done["path"], saved.to_string_lossy().replace('\\', "/"));
+    let mut expected = first.clone();
+    expected.extend_from_slice(&tail);
+    assert_eq!(std::fs::read(&saved).unwrap(), expected);
+    // The assembly file is gone once the upload completes.
+    assert!(!root.join("session_1").join("up-1.part").exists());
+
+    // A re-sent final chunk (lost response) replays the same answer.
+    let replay = save_upload_chunk(
+        root,
+        "session_1",
+        "up-1",
+        "model.stl",
+        1,
+        2,
+        &upload_b64(&tail),
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(replay["path"], done["path"]);
+
+    // A second upload under the same name never overwrites the first.
+    let again = save_upload_chunk(
+        root,
+        "session_1",
+        "up-2",
+        "model.stl",
+        0,
+        1,
+        &upload_b64(b"x"),
+        u64::MAX,
+    )
+    .unwrap();
+    assert!(
+        again["path"].as_str().unwrap().ends_with("model-1.stl"),
+        "unexpected path: {}",
+        again["path"]
+    );
+}
+
+#[test]
+fn save_upload_rejects_out_of_order_and_duplicate_chunks_safely() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let first = vec![7u8; UPLOAD_CHUNK_BYTES];
+
+    // A non-zero chunk for an unknown upload is refused.
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "up-x",
+            "plan.dxf",
+            1,
+            2,
+            &upload_b64(b"zz"),
+            u64::MAX
+        )
+        .is_err()
+    );
+
+    save_upload_chunk(
+        root,
+        "session_1",
+        "up-x",
+        "plan.dxf",
+        0,
+        2,
+        &upload_b64(&first),
+        u64::MAX,
+    )
+    .unwrap();
+    // Re-sending the chunk that was just applied is an idempotent no-op.
+    let duplicate = save_upload_chunk(
+        root,
+        "session_1",
+        "up-x",
+        "plan.dxf",
+        0,
+        2,
+        &upload_b64(&first),
+        u64::MAX,
+    )
+    .unwrap();
+    assert_eq!(duplicate["received_bytes"], UPLOAD_CHUNK_BYTES as u64);
+    // A different chunk under the same index corrupts nothing: it errors.
+    let mut altered = first.clone();
+    altered[0] = 9;
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "up-x",
+            "plan.dxf",
+            0,
+            2,
+            &upload_b64(&altered),
+            u64::MAX
+        )
+        .is_err()
+    );
+    // Skipping ahead is refused.
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "up-x",
+            "plan.dxf",
+            5,
+            6,
+            &upload_b64(&first),
+            u64::MAX
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn save_upload_enforces_cap_and_validates_names_and_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let cap = (UPLOAD_CHUNK_BYTES + 10) as u64;
+    let first = vec![3u8; UPLOAD_CHUNK_BYTES];
+    save_upload_chunk(
+        root,
+        "session_1",
+        "up-cap",
+        "big.ifc",
+        0,
+        2,
+        &upload_b64(&first),
+        cap,
+    )
+    .unwrap();
+    // The final chunk would cross the cap: refused, assembly cleaned up.
+    let err = save_upload_chunk(
+        root,
+        "session_1",
+        "up-cap",
+        "big.ifc",
+        1,
+        2,
+        &upload_b64(&vec![3u8; 20]),
+        cap,
+    );
+    assert!(err.is_err());
+    assert!(!root.join("session_1").join("up-cap.part").exists());
+    assert!(!root.join("session_1").join("up-cap.meta").exists());
+
+    // Traversal in the session or upload id is refused outright.
+    assert!(
+        save_upload_chunk(
+            root,
+            "../evil",
+            "up-1",
+            "plan.dxf",
+            0,
+            1,
+            &upload_b64(b"x"),
+            cap
+        )
+        .is_err()
+    );
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "../evil",
+            "plan.dxf",
+            0,
+            1,
+            &upload_b64(b"x"),
+            cap
+        )
+        .is_err()
+    );
+    // Non-CAD extensions are refused; traversal in the file name is
+    // stripped to a bare name inside the session directory.
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "up-2",
+            "evil.exe",
+            0,
+            1,
+            &upload_b64(b"x"),
+            cap
+        )
+        .is_err()
+    );
+    let stripped = save_upload_chunk(
+        root,
+        "session_1",
+        "up-3",
+        "../../evil.dxf",
+        0,
+        1,
+        &upload_b64(b"x"),
+        cap,
+    )
+    .unwrap();
+    assert!(
+        stripped["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("session_1/evil.dxf"),
+        "unexpected path: {}",
+        stripped["path"]
+    );
+    // Malformed chunks are refused: bad base64, short non-final chunk,
+    // and an index outside the declared count.
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "up-4",
+            "plan.dxf",
+            0,
+            1,
+            "not base64!",
+            cap
+        )
+        .is_err()
+    );
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "up-5",
+            "plan.dxf",
+            0,
+            2,
+            &upload_b64(b"short"),
+            cap
+        )
+        .is_err()
+    );
+    assert!(
+        save_upload_chunk(
+            root,
+            "session_1",
+            "up-6",
+            "plan.dxf",
+            1,
+            1,
+            &upload_b64(b"x"),
+            cap
+        )
+        .is_err()
+    );
+}

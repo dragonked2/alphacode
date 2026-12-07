@@ -779,6 +779,9 @@ pub fn draw(frame: &mut ratatui::Frame, area: Rect) {
             )));
         }
 
+        // Toast text is user/provider-facing prose: same shared bidi pass as
+        // every other grid surface before it reaches the buffer.
+        let lines = crate::alphacode_render_core::prepare_rtl_lines(lines);
         let paragraph = Paragraph::new(lines).block(block).wrap(Wrap { trim: true });
         frame.render_widget(paragraph, toast_area);
     }
