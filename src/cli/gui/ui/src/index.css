@@ -48,7 +48,7 @@
   --ac-control-hover:   rgba(255, 255, 255, 0.11);
 
   /* -- Typography -- */
-  --ac-font-ui:         'Segoe UI Variable Text', system-ui, 'Segoe UI', Tahoma, sans-serif;
+  --ac-font-ui:         'Inter Variable', 'Noto Sans Arabic Variable', 'Segoe UI Variable Text', system-ui, 'Segoe UI', Tahoma, sans-serif;
   --ac-font-code:       'Cascadia Code', Consolas, 'Courier New', monospace;
 
   --ac-radius:          12px;
@@ -827,7 +827,13 @@ kbd {
 .ac-transcript pre { overscroll-behavior-inline: contain; }
 
 /* Transcript typography follows Markdown structure, including nested content. */
-.ac-markdown { line-height: 1.7; overflow-wrap: anywhere; }
+.ac-markdown { line-height: 1.7; overflow-wrap: anywhere; font-feature-settings: 'calt', 'kern'; }
+/* Each paragraph, heading, list and quote picks its own direction (dir="auto" is set when the markdown is
+   rendered), so an Arabic answer with an English paragraph in it reads correctly in both. Arabic script
+   has taller glyph stacks, so it gets more line height. */
+.ac-markdown :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, th, td):dir(rtl) { line-height: 1.95; }
+.ac-markdown :is(h1, h2, h3, h4, h5, h6):dir(rtl) { line-height: 1.6; }
+.ac-markdown :is(th, td) { text-align: start; }
 .ac-markdown :is(p, ul, ol, blockquote, pre, table) { margin-block: .65rem; }
 .ac-markdown :is(h1, h2, h3, h4, h5, h6) {
   margin-block: 1.15rem .45rem;
@@ -850,6 +856,9 @@ kbd {
 .ac-markdown a { color: var(--ac-info); text-decoration: underline; text-underline-offset: .18em; }
 .ac-markdown a:hover { color: var(--ac-text); }
 .ac-markdown :not(pre) > code {
+  /* Paths, flags and identifiers are always left-to-right, even inside Arabic text. */
+  direction: ltr;
+  unicode-bidi: isolate;
   padding: .15em .35em;
   border-radius: .3rem;
   background: var(--ac-bg-code);
