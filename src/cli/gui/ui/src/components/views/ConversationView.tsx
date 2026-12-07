@@ -954,10 +954,12 @@ function ThinkingProcessCard({
 }) {
   const [collapsed, setCollapsed] = useState(true);
   const [copiedThinking, setCopiedThinking] = useState(false);
-  const lineCount = thinking.split('\n').filter(line => line.trim()).length;
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const scrollRef = useRef<HTMLDivElement>(null);
+  const thoughtLines = useMemo(() => thinking.split('\n').map(line => line.trim()).filter(Boolean), [thinking]);
+  // While reasoning, the collapsed row shows the newest thought; afterwards, the first one.
+  const preview = (isThinking ? thoughtLines[thoughtLines.length - 1] : thoughtLines[0]) ?? '';
 
   useEffect(() => {
     if (isThinking && !collapsed && scrollRef.current) {
@@ -966,77 +968,49 @@ function ThinkingProcessCard({
   }, [thinking, isThinking, collapsed]);
 
   return (
-    <div
-      className="w-full mb-2 rounded-xl border overflow-hidden shadow-sm"
-      style={{
-        background: 'var(--ac-bg-surface)',
-        borderColor: 'var(--ac-border-glow)',
-        boxShadow: 'var(--ac-surface-sheen)',
-      }}
-    >
-      <div
-        className="w-full flex items-center justify-between px-3 py-2 transition-colors text-xs font-semibold"
-        style={{
-          background: 'var(--ac-gold-soft)',
-          color: 'var(--ac-gold)',
-        }}
-      >
+    <div className="group/think w-full min-w-0 mb-1">
+      <div className="flex items-center gap-1">
         <button
           type="button"
           aria-expanded={!collapsed}
           onClick={() => setCollapsed(v => !v)}
-          className="flex items-center gap-2 flex-1 text-start cursor-pointer"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-start text-xs cursor-pointer hover:bg-[var(--ac-control)]"
+          style={{ color: 'var(--ac-text-muted)' }}
         >
-          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-          <Brain size={14} className={cn(isThinking && 'animate-pulse')} style={{ color: 'var(--ac-gold)' }} />
-          <span>{isAr ? 'عملية التفكير والتحليل' : 'Thinking Process'}</span>
-        </button>
-        <div className="flex items-center gap-2 text-[10px] font-mono shrink-0" style={{ color: 'var(--ac-text-dim)' }}>
-          {isThinking ? (
-            <span className="flex items-center gap-1" style={{ color: 'var(--ac-gold)' }}>
-              <Sparkles size={11} className="animate-spin" />
-              <span>{isAr ? 'جاري التحليل…' : 'Reasoning…'}</span>
-            </span>
-          ) : (
-            <span
-              className="px-1.5 py-0.2 rounded border"
-              style={{
-                background: 'var(--ac-bg-elevated)',
-                borderColor: 'var(--ac-border)',
-                color: 'var(--ac-text-muted)',
-              }}
-            >
-              {lineCount} {isAr ? 'أسطر' : lineCount === 1 ? 'line' : 'lines'}
+          {collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+          <Brain size={13} className={cn('shrink-0', isThinking && 'animate-pulse')} style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-dim)' }} aria-hidden="true" />
+          <span className="shrink-0 font-medium" style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-muted)' }}>
+            {isThinking ? (isAr ? 'يفكّر…' : 'Thinking…') : (isAr ? 'التفكير' : 'Thought')}
+          </span>
+          {collapsed && preview && (
+            <span dir="auto" className="min-w-0 flex-1 truncate" style={{ color: 'var(--ac-text-dim)' }}>
+              {preview}
             </span>
           )}
-          <button
-            type="button"
-            onClick={async e => {
-              e.stopPropagation();
-              if (await copyTextToClipboard(thinking)) {
-                setCopiedThinking(true);
-                window.setTimeout(() => setCopiedThinking(false), 1600);
-              }
-            }}
-            className="p-1 rounded hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-gold)] cursor-pointer"
-            style={{ color: 'var(--ac-text-muted)' }}
-            title={isAr ? 'نسخ التفكير' : 'Copy thinking'}
-            aria-label={isAr ? 'نسخ التفكير' : 'Copy thinking'}
-          >
-            {copiedThinking ? <Check size={11} style={{ color: 'var(--ac-success)' }} /> : <Copy size={11} />}
-          </button>
-        </div>
+        </button>
+        <button
+          type="button"
+          onClick={async () => {
+            if (await copyTextToClipboard(thinking)) {
+              setCopiedThinking(true);
+              window.setTimeout(() => setCopiedThinking(false), 1600);
+            }
+          }}
+          className="shrink-0 rounded p-1 opacity-0 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/think:opacity-100 cursor-pointer"
+          style={{ color: 'var(--ac-text-dim)' }}
+          title={isAr ? 'نسخ التفكير' : 'Copy thinking'}
+          aria-label={isAr ? 'نسخ التفكير' : 'Copy thinking'}
+        >
+          {copiedThinking ? <Check size={12} style={{ color: 'var(--ac-success)' }} /> : <Copy size={12} />}
+        </button>
       </div>
 
       {!collapsed && (
         <div
           ref={scrollRef}
-          className="p-3 font-mono text-xs whitespace-pre-wrap leading-relaxed border-t max-h-60 overflow-y-auto select-text cursor-text"
-          style={{
-            background: 'var(--ac-bg-code)',
-            borderColor: 'var(--ac-border)',
-            color: 'var(--ac-text-muted)',
-          }}
+          dir="auto"
+          className="ms-3 mt-1 max-h-72 overflow-y-auto border-s-2 ps-3 pe-1 py-1 text-[13px] whitespace-pre-wrap leading-relaxed select-text cursor-text"
+          style={{ borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}
         >
           {thinking}
         </div>

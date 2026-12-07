@@ -111,11 +111,8 @@ export function ToolCard({
 
           {/* Tool Icon */}
           <div
-            className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 shadow-sm"
-            style={{
-              background: 'var(--ac-gold-soft)',
-              border: '1px solid var(--ac-border-glow)',
-            }}
+            className="w-6 h-6 rounded-md flex items-center justify-center shrink-0"
+            style={{ background: 'var(--ac-control)' }}
           >
             <ToolIcon
               name={toolMeta?.iconName || 'Wrench'}
@@ -829,9 +826,9 @@ function StatusBadge({
 }) {
   if (status === 'done') {
     return (
-      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-success)]">
-        <CheckCircle2 className="w-3.5 h-3.5" />
-        <span className="hidden sm:inline">{isAr ? 'مكتمل' : 'Done'}</span>
+      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-success)]" title={isAr ? 'مكتمل' : 'Done'}>
+        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+        <span className="sr-only">{isAr ? 'مكتمل' : 'Done'}</span>
       </span>
     );
   }
