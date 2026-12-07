@@ -31,37 +31,70 @@ struct SqlmapInput {
     #[serde(default)]
     dbms: Option<String>,
     /// Risk level (1-3)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u8_from_string_or_number"
+    )]
     risk: Option<u8>,
     /// Test level (1-5)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u8_from_string_or_number"
+    )]
     level: Option<u8>,
     /// Threads
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     threads: Option<usize>,
     /// Timeout
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
     /// Retries
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     retries: Option<u64>,
     /// Batch mode (no interactive)
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     batch: bool,
     /// Dump database
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     dump: bool,
     /// Enumerate databases
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     dbs: bool,
     /// Enumerate tables
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     tables: bool,
     /// Enumerate columns
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     columns: bool,
     /// OS shell
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     os_shell: bool,
     /// OS command
     #[serde(default)]
@@ -70,7 +103,10 @@ struct SqlmapInput {
     #[serde(default)]
     tamper: Option<String>,
     /// Random agent
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     random_agent: bool,
     /// Proxy
     #[serde(default)]

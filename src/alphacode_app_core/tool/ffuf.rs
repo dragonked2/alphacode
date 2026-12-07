@@ -17,11 +17,20 @@ struct FfufInput {
     wordlist: Option<String>,
     #[serde(default)]
     extensions: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     threads: Option<usize>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     rate_limit: Option<u64>,
     #[serde(default)]
     method: Option<String>,
@@ -29,9 +38,15 @@ struct FfufInput {
     data: Option<String>,
     #[serde(default)]
     headers: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     no_color: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     max_entries: Option<usize>,
 }
 

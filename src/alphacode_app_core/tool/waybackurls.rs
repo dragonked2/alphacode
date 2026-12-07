@@ -15,13 +15,23 @@ struct WaybackurlsInput {
     /// Applied locally after the run. waybackurls itself has no `-limit` flag
     /// (only `-dates`, `-no-subs`, `-get-versions`), so the cap is ours to
     /// enforce; the true total is always reported alongside the cap.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     limit: Option<usize>,
     /// `waybackurls -no-subs`: drop subdomains of the target domain.
-    #[serde(default, alias = "no_color")]
+    #[serde(
+        default,
+        alias = "no_color",
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     no_subs: bool,
     /// `waybackurls -dates`: prefix each URL with its fetch date.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     dates: bool,
 }
 

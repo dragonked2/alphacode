@@ -233,6 +233,302 @@ where
     deserializer.deserialize_any(BoolOrString)
 }
 
+fn parse_bool_lenient(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "y" => Ok(true),
+        "false" | "0" | "no" | "n" => Ok(false),
+        other => Err(format!("string {other:?} is not a valid bool")),
+    }
+}
+
+/// Deserialize an `Option<bool>` from either a JSON bool, a string/number
+/// representation, or null/missing. Empty strings deserialize to `None`.
+/// This is the optional sibling of [`bool_from_string_or_bool`]; most tool
+/// inputs declare their flags as `Option<bool>`, and a provider emitting
+/// `"True"` for one of them otherwise fails the whole tool call.
+pub fn opt_bool_from_string_or_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(b)),
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            parse_bool_lenient(&s).map(Some).map_err(de::Error::custom)
+        }
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u != 0))
+            } else if let Some(i) = n.as_i64() {
+                Ok(Some(i != 0))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Some(f != 0.0))
+            } else {
+                Err(de::Error::custom("number is not a valid bool"))
+            }
+        }
+        Some(other) => Err(de::Error::custom(format!(
+            "expected bool or bool string, got {other}"
+        ))),
+    }
+}
+
+/// Shared body for the narrow optional-unsigned helpers: extract an
+/// `Option<u64>` leniently, then range-check into the target type.
+fn opt_unsigned_narrow<T, F>(
+    value: Option<serde_json::Value>,
+    convert: F,
+    type_name: &str,
+) -> Result<Option<T>, String>
+where
+    F: Fn(u64) -> Option<T>,
+{
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let parsed = parse_u64_lenient(&s)?;
+            convert(parsed)
+                .map(Some)
+                .ok_or_else(|| format!("number {parsed} out of range for {type_name}"))
+        }
+        Some(serde_json::Value::Number(n)) => {
+            let parsed = if let Some(u) = n.as_u64() {
+                u
+            } else if let Some(f) = n.as_f64() {
+                if f.fract() == 0.0 && f >= 0.0 && f <= u64::MAX as f64 {
+                    f as u64
+                } else {
+                    return Err(format!("number {f} is not a valid {type_name}"));
+                }
+            } else {
+                return Err(format!("number is not a valid {type_name}"));
+            };
+            convert(parsed)
+                .map(Some)
+                .ok_or_else(|| format!("number {parsed} out of range for {type_name}"))
+        }
+        Some(other) => Err(format!(
+            "expected {type_name} or numeric string, got {other}"
+        )),
+    }
+}
+
+/// Deserialize an `Option<u8>` leniently (number, numeric string, float,
+/// null/missing). Used for small bounded fields like risk/level/progress.
+pub fn opt_u8_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    opt_unsigned_narrow(value, |v| u8::try_from(v).ok(), "u8").map_err(de::Error::custom)
+}
+
+/// Deserialize an `Option<u16>` leniently (number, numeric string, float,
+/// null/missing). Used for port fields.
+pub fn opt_u16_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    opt_unsigned_narrow(value, |v| u16::try_from(v).ok(), "u16").map_err(de::Error::custom)
+}
+
+fn parse_i64_lenient(s: &str) -> Result<i64, String> {
+    let trimmed = s.trim();
+    if let Ok(v) = trimmed.parse::<i64>() {
+        return Ok(v);
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && f.fract() == 0.0
+        && f >= i64::MIN as f64
+        && f <= i64::MAX as f64
+    {
+        return Ok(f as i64);
+    }
+    Err(format!("string {trimmed:?} is not a valid i64"))
+}
+
+fn opt_i64_value(value: Option<serde_json::Value>) -> Result<Option<i64>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) => parse_i64_lenient(&s).map(Some),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(i))
+            } else if let Some(u) = n.as_u64() {
+                i64::try_from(u)
+                    .map(Some)
+                    .map_err(|_| format!("number {u} out of range for i64"))
+            } else if let Some(f) = n.as_f64() {
+                if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+                    Ok(Some(f as i64))
+                } else {
+                    Err(format!("number {f} is not a valid i64"))
+                }
+            } else {
+                Err("number is not a valid i64".to_string())
+            }
+        }
+        Some(other) => Err(format!("expected i64 or numeric string, got {other}")),
+    }
+}
+
+/// Deserialize an `Option<i64>` leniently (number, numeric string, float,
+/// null/missing). Used for signed index/count fields.
+pub fn opt_i64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    opt_i64_value(value).map_err(de::Error::custom)
+}
+
+/// Deserialize an `Option<i32>` leniently (number, numeric string, float,
+/// null/missing). Used for signed delta fields like drag offsets.
+pub fn opt_i32_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match opt_i64_value(value).map_err(de::Error::custom)? {
+        None => Ok(None),
+        Some(v) => i32::try_from(v)
+            .map(Some)
+            .map_err(|_| de::Error::custom(format!("number {v} out of range for i32"))),
+    }
+}
+
+// The non-optional i64 helper's first consumer is the CAD writer's
+// `LayerSpec.color`, which lives on the CAD integration branch that has not
+// landed on main yet; keep the helper (and its tests) ready for it.
+#[allow(dead_code)]
+struct I64OrString;
+
+impl<'de> de::Visitor<'de> for I64OrString {
+    type Value = i64;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an i64 or a string representing an i64")
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<i64, E> {
+        Ok(v)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<i64, E> {
+        i64::try_from(v).map_err(|_| E::custom(format!("number {v} out of range for i64")))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<i64, E> {
+        if v.fract() == 0.0 && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
+            Ok(v as i64)
+        } else {
+            Err(E::custom(format!("number {v} is not a valid i64")))
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<i64, E> {
+        parse_i64_lenient(v).map_err(E::custom)
+    }
+}
+
+/// Deserialize an `i64` from either a JSON number or a numeric string.
+#[allow(dead_code)] // First consumer (CAD `LayerSpec.color`) is on an unmerged branch; see above.
+pub fn i64_from_string_or_number<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_any(I64OrString)
+}
+
+struct UsizeOrString;
+
+impl<'de> de::Visitor<'de> for UsizeOrString {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a usize or a string representing a usize")
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<usize, E> {
+        usize::try_from(v).map_err(|_| E::custom(format!("number {v} out of range for usize")))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<usize, E> {
+        usize::try_from(v).map_err(|_| E::custom(format!("number {v} out of range for usize")))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<usize, E> {
+        if v.fract() == 0.0 && v >= 0.0 && v <= usize::MAX as f64 {
+            Ok(v as usize)
+        } else {
+            Err(E::custom(format!("number {v} is not a valid usize")))
+        }
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<usize, E> {
+        parse_usize_lenient(v).map_err(E::custom)
+    }
+}
+
+/// Deserialize a `usize` from either a JSON number or a numeric string.
+pub fn usize_from_string_or_number<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_any(UsizeOrString)
+}
+
+fn opt_f64_value(value: Option<serde_json::Value>) -> Result<Option<f64>, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let parsed = s
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| format!("string {:?} is not a valid f64", s.trim()))?;
+            if parsed.is_finite() {
+                Ok(Some(parsed))
+            } else {
+                Err(format!("string {:?} is not a finite f64", s.trim()))
+            }
+        }
+        Some(serde_json::Value::Number(n)) => n
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| "number is not a valid f64".to_string()),
+        Some(other) => Err(format!("expected f64 or numeric string, got {other}")),
+    }
+}
+
+/// Deserialize an `Option<f64>` leniently (number, numeric string,
+/// null/missing). Used for coordinate/expiry fields whose schema declares
+/// `number` but a provider may emit as a string.
+pub fn opt_f64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    opt_f64_value(value).map_err(de::Error::custom)
+}
+
+/// Deserialize an `Option<f32>` leniently (number, numeric string,
+/// null/missing).
+pub fn opt_f32_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    opt_f64_value(value)
+        .map_err(de::Error::custom)
+        .map(|opt| opt.map(|v| v as f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +587,105 @@ mod tests {
         assert!(d.flag);
         let d: Demo = serde_json::from_value(serde_json::json!({"n": 1, "flag": "false"})).unwrap();
         assert!(!d.flag);
+    }
+
+    #[derive(Deserialize)]
+    struct OptDemo {
+        #[serde(default, deserialize_with = "opt_bool_from_string_or_bool")]
+        flag: Option<bool>,
+        #[serde(default, deserialize_with = "opt_u8_from_string_or_number")]
+        small: Option<u8>,
+        #[serde(default, deserialize_with = "opt_u16_from_string_or_number")]
+        port: Option<u16>,
+        #[serde(default, deserialize_with = "opt_i64_from_string_or_number")]
+        signed: Option<i64>,
+        #[serde(default, deserialize_with = "opt_i32_from_string_or_number")]
+        delta: Option<i32>,
+        #[serde(default, deserialize_with = "opt_f64_from_string_or_number")]
+        coord: Option<f64>,
+        #[serde(default, deserialize_with = "opt_f32_from_string_or_number")]
+        weight: Option<f32>,
+    }
+
+    #[test]
+    fn opt_bool_accepts_capitalized_string_forms() {
+        // The browser-tool failure: a provider emits "True" for a boolean flag.
+        let d: OptDemo = serde_json::from_value(serde_json::json!({"flag": "True"})).unwrap();
+        assert_eq!(d.flag, Some(true));
+        let d: OptDemo = serde_json::from_value(serde_json::json!({"flag": "false"})).unwrap();
+        assert_eq!(d.flag, Some(false));
+        let d: OptDemo = serde_json::from_value(serde_json::json!({"flag": "1"})).unwrap();
+        assert_eq!(d.flag, Some(true));
+        let d: OptDemo = serde_json::from_value(serde_json::json!({"flag": true})).unwrap();
+        assert_eq!(d.flag, Some(true));
+        let d: OptDemo = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(d.flag, None);
+        let d: OptDemo = serde_json::from_value(serde_json::json!({"flag": null})).unwrap();
+        assert_eq!(d.flag, None);
+    }
+
+    #[test]
+    fn opt_bool_rejects_garbage_string() {
+        let r: Result<OptDemo, _> = serde_json::from_value(serde_json::json!({"flag": "banana"}));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn opt_narrow_unsigned_accepts_strings_and_range_checks() {
+        let d: OptDemo =
+            serde_json::from_value(serde_json::json!({"small": "7", "port": "8080"})).unwrap();
+        assert_eq!(d.small, Some(7));
+        assert_eq!(d.port, Some(8080));
+        let r: Result<OptDemo, _> = serde_json::from_value(serde_json::json!({"small": "300"}));
+        assert!(r.is_err());
+        let r: Result<OptDemo, _> = serde_json::from_value(serde_json::json!({"port": "70000"}));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn opt_signed_accepts_negative_strings() {
+        let d: OptDemo =
+            serde_json::from_value(serde_json::json!({"signed": "-42", "delta": "-3"})).unwrap();
+        assert_eq!(d.signed, Some(-42));
+        assert_eq!(d.delta, Some(-3));
+        let r: Result<OptDemo, _> =
+            serde_json::from_value(serde_json::json!({"delta": "3000000000"}));
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn opt_float_accepts_numeric_strings() {
+        let d: OptDemo =
+            serde_json::from_value(serde_json::json!({"coord": "1.5", "weight": "0.25"})).unwrap();
+        assert_eq!(d.coord, Some(1.5));
+        assert_eq!(d.weight, Some(0.25));
+        let d: OptDemo = serde_json::from_value(serde_json::json!({"coord": 2.5})).unwrap();
+        assert_eq!(d.coord, Some(2.5));
+        let r: Result<OptDemo, _> = serde_json::from_value(serde_json::json!({"coord": "north"}));
+        assert!(r.is_err());
+    }
+
+    #[derive(Deserialize)]
+    struct RequiredDemo {
+        #[serde(deserialize_with = "i64_from_string_or_number")]
+        color: i64,
+        #[serde(deserialize_with = "usize_from_string_or_number")]
+        offset: usize,
+    }
+
+    #[test]
+    fn required_signed_and_usize_accept_strings() {
+        let d: RequiredDemo =
+            serde_json::from_value(serde_json::json!({"color": "-16777216", "offset": "40"}))
+                .unwrap();
+        assert_eq!(d.color, -16777216);
+        assert_eq!(d.offset, 40);
+        let d: RequiredDemo =
+            serde_json::from_value(serde_json::json!({"color": 255, "offset": 0})).unwrap();
+        assert_eq!(d.color, 255);
+        assert_eq!(d.offset, 0);
+        let r: Result<RequiredDemo, _> =
+            serde_json::from_value(serde_json::json!({"color": "red", "offset": 0}));
+        assert!(r.is_err());
     }
 }

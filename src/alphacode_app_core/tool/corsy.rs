@@ -15,10 +15,16 @@ struct CorsyInput {
     #[serde(default)]
     input: Option<String>,
     /// Threads
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_usize_from_string_or_number"
+    )]
     threads: Option<usize>,
     /// Timeout
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
     /// Headers
     #[serde(default)]
@@ -30,10 +36,16 @@ struct CorsyInput {
     #[serde(default)]
     output: Option<String>,
     /// JSON output
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     json: bool,
     /// Silent
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     silent: bool,
 }
 

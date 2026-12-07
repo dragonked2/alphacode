@@ -281,7 +281,10 @@ struct BrowserInput {
     cookie_store_id: Option<String>,
     #[serde(default, alias = "frameId", deserialize_with = "optional_browser_id")]
     frame_id: Option<i64>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     all_frames: Option<bool>,
     #[serde(default)]
     selector: Option<String>,
@@ -318,21 +321,43 @@ struct BrowserInput {
     /// otherwise, so an element inside a collapsed section, a `display:none`
     /// widget, or an off-screen menu item resolved to nothing at all. Reaching
     /// those is sometimes exactly what is needed.
-    #[serde(default, alias = "includeHidden")]
+    #[serde(
+        default,
+        alias = "includeHidden",
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     include_hidden: Option<bool>,
     #[serde(default)]
     format: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     wait: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     new_tab: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     focus: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     clear: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     submit: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     page_world: Option<bool>,
     #[serde(default)]
     position: Option<String>,
@@ -391,7 +416,10 @@ struct BrowserField {
     value: Option<String>,
     #[serde(default)]
     values: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     checked: Option<bool>,
 }
 
@@ -411,9 +439,15 @@ struct CookieInput {
     domain: Option<String>,
     #[serde(default)]
     path: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     secure: Option<bool>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     http_only: Option<bool>,
     #[serde(default)]
     expires: Option<f64>,

@@ -43,7 +43,11 @@ struct EditInput {
         alias = "newString"
     )]
     new_string: String,
-    #[serde(default, alias = "replaceAll")]
+    #[serde(
+        default,
+        alias = "replaceAll",
+        deserialize_with = "super::serde_coerce::bool_from_string_or_bool"
+    )]
     replace_all: bool,
 }
 

@@ -39,7 +39,10 @@ struct ScraplingInput {
     extract: Option<String>,
     #[serde(default)]
     format: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
     timeout: Option<u64>,
     #[serde(default)]
     headers: Option<HashMap<String, String>>,
