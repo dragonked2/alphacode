@@ -18,6 +18,41 @@ pub(super) async fn connect_owned_chat(
         .await
         .context("AlphaCode server startup timed out")??;
     }
+    // The server answers "already live" with a retry hint while it is still releasing the previous
+    // connection to this session (a chat that was just evicted, or a clear that has not finished
+    // unwinding). Honour it a few times instead of surfacing the race to the user.
+    const MAX_ATTACH_ATTEMPTS: u32 = 5;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match connect_owned_chat_once(working_dir.clone(), resume.clone()).await {
+            Err(error) if attempt < MAX_ATTACH_ATTEMPTS => {
+                let Some(retry) = error.downcast_ref::<AttachRetry>() else {
+                    return Err(error);
+                };
+                tokio::time::sleep(Duration::from_secs(retry.0.clamp(1, 3))).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// The server asked the client to try attaching again shortly.
+#[derive(Debug)]
+struct AttachRetry(u64, String);
+
+impl std::fmt::Display for AttachRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for AttachRetry {}
+
+async fn connect_owned_chat_once(
+    working_dir: String,
+    resume: Option<String>,
+) -> Result<(BridgeSocketClient, String)> {
     let mut client = BridgeSocketClient::connect()
         .await
         .context("Could not connect to AlphaCode")?;
@@ -32,7 +67,18 @@ pub(super) async fn connect_owned_chat(
                 {
                     return Ok::<_, anyhow::Error>(session_id);
                 }
-                ServerEvent::Error { id, message, .. } if id == request_id => bail!("{message}"),
+                ServerEvent::Error {
+                    id,
+                    message,
+                    retry_after_secs,
+                } if id == request_id => {
+                    return Err(match retry_after_secs {
+                        Some(secs) if message.contains("already live") => {
+                            anyhow::Error::new(AttachRetry(secs, message))
+                        }
+                        _ => anyhow::anyhow!("{message}"),
+                    });
+                }
                 _ => {}
             }
         }
