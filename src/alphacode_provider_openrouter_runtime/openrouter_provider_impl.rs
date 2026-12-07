@@ -918,6 +918,15 @@ impl Provider for OpenRouterProvider {
         true
     }
 
+    fn compaction_trigger_tokens(&self) -> Option<usize> {
+        // Same id normalization as `context_window`: the runtime model may
+        // carry a session-routing prefix or the provider's own namespace.
+        let raw_model = self.model();
+        let model_id = self.strip_session_profile_prefix(&raw_model);
+        let model_id = model_id.strip_prefix("openrouter/").unwrap_or(model_id);
+        crate::alphacode_provider_metadata::free_pool::free_model_compaction_trigger(model_id)
+    }
+
     fn preferred_provider(&self) -> Option<String> {
         self.preferred_provider()
     }

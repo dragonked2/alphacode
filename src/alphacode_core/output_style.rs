@@ -71,6 +71,32 @@ pub fn terminal_text_with_emoji(text: &str, enabled: bool) -> Cow<'_, str> {
     }
 }
 
+/// Adapt text destined for the host's own chrome — the terminal window/tab
+/// title and OS menu entries.
+///
+/// Unlike grid text, a window title is rendered by the host (tab bar, window
+/// switcher, menubar), and every host applies its own bidi shaping to it.
+/// Routing it through the grid pipeline's visual reordering therefore
+/// double-processes RTL text: on a legacy-detected terminal the app emits a
+/// visually reordered string and the host reorders it again, so an Arabic
+/// session title reaches the tab letter-reversed. Host-chrome strings stay
+/// in logical order — presentation forms are normalized to standard Arabic
+/// and nothing is reordered; the host owns the final shaping.
+pub fn terminal_title_text(text: &str) -> Cow<'_, str> {
+    let intermediate = if emoji_enabled() || text.is_ascii() || !contains_emoji(text) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(replace_emoji_with_ascii(text))
+    };
+    if crate::alphacode_render_core::contains_rtl(&intermediate) {
+        Cow::Owned(
+            crate::alphacode_render_core::prepare_rtl_text_unicode(&intermediate).into_owned(),
+        )
+    } else {
+        intermediate
+    }
+}
+
 /// Replace emoji grapheme clusters with compact ASCII markers.
 pub fn replace_emoji_with_ascii(text: &str) -> String {
     let mut output = String::with_capacity(text.len());

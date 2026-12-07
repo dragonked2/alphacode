@@ -463,6 +463,14 @@ pub trait Provider: Send + Sync {
             .unwrap_or(DEFAULT_CONTEXT_LIMIT)
     }
 
+    /// Absolute token count at which automatic (soft) compaction triggers
+    /// for the current model, when it carries a working-set limit below what
+    /// the percentage-of-window rule would produce. `None` (the default)
+    /// keeps the percentage rule for every model that does not opt in.
+    fn compaction_trigger_tokens(&self) -> Option<usize> {
+        None
+    }
+
     /// Whether the active endpoint is a local model server. Providers that
     /// multiplex endpoints should override this so prompt construction can
     /// avoid sending cloud-sized prompts and tool catalogs to small local

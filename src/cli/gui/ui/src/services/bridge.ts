@@ -4,6 +4,7 @@
 
 import type { TodoDisplayStatus } from '../utils/workflowState';
 import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
+import { reconcileSteers, type SteerEntry } from '../utils/steerQueue';
 
 export type PromptImage = [mime: string, data: string];
 
@@ -19,6 +20,11 @@ export interface ChatMessage {
   images?: string[];
   isStreaming?: boolean;
   completed?: boolean;
+  /** Delivery state for a message sent as a mid-turn steer: 'queued'
+   *  while it waits in the server's soft-interrupt queue, 'discarded'
+   *  when it left that queue without ever reaching the model. Absent for
+   *  ordinary messages and for steers the model has received. */
+  delivery?: 'queued' | 'discarded';
 }
 
 export interface ToolCall {
@@ -538,6 +544,17 @@ class BridgeService {
   private inputRequestHandlers = new Set<InputRequestHandler>();
   private steerHandlers = new Set<(steers: string[]) => void>();
   private lastQueuedSteers: string[] = [];
+  /** Transcript mirror of the server steering queues, per session: the
+   *  entries still waiting, the injected list they were last diffed
+   *  against, and the message last emitted for each entry so a state
+   *  transition re-emits the same message id with a new delivery state. */
+  private steerEntriesBySession = new Map<string, SteerEntry[]>();
+  private steerInjectedBySession = new Map<string, string[]>();
+  private steerMessages = new Map<string, ChatMessage>();
+  /** Metadata captured when this client queues a steer, claimed by the
+   *  matching transcript entry when the queue snapshot first shows it
+   *  (the server queue itself carries text only). FIFO per content. */
+  private steerClaims: Array<{ sessionKey: string; content: string; images?: string[]; timestamp: number }> = [];
   private turnTimingHandlers = new Set<(timing: TurnTiming) => void>();
   private turnTiming: TurnTiming = EMPTY_TURN_TIMING;
   private modelInfoHandlers = new Set<ModelInfoHandler>();
@@ -916,7 +933,13 @@ class BridgeService {
       if (!this.acceptOwnedTurnSnapshot(data)) return;
       this.updateOwnedSessionId(data.owned_session_id);
       this.publishInputRequest(data.input_request);
-      this.publishQueuedSteers(data.queued_steers);
+      this.publishQueuedSteers(data.queued_steers, data.injected_steers, data.owned_session_id);
+      // The live snapshot is the one payload that carries the turn's real
+      // start timestamp; status polls do not. Publishing timing here (the
+      // same path that keeps workflow state alive across navigation) is
+      // what lets the elapsed readout re-anchor to the turn's real start
+      // when the user returns to a chat whose turn never stopped.
+      this.publishTurnTiming(data);
       this.processLiveStatusTurn(data, Boolean(data.owned_busy));
       return;
     }
@@ -989,6 +1012,26 @@ class BridgeService {
     if (typeof id !== 'string' || !id.trim() || id === this.currentOwnedSessionId) return;
     this.currentOwnedSessionId = id;
     if (this.activeSessionId === '__companion__') this.activeSessionId = id;
+    // Steers queued while the chat was still the companion placeholder
+    // belong to this session now; move their mirror state across so
+    // later transitions keep tracking them under the real id.
+    const placeholderEntries = this.steerEntriesBySession.get('__companion__');
+    if (placeholderEntries && placeholderEntries.length > 0 && !this.steerEntriesBySession.has(id)) {
+      this.steerEntriesBySession.set(id, placeholderEntries);
+      this.steerEntriesBySession.delete('__companion__');
+      const placeholderInjected = this.steerInjectedBySession.get('__companion__');
+      if (placeholderInjected) {
+        this.steerInjectedBySession.set(id, placeholderInjected);
+        this.steerInjectedBySession.delete('__companion__');
+      }
+      for (const entry of placeholderEntries) {
+        const message = this.steerMessages.get(entry.id);
+        if (message) message.sessionId = id;
+      }
+      for (const claim of this.steerClaims) {
+        if (claim.sessionKey === '__companion__') claim.sessionKey = id;
+      }
+    }
     this.notify(this.ownedSessionIdHandlers, handler => handler(id));
     if (this.activeSessionId === id && !this.modelInfo.model) this.pollStatus();
   }
@@ -1264,7 +1307,7 @@ class BridgeService {
     // Input/permission request
     if (currentOwnedTurn) {
       this.publishInputRequest(data.input_request);
-      this.publishQueuedSteers(data.queued_steers);
+      this.publishQueuedSteers(data.queued_steers, data.injected_steers, data.owned_session_id);
       this.publishTurnTiming(data);
     }
 
@@ -1692,6 +1735,11 @@ class BridgeService {
     }
     const tObj = data.transcript as Record<string, unknown>;
     const rawMsgs = Array.isArray(tObj.messages) ? (tObj.messages as Array<Record<string, unknown>>) : [];
+    const messageCount = typeof tObj.message_count === 'number' ? tObj.message_count : rawMsgs.length;
+    // The payload is the tail window of the history; index messages by
+    // their position in the full history so the same message keeps the
+    // same id whichever window it arrives in.
+    const windowOffset = Math.max(0, messageCount - rawMsgs.length);
     const messages: ChatMessage[] = rawMsgs.map((m, idx) => {
       const role = m.role === 'assistant' ? 'assistant' : 'user';
       const content = String(m.text || m.content || '');
@@ -1707,7 +1755,7 @@ class BridgeService {
       }));
 
       return {
-        id: `${sessionId}-msg-${idx}`,
+        id: `${sessionId}-msg-${windowOffset + idx}`,
         sessionId,
         role,
         content,
@@ -1720,7 +1768,7 @@ class BridgeService {
 
     return {
       sessionId,
-      messageCount: typeof tObj.message_count === 'number' ? tObj.message_count : messages.length,
+      messageCount,
       messages,
     };
   }
@@ -1969,6 +2017,33 @@ class BridgeService {
       session_id: this.activeSessionId,
     });
     return { path: String(res.path), bytes_written: Number(res.bytes_written ?? 0) };
+  }
+
+  /** Send one base64 chunk of a CAD upload to the daemon's `save_upload`
+   *  action. The composer drives the chunk loop; the daemon assembles the
+   *  chunks in its per-session uploads directory and, on the final chunk,
+   *  returns the absolute path the file was saved at. Bytes cross as
+   *  base64 and are never decoded as text, so binary formats (STL)
+   *  survive intact. */
+  async saveUploadChunk(args: {
+    fileName: string;
+    uploadId: string;
+    chunkIndex: number;
+    chunkCount: number;
+    data: string;
+  }): Promise<{ path?: string; bytes_written?: number; complete?: boolean }> {
+    return this.request<{ path?: string; bytes_written?: number; complete?: boolean }>(
+      {
+        action: 'save_upload',
+        file_name: args.fileName,
+        upload_id: args.uploadId,
+        chunk_index: args.chunkIndex,
+        chunk_count: args.chunkCount,
+        data: args.data,
+        session_id: this.activeSessionId,
+      },
+      120000,
+    );
   }
 
   async createDir(path: string): Promise<{ path: string }> {
@@ -2353,24 +2428,100 @@ class BridgeService {
     return this.turnTiming;
   }
 
-  private publishQueuedSteers(value: unknown) {
+  /** The session a steering-queue snapshot belongs to. Snapshots carry
+   *  the owned session id; the companion placeholder resolves to the real
+   *  owned id once one is known. */
+  private steerSessionKey(sessionId: unknown): string {
+    if (typeof sessionId === 'string' && sessionId.trim() && sessionId !== '__companion__') {
+      return sessionId.trim();
+    }
+    return this.currentOwnedSessionId || this.activeSessionId || '__companion__';
+  }
+
+  private publishQueuedSteers(value: unknown, injectedValue?: unknown, sessionId?: unknown) {
     if (!Array.isArray(value)) return;
     const steers = value.filter((item): item is string => typeof item === 'string');
-    if (JSON.stringify(steers) === JSON.stringify(this.lastQueuedSteers)) return;
-    this.lastQueuedSteers = steers;
-    this.notify(this.steerHandlers, handler => handler(steers));
+    const key = this.steerSessionKey(sessionId);
+    const previousInjected = this.steerInjectedBySession.get(key) ?? [];
+    const injected = Array.isArray(injectedValue)
+      ? injectedValue.filter((item): item is string => typeof item === 'string')
+      : previousInjected;
+    const result = reconcileSteers(
+      this.steerEntriesBySession.get(key) ?? [],
+      previousInjected,
+      steers,
+      injected,
+      () => crypto.randomUUID(),
+    );
+    this.steerEntriesBySession.set(key, result.entries);
+    this.steerInjectedBySession.set(key, result.injected);
+    // The transcript is the record the user reads: a steer appears in the
+    // conversation the moment it is queued, becomes an ordinary message
+    // at the moment the model receives it, and is marked not sent if it
+    // leaves the queue unconsumed — it never just vanishes.
+    for (const entry of result.added) this.emitSteerMessage(key, entry, 'queued');
+    for (const entry of result.consumed) this.emitSteerMessage(key, entry, undefined);
+    for (const entry of result.discarded) this.emitSteerMessage(key, entry, 'discarded');
+    // The composer chips mirror the same server queue, so the two
+    // representations cannot diverge.
+    if (JSON.stringify(steers) !== JSON.stringify(this.lastQueuedSteers)) {
+      this.lastQueuedSteers = steers;
+      this.notify(this.steerHandlers, handler => handler(steers));
+    }
+  }
+
+  private emitSteerMessage(
+    sessionKey: string,
+    entry: SteerEntry,
+    delivery: 'queued' | 'discarded' | undefined,
+  ) {
+    let message = this.steerMessages.get(entry.id);
+    if (!message) {
+      const claimIndex = this.steerClaims.findIndex(
+        claim => claim.sessionKey === sessionKey && claim.content === entry.content,
+      );
+      const claim = claimIndex >= 0 ? this.steerClaims.splice(claimIndex, 1)[0] : undefined;
+      message = {
+        id: entry.id,
+        sessionId: sessionKey,
+        role: 'user',
+        content: entry.content,
+        timestamp: claim?.timestamp ?? Date.now(),
+        images: claim?.images,
+      };
+      this.steerMessages.set(entry.id, message);
+    }
+    const next: ChatMessage = { ...message, delivery };
+    this.steerMessages.set(entry.id, next);
+    this.notify(this.messageHandlers, handler => handler(next));
   }
 
   /** Queue a steering message into the active chat's running turn. The
    *  server injects it at the turn's next safe point (soft interrupt) —
    *  the same mechanism the CLI uses for mid-turn sends. */
   async queueSteer(content: string, images?: [string, string][]): Promise<void> {
-    await this.request({
-      action: 'queue_steer',
-      session_id: this.activeSessionId,
-      prompt: content,
-      images: images ?? [],
-    });
+    // Remember what this client sent (the server queue tracks text only)
+    // so the transcript entry can carry the images and the real send
+    // time when the queue snapshot first shows the steer.
+    const claim = {
+      sessionKey: this.steerSessionKey(this.activeSessionId),
+      content,
+      images: images?.map(([mime, data]) => `data:${mime};base64,${data}`),
+      timestamp: Date.now(),
+    };
+    this.steerClaims.push(claim);
+    try {
+      await this.request({
+        action: 'queue_steer',
+        session_id: this.activeSessionId,
+        prompt: content,
+        images: images ?? [],
+      });
+    } catch (error) {
+      const index = this.steerClaims.indexOf(claim);
+      if (index >= 0) this.steerClaims.splice(index, 1);
+      throw error;
+    }
   }
 
   /** Remove every steering message still waiting in the server queue. */

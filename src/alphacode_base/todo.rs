@@ -958,6 +958,37 @@ pub fn load_session_title(session_id: &str) -> Option<String> {
     derive_session_title(&todos, &plan)
 }
 
+/// Cheap change stamp over the files [`load_session_title`] reads (the
+/// session's todos and plan), so callers that memoise title-derived data —
+/// the session picker's per-session summary cache — can validate an entry
+/// without re-reading and re-parsing both files. Two calls return the same
+/// stamp only when both files are unchanged (or absent) at stat granularity.
+pub fn session_title_source_stamp(session_id: &str) -> String {
+    fn file_stamp(path: Option<PathBuf>) -> String {
+        let Some(path) = path else {
+            return "absent".to_string();
+        };
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_nanos())
+                    .unwrap_or(0);
+                format!("{mtime_nanos}:{}", meta.len())
+            }
+            Err(_) => "absent".to_string(),
+        }
+    }
+
+    format!(
+        "{}|{}",
+        file_stamp(todo_path(session_id).ok()),
+        file_stamp(plan_path(session_id).ok())
+    )
+}
+
 pub fn save_goals(session_id: &str, goals: &[TodoGoal]) -> Result<()> {
     let path = goals_path(session_id)?;
     verify_write_target(&path)?;

@@ -4,7 +4,7 @@ impl Agent {
     fn sync_compaction_budget_to_provider(&self) {
         let compaction = self.registry.compaction();
         if let Ok(mut manager) = compaction.try_write() {
-            manager.set_budget(self.provider.context_window());
+            manager.sync_budget_for_provider(&*self.provider);
         }
     }
 

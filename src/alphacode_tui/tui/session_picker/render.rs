@@ -454,6 +454,11 @@ impl SessionPicker {
             max_rows,
             highlight_tokens,
         );
+        // Session titles and first prompts are user text: route the finished
+        // rows through the shared bidi pipeline (after highlighting, so match
+        // spans are already split) or RTL titles render letter-reversed in
+        // the list, as they did in the window title and the session panel.
+        let rows = crate::alphacode_render_core::prepare_rtl_lines(rows);
         let mut item = ListItem::new(rows);
         if in_batch_restore && !is_selected {
             item = item.style(Style::default().bg(batch_row_bg));

@@ -208,6 +208,16 @@ impl App {
             let compaction = self.registry.compaction();
             if let Ok(mut manager) = compaction.try_write() {
                 manager.set_budget(limit);
+                // Keep the model's absolute compaction trigger paired with
+                // its window (the free route compacts at its working-set
+                // limit, not at a percentage of its 2M window). Resolved
+                // from the model string so remote mode — where the local
+                // provider is a stub — gets the same value.
+                manager.set_compaction_trigger_tokens(
+                    crate::alphacode_provider_metadata::free_pool::free_model_compaction_trigger(
+                        model,
+                    ),
+                );
             };
         }
     }
