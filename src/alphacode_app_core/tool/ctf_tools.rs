@@ -1113,7 +1113,10 @@ struct HashcatInput {
     /// Hash file or hash string
     hash: String,
     /// Hash mode (-m)
-    #[serde(deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     mode: Option<u32>,
     /// Wordlist path
     #[serde(default)]

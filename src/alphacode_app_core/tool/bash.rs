@@ -1353,7 +1353,10 @@ struct BashInput {
     /// silent past the idle window. `None` (the default) allows the hand-off;
     /// `false` keeps the command in the foreground until it finishes or its
     /// timeout is reached.
-    #[serde(deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
     auto_background: Option<bool>,
     #[serde(default = "default_true", deserialize_with = "default_true_if_null")]
     notify: bool,

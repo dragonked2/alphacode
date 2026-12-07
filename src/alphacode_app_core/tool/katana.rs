@@ -354,9 +354,10 @@ mod tests {
         assert!(params.robots);
     }
 
-    /// A single mistyped optional field must not take the whole crawl down: the
-    /// field is dropped and the rest is honoured, because abandoning a crawl
-    /// costs far more than ignoring one flag.
+    /// A model that string-types an int is coerced (the exact provider quirk
+    /// this branch exists to absorb). A value that cannot be coerced by any
+    /// reading is dropped rather than taking the whole crawl down, because
+    /// abandoning a crawl costs far more than ignoring one flag.
     #[test]
     fn a_mistyped_optional_field_is_dropped_not_fatal() {
         let params = normalize_katana_input(&json!({
@@ -367,7 +368,18 @@ mod tests {
         }))
         .expect("crawl should start despite the bad field");
         assert_eq!(params.depth, Some(5));
-        // The unusable field is ignored rather than guessed at.
+        // A string-typed int is the common provider quirk and is coerced.
+        assert_eq!(params.threads, Some(20));
+
+        // A value that is not an int in any representation is ignored rather
+        // than guessed at.
+        let params = normalize_katana_input(&json!({
+            "url": "https://a.com",
+            "depth": 5,
+            "threads": "banana",
+        }))
+        .expect("crawl should start despite the unusable field");
+        assert_eq!(params.depth, Some(5));
         assert_eq!(params.threads, None);
     }
 

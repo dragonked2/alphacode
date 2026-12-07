@@ -153,9 +153,15 @@ struct Input {
     reviewed_attempts: std::collections::BTreeSet<String>,
     cause: Option<NegativeCause>,
     disposition: Option<ReassessmentDisposition>,
-    #[serde(deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     max_cost: Option<u32>,
-    #[serde(deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number")]
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u32_from_string_or_number"
+    )]
     max_risk: Option<u32>,
     priority: Option<Priority>,
     session_guard: Option<runtime::SessionGuard>,
