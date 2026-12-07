@@ -22,8 +22,21 @@ const bridgeOutputText = outputText.replace(
   `from '${steerModuleUrl}'`,
 );
 
+// bridge.ts also imports a cheap image-list key from utils/imageSource; inline
+// it the same way so the data: URL module graph resolves.
+const imageSource = await readFile(new URL('../src/utils/imageSource.ts', import.meta.url), 'utf8');
+const { outputText: imageSourceText } = ts.transpileModule(imageSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const imageSourceModuleUrl =
+  'data:text/javascript;base64,' + Buffer.from(imageSourceText).toString('base64');
+const bridgeWithImageSource = bridgeOutputText.replace(
+  "from '../utils/imageSource'",
+  `from '${imageSourceModuleUrl}'`,
+);
+
 async function loadBridge(testName) {
-  const url = 'data:text/javascript;base64,' + Buffer.from(bridgeOutputText).toString('base64');
+  const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
   return (await import(url + '#' + testName)).bridge;
 }
 

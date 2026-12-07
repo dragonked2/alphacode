@@ -5,6 +5,7 @@
 import type { TodoDisplayStatus } from '../utils/workflowState';
 import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
 import { reconcileSteers, type SteerEntry } from '../utils/steerQueue';
+import { imageListKey } from '../utils/imageSource';
 
 export type PromptImage = [mime: string, data: string];
 
@@ -531,6 +532,46 @@ function safeParseJson(raw: string): Record<string, unknown> {
 }
 
 const EMPTY_TURN_TIMING: TurnTiming = { startedAt: null, durationMs: null, outcome: null };
+
+/**
+ * Turn the backend's image records into transcript-ready sources.
+ *
+ * `side_pane_images` are full `RenderedImage`s (base64 pixels inline) produced
+ * by tools and provider-native image calls; they are the images the model
+ * actually rendered into the turn. `generated_images` only carry a filesystem
+ * `path` (no pixels), so they fall back to the workspace media route by path.
+ * Those paths are outside the active workspace, so the route refuses them, but
+ * recording the path still keeps the row from silently dropping the image.
+ */
+function imageDataToSources(
+  sidePane: unknown,
+  generated: unknown,
+): { dataUrl?: string; path?: string }[] {
+  const out: { dataUrl?: string; path?: string }[] = [];
+  const side = Array.isArray(sidePane) ? sidePane : [];
+  for (const item of side) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const data = typeof record.data === 'string' ? record.data.trim() : '';
+    if (data) {
+      const mime = typeof record.media_type === 'string' ? record.media_type : 'image/png';
+      // RenderedImage.data is base64 (no scheme); a data-URI value is passed through.
+      out.push({ dataUrl: /^data:image\//i.test(data) ? data : `data:${mime};base64,${data}` });
+      continue;
+    }
+    if (typeof record.path === 'string' && record.path.trim()) out.push({ path: record.path });
+  }
+  const gen = Array.isArray(generated) ? generated : [];
+  for (const item of gen) {
+    if (item && typeof item === 'object') {
+      const path = (item as Record<string, unknown>).path;
+      if (typeof path === 'string' && path.trim() && !out.some(s => s.path === path)) {
+        out.push({ path });
+      }
+    }
+  }
+  return out;
+}
 
 /** Map the persisted todo status onto the GUI's display states. Kept in
  *  step with `normalizeTodoStatus` in utils/workflowState.ts, which the
@@ -1539,14 +1580,13 @@ class BridgeService {
           })
         : undefined;
 
-    // Extract images if present
-    const rawGenImgs =
-      isOwnedActive && Array.isArray(data.generated_images)
-        ? (data.generated_images as Array<Record<string, unknown>>)
+    // Extract images if present. Prefer the pixel-bearing `side_pane_images`
+    // (base64) so the image renders inline even though the generated-image path
+    // lives outside the chat's workspace; fall back to the path when needed.
+    const images =
+      isOwnedActive
+        ? imageDataToSources(data.side_pane_images, data.generated_images).map(source => source.dataUrl ?? source.path!)
         : [];
-    const images = rawGenImgs
-      .map(img => (typeof img.path === 'string' ? img.path : undefined))
-      .filter((x): x is string => Boolean(x));
 
     // Use backend-isolated current-turn `live_reply` when available so previous turns never leak into the active bubble.
     let assistantText = '';
@@ -1614,7 +1654,9 @@ class BridgeService {
       thinkingText,
       thinkingActive,
       toolCalls,
-      images,
+      // Cheap identity: the images are base64 data URLs, so stringifying the
+      // whole list here would re-serialize megabytes on every poll.
+      imageKey: imageListKey(images),
       effectiveBusy,
       completed,
     });

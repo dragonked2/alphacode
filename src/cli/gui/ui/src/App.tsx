@@ -3,6 +3,7 @@ import { PanelBoundary } from './components/layout/PanelBoundary';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
 import { loadHiddenWorkspaces, saveHiddenWorkspaces } from './utils/hiddenWorkspaces';
+import { imageListKey } from './utils/imageSource';
 import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
 import { WorkflowPanel } from './components/workflow/WorkflowPanel';
@@ -523,8 +524,7 @@ export default function App() {
             const existing = chat.messages[existingIdx];
             const sameTools =
               JSON.stringify(existing.toolCalls ?? []) === JSON.stringify(msg.toolCalls ?? []);
-            const sameImages =
-              JSON.stringify(existing.images ?? []) === JSON.stringify(msg.images ?? []);
+            const sameImages = imageListKey(existing.images) === imageListKey(msg.images);
             if (
               existing.content === msg.content &&
               existing.isStreaming === msg.isStreaming &&
