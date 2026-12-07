@@ -315,15 +315,11 @@ impl ChannelIndex {
             return;
         }
 
-        // Slow fallback: session not in by_session index (corrupted state or
-        // partial cleanup). This is O(swarms * channels) and should be rare.
-        // In normal operation the by_session index is always consistent with
-        // by_swarm_channel, so this path is defensive code only.
-        debug_assert!(
-            false,
-            "remove_session fallback: session_id='{}' not in by_session index — possible inconsistency",
-            session_id
-        );
+        // Slow fallback: session not in by_session index. That is the normal
+        // case for a session that never joined a channel (for example a chat
+        // being cleared or closed), so it must never assert: a debug-build
+        // panic here killed the server task and made GUI "Clear" time out.
+        // It is also the defensive path for partial cleanup.
 
         let swarm_ids: Vec<String> = self.by_swarm_channel.keys().cloned().collect();
         for swarm_id in swarm_ids {
@@ -896,6 +892,16 @@ mod tests {
         index.remove_session("worker-1");
         assert!(index.channels_for_session("worker-1", "swarm-a").is_empty());
         assert_eq!(index.members("swarm-a", "tests"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn removing_a_session_without_subscriptions_does_not_panic() {
+        let mut index = ChannelIndex::default();
+        index.subscribe("worker-2", "swarm-a", "build");
+
+        index.remove_session("never-subscribed");
+
+        assert_eq!(index.members("swarm-a", "build"), vec!["worker-2"]);
     }
 
     #[test]

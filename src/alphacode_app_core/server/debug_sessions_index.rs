@@ -281,7 +281,13 @@ pub(super) fn desktop_session_index() -> String {
     // kept showing a title/archive state the user just changed through the
     // terminal. The scan is already bounded, so refresh it every time.
     crate::alphacode_tui::tui::session_picker::invalidate_session_list_cache();
-    let sessions = crate::alphacode_tui::tui::session_picker::load_sessions().unwrap_or_default();
+    // Only chats this app can open are listed. Other tools' histories cannot be resumed here, so they
+    // are neither scanned (which keeps this poll cheap) nor shown.
+    let sessions: Vec<_> = crate::alphacode_tui::tui::session_picker::load_native_sessions()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|info| info.source == SessionSource::Alphacode)
+        .collect();
     let total = sessions.len();
 
     let mut rows: Vec<Value> = Vec::with_capacity(total.min(MAX_INDEX_SESSIONS));
