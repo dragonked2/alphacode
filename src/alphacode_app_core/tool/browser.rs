@@ -754,9 +754,12 @@ impl Tool for BrowserTool {
             ),
             (
                 "cookie_name",
-                json!({"type": "string", "description": "Cookie name, for delete_cookie."}),
+                json!({"type": "string", "description": "Cookie name: for get_cookies (return only that cookie) and delete_cookie."}),
             ),
-            ("cookie_domain", json!({"type": "string"})),
+            (
+                "cookie_domain",
+                json!({"type": "string", "description": "For get_cookies: return only cookies whose domain contains this string. Pass it whenever the target domain is known — an unfiltered get_cookies returns every cookie in the browser, thousands across all domains. For delete_cookie: the domain the cookie belongs to."}),
+            ),
             ("cookie_path", json!({"type": "string"})),
             (
                 "cookies",
@@ -1591,6 +1594,20 @@ async fn execute_firefox_action(
             }
         }
         _ => {}
+    }
+
+    // The render-side cookie filter keys off the result's `domain`
+    // field, but the bridge is not obliged to echo the requested
+    // filter back. Record the caller's filter here so the local
+    // filter in `format_cookies_result` always applies: an unfiltered
+    // get_cookies render can dump every cookie in the browser
+    // (thousands, across every domain) into the model's context.
+    if action == "get_cookies"
+        && let Some(domain) = input.cookie_domain.as_deref()
+        && let Value::Object(map) = &mut result
+    {
+        map.entry("domain".to_string())
+            .or_insert_with(|| json!(domain));
     }
 
     let result = if pinned {
