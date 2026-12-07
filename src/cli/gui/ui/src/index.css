@@ -533,9 +533,20 @@ kbd {
 .ac-transcript { scroll-padding-block: 1.5rem; }
 .ac-message-slot {
   overflow-wrap: anywhere;
-  /* New messages settle in softly; the global reduced-motion rule turns
-     this off for users who ask for that. */
+}
+/* Only messages that arrive after a chat has settled ease in. History that is loaded or switched to
+   appears with the transcript fade below instead of every message animating on its own; the global
+   reduced-motion rule turns both off for users who ask for that. */
+.ac-message-slot--enter {
   animation: fadeIn var(--ac-duration-base) var(--ac-ease) backwards;
+}
+/* While a chat is switching or loading the transcript is held invisible, then fades in once. */
+.ac-transcript {
+  transition: opacity var(--ac-duration-base) var(--ac-ease);
+}
+.ac-transcript[data-switching="true"] {
+  opacity: 0;
+  transition: none;
 }
 .ac-message-slot pre { overflow-wrap: normal; }
 .ac-sidebar, .ac-workflow-panel { overscroll-behavior: contain; }

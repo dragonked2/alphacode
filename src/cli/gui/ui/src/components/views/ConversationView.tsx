@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
 import {
   User,
   Copy,
@@ -38,12 +38,15 @@ import { BrandMark } from '../layout/BrandMark';
 import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
+import { useDelayedFlag } from '../../utils/useDelayedFlag';
 import { ScrollFollower } from '../../utils/scrollFollow';
 import { ToolCallsCard } from '../tools';
 
 interface ConversationViewProps {
   messages: ChatMessage[];
   chatId?: string;
+  /** Stable across a draft becoming a real session; changes only when a different chat is shown. */
+  viewKey?: string;
   chatTitle?: string;
   isBookmarked?: boolean;
   isLoadingChat?: boolean;
@@ -72,6 +75,7 @@ function dispatchOpenModelPicker() {
 export function ConversationView({
   messages,
   chatId,
+  viewKey,
   chatTitle,
   isBookmarked = false,
   isLoadingChat = false,
@@ -196,9 +200,34 @@ export function ConversationView({
         : (isAr ? 'تعذر تصدير المحادثة. حاول النسخ مجددًا.' : 'Could not export the conversation. Try copying again.'));
   }, [messages, isAr]);
 
-  useEffect(() => {
+  // Switching chats (or a chat finishing its load) used to show the previous scroll position for a frame,
+  // then jump to the bottom up to three times as off-screen messages measured themselves, with every
+  // message fading in on its own. Now the transcript stays invisible while it settles (scroll set before
+  // paint, then two frames for layout), and fades in once. Only messages that arrive after that animate.
+  const settleKey = `${viewKey ?? chatId ?? ''}${isLoadingChat ? ':loading' : ''}`;
+  const [settledKey, setSettledKey] = useState(settleKey);
+  const switching = settledKey !== settleKey;
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const knownMessageIds = useRef<Set<string>>(new Set(messages.map(message => message.id)));
+  useLayoutEffect(() => {
     scrollToLatest();
-  }, [chatId, scrollToLatest]);
+    let second = 0;
+    const first = window.requestAnimationFrame(() => {
+      scrollToLatest();
+      second = window.requestAnimationFrame(() => {
+        scrollToLatest();
+        knownMessageIds.current = new Set(messagesRef.current.map(message => message.id));
+        setSettledKey(settleKey);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(first);
+      window.cancelAnimationFrame(second);
+    };
+  }, [settleKey, scrollToLatest]);
+  // A load that finishes quickly never shows the skeleton at all.
+  const showLoadingSkeleton = useDelayedFlag(isLoadingChat && messages.length === 0, 160);
 
   useEffect(() => {
     if (activeTab !== 'chat' || searchOpen || messages.length === 0) return;
@@ -608,11 +637,12 @@ export function ConversationView({
             scrollToLatest();
           }
         }}
+        data-switching={switching || undefined}
         className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6 space-y-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
         {isLoadingChat && messages.length === 0 ? (
-          <div className="min-h-full flex items-center justify-center py-6">
+          !showLoadingSkeleton ? null : <div className="min-h-full flex items-center justify-center py-6">
             <div className="w-full max-w-2xl mx-auto flex flex-col gap-6 fade-in">
               {/* Loading Header */}
               <div className="flex flex-col items-center text-center gap-3">
@@ -823,6 +853,7 @@ export function ConversationView({
                 matchingMsgIds.length > 0 &&
                 matchingMsgIds[currentMatchIndex] === msg.id
               }
+              entering={!switching && !knownMessageIds.current.has(msg.id)}
               onContextMenu={showMessageMenu}
             />
           );
@@ -1139,6 +1170,7 @@ const MessageBubble = React.memo(function MessageBubble({
   onOpenProviderSettings,
   highlightQuery,
   isActiveMatch = false,
+  entering = false,
   onContextMenu,
 }: {
   message: ChatMessage;
@@ -1147,6 +1179,8 @@ const MessageBubble = React.memo(function MessageBubble({
   onOpenProviderSettings: () => void;
   highlightQuery?: string;
   isActiveMatch?: boolean;
+  /** A message that arrived after the chat settled: it eases in. Loaded history does not animate. */
+  entering?: boolean;
   onContextMenu?: (e: React.MouseEvent, rawText: string) => void;
 }) {
   const { t, lang } = useTranslation();
@@ -1178,6 +1212,7 @@ const MessageBubble = React.memo(function MessageBubble({
       onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
       className={cn(
         'ac-message-slot group/msg flex gap-3 rounded-xl p-1 select-text',
+        entering && 'ac-message-slot--enter',
         isUser ? 'flex-row-reverse' : 'flex-row',
         isActiveMatch && 'ring-2 ring-[var(--ac-gold)] bg-[rgba(245,196,81,0.08)] shadow-lg'
       )}

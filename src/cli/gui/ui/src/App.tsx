@@ -1350,6 +1350,7 @@ export default function App() {
               <ConversationView
                 messages={activeChat?.messages ?? []}
                 chatId={activeChat?.id}
+                viewKey={activeChat?.draftKey || activeChat?.id}
                 chatTitle={activeChat?.title}
                 isBookmarked={activeChat?.saved}
                 isLoadingChat={activeChat?.id === loadingChatId}
