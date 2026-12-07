@@ -370,14 +370,14 @@ export function TerminalPane({
       )}
       <div
         className={cn(
-          'flex flex-col bg-[var(--ac-bg-window)] border border-[var(--ac-border)] ac-terminal overflow-hidden h-full',
+          'flex flex-col bg-[var(--ac-term-bg)] border border-[var(--ac-term-border)] ac-terminal overflow-hidden h-full',
           isMaximized && 'fixed inset-4 z-40 shadow-2xl',
           className,
         )}
         dir={dir}
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)] shrink-0 select-none">
+        <div className="flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-term-bar)] border-b border-[var(--ac-term-border)] shrink-0 select-none">
           <div className="flex items-center gap-2.5 min-w-0 text-xs">
             <Terminal size={14} className="text-ac-gold shrink-0" aria-hidden="true" />
             <span className="font-semibold text-[var(--ac-text)] shrink-0">{isAr ? 'الطرفية' : 'Terminal'}</span>
@@ -450,7 +450,7 @@ export function TerminalPane({
               if (window.getSelection()?.toString()) return;
               inputRef.current?.focus({ preventScroll: true });
             }}
-            className="absolute inset-0 overflow-y-auto px-4 py-3 font-mono text-xs leading-relaxed space-y-3 select-text"
+            className="absolute inset-0 overflow-y-auto px-4 py-3 font-mono text-[13px] leading-relaxed select-text"
             style={{ fontFamily: 'var(--ac-font-code)' }}
             dir="ltr"
             role="log"
@@ -479,56 +479,50 @@ export function TerminalPane({
           )}
         </div>
 
-        {/* Quick commands */}
-        {history.length > 0 && (
-          <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--ac-bg-code)] border-t border-[var(--ac-border)] overflow-x-auto no-scrollbar shrink-0">
-            {QUICK_COMMANDS.map(qc => (
-              <button
-                key={qc.cmd}
-                type="button"
-                disabled={isRunning}
-                onClick={() => execute(qc.cmd)}
-                className="ac-term-chip"
-                title={qc.desc}
-              >
-                {qc.label}
-              </button>
-            ))}
-          </div>
-        )}
-
         {/* Prompt */}
-        <div className="px-4 py-2.5 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] shrink-0 flex items-center gap-2 font-mono text-xs" dir="ltr">
-          <span className="select-none text-ac-gold font-semibold max-w-[10rem] truncate" title={workingDir || undefined}>{cwdName}</span>
-          <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
-          <input
-            ref={inputRef}
-            type="text"
-            value={inputVal}
-            onChange={e => {
-              setInputVal(e.target.value);
-              setHistoryIndex(null);
-            }}
-            onKeyDown={handleKeyDown}
-            aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
-            placeholder={isRunning ? (isAr ? 'جارٍ تنفيذ أمر…' : 'Waiting for the running command…') : (isAr ? 'أدخل أمرًا أو /help' : 'Enter a shell command or /help')}
-            readOnly={isRunning}
-            spellCheck={false}
-            autoCapitalize="off"
-            autoCorrect="off"
-            autoComplete="off"
-            className="min-w-0 flex-1 bg-transparent text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none font-mono"
-          />
-          <button
-            type="button"
-            onClick={() => execute(inputVal)}
-            disabled={isRunning || !inputVal.trim()}
-            aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
-            title={isAr ? 'تنفيذ (Enter)' : 'Run (Enter)'}
-            className="p-1.5 rounded-lg bg-[var(--ac-gold)] text-ac-gold-text font-bold disabled:opacity-40 hover:brightness-110 transition-all cursor-pointer"
-          >
-            {isRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} className="fill-current" />}
-          </button>
+        <div className="shrink-0 border-t border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] px-3 pt-2 pb-3 space-y-2">
+          {history.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              {QUICK_COMMANDS.map(qc => (
+                <button key={qc.cmd} type="button" disabled={isRunning} onClick={() => execute(qc.cmd)} className="ac-term-chip" title={qc.desc}>
+                  {qc.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="ac-term-input flex items-center gap-2 rounded-lg border border-[var(--ac-term-border)] bg-[var(--ac-term-bg)] px-3 py-2 font-mono text-[13px]" dir="ltr">
+            <span className="select-none text-ac-gold font-semibold max-w-[10rem] truncate" title={workingDir || undefined}>{cwdName}</span>
+            <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
+            <input
+              ref={inputRef}
+              type="text"
+              value={inputVal}
+              onChange={e => {
+                setInputVal(e.target.value);
+                setHistoryIndex(null);
+              }}
+              onKeyDown={handleKeyDown}
+              aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
+              placeholder={isRunning ? (isAr ? 'جارٍ تنفيذ أمر…' : 'Waiting for the running command…') : (isAr ? 'أدخل أمرًا أو /help' : 'Type a command or /help')}
+              readOnly={isRunning}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              autoComplete="off"
+              className="min-w-0 flex-1 bg-transparent text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none font-mono"
+            />
+            <button
+              type="button"
+              onClick={() => execute(inputVal)}
+              disabled={isRunning || !inputVal.trim()}
+              aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
+              title={isAr ? 'تنفيذ (Enter)' : 'Run (Enter)'}
+              className="flex items-center gap-1.5 rounded-md bg-[var(--ac-gold)] px-2 py-1 text-[11px] font-semibold text-ac-gold-text transition hover:brightness-110 disabled:opacity-35 disabled:hover:brightness-100 cursor-pointer"
+            >
+              {isRunning ? <Loader2 size={12} className="animate-spin" /> : <Play size={11} className="fill-current" />}
+              <span className="hidden sm:inline">{isAr ? 'تنفيذ' : 'Run'}</span>
+            </button>
+          </div>
         </div>
       </div>
     </>
@@ -592,7 +586,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
   };
 
   return (
-    <div className="ac-terminal-output group space-y-1">
+    <div className="ac-terminal-output group space-y-1.5 border-b border-[var(--ac-term-border)] py-3 first:pt-0 last:border-b-0">
       <div className="flex items-center gap-2 text-[var(--ac-text-muted)]">
         <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
         <span className="min-w-0 break-all text-[var(--ac-text)] font-semibold">{item.command}</span>
@@ -657,7 +651,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
             </button>
           )}
           {item.stderr && (
-            <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] p-2 rounded border border-[var(--ac-danger-border)]">
+            <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] px-3 py-2 rounded-md border-l-2 border-[var(--ac-danger)]">
               {renderAnsi(item.stderr)}
             </pre>
           )}
