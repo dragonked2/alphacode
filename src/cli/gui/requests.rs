@@ -382,6 +382,10 @@ impl Bridge {
                 self.runtime_capabilities(request.session_id.as_deref())
                     .await
             }
+            "mcp_probe" => self.mcp_probe(&request).await,
+            "mcp_save" => self.mcp_save(&request).await,
+            "mcp_remove" => self.mcp_remove(&request).await,
+            "mcp_set_enabled" => self.mcp_set_enabled(&request).await,
             "transcript" => self.transcript(request.session_id.as_deref()).await,
             "diff" => {
                 self.diff(

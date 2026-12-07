@@ -224,6 +224,25 @@ impl Bridge {
         .and_then(Result::ok)
         .and_then(|output| serde_json::from_value::<Vec<String>>(output).ok());
 
+        // Recorded per-server outcomes from the daemon's MCP status store.
+        // This is what lets a failed server appear as failed (with its
+        // reason) instead of as the same grey dot as a disabled one.
+        let live_statuses: BTreeMap<String, crate::mcp::McpServerStatus> = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.desktop_output("mcp_status", selected, None),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|output| output.get("servers").cloned())
+        .and_then(|servers| {
+            serde_json::from_value::<Vec<crate::mcp::McpServerStatus>>(servers).ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|status| (status.name.clone(), status))
+        .collect();
+
         let mut tools = live_tools.unwrap_or_else(|| def_map.keys().cloned().collect());
         tools.sort();
         tools.dedup();
@@ -349,6 +368,7 @@ impl Bridge {
         .unwrap_or_default();
 
         let dir_for_mcp = directory;
+        let statuses_for_mcp = live_statuses;
         let mcp_info = tokio::task::spawn_blocking(move || {
             let config = crate::mcp::McpConfig::load_for_dir(Some(dir_for_mcp.as_path()));
             let config_path = crate::storage::alphacode_dir()
@@ -361,6 +381,28 @@ impl Bridge {
                 .iter()
                 .map(|(name, cfg)| {
                     let connected_tools = connected_mcp.get(name).cloned().unwrap_or_default();
+                    // State truth order: the daemon's recorded outcome
+                    // first, then what the config alone can prove.
+                    let (state, error) = if let Some(record) = statuses_for_mcp.get(name) {
+                        (record.state.as_str(), record.last_error.clone())
+                    } else if !cfg.is_enabled() {
+                        ("disabled", None)
+                    } else if cfg.is_project_local() {
+                        (
+                            "blocked_project",
+                            Some(
+                                "Defined in a project config file; project servers never \
+                                 run automatically."
+                                    .to_string(),
+                            ),
+                        )
+                    } else if !connected_tools.is_empty() {
+                        ("connected", None)
+                    } else {
+                        ("connecting", None)
+                    };
+                    let mut env_keys: Vec<String> = cfg.env.keys().cloned().collect();
+                    env_keys.sort();
                     json!({
                         "name": name,
                         "command": cfg.command,
@@ -369,8 +411,12 @@ impl Bridge {
                         "url": cfg.url,
                         "enabled": cfg.is_enabled(),
                         "project_local": cfg.is_project_local(),
-                        "connected": !connected_tools.is_empty(),
+                        "connected": state == "connected" || !connected_tools.is_empty(),
                         "tools": connected_tools,
+                        "state": state,
+                        "error": error,
+                        "env_keys": env_keys,
+                        "shared": cfg.shared,
                     })
                 })
                 .collect();

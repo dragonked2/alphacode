@@ -126,6 +126,7 @@ impl SharedMcpPool {
 
     /// Disconnect a specific server
     pub async fn disconnect_server(&self, name: &str) {
+        super::status::clear_status(name);
         {
             let mut handles = self.handles.write().await;
             handles.remove(name);
@@ -148,6 +149,12 @@ impl SharedMcpPool {
 
     /// Disconnect all servers
     pub async fn disconnect_all(&self) {
+        {
+            let handles = self.handles.read().await;
+            for name in handles.keys() {
+                super::status::clear_status(name);
+            }
+        }
         {
             let mut handles = self.handles.write().await;
             handles.clear();
@@ -288,6 +295,12 @@ impl SharedMcpPool {
     async fn finish_connect(&self, name: &str, notify: Arc<Notify>, result: Result<McpClient>) {
         match result {
             Ok(client) => {
+                super::status::record_status(
+                    name,
+                    super::status::McpServerState::Connected,
+                    client.tools().len(),
+                    None,
+                );
                 let handle = client.handle();
                 {
                     let mut handles = self.handles.write().await;
@@ -303,11 +316,18 @@ impl SharedMcpPool {
                 }
             }
             Err(error) => {
+                let message = format!("{:#}", error);
+                super::status::record_status(
+                    name,
+                    super::status::McpServerState::Failed,
+                    0,
+                    Some(message.clone()),
+                );
                 let mut errors = self.last_errors.write().await;
                 errors.insert(
                     name.to_string(),
                     FailedConnectRecord {
-                        message: format!("{:#}", error),
+                        message,
                         failed_at: Instant::now(),
                     },
                 );

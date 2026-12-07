@@ -37,6 +37,8 @@ import {
   CapabilityMcpDescriptor,
 } from '../../services/bridge';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { useApp } from '../../context/AppContext';
+import { mcpStatusPresentation } from '../../utils/connectors';
 
 interface ToolsCatalogModalProps {
   isOpen: boolean;
@@ -62,7 +64,7 @@ function inferCategory(id: string): ToolCategory {
   return 'core';
 }
 
-function extractParametersFromSchema(schema: unknown): ToolParameter[] {
+export function extractParametersFromSchema(schema: unknown): ToolParameter[] {
   if (!schema || typeof schema !== 'object') return [];
   const s = schema as Record<string, unknown>;
   const props = s.properties as Record<string, Record<string, unknown>> | undefined;
@@ -85,6 +87,7 @@ export function ToolsCatalogModal({
 }: ToolsCatalogModalProps) {
   const { lang, dir } = useTranslation();
   const isAr = lang === 'ar';
+  const { openSettingsSection } = useApp();
   const dialogRef = useDialogA11y(onClose);
 
   const [capabilities, setCapabilities] = useState<CapabilitiesInfo>(bridge.getCapabilities());
@@ -496,6 +499,18 @@ export function ToolsCatalogModal({
                   </h3>
                   <span className="text-xs text-[var(--ac-text-muted)] font-mono">{filteredMcpServers.length} servers</span>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    openSettingsSection('connectors');
+                  }}
+                  className="text-xs font-medium text-[var(--ac-gold)] hover:underline cursor-pointer"
+                >
+                  {isAr
+                    ? 'إدارة الموصلات في الإعدادات ← الموصلات'
+                    : 'Manage connectors in Settings → Connectors'}
+                </button>
 
                 {filteredMcpServers.length === 0 ? (
                   <div className="ac-empty-state h-64">
@@ -518,21 +533,51 @@ export function ToolsCatalogModal({
                           </div>
                           <div className="min-w-0">
                             <h4 className="font-bold text-sm text-[var(--ac-text)] truncate">{server.name}</h4>
-                            <span
-                              className={cn(
-                                'text-xs flex items-center gap-1 mt-0.5',
-                                server.connected !== false ? 'text-[var(--ac-success)]' : 'text-[var(--ac-text-dim)]',
-                              )}
-                            >
-                              <span
-                                className={cn(
-                                  'w-1.5 h-1.5 rounded-full',
-                                  server.connected !== false ? 'bg-emerald-400' : 'bg-zinc-500',
-                                )}
-                              />
-                              {server.connected !== false ? 'Connected' : 'Configured'}
-                              {server.transport ? ` • ${server.transport}` : ''}
-                            </span>
+                            {(() => {
+                              const pill = mcpStatusPresentation(server.state, server.connected);
+                              const pillLabel =
+                                pill.key === 'connected'
+                                  ? isAr
+                                    ? 'متصل'
+                                    : 'Connected'
+                                  : pill.key === 'failed'
+                                    ? isAr
+                                      ? 'فشل'
+                                      : 'Failed'
+                                    : pill.key === 'disabled'
+                                      ? isAr
+                                        ? 'معطّل'
+                                        : 'Disabled'
+                                      : pill.key === 'blocked_project'
+                                        ? isAr
+                                          ? 'محظور (مشروع)'
+                                          : 'Project — blocked'
+                                        : isAr
+                                          ? 'غير متصل'
+                                          : 'Not connected';
+                              const pillColor =
+                                pill.tone === 'success'
+                                  ? 'var(--ac-success)'
+                                  : pill.tone === 'danger'
+                                    ? 'var(--ac-danger)'
+                                    : pill.tone === 'warning'
+                                      ? 'var(--ac-gold)'
+                                      : 'var(--ac-text-dim)';
+                              return (
+                                <span
+                                  className="text-xs flex items-center gap-1 mt-0.5"
+                                  style={{ color: pillColor }}
+                                  title={server.state === 'failed' ? (server.error ?? undefined) : undefined}
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full"
+                                    style={{ background: pillColor }}
+                                  />
+                                  {pillLabel}
+                                  {server.transport ? ` • ${server.transport}` : ''}
+                                </span>
+                              );
+                            })()}
                           </div>
                         </div>
                         <span className="font-mono text-xs px-2 py-1 rounded bg-black/30 border border-white/10 text-[var(--ac-text-muted)] shrink-0">
