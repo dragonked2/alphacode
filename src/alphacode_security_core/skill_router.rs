@@ -77,6 +77,46 @@ pub struct SkillRoute {
     pub skills: Vec<String>,
     pub rationale: String,
     pub confidence: f64,
+    /// Classes the hypothesis named that have **no skill** for this
+    /// engagement kind, each with the reason. Surfaced, never silently
+    /// dropped: the operator and the user see "no skill for this
+    /// class" instead of the hunt improvising a methodology — or
+    /// worse, resolving to an unrelated skill by name collision.
+    #[serde(default)]
+    pub unsupported: Vec<String>,
+}
+
+/// Why a class has no hunting skill for a web target, or `None` when
+/// the class is skill-supported. The memory-safety classes are binary
+/// flaws: against a web target there is no methodology to load, and
+/// the previous routing resolved them to `hunt-memory` — the *hunt
+/// session* memory skill — by name collision, which is worse than no
+/// skill because the hunt believed it had a methodology. ESI
+/// injection and Unicode normalisation likewise have no bundled
+/// methodology for web targets today.
+pub fn web_unsupported_reason(class: &VulnerabilityClass) -> Option<&'static str> {
+    match class {
+        VulnerabilityClass::BufferOverflow
+        | VulnerabilityClass::IntegerOverflow
+        | VulnerabilityClass::FormatString
+        | VulnerabilityClass::UseAfterFree
+        | VulnerabilityClass::DoubleFree => Some(
+            "memory-safety class: no web-target methodology exists; \
+             pursue it only as a binary/source audit with the target's \
+             artifacts, not as a web hunt",
+        ),
+        VulnerabilityClass::EsiInjection => Some(
+            "ESI injection: no bundled methodology for web targets; \
+             record the hypothesis and surface it to the user instead \
+             of improvising",
+        ),
+        VulnerabilityClass::UnicodeNormalization => Some(
+            "Unicode normalisation: no bundled methodology for web \
+             targets; record the hypothesis and surface it to the user \
+             instead of improvising",
+        ),
+        _ => None,
+    }
 }
 
 /// Canonical bundled-skill key for a router-internal skill id.
@@ -113,16 +153,8 @@ pub fn canonical_skill_id(id: &str) -> &str {
         "open-redirect" => "hunt-open-redirect",
         "authentication-analysis" | "session-analysis" => "hunt-auth-bypass",
         "mfa-analysis" | "mfa-bypass" => "hunt-mfa",
-        "bfla"
-        | "privilege-escalation"
-        | "mass-assignment"
-        | "input-validation"
-        | "api-abuse"
-        | "api-security"
-        | "api-discovery"
-        | "rate-limit-bypass"
-        | "pagination-abuse"
-        | "soap-security"
+        "bfla" | "mass-assignment" | "input-validation" | "api-abuse" | "api-security"
+        | "api-discovery" | "rate-limit-bypass" | "pagination-abuse" | "soap-security"
         | "json-rpc-security" => "hunt-api",
         "race-condition" => "hunt-race",
         "business-logic" | "payment-manipulation" => "hunt-business-logic",
@@ -133,6 +165,13 @@ pub fn canonical_skill_id(id: &str) -> &str {
         }
         "clickjacking" | "host-header-injection" | "header-spoofing" => "hunt-headers",
         "source-leak-analysis" | "secret-analysis" | "hardcoded-credentials" => "hunt-apikey-leak",
+        "command-injection" => "hunt-command-injection",
+        "session-fixation" => "hunt-session",
+        "crypto-analysis" => "hunt-crypto",
+        "privilege-escalation" => "hunt-privilege-escalation",
+        "information-disclosure" => "hunt-information-disclosure",
+        "sensitive-data-exposure" => "hunt-sensitive-data-exposure",
+        "security-misconfiguration" => "hunt-misconfiguration",
         "technology-fingerprinting" | "passive-recon" => "recon",
         "prototype-pollution" => "hunt-prototype-pollution",
         "graphql" | "graphql-introspection" | "graphql-batch-attack" => "hunt-graphql",
@@ -147,8 +186,11 @@ pub fn canonical_skill_id(id: &str) -> &str {
         "saml-analysis" | "saml-injection" => "hunt-saml-sso",
         "http-response-splitting" | "email-header-injection" => "hunt-crlf",
         "password-reset-poisoning" => "hunt-account-recovery",
-        "buffer-overflow" | "integer-overflow" | "format-string" | "use-after-free"
-        | "double-free" => "hunt-memory",
+        // NOTE: the memory-safety ids (buffer-overflow, integer-overflow,
+        // format-string, use-after-free, double-free) deliberately have
+        // no arm here. They used to resolve to "hunt-memory" — the hunt
+        // *session* memory skill — by name collision. They are
+        // unsupported for web targets; see web_unsupported_reason.
         "vulnerable-components" => "supply-chain",
         "insufficient-logging" | "insufficient-monitoring" => "findings-lifecycle",
         "grpc" | "grpc-reflection" => "hunt-realtime",
@@ -157,14 +199,9 @@ pub fn canonical_skill_id(id: &str) -> &str {
         | "source-map-leak"
         | "pwa-security"
         | "javascript-analysis" => "recon-js",
-        "command-injection"
-        | "crypto-analysis"
-        | "esi-injection"
-        | "unicode-normalization"
-        | "filter-bypass"
-        | "encoding-bypass"
-        | "waf-bypass"
-        | "windows-auth-security" => "advanced-techniques",
+        "filter-bypass" | "encoding-bypass" | "waf-bypass" | "windows-auth-security" => {
+            "advanced-techniques"
+        }
         "kubernetes"
         | "kubernetes-rbac"
         | "kubernetes-escape"
@@ -297,14 +334,23 @@ impl SkillRouter {
         }
 
         // Hypothesis-based routing
+        let mut unsupported: Vec<String> = Vec::new();
         let mut has_hypothesis_signal = false;
         if let Some(h) = hypothesis {
-            let skills = Self::skills_for_vuln_class(&h.vuln_class);
-            has_hypothesis_signal = !skills.is_empty();
-            for skill in skills {
-                if !selected.contains(&skill) {
-                    selected.push(skill);
-                    rationale_parts.push(format!("Hypothesis: {}", h.description));
+            if let Some(reason) = web_unsupported_reason(&h.vuln_class) {
+                // No skill for this class: surface it, do not improvise
+                // one and do not let a name-collision skill stand in.
+                let entry = format!("{}: {reason}", h.vuln_class.as_str());
+                rationale_parts.push(format!("No skill for this class — {entry}"));
+                unsupported.push(entry);
+            } else {
+                let skills = Self::skills_for_vuln_class(&h.vuln_class);
+                has_hypothesis_signal = !skills.is_empty();
+                for skill in skills {
+                    if !selected.contains(&skill) {
+                        selected.push(skill);
+                        rationale_parts.push(format!("Hypothesis: {}", h.description));
+                    }
                 }
             }
         }
@@ -368,6 +414,7 @@ impl SkillRouter {
             skills: Self::canonicalize(selected),
             rationale: rationale_parts.join("; "),
             confidence,
+            unsupported,
         }
     }
 
@@ -686,19 +733,21 @@ impl SkillRouter {
             VulnerabilityClass::FileUpload => vec!["file-upload".to_string()],
             VulnerabilityClass::InsecureDeserialization => vec!["deserialization".to_string()],
             VulnerabilityClass::Clickjacking => vec!["clickjacking".to_string()],
-            VulnerabilityClass::SessionFixation => vec!["session-analysis".to_string()],
+            VulnerabilityClass::SessionFixation => vec!["session-fixation".to_string()],
             VulnerabilityClass::WeakPasswordPolicy => vec!["authentication-analysis".to_string()],
             VulnerabilityClass::PrivilegeEscalation => vec!["privilege-escalation".to_string()],
             VulnerabilityClass::CrossTenantAccess => vec!["cross-tenant-access".to_string()],
             VulnerabilityClass::PaymentManipulation => vec!["payment-manipulation".to_string()],
             VulnerabilityClass::WorkflowBypass => vec!["workflow-bypass".to_string()],
+            VulnerabilityClass::InformationDisclosure => {
+                vec!["information-disclosure".to_string()]
+            }
             VulnerabilityClass::SensitiveDataExposure
-            | VulnerabilityClass::InformationDisclosure
             | VulnerabilityClass::ExcessiveDataExposure => {
-                vec!["source-leak-analysis".to_string()]
+                vec!["sensitive-data-exposure".to_string()]
             }
             VulnerabilityClass::Misconfiguration | VulnerabilityClass::SecurityMisconfiguration => {
-                vec!["technology-fingerprinting".to_string()]
+                vec!["security-misconfiguration".to_string()]
             }
             VulnerabilityClass::CryptographicWeakness | VulnerabilityClass::WeakCryptography => {
                 vec!["crypto-analysis".to_string()]
@@ -724,7 +773,10 @@ impl SkillRouter {
                 "oauth-misconfiguration".to_string(),
             ],
             VulnerabilityClass::SamlInjection => vec!["saml-analysis".to_string()],
-            VulnerabilityClass::EsiInjection => vec!["esi-injection".to_string()],
+            // Unsupported for web targets (see web_unsupported_reason):
+            // no skill is emitted, and route() surfaces the gap instead
+            // of letting an unresolvable or unrelated skill stand in.
+            VulnerabilityClass::EsiInjection => vec![],
             VulnerabilityClass::HttpResponseSplitting => {
                 vec!["http-response-splitting".to_string()]
             }
@@ -737,12 +789,12 @@ impl SkillRouter {
                 vec!["password-reset-poisoning".to_string()]
             }
             VulnerabilityClass::EmailHeaderInjection => vec!["email-header-injection".to_string()],
-            VulnerabilityClass::UnicodeNormalization => vec!["unicode-normalization".to_string()],
-            VulnerabilityClass::BufferOverflow => vec!["buffer-overflow".to_string()],
-            VulnerabilityClass::IntegerOverflow => vec!["integer-overflow".to_string()],
-            VulnerabilityClass::FormatString => vec!["format-string".to_string()],
-            VulnerabilityClass::UseAfterFree => vec!["use-after-free".to_string()],
-            VulnerabilityClass::DoubleFree => vec!["double-free".to_string()],
+            VulnerabilityClass::UnicodeNormalization => vec![],
+            VulnerabilityClass::BufferOverflow => vec![],
+            VulnerabilityClass::IntegerOverflow => vec![],
+            VulnerabilityClass::FormatString => vec![],
+            VulnerabilityClass::UseAfterFree => vec![],
+            VulnerabilityClass::DoubleFree => vec![],
             VulnerabilityClass::SymlinkAttack => vec!["symlink-attack".to_string()],
             VulnerabilityClass::HardcodedCredentials => vec!["hardcoded-credentials".to_string()],
             VulnerabilityClass::InsufficientLogging => vec!["insufficient-logging".to_string()],
@@ -1010,6 +1062,67 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_web_classes_emit_no_skill_and_carry_a_reason() {
+        for class in [
+            VulnerabilityClass::BufferOverflow,
+            VulnerabilityClass::IntegerOverflow,
+            VulnerabilityClass::FormatString,
+            VulnerabilityClass::UseAfterFree,
+            VulnerabilityClass::DoubleFree,
+            VulnerabilityClass::EsiInjection,
+            VulnerabilityClass::UnicodeNormalization,
+        ] {
+            assert!(
+                SkillRouter::skills_for_vuln_class(&class).is_empty(),
+                "{class:?} must not emit a skill id"
+            );
+            assert!(
+                web_unsupported_reason(&class).is_some(),
+                "{class:?} must carry an unsupported reason"
+            );
+            // And the id must not canonicalize onto an unrelated skill
+            // (the old buffer-overflow -> hunt-memory collision).
+            let slug = class.as_str().replace('_', "-");
+            assert_ne!(canonical_skill_id(&slug), "hunt-memory");
+        }
+        // A supported class has no unsupported reason.
+        assert!(web_unsupported_reason(&VulnerabilityClass::SqlInjection).is_none());
+    }
+
+    #[test]
+    fn new_class_skills_canonicalize_to_their_hunt_keys() {
+        for (class, key) in [
+            (
+                VulnerabilityClass::CommandInjection,
+                "hunt-command-injection",
+            ),
+            (
+                VulnerabilityClass::PrivilegeEscalation,
+                "hunt-privilege-escalation",
+            ),
+            (
+                VulnerabilityClass::InformationDisclosure,
+                "hunt-information-disclosure",
+            ),
+            (
+                VulnerabilityClass::SensitiveDataExposure,
+                "hunt-sensitive-data-exposure",
+            ),
+            (
+                VulnerabilityClass::Misconfiguration,
+                "hunt-misconfiguration",
+            ),
+            (VulnerabilityClass::SessionFixation, "hunt-session"),
+            (VulnerabilityClass::CryptographicWeakness, "hunt-crypto"),
+            (VulnerabilityClass::WeakCryptography, "hunt-crypto"),
+        ] {
+            let ids = SkillRouter::skills_for_vuln_class(&class);
+            assert_eq!(ids.len(), 1, "{class:?}");
+            assert_eq!(canonical_skill_id(&ids[0]), key, "{class:?}");
+        }
+    }
+
+    #[test]
     fn custom_web3_hypothesis_routes_to_web3_skill() {
         for label in [
             "ERC4626 donation inflation",
@@ -1108,6 +1221,13 @@ mod tests {
             "hunt-otp",
             "hunt-storage",
             "hunt-cspt",
+            "hunt-command-injection",
+            "hunt-privilege-escalation",
+            "hunt-information-disclosure",
+            "hunt-sensitive-data-exposure",
+            "hunt-misconfiguration",
+            "hunt-session",
+            "hunt-crypto",
             "llm-redteam",
             "llm-injection",
             "severity-engine",
@@ -1163,7 +1283,13 @@ mod tests {
             VulnerabilityClass::OAuthMisconfiguration,
             VulnerabilityClass::SamlInjection,
             VulnerabilityClass::PasswordResetPoisoning,
-            VulnerabilityClass::BufferOverflow,
+            VulnerabilityClass::CommandInjection,
+            VulnerabilityClass::PrivilegeEscalation,
+            VulnerabilityClass::InformationDisclosure,
+            VulnerabilityClass::SensitiveDataExposure,
+            VulnerabilityClass::Misconfiguration,
+            VulnerabilityClass::SessionFixation,
+            VulnerabilityClass::CryptographicWeakness,
             VulnerabilityClass::PrototypePollution,
         ] {
             for id in SkillRouter::skills_for_vuln_class(&class) {

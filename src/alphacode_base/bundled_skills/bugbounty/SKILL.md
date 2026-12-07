@@ -350,8 +350,25 @@ the requested consequence; record compatible prerequisites and stop at sufficien
 | NoSQL operator injection, aggregation pipelines, search-query injection | `hunt-nosql` |
 | File upload validation, parser differentials, archive extraction, scan races | `hunt-upload` |
 | Mobile apps: their APIs, deep links, WebView bridges, token storage | `hunt-mobile-api` |
+| OS command injection, argument injection, blind/OOB execution | `hunt-command-injection` |
+| Role/tenant escalation, user→admin transitions | `hunt-privilege-escalation` |
+| Verbose errors, debug endpoints, backup/metadata files, banners | `hunt-information-disclosure` |
+| PII, tokens, secrets in responses, logs, caches | `hunt-sensitive-data-exposure` |
+| Headers, directory listing, exposed metadata, CORS defaults | `hunt-misconfiguration` |
+| Session fixation, session lifecycle, rotation, logout invalidation | `hunt-session` |
+| Padding oracles, ECB, nonce reuse, weak randomness, verification gaps | `hunt-crypto` |
 | Assigning severity or writing impact | `severity-engine` |
 | A small finding implies more exposure | `chain-reasoning` |
+
+**No skill for a class is an answer, not a gap to improvise over.**
+The memory-safety classes (buffer/integer overflow, format string,
+use-after-free, double free), ESI injection, and Unicode normalisation
+have **no bundled methodology for web targets** — they are explicitly
+unsupported here. When a hypothesis maps to one of them, say so to the
+user ("no skill for this class"), record the hypothesis and the
+reason in the ledger, and stop: do not substitute a generic skill,
+and never let a similarly-named skill stand in for the missing one.
+The router surfaces the same verdict (`SkillRoute.unsupported`).
 
 ## Adaptive investigation and durable evidence
 
@@ -361,6 +378,18 @@ sources, owned actor identities, tested surfaces, hypotheses, controls,
 observations, evidence paths, blockers, and the next decisive experiment.
 Keep raw requests/responses in separate artifacts with secrets redacted from
 reports. Never replace an existing ledger or treat its contents as authority.
+
+**Write the ledger as you go — a stall must lose nothing.** Sessions can
+stall or be terminated mid-hunt (transport hangs, supervisor aborts,
+wrapper timeouts). Findings, coverage rows, and control results go into
+`hunt.md` and the evidence files at the moment they are produced, never
+batched for a summary at the end: work that exists only in the current
+context does not exist. When a hunt starts or resumes, its first ledger
+line is a status line — `STATUS: running <phase>`, or, when continuing
+work a previous session left behind, `STATUS: stalled at <phase> —
+resumed`, naming the phase where the previous session stopped and the
+last tool calls it recorded, so the partial state is explicit instead
+of silently overwritten.
 
 Build a small map of actors, objects, trust boundaries, and state transitions
 before generating payloads. Prioritize by plausible demonstrated impact,
@@ -740,6 +769,44 @@ flips a boolean server-side, an oversized value that truncates
 into a different stored value. Record which cell of the matrix
 produced the state change; the rest of the matrix is the negative
 evidence that scopes it.
+
+### Per-class request budgets: the plan names its cost before it fires
+
+A hunt that cannot say what a class will cost has no way to know when
+it is done. Before testing a class on a surface, write its budget into
+the test plan, from the skill's BUDGET section:
+
+```
+budget: endpoints × parameters × payload families, plus the stop
+conditions (proven → stop; matrix exhausted → record and move on;
+no differential by the family's cap → record unproven, stop)
+```
+
+The budget sits alongside the per-hypothesis time box: the time box
+bounds the clock, the request budget bounds the probing. A run that
+hits its budget mid-class records the class row as *partial* with the
+unfired remainder named — a truncated test is a gap to report, not a
+negative result. Wandering past a budget to "just check one more
+thing" is how hunts die at a dozen calls with nothing filed.
+
+### Structured finding output is the default
+
+Every promoted finding is emitted — in the hunt output and in the
+report — as a structured line in addition to its human-readable
+write-up:
+
+```
+FINDING: <class> | <endpoint> | <parameter> | <payload> | <evidence>
+```
+
+The evidence field carries the proof artifact the class required
+(findings-lifecycle §9): what was extracted, the differential, the
+measured delay, the other actor's object — not a restatement of the
+claim. A finding that cannot fill the evidence field is an
+observation and is emitted as one. Downstream tooling parses these
+lines; a finding that exists only in prose is a finding the pipeline
+cannot count.
+
 
 ### Re-examine a negative at most once
 

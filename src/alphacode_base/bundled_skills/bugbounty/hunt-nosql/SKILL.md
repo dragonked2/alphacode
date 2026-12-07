@@ -237,3 +237,24 @@ proof target.
     oracle, filter-only 400s
 [ ] Parsers NOT tested listed explicitly (querystring vs body gaps)
 ```
+
+## ATTEMPT GUARANTEE — OPERATOR INJECTION IS NOT OPTIONAL
+
+This class was missed in practice by hunts that probed NoSQL surfaces
+with string payloads only. The coverage ledger may record a NoSQL
+surface as tested **only after** the operator-probe set has actually
+been sent to it:
+
+```
+For EVERY JSON login, search, filter, and lookup endpoint:
+[ ] {"$ne": null} and {"$gt": ""} substituted for each scalar field,
+    one field at a time (password field first on auth endpoints)
+[ ] {"$regex": ".*"} on one identifier field (enumeration oracle)
+[ ] Querystring form of the same: ?field[$ne]=x through the app's
+    extended parser, when the endpoint takes query input
+[ ] The response compared against the scalar baseline (status, body
+    shape, returned record count) — the differential is recorded
+    either way
+```
+A surface probed only with strings is recorded as UNTESTED for this
+class, never as clean.

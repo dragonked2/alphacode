@@ -431,6 +431,63 @@ impl Finding {
         self.proof = Some(proof);
     }
 
+    /// The machine-parseable one-line form of this finding:
+    /// `FINDING: <class> | <endpoint> | <parameter> | <payload> | <evidence>`.
+    ///
+    /// This is the default structured hunt output: tools and scorers
+    /// that consume hunt results parse these lines, so every promoted
+    /// finding is emitted in this shape alongside its human-readable
+    /// report. The evidence field carries the proof artifact the class
+    /// required (see `class_proof`): the proof's observed behaviour,
+    /// never a bare assertion. Field values are flattened (pipes and
+    /// newlines become spaces) so the line always has exactly five
+    /// fields.
+    pub fn structured_line(&self) -> String {
+        fn flat(value: &str) -> String {
+            value
+                .chars()
+                .map(|ch| {
+                    if ch == '|' || ch == '\n' || ch == '\r' {
+                        ' '
+                    } else {
+                        ch
+                    }
+                })
+                .collect::<String>()
+                .trim()
+                .to_string()
+        }
+        let endpoint = self.endpoint.as_deref().unwrap_or(&self.target);
+        let parameter = self.parameter.as_deref().unwrap_or("-");
+        let (payload, evidence) = match &self.proof {
+            Some(proof) => {
+                let payload = proof
+                    .reproduction
+                    .first()
+                    .map(|step| step.action.clone())
+                    .unwrap_or_else(|| "-".to_string());
+                let evidence = if !proof.observed_behavior.trim().is_empty() {
+                    let observed: String = proof.observed_behavior.chars().take(120).collect();
+                    observed
+                } else if proof.effect.is_some() {
+                    "distinguished effect recorded in proof".to_string()
+                } else {
+                    "proof attached without an observed effect".to_string()
+                };
+                (payload, evidence)
+            }
+            None => ("-".to_string(), "no proof attached".to_string()),
+        };
+        format!(
+            "FINDING: {} | {} | {} | {} | {}",
+            self.vuln_class.as_str(),
+            flat(endpoint),
+            flat(parameter),
+            flat(&payload),
+            flat(&evidence)
+        )
+    }
+
     /// Populate `auth_context` from the attached proof's test exchange,
     /// when it is still the uninitialised `"unknown"`.
     ///
@@ -750,6 +807,40 @@ mod tests {
             "the stage must not move when the gate refuses"
         );
         assert!(!finding.is_reportable(&[]));
+    }
+
+    #[test]
+    fn structured_line_has_five_fields_and_carries_the_proof() {
+        let mut finding = Finding::new(
+            "f9".to_string(),
+            "SQL injection in /search".to_string(),
+            VulnerabilityClass::SqlInjection,
+            "https://example.com".to_string(),
+        );
+        finding.endpoint = Some("/api/search".to_string());
+        finding.parameter = Some("q".to_string());
+        // No proof yet: the line still parses, with the gap stated.
+        let line = finding.structured_line();
+        assert!(line.starts_with("FINDING: sql_injection | /api/search | q | - |"));
+        assert!(line.contains("no proof attached"));
+        finding.attach_proof(ProofObject {
+            finding_id: "f9".to_string(),
+            test_exchange: None,
+            reproduction: vec![ProofStep {
+                action: "GET /api/search?q=' OR 1=1--".to_string(),
+                expected_observation: "rows".to_string(),
+                tool: None,
+            }],
+            expected_behavior: String::new(),
+            observed_behavior: "extracted the users table schema".to_string(),
+            baseline: None,
+            effect: None,
+        });
+        let line = finding.structured_line();
+        let fields: Vec<&str> = line.split(" | ").collect();
+        assert_eq!(fields.len(), 5, "{line}");
+        assert!(fields[3].contains("OR 1=1"));
+        assert!(fields[4].contains("extracted the users table schema"));
     }
 
     /// A complete, verified proof must let the finding through — the gate has

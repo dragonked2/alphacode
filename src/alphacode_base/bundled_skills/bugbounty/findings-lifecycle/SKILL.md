@@ -428,3 +428,75 @@ Rules that override any instinct to "just submit it again":
   Bugcrowd). An unverifiable ID does not confirm a submission.
 - Drive it with `alphacode bug-bounty submissions --dir <hunt_dir>
   <begin|validate|draft|request-approval|approve|start|uncertain|reconcile|confirm|triage|close|list>`.
+
+---
+
+## 9. CLASS PROOF DISCIPLINE (the label comes from the evidence)
+
+A finding's class is a claim about what the evidence proves, not a
+label for the hypothesis that sent you there. Before a candidate is
+promoted under a class, its record must contain that class's required
+proof artifact:
+
+| Class | Required proof artifact |
+|-------|-------------------------|
+| SQL injection (in-band) | Extracted data or schema |
+| SQL injection (boolean-blind) | A baseline/treatment differential |
+| SQL injection (time-based) | A **measured** delay over a stated threshold vs a **measured** baseline |
+| NoSQL injection | Returned foreign records, or a differential |
+| XSS (reflected/stored) | The payload executing in a named context (victim browser, admin view) |
+| DOM XSS | The source→sink path **and** the execution context |
+| IDOR / BOLA | Another actor's object, with **both actors named** |
+| BFLA | The privileged action succeeding for the unprivileged actor |
+| Cross-tenant access | The other tenant's object, both tenants named |
+| SSRF | An internal response body, or a callback received at your listener |
+| SSRF (bypass claim) | The above **plus** the blocked-control / accepted-bypass pair |
+| Path traversal / LFI | Contents of a file outside the web root |
+| RFI | Remote content **executed** by the server (a marker only it had) |
+| File upload | The file reachable or executed at the **server-chosen** path |
+| XXE | The resolved entity's content |
+| Deserialization | An execution artifact (file created, callback, command output) |
+| Business logic / payment | The state change in the application's own response, or on re-read |
+| GraphQL authorization | Another actor's record returned by the query |
+| Command injection | Command output, a callback, a created file, or a measured timing differential |
+| SSTI | An evaluated result beyond the payload's literal text |
+| Race condition | The double-effect state, read back from the application |
+
+Rules that follow from the table:
+
+- **Downgrade, don't dress up.** A candidate without its class's
+  artifact is emitted as an **OBSERVATION**, labelled with the class
+  the evidence *does* support (or unclassified), with the missing
+  artifact named. It is never promoted to a finding under the
+  unproven class, and its severity is not argued from the unproven
+  class's impact.
+- **Confirm the endpoint under test.** Evidence gathered on endpoint B
+  does not satisfy a hypothesis about endpoint A. If B turns out to be
+  vulnerable, it is reported under B's own class and evidence; A's row
+  in the coverage ledger stays open (or closes as tested-not-vulnerable
+  only when A itself was tested).
+- **Negative control, every class.** For each class claimed, probe one
+  hardened sibling (a neighbouring endpoint/object of the same kind)
+  and record it as tested-not-vulnerable. If the control *also*
+  "hits", the proof is an artifact of the test method — flag the
+  candidate as a probable false positive and re-derive the proof
+  before promoting anything.
+- **Label from evidence.** When the proof establishes a different
+  class than the one hypothesised (the SSRF probe that turns out to be
+  an open redirect; the "SQLi" that is only an error disclosure),
+  file it under the class the evidence supports. The requested class
+  remains unproven and stays on the coverage ledger as such.
+
+The same table exists as data in the runtime
+(`class_proof::CLASS_PROOF_TABLE`); the two must not drift — the
+table here is the contract the agent works to, the table there is
+what gates and audits read.
+
+**Structured emission.** A promoted finding is always emitted with
+its structured line — `FINDING: <class> | <endpoint> | <parameter> |
+<payload> | <evidence>` — in the hunt output and in the report, next
+to the human-readable write-up. The evidence field names the proof
+artifact from the table above (the runtime renders the identical
+line from the finding record: `Finding::structured_line`). An
+observation is emitted as an observation, never dressed in the
+FINDING line's shape.
