@@ -16,6 +16,14 @@ import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge } from '../../services/bridge';
 import { parseAnsi } from '../../utils/ansi';
+import {
+  parseBuiltin,
+  isWindowsPath,
+  resolveDirScript,
+  lastLine,
+  folderName,
+  type TerminalBuiltin,
+} from '../../utils/terminalSession';
 
 export interface CommandHistoryItem {
   id: string;
@@ -26,6 +34,8 @@ export interface CommandHistoryItem {
   stderr?: string;
   exitCode: number;
   durationMs: number;
+  /** Session commands (cd, exit...) that print nothing on success, so no badge or placeholder is shown. */
+  quiet?: boolean;
 }
 
 interface TerminalPaneProps {
@@ -33,6 +43,8 @@ interface TerminalPaneProps {
   active?: boolean;
   initialCommands?: CommandHistoryItem[];
   onOpenChat?: () => void;
+  /** Make a folder the active workspace (the `open <folder>` command). */
+  onOpenFolder?: (path: string) => Promise<boolean>;
   onExecuteCommand?: (cmd: string) => Promise<{ stdout: string; stderr?: string; exitCode: number }>;
 }
 
@@ -74,11 +86,6 @@ function saveCommandHistory(commands: string[]) {
   }
 }
 
-function folderName(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, '');
-  return trimmed.split(/[\\/]/).pop() || trimmed || 'workspace';
-}
-
 function formatDuration(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
@@ -94,11 +101,17 @@ export function TerminalPane({
   active = true,
   initialCommands,
   onOpenChat,
+  onOpenFolder,
   onExecuteCommand,
 }: TerminalPaneProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
   const [workingDir, setWorkingDir] = useState<string>(bridge.getActiveWorkingDir());
+  // The session's own directory: starts at the workspace, moves with `cd`, resets when the workspace changes.
+  const [cwd, setCwd] = useState<string>(workingDir);
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+  const previousCwd = useRef('');
 
   const [history, setHistory] = useState<CommandHistoryItem[]>(() => (initialCommands ?? []).slice(-100));
   const [inputVal, setInputVal] = useState('');
@@ -118,6 +131,8 @@ export function TerminalPane({
   useEffect(() => {
     const offDir = bridge.onWorkingDir(nextDir => {
       setWorkingDir(nextDir);
+      setCwd(nextDir);
+      previousCwd.current = '';
     });
     return () => {
       offDir();
@@ -130,10 +145,40 @@ export function TerminalPane({
     }
   }, [active, history, isRunning]);
 
+  /** Put the caret back in the prompt, unless the user is in the middle of selecting output to copy. */
+  const focusPrompt = useCallback(() => {
+    if (window.getSelection()?.toString()) return;
+    inputRef.current?.focus({ preventScroll: true });
+  }, []);
+
   useEffect(() => {
-    if (!active) setIsMaximized(false);
-    else inputRef.current?.focus({ preventScroll: true });
-  }, [active]);
+    if (!active) {
+      setIsMaximized(false);
+      return;
+    }
+    focusPrompt();
+    // The prompt always owns the keyboard: typing anywhere in the terminal, or coming back to the
+    // window, lands in it instead of being lost on a button or the output.
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]')) return;
+      if (document.activeElement === inputRef.current) return;
+      inputRef.current?.focus({ preventScroll: true });
+    };
+    const onWindowFocus = () => focusPrompt();
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [active, focusPrompt]);
+
+  // A finished command hands the keyboard straight back to the prompt.
+  useEffect(() => {
+    if (active && !isRunning) focusPrompt();
+  }, [active, isRunning, focusPrompt]);
 
   useEffect(() => {
     if (!isMaximized) return;
@@ -148,6 +193,57 @@ export function TerminalPane({
     setHistory([]);
     setHistoryIndex(null);
   }, []);
+
+  /** Resolve `arg` against the session directory to an existing absolute directory. */
+  const resolveDir = async (arg: string): Promise<string> => {
+    const from = cwdRef.current;
+    const windows = from ? isWindowsPath(from) : /win/i.test(navigator.platform);
+    const res = await bridge.shellExec(resolveDirScript(arg, windows), from || undefined, 8000);
+    const resolved = res.exit_code === 0 ? lastLine(res.stdout || '') : '';
+    if (!resolved) {
+      const reason = (res.stderr || '').split(/\r?\n/).map(l => l.trim()).find(Boolean)?.replace(/^Set-Location\s*:\s*/, '');
+      throw new Error(reason || `${isAr ? 'المجلد غير موجود' : 'No such directory'}: ${arg}`);
+    }
+    return resolved;
+  };
+
+  /** Commands the terminal handles itself because each shell call is a separate process. */
+  const runBuiltin = async (builtin: TerminalBuiltin): Promise<{ stdout: string; exitCode: number; drop?: boolean }> => {
+    switch (builtin.kind) {
+      case 'exit':
+        onOpenChat?.();
+        return { stdout: '', exitCode: 0, drop: true };
+      case 'pwd':
+        return { stdout: cwdRef.current || workingDir, exitCode: 0 };
+      case 'help':
+        return {
+          exitCode: 0,
+          stdout: [
+            'cd <folder>      change directory (cd, cd .., cd -, cd ~)',
+            'open [folder]    make a folder the active workspace',
+            'pwd              print the current directory',
+            'clear            clear the screen (Ctrl+L)',
+            'exit             go back to Chat',
+            '/help            AlphaCode slash commands',
+          ].join('\n'),
+        };
+      case 'cd': {
+        const target = builtin.arg === '-' ? previousCwd.current : builtin.arg;
+        if (!target) throw new Error(isAr ? 'لا يوجد مجلد سابق' : 'No previous directory');
+        const next = await resolveDir(target);
+        if (next !== cwdRef.current) previousCwd.current = cwdRef.current;
+        setCwd(next);
+        return { stdout: '', exitCode: 0 };
+      }
+      case 'open': {
+        if (!onOpenFolder) throw new Error(isAr ? 'فتح المجلدات غير متاح هنا' : 'Opening folders is not available here');
+        const folder = await resolveDir(builtin.arg);
+        const opened = await onOpenFolder(folder);
+        if (!opened) throw new Error(isAr ? 'تعذّر فتح المجلد' : 'Could not open that folder as a workspace');
+        return { stdout: `${isAr ? 'تم فتح مساحة العمل' : 'Opened workspace'}: ${folder}`, exitCode: 0 };
+      }
+    }
+  };
 
   const execute = async (cmdText: string) => {
     const trimmed = cmdText.trim();
@@ -181,15 +277,39 @@ export function TerminalPane({
         id,
         command: trimmed,
         timestamp: Date.now(),
-        workingDir,
+        workingDir: cwdRef.current,
         stdout: '',
         exitCode: -1,
         durationMs: 0,
       },
     ]);
 
+    const builtin = parseBuiltin(trimmed);
     try {
-      if (onExecuteCommand) {
+      if (builtin) {
+        try {
+          const out = await runBuiltin(builtin);
+          if (out.drop) {
+            setHistory(prev => prev.filter(item => item.id !== id));
+          } else {
+            setHistory(prev =>
+              prev.map(item =>
+                item.id === id
+                  ? { ...item, stdout: out.stdout, exitCode: out.exitCode, durationMs: 0, quiet: builtin.kind === 'cd' }
+                  : item,
+              ),
+            );
+          }
+        } catch (err) {
+          setHistory(prev =>
+            prev.map(item =>
+              item.id === id
+                ? { ...item, stdout: '', stderr: err instanceof Error ? err.message : String(err), exitCode: 1, durationMs: 0 }
+                : item,
+            ),
+          );
+        }
+      } else if (onExecuteCommand) {
         const res = await onExecuteCommand(trimmed);
         const duration = Math.round(performance.now() - startTime);
         setHistory(prev =>
@@ -270,7 +390,7 @@ export function TerminalPane({
         );
       } else {
         // Real OS shell execution in active workingDir via bridge.shellExec
-        const res = await bridge.shellExec(trimmed, workingDir || undefined);
+        const res = await bridge.shellExec(trimmed, cwdRef.current || workingDir || undefined);
         const duration = res.duration_ms ?? Math.round(performance.now() - startTime);
         setHistory(prev =>
           prev.map(item =>
@@ -361,7 +481,7 @@ export function TerminalPane({
     window.setTimeout(() => setCopyState('idle'), 2000);
   };
 
-  const cwdName = folderName(workingDir || '');
+  const cwdName = folderName(cwd || workingDir || '');
 
   return (
     <>
@@ -375,6 +495,7 @@ export function TerminalPane({
           className,
         )}
         dir={dir}
+        onClick={focusPrompt}
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-term-bar)] border-b border-[var(--ac-term-border)] shrink-0 select-none">
@@ -383,7 +504,7 @@ export function TerminalPane({
             <span className="font-semibold text-[var(--ac-text)] shrink-0">{isAr ? 'الطرفية' : 'Terminal'}</span>
             <span
               className="min-w-0 truncate rounded-md bg-[var(--ac-control)] px-2 py-0.5 font-mono text-[11px] text-[var(--ac-text-muted)]"
-              title={workingDir || undefined}
+              title={cwd || workingDir || undefined}
               dir="ltr"
             >
               {cwdName}
@@ -445,11 +566,6 @@ export function TerminalPane({
               followLatest.current = atLatest;
               setShowLatest(!atLatest);
             }}
-            onClick={() => {
-              // Clicking empty output focuses the prompt, but never steals an in-progress text selection.
-              if (window.getSelection()?.toString()) return;
-              inputRef.current?.focus({ preventScroll: true });
-            }}
             className="absolute inset-0 overflow-y-auto px-4 py-3 font-mono text-[13px] leading-relaxed select-text"
             style={{ fontFamily: 'var(--ac-font-code)' }}
             dir="ltr"
@@ -491,7 +607,7 @@ export function TerminalPane({
             </div>
           )}
           <div className="ac-term-input flex items-center gap-2 rounded-lg border border-[var(--ac-term-border)] bg-[var(--ac-term-bg)] px-3 py-2 font-mono text-[13px]" dir="ltr">
-            <span className="select-none text-ac-gold font-semibold max-w-[10rem] truncate" title={workingDir || undefined}>{cwdName}</span>
+            <span className="select-none text-ac-gold font-semibold max-w-[10rem] truncate" title={cwd || workingDir || undefined}>{cwdName}</span>
             <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
             <input
               ref={inputRef}
@@ -551,7 +667,7 @@ function EmptyState({ isAr, disabled, onRun }: { isAr: boolean; disabled: boolea
         ))}
       </div>
       <p className="text-[11px] text-[var(--ac-text-dim)]">
-        {isAr ? '↑ ↓ للأوامر السابقة · Ctrl+L للمسح · Ctrl+C لإلغاء السطر' : '↑ ↓ history · Ctrl+L clear · Ctrl+C cancel line'}
+        {isAr ? 'cd · open · exit · help — ↑ ↓ للأوامر السابقة · Ctrl+L للمسح' : 'cd · open · exit · help — ↑ ↓ history · Ctrl+L clear'}
       </p>
     </div>
   );
@@ -602,7 +718,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
               {copied ? <Check size={12} className="text-[var(--ac-success)]" /> : <Copy size={12} />}
             </button>
           )}
-          {!running && (
+          {!running && !item.quiet && (
             <span
               className={cn(
                 'px-1.5 rounded font-bold leading-4',
@@ -612,7 +728,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
               {item.exitCode === 0 ? 'ok' : `exit ${item.exitCode}`}
             </span>
           )}
-          {(running ? elapsed > 0 : item.durationMs > 0) && (
+          {(running ? elapsed > 0 : item.durationMs > 0 && !item.quiet) && (
             <span className="text-[var(--ac-text-dim)] tabular-nums">{formatDuration(running ? elapsed : item.durationMs)}</span>
           )}
         </div>
@@ -655,7 +771,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
               {renderAnsi(item.stderr)}
             </pre>
           )}
-          {!item.stdout && !item.stderr && (
+          {!item.stdout && !item.stderr && !item.quiet && (
             <p className="pl-4 text-[var(--ac-text-dim)]">{isAr ? '(لا توجد مخرجات)' : '(no output)'}</p>
           )}
         </>

@@ -1469,7 +1469,7 @@ export default function App() {
           <Suspense fallback={<div className="ac-pane-loading" role="status">{isAr ? 'جاري تحميل العرض…' : 'Loading view…'}</div>}>
           {(terminalVisited || activeTab === 'terminal') && (
             <div hidden={activeTab !== 'terminal'} className="ac-workbench-pane">
-              <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={() => setActiveTab('chat')} />
+              <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={() => setActiveTab('chat')} onOpenFolder={handleSelectWorkspace} />
             </div>
           )}
 
