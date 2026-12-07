@@ -1465,7 +1465,7 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
         "big.ifc",
         1,
         2,
-        &upload_b64(&vec![3u8; 20]),
+        &upload_b64(&[3u8; 20]),
         cap,
     );
     assert!(err.is_err());
