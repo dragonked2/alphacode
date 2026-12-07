@@ -1074,6 +1074,7 @@ async fn workspace_actions_and_new_chat_turn_isolation_work_with_sqlite() {
         let mut owned = bridge.owned.lock().unwrap();
         owned.session_id = Some("existing-sess".into());
         owned.transcript = "keep me".into();
+        owned.working_dir = Some(ws_b_str.clone());
     }
     let sel = bridge.workspace_select(&BridgeRequest {
         action: "workspace_select".into(),
@@ -1087,6 +1088,11 @@ async fn workspace_actions_and_new_chat_turn_isolation_work_with_sqlite() {
         Some("existing-sess")
     );
     assert_eq!(bridge.owned.lock().unwrap().transcript, "keep me");
+    // The open chat has history, so it stays in the folder it was started in.
+    assert_eq!(
+        bridge.owned.lock().unwrap().working_dir.as_deref(),
+        Some(ws_b_str.as_str())
+    );
 
     // Pin & collapse
     let pin = bridge.workspace_pin(&BridgeRequest {
