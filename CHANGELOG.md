@@ -6,8 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.1.38]
 
-This release folds seven concurrent improvement branches into one cut. It is a
-reliability and capability release: the agent now detects and aborts stalled
+This release folds thirteen concurrent improvement branches into one cut. It is
+a reliability and capability release: the agent now detects and aborts stalled
 runs, checks its own citations against the files on disk, refuses to burn budget
 on identical verification loops, classifies browser `evaluate` failures by cause,
 and gains native CAD inspection — plus the depth pass on the bug-bounty ladders,
@@ -101,6 +101,20 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   response parses without hand-editing inside browser eval. Non-XSSI bodies are
   byte-unchanged, and similar-leading bytes without a following line break are
   not treated as framed.
+- **CAD uploads from the GUI composer.** Files picked in the desktop chat are
+  saved through a chunked `save_upload` bridge call and attached to the turn as
+  path references, so a large model file no longer has to be pasted as text.
+- **Queued steers are visible and chat switching keeps live state.** A steer
+  typed while a turn is running appears in the transcript in order, and switching
+  away from and back to a chat no longer drops the in-flight turn or its queue.
+- **Session picker and GUI index stay cheap as history grows.** The TUI session
+  picker loads and filters incrementally, and the desktop index syncs a summary
+  sidecar instead of re-reading every session on open.
+- **Connectors hub.** MCP servers get a status store, a probe-before-save flow,
+  and a Settings → Connectors surface.
+- **One bidi pipeline for every TUI surface.** Arabic/RTL shaping is applied by a
+  single pipeline across the transcript, composer, and dialogs, with the Alphax
+  Free context window raised to 2M and auto-compaction at 256k.
 - **httpflow-first differential testing.** The `bugbounty` skill now requires
   differential-authorization comparisons to run through established httpflow
   sessions (one named session per actor) rather than browser-eval `fetch()`, with
@@ -156,6 +170,12 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Fixed
 
+- **Imported Claude Code sessions find their workspace.** A session whose
+  recorded directory no longer exists no longer surfaces "Workspace directory
+  not found"; the listing bounds its working-directory probe and resolves it once
+  per project.
+- **"Remove from list" removes the folder.** The sidebar action now hides the
+  workspace immediately instead of leaving it in place.
 - **`-D warnings` is clean across the merged tree.** The DXF parser's nested
   `match`es were collapsed to let-chains, and the clippy gates the individual
   branches failed on CI (dead `record_path`, redundant closure, collapsible
@@ -206,7 +226,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Integration notes
 
-- **Seven branches merged, no work dropped.** PRs #126–#130 were merged into the
+- **Thirteen branches merged, no work dropped.** PRs #126–#130 were merged into the
   release branch with conflicts resolved by keeping every side's behavior:
   `budget_enforcer.rs` and `streamed_tool_results.rs` keep both the #125
   repetition cache / done latch and the #126 verification-budget success note
@@ -216,7 +236,11 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   rewrite (a wholesale replacement) wins over the two-line light-theme fix in
   the old file because it moves both call sites onto the token classes anyway.
   PRs #139 (tool-input coercion) and #141 (httpflow-first hunting) were then
-  folded in cleanly on top; no file in the tree was reverted or dropped.
+  folded in cleanly on top. The final integration also merged the remaining
+  green PRs that still carried un-merged work — #131 (GUI CAD upload), #132
+  (queued steers), #133 (session-picker/index performance), #135 (bidi pipeline),
+  #137 (Claude session workspace), #138 (sidebar remove) — each cleanly on top of
+  the release branch. No file in the tree was reverted or dropped.
 - **Non-ASCII arrow preserved.** The verification checkpoint text and its tests
   retain the `47 → 14` arrow; `cargo fmt`, `cargo check --workspace --tests`, and
   the GUI suite (101 pass / 0 fail / 2 skipped) are the gates run on this cut.
