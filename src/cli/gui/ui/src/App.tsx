@@ -274,6 +274,9 @@ export default function App() {
   // (or the user has acted first). The draft stays only when there is nothing saved to open.
   const startupRestoreRef = useRef(true);
   const lastSessionIdRef = useRef<string | null>(null);
+  // Ids that exist in the saved-chat list. A live session that is not in it has no history yet (the session the
+  // backend warms while the app opens is one), so it is not listed as a chat until it does.
+  const storedIdsRef = useRef<Set<string>>(new Set());
   const initialDirRef = useRef('');
   const [startupChatId, setStartupChatId] = useState<string | null>(null);
   const ownedSessionIdRef = useRef<string>('');
@@ -622,7 +625,7 @@ export default function App() {
               saved: Boolean(s.saved),
               workingDir: nextDir,
             };
-          } else if (s.id !== '__companion__') {
+          } else if (s.id !== '__companion__' && storedIdsRef.current.has(s.id)) {
             indices.set(s.id, updated.length);
             updated.push({
               id: s.id,
@@ -702,6 +705,7 @@ export default function App() {
 
     const offStored = bridge.onStoredSessions((storedList: StoredSession[]) => {
       const pinSet = new Set(pinnedChatsRef.current);
+      storedIdsRef.current = new Set(storedList.map(s => s.id));
       if (
         startupRestoreRef.current &&
         !userInteractedRef.current &&
