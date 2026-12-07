@@ -399,12 +399,19 @@ pub fn write_dxf(spec: &DxfSpec) -> Result<String> {
     // BLOCKS: one anonymous block per dimension, holding its geometry.
     w.pair(0, "SECTION");
     w.pair(2, "BLOCKS");
-    let mut dim_iter = dims.iter();
+    // `dims` is built in the same pass and the same order as the dimension
+    // entities below, so the k-th dimension entity owns `dims[k]`. An index
+    // (rather than an iterator `.next()`) keeps a mis-ordered future caller
+    // from panicking: it resolves to nothing to draw instead.
+    let mut dim_index = 0usize;
     for e in &spec.entities {
         let EntitySpec::Dimension { text_height, .. } = e else {
             continue;
         };
-        let d = dim_iter.next().expect("dimension geometry precomputed");
+        let Some(d) = dims.get(dim_index) else {
+            continue;
+        };
+        dim_index += 1;
         w.pair(0, "BLOCK");
         w.pair(8, "0");
         w.pair(2, &d.block);
@@ -435,7 +442,7 @@ pub fn write_dxf(spec: &DxfSpec) -> Result<String> {
     // ENTITIES
     w.pair(0, "SECTION");
     w.pair(2, "ENTITIES");
-    let mut dim_iter = dims.iter();
+    let mut dim_index = 0usize;
     for e in &spec.entities {
         match e {
             EntitySpec::Line { layer, from, to } => write_line(&mut w, layer, *from, *to),
@@ -509,7 +516,10 @@ pub fn write_dxf(spec: &DxfSpec) -> Result<String> {
                 text,
                 ..
             } => {
-                let d = dim_iter.next().expect("dimension geometry precomputed");
+                let Some(d) = dims.get(dim_index) else {
+                    continue;
+                };
+                dim_index += 1;
                 w.pair(0, "DIMENSION");
                 w.pair(8, layer);
                 w.pair(2, &d.block);

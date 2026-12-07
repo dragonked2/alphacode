@@ -207,12 +207,11 @@ pub fn parse_dxf(bytes: &[u8]) -> Result<DxfReport> {
         let code = *code;
         if code == 0 {
             // Close whatever record was open.
-            if section == "TABLES" {
-                if let Some(rec) = layer_rec.take() {
-                    if report.layers.len() < MAX_LAYERS {
-                        report.layers.push(rec);
-                    }
-                }
+            if section == "TABLES"
+                && let Some(rec) = layer_rec.take()
+                && report.layers.len() < MAX_LAYERS
+            {
+                report.layers.push(rec);
             }
             flush_ent(&mut ent, &mut report, &mut bounds, &mut polyline_open);
             block_name_pending = false;
@@ -301,10 +300,10 @@ pub fn parse_dxf(bytes: &[u8]) -> Result<DxfReport> {
                         10 => e.x1 = value.parse().ok(),
                         20 => {
                             e.y1 = value.parse().ok();
-                            if e.kind == "LWPOLYLINE" {
-                                if let (Some(x), Some(y)) = (e.x1, e.y1) {
-                                    bounds.push(x, y, 0.0);
-                                }
+                            if e.kind == "LWPOLYLINE"
+                                && let (Some(x), Some(y)) = (e.x1, e.y1)
+                            {
+                                bounds.push(x, y, 0.0);
                             }
                         }
                         30 => e.z1 = value.parse().ok(),
@@ -319,10 +318,10 @@ pub fn parse_dxf(bytes: &[u8]) -> Result<DxfReport> {
         }
     }
     flush_ent(&mut ent, &mut report, &mut bounds, &mut polyline_open);
-    if let Some(rec) = layer_rec.take() {
-        if report.layers.len() < MAX_LAYERS {
-            report.layers.push(rec);
-        }
+    if let Some(rec) = layer_rec.take()
+        && report.layers.len() < MAX_LAYERS
+    {
+        report.layers.push(rec);
     }
 
     if !saw_section {

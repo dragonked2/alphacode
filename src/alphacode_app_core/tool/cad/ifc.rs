@@ -171,10 +171,10 @@ pub fn parse_ifc(bytes: &[u8]) -> Result<IfcReport> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("FILE_SCHEMA") {
             // FILE_SCHEMA(('IFC4')) — first quoted string is the schema.
-            if let Some(q) = rest.find('\'') {
-                if let Some(end) = rest[q + 1..].find('\'') {
-                    report.schema = Some(rest[q + 1..q + 1 + end].to_string());
-                }
+            if let Some(q) = rest.find('\'')
+                && let Some(end) = rest[q + 1..].find('\'')
+            {
+                report.schema = Some(rest[q + 1..q + 1 + end].to_string());
             }
             continue;
         }
