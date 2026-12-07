@@ -46,6 +46,74 @@ to inspect all matrix pairs. It flags missing proof and fixture contradictions;
 it does not authenticate captures or independently validate a vulnerability.
 Its evidence-supported pair count is not a distinct-root-cause count.
 
+## The full matrix — roles × objects, cell by cell
+
+The differential above is one row of the matrix. The systematic pass
+runs the whole grid, because authorization checks fail per-cell, not
+per-endpoint: the check that exists for GET-as-owner may be absent
+for DELETE-as-anonymous or GET under a method override.
+
+**Actors** (one httpflow session each — use `set_auth` with that
+actor's credential file so sessions never share credentials):
+anonymous · user A (owner) · user B (non-owner, same role) · admin
+(or the highest role your fixtures can hold).
+
+**Objects**: A's object · B's object · a nonexistent id in the same
+scheme · (where tenants exist) an object from another tenant.
+
+For **every cell**, record four things — status, normalised body
+hash, protected-marker presence, exchange id:
+
+```
+cell = actor × object × verb
+record: status | body_hash(normalised_body_hash) | marker? | exchange
+```
+
+The normalised body hash is what makes cells comparable: raw bodies
+never match across actors (fresh tokens, timestamps, request ids),
+so normalise volatile values out before hashing (the security core's
+`authorization_review` consumes exactly this shape — feed it the
+recorded observations rather than eyeballing responses).
+
+**Read the grid for these flags:**
+
+- **Cross-principal match:** B's cell for A's object has the same
+  normalised hash as A's own cell *and* carries the protected
+  marker → the check is missing; this is the finding, with both
+  exchanges cited.
+- **Anonymous parity:** the anonymous cell matches an authenticated
+  cell on a non-public object → pre-auth exposure, one band higher.
+- **Nonexistent-id oracle:** the nonexistent cell must look like the
+  denied cells (same status family), not like a distinguishable 404
+  vs 403 split that maps which ids exist — an enumeration oracle,
+  reported as its own (lesser) issue unless it feeds the main one.
+- **Admin asymmetry:** admin cells succeeding is expected; admin
+  cells *failing* while B succeeds means the check is role-shaped,
+  not ownership-shaped — name the invariant accordingly.
+
+**Bounded id sweep.** Only after a cell proves a missing check:
+sweep a bounded window around the proven object (the ID scheme's
+neighbourhood — ±100 for sequential ids, a time bracket for UUIDv1)
+under the run's rate cap, on the *same* actor, counting how many
+cells return the marker. The count sizes the impact statement; the
+first cross-principal cell was already the proof. Never sweep
+before proof, and never sweep real users' objects beyond the count
+the impact statement needs.
+
+**Method-override and route-shape variants.** A check that holds on
+the canonical route may be absent on its aliases. Replay the failing
+cell (B × A's object) through each variant the stack supports:
+
+```
+X-HTTP-Method-Override: DELETE   (on a POST)   _method=DELETE parameter
+trailing slash · .json / .xml suffix · case change in the path
+// double slash · %2e dot segments · ;jsessionid-style path params
+the same object under /v1 and /v2 and the mobile/internal host
+```
+
+A variant that flips the cell from denied to marker-present is the
+same root cause with a second symptom — file them together.
+
 ## Explore related surfaces with a hypothesis
 
 Trace the same object through REST, GraphQL fields, exports, downloads and API

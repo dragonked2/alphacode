@@ -71,6 +71,38 @@ exfiltrated credentials.
 - Server fetches external URLs → normal behavior
 - Timeout on internal → correctly filtered
 
+## THE FOLLOW-THROUGH LADDER
+
+SSRF hunts stall at rung 1: "the server fetched my URL" gets
+recorded and the hunt moves on, leaving the class untested where it
+matters. Walk the rungs in order; each rung's result decides the
+next, and the ladder ends at a proof you can cite:
+
+1. **External fetch proven.** The feature fetches an attacker-chosen
+   URL at all (canary hit with the app's egress IP/UA). Without this,
+   nothing below exists — record the fetch profile and move on.
+2. **Boundary variants, in order:** direct internal spellings
+   (`127.0.0.1`, `localhost`, `[::1]`, `0.0.0.0`) → alternate
+   encodings of the same (decimal/octal/hex, `127.1`) → a DNS name
+   you control resolving internal → redirect from an allowed
+   external URL to internal → parser-confusion forms (`@`, `%23`).
+   Stop at the first that crosses; note which validation model each
+   earlier variant died against.
+3. **Classify the channel:** full-read, semi-blind (status/size), or
+   blind (oracle only). The channel, not the payload, decides what
+   proof is available — do not promise metadata content from a blind
+   channel.
+4. **One benign internal read** (or one oracle answer) is the proof:
+   a non-public but harmless internal response — the app's own
+   health page, an internal service banner. Then stop, per the
+   impact rules above. Cloud metadata *reachability* is shown by
+   the directory path or instance-id field, never by pulling
+   credentials.
+5. **Record the dead ends too:** variants blocked, and how (denylist
+   string match, resolved-IP check, redirect refusal) go in the
+   coverage ledger — they are the retest map when the target changes
+   its fetcher.
+
 ## INPUT INVENTORY — WHERE SERVERS FETCH
 
 SSRF hides in features, not in parameters named `url`. Walk the app for

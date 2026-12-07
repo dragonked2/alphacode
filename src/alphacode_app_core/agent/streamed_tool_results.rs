@@ -77,6 +77,25 @@ impl Agent {
                 self.budget_enforcer
                     .record_recovery_success(&call.name, &call.input);
                 let output = cap_tool_output_for_history(&call.name, output);
+                // Repetition cache + done latch, mirroring the serial
+                // path's `record_tool_result`: read-only results are this
+                // turn's recorded answers, and a todo write may have
+                // completed the turn's tracked work.
+                if self
+                    .registry
+                    .execution_class(&call.name, call.input.clone())
+                    .await
+                    == crate::alphacode_tool_core::ToolExecutionClass::ReadOnly
+                {
+                    self.budget_enforcer.record_completed_call(
+                        &call.name,
+                        &call.input,
+                        output.output.clone(),
+                    );
+                }
+                if crate::alphacode_tool_types::resolve_tool_name(&call.name) == "todo" {
+                    self.refresh_todo_latch();
+                }
                 let _ = event_tx.send(ServerEvent::ToolDone {
                     id: call.id.clone(),
                     name: call.name.clone(),

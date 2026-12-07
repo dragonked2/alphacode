@@ -2330,6 +2330,10 @@ async fn write_report(
         &dir.join("coverage.json"),
         &serde_json::to_vec_pretty(&coverage)?,
     )?;
+    // Class-level accounting (I-13): which checklist classes this run
+    // actually tried or confirmed, and — by name — which it never did.
+    md.push('\n');
+    md.push_str(&orchestrator.coverage_checklist_section().await);
     {
         let intelligence = orchestrator.intelligence.read().await;
         md.push_str("\n## Investigation intelligence\n\n");
