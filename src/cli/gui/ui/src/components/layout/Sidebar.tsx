@@ -12,7 +12,6 @@ import {
   ChevronsUpDown,
   Folder,
   FolderOpen,
-  Plus,
   Star,
   Pin,
   PinOff,
@@ -26,6 +25,7 @@ import { useTranslation } from '../../i18n/useTranslation';
 import { cn } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
 import { usePopupMenu } from '../../utils/usePopupMenu';
+import { groupChatsByRecency, type ChatBucket } from '../../utils/chatGroups';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 import { createUndoDelete, type UndoDelete, type UndoDeleteState } from '../../utils/undoDelete';
 
@@ -49,8 +49,6 @@ interface SidebarProps {
   loading?: boolean;
   savedWorkspaces?: string[];
   pinnedWorkspaces?: string[];
-  collapsedWorkspaces?: Record<string, boolean>;
-  onToggleCollapseWorkspace?: (wsPath: string) => void;
   onPinWorkspace?: (wsPath: string, pinned: boolean) => void;
   onRemoveWorkspace?: (wsPath: string) => void;
   onSelectWorkspace?: (wsPath: string) => void;
@@ -282,11 +280,6 @@ export function Sidebar({
   const [query, setQuery] = useState('');
   const [isEditingWorkspace, setIsEditingWorkspace] = useState(false);
   const [workspaceInput, setWorkspaceInput] = useState('');
-  // Only the current workspace starts open; the rest stay collapsed until used.
-  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
-    const key = normalizeWsKey(workingDir);
-    return key ? { [key]: true } : {};
-  });
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const closeMenu = useCallback(() => setContextMenu(null), []);
   const contextMenuRef = usePopupMenu(contextMenu, closeMenu);
@@ -376,8 +369,6 @@ export function Sidebar({
       setIsEditingWorkspace(false);
     }
   };
-
-  const toggleExpanded = (wsKey: string) => setExpanded(prev => ({ ...prev, [wsKey]: !prev[wsKey] }));
 
   const selectWorkspace = (wsPath: string) => {
     if (onSelectWorkspace) onSelectWorkspace(wsPath);
@@ -494,13 +485,16 @@ export function Sidebar({
 
   const filtersActive = Boolean(query.trim()) || favoritesOnly;
 
-  useEffect(() => {
-    if (activeWsKey) setExpanded({ [activeWsKey]: true });
-  }, [activeWsKey]);
-
-  // While searching or filtering, hide groups with no matches instead of listing empty folders.
-  const visibleGroups = filtersActive ? workspaceGroups.filter(([, group]) => group.chats.length > 0) : workspaceGroups;
+  // Outside the focused view (searching, or no folder open) list each folder that has chats to show.
+  const visibleGroups = workspaceGroups.filter(([, group]) => group.chats.length > 0);
   const noMatchLabel = tr('No chats match.', 'لا توجد محادثات مطابقة.');
+  const sectionLabels: Record<ChatBucket, string> = {
+    pinned: tr('Pinned', 'المثبتة'),
+    today: tr('Today', 'اليوم'),
+    yesterday: tr('Yesterday', 'أمس'),
+    week: tr('Previous 7 days', 'آخر 7 أيام'),
+    older: tr('Older', 'أقدم'),
+  };
   // Normally the sidebar is about the current folder only: its chats fill the list and the other
   // folders sit behind the switcher. Searching or filtering shows matches from every folder instead.
   const currentGroup = workspaceGroups.find(([key]) => key === activeWsKey);
@@ -535,26 +529,14 @@ export function Sidebar({
       )}
 
       <div className="p-3 pb-2 space-y-2 shrink-0">
-        <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={() => onNewChat(workingDir || undefined)}
-            className="flex-1 min-w-0 flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] hover:bg-[var(--ac-gold)] hover:text-[var(--ac-gold-text)] transition-colors"
-          >
-            <MessageSquarePlus size={14} aria-hidden="true" />
-            <span className="truncate">{t('newChat')}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handlePickFolder}
-            disabled={isPickingFolder}
-            title={tr('Open folder…', 'فتح مجلد…')}
-            aria-label={tr('Open folder', 'فتح مجلد')}
-            className="shrink-0 px-2.5 rounded-lg bg-[var(--ac-bg-surface)] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-50 cursor-pointer"
-          >
-            <FolderPlus size={15} aria-hidden="true" />
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => onNewChat(workingDir || undefined)}
+          className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold cursor-pointer bg-[var(--ac-gold-soft)] text-[var(--ac-gold)] hover:bg-[var(--ac-gold)] hover:text-[var(--ac-gold-text)] transition-colors"
+        >
+          <MessageSquarePlus size={14} aria-hidden="true" />
+          <span className="truncate">{t('newChat')}</span>
+        </button>
 
         <div className="ac-search flex items-center gap-2 ps-2.5 pe-1 py-1 rounded-lg">
           <Search size={13} aria-hidden="true" className="text-[var(--ac-text-dim)] shrink-0" />
@@ -630,14 +612,14 @@ export function Sidebar({
         </div>
       )}
 
-      {focusMode && currentGroup && (() => {
-        const wsPath = currentGroup[1].displayPath;
+      {!filtersActive && (() => {
+        const wsPath = currentGroup?.[1].displayPath ?? '';
         const name = getFolderName(wsPath);
-        const target: MenuTarget = { kind: 'workspace', wsPath };
+        const target: MenuTarget | null = wsPath ? { kind: 'workspace', wsPath } : null;
         return (
           <div
-            onContextMenu={event => openPointerMenu(event, target)}
-            className="ac-ws-head mx-2 mb-1 shrink-0 flex items-center gap-0.5 rounded-lg bg-[var(--ac-bg-surface)] ps-1 pe-1"
+            onContextMenu={target ? event => openPointerMenu(event, target) : undefined}
+            className="mx-2 mb-1 shrink-0 flex items-center gap-0.5 rounded-lg bg-[var(--ac-bg-surface)] ps-1 pe-1"
           >
             <button
               type="button"
@@ -649,142 +631,90 @@ export function Sidebar({
               }}
               aria-haspopup="menu"
               aria-expanded={Boolean(switcher)}
-              aria-label={tr(`Current folder ${name}. Switch folder`, `المجلد الحالي ${name}. تبديل المجلد`)}
+              aria-label={wsPath
+                ? tr(`Current folder ${name}. Switch folder`, `المجلد الحالي ${name}. تبديل المجلد`)
+                : tr('No folder open. Open or switch folder', 'لا يوجد مجلد مفتوح. فتح أو تبديل المجلد')}
               data-nav
-              title={wsPath}
+              title={wsPath || undefined}
               className="flex-1 min-w-0 flex items-center gap-2 py-2 ps-1.5 text-start cursor-pointer"
             >
-              <FolderOpen size={16} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
+              {wsPath
+                ? <FolderOpen size={16} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
+                : <Folder size={16} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />}
               <span className="flex-1 min-w-0">
-                <span className="block truncate text-[13px] font-semibold text-[var(--ac-text)]">{name}</span>
-                <span className="block truncate text-[10px] text-[var(--ac-text-dim)]" dir="ltr">{wsPath}</span>
+                <span className={cn('block truncate text-[13px]', wsPath ? 'font-semibold text-[var(--ac-text)]' : 'text-[var(--ac-text-muted)]')}>
+                  {wsPath ? name : noFolderLabel}
+                </span>
+                {wsPath && <span className="block truncate text-[10px] text-[var(--ac-text-dim)]" dir="ltr">{wsPath}</span>}
               </span>
               {otherGroups.length > 0 && (
                 <span className="shrink-0 text-[10px] text-[var(--ac-text-dim)]">{otherGroups.length}</span>
               )}
               <ChevronsUpDown size={13} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />
             </button>
-            <button
-              type="button"
-              onClick={() => onNewChat(wsPath)}
-              title={tr(`New chat in ${name}`, `بدء محادثة في ${name}`)}
-              aria-label={tr(`New chat in ${name}`, `بدء محادثة في ${name}`)}
-              className="p-1.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
-            >
-              <Plus size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={event => openMenuFromButton(event, target)}
-              aria-haspopup="menu"
-              title={tr('More', 'المزيد')}
-              aria-label={tr(`Actions for ${name}`, `خيارات ${name}`)}
-              className="p-1.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
-            >
-              <MoreHorizontal size={14} aria-hidden="true" />
-            </button>
+            {target && (
+              <button
+                type="button"
+                onClick={event => openMenuFromButton(event, target)}
+                aria-haspopup="menu"
+                title={tr('More', 'المزيد')}
+                aria-label={tr(`Actions for ${name}`, `خيارات ${name}`)}
+                className="p-1.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
+              >
+                <MoreHorizontal size={14} aria-hidden="true" />
+              </button>
+            )}
           </div>
         );
       })()}
 
       <div ref={listRef} onKeyDown={handleListKeyDown} className="flex-1 overflow-y-auto px-2 pb-4">
         {focusMode && currentGroup && (
-          <div className="mt-1 space-y-px">
-            {currentGroup[1].chats.length === 0 ? (
-              <div className="px-3 py-8 text-center text-xs text-[var(--ac-text-muted)]">
-                {tr('No chats in this folder yet.', 'لا توجد محادثات في هذا المجلد بعد.')}
-              </div>
-            ) : (
-              currentGroup[1].chats.map(renderChat)
-            )}
-          </div>
+          currentGroup[1].chats.length === 0 ? (
+            <div className="px-3 py-8 text-center text-xs text-[var(--ac-text-muted)]">
+              {tr('No chats in this folder yet.', 'لا توجد محادثات في هذا المجلد بعد.')}
+            </div>
+          ) : (
+            groupChatsByRecency(currentGroup[1].chats).map(section => (
+              <section key={section.bucket} aria-label={sectionLabels[section.bucket]} className="mb-1">
+                <h3 className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-[var(--ac-text-dim)]">
+                  {sectionLabels[section.bucket]}
+                </h3>
+                <div className="space-y-px">{section.chats.map(renderChat)}</div>
+              </section>
+            ))
+          )
         )}
 
+        {/* Searching, or no folder open: each folder with chats to show, grouped under its name. */}
         {!focusMode && visibleGroups.map(([wsKey, group]) => {
           const wsPath = group.displayPath;
-          const items = group.chats;
-          const isCollapsed = !filtersActive && !expanded[wsKey];
           const isCurrentWs = Boolean(activeWsKey && wsKey === activeWsKey);
-          const isPinnedWs = pinnedKeySet.has(wsKey);
-          const name = getFolderName(wsPath);
           const target: MenuTarget = { kind: 'workspace', wsPath };
 
           return (
-            <section key={wsKey} className="mb-1.5">
-              <div
+            <section key={wsKey} className="mb-2">
+              <button
+                type="button"
+                onClick={() => !isCurrentWs && selectWorkspace(wsPath)}
                 onKeyDown={event => openKeyboardMenu(event, target)}
                 onContextMenu={event => openPointerMenu(event, target)}
-                className="ac-ws-head flex items-center gap-0.5 ps-0.5 pe-1 rounded-md hover:bg-[var(--ac-control-hover)]"
+                aria-current={isCurrentWs ? 'true' : undefined}
+                data-nav
+                title={wsPath}
+                className={cn(
+                  'w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-start text-[12px] cursor-pointer hover:bg-[var(--ac-control-hover)]',
+                  isCurrentWs ? 'font-semibold text-[var(--ac-text)]' : 'font-medium text-[var(--ac-text-muted)]',
+                )}
               >
-                <button
-                  type="button"
-                  onClick={() => toggleExpanded(wsKey)}
-                  aria-expanded={!isCollapsed}
-                  aria-label={isCollapsed ? tr(`Expand ${name}`, `توسيع ${name}`) : tr(`Collapse ${name}`, `طي ${name}`)}
-                  className={cn('p-1 rounded hover:text-[var(--ac-text)] cursor-pointer', isCurrentWs ? 'text-[var(--ac-gold)]' : 'text-[var(--ac-text-dim)]')}
-                >
-                  {isCollapsed ? <Folder size={15} aria-hidden="true" /> : <FolderOpen size={15} aria-hidden="true" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isCurrentWs) {
-                      toggleExpanded(wsKey);
-                    } else {
-                      // Selecting a workspace opens it and folds the previous one.
-                      setExpanded({ [wsKey]: true });
-                      selectWorkspace(wsPath);
-                    }
-                  }}
-                  aria-current={isCurrentWs ? 'true' : undefined}
-                  data-nav
-                  title={wsPath}
-                  className={cn(
-                    'flex-1 min-w-0 flex items-center gap-1.5 py-1.5 text-start text-[13px] cursor-pointer',
-                    isCurrentWs ? 'font-semibold text-[var(--ac-text)]' : 'font-medium text-[var(--ac-text-muted)]',
-                  )}
-                >
-                  <span className="truncate">{name}</span>
-                  {isPinnedWs && <Pin size={10} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />}
-                  {isCurrentWs && <span className="sr-only">{tr('Active workspace', 'مساحة العمل النشطة')}</span>}
-                  {isCollapsed && items.length > 0 && (
-                    <span className="shrink-0 text-[10px] font-normal text-[var(--ac-text-dim)]">{items.length}</span>
-                  )}
-                </button>
-                <div className="ac-ws-actions flex items-center">
-                  <button
-                    type="button"
-                    onClick={() => onNewChat(wsPath)}
-                    title={tr(`New chat in ${name}`, `بدء محادثة في ${name}`)}
-                    aria-label={tr(`New chat in ${name}`, `بدء محادثة في ${name}`)}
-                    className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
-                  >
-                    <Plus size={13} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={event => openMenuFromButton(event, target)}
-                    aria-haspopup="menu"
-                    title={tr('More', 'المزيد')}
-                    aria-label={tr(`Actions for ${name}`, `خيارات ${name}`)}
-                    className="p-1 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
-                  >
-                    <MoreHorizontal size={13} aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-
-              {!isCollapsed && (
-                <div className="ms-4 mt-0.5 space-y-px">
-                  {items.length === 0 ? (
-                    <div className="px-2 py-1.5 text-[11px] text-[var(--ac-text-dim)]">
-                      {filtersActive ? noMatchLabel : tr('No chats yet', 'لا توجد محادثات في هذا المجلد')}
-                    </div>
-                  ) : (
-                    items.map(renderChat)
-                  )}
-                </div>
-              )}
+                {isCurrentWs
+                  ? <FolderOpen size={14} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />
+                  : <Folder size={14} aria-hidden="true" className="shrink-0 text-[var(--ac-text-dim)]" />}
+                <span className="truncate">{getFolderName(wsPath)}</span>
+                {pinnedKeySet.has(wsKey) && <Pin size={10} aria-hidden="true" className="shrink-0 text-[var(--ac-gold)]" />}
+                <span className="ms-auto shrink-0 text-[10px] font-normal text-[var(--ac-text-dim)]">{group.chats.length}</span>
+              </button>
+              <div className="ms-3 space-y-px">{group.chats.map(renderChat)}</div>
             </section>
           );
         })}

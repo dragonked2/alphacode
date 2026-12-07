@@ -1082,15 +1082,10 @@ kbd {
 .ac-conv-row[data-active="true"] .ac-conv-time { opacity: 0; }
 .ac-conv-row[data-active="true"] .ac-conv-more { opacity: 1; }
 
-/* Workspace header actions follow the same reveal rule. */
-.ac-ws-actions { opacity: 0; transition: opacity var(--ac-duration-fast) var(--ac-ease); }
-.ac-ws-head:hover .ac-ws-actions,
-.ac-ws-head:focus-within .ac-ws-actions { opacity: 1; }
-
 /* No hover on touch screens: keep the controls reachable. */
 @media (hover: none) {
   .ac-conv-time { opacity: 0; }
-  .ac-conv-more, .ac-ws-actions { opacity: 1; }
+  .ac-conv-more { opacity: 1; }
 }
 
 /* ── Command palette ───────────────────────────────────────────────────
