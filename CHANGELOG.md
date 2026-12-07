@@ -122,6 +122,12 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   Searching still spans every folder. Contributions from @iiMrDark; its new
   strings go through the shared `en`/`ar` dictionaries rather than inlined
   per-component pairs.
+- **Provider logos and a provider filter in Settings.** Account and provider
+  rows show a bundled monochrome logo (masked so it follows the theme text
+  colour) with a first-letter tile fallback, and a search box filters providers
+  by name or id with a clear button, a "Connected only" chip, a shown/total
+  count, and a no-match notice. Logos are local assets — never a CDN. Also from
+  @iiMrDark (#146).
 - **httpflow-first differential testing.** The `bugbounty` skill now requires
   differential-authorization comparisons to run through established httpflow
   sessions (one named session per actor) rather than browser-eval `fetch()`, with
