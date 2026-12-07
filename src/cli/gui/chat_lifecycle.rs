@@ -792,8 +792,29 @@ impl Bridge {
                 "resumed_live": true,
             }));
         }
+        // Re-selecting the chat that is already open is not an error: nothing needs reloading. If its
+        // worker has gone away (an idle connection that dropped), reconnect it to the same session.
+        let already_open = self
+            .owned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session_id
+            .as_deref()
+            == Some(id);
+        if already_open && !id.is_empty() {
+            self.ensure_owned_chat();
+            return Ok(json!({
+                "ok": true,
+                "action": "resume_chat",
+                "session_id": id,
+                "resumed_live": true,
+            }));
+        }
         let on_disk = is_safe_session_id(id) && crate::session::session_exists(id);
-        if (!self.stored_ids.contains(id) && !on_disk) || self.sessions.contains_key(id) {
+        // A session the daemon still lists as live is not refused here: the daemon decides who may attach
+        // (it allows a session nobody is using, and answers a real conflict with a retry hint). Refusing on
+        // this list made a chat that had sat idle or been evicted impossible to reopen.
+        if !self.stored_ids.contains(id) && !on_disk {
             bail!("Select a local AlphaCode chat from saved history to resume it");
         }
 
