@@ -294,10 +294,16 @@ pub(super) fn overscroll_context_usage(
     Some((used_tokens, limit))
 }
 
-/// Format a token count compactly: 1234 -> "1.2k", 200000 -> "200k", 1_500_000 -> "1.5M".
+/// Format a token count compactly: 1234 -> "1.2k", 200000 -> "200k",
+/// 1_500_000 -> "1.5M", 2_000_000 -> "2M" (whole millions drop the decimal).
 pub(super) fn overscroll_format_tokens(tokens: usize) -> String {
     if tokens >= 1_000_000 {
-        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+        let millions = tokens as f64 / 1_000_000.0;
+        if millions.fract() == 0.0 {
+            format!("{}M", millions as u64)
+        } else {
+            format!("{:.1}M", millions)
+        }
     } else if tokens >= 10_000 {
         format!("{}k", tokens / 1000)
     } else if tokens >= 1_000 {

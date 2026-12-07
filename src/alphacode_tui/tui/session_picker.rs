@@ -1581,7 +1581,7 @@ impl SessionPicker {
         // Title
         lines.push(
             Line::from(vec![Span::styled(
-                session.title.clone(),
+                crate::alphacode_render_core::prepare_rtl_text(&session.title).into_owned(),
                 Style::default().fg(role_color(Role::AiText)),
             )])
             .alignment(align),
