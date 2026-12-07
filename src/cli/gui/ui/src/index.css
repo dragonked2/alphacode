@@ -604,16 +604,23 @@ body.light {
   place-items: safe center;
   padding-block: clamp(.3rem, 3vh, 1.6rem);
 }
+/* The empty chat is a quiet centred hero on the canvas, not a card. */
 .ac-chat-welcome {
   display: grid;
-  gap: 1.25rem;
-  inline-size: min(100%, 36rem);
+  justify-items: center;
+  gap: 1.5rem;
+  inline-size: min(100%, 38rem);
   padding: clamp(1rem, 3.5cqi, 2rem);
-  border: 1px solid var(--ac-border);
-  border-radius: 18px;
-  background: linear-gradient(145deg, var(--ac-bg-elevated), var(--ac-bg-surface) 60%);
-  box-shadow: 0 12px 36px var(--ac-shadow);
+  text-align: center;
 }
+.ac-starter {
+  border-color: var(--ac-border);
+  background: transparent;
+  color: var(--ac-text-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.ac-starter:hover { background: var(--ac-control); border-color: var(--ac-border-glow); color: var(--ac-text); }
 .ac-chat-welcome-title {
   font-size: clamp(1.3rem, 4.5cqi, 2.1rem);
   line-height: 1.12;
@@ -883,6 +890,7 @@ kbd {
 .ac-markdown :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, th, td):dir(rtl) { line-height: 1.95; }
 .ac-markdown :is(h1, h2, h3, h4, h5, h6):dir(rtl) { line-height: 1.6; }
 .ac-markdown :is(th, td) { text-align: start; }
+.ac-markdown :is(p, li) { text-wrap: pretty; }
 .ac-markdown :is(p, ul, ol, blockquote, pre, table) { margin-block: .65rem; }
 .ac-markdown :is(h1, h2, h3, h4, h5, h6) {
   margin-block: 1.15rem .45rem;
