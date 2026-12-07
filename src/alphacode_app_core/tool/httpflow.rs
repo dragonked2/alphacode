@@ -243,7 +243,7 @@ impl Tool for HttpFlowTool {
                 "action": {
                     "type": "string",
                     "enum": ["request", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
-                    "description": "request sends HTTP; compare_actors uses two cookie sessions and a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential (prefer auth_token_file) attached to later same-origin requests; import_cookies seeds a session with cookies captured outside httpflow (e.g. from the browser), bound to the origin of url."
+                    "description": "request sends HTTP; compare_actors compares two cookie sessions with a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential for same-origin requests; import_cookies seeds a session from externally captured cookies."
                 },
                 "import_cookies": {
                     "type": "array",
