@@ -8,6 +8,7 @@ import {
   useId,
   KeyboardEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Send,
   Square,
@@ -21,10 +22,13 @@ import {
   Paperclip,
   X,
   Check,
+  FileText,
+  Box,
+  Upload,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
-import { cn, isRTLText } from '../../utils/helpers';
+import { cn } from '../../utils/helpers';
 import { SlashCommandsMenu, type SlashCommand, type CommandSuggestionSelection } from '../workbench/SlashCommandsMenu';
 import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge';
 import { loadDrafts, saveDrafts, sessionDraftStorage, setDraft } from '../../utils/draftStore';
@@ -44,18 +48,25 @@ import {
   utf8ByteLength,
 } from '../../utils/composerState';
 import { elapsedLabel, turnPhase, type TurnTiming } from '../../utils/turnTiming';
+import {
+  IMAGE_MIME_TYPES,
+  TEXT_EXTENSIONS,
+  formatBytes,
+  isFileDrag,
+  pastedFiles,
+  planAttachments,
+  rejectionSummary,
+  type RejectionReason,
+} from '../../utils/attachmentFiles';
 
 const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
 const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
 const ATTACHMENT_LIMIT = 6;
-const TEXT_EXTENSIONS = [
-  'txt', 'md', 'csv', 'tsv', 'json', 'jsonl', 'log', 'yaml', 'yml', 'xml',
-  'toml', 'ini', 'rs', 'py', 'js', 'jsx', 'ts', 'tsx', 'css', 'html', 'sql',
-  'java', 'cs', 'c', 'cpp', 'h', 'go', 'sh', 'ps1', 'diff', 'patch',
-];
 const TEXT_FILE_TYPES = ['text/*', ...TEXT_EXTENSIONS.map(ext => `.${ext}`)].join(',');
-const IMAGE_FILE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
+const IMAGE_FILE_TYPES = IMAGE_MIME_TYPES;
+/** Show the character count only once a draft is long enough for it to matter. */
+const CHAR_COUNT_MIN = 1500;
 type DraftAttachment =
   | { id: string; name: string; bytes: number; text: string }
   | { id: string; name: string; bytes: number; image: PromptImage; restored?: boolean }
@@ -211,6 +222,9 @@ export function Composer({
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentInput = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepth = useRef(0);
   const [attachmentsByDraft, setAttachmentsByDraft] = useState<Record<string, DraftAttachment[]>>({});
   const [readingDrafts, setReadingDrafts] = useState<ReadonlySet<string>>(() => new Set());
   const attachmentReads = useRef(new Set<string>());
@@ -359,8 +373,6 @@ ${detail.prompt}` : detail.prompt;
 
   const modelList = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
 
-  const textDir = isRTLText(text) ? 'rtl' : 'ltr';
-
   // Detect slash commands and '@' file mentions in the input
   useEffect(() => {
     const ta = textareaRef.current;
@@ -436,16 +448,13 @@ ${detail.prompt}` : detail.prompt;
     setText(replacement.text);
   }, [text, setText, draftKey]);
 
-  // Auto-resize textarea
-  useEffect(() => {
+  // Auto-grow with the content. The CSS max-height clamps it and the textarea scrolls past that.
+  useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    const frame = window.requestAnimationFrame(() => {
-      ta.style.height = 'auto';
-      ta.style.height = Math.min(ta.scrollHeight, 200) + 'px';
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [text]);
+    ta.style.height = 'auto';
+    ta.style.height = `${ta.scrollHeight}px`;
+  }, [text, hasWorkspace]);
 
   const handleOpenFolder = useCallback(async () => {
     try {
@@ -476,28 +485,23 @@ ${detail.prompt}` : detail.prompt;
   const addAttachments = async (files: File[]) => {
     if (!files.length || attachmentReads.current.has(draftKey)) return;
     const imageBytes = attachments.reduce((bytes, file) => bytes + ('image' in file ? file.bytes : 0), 0);
-    const chosenImageBytes = files.reduce((bytes, file) => bytes + (IMAGE_FILE_TYPES.includes(file.type) ? file.size : 0), 0);
-    if (files.length + attachments.length > ATTACHMENT_LIMIT || imageBytes + chosenImageBytes > IMAGE_BYTE_LIMIT) {
-      setComposerError(isAr
-        ? 'يمكن إرفاق ستة ملفات كحد أقصى، بحجم إجمالي للصور لا يزيد على ٤ ميبيبايت.'
-        : 'Attach up to six files. Images can total up to 4 MiB.');
-      return;
-    }
-    // CAD files are classified by extension, before any MIME-based branch:
-    // their reported types are unreliable, and a DXF that reports as text
-    // must still take the save-to-disk path, never the inline-text path.
-    const oversizedCad = files.find(file => isCadFileName(file.name) && file.size > CAD_BYTE_LIMIT);
-    if (oversizedCad) {
-      setComposerError(isAr
-        ? `يتجاوز «${oversizedCad.name}» حد ٦٤ ميبيبايت لملفات CAD. ضع الملف في مجلد المشروع وأشر إليه بمساره بدلًا من ذلك.`
-        : `"${oversizedCad.name}" exceeds the 64 MiB CAD limit. Place the file in the workspace folder and reference it by path instead.`);
-      return;
-    }
-    const emptyCad = files.find(file => isCadFileName(file.name) && file.size === 0);
-    if (emptyCad) {
-      setComposerError(isAr
-        ? `«${emptyCad.name}» ملف فارغ ولا يمكن إرفاقه.`
-        : `"${emptyCad.name}" is empty and cannot be attached.`);
+    // Sort the batch first: every file gets an attach-or-skip decision with a reason, so one unsupported
+    // file in a multi-file drop no longer discards the rest.
+    const plan = planAttachments(
+      files,
+      { count: attachments.length, imageBytes },
+      {
+        canAttachImages,
+        isCad: isCadFileName,
+        textLimit: PROMPT_BYTE_LIMIT,
+        cadLimit: CAD_BYTE_LIMIT,
+        imageTotalLimit: IMAGE_BYTE_LIMIT,
+        maxAttachments: ATTACHMENT_LIMIT,
+      },
+    );
+    const skipped: Array<{ name: string; reason: RejectionReason }> = [...plan.rejected];
+    if (plan.accepted.length === 0) {
+      setComposerError(rejectionSummary(skipped, isAr));
       return;
     }
 
@@ -505,31 +509,25 @@ ${detail.prompt}` : detail.prompt;
     setReadingDrafts(previous => new Set(previous).add(draftKey));
     setComposerError('');
     try {
-      const selected = await Promise.all(files.map(async file => {
+      const results = await Promise.all(plan.accepted.map(async ({ file, kind }) => {
         const details = { id: crypto.randomUUID(), name: file.name, bytes: file.size };
-        if (isCadFileName(file.name)) {
-          const saved = await uploadCadFile(file);
-          return { ...details, cadPath: saved.path };
-        }
-        if (canAttachImages && IMAGE_FILE_TYPES.includes(file.type) && file.size > 0) {
-          return { ...details, image: await readImage(file) };
-        }
-        const extension = file.name.split('.').pop()?.toLowerCase() ?? '';
-        const isText = file.type.startsWith('text/') || TEXT_EXTENSIONS.includes(extension);
-        if (isText && file.size <= PROMPT_BYTE_LIMIT) {
+        try {
+          if (kind === 'cad') return { ok: true as const, item: { ...details, cadPath: (await uploadCadFile(file)).path } };
+          if (kind === 'image') return { ok: true as const, item: { ...details, image: await readImage(file) } };
           const textData = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer());
-          if (!textData.includes('\u0000')) return { ...details, text: textData };
+          if (textData.includes('\u0000')) return { ok: false as const, name: file.name, reason: 'unreadable' as const };
+          return { ok: true as const, item: { ...details, text: textData } };
+        } catch {
+          return { ok: false as const, name: file.name, reason: (kind === 'text' ? 'unreadable' : 'failed') as RejectionReason };
         }
-        throw new Error(file.name);
       }));
-      setAttachments(previous => [...previous, ...selected]);
-    } catch (error) {
-      if (activeDraftKey.current === draftKey) {
-        const detail = error instanceof Error ? ` ${error.message}` : '';
-        setComposerError((isAr
-          ? 'تعذر قراءة المرفق. اختر ملف نص UTF-8 صغيرًا أو صورة مدعومة أو ملف CAD حتى ٦٤ ميبيبايت.'
-          : 'Could not read the attachment. Choose a small UTF-8 text file, a supported image, or a CAD file up to 64 MiB.') + detail);
+      const selected: DraftAttachment[] = [];
+      for (const result of results) {
+        if (result.ok) selected.push(result.item);
+        else skipped.push({ name: result.name, reason: result.reason });
       }
+      if (selected.length) setAttachments(previous => [...previous, ...selected]);
+      if (skipped.length && activeDraftKey.current === draftKey) setComposerError(rejectionSummary(skipped, isAr));
     } finally {
       attachmentReads.current.delete(draftKey);
       setReadingDrafts(previous => {
@@ -539,6 +537,76 @@ ${detail.prompt}` : detail.prompt;
       });
     }
   };
+
+  // Drag and drop: files dropped anywhere on the window attach to the open chat. The window-level
+  // handlers also stop the webview from navigating to a file that is dropped outside the composer.
+  const addAttachmentsRef = useRef(addAttachments);
+  addAttachmentsRef.current = addAttachments;
+  const dropReason = !hasWorkspace
+    ? (isAr ? 'افتح مجلد مشروع أولًا' : 'Open a project folder first')
+    : isLoadingChat
+      ? (isAr ? 'جارٍ فتح المحادثة…' : 'The conversation is still opening…')
+      : isStreaming
+        ? (isAr ? 'لا يمكن إرفاق ملفات أثناء عمل الوكيل' : 'Files can’t be attached while the agent is working')
+        : readingFiles
+          ? (isAr ? 'جارٍ قراءة ملفات أخرى…' : 'Still reading other files…')
+          : '';
+  const dropReasonRef = useRef(dropReason);
+  dropReasonRef.current = dropReason;
+  useEffect(() => {
+    const visible = () => (rootRef.current?.getClientRects().length ?? 0) > 0;
+    const onEnter = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer?.types)) return;
+      event.preventDefault();
+      if (!visible()) return;
+      dragDepth.current += 1;
+      setDragActive(true);
+    };
+    const onOver = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer?.types)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = dropReasonRef.current ? 'none' : 'copy';
+    };
+    const onLeave = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer?.types)) return;
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (dragDepth.current === 0) setDragActive(false);
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!isFileDrag(event.dataTransfer?.types)) return;
+      event.preventDefault();
+      dragDepth.current = 0;
+      setDragActive(false);
+      if (!visible()) return;
+      if (dropReasonRef.current) {
+        setComposerError(dropReasonRef.current);
+        return;
+      }
+      const dropped = Array.from(event.dataTransfer?.files ?? []);
+      if (dropped.length) {
+        void addAttachmentsRef.current(dropped);
+        textareaRef.current?.focus({ preventScroll: true });
+      }
+    };
+    const reset = () => {
+      dragDepth.current = 0;
+      setDragActive(false);
+    };
+    window.addEventListener('dragenter', onEnter);
+    window.addEventListener('dragover', onOver);
+    window.addEventListener('dragleave', onLeave);
+    window.addEventListener('drop', onDrop);
+    window.addEventListener('dragend', reset);
+    window.addEventListener('blur', reset);
+    return () => {
+      window.removeEventListener('dragenter', onEnter);
+      window.removeEventListener('dragover', onOver);
+      window.removeEventListener('dragleave', onLeave);
+      window.removeEventListener('drop', onDrop);
+      window.removeEventListener('dragend', reset);
+      window.removeEventListener('blur', reset);
+    };
+  }, []);
 
   const handleSend = useCallback(() => {
     const trimmed = text.trim();
@@ -754,9 +822,25 @@ ${detail.prompt}` : detail.prompt;
 
   return (
     <div
+      ref={rootRef}
       className="ac-composer shrink-0 px-4 pb-4 pt-2.5 relative"
       style={{ background: 'var(--ac-bg-canvas)', borderTop: '1px solid var(--ac-border)' }}
     >
+      {dragActive && createPortal(
+        <div className="ac-drop-overlay" data-blocked={dropReason ? 'true' : undefined} aria-hidden="true">
+          <div className="ac-drop-card">
+            <Upload size={26} />
+            <strong>{dropReason ? (isAr ? 'لا يمكن الإفلات الآن' : 'Can’t drop files now') : (isAr ? 'أفلت الملفات لإرفاقها' : 'Drop files to attach')}</strong>
+            <span>
+              {dropReason
+                || (canAttachImages
+                  ? (isAr ? 'صور، ملفات نصية وشيفرة، وملفات CAD · حتى ٦ ملفات' : 'Images, text and code files, and CAD files · up to 6 files')
+                  : (isAr ? 'ملفات نصية وشيفرة وملفات CAD · حتى ٦ ملفات' : 'Text, code and CAD files · up to 6 files'))}
+            </span>
+          </div>
+        </div>,
+        document.body,
+      )}
       {composerError && (
         <div className="ac-inline-error mb-2">
           <span role="alert">{composerError}</span>
@@ -1146,29 +1230,42 @@ ${detail.prompt}` : detail.prompt;
 
         {attachments.length > 0 && (
           <ul aria-label={isAr ? 'المرفقات' : 'Attachments'} className="flex flex-wrap gap-2 px-3.5 pb-2">
-            {attachments.map(file => (
-              <li key={file.id} className="flex max-w-full items-center gap-1.5 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-control)] ps-2 text-xs text-[var(--ac-text)]">
-                <Paperclip size={12} className="shrink-0" aria-hidden="true" />
-                <span className="truncate" title={file.name}>{file.name}</span>
-                <span className="shrink-0 text-[10px] text-[var(--ac-text-dim)]">
-                  {'image' in file ? (isAr ? 'صورة' : 'Image') : 'cadPath' in file ? 'CAD' : (isAr ? 'نص' : 'Text')}
-                  {' · '}
-                  {file.bytes < 1024
-                    ? `${file.bytes} B`
-                    : file.bytes < 1024 * 1024
-                      ? `${(file.bytes / 1024).toFixed(1)} KiB`
-                      : `${(file.bytes / (1024 * 1024)).toFixed(1)} MiB`}
-                </span>
-                <button
-                  type="button"
-                  aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
-                  onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}
-                  className="shrink-0 rounded-md p-1.5 hover:bg-[var(--ac-control-hover)]"
-                >
-                  <X size={13} aria-hidden="true" />
-                </button>
-              </li>
-            ))}
+            {attachments.map(file => {
+              const isImage = 'image' in file;
+              const KindIcon = 'cadPath' in file ? Box : isImage ? Paperclip : FileText;
+              return (
+                <li key={file.id} className="ac-attachment-chip">
+                  {isImage ? (
+                    <img
+                      src={`data:${file.image[0]};base64,${file.image[1]}`}
+                      alt=""
+                      className="size-9 shrink-0 rounded-lg object-cover"
+                    />
+                  ) : (
+                    <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-[var(--ac-bg-elevated)] text-[var(--ac-text-muted)]">
+                      <KindIcon size={16} aria-hidden="true" />
+                    </span>
+                  )}
+                  <span className="min-w-0">
+                    <span className="block max-w-48 truncate text-xs font-medium text-[var(--ac-text)]" title={file.name}>{file.name}</span>
+                    <span className="block text-[10px] text-[var(--ac-text-dim)]">
+                      {isImage ? (isAr ? 'صورة' : 'Image') : 'cadPath' in file ? 'CAD' : (isAr ? 'نص' : 'Text')}
+                      {' · '}
+                      {formatBytes(file.bytes)}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={isAr ? `إزالة ${file.name}` : `Remove ${file.name}`}
+                    title={isAr ? 'إزالة' : 'Remove'}
+                    onClick={() => setAttachments(previous => previous.filter(item => item.id !== file.id))}
+                    className="shrink-0 rounded-md p-1.5 text-[var(--ac-text-dim)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         )}
 
@@ -1200,6 +1297,15 @@ ${detail.prompt}` : detail.prompt;
               setText(e.target.value);
             }}
             onPaste={event => {
+              // A pasted screenshot or copied file attaches like a dropped one.
+              // Text wins when both are present (rich-text copies often carry a preview image too).
+              const files = event.clipboardData.getData('text') ? [] : pastedFiles(event.clipboardData.files);
+              if (files.length) {
+                event.preventDefault();
+                if (dropReason) setComposerError(dropReason);
+                else void addAttachments(files);
+                return;
+              }
               const pasted = event.clipboardData.getData('text');
               if (!shouldFoldPaste(pasted)) return;
               // Fold large pastes into a pasted-content attachment at paste
@@ -1229,7 +1335,7 @@ ${detail.prompt}` : detail.prompt;
               ]);
             }}
             onKeyDown={handleKeyDown}
-            dir={textDir}
+            dir={text ? 'auto' : isAr ? 'rtl' : 'ltr'}
             placeholder={
               !hasWorkspace
                 ? isAr
@@ -1248,7 +1354,7 @@ ${detail.prompt}` : detail.prompt;
             style={{
               color: 'var(--ac-text)',
               minHeight: '38px',
-              maxHeight: '200px',
+              maxHeight: 'min(40dvh, 280px)',
               fontFamily: 'var(--ac-font-ui)',
             }}
           />
@@ -1281,6 +1387,11 @@ ${detail.prompt}` : detail.prompt;
           >
             <Paperclip size={16} aria-hidden="true" />
             <span className="hidden sm:inline">{attachmentLabel}</span>
+            {attachments.length > 0 && (
+              <span className="tabular-nums text-[10px] text-[var(--ac-text-dim)]" aria-label={isAr ? `${attachments.length} من ${ATTACHMENT_LIMIT} مرفقات` : `${attachments.length} of ${ATTACHMENT_LIMIT} attachments`}>
+                {attachments.length}/{ATTACHMENT_LIMIT}
+              </span>
+            )}
           </button>
           {readingFiles && (
             <span role="status" className="text-xs text-[var(--ac-text-muted)]">
@@ -1297,19 +1408,26 @@ ${detail.prompt}` : detail.prompt;
                 ? (isAr ? 'Enter يوجّه رسالة إلى الدور الجاري' : 'Enter queues a steering message for the running turn')
                 : (isAr ? 'الوكيل يعمل — اكتب لتوجيهه' : 'Agent is working — type to steer it')
               : activeWorkspacePath
-              ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for newline')
+              ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد · اسحب الملفات هنا' : 'Enter to send · Shift+Enter for newline · drop files to attach')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
 
-          <div className="flex items-center ms-auto">
+          {text.length >= CHAR_COUNT_MIN && (
+            <span className="ms-auto tabular-nums text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
+              {text.length.toLocaleString()} {isAr ? 'حرف' : 'characters'}
+            </span>
+          )}
+
+          <div className={cn('flex items-center', text.length < CHAR_COUNT_MIN && 'ms-auto')}>
             {composerPrimaryAction(isStreaming, hasDraft) === 'stop' ? (
               <button
                 onClick={onStop}
+                title={isAr ? 'إيقاف الوكيل' : 'Stop the agent'}
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all shadow-md active:scale-95 cursor-pointer hover:brightness-110"
                 style={{
                   background: 'var(--ac-danger-solid)',
                   color: 'var(--ac-on-danger)',
-                  boxShadow: '0 4px 14px rgba(225, 29, 72, 0.35)',
+                  boxShadow: '0 4px 14px color-mix(in srgb, var(--ac-danger-solid) 35%, transparent)',
                 }}
               >
                 <Square size={12} fill="currentColor" />
@@ -1338,7 +1456,7 @@ ${detail.prompt}` : detail.prompt;
                   style={{
                     background: 'var(--ac-gold)',
                     color: 'var(--ac-gold-text)',
-                    boxShadow: '0 4px 16px rgba(245, 196, 81, 0.28)',
+                    boxShadow: '0 4px 16px color-mix(in srgb, var(--ac-gold) 28%, transparent)',
                   }}
                 >
                   <Send size={12} />
@@ -1349,13 +1467,15 @@ ${detail.prompt}` : detail.prompt;
               <button
                 onClick={handleSend}
                 disabled={!canSend}
+                title={isAr ? 'إرسال (Enter)' : 'Send (Enter)'}
+                aria-keyshortcuts="Enter"
                 className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-bold transition-all disabled:opacity-45 active:scale-95 cursor-pointer hover:brightness-105"
                 style={
                   canSend
                     ? {
                         background: 'var(--ac-gold)',
                         color: 'var(--ac-gold-text)',
-                        boxShadow: '0 4px 16px rgba(245, 196, 81, 0.28)',
+                        boxShadow: '0 4px 16px color-mix(in srgb, var(--ac-gold) 28%, transparent)',
                       }
                     : {
                         background: 'var(--ac-bg-elevated)',
