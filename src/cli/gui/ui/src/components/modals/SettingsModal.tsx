@@ -39,6 +39,7 @@ import {
   type ScheduleResult,
 } from '../../services/bridge';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { ProviderIcon } from './ProviderIcon';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useRequestEpoch } from '../../utils/useRequestEpoch';
 import { buildModelChoices } from '../../utils/modelChoices';
@@ -67,6 +68,8 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
   const section = initialSection ?? settingsSection;
   const [navQuery, setNavQuery] = useState('');
+  const [providerQuery, setProviderQuery] = useState('');
+  const [providerConnectedOnly, setProviderConnectedOnly] = useState(false);
   const [diagView, setDiagView] = useState<'usage' | 'health'>('usage');
   const sectionContent = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -252,6 +255,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   }, [section, loadDiagnosticsAndUsage, loadMemoryAndSchedule, loadConfig, loadAccounts, loadProviders]);
 
   const selectedProvider = providers.find(p => p.id === selectedProviderId) || providers[0];
+  const providerNeedle = providerQuery.trim().toLowerCase();
+  const filteredProviders = providers.filter(p =>
+    (!providerConnectedOnly || p.configured)
+    && (!providerNeedle || p.name.toLowerCase().includes(providerNeedle) || p.id.toLowerCase().includes(providerNeedle)));
 
   const providerId = selectedProvider?.id;
   const defaultAuthMethod = selectedProvider?.api_key ? 'api_key'
@@ -664,7 +671,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                         const signingOut = loggingOutKey === (acc.switchable ? `${acc.provider}:${acc.label}` : acc.provider);
                         return (
                           <li key={`${acc.provider}-${acc.label}-${idx}`} className="ac-acct-row" data-active={acc.active || undefined}>
-                            <span className="ac-avatar" aria-hidden="true">{String(primaryIdentity).replace(/^@/, '').charAt(0).toUpperCase()}</span>
+                            <ProviderIcon id={acc.provider} name={primaryIdentity} active={acc.active} />
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-[13px] font-medium text-[var(--ac-text)]"><bdi>{primaryIdentity}</bdi></div>
                               <div className="truncate text-xs text-[var(--ac-text-dim)]">{subMeta}</div>
@@ -707,9 +714,46 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
 
                 {/* Providers */}
                 <section aria-labelledby="ac-providers-title" className="space-y-2">
-                  <h4 id="ac-providers-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
-                    {isAr ? 'المزودات' : 'Providers'}
-                  </h4>
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 id="ac-providers-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
+                      {isAr ? 'المزودات' : 'Providers'}
+                      {providers.length > 0 && (
+                        <span className="ms-1.5 text-[var(--ac-text-dim)]">
+                          {filteredProviders.length === providers.length ? providers.length : `${filteredProviders.length}/${providers.length}`}
+                        </span>
+                      )}
+                    </h4>
+                    <button type="button" className="ac-chip" aria-pressed={providerConnectedOnly} onClick={() => setProviderConnectedOnly(v => !v)}>
+                      {isAr ? 'المفعّلة فقط' : 'Connected only'}
+                    </button>
+                  </div>
+                  <div className="ac-msearch relative">
+                    <Search size={15} aria-hidden="true" className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-[var(--ac-text-dim)]" />
+                    <input
+                      type="search"
+                      value={providerQuery}
+                      onChange={e => setProviderQuery(e.target.value)}
+                      onKeyDownCapture={e => {
+                        if (e.key === 'Escape' && providerQuery) { e.preventDefault(); e.stopPropagation(); setProviderQuery(''); }
+                      }}
+                      placeholder={isAr ? 'ابحث في المزودات' : 'Filter providers'}
+                      aria-label={isAr ? 'ابحث في المزودات' : 'Filter providers'}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="w-full bg-transparent py-2 ps-9 pe-8 text-[13px] outline-none placeholder:text-[var(--ac-text-dim)]"
+                      style={{ color: 'var(--ac-text)' }}
+                    />
+                    {providerQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setProviderQuery('')}
+                        aria-label={isAr ? 'مسح البحث' : 'Clear filter'}
+                        className="absolute end-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-[var(--ac-text-dim)] hover:text-[var(--ac-text)]"
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
                   {providersStatus === 'loading' && providers.length === 0 && (
                     <p role="status" className="ac-notice">{isAr ? 'جاري تحميل المزودات…' : 'Loading providers…'}</p>
                   )}
@@ -720,7 +764,10 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </div>
                   )}
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 max-h-72 overflow-y-auto pe-1">
-                    {providers.map(p => {
+                    {filteredProviders.length === 0 && providers.length > 0 && (
+                      <p role="status" className="ac-notice sm:col-span-2">{isAr ? 'لا يوجد مزود مطابق' : 'No matching providers'}</p>
+                    )}
+                    {filteredProviders.map(p => {
                       const isSelected = selectedProvider?.id === p.id;
                       return (
                         <button
@@ -730,7 +777,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                           aria-pressed={isSelected}
                           className="ac-prov-row text-start cursor-pointer"
                         >
-                          <span className="ac-dot" data-on={p.configured || undefined} aria-hidden="true" />
+                          <ProviderIcon id={p.id} name={p.name} />
                           <span className="min-w-0 flex-1">
                             <span className="block truncate text-[13px] font-medium text-[var(--ac-text)]">{p.name}</span>
                             <span className="block truncate text-xs text-[var(--ac-text-dim)]" title={p.account || p.detail}>
@@ -739,6 +786,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                                 : (isAr ? 'غير مفعّل' : 'Not set up')}
                             </span>
                           </span>
+                          <span className="ac-dot" data-on={p.configured || undefined} title={p.configured ? (isAr ? 'مفعّل' : 'Configured') : (isAr ? 'غير مفعّل' : 'Not set up')} aria-hidden="true" />
                         </button>
                       );
                     })}
@@ -748,7 +796,7 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 {selectedProvider && (
                   <section aria-label={selectedProvider.name} className="ac-panel space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h4 className="text-sm font-semibold text-[var(--ac-text)]">{selectedProvider.name}</h4>
+                      <h4 className="flex items-center gap-2.5 text-sm font-semibold text-[var(--ac-text)]"><ProviderIcon id={selectedProvider.id} name={selectedProvider.name} />{selectedProvider.name}</h4>
                       <div role="group" aria-label={isAr ? 'طريقة المصادقة' : 'Authentication method'} className="ac-segmented">
                         {selectedProvider.api_key && (
                           <button type="button" aria-pressed={authMethod === 'api_key'} onClick={() => setAuthMethod('api_key')}>API key</button>
