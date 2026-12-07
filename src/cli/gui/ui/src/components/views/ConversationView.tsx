@@ -35,6 +35,7 @@ import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge'
 import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
 import { BrandMark } from '../layout/BrandMark';
 import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
+import { textDirection } from '../../utils/textDirection';
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
@@ -1182,6 +1183,9 @@ const MessageBubble = React.memo(function MessageBubble({
   return (
     <div
       id={`msg-${message.id}`}
+      // An Arabic reply lays out right-to-left as a whole (avatar, name, tools), an English one left-to-right,
+      // whatever the interface language is.
+      dir={isUser ? undefined : (textDirection(cleanContent) ?? undefined)}
       onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
       className={cn(
         'ac-message-slot group/msg flex gap-3 rounded-xl px-1 py-2 select-text',
@@ -1318,10 +1322,7 @@ const MessageBubble = React.memo(function MessageBubble({
 
         {/* Structured Tool calls */}
         {message.toolCalls && message.toolCalls.length > 0 && (
-          <ToolCallsCard
-            toolCalls={message.toolCalls}
-            defaultExpanded={Boolean(message.isStreaming) || message.toolCalls.some(tc => tc.status === 'running' || tc.status === 'error')}
-          />
+          <ToolCallsCard toolCalls={message.toolCalls} />
         )}
         {message.completed && <span className="sr-only" role="status">{isAr ? 'اكتمل الرد' : 'Response complete'}</span>}
 

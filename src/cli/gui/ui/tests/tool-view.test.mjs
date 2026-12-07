@@ -57,3 +57,14 @@ test('file label and action', () => {
   assert.equal(m.codeAction('MultiEdit'), 'edit');
   assert.equal(m.codeAction('apply_patch'), 'patch');
 });
+
+test('collapsed summaries say what each call did', () => {
+  assert.deepEqual(m.toolSummary('edit', { file_path: 'src/a.rs', old_string: 'a', new_string: 'b\nc' }, ''), { text: 'a.rs', meta: '+2 −1' });
+  assert.deepEqual(m.toolSummary('write', { file_path: 'x/index.php', content: 'a\nb\nc' }, ''), { text: 'index.php', meta: '3 lines' });
+  assert.equal(m.toolSummary('bash', { command: 'git   status\n--short' }, '').text, 'git status --short');
+  assert.equal(m.toolSummary('todo', { todos: [{ content: 'a', status: 'completed' }, { content: 'b', status: 'pending' }] }, '').text, '1/2');
+  assert.equal(m.toolSummary('ls', { path: 'C:\\x' }, 'Found Matches: 2\n0 files, 0 directories').meta, '0 files, 0 directories');
+  assert.equal(m.toolSummary('whatever', { url: 'https://a.b' }, '').text, 'https://a.b');
+  assert.equal(m.toolSummary('whatever', {}, '').text, '');
+  assert.ok(m.toolSummary('bash', { command: 'x'.repeat(300) }, '').text.length <= 90);
+});

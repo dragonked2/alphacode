@@ -122,3 +122,54 @@ export function codeAction(toolName: string): CodeAction {
   if (n === 'edit' || n === 'multiedit') return 'edit';
   return 'patch';
 }
+
+export interface ToolSummary {
+  /** The one thing that says what the call did: a file, a command, a pattern, a URL. */
+  text: string;
+  /** A short outcome, such as +3 −1 or 7 lines. */
+  meta?: string;
+}
+
+const SUMMARY_LIMIT = 90;
+
+function clip(value: string): string {
+  const oneLine = value.replace(/\s+/g, ' ').trim();
+  return oneLine.length > SUMMARY_LIMIT ? `${oneLine.slice(0, SUMMARY_LIMIT - 1)}…` : oneLine;
+}
+
+function firstString(args: Record<string, unknown> | undefined, keys: string[]): string {
+  for (const key of keys) {
+    const v = args?.[key];
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return '';
+}
+
+/** A single readable line for a collapsed tool call, so tools never need a card to be understood. */
+export function toolSummary(name: string, args: Record<string, unknown> | undefined, result: string | undefined): ToolSummary {
+  const n = name.toLowerCase();
+  const action = codeAction(n);
+  if (['read', 'write', 'edit', 'multiedit', 'patch', 'apply_patch'].includes(n)) {
+    const file = fileLabel(args);
+    if (action === 'edit') {
+      const v = editView(args);
+      return { text: file.name, meta: v ? `+${v.added} −${v.removed}` : undefined };
+    }
+    const body = action === 'write' ? String(args?.content ?? '') : String(result ?? '');
+    const count = body === '' ? 0 : body.replace(/\r\n/g, '\n').split('\n').length;
+    return { text: file.name, meta: count > 0 ? `${count} ${count === 1 ? 'line' : 'lines'}` : undefined };
+  }
+  if (['bash', 'terminal', 'sh', 'cmd', 'exec'].includes(n)) {
+    return { text: clip(firstString(args, ['command', 'cmd', 'script'])) };
+  }
+  if (['todo', 'plan'].includes(n)) {
+    const items = todoItems(args, result);
+    const { done, total } = todoProgress(items);
+    return { text: total > 0 ? `${done}/${total}` : '' };
+  }
+  if (n === 'ls') {
+    const tail = (result ?? '').split(/\r?\n/).map(l => l.trim()).filter(Boolean).pop() ?? '';
+    return { text: clip(firstString(args, ['path', 'dir', 'directory'])), meta: /\d+\s+files?/i.test(tail) && tail.length < 48 ? tail : undefined };
+  }
+  return { text: clip(firstString(args, ['pattern', 'query', 'url', 'path', 'file_path', 'command', 'target', 'domain', 'prompt', 'input'])) };
+}

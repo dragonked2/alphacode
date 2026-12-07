@@ -49,7 +49,7 @@
 
   /* -- Typography -- */
   --ac-font-ui:         'Inter Variable', 'Noto Sans Arabic Variable', 'Segoe UI Variable Text', system-ui, 'Segoe UI', Tahoma, sans-serif;
-  --ac-font-code:       'Cascadia Code', Consolas, 'Courier New', monospace;
+  --ac-font-code:       'Cascadia Code', Consolas, 'Noto Sans Arabic Variable', 'Courier New', monospace;
 
   --ac-radius:          12px;
   --ac-motion-fast:     140ms;

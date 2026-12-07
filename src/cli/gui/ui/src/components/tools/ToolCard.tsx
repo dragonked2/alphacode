@@ -35,7 +35,7 @@ import { getToolById } from '../../data/toolsRegistry';
 import { ToolIcon } from './ToolIcon';
 import { useTranslation } from '../../i18n/useTranslation';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
-import { todoItems, todoProgress, editView, fileLabel, codeAction, type TodoItem } from '../../utils/toolView';
+import { todoItems, todoProgress, editView, fileLabel, codeAction, toolSummary, type TodoItem } from '../../utils/toolView';
 
 export interface ToolCardProps {
   toolCall: ToolCall;
@@ -46,7 +46,7 @@ export interface ToolCardProps {
 
 export function ToolCard({
   toolCall,
-  defaultExpanded = true,
+  defaultExpanded = false,
   onExecuteAgain,
   className,
 }: ToolCardProps) {
@@ -58,6 +58,7 @@ export function ToolCard({
   const bodyId = useId();
 
   const toolMeta = useMemo(() => getToolById(toolCall.name), [toolCall.name]);
+  const summary = useMemo(() => toolSummary(toolCall.name, toolCall.args, toolCall.result), [toolCall.name, toolCall.args, toolCall.result]);
 
   const copyResult = useCallback(async () => {
     const textToCopy = toolCall.result || JSON.stringify(toolCall.args, null, 2);
@@ -80,77 +81,56 @@ export function ToolCard({
 
   return (
     <div
-      className={cn(
-        'w-full rounded-xl overflow-hidden border text-xs',
-        className
-      )}
+      className={cn('group/tool w-full overflow-hidden rounded-lg border text-xs', className)}
       style={{
-        background: 'var(--ac-bg-code)',
-        borderColor: 'var(--ac-border)',
+        background: isExpanded ? 'var(--ac-bg-code)' : 'transparent',
+        borderColor: isExpanded ? 'var(--ac-border)' : 'transparent',
       }}
       dir={dir}
     >
-      {/* Tool Card Header Bar */}
+      {/* One line per call: what ran, on what, and how it went. The detail opens on demand. */}
       <div
-        className="flex items-center justify-between px-3.5 py-2.5 select-none cursor-pointer border-b"
-        style={{
-          borderColor: isExpanded ? 'var(--ac-border)' : 'transparent',
-        }}
+        className="flex items-center gap-2 px-2 py-1.5 select-none cursor-pointer hover:bg-[var(--ac-control)]"
         onClick={() => setIsExpanded(prev => !prev)}
       >
-        <div className="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            className="p-1 rounded hover:bg-[var(--ac-control-hover)] text-[var(--ac-text-muted)]"
-            aria-expanded={isExpanded}
-            aria-controls={isExpanded ? bodyId : undefined}
-            aria-label={isExpanded ? (isAr ? 'طي مخرجات الأداة' : 'Collapse tool output') : (isAr ? 'توسيع مخرجات الأداة' : 'Expand tool output')}
-          >
-            {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-          </button>
-
-          {/* Tool Icon */}
-          <div
-            className="w-6 h-6 rounded-md flex items-center justify-center shrink-0"
-            style={{ background: 'var(--ac-control)' }}
-          >
-            <ToolIcon
-              name={toolMeta?.iconName || 'Wrench'}
-              className="w-3.5 h-3.5"
-              style={{ color: 'var(--ac-gold)' }}
-            />
-          </div>
-
-          {/* Tool Identity */}
-          <div className="flex items-center gap-2 truncate">
-            <span className="font-mono font-bold text-xs" style={{ color: 'var(--ac-text)' }}>
-              {toolCall.name}
-            </span>
-            {toolMeta && (
-              <span className="hidden sm:inline-block text-[11px] truncate" style={{ color: 'var(--ac-text-dim)' }}>
-                ({isAr ? toolMeta.descriptionAr : toolMeta.descriptionEn})
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Right side: status pill and copy action */}
-        <div className="flex items-center gap-2 shrink-0">
-          <StatusBadge status={toolCall.status} isAr={isAr} />
-
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              copyResult();
-            }}
-            className="p-1 rounded-md hover:bg-[var(--ac-control-hover)] transition-colors"
-            style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-dim)' }}
-            title={copied ? 'Copied!' : 'Copy tool output'}
-            aria-label={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
-          >
-            {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-          </button>
-        </div>
+        <button
+          type="button"
+          className="shrink-0 rounded text-[var(--ac-text-dim)]"
+          aria-expanded={isExpanded}
+          aria-controls={isExpanded ? bodyId : undefined}
+          aria-label={isExpanded ? (isAr ? 'طي مخرجات الأداة' : 'Collapse tool output') : (isAr ? 'توسيع مخرجات الأداة' : 'Expand tool output')}
+        >
+          {isExpanded ? <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronRight className="w-3.5 h-3.5 rtl:rotate-180" aria-hidden="true" />}
+        </button>
+        <StatusBadge status={toolCall.status} isAr={isAr} />
+        <ToolIcon name={toolMeta?.iconName || 'Wrench'} className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
+        <span className="shrink-0 font-mono text-xs font-semibold" style={{ color: 'var(--ac-text)' }} dir="ltr">
+          {toolCall.name}
+        </span>
+        {summary.text && (
+          <span className="min-w-0 flex-1 truncate font-mono text-xs" style={{ color: 'var(--ac-text-muted)' }} dir="ltr" title={summary.text}>
+            {summary.text}
+          </span>
+        )}
+        {!summary.text && <span className="flex-1" />}
+        {summary.meta && (
+          <span className="shrink-0 text-[11px] tabular-nums" style={{ color: 'var(--ac-text-dim)' }} dir="ltr">
+            {summary.meta}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={e => {
+            e.stopPropagation();
+            copyResult();
+          }}
+          className="shrink-0 rounded p-1 opacity-0 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/tool:opacity-100"
+          style={{ color: copied ? 'var(--ac-success)' : 'var(--ac-text-dim)' }}
+          title={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
+          aria-label={copied ? (isAr ? 'تم النسخ' : 'Copied') : (isAr ? 'نسخ مخرجات الأداة' : 'Copy tool output')}
+        >
+          {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+        </button>
       </div>
 
       {/* Expanded Body with Specialized Renderer */}
@@ -160,7 +140,7 @@ export function ToolCard({
         </p>
       )}
       {isExpanded && (
-        <div id={bodyId} className="p-3">
+        <div id={bodyId} className="border-t px-3 pb-3 pt-2.5" style={{ borderColor: 'var(--ac-border)' }}>
           {isBash && <BashRenderer toolCall={toolCall} isAr={isAr} onCopy={copyResult} copied={copied} />}
           {isCode && <CodeRenderer toolCall={toolCall} onCopy={copyResult} copied={copied} />}
           {isGrepOrList && <GrepListRenderer toolCall={toolCall} isAr={isAr} />}
@@ -826,84 +806,91 @@ function StatusBadge({
 }) {
   if (status === 'done') {
     return (
-      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-success)]" title={isAr ? 'مكتمل' : 'Done'}>
+      <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-success)' }} title={isAr ? 'مكتمل' : 'Done'}>
         <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
         <span className="sr-only">{isAr ? 'مكتمل' : 'Done'}</span>
       </span>
     );
   }
-
   if (status === 'running') {
     return (
-      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-warning)]">
-        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-        <span className="hidden sm:inline">{isAr ? 'قيد التشغيل...' : 'Running'}</span>
+      <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-gold)' }} title={isAr ? 'قيد التشغيل' : 'Running'}>
+        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+        <span className="sr-only">{isAr ? 'قيد التشغيل' : 'Running'}</span>
       </span>
     );
   }
-
   if (status === 'error') {
     return (
-      <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--ac-danger)]">
-        <AlertCircle className="w-3.5 h-3.5" />
-        <span className="hidden sm:inline">{isAr ? 'خطأ' : 'Error'}</span>
+      <span className="flex shrink-0 items-center gap-1 font-semibold" style={{ color: 'var(--ac-danger)' }}>
+        <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+        <span className="text-[11px]">{isAr ? 'فشل' : 'Failed'}</span>
       </span>
     );
   }
-
   return (
-    <span className="flex items-center gap-1 text-[11px] text-[var(--ac-text-muted)]">
-      <Clock className="w-3.5 h-3.5" />
-      <span className="hidden sm:inline">{isAr ? 'معلق' : 'Pending'}</span>
+    <span className="flex shrink-0 items-center" style={{ color: 'var(--ac-text-dim)' }} title={isAr ? 'معلق' : 'Pending'}>
+      <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+      <span className="sr-only">{isAr ? 'معلق' : 'Pending'}</span>
     </span>
   );
 }
 
-// ----------------------------------------------------
-// ToolCallsCard: Container for multiple tool calls
-// ----------------------------------------------------
 export function ToolCallsCard({
   toolCalls,
-  defaultExpanded = false,
 }: {
   toolCalls: ToolCall[];
+  /** Kept for callers; tool calls always start closed so they never push the conversation around. */
   defaultExpanded?: boolean;
 }) {
-  const { t } = useTranslation();
-  const [expanded, setExpanded] = useState(defaultExpanded);
+  const { lang } = useTranslation();
+  const isAr = lang === 'ar';
+  const [expanded, setExpanded] = useState(false);
   const listId = useId();
-
-  React.useEffect(() => {
-    if (defaultExpanded) {
-      setExpanded(true);
-    }
-  }, [defaultExpanded]);
 
   if (!toolCalls || toolCalls.length === 0) return null;
 
+  const running = toolCalls.filter(tc => tc.status === 'running' || tc.status === 'pending');
+  const failed = toolCalls.filter(tc => tc.status === 'error').length;
+  const current = running[running.length - 1];
+  const currentSummary = current ? toolSummary(current.name, current.args, current.result).text : '';
+  const label = current
+    ? (isAr ? 'يعمل' : 'Working')
+    : toolCalls.length === 1
+      ? (isAr ? 'استخدم أداة' : 'Used 1 tool')
+      : (isAr ? `استخدم ${toolCalls.length} أدوات` : `Used ${toolCalls.length} tools`);
+
   return (
-    <div className="w-full space-y-2 mt-2">
+    <div className="w-full min-w-0 mt-1">
       <button
         type="button"
         aria-expanded={expanded}
         aria-controls={expanded ? listId : undefined}
         onClick={() => setExpanded(v => !v)}
-        className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all hover:bg-[var(--ac-control)]"
-        style={{
-          background: 'var(--ac-bg-elevated)',
-          border: '1px solid var(--ac-border)',
-          color: 'var(--ac-gold)',
-        }}
+        className="flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-xs hover:bg-[var(--ac-control)]"
+        style={{ color: 'var(--ac-text-muted)' }}
       >
-        {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-        <ToolIcon name="Wrench" className="w-3.5 h-3.5" />
-        <span>
-          {t('toolCalls')} ({toolCalls.length})
-        </span>
+        {expanded ? <ChevronDown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0 rtl:rotate-180" aria-hidden="true" />}
+        {current ? (
+          <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" style={{ color: 'var(--ac-gold)' }} aria-hidden="true" />
+        ) : (
+          <ToolIcon name="Wrench" className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
+        )}
+        <span className="shrink-0 font-medium">{label}</span>
+        {current && (
+          <span className="min-w-0 truncate font-mono" style={{ color: 'var(--ac-text-dim)' }} dir="ltr">
+            {current.name}{currentSummary ? ` · ${currentSummary}` : ''}
+          </span>
+        )}
+        {failed > 0 && (
+          <span className="shrink-0 font-semibold" style={{ color: 'var(--ac-danger)' }}>
+            · {failed} {isAr ? 'فشل' : 'failed'}
+          </span>
+        )}
       </button>
 
       {expanded && (
-        <div id={listId} className="space-y-2.5 pt-1">
+        <div id={listId} className="mt-1 ms-2 space-y-0.5 border-s ps-1.5" style={{ borderColor: 'var(--ac-border)' }}>
           {toolCalls.map(tc => (
             <ToolCard key={tc.id} toolCall={tc} />
           ))}
@@ -912,4 +899,3 @@ export function ToolCallsCard({
     </div>
   );
 }
-
