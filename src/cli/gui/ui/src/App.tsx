@@ -2,6 +2,7 @@ import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react'
 import { PanelBoundary } from './components/layout/PanelBoundary';
 import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
+import { loadHiddenWorkspaces, saveHiddenWorkspaces } from './utils/hiddenWorkspaces';
 import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
 import { WorkflowPanel } from './components/workflow/WorkflowPanel';
@@ -256,6 +257,15 @@ export default function App() {
   const [workingDir, setWorkingDir] = useState<string>('');
   const [savedWorkspaces, setSavedWorkspaces] = useState<string[]>([]);
   const [pinnedWorkspaces, setPinnedWorkspaces] = useState<string[]>([]);
+  // Folders the user removed from the sidebar. Their chats still exist; the folder just stops being listed
+  // until it is opened or used again.
+  const [hiddenWorkspaces, setHiddenWorkspaces] = useState<string[]>(loadHiddenWorkspaces);
+  const unhideWorkspace = useCallback((path: string) => {
+    const key = normalizeWsKey(path);
+    if (!key) return;
+    setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev.filter(w => normalizeWsKey(w) !== key) : prev));
+  }, []);
+  useEffect(() => { saveHiddenWorkspaces(hiddenWorkspaces); }, [hiddenWorkspaces]);
   const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Record<string, boolean>>({});
   const [pinnedChats, setPinnedChats] = useState<string[]>([]);
   const pinnedChatsRef = useRef<string[]>(pinnedChats);
@@ -866,6 +876,7 @@ export default function App() {
     setWorkspaceError('');
     try {
       await bridge.selectWorkspace(trimmed);
+      unhideWorkspace(trimmed);
       return true;
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
@@ -873,7 +884,7 @@ export default function App() {
     } finally {
       workspaceSwitchPending.current = false;
     }
-  }, [allowWorkspaceChange, workingDir]);
+  }, [allowWorkspaceChange, unhideWorkspace, workingDir]);
 
   const handleNewChat = useCallback(
     async (targetWorkspaceDir?: string) => {
@@ -1003,6 +1014,7 @@ export default function App() {
     setWorkspaceError('');
     try {
       await bridge.removeWorkspace(wsPath);
+      setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev : [...prev, wsPath]));
       setSavedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
       setPinnedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
       setCollapsedWorkspaces(prev => Object.fromEntries(
@@ -1316,6 +1328,7 @@ export default function App() {
               workingDir={workingDir}
               loading={connectionStatus === 'connecting'}
               savedWorkspaces={savedWorkspaces}
+              hiddenWorkspaces={hiddenWorkspaces}
               pinnedWorkspaces={pinnedWorkspaces}
               collapsedWorkspaces={collapsedWorkspaces}
               onToggleCollapseWorkspace={handleToggleCollapseWorkspace}
