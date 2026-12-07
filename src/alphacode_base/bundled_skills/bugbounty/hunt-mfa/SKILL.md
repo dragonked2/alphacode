@@ -139,3 +139,24 @@ failures are reported as one root cause with three symptoms.
 [ ] Step-up claims state the session's MFA age and the app's observed
     step-up window
 ```
+
+## ATTEMPT GUARANTEE — THE CLIENT-SUPPLIED VERIFICATION FLAG
+
+One probe real hunts omit: after the primary login, the MFA step is
+often "confirmed" by something the client sends. Before recording
+the MFA gate as tested, send the post-login request with the
+verification asserted by YOU, in each carrier the flow uses:
+
+```
+[ ] Body flags: {"mfa_verified": true}, {"otp_verified": true},
+    {"verified": true}, {"step": "complete"}, {"mfa": "passed"} —
+    fields copied from the real success response's shape where seen
+[ ] The success RESPONSE transplanted: replay the post-MFA request
+    with the pre-MFA session (response tampering's server-side twin —
+    if the session works, the gate was the response, not the server)
+[ ] A client-set cookie/header claiming the trusted state, where the
+    flow sets one on success (copy its name from a real success)
+```
+Any one succeeding is the finding (proof: the protected action or
+page reached with the pre-MFA session). All failing is what
+"tested" means for this probe — record each carrier attempted.

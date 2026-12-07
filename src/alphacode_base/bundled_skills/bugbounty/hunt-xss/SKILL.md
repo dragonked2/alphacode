@@ -307,3 +307,23 @@ not just the injection.
 - [ ] Cookie flags checked; impact claimed = impact actually demonstrated
 - [ ] Self-XSS excluded explicitly (another account/role renders it)
 - [ ] Affected consumers listed (web, admin, mobile WebView, email, PDF)
+
+## ATTEMPT GUARANTEE — STORED XSS IS A TWO-STEP TEST
+
+The classic miss: the payload is reflected somewhere, the hunt moves
+on, and the stored sink is never exercised — or the payload is never
+submitted through the real create flow at all. A stored-XSS surface
+is recordable as tested only when BOTH steps are in the evidence:
+
+```
+[ ] SUBMIT: the payload is stored through the real user flow (post
+    the comment, save the profile, upload the file, set the name) —
+    with the account and object that will render it identified
+[ ] READ: the sink is then rendered or read in its consuming context
+    (the public page, the admin/moderation view, the email, the PDF)
+    and the execution — or the exact sanitised output — is captured
+```
+Reflection in the submission response is step zero, not the test.
+If the sink cannot be reached (no rendering role available), the
+surface is recorded as UNTESTED-sink, with the stored payload and
+the missing consumer named — never as "no XSS".

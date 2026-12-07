@@ -173,3 +173,24 @@ Beyond the single-use race in §5, test the *counter* race: if the attempt count
 - Include the attempt-budget arithmetic: code space, attempts per code, codes issuable, lifetime → realistic time-to-break.
 - For cross-flow reuse, name both flows and which issuance rules (destination control, rate limit) the weak flow lends the strong one.
 - Attach the bounded-proof log: attempt count, timestamps, final correct-code acceptance.
+
+## ATTEMPT GUARANTEE — THE NULL / REPEAT PROBE SET
+
+Rate-limit arithmetic is the deep test, but two cheap probes are the
+ones real hunts skip. An OTP verification endpoint is recordable as
+tested only after each of these has actually been sent and its
+result recorded:
+
+```
+[ ] EMPTY:   {"otp": ""} and the field omitted entirely
+[ ] NULL:    {"otp": null} (JSON) — the Option::None-as-no-OTP bug
+[ ] ZERO:    "000000" (and the code length's all-zero form)
+[ ] REPEAT:  the SAME valid code submitted a second time after a
+             successful verification — single-use must be enforced
+             server-side, not assumed
+[ ] CROSS:   a code issued in one session/flow presented in another
+             (also §7; the guarantee is that it was attempted, once,
+             and the outcome recorded)
+```
+Each is one request. "Not attempted" is recorded as UNTESTED for
+that probe, never folded into a general "OTP looks solid".

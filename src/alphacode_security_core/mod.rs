@@ -5,6 +5,8 @@ pub mod bench;
 pub mod build_readiness;
 pub mod bypass;
 pub mod chain;
+pub mod class_proof;
+
 pub mod concurrency_audit;
 pub mod context;
 pub mod control_ledger;

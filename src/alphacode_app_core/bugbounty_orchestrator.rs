@@ -1783,7 +1783,22 @@ impl BugBountyOrchestrator {
             },
         );
 
+        // Plan-time tool-availability binding: tasks whose tool and
+        // entire fallback chain are missing leave the plan now and are
+        // recorded as skips, instead of failing one by one at runtime.
+        // Dependents are released by the same skipped-set mechanism the
+        // profile skips use.
+        let availability_skips = tool_availability_skips(&tasks, doctor_is_present);
+        for step in &availability_skips {
+            tasks.remove(&step.task_id);
+        }
         drop(tasks);
+        if !availability_skips.is_empty() {
+            self.skipped_plan_steps
+                .write()
+                .await
+                .extend(availability_skips);
+        }
         // The seed: the target's own root URL is in the URL accumulator
         // from the start, so surface hydration has a starting point even
         // before — or entirely without — subdomain discovery. The
@@ -1832,7 +1847,31 @@ impl BugBountyOrchestrator {
             }
             removed = doomed;
         }
-        *self.skipped_plan_steps.write().await = skips;
+        // The restored plan gets the same tool-availability binding as
+        // a fresh plan: a tool uninstalled since the state was written
+        // must not resurrect doomed tasks on resume.
+        let mut all_skips = skips;
+        {
+            let mut tasks = self.tasks.write().await;
+            let availability_skips = tool_availability_skips(&tasks, doctor_is_present);
+            if !availability_skips.is_empty() {
+                let doomed: Vec<String> = availability_skips
+                    .iter()
+                    .map(|step| step.task_id.clone())
+                    .collect();
+                for id in &doomed {
+                    tasks.remove(id);
+                }
+                let surviving: HashSet<String> = tasks.keys().cloned().collect();
+                for task in tasks.values_mut() {
+                    task.dependencies
+                        .retain(|dep| surviving.contains(dep.as_str()));
+                }
+                removed.extend(doomed);
+                all_skips.extend(availability_skips);
+            }
+        }
+        *self.skipped_plan_steps.write().await = all_skips;
         self.record_url(self.target_profile.root_url.clone()).await;
         removed.sort();
         removed
@@ -3258,6 +3297,97 @@ fn resolve_tool_with_availability(tool: &str, mut is_present: impl FnMut(&str) -
     tool.to_string()
 }
 
+/// Whether a task tool runs inside the process — a bridge or internal
+/// tool — and therefore never depends on an installed binary. These
+/// are never availability-bound: planning them cannot fail with
+/// "tool not found".
+fn is_internal_task_tool(tool: &str) -> bool {
+    matches!(tool, "noop" | "httpflow")
+}
+
+/// The fallback chain for `tool` in probe order, starting with `tool`
+/// itself — the same walk `resolve_tool_with_availability` performs.
+fn tool_fallback_chain(tool: &str) -> Vec<String> {
+    let mut chain = vec![tool.to_string()];
+    let mut visited: HashSet<&str> = [tool].into_iter().collect();
+    let mut current = tool;
+    while let Some(alternative) = fallback_alternative(current) {
+        if !visited.insert(alternative) {
+            break;
+        }
+        chain.push(alternative.to_string());
+        current = alternative;
+    }
+    chain
+}
+
+/// Plan-time tool-availability binding: the skip step for one task
+/// whose tool — and every fallback in its chain — is missing, or
+/// `None` when the task can run.
+///
+/// This is the binding the CLI preflight previously lacked: preflight
+/// *warned* about missing tools, but the plan still contained their
+/// tasks, which then failed one at a time at runtime as typed
+/// `tool_not_found` errors. Binding at plan time moves those tasks
+/// into the skipped set (releasing their dependents, exactly like a
+/// profile skip), names the install command, and points at the
+/// built-in fallback so the surface is covered by an agent hunt
+/// instead of silently dropped.
+fn unavailable_tool_skip(
+    task: &BountyTask,
+    mut is_present: impl FnMut(&str) -> bool,
+) -> Option<SkippedPlanStep> {
+    if task.completed || is_internal_task_tool(&task.tool) {
+        return None;
+    }
+    let chain = tool_fallback_chain(&task.tool);
+    if chain.iter().any(|name| is_present(name)) {
+        return None;
+    }
+    let install = crate::alphacode_app_core::bugbounty_doctor::TOOL_SPECS
+        .iter()
+        .find(|spec| spec.binary == task.tool)
+        .map(|spec| spec.install)
+        .unwrap_or("see `alphacode bug-bounty doctor` for install guidance");
+    Some(SkippedPlanStep {
+        task_id: task.id.clone(),
+        tool: task.tool.clone(),
+        reason: format!(
+            "tool '{}' is not installed and no fallback in its chain ({}) is \
+             available — skipped at plan time instead of failing as \
+             'tool not found' mid-run. Install: {install}. Until then, \
+             cover this surface with the built-in tools (httpflow / http) \
+             in an agent hunt.",
+            task.tool,
+            chain.join(" → ")
+        ),
+    })
+}
+
+/// The availability skips for a whole plan, in task-id order so the
+/// recorded skip list is deterministic.
+fn tool_availability_skips(
+    tasks: &HashMap<String, BountyTask>,
+    is_present: impl FnMut(&str) -> bool,
+) -> Vec<SkippedPlanStep> {
+    let mut is_present = is_present;
+    let mut ids: Vec<&String> = tasks.keys().collect();
+    ids.sort();
+    ids.iter()
+        .filter_map(|id| unavailable_tool_skip(&tasks[*id], &mut is_present))
+        .collect()
+}
+
+/// Probe closure over the doctor's `which`, shared by the plan-time
+/// binding call sites.
+fn doctor_is_present(name: &str) -> bool {
+    use crate::alphacode_app_core::bugbounty_doctor::ToolStatus;
+    matches!(
+        crate::alphacode_app_core::bugbounty_doctor::which(name),
+        ToolStatus::Present { .. }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3282,6 +3412,57 @@ mod tests {
     fn fallback_prefers_the_requested_tool_when_present() {
         let resolved = resolve_tool_with_availability("nuclei", |_| true);
         assert_eq!(resolved, "nuclei");
+    }
+
+    fn binding_task(id: &str, tool: &str) -> BountyTask {
+        BountyTask {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            tool: tool.to_string(),
+            params: serde_json::json!({}),
+            phase: BountyPhase::Reconnaissance,
+            completed: false,
+            result: None,
+            dependencies: Vec::new(),
+            priority: 1,
+            estimated_duration: 10,
+            retry_count: 0,
+            max_retries: 0,
+        }
+    }
+
+    #[test]
+    fn availability_binding_skips_only_fully_missing_chains() {
+        // katana missing but its fallback gau present: the task stays.
+        let task = binding_task("crawl_katana", "katana");
+        assert!(unavailable_tool_skip(&task, |name| name == "gau").is_none());
+        // The whole chain missing: the task is bound out of the plan,
+        // with the chain and an install path named in the reason.
+        let skip = unavailable_tool_skip(&task, |_| false)
+            .expect("a fully missing chain must produce a skip");
+        assert_eq!(skip.task_id, "crawl_katana");
+        assert!(skip.reason.contains("katana → gau → waybackurls"));
+        assert!(skip.reason.contains("Install:"));
+        // Internal tools are never bound, even with nothing "present".
+        let internal = binding_task("flow", "httpflow");
+        assert!(unavailable_tool_skip(&internal, |_| false).is_none());
+        let noop = binding_task("gate", "noop");
+        assert!(unavailable_tool_skip(&noop, |_| false).is_none());
+        // A present tool is never bound.
+        let present = binding_task("scan_nuclei", "nuclei");
+        assert!(unavailable_tool_skip(&present, |_| true).is_none());
+    }
+
+    #[test]
+    fn availability_binding_covers_the_whole_plan_deterministically() {
+        let mut tasks: HashMap<String, BountyTask> = HashMap::new();
+        tasks.insert("b".into(), binding_task("b", "nikto"));
+        tasks.insert("a".into(), binding_task("a", "sqlmap"));
+        tasks.insert("c".into(), binding_task("c", "httpflow"));
+        let skips = tool_availability_skips(&tasks, |_| false);
+        let ids: Vec<&str> = skips.iter().map(|s| s.task_id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "b"]);
     }
 
     #[test]

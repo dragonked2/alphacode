@@ -49,6 +49,37 @@ Backend chosen by Host/XFH          → vhost routing, tenant resolution
 Log/analytics reflection            → stored XSS in admin dashboards
 ```
 
+## ATTEMPT GUARANTEE — THE PLAIN HOST-HEADER ATTEMPT
+
+Password-reset poisoning (below in CHAINS) gets attempted; the plain
+host-header attempt is the one real hunts skip. A surface is
+recordable as tested for this class only after the injection **and
+the effect-read** have both happened — sending a hostile Host and
+looking at the status code is not the test:
+
+```
+[ ] INJECT, with the raw `http` tool (its explicit Host is
+    independent of the connection target — a managed client will
+    not send these for you):
+      Host: <your-marker-host>            on the target's home page
+                                          and one authenticated page
+      X-Forwarded-Host: <your-marker-host>   same pages
+      X-Forwarded-Proto / Port variants     where the stack reads
+                                          them (note which)
+[ ] READ THE EFFECT, at least one of:
+      - the response body: absolute URLs, canonical links, or
+        redirects naming your marker host
+      - a generated artifact: sitemap, export, email link, or
+        password-reset link minted under the poisoned request
+      - the cache: re-request WITHOUT the hostile header and check
+        whether the poisoned response is served back
+[ ] Record per surface: header used, effect read (or "no effect in
+    body, links, or cache"), so a negative is a result, not a gap
+```
+The proof bar (§9): the marker host appearing in a victim-visible
+link, response, or cache entry. A 200 with no marker anywhere is
+tested-not-vulnerable for that header on that surface.
+
 Baseline first: capture the clean response (status, length, `Location`,
 `Set-Cookie`, body hash). Every probe below is a differential against it —
 a changed redirect target, cache header flip (`MISS`→`HIT` on a poisoned

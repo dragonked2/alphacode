@@ -80,6 +80,7 @@ mod patch;
 mod plan;
 mod python;
 mod qsreplace;
+mod rawhttp;
 mod read;
 pub mod recon_common;
 mod repeat_guard;
@@ -1140,6 +1141,7 @@ impl Registry {
                 "httpflow",
                 httpflow::HttpFlowTool::new,
             );
+            Self::insert_tool(&mut m, "http", rawhttp::HttpTool);
             Self::insert_tool(
                 &mut m,
                 "authorization_review",

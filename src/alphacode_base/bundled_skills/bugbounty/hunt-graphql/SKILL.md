@@ -347,3 +347,31 @@ proof — one root cause, two symptoms, reported once.
 - [ ] Persisted-query registration tested (open registration = allowlist bypass)
 - [ ] Subscription per-topic authorization tested with the second account's object
 - [ ] DoS-adjacent claims bounded to fixture resources and stated multipliers
+
+## ATTEMPT GUARANTEE — INJECTION INSIDE THE QUERY, NOT AROUND IT
+
+Introspection and alias-IDOR get attempted; injection *inside*
+variables and arguments is the variant that gets skipped. A GraphQL
+endpoint is recordable as tested for injection only after:
+
+```
+[ ] STRING BREAKOUT: in string arguments and variables — quote
+    closure + a GraphQL-native continuation, and the classic
+    second-order payloads (SQL/NoSQL-shaped strings) where the
+    resolver feeds a database; the error or result differential is
+    the signal, recorded per field
+[ ] TYPE CONFUSION: variables sent as the wrong JSON type (object
+    where a string is declared, array where a scalar is declared,
+    numeric strings) — resolver-side coercion is an injection
+    surface of its own (pairs with hunt-nosql's operator set inside
+    variable objects)
+[ ] BATCHING ABUSE AS INJECTION: the same mutation batched with
+    varied arguments to multiply a per-call effect (the OTP pattern
+    above), recorded as injection-amplified when the per-call check
+    exists but the batch defeats it
+[ ] Each attempt's outcome recorded per argument — "GraphQL tested"
+    from introspection alone leaves this class UNTESTED
+```
+Proof follows §9: another actor's record returned by the injected
+query, or data extracted through it — a resolver error is a
+candidate, not the finding.
