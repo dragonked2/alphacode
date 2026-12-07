@@ -231,7 +231,10 @@ impl Bridge {
         let mut reset_idle_connection = false;
         {
             let mut owned = self.owned.lock().unwrap_or_else(|e| e.into_inner());
-            if !owned.busy {
+            // Choosing another folder must not move the chat that is open: a chat with history belongs to the
+            // folder it was started in, and only an empty draft follows the selection.
+            let has_history = !owned.transcript.is_empty() || !owned.reply.is_empty();
+            if !owned.busy && !has_history {
                 let changed = owned
                     .working_dir
                     .as_deref()
