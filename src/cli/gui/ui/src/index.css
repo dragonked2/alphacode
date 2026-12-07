@@ -445,6 +445,29 @@ body.light {
 .ac-conn[data-status="connecting"] { color: var(--ac-warning); }
 .ac-conn[data-status="disconnected"] { color: var(--ac-danger); background: var(--ac-danger-bg); font-weight: 600; }
 .ac-sidebar { inline-size: clamp(15rem, 23vw, 18rem); }
+/* Drag handle on the sidebar's inline-end edge; the sidebar's own width is set inline on desktop. */
+.ac-sidebar-resizer {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: -3px;
+  inline-size: 6px;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+}
+.ac-sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 2px;
+  inline-size: 2px;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+.ac-sidebar-resizer:hover::after,
+.ac-sidebar-resizer:focus-visible::after,
+.ac-sidebar-resizer[data-dragging]::after { background: var(--ac-focus, var(--ac-border)); }
+.ac-sidebar-resizer:focus-visible { outline: none; }
 .ac-file-preview :is(button, a), .ac-settings-nav > button { min-block-size: 32px; }
 .ac-transcript {
   scrollbar-gutter: stable both-edges;
