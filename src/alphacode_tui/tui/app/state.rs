@@ -205,6 +205,11 @@ pub struct App {
     pub(super) resize_redraw_pending: bool,
     // Cached MCP server names and tool counts (updated on connect/disconnect)
     pub(super) mcp_server_names: Vec<(String, usize)>,
+    // MCP servers whose last connection attempt failed (names only; the
+    // reason lives in the MCP status store). Kept apart from
+    // `mcp_server_names` so a failed server is never rendered as a
+    // zero-tool "connecting" one.
+    pub(super) mcp_failed_servers: Vec<String>,
     // When the current connection phase (authenticating/connecting/waiting) began.
     // Reset on every phase change so the "suspiciously long" yellow status is
     // measured per-attempt instead of inheriting the whole-turn elapsed time

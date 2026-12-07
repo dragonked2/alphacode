@@ -192,6 +192,46 @@ impl McpHandle {
     }
 }
 
+/// Expand `${NAME}` references in a config env value from the process
+/// environment, so users can keep secrets in their shell instead of in
+/// `mcp.json` (the connectors hub's "reference" env rows store this form).
+/// A literal value without references is returned untouched. An undefined
+/// variable is a named error, never a silent empty string.
+fn expand_env_value(server: &str, key: &str, value: &str) -> Result<String> {
+    if !value.contains("${") {
+        return Ok(value.to_string());
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            // Unterminated reference: keep the remainder literally.
+            out.push_str("${");
+            out.push_str(after);
+            return Ok(out);
+        };
+        let name = &after[..end];
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            // Not a well-formed reference; keep it literally.
+            out.push_str("${");
+            out.push_str(&after[..=end]);
+        } else {
+            let resolved = std::env::var(name).map_err(|_| {
+                anyhow::anyhow!(
+                    "Environment variable {name} is not set (referenced by MCP server \
+                     '{server}' in env '{key}')"
+                )
+            })?;
+            out.push_str(&resolved);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 /// MCP Client - owns the child process and provides shared handles.
 /// Only one McpClient exists per MCP server process, but many McpHandle
 /// clones can be distributed to different sessions.
@@ -225,7 +265,9 @@ impl McpClient {
         ));
 
         let mut env: HashMap<String, String> = std::env::vars().collect();
-        env.extend(config.env.clone());
+        for (key, value) in &config.env {
+            env.insert(key.clone(), expand_env_value(&name, key, value)?);
+        }
 
         let mut command = Command::new(&config.command);
         crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
@@ -247,7 +289,9 @@ impl McpClient {
         let stdout = child.stdout.take().context("No stdout")?;
         let stderr = child.stderr.take().context("No stderr")?;
 
-        // Spawn stderr reader
+        // Spawn stderr reader. Lines are logged, and the last one is kept
+        // in the status store: it is the single most useful debugging fact
+        // when a server will not start, and it used to exist only in logs.
         let server_name = name.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
@@ -263,6 +307,7 @@ impl McpClient {
                                 "MCP [{}] stderr: {}",
                                 server_name, trimmed
                             ));
+                            super::status::note_stderr_line(&server_name, trimmed);
                         }
                     }
                     Err(_) => break,
@@ -322,6 +367,7 @@ impl McpClient {
                                     "MCP [{}] non-JSON output: {}",
                                     reader_name, trimmed
                                 ));
+                                super::status::note_non_json_line(&reader_name, trimmed);
                             }
                         }
                     }
@@ -338,16 +384,17 @@ impl McpClient {
 
         let mut client = Self { handle, child };
 
-        client
-            .initialize()
-            .await
-            .with_context(|| format!("MCP server '{}' failed to initialize", name))?;
+        if let Err(error) = client.initialize().await {
+            let note = client.exit_note().await;
+            return Err(error)
+                .with_context(|| format!("MCP server '{}' failed to initialize{}", name, note));
+        }
 
-        client
-            .handle
-            .refresh_tools()
-            .await
-            .with_context(|| format!("MCP server '{}' failed to list tools", name))?;
+        if let Err(error) = client.handle.refresh_tools().await {
+            let note = client.exit_note().await;
+            return Err(error)
+                .with_context(|| format!("MCP server '{}' failed to list tools{}", name, note));
+        }
 
         crate::logging::info(&format!(
             "MCP: Connected to '{}' with {} tools",
@@ -399,6 +446,23 @@ impl McpClient {
         self.handle.writer_tx.send(msg).await?;
 
         Ok(())
+    }
+
+    /// If the server process has already exited, a short note saying so
+    /// (with its exit status) for error context; empty while it runs.
+    /// Polls briefly: a process that just closed its stdout may need a
+    /// moment before `try_wait` can reap it.
+    async fn exit_note(&mut self) -> String {
+        for _ in 0..10 {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    return format!("; the server process exited ({status})");
+                }
+                Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                Err(_) => break,
+            }
+        }
+        String::new()
     }
 
     /// Check if server is still running
@@ -514,6 +578,42 @@ mod request_tests {
                 .to_string()
                 .contains("transport closed")
         );
+    }
+}
+
+#[cfg(test)]
+mod env_expansion_tests {
+    use super::expand_env_value;
+
+    #[test]
+    fn literal_values_pass_through() {
+        assert_eq!(expand_env_value("s", "K", "plain").unwrap(), "plain");
+        assert_eq!(expand_env_value("s", "K", "costs $5").unwrap(), "costs $5");
+        assert_eq!(
+            expand_env_value("s", "K", "${unterminated").unwrap(),
+            "${unterminated"
+        );
+    }
+
+    #[test]
+    fn references_expand_from_the_process_env() {
+        let var = "ALPHACODE_TEST_MCP_EXPAND";
+        crate::alphacode_core::env::set_var(var, "s3cret");
+        assert_eq!(
+            expand_env_value("s", "K", &format!("pre-${{{var}}}-post")).unwrap(),
+            "pre-s3cret-post"
+        );
+        crate::alphacode_core::env::remove_var(var);
+    }
+
+    #[test]
+    fn undefined_reference_is_a_named_error() {
+        let error = expand_env_value("mysrv", "TOKEN", "${ALPHACODE_TEST_MCP_MISSING_9X}")
+            .expect_err("undefined variable must error");
+        let text = error.to_string();
+        assert!(text.contains("ALPHACODE_TEST_MCP_MISSING_9X"), "{text}");
+        assert!(text.contains("mysrv"), "{text}");
+        assert!(text.contains("not set"), "{text}");
     }
 }
 

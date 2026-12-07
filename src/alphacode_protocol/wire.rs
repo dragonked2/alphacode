@@ -1118,7 +1118,9 @@ pub enum ServerEvent {
     /// MCP status update (sent after background MCP connections complete)
     #[serde(rename = "mcp_status")]
     McpStatus {
-        /// Server names with tool counts in "name:count" format
+        /// Server names with tool counts in "name:count" format; a server
+        /// whose connection failed is sent as "name:failed" instead of
+        /// silently never appearing.
         servers: Vec<String>,
     },
 

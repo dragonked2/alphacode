@@ -195,6 +195,54 @@ impl McpManager {
             }
         }
 
+        // Record every outcome in the status store: this is the record the
+        // GUI, CLI, and doctor read, so a failed server is visible with its
+        // reason instead of existing only in the log.
+        {
+            let mut tool_counts: HashMap<String, usize> = HashMap::new();
+            for (server, _) in self.all_tools().await {
+                *tool_counts.entry(server).or_default() += 1;
+            }
+            let connected: std::collections::HashSet<String> =
+                self.connected_servers().await.into_iter().collect();
+            for (name, config) in &self.config.servers {
+                if !config.is_enabled() {
+                    super::status::record_status(
+                        name,
+                        super::status::McpServerState::Disabled,
+                        0,
+                        None,
+                    );
+                } else if config.is_project_local() {
+                    super::status::record_status(
+                        name,
+                        super::status::McpServerState::BlockedProject,
+                        0,
+                        Some(
+                            "Defined in a project config file; project servers never run \
+                             automatically."
+                                .to_string(),
+                        ),
+                    );
+                } else if connected.contains(name) {
+                    super::status::record_status(
+                        name,
+                        super::status::McpServerState::Connected,
+                        tool_counts.get(name).copied().unwrap_or(0),
+                        None,
+                    );
+                }
+            }
+            for (name, error) in &total_failures {
+                super::status::record_status(
+                    name,
+                    super::status::McpServerState::Failed,
+                    0,
+                    Some(error.clone()),
+                );
+            }
+        }
+
         Ok((total_successes, total_failures))
     }
 
@@ -218,23 +266,64 @@ impl McpManager {
         }
         if config.shared {
             if let Some(pool) = &self.pool {
-                pool.connect_server(name, config).await?;
-                if let Some(handle) = pool.get_handle(name).await {
-                    self.pool_handles
-                        .write()
-                        .await
-                        .insert(name.to_string(), handle);
+                match pool.connect_server(name, config).await {
+                    Ok(()) => {
+                        let tool_count = pool
+                            .get_handle(name)
+                            .await
+                            .map(|handle| handle.tools().len())
+                            .unwrap_or(0);
+                        super::status::record_status(
+                            name,
+                            super::status::McpServerState::Connected,
+                            tool_count,
+                            None,
+                        );
+                        if let Some(handle) = pool.get_handle(name).await {
+                            self.pool_handles
+                                .write()
+                                .await
+                                .insert(name.to_string(), handle);
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        super::status::record_status(
+                            name,
+                            super::status::McpServerState::Failed,
+                            0,
+                            Some(format!("{error:#}")),
+                        );
+                        return Err(error);
+                    }
                 }
-                return Ok(());
             }
         }
 
         // Owned (non-shared or no pool available)
         let client =
-            McpClient::connect_in_dir(name.to_string(), config, self.project_dir.as_deref())
+            match McpClient::connect_in_dir(name.to_string(), config, self.project_dir.as_deref())
                 .await
-                .with_context(|| format!("Failed to connect to MCP server '{}'", name))?;
+                .with_context(|| format!("Failed to connect to MCP server '{}'", name))
+            {
+                Ok(client) => client,
+                Err(error) => {
+                    super::status::record_status(
+                        name,
+                        super::status::McpServerState::Failed,
+                        0,
+                        Some(format!("{error:#}")),
+                    );
+                    return Err(error);
+                }
+            };
 
+        super::status::record_status(
+            name,
+            super::status::McpServerState::Connected,
+            client.tools().len(),
+            None,
+        );
         self.owned_clients
             .write()
             .await
@@ -244,6 +333,7 @@ impl McpManager {
 
     /// Disconnect from a server
     pub async fn disconnect(&self, name: &str) -> Result<()> {
+        super::status::clear_status(name);
         // Check if it's a pool handle
         {
             let mut handles = self.pool_handles.write().await;

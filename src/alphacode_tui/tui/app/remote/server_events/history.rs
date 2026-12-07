@@ -396,11 +396,18 @@ pub(super) fn apply(
             app.update_terminal_title();
 
             if !mcp_servers.is_empty() {
+                app.mcp_failed_servers = mcp_servers
+                    .iter()
+                    .filter_map(|s| {
+                        let (name, state) = s.split_once(':')?;
+                        (state == "failed").then(|| name.to_string())
+                    })
+                    .collect();
                 app.mcp_server_names = mcp_servers
                     .iter()
                     .filter_map(|s| {
                         let (name, count_str) = s.split_once(':')?;
-                        let count = count_str.parse::<usize>().unwrap_or(0);
+                        let count = count_str.parse::<usize>().ok()?;
                         Some((name.to_string(), count))
                     })
                     .collect();
