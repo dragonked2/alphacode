@@ -792,6 +792,24 @@ impl Bridge {
                 "resumed_live": true,
             }));
         }
+        // Re-selecting the chat that is already open is not an error: its
+        // connection is attached and its state is current, so there is
+        // nothing to reload.
+        let already_open = self
+            .owned
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session_id
+            .as_deref()
+            == Some(id);
+        if already_open && !id.is_empty() {
+            return Ok(json!({
+                "ok": true,
+                "action": "resume_chat",
+                "session_id": id,
+                "resumed_live": true,
+            }));
+        }
         let on_disk = is_safe_session_id(id) && crate::session::session_exists(id);
         if (!self.stored_ids.contains(id) && !on_disk) || self.sessions.contains_key(id) {
             bail!("Select a local AlphaCode chat from saved history to resume it");

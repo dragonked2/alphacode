@@ -948,6 +948,15 @@ export default function App() {
       loadingChatIdRef.current = targetChat.messages.length === 0 ? id : null;
       setLoadingChatId(loadingChatIdRef.current);
       try {
+        if (!targetChat.isLive && !/^[A-Za-z0-9_-]+$/.test(id)) {
+          // A chat listed from another tool (ids like `claude:…`) cannot be resumed here, and asking the
+          // backend only produces a raw error on every switch.
+          throw new Error(
+            isAr
+              ? 'هذه المحادثة من أداة أخرى ولا يمكن استئنافها هنا. ابدأ محادثة جديدة.'
+              : 'This chat comes from another tool and cannot be resumed here. Start a new chat instead.',
+          );
+        }
         if (!targetChat.isLive) {
           // The resume response includes the transcript. A separate history
           // request would read and send the same data twice.
@@ -970,7 +979,7 @@ export default function App() {
         }
       }
     },
-    [chatError?.id, chats, workingDir, setActiveTab, setSidebarOpen],
+    [chatError?.id, chats, workingDir, isAr, setActiveTab, setSidebarOpen],
   );
 
   const handlePinWorkspace = useCallback(async (wsPath: string, pin: boolean) => {
