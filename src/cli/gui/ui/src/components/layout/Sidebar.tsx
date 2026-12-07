@@ -22,6 +22,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
+import type { TranslationKey } from '../../i18n/en';
 import { cn } from '../../utils/helpers';
 import { bridge } from '../../services/bridge';
 import { usePopupMenu } from '../../utils/usePopupMenu';
@@ -98,15 +99,15 @@ function clampToViewport(x: number, y: number, height = 280) {
 }
 
 /** Compact "5m / 3h / 2d / Mar 4" label for a millisecond timestamp. */
-function compactTime(ts: number, isAr: boolean): string {
+function compactTime(ts: number, t: (key: TranslationKey, vars?: Record<string, string | number>) => string, isAr: boolean): string {
   if (!ts) return '';
   const minutes = Math.floor((Date.now() - ts) / 60_000);
-  if (minutes < 1) return isAr ? 'الآن' : 'now';
-  if (minutes < 60) return isAr ? `${minutes} د` : `${minutes}m`;
+  if (minutes < 1) return t('timeNow');
+  if (minutes < 60) return `${minutes}${t('timeMinSuffix')}`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return isAr ? `${hours} س` : `${hours}h`;
+  if (hours < 24) return `${hours}${t('timeHourSuffix')}`;
   const days = Math.floor(hours / 24);
-  if (days < 7) return isAr ? `${days} ي` : `${days}d`;
+  if (days < 7) return `${days}${t('timeDaySuffix')}`;
   return new Date(ts).toLocaleDateString(isAr ? 'ar' : undefined, { month: 'short', day: 'numeric' });
 }
 
@@ -150,6 +151,7 @@ interface ChatRowProps {
   renaming: boolean;
   draft: string;
   isAr: boolean;
+  t: (key: TranslationKey, vars?: Record<string, string | number>) => string;
   onSelect: () => void;
   onRename?: () => void;
   onDraftChange: (value: string) => void;
@@ -166,6 +168,7 @@ function ChatRow({
   renaming,
   draft,
   isAr,
+  t,
   onSelect,
   onRename,
   onDraftChange,
@@ -189,7 +192,7 @@ function ChatRow({
         <input
           autoFocus
           type="text"
-          aria-label={isAr ? 'اسم المحادثة الجديد' : 'New conversation name'}
+          aria-label={t('sidebarRenameChatAria')}
           value={draft}
           onChange={e => onDraftChange(e.target.value)}
           onBlur={e => {
@@ -231,18 +234,18 @@ function ChatRow({
               )}
             </span>
             <span dir="auto" className={cn('truncate', active && 'font-semibold')}>{chat.title}</span>
-            {chat.isLive && <span className="sr-only">{isAr ? 'نشطة' : 'Live'}</span>}
+            {chat.isLive && <span className="sr-only">{t('sidebarLiveBadge')}</span>}
           </button>
           <div className="ac-conv-trail">
             <span className="ac-conv-time" aria-hidden="true">
-              {compactTime(chat.timestamp, isAr)}
+              {compactTime(chat.timestamp, t, isAr)}
             </span>
             <button
               type="button"
               onClick={onMore}
               aria-haspopup="menu"
-              aria-label={isAr ? `خيارات ${chat.title}` : `Actions for ${chat.title}`}
-              title={isAr ? 'المزيد' : 'More'}
+              aria-label={t('sidebarActionsFor', { name: chat.title })}
+              title={t('sidebarMore')}
               className="ac-conv-more rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
             >
               <MoreHorizontal size={14} aria-hidden="true" />
@@ -276,7 +279,6 @@ export function Sidebar({
 }: SidebarProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
-  const tr = (en: string, ar: string) => (isAr ? ar : en);
   const drawer = useResponsiveDialog('(max-width: 740px)', onClose);
 
   const [favoritesOnly, setFavoritesOnly] = useState(false);
@@ -315,7 +317,7 @@ export function Sidebar({
   // Closing the sidebar means the user moved on: finish the delete rather than drop it.
   useEffect(() => () => undoRef.current?.flush(), []);
 
-  const noFolderLabel = tr('No folder open', 'لا يوجد مجلد مفتوح');
+  const noFolderLabel = t('sidebarNoFolderOpen');
   const getFolderName = (pathStr: string) => folderName(pathStr, noFolderLabel);
 
   const openMenuAt = (target: MenuTarget, x: number, y: number, height?: number) =>
@@ -457,6 +459,7 @@ export function Sidebar({
         renaming={renamingChatId === chat.id}
         draft={renameDraft}
         isAr={isAr}
+        t={t}
         onSelect={() => onSelectChat(chat.id)}
         onRename={onRenameChat ? () => startRename(chat) : undefined}
         onDraftChange={setRenameDraft}
@@ -493,13 +496,13 @@ export function Sidebar({
 
   // Outside the focused view (searching, or no folder open) list each folder that has chats to show.
   const visibleGroups = workspaceGroups.filter(([, group]) => group.chats.length > 0);
-  const noMatchLabel = tr('No chats match.', 'لا توجد محادثات مطابقة.');
+  const noMatchLabel = t('sidebarNoChatsMatch');
   const sectionLabels: Record<ChatBucket, string> = {
-    pinned: tr('Pinned', 'المثبتة'),
-    today: tr('Today', 'اليوم'),
-    yesterday: tr('Yesterday', 'أمس'),
-    week: tr('Previous 7 days', 'آخر 7 أيام'),
-    older: tr('Older', 'أقدم'),
+    pinned: t('sidebarBucketPinned'),
+    today: t('today'),
+    yesterday: t('yesterday'),
+    week: t('sidebarBucketWeek'),
+    older: t('older'),
   };
   // Normally the sidebar is about the current folder only: its chats fill the list and the other
   // folders sit behind the switcher. Searching or filtering shows matches from every folder instead.
@@ -514,7 +517,7 @@ export function Sidebar({
       ref={drawer.ref}
       role={drawer.compact ? 'dialog' : undefined}
       aria-modal={drawer.compact || undefined}
-      aria-label={tr('Workspaces and conversations', 'مساحات العمل والمحادثات')}
+      aria-label={t('sidebarAriaWorkspaces')}
       tabIndex={drawer.compact ? -1 : undefined}
       id="workspace-sidebar"
       className="ac-sidebar relative flex flex-col w-64 md:w-72 shrink-0 h-full select-none"
@@ -527,7 +530,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onClose}
-          aria-label={tr('Close sidebar', 'إغلاق الشريط الجانبي')}
+          aria-label={t('sidebarClose')}
           className="self-end p-2 m-1 rounded-lg text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)]"
         >
           <X size={16} aria-hidden="true" />
@@ -554,15 +557,15 @@ export function Sidebar({
               if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === 'Escape') setQuery('');
             }}
-            aria-label={tr('Search conversations', 'بحث في المحادثات')}
-            placeholder={tr('Search', 'بحث')}
+            aria-label={t('sidebarAriaSearch')}
+            placeholder={t('sidebarSearchShort')}
             className="flex-1 min-w-0 py-0.5 bg-transparent text-xs outline-none text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)]"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery('')}
-              aria-label={tr('Clear search', 'مسح البحث')}
+              aria-label={t('sidebarClearSearch')}
               className="p-1 rounded text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] cursor-pointer"
             >
               <X size={12} aria-hidden="true" />
@@ -572,8 +575,8 @@ export function Sidebar({
             type="button"
             onClick={() => setFavoritesOnly(v => !v)}
             aria-pressed={favoritesOnly}
-            title={tr('Favorites only', 'المفضلة فقط')}
-            aria-label={tr('Favorites only', 'المفضلة فقط')}
+            title={t('sidebarFavoritesOnly')}
+            aria-label={t('sidebarFavoritesOnly')}
             className={cn(
               'p-1 rounded cursor-pointer',
               favoritesOnly
@@ -591,11 +594,11 @@ export function Sidebar({
           <input
             autoFocus
             type="text"
-            aria-label={tr('Workspace folder path', 'مسار المجلد')}
+            aria-label={t('sidebarWorkspacePath')}
             value={workspaceInput}
             onChange={e => setWorkspaceInput(e.target.value)}
             onKeyDown={handleWorkspaceKeyDown}
-            placeholder={tr('C:\\path\\to\\project', 'C:\\Projects\\repo أو /home/user/project')}
+            placeholder={t('sidebarWorkspacePathPlaceholder')}
             className="w-full bg-[var(--ac-bg-elevated)] rounded-md px-2 py-1.5 text-xs text-[var(--ac-text)] outline-none font-mono focus:ring-1 focus:ring-[var(--ac-gold)]"
           />
           <div className="flex items-center justify-end gap-1.5">
@@ -604,7 +607,7 @@ export function Sidebar({
               onClick={() => setIsEditingWorkspace(false)}
               className="px-2 py-1 rounded text-xs text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)] cursor-pointer"
             >
-              {tr('Cancel', 'إلغاء')}
+              {t('cancel')}
             </button>
             <button
               type="button"
@@ -612,7 +615,7 @@ export function Sidebar({
               className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-[var(--ac-gold)] text-[var(--ac-gold-text)] hover:bg-[var(--ac-gold-bright)] cursor-pointer"
             >
               <Check size={12} aria-hidden="true" />
-              <span>{tr('Open', 'فتح')}</span>
+              <span>{t('open')}</span>
             </button>
           </div>
         </div>
@@ -638,8 +641,8 @@ export function Sidebar({
               aria-haspopup="menu"
               aria-expanded={Boolean(switcher)}
               aria-label={wsPath
-                ? tr(`Current folder ${name}. Switch folder`, `المجلد الحالي ${name}. تبديل المجلد`)
-                : tr('No folder open. Open or switch folder', 'لا يوجد مجلد مفتوح. فتح أو تبديل المجلد')}
+                ? t('sidebarCurrentFolder', { name })
+                : t('sidebarNoFolderOpenSwitch')}
               data-nav
               title={wsPath || undefined}
               className="flex-1 min-w-0 flex items-center gap-2 py-2 ps-1.5 text-start cursor-pointer"
@@ -663,8 +666,8 @@ export function Sidebar({
                 type="button"
                 onClick={event => openMenuFromButton(event, target)}
                 aria-haspopup="menu"
-                title={tr('More', 'المزيد')}
-                aria-label={tr(`Actions for ${name}`, `خيارات ${name}`)}
+                title={t('sidebarMore')}
+                aria-label={t('sidebarActionsFor', { name })}
                 className="p-1.5 rounded text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
               >
                 <MoreHorizontal size={14} aria-hidden="true" />
@@ -678,7 +681,7 @@ export function Sidebar({
         {focusMode && currentGroup && (
           currentGroup[1].chats.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-[var(--ac-text-muted)]">
-              {tr('No chats in this folder yet.', 'لا توجد محادثات في هذا المجلد بعد.')}
+              {t('sidebarNoChatsInFolder')}
             </div>
           ) : (
             groupChatsByRecency(currentGroup[1].chats).map(section => (
@@ -731,11 +734,11 @@ export function Sidebar({
               type="button"
               onClick={() => setUnassignedCollapsed(v => !v)}
               aria-expanded={!unassignedCollapsed}
-              title={tr('Chats that were not started in a folder', 'محادثات تاريخية بدون مجلد مشروع')}
+              title={t('sidebarLegacyChats')}
               className="w-full flex items-center gap-1.5 ps-1.5 pe-2 py-1.5 rounded-md text-start text-xs font-medium text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
             >
               {unassignedCollapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
-              <span className="truncate">{tr('Other chats', 'سجل غير مرتبط بمجلد')}</span>
+              <span className="truncate">{t('sidebarOtherChats')}</span>
               <span className="text-[10px] font-normal text-[var(--ac-text-dim)]">{unassignedChats.length}</span>
             </button>
             {!unassignedCollapsed && (
@@ -748,7 +751,7 @@ export function Sidebar({
 
         {!hasAnyContent && loading && (
           <div aria-busy="true" className="space-y-4 px-1 pt-2">
-            <span role="status" className="sr-only">{tr('Loading conversations…', 'جارٍ تحميل المحادثات…')}</span>
+            <span role="status" className="sr-only">{t('sidebarLoading')}</span>
             {[3, 2].map((rows, group) => (
               <div key={group} aria-hidden="true" className="space-y-2">
                 <div className="ac-skeleton h-3 w-24" />
@@ -764,7 +767,7 @@ export function Sidebar({
 
         {!hasAnyContent && !loading && (
           <div className="px-3 py-8 text-center text-xs text-[var(--ac-text-muted)] space-y-3">
-            <p>{filtersActive ? noMatchLabel : tr('Open a project folder to start.', 'افتح مجلد مشروع لبدء العمل.')}</p>
+            <p>{filtersActive ? noMatchLabel : t('sidebarOpenProject')}</p>
             {!filtersActive && (
               <button
                 type="button"
@@ -773,7 +776,7 @@ export function Sidebar({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--ac-bg-surface)] text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] disabled:opacity-50 cursor-pointer"
               >
                 <FolderPlus size={14} aria-hidden="true" />
-                <span>{tr('Open folder…', 'فتح مجلد…')}</span>
+                <span>{t('sidebarOpenFolder')}</span>
               </button>
             )}
           </div>
@@ -784,7 +787,7 @@ export function Sidebar({
         <div
           ref={switcherRef}
           role="menu"
-          aria-label={tr('Switch folder', 'تبديل المجلد')}
+          aria-label={t('sidebarSwitchFolder')}
           style={{
             left: switcher.x,
             top: switcher.y,
@@ -796,7 +799,7 @@ export function Sidebar({
         >
           {otherGroups.length === 0 ? (
             <div className="px-2.5 py-2 text-[11px] text-[var(--ac-text-dim)]">
-              {tr('No other folders yet.', 'لا توجد مجلدات أخرى بعد.')}
+              {t('sidebarNoOtherFolders')}
             </div>
           ) : (
             otherGroups.map(([wsKey, group]) => (
@@ -836,7 +839,7 @@ export function Sidebar({
             className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-start text-[13px] text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] cursor-pointer"
           >
             <FolderPlus size={15} aria-hidden="true" />
-            <span>{tr('Open folder…', 'فتح مجلد…')}</span>
+            <span>{t('sidebarOpenFolder')}</span>
           </button>
         </div>
       )}
@@ -845,7 +848,7 @@ export function Sidebar({
         <div
           ref={contextMenuRef}
           role="menu"
-          aria-label={tr('Actions', 'إجراءات')}
+          aria-label={t('sidebarActions')}
           onMouseDown={e => e.stopPropagation()}
           style={{
             left: contextMenu.x,
@@ -872,20 +875,20 @@ export function Sidebar({
                 {(onSelectWorkspace || onSwitchWorkspace) && wsKey !== activeWsKey && (
                   <MenuItem
                     icon={<FolderSync size={14} />}
-                    label={tr('Switch to this workspace', 'تفعيل مساحة العمل')}
+                    label={t('sidebarSwitchWorkspace')}
                     onClick={run(() => selectWorkspace(wsPath))}
                   />
                 )}
                 {onPinWorkspace && (
                   <MenuItem
                     icon={isPinned ? <PinOff size={14} /> : <Pin size={14} />}
-                    label={isPinned ? tr('Unpin', 'إلغاء التثبيت') : tr('Pin to top', 'تثبيت بالأعلى')}
+                    label={isPinned ? t('sidebarUnpin') : t('sidebarPin')}
                     onClick={run(() => onPinWorkspace(wsPath, !isPinned))}
                   />
                 )}
                 <MenuItem
                   icon={<ExternalLink size={14} />}
-                  label={tr('Show in file manager', 'فتح في مستكشف الملفات')}
+                  label={t('sidebarShowInFileManager')}
                   onClick={run(() => {
                     bridge.revealPath(wsPath).catch(() => {});
                   })}
@@ -896,7 +899,7 @@ export function Sidebar({
                     <MenuItem
                       danger
                       icon={<FolderMinus size={14} />}
-                      label={tr('Remove from list', 'إزالة من القائمة')}
+                      label={t('sidebarRemoveFromList')}
                       onClick={run(() => onRemoveWorkspace(wsPath))}
                     />
                   </>
@@ -917,19 +920,19 @@ export function Sidebar({
                   {chat.title}
                 </div>
                 {onRenameChat && (
-                  <MenuItem icon={<Pencil size={14} />} label={tr('Rename', 'إعادة التسمية')} onClick={run(() => startRename(chat))} />
+                  <MenuItem icon={<Pencil size={14} />} label={t('sidebarRename')} onClick={run(() => startRename(chat))} />
                 )}
                 {onPinChat && (
                   <MenuItem
                     icon={chat.pinned ? <PinOff size={14} /> : <Pin size={14} />}
-                    label={chat.pinned ? tr('Unpin', 'إلغاء التثبيت') : tr('Pin to top', 'تثبيت بالأعلى')}
+                    label={chat.pinned ? t('sidebarUnpin') : t('sidebarPin')}
                     onClick={run(() => onPinChat(chat.id, !chat.pinned))}
                   />
                 )}
                 {onBookmarkChat && (
                   <MenuItem
                     icon={<Star size={14} className={cn(chat.saved && 'fill-current')} />}
-                    label={chat.saved ? tr('Remove from favorites', 'إزالة من المفضلة') : tr('Add to favorites', 'إضافة للمفضلة')}
+                    label={chat.saved ? t('sidebarRemoveFavorite') : t('sidebarAddFavorite')}
                     onClick={run(() => onBookmarkChat(chat.id, !chat.saved))}
                   />
                 )}
@@ -937,7 +940,7 @@ export function Sidebar({
                 <MenuItem
                   danger
                   icon={<Trash2 size={14} />}
-                  label={tr('Delete chat', 'حذف المحادثة نهائياً')}
+                  label={t('sidebarDeleteChat')}
                   onClick={run(() => requestDelete(chat))}
                 />
               </>
@@ -952,14 +955,14 @@ export function Sidebar({
         >
           <div className="flex items-center gap-3 ps-3 pe-2 py-2">
             <span className="flex-1 min-w-0 truncate text-[var(--ac-text)]">
-              {tr('Chat deleted', 'تم حذف المحادثة')}
+              {t('sidebarChatDeleted')}
             </span>
             <button
               type="button"
               onClick={undoDelete}
               className="shrink-0 px-2 py-1 rounded-md font-semibold text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)] cursor-pointer"
             >
-              {tr('Undo', 'تراجع')}
+              {t('sidebarUndo')}
             </button>
           </div>
           <div className="ac-undo-bar" style={{ animationDuration: `${UNDO_WINDOW_MS}ms` }} aria-hidden="true" />
