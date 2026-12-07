@@ -277,6 +277,12 @@ export default function App() {
   // Ids that exist in the saved-chat list. A live session that is not in it has no history yet (the session the
   // backend warms while the app opens is one), so it is not listed as a chat until it does.
   const storedIdsRef = useRef<Set<string>>(new Set());
+  const chatsRef = useRef<Chat[]>([]);
+  // True when the chat has messages, or is a saved chat; an untouched warmed session has neither.
+  const hasMessagesRef = useRef((id: string) => {
+    const chat = chatsRef.current.find(c => c.id === id);
+    return Boolean(chat && (chat.messages.length > 0 || storedIdsRef.current.has(chat.id)));
+  });
   const initialDirRef = useRef('');
   const [startupChatId, setStartupChatId] = useState<string | null>(null);
   // True from launch until the saved chats have loaded and any restore has finished. During it the blank draft is
@@ -353,10 +359,11 @@ export default function App() {
   }, [activeTab]);
 
 
+  chatsRef.current = chats;
   const activeChat = chats.find(c => c.id === activeChatId) ?? chats[0] ?? null;
   const sidebarChats = useMemo(
     () => startupSettling
-      ? chats.filter(c => !(c.messages.length === 0 && (c.id === '__companion__' || c.id === ownedSessionIdRef.current)))
+      ? chats.filter(c => !(c.messages.length === 0 && (c.id === '__companion__' || !storedIdsRef.current.has(c.id))))
       : chats,
     [chats, startupSettling],
   );
@@ -725,8 +732,8 @@ export default function App() {
       if (
         startupRestoreRef.current &&
         !userInteractedRef.current &&
-        (activeChatIdRef.current === '__companion__' || activeChatIdRef.current === ownedSessionIdRef.current) &&
-        storedList.length > 0
+        storedList.length > 0 &&
+        !hasMessagesRef.current(activeChatIdRef.current ?? '')
       ) {
         const candidates = storedList.filter(s => !deletedChatIds.current.has(s.id));
         const normalizedDir = normalizeWsKey(initialDirRef.current);
@@ -1033,17 +1040,20 @@ export default function App() {
     // id. Either way it is only a draft while it has no messages and the user has not acted.
     const draft = chats.find(c => c.id === activeChatIdRef.current);
     const isUntouchedDraft = Boolean(draft) && draft!.messages.length === 0 &&
-      (draft!.id === '__companion__' || draft!.id === ownedSessionIdRef.current);
+      (draft!.id === '__companion__' || !storedIdsRef.current.has(draft!.id));
     if (userInteractedRef.current || !isUntouchedDraft || draft!.id === startupChatId) {
       setStartupSettling(false);
       return;
     }
-    const draftId = draft!.id;
     void handleSelectChat(startupChatId).then(() => {
       // Leave no empty "New chat" row behind. An empty session is not saved, and ignoring its id keeps the
       // live-session list from adding it back.
-      if (draftId !== '__companion__') deletedChatIds.current.add(draftId);
-      setChats(prev => prev.filter(c => c.id !== draftId || c.messages.length > 0));
+      setChats(prev => prev.filter(c => {
+        const emptyDraft = c.messages.length === 0 && c.id !== startupChatId &&
+          (c.id === '__companion__' || (c.id !== activeChatIdRef.current && !storedIdsRef.current.has(c.id)));
+        if (emptyDraft && c.id !== '__companion__') deletedChatIds.current.add(c.id);
+        return !emptyDraft;
+      }));
       setStartupSettling(false);
     });
   }, [startupChatId, chats, handleSelectChat]);
