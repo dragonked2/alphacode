@@ -318,7 +318,13 @@ impl CompactionManager {
     /// model's absolute trigger when it carries one, never above the
     /// percentage-of-window rule, which stays as the safety net.
     fn soft_threshold_tokens(&self) -> f64 {
-        let percentage = COMPACTION_THRESHOLD as f64 * self.token_budget as f64;
+        // `COMPACTION_THRESHOLD` is f32; widening 0.85 to f64 yields
+        // 0.85000002384185791015625, so a 2_000_000-token budget produced a
+        // threshold of 1_700_000.0476 — just above the intended 85% mark, and
+        // a transcript of exactly 1_700_000 tokens did not fire. Floor to a
+        // whole token count so the threshold is the number the percentage
+        // names, not one f32-epsilon above it.
+        let percentage = ((COMPACTION_THRESHOLD as f64) * self.token_budget as f64).floor();
         match self.compaction_trigger_tokens {
             Some(trigger) => (trigger as f64).min(percentage),
             None => percentage,
