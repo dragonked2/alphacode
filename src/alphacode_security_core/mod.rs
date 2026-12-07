@@ -20,6 +20,7 @@ pub mod effort_planner;
 pub mod engagement;
 pub mod evidence;
 pub mod finding;
+pub mod flag_provenance;
 pub mod gap_audit;
 pub mod hunt_strategy;
 pub mod hypothesis;

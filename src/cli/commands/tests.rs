@@ -77,20 +77,58 @@ fn run_auto_poke_limit_reached_only_with_a_cap() {
     assert!(run_command_auto_poke_limit_reached(25, Some(25)));
 }
 
-/// The no-progress tracker stops a run whose incomplete set never
-/// changes, and resets as soon as the set moves.
+/// The no-progress tracker rotates a run whose incomplete set never
+/// changes — instead of stopping it — and only gives up after the
+/// rotation also fails to move anything.
 #[test]
 fn run_poke_progress_tracker_stops_on_unchanged_incomplete_set() {
     let stuck = vec![todo("a", "pending"), todo("b", "in_progress")];
     let mut tracker = RunPokeProgressTracker::default();
+    // The first poke records the set; the next
+    // MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES - 1 unchanged pokes are young.
     for _ in 0..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
-        assert!(!tracker.record_incomplete_poke(&stuck));
+        assert_eq!(
+            tracker.record_incomplete_poke(&stuck, 0),
+            RunPokeVerdict::KeepPoking
+        );
     }
-    assert!(tracker.record_incomplete_poke(&stuck));
+    // The budget is exhausted: rotate once rather than stopping.
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 0),
+        RunPokeVerdict::Rotate
+    );
+    // A second full budget of unchanged pokes after the rotation is
+    // futile — the run stops.
+    for _ in 0..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES - 1 {
+        assert_eq!(
+            tracker.record_incomplete_poke(&stuck, 0),
+            RunPokeVerdict::KeepPoking
+        );
+    }
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 0),
+        RunPokeVerdict::Futile
+    );
 
     // A changed set (one item completed) resets the streak.
+    let mut tracker = RunPokeProgressTracker::default();
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 0),
+        RunPokeVerdict::KeepPoking
+    );
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 0),
+        RunPokeVerdict::KeepPoking
+    );
     let progressed = vec![todo("a", "completed"), todo("b", "in_progress")];
-    assert!(!tracker.record_incomplete_poke(&progressed));
+    assert_eq!(
+        tracker.record_incomplete_poke(&progressed, 0),
+        RunPokeVerdict::KeepPoking
+    );
+    assert_eq!(
+        tracker.record_incomplete_poke(&progressed, 0),
+        RunPokeVerdict::KeepPoking
+    );
 
     // Completed/cancelled items are not part of the tracked set.
     let mut tracker = RunPokeProgressTracker::default();
@@ -100,6 +138,64 @@ fn run_poke_progress_tracker_stops_on_unchanged_incomplete_set() {
         todo("y", "cancelled"),
     ];
     let without_done = vec![todo("a", "pending")];
-    assert!(!tracker.record_incomplete_poke(&with_done));
-    assert!(!tracker.record_incomplete_poke(&without_done));
+    assert_eq!(
+        tracker.record_incomplete_poke(&with_done, 0),
+        RunPokeVerdict::KeepPoking
+    );
+    assert_eq!(
+        tracker.record_incomplete_poke(&without_done, 0),
+        RunPokeVerdict::KeepPoking
+    );
+}
+
+/// Session movement counts as progress even when the todo set has not
+/// changed yet: an agent mid-probe is working, not idle, and must not
+/// accumulate no-progress pokes toward rotation or termination.
+#[test]
+fn run_poke_progress_tracker_counts_session_movement_as_progress() {
+    let stuck = vec![todo("a", "pending"), todo("b", "in_progress")];
+    let mut tracker = RunPokeProgressTracker::default();
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 100),
+        RunPokeVerdict::KeepPoking
+    );
+    // Same set every time, but the session's token count keeps growing.
+    for tokens in [250u64, 400, 900, 2000, 5000] {
+        assert_eq!(
+            tracker.record_incomplete_poke(&stuck, tokens),
+            RunPokeVerdict::KeepPoking,
+            "token growth to {tokens} must reset the no-progress streak"
+        );
+    }
+    // Once the session also stops moving, the budget runs down.
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 5000),
+        RunPokeVerdict::KeepPoking
+    );
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 5000),
+        RunPokeVerdict::KeepPoking
+    );
+    assert_eq!(
+        tracker.record_incomplete_poke(&stuck, 5000),
+        RunPokeVerdict::Rotate
+    );
+}
+
+/// The rotation message names the unfinished items, orders the switch
+/// to the next one, and is recognised as a synthetic continuation.
+#[test]
+fn rotation_poke_message_names_items_and_registers_as_auto_poke() {
+    let todos = vec![
+        todo("a", "pending"),
+        todo("b", "in_progress"),
+        todo("x", "completed"),
+    ];
+    let message = crate::todo::build_run_rotation_poke_message(&todos);
+    assert!(message.contains("todo a"), "{message}");
+    assert!(message.contains("todo b"), "{message}");
+    assert!(!message.contains("todo x"), "{message}");
+    assert!(message.contains("NEXT unfinished todo"), "{message}");
+    assert!(crate::todo::is_auto_poke_message(&message));
+    assert!(crate::todo::auto_poke_display_summary(&message).is_some());
 }

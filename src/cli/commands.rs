@@ -1118,19 +1118,56 @@ const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 25;
 /// todo set has not changed across this many consecutive pokes.
 const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 3;
 
+/// What the run loop should do after recording an incomplete-todo poke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunPokeVerdict {
+    /// Progress is happening (or the streak is young): poke as usual.
+    KeepPoking,
+    /// The incomplete set has not moved across the whole no-progress
+    /// budget, but the run has not yet tried changing *what* it is
+    /// poking about: send one rotation poke — park the current line
+    /// with a recorded reason and move to the next unfinished item —
+    /// instead of stopping. Rotation is offered once per run loop.
+    Rotate,
+    /// No movement, and the rotation poke already failed to move
+    /// anything: further pokes are futile, stop.
+    Futile,
+}
+
 /// Tracks the incomplete-todo set across consecutive auto-poke follow-ups in
 /// a headless run, mirroring the TUI's no-progress budget.
+///
+/// Two corrections over the original set-only tracker, both from the
+/// AlphaBench v1.1.38 run, where the agent stopped with 6 of its own
+/// todos unfinished:
+///
+/// * A poke counts as *no progress* only when the incomplete set is
+///   unchanged **and** the session itself shows no movement (its
+///   cumulative token count did not grow). The old tracker watched
+///   the todo list alone, so an agent mid-way through a long probe —
+///   working, but not yet able to tick a todo — accumulated "idle"
+///   pokes and was stopped for idleness it was not guilty of.
+/// * Exhausting the budget no longer stops the run outright: the
+///   first exhaustion returns [`RunPokeVerdict::Rotate`], so the loop
+///   redirects the agent to the next unfinished item (in a hunt, the
+///   next not-tried class) instead of counting the same stuck line
+///   toward termination. Only a second exhaustion is futile.
 #[derive(Debug, Default)]
 struct RunPokeProgressTracker {
     last_incomplete_ids: Option<Vec<String>>,
+    last_progress_tokens: Option<u64>,
     no_progress_pokes: usize,
+    rotation_used: bool,
 }
 
 impl RunPokeProgressTracker {
-    /// Record a poke issued for `todos`; returns `true` once the incomplete
-    /// set has repeated unchanged across `MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES`
-    /// consecutive pokes, meaning further pokes are futile.
-    fn record_incomplete_poke(&mut self, todos: &[crate::todo::TodoItem]) -> bool {
+    /// Record a poke issued for `todos`, where `progress_tokens` is the
+    /// session's cumulative token count at this poke.
+    fn record_incomplete_poke(
+        &mut self,
+        todos: &[crate::todo::TodoItem],
+        progress_tokens: u64,
+    ) -> RunPokeVerdict {
         let mut ids: Vec<String> = todos
             .iter()
             .filter(|todo| todo.status != "completed" && todo.status != "cancelled")
@@ -1138,19 +1175,37 @@ impl RunPokeProgressTracker {
             .collect();
         ids.sort();
         ids.dedup();
-        if self.last_incomplete_ids.as_deref() == Some(ids.as_slice()) {
+        let set_unchanged = self.last_incomplete_ids.as_deref() == Some(ids.as_slice());
+        let session_moved = self
+            .last_progress_tokens
+            .is_some_and(|last| progress_tokens > last);
+        if set_unchanged && !session_moved {
             self.no_progress_pokes += 1;
         } else {
             self.last_incomplete_ids = Some(ids);
             self.no_progress_pokes = 0;
         }
-        self.no_progress_pokes >= MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES
+        self.last_progress_tokens = Some(progress_tokens);
+        if self.no_progress_pokes >= MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
+            if self.rotation_used {
+                RunPokeVerdict::Futile
+            } else {
+                self.rotation_used = true;
+                self.no_progress_pokes = 0;
+                RunPokeVerdict::Rotate
+            }
+        } else {
+            RunPokeVerdict::KeepPoking
+        }
     }
 
     /// A non-incomplete follow-up (gate digest, confidence summary) means
     /// the run has moved to a different phase; the no-progress streak resets.
+    /// The rotation offer is per run loop and is not refreshed by a phase
+    /// change — otherwise a run could rotate forever.
     fn reset(&mut self) {
         self.last_incomplete_ids = None;
+        self.last_progress_tokens = None;
         self.no_progress_pokes = 0;
     }
 }

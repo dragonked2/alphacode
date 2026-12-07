@@ -326,6 +326,24 @@ fn session_scope_entry_present(session_id: &str) -> bool {
         .contains_key(session_id)
 }
 
+/// Whether `target` is explicitly user-directed for this session: the
+/// session carries an engagement scope the user declared, and the
+/// target matches one of its in-scope patterns (an out-of-scope match
+/// or no match is not user direction). This is the one signal that can
+/// distinguish "the user pointed the tool at their own lab" from "the
+/// tool chose this target itself" — webfetch uses it to permit
+/// loopback fetches against a user-declared local target while keeping
+/// its SSRF guard fail-closed for everything else.
+pub fn is_user_directed(session_id: &str, target: &str) -> bool {
+    let Some(policy) = session_scope_policy(session_id) else {
+        return false;
+    };
+    matches!(
+        crate::alphacode_security_core::scope_gate::decide(&policy, target),
+        crate::alphacode_security_core::scope_gate::ScopeDecision::Allowed { .. }
+    )
+}
+
 /// Resolve the current policy for a session.
 pub fn session_scope_policy(session_id: &str) -> Option<ScopePolicy> {
     SESSION_SCOPES

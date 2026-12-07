@@ -214,6 +214,84 @@ impl StallReport {
     }
 }
 
+/// The typed form of a stall error. `Display` is exactly the message
+/// the supervisor has always produced ("Run stalled: …"), so anything
+/// matching on the text is unaffected; the type exists so the run
+/// loop can *recognise* a stall — and its kind — without string
+/// matching, which is what makes bounded auto-resume possible.
+#[derive(Debug)]
+pub struct StallError {
+    pub report: StallReport,
+    message: String,
+}
+
+impl StallError {
+    pub fn kind(&self) -> StallKind {
+        self.report.kind
+    }
+}
+
+impl std::fmt::Display for StallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StallError {}
+
+/// The continuation sent when a stalled run auto-resumes. The session
+/// (todos, findings ledger, coverage ledger, recorded evidence) is
+/// preserved across the resume; the message says so, because an agent
+/// that believes it is starting over will re-run settled probes and
+/// burn the budget the resume was meant to save.
+pub const AUTO_RESUME_CONTINUATION_MESSAGE: &str = "The previous turn stalled at the transport layer — no response arrived — and the run supervisor aborted it. Your session state is intact: todos, findings ledger, coverage ledger and all recorded evidence are preserved. Continue the task from where you left off. Do not restart from scratch, and do not repeat probes whose results are already recorded.";
+
+/// Default bound on stall auto-resumes per `alphacode run` invocation.
+pub const DEFAULT_MAX_AUTO_RESUMES: u32 = 3;
+
+/// Env override for the auto-resume bound (`ALPHACODE_RUN_AUTO_RESUME`).
+/// `0` disables auto-resume; an unparseable value falls back to the
+/// default rather than disabling a safety behaviour by typo.
+pub const AUTO_RESUME_ENV: &str = "ALPHACODE_RUN_AUTO_RESUME";
+
+/// Whether a stalled run may auto-resume, and how many times.
+///
+/// This lives in the orchestration layer on purpose: the supervisor
+/// detects the stall and the run loop resumes the *session*; nothing
+/// here touches the shared retry/backoff machinery, which stays as it
+/// is. A deadline abort is never auto-resumed — the turn was making
+/// progress and was cut for time, so an immediate identical retry
+/// would predictably hit the same deadline; the transport stalls
+/// (no progress at all, or progress then silence) are the shape a
+/// fresh turn can actually recover from, as the AlphaBench run
+/// showed: two transport stalls, then a manual resume completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoResumePolicy {
+    pub max_resumes: u32,
+}
+
+impl AutoResumePolicy {
+    pub fn from_env() -> Self {
+        Self::from_value(std::env::var(AUTO_RESUME_ENV).ok().as_deref())
+    }
+
+    fn from_value(raw: Option<&str>) -> Self {
+        let max_resumes = raw
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_MAX_AUTO_RESUMES);
+        Self { max_resumes }
+    }
+
+    /// Whether one more resume is allowed after `resumes_used` so far.
+    pub fn allows(&self, kind: StallKind, resumes_used: u32) -> bool {
+        resumes_used < self.max_resumes
+            && matches!(
+                kind,
+                StallKind::NoProgress | StallKind::StalledAfterProgress
+            )
+    }
+}
+
 /// The durable run record, serialized to `<session_id>.run.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -439,7 +517,7 @@ impl RunSupervisor {
         if let Some(record) = &mut self.record {
             record.finish("stalled", Some(report.detail()));
         }
-        anyhow::anyhow!(message)
+        anyhow::Error::new(StallError { report, message })
     }
 
     /// Finalize the record at the end of the run. Never overwrites a
@@ -599,5 +677,50 @@ mod tests {
             message.contains("after 3 turn(s), 4200 tokens"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn stall_error_is_typed_and_keeps_the_message_text() {
+        let report = StallReport {
+            kind: StallKind::NoProgress,
+            idle_for: Duration::from_secs(180),
+            turns: 0,
+            cumulative_tokens: 0,
+        };
+        let message = report.message("sess-9", None);
+        let err = anyhow::Error::new(StallError {
+            report,
+            message: message.clone(),
+        });
+        // The text is unchanged for anything matching on it…
+        assert_eq!(err.to_string(), message);
+        // …and the kind is recoverable without string matching.
+        let typed = err
+            .downcast_ref::<StallError>()
+            .expect("stall errors are typed");
+        assert_eq!(typed.kind(), StallKind::NoProgress);
+    }
+
+    #[test]
+    fn auto_resume_policy_bounds_transport_stalls_only() {
+        let policy = AutoResumePolicy::from_value(None);
+        assert_eq!(policy.max_resumes, DEFAULT_MAX_AUTO_RESUMES);
+        // Transport stalls resume, up to the bound.
+        assert!(policy.allows(StallKind::NoProgress, 0));
+        assert!(policy.allows(
+            StallKind::StalledAfterProgress,
+            DEFAULT_MAX_AUTO_RESUMES - 1
+        ));
+        assert!(!policy.allows(StallKind::NoProgress, DEFAULT_MAX_AUTO_RESUMES));
+        // A deadline abort never auto-resumes.
+        assert!(!policy.allows(StallKind::DeadlineExceeded, 0));
+        // Explicit 0 disables; junk falls back to the default.
+        let disabled = AutoResumePolicy::from_value(Some("0"));
+        assert!(!disabled.allows(StallKind::NoProgress, 0));
+        assert_eq!(
+            AutoResumePolicy::from_value(Some("soon")).max_resumes,
+            DEFAULT_MAX_AUTO_RESUMES
+        );
+        assert_eq!(AutoResumePolicy::from_value(Some(" 5 ")).max_resumes, 5);
     }
 }
