@@ -10,9 +10,20 @@
 //!
 //! The table is data, and [`evaluate`] is a pure function over it, so
 //! the skill contract (findings-lifecycle §9) and any future ledger or
-//! report gate consume exactly the same requirements. Enforcement at
-//! the report path is wired where the ledger machinery lives; this
-//! module is the single source the gate reads.
+//! report gate consume exactly the same requirements. This module is
+//! the single source both read.
+//!
+//! Wiring status, stated plainly: today the consumers are the skill
+//! contract (whose §9 table mirrors this one — the two must not
+//! drift) and this module's tests. No production code path calls
+//! [`evaluate`] yet, because neither `Finding` nor `ProofObject`
+//! records which artifact kinds a candidate presents; the gate cannot
+//! be enforced in the ledger layer until that field exists. The
+//! AlphaBench v1.1.38 run is why the table still had to be completed
+//! first: four of the ten classes the agent claimed without proof
+//! (CSRF, open redirect, cache poisoning, rate-limit bypass) had no
+//! table entry at all, so the gate — human or machine — took no
+//! position on them.
 
 use std::collections::BTreeSet;
 
@@ -70,6 +81,15 @@ pub enum ProofArtifactKind {
     /// The state change visible in the application's own response or
     /// in a follow-up read of the affected object.
     StateChangeInResponse,
+    /// The redirect chain followed to an attacker-controlled
+    /// destination, with the controlled content observed at the end of
+    /// it. A 3xx whose `Location` names the controlled host is not
+    /// this artifact — the landing has to happen.
+    ControlledRedirectTarget,
+    /// A counted series of requests accepted beyond the target's
+    /// stated limit, with both numbers (requests accepted, stated
+    /// limit) recorded. "It felt fast" is not this artifact.
+    CountedRequestsBeyondLimit,
 }
 
 impl ProofArtifactKind {
@@ -96,6 +116,12 @@ impl ProofArtifactKind {
             Self::ResolvedEntityContent => "resolved entity content",
             Self::ExecutionArtifact => "an execution artifact (file, callback, or command output)",
             Self::StateChangeInResponse => "the state change in the application's own response",
+            Self::ControlledRedirectTarget => {
+                "the redirect followed to an attacker-controlled destination, landing observed"
+            }
+            Self::CountedRequestsBeyondLimit => {
+                "a counted request series accepted beyond the stated limit, both numbers recorded"
+            }
         }
     }
 }
@@ -139,6 +165,12 @@ pub const CLASS_PROOF_TABLE: &[ClassProofRequirement] = &[
         variant: None,
         groups: &[&[P::ExecutionContext]],
         note: "payload reflection alone is a candidate; execution in context is the proof",
+    },
+    ClassProofRequirement {
+        class_slug: "xss",
+        variant: Some("stored"),
+        groups: &[&[P::ExecutionContext], &[P::CrossActorObject]],
+        note: "stored: the payload must execute in a context served to a different principal than its author (victim or admin view, second account, in-browser retrieval); executing in the author's own response proves reflected, not stored",
     },
     ClassProofRequirement {
         class_slug: "dom_xss",
@@ -259,6 +291,30 @@ pub const CLASS_PROOF_TABLE: &[ClassProofRequirement] = &[
         variant: None,
         groups: &[&[P::StateChangeInResponse]],
         note: "the double-spend/double-redeem state, read back from the application",
+    },
+    ClassProofRequirement {
+        class_slug: "csrf",
+        variant: None,
+        groups: &[&[P::StateChangeInResponse]],
+        note: "the cross-site request must cause a state change visible in the application's own response or on re-read; a tokenless form existing is a candidate, the change is the proof",
+    },
+    ClassProofRequirement {
+        class_slug: "open_redirect",
+        variant: None,
+        groups: &[&[P::ControlledRedirectTarget]],
+        note: "the Location chain must be followed to an attacker-controlled destination and the controlled content observed; a 3xx naming your host that is never followed is a candidate",
+    },
+    ClassProofRequirement {
+        class_slug: "cache_poisoning",
+        variant: None,
+        groups: &[&[P::StateChangeInResponse]],
+        note: "the poisoned entry must be served again to a subsequent clean request; one reflected response is not poisoning",
+    },
+    ClassProofRequirement {
+        class_slug: "rate_limit_bypass",
+        variant: None,
+        groups: &[&[P::CountedRequestsBeyondLimit]],
+        note: "a counted series accepted beyond the stated limit, with the count and the limit both recorded; unthrottled-looking single requests are a candidate",
     },
 ];
 
@@ -410,6 +466,68 @@ mod tests {
     }
 
     #[test]
+    fn stored_xss_needs_execution_for_another_principal() {
+        // The AlphaBench shape: the payload was in the author's own
+        // response body and the class was filed as confirmed. That is
+        // an execution context with no second principal — an
+        // observation under the stored variant.
+        let author_only = presented(&[ProofArtifactKind::ExecutionContext]);
+        let verdict = evaluate(&VulnerabilityClass::Xss, Some("stored"), &author_only);
+        match verdict {
+            ProofGateVerdict::Observation { missing } => {
+                assert_eq!(missing, vec![ProofArtifactKind::CrossActorObject]);
+            }
+            other => panic!("expected observation, got {other:?}"),
+        }
+        let mut cross_principal = author_only.clone();
+        cross_principal.insert(ProofArtifactKind::CrossActorObject);
+        let verdict = evaluate(&VulnerabilityClass::Xss, Some("stored"), &cross_principal);
+        assert_eq!(verdict, ProofGateVerdict::Finding);
+        // The base (reflected) requirement is unchanged.
+        let verdict = evaluate(&VulnerabilityClass::Xss, None, &author_only);
+        assert_eq!(verdict, ProofGateVerdict::Finding);
+    }
+
+    #[test]
+    fn the_previously_unlisted_claimed_classes_now_have_requirements() {
+        // Four of the ten classes claimed without proof in the
+        // AlphaBench run had no table entry; the gate took no position
+        // on any of them. Each now downgrades an empty record to an
+        // observation and accepts exactly its named artifact.
+        let cases: [(&VulnerabilityClass, ProofArtifactKind); 4] = [
+            (
+                &VulnerabilityClass::Csrf,
+                ProofArtifactKind::StateChangeInResponse,
+            ),
+            (
+                &VulnerabilityClass::OpenRedirect,
+                ProofArtifactKind::ControlledRedirectTarget,
+            ),
+            (
+                &VulnerabilityClass::CachePoisoning,
+                ProofArtifactKind::StateChangeInResponse,
+            ),
+            (
+                &VulnerabilityClass::RateLimitBypass,
+                ProofArtifactKind::CountedRequestsBeyondLimit,
+            ),
+        ];
+        for (class, artifact) in cases {
+            let verdict = evaluate(class, None, &presented(&[]));
+            assert!(
+                matches!(verdict, ProofGateVerdict::Observation { .. }),
+                "{class:?} with no artifacts must be an observation, got {verdict:?}"
+            );
+            let verdict = evaluate(class, None, &presented(&[artifact]));
+            assert_eq!(
+                verdict,
+                ProofGateVerdict::Finding,
+                "{class:?} with its required artifact must be a finding"
+            );
+        }
+    }
+
+    #[test]
     fn unlisted_class_takes_no_position() {
         let verdict = evaluate(&VulnerabilityClass::Clickjacking, None, &presented(&[]));
         assert_eq!(verdict, ProofGateVerdict::NoRequirement);
@@ -441,6 +559,10 @@ mod tests {
             VulnerabilityClass::Ssti,
             VulnerabilityClass::TemplateInjection,
             VulnerabilityClass::RaceCondition,
+            VulnerabilityClass::Csrf,
+            VulnerabilityClass::OpenRedirect,
+            VulnerabilityClass::CachePoisoning,
+            VulnerabilityClass::RateLimitBypass,
         ]
         .iter()
         .map(|c| c.as_str().into_owned())

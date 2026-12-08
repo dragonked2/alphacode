@@ -279,6 +279,10 @@ async fn orchestrate(
         // profile so the preflight can never disagree with the run.
         let preview = BugBountyOrchestrator::new(target);
         if preview.initialize().await.is_ok() {
+            // Apply the same host-dependent binding the run applies, so the
+            // preflight's "missing" list and skipped steps are the ones the
+            // run will actually use.
+            preview.bind_tool_availability().await;
             let mut planned_tools: Vec<String> = preview
                 .get_pending_tasks()
                 .await
@@ -336,6 +340,9 @@ async fn orchestrate(
 
     if dry_run {
         orchestrator.initialize().await?;
+        // The dry run must describe the plan that would actually run, so it
+        // applies the same tool-availability binding the run does.
+        orchestrator.bind_tool_availability().await;
         let tasks = orchestrator.get_pending_tasks().await;
         if json {
             let rows: Vec<_> = tasks

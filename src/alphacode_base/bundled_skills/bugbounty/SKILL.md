@@ -222,6 +222,30 @@ A class probed only through browser eval or hand-pasted curl
 cookies is `needs_follow_up` with the reason recorded — not a
 negative.
 
+### First-contact cookies are session state, not decoration
+
+Many targets set a cookie on first contact — a session, consent,
+bot-gate or routing cookie — and refuse, redirect or serve a stub
+until that cookie comes back. That cookie is part of the target's
+session state, and losing it loses the target:
+
+- **Work gated targets through a cookie-persisting path**: an
+  `httpflow` session (its per-actor jar captures `Set-Cookie` and
+  replays it) or the browser. The first response's `Set-Cookie` is
+  captured before the second request is even planned.
+- **If curl is genuinely unavoidable**, give it one jar file per
+  actor and pass the *same* file to `-c` and `-b` on every request.
+  Bare stateless curl — no jar — re-arrives as a stranger on every
+  call: against a gated target it burns the budget at the gate and
+  records nothing about the application behind it.
+- **A negative recorded through a gate you never passed is not a
+  negative.** If every response was the gate's refusal or redirect,
+  the class behind the gate is `not-tried` (or `needs_follow_up`
+  with "gate cookie never persisted" as the reason), never
+  tested-not-vulnerable. Check for this before recording any
+  negative on a fresh target: did any response in the session
+  actually come from the application?
+
 Record the actor, object ownership, workflow state, request fingerprint, and
 observed result with each completed experiment. On resume, reuse that evidence
 when the scope and prerequisites still match. Repeat a probe only to resolve a
@@ -647,6 +671,17 @@ it yourself, and the discipline is:
 - **Every class ends in one of four states** — not-tried, tried,
   confirmed, or ruled-out *with a reason*. A class with no entry is
   not-tried by default; silence is never a fifth state called "fine".
+- **The first pass is breadth-first.** Before any class gets a
+  second, deeper round, every class on the checklist gets its
+  minimum honest probe on the primary in-scope surface — one real
+  test per class, recorded as tried (with its PROBE record when
+  negative) or ruled-out with its reason. The measured failure this
+  prevents: a hunt that deep-dived a handful of classes and wrapped
+  up with the large majority of the checklist never touched at all —
+  the misses were not failed tests, they were tests never run.
+  Depth-first follow-up starts only once the sweep has touched
+  every class; "depth wins" below governs that follow-up, not the
+  first pass.
 - **Choose the next action from the not-tried list.** When the
   current line of investigation stalls or completes, the next probe
   comes from an untried class on an in-scope surface before it comes

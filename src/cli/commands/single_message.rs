@@ -67,45 +67,103 @@ pub async fn run_single_message_command(
     } else {
         "plain"
     };
-    let mut supervisor = super::run_supervisor::RunSupervisor::new(agent.session_id(), mode);
-    let outcome: Result<()> = async {
-        if emit_json {
-            let text = run_single_message_command_capture_with_auto_poke(
-                &mut agent,
-                &mut supervisor,
-                message,
-            )
-            .await?;
-            let report = RunCommandReport {
-                session_id: agent.session_id().to_string(),
-                provider: provider.name().to_string(),
-                text,
-                usage: agent.last_usage().clone(),
-                run_record: supervisor
-                    .record_path()
-                    .map(|path| path.display().to_string()),
-            };
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else if emit_ndjson {
-            run_single_message_command_ndjson(
-                &mut agent,
-                &mut supervisor,
-                provider.clone(),
-                message,
-            )
-            .await?;
-        } else {
-            run_single_message_command_plain_with_auto_poke(&mut agent, &mut supervisor, message)
+    // Stall auto-resume (orchestration layer only — the provider retry
+    // core is untouched): when the supervisor aborts a turn for a
+    // transport stall, the run resumes the *same session* with a
+    // continuation message instead of dying on the first hang. The
+    // AlphaBench v1.1.38 run needed two manual resumes to finish; the
+    // session state (todos, findings ledger, coverage ledger, recorded
+    // evidence) persists across resumes, so a resumed attempt picks up
+    // where the stalled one stopped. Bounded by AutoResumePolicy; a
+    // stall past the bound is reported exactly as before.
+    let resume_policy = super::run_supervisor::AutoResumePolicy::from_env();
+    let mut resumes_used: u32 = 0;
+    let mut attempt_message = message.to_string();
+    loop {
+        let mut supervisor = super::run_supervisor::RunSupervisor::new(agent.session_id(), mode);
+        let outcome: Result<()> = async {
+            if emit_json {
+                let text = run_single_message_command_capture_with_auto_poke(
+                    &mut agent,
+                    &mut supervisor,
+                    &attempt_message,
+                )
                 .await?;
+                let report = RunCommandReport {
+                    session_id: agent.session_id().to_string(),
+                    provider: provider.name().to_string(),
+                    text,
+                    usage: agent.last_usage().clone(),
+                    run_record: supervisor
+                        .record_path()
+                        .map(|path| path.display().to_string()),
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if emit_ndjson {
+                run_single_message_command_ndjson(
+                    &mut agent,
+                    &mut supervisor,
+                    provider.clone(),
+                    &attempt_message,
+                )
+                .await?;
+            } else {
+                run_single_message_command_plain_with_auto_poke(
+                    &mut agent,
+                    &mut supervisor,
+                    &attempt_message,
+                )
+                .await?;
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        match outcome {
+            Ok(()) => {
+                supervisor.finish("completed", None);
+                return Ok(());
+            }
+            Err(err) => {
+                let stall_kind = err
+                    .downcast_ref::<super::run_supervisor::StallError>()
+                    .map(|stall| stall.kind());
+                match stall_kind {
+                    Some(kind) if resume_policy.allows(kind, resumes_used) => {
+                        resumes_used += 1;
+                        // stderr, never stdout: capture mode parses
+                        // stdout as the JSON report.
+                        //
+                        // The session id is deliberately not printed here:
+                        // logging a session identifier in cleartext is a
+                        // CodeQL "cleartext logging of sensitive information"
+                        // finding, and the run is already identified by the
+                        // supervisor record on disk. "the same session" is
+                        // enough for an operator reading the retry notice.
+                        eprintln!(
+                            "alphacode run: the turn stalled ({}) — auto-resuming the same \
+                             session (resume {} of {}). Set {}=0 to disable.",
+                            err,
+                            resumes_used,
+                            resume_policy.max_resumes,
+                            super::run_supervisor::AUTO_RESUME_ENV,
+                        );
+                        attempt_message =
+                            super::run_supervisor::AUTO_RESUME_CONTINUATION_MESSAGE.to_string();
+                        // The stalled attempt's record already carries
+                        // its "stalled" verdict; the next attempt's
+                        // supervisor overwrites the record as running,
+                        // and the final attempt's outcome is what the
+                        // record ends with.
+                        continue;
+                    }
+                    _ => {
+                        supervisor.finish("failed", Some(err.to_string()));
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
-    .await;
-    match &outcome {
-        Ok(()) => supervisor.finish("completed", None),
-        Err(err) => supervisor.finish("failed", Some(err.to_string())),
-    }
-    outcome
 }
 
 pub(super) fn run_command_auto_poke_enabled() -> bool {
@@ -316,6 +374,55 @@ pub(super) fn build_run_poke_message(incomplete: &[crate::todo::TodoItem]) -> St
     crate::todo::build_auto_poke_message(incomplete.len())
 }
 
+/// What a run loop should do with an incomplete-todo follow-up, decided
+/// once here so the plain, capture and ndjson loops cannot drift apart.
+pub(super) enum IncompletePokeAction {
+    /// Stop: the incomplete set is not moving and the rotation poke
+    /// already failed to move it.
+    Futile,
+    /// Stop: the turn budget is exhausted.
+    LimitReached,
+    /// Poke with the follow-up's own message.
+    Poke,
+    /// Poke with the rotation message: park the stuck line with a
+    /// recorded reason and start the next unfinished item, instead of
+    /// counting the same line toward termination.
+    Rotate(String),
+}
+
+pub(super) fn incomplete_poke_action(
+    tracker: &mut RunPokeProgressTracker,
+    todos: &[crate::todo::TodoItem],
+    session_id: &str,
+    turns_completed: usize,
+    max_turns: Option<usize>,
+) -> IncompletePokeAction {
+    // Session movement is half of the tracker's progress test: a poke
+    // is only "no progress" when the todo set is unchanged *and* the
+    // session's cumulative tokens did not grow.
+    let progress_tokens =
+        crate::session_metrics::snapshot(session_id, std::time::Duration::from_secs(3600))
+            .map(|snapshot| snapshot.cumulative_total_tokens)
+            .unwrap_or(0);
+    match tracker.record_incomplete_poke(todos, progress_tokens) {
+        RunPokeVerdict::Futile => IncompletePokeAction::Futile,
+        RunPokeVerdict::Rotate => {
+            if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                IncompletePokeAction::LimitReached
+            } else {
+                IncompletePokeAction::Rotate(crate::todo::build_run_rotation_poke_message(todos))
+            }
+        }
+        RunPokeVerdict::KeepPoking => {
+            if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
+                IncompletePokeAction::LimitReached
+            } else {
+                IncompletePokeAction::Poke
+            }
+        }
+    }
+}
+
 pub(crate) fn build_run_todo_validation_message(
     todos: &[crate::todo::TodoItem],
     allow_confidence_spike_challenge: bool,
@@ -473,27 +580,44 @@ pub(super) async fn run_single_message_command_plain_with_auto_poke(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
-                if poke_progress.record_incomplete_poke(&todos) {
-                    eprintln!(
-                        "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes; {} todo(s) are still unfinished.",
-                        count
-                    );
-                    break;
-                }
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    if let Some(max_turns) = max_turns {
+                match incomplete_poke_action(
+                    &mut poke_progress,
+                    &todos,
+                    agent.session_id(),
+                    turns_completed,
+                    max_turns,
+                ) {
+                    IncompletePokeAction::Futile => {
                         eprintln!(
-                            "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
+                            "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes, and rotating to the next unfinished item did not move it either; {} todo(s) are still unfinished.",
+                            count
+                        );
+                        break;
+                    }
+                    IncompletePokeAction::LimitReached => {
+                        if let Some(max_turns) = max_turns {
+                            eprintln!(
+                                "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
+                                count
+                            );
+                        }
+                        break;
+                    }
+                    IncompletePokeAction::Rotate(rotation) => {
+                        next_message = rotation;
+                        eprintln!(
+                            "The incomplete todo list is not moving; we rotated the agent to the next unfinished item instead of stopping. {} todo(s) are still unfinished.",
                             count
                         );
                     }
-                    break;
+                    IncompletePokeAction::Poke => {
+                        next_message = message;
+                        eprintln!(
+                            "{} incomplete todo(s). We poked the agent for you. Set ALPHACODE_RUN_AUTO_POKE=0 to disable.",
+                            count
+                        );
+                    }
                 }
-                next_message = message;
-                eprintln!(
-                    "{} incomplete todo(s). We poked the agent for you. Set ALPHACODE_RUN_AUTO_POKE=0 to disable.",
-                    count
-                );
             }
             None => break,
         }
@@ -578,23 +702,40 @@ pub(super) async fn run_single_message_command_capture_with_auto_poke(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
-                if poke_progress.record_incomplete_poke(&todos) {
-                    outputs.push(format!(
-                        "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes; {} todo(s) are still unfinished.",
-                        count
-                    ));
-                    break;
-                }
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    if let Some(max_turns) = max_turns {
+                match incomplete_poke_action(
+                    &mut poke_progress,
+                    &todos,
+                    agent.session_id(),
+                    turns_completed,
+                    max_turns,
+                ) {
+                    IncompletePokeAction::Futile => {
                         outputs.push(format!(
-                            "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
+                            "We stopped poking: the incomplete todo list has not changed across {MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES} consecutive pokes, and rotating to the next unfinished item did not move it either; {} todo(s) are still unfinished.",
                             count
                         ));
+                        break;
                     }
-                    break;
+                    IncompletePokeAction::LimitReached => {
+                        if let Some(max_turns) = max_turns {
+                            outputs.push(format!(
+                                "We stopped poking after {max_turns} turn(s); {} todo(s) are still unfinished.",
+                                count
+                            ));
+                        }
+                        break;
+                    }
+                    IncompletePokeAction::Rotate(rotation) => {
+                        outputs.push(format!(
+                            "The incomplete todo list is not moving; we rotated the agent to the next unfinished item instead of stopping. {} todo(s) are still unfinished.",
+                            count
+                        ));
+                        next_message = rotation;
+                    }
+                    IncompletePokeAction::Poke => {
+                        next_message = message;
+                    }
                 }
-                next_message = message;
             }
             None => break,
         }
@@ -771,42 +912,65 @@ pub(super) async fn run_single_message_command_ndjson(
                 continue;
             }
             Some(RunAutoPokeFollowUp::Incomplete { count, message }) => {
-                if poke_progress.record_incomplete_poke(&todos) {
-                    write_json_line(
-                        &mut stdout,
-                        &serde_json::json!({
-                            "type": "auto_poke_stopped",
-                            "session_id": session_id,
-                            "incomplete_todos": count,
-                            "reason": "no_progress",
-                        }),
-                    )?;
-                    break;
-                }
-                if run_command_auto_poke_limit_reached(turns_completed, max_turns) {
-                    if let Some(max_turns) = max_turns {
+                match incomplete_poke_action(
+                    &mut poke_progress,
+                    &todos,
+                    &session_id,
+                    turns_completed,
+                    max_turns,
+                ) {
+                    IncompletePokeAction::Futile => {
                         write_json_line(
                             &mut stdout,
                             &serde_json::json!({
                                 "type": "auto_poke_stopped",
                                 "session_id": session_id,
                                 "incomplete_todos": count,
-                                "max_turns": max_turns,
+                                "reason": "no_progress",
+                            }),
+                        )?;
+                        break;
+                    }
+                    IncompletePokeAction::LimitReached => {
+                        if let Some(max_turns) = max_turns {
+                            write_json_line(
+                                &mut stdout,
+                                &serde_json::json!({
+                                    "type": "auto_poke_stopped",
+                                    "session_id": session_id,
+                                    "incomplete_todos": count,
+                                    "max_turns": max_turns,
+                                }),
+                            )?;
+                        }
+                        break;
+                    }
+                    IncompletePokeAction::Rotate(rotation) => {
+                        next_message = rotation;
+                        write_json_line(
+                            &mut stdout,
+                            &serde_json::json!({
+                                "type": "auto_poke",
+                                "session_id": session_id,
+                                "incomplete_todos": count,
+                                "rotated": true,
+                                "message": next_message,
                             }),
                         )?;
                     }
-                    break;
+                    IncompletePokeAction::Poke => {
+                        next_message = message;
+                        write_json_line(
+                            &mut stdout,
+                            &serde_json::json!({
+                                "type": "auto_poke",
+                                "session_id": session_id,
+                                "incomplete_todos": count,
+                                "message": next_message,
+                            }),
+                        )?;
+                    }
                 }
-                next_message = message;
-                write_json_line(
-                    &mut stdout,
-                    &serde_json::json!({
-                        "type": "auto_poke",
-                        "session_id": session_id,
-                        "incomplete_todos": count,
-                        "message": next_message,
-                    }),
-                )?;
             }
             None => break,
         }

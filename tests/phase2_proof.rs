@@ -34,15 +34,22 @@ use alphacode::alphacode_task_types::{TodoGoal, TodoItem, TodoPlan};
 
 #[test]
 fn bridge_asset_verification_fails_closed_without_a_pin() {
-    // The in-tree pin table is intentionally empty: no real release digest
-    // existed in the repository when the check was added, and inventing one
-    // would be worse than refusing. This test pins that state so the table
-    // cannot silently gain a fabricated entry, and so the fail-closed path
-    // is exercised end to end.
+    // The in-tree pin table carries the real browser-bridge release digests
+    // (each verified against the release's own checksums), so it is no longer
+    // empty. Every entry must be a well-formed lowercase SHA-256 — an empty or
+    // truncated row would make a pin that can never match, which is as bad as
+    // a fabricated one — and any asset that is *not* pinned must still fail
+    // closed.
     assert!(
-        PINNED_BRIDGE_ASSET_SHA256.is_empty(),
-        "pin table must stay empty until a maintainer adds a real release digest"
+        !PINNED_BRIDGE_ASSET_SHA256.is_empty(),
+        "the bridge pin table must carry the real release digests"
     );
+    for (name, digest) in PINNED_BRIDGE_ASSET_SHA256 {
+        assert!(
+            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "pin for {name} must be a 64-character SHA-256 hex digest, got {digest:?}"
+        );
+    }
     let asset = "phase2-proof-asset";
     assert_eq!(pinned_bridge_asset_sha256(asset), None);
     let error = verify_bridge_asset(asset, b"downloaded bytes")

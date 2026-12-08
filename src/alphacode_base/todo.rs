@@ -413,6 +413,40 @@ pub fn build_auto_poke_message(incomplete_count: usize) -> String {
 /// renderer treats it like every other synthetic continuation.
 pub const DEFERRED_WORK_CONTINUATION_MESSAGE: &str = "Your last message reported the task as partial or listed steps as not done, then stopped. Continue now with the next unfinished step and keep working until the task is complete. Do not end with another checkpoint summary, status report, or an offer to continue.";
 
+/// Opening of the rotation continuation (see
+/// [`build_run_rotation_poke_message`]). A prefix rather than a full
+/// message because the builder appends the run's own unfinished items.
+pub const TODO_ROTATION_CONTINUATION_PREFIX: &str = "You have made no measurable progress on the current unfinished items across several check-ins.";
+
+/// Build the rotation continuation a headless run sends when the
+/// incomplete set has not moved across the whole no-progress budget.
+///
+/// The failure this answers (AlphaBench v1.1.38 run): the agent was
+/// stopped for "no progress" with six of its own todos unfinished —
+/// the pokes kept asking for the same stuck line, and the run counted
+/// them toward termination instead of redirecting the agent. The
+/// rotation names the unfinished items and orders a switch: park the
+/// current line *with a recorded reason* (a ruled-out note, a PROBE
+/// record, a missing prerequisite) and start the next unfinished item
+/// — in a hunt, the next not-tried class on the coverage checklist,
+/// breadth before depth.
+pub fn build_run_rotation_poke_message(todos: &[TodoItem]) -> String {
+    let incomplete: Vec<&TodoItem> = todos
+        .iter()
+        .filter(|todo| !todo_is_complete(todo) && todo.status != "cancelled")
+        .collect();
+    let mut message = format!(
+        "{TODO_ROTATION_CONTINUATION_PREFIX} Do not keep pushing on the same line. \
+         Park the item you are stuck on: record why it is blocked or deferred (a ruled-out \
+         reason, a PROBE record, a missing prerequisite), then move to the NEXT unfinished \
+         todo and start it now. In a hunt, that means the next not-tried class on the \
+         coverage checklist — breadth before depth. Do not end with a summary of what \
+         remains; do the next item."
+    );
+    append_named_todos(&mut message, "Unfinished items:", &incomplete);
+    message
+}
+
 /// Explicit unfinished work in the reply's own Markdown task state.
 /// Quoted examples and code fences are data, not the assistant's task state.
 pub fn text_defers_remaining_work(text: &str) -> bool {
@@ -716,6 +750,7 @@ fn canonical_gate_text(message: &str) -> &str {
 pub fn is_auto_poke_message(message: &str) -> bool {
     let trimmed = canonical_gate_text(message);
     is_incomplete_poke(trimmed)
+        || trimmed.starts_with(TODO_ROTATION_CONTINUATION_PREFIX)
         || trimmed.starts_with(DEFERRED_WORK_CONTINUATION_MESSAGE)
         || trimmed.starts_with(TODO_CLOSED_FEEDBACK_LOOP_CONTINUATION_MESSAGE)
         || trimmed.starts_with(LEGACY_TODO_HILL_CLIMBABILITY_CONTINUATION_MESSAGE)
@@ -755,6 +790,9 @@ pub fn auto_poke_display_summary(message: &str) -> Option<&'static str> {
     }
     if trimmed.starts_with(TODO_GATE_DIGEST_PREFIX) {
         return Some("Reviewing outstanding validation...");
+    }
+    if trimmed.starts_with(TODO_ROTATION_CONTINUATION_PREFIX) {
+        return Some("Rotating to the next unfinished item...");
     }
     if trimmed.starts_with(todo_gate_repeat_prefix()) {
         return Some("Rechecking unresolved evidence...");
