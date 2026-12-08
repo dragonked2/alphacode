@@ -132,11 +132,17 @@ pub async fn run_single_message_command(
                         resumes_used += 1;
                         // stderr, never stdout: capture mode parses
                         // stdout as the JSON report.
+                        //
+                        // The session id is deliberately not printed here:
+                        // logging a session identifier in cleartext is a
+                        // CodeQL "cleartext logging of sensitive information"
+                        // finding, and the run is already identified by the
+                        // supervisor record on disk. "the same session" is
+                        // enough for an operator reading the retry notice.
                         eprintln!(
-                            "alphacode run: the turn stalled ({}) — auto-resuming session {} \
-                             (resume {} of {}). Set {}=0 to disable.",
+                            "alphacode run: the turn stalled ({}) — auto-resuming the same \
+                             session (resume {} of {}). Set {}=0 to disable.",
                             err,
-                            agent.session_id(),
                             resumes_used,
                             resume_policy.max_resumes,
                             super::run_supervisor::AUTO_RESUME_ENV,
