@@ -5,6 +5,8 @@ pub mod bench;
 pub mod build_readiness;
 pub mod bypass;
 pub mod chain;
+pub mod class_proof;
+
 pub mod concurrency_audit;
 pub mod context;
 pub mod control_ledger;
@@ -18,6 +20,7 @@ pub mod effort_planner;
 pub mod engagement;
 pub mod evidence;
 pub mod finding;
+pub mod flag_provenance;
 pub mod gap_audit;
 pub mod hunt_strategy;
 pub mod hypothesis;

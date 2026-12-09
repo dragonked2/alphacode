@@ -4,6 +4,71 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.39]
+
+This is the cut that lands the AlphaBench run fixes and the modules the 1.1.38
+notes described but that reached `main` only *after* the 1.1.38 tag — the
+Connectors hub, the bug-bounty proof/provenance core, and the GUI chat-opening
+fixes first ship in a release here. It also repairs the CI regressions those
+merges left behind, so `main` is green again.
+
+### Added
+
+- **Connectors hub (MCP).** A status store and a probe-before-save flow behind
+  a Settings → Connectors surface. Project-local servers are listed but never
+  run; copying one into your own config is an explicit action that refuses to
+  clobber a connector you already own.
+- **Bug-bounty proof discipline.** A class→proof table covers the ten classes
+  the AlphaBench run claimed without proof, adding artifact kinds for
+  open-redirect landing and rate-limit counts and a stored-XSS proof that
+  requires execution for a *different* principal than the author.
+- **Flag provenance.** A flag counts only when it appears verbatim in a
+  recorded response; slug-shaped values completed from the class name are
+  flagged, and an unproven flag claim now fails verification and propagates
+  through `Finding::is_reportable` and report verification.
+- **Raw HTTP tool.** Full control over the request line, headers and body for
+  cases the higher-level tools cannot express.
+- **Route session guard.** A session-layer guard with per-route caps, visible
+  queueing and a stall circuit breaker, built around the frozen retry core.
+- **Seven hunt skills** with per-class request budgets, and a structured
+  `FINDING` line as the default output.
+- **AlphaBench run fixes.** The browser-bridge installer pins the eight real
+  v0.10.1 assets (verified three ways); stall errors are typed and
+  `alphacode run` auto-resumes a stalled session up to a bounded number of
+  times; the auto-poke tracker counts progress by tokens as well as todos and
+  rotates a stuck line before it stops; the GUI renders the images a turn
+  produced, and says so when Muse cannot deliver them.
+
+### Changed
+
+- **`webfetch` loopback allowlist.** A fetch may reach loopback only when the
+  session's declared engagement scope is user-directed, re-derived on every
+  redirect hop. Everything else — RFC 1918, link-local, CGNAT, metadata names
+  and addresses, mixed loopback+private resolutions — stays fail-closed, and
+  the allowance never comes from tool input.
+- **Plan construction is host-independent again.** Tool-availability binding
+  moved out of `initialize`/`repair_plan_for_profile` into a
+  `bind_tool_availability` step the run entry points call, so the plan no
+  longer depends on which recon binaries happen to be installed.
+- **Chat opening and switching.** The GUI opens the last-used chat on startup
+  instead of a blank draft, stays on the chat it came from when a switch fails,
+  reopens chats the daemon still lists as live, keeps the open chat when the
+  workspace folder changes, and removes the flashes and jumps when switching,
+  loading and deleting chats.
+
+### Fixed
+
+- **`webfetch` lib build under `-D warnings`.** The fixed-false `guard_target`
+  wrapper is used only by the SSRF tests; it is now `expect(dead_code)` under
+  `cfg(not(test))` instead of a hard build error in the lib-only CI jobs.
+- **Regressions from the merged revival branches.** `copy_project_server` again
+  rejects re-copying a connector you already own, and the orchestrator/executor
+  test suite is hermetic again (see *Changed* above).
+- **Bridge-pin phase-2 test** asserts the live invariant (pins well-formed,
+  unpinned assets still fail closed) rather than an empty table.
+- **Auto-resume notice** no longer logs the session id (a CodeQL cleartext
+  logging finding).
+
 ## [1.1.38]
 
 This release folds thirteen concurrent improvement branches into one cut. It is

@@ -247,3 +247,35 @@ Proof = one harmless arithmetic marker evaluated server-side, then `id`/`hostnam
 - [ ] Sandbox state: escaped or unsandboxed, and the escape path if used
 - [ ] Impact statement bounded to what was proven (RCE as which user)
 - [ ] No persistence, no shell, no data beyond proof
+
+## ATTEMPT GUARANTEE — SSI (SERVER-SIDE INCLUDES) RIDES THIS SKILL
+
+The taxonomy has no SSI class of its own (ESI is a different,
+edge-side mechanism and is labelled unsupported for web targets);
+SSI findings are filed under this template-injection family, with
+the class named honestly in the report. The attempt is its own
+probe set — template expressions do not exercise it:
+
+```
+[ ] SUBMIT include directives in every reflected/stored field that
+    lands in a served page (names, comments, profile fields, error
+    pages, static-ish .shtml/.stm/.shtm surfaces first):
+      <!--#echo var="DATE_LOCAL" -->
+      <!--#include file="ssi-marker.txt" -->   (a file you placed
+                                                or a known file)
+      <!--#exec cmd="id" -->                    (only where the
+                                                program's scope
+                                                allows; the echo
+                                                probe is the default)
+[ ] READ THE SINK: fetch the page the field renders on and look for
+    the directive EXECUTED (the date value, the included content,
+    the command output) vs served literally — literal text means
+    the parser never ran; record which
+[ ] A stored field's sink may be a different page or a delayed
+    render (email, PDF, admin view) — the submit-then-read rule
+    from hunt-xss applies unchanged
+```
+Proof: the executed directive's output in the served response. An
+echo-directive hit with a benign variable is the complete proof for
+the class; `#exec` escalation follows this skill's normal proof
+discipline and stops at the first `id` output.

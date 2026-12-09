@@ -1318,6 +1318,8 @@ mod chat_lifecycle;
 
 mod runtime_context;
 
+mod mcp_admin;
+
 mod configuration;
 
 mod slash_commands;

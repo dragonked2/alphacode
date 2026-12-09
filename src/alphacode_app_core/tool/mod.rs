@@ -80,6 +80,7 @@ mod patch;
 mod plan;
 mod python;
 mod qsreplace;
+mod rawhttp;
 mod read;
 pub mod recon_common;
 mod repeat_guard;
@@ -1140,6 +1141,7 @@ impl Registry {
                 "httpflow",
                 httpflow::HttpFlowTool::new,
             );
+            Self::insert_tool(&mut m, "http", rawhttp::HttpTool);
             Self::insert_tool(
                 &mut m,
                 "authorization_review",
@@ -2533,12 +2535,17 @@ impl Registry {
                     }
                 }
 
-                // Notify client of MCP status
+                // Notify client of MCP status. Failed servers are sent as
+                // "name:failed" so clients can tell them apart from ones
+                // still connecting (previously they simply never appeared).
                 if let Some(tx) = event_tx {
-                    let servers: Vec<String> = server_counts
+                    let mut servers: Vec<String> = server_counts
                         .into_iter()
                         .map(|(name, count)| format!("{}:{}", name, count))
                         .collect();
+                    for (name, _) in &failures {
+                        servers.push(format!("{}:failed", name));
+                    }
                     let _ = tx.send(crate::protocol::ServerEvent::McpStatus { servers });
                 }
             });

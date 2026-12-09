@@ -182,3 +182,29 @@ Single-object BOLA (own two accounts)      (finding)
 - [ ] Rate-limit key identified; bypass shown on a consequential endpoint
 - [ ] Deprecated route evidence: where it was found, why it is still live
 - [ ] Impact counted in records/users reachable, not requests sent
+
+## ATTEMPT GUARANTEE — MASS ASSIGNMENT IS A READ-BACK TEST
+
+The one-line mass-assignment probe in DIFFERENTIAL is where hunts
+stop; the class is missed because nobody reads the object back. For
+every create and update endpoint in the plan, the class is
+recordable as tested only after:
+
+```
+[ ] SUBMIT: the create/update payload carries the privileged-field
+    set for the resource's shape — role, is_admin, admin, verified,
+    email_verified, tenant_id, account_id, plan, price_tier,
+    balance, credits, status, permissions — one request with the
+    full set, then per-field requests for any field the full-set
+    request does not settle
+[ ] READ BACK: the object is re-fetched (GET detail + the list view)
+    and each field compared: stuck, ignored, or rejected — recorded
+    per field, not as a vibe
+[ ] Nested forms attempted where the API takes them:
+    {"user": {"role": "admin"}}, dot keys, and the framework's
+    parameter wrapper — mass assignment hides in parsers too
+```
+A field that stuck is proven by the read-back; privilege-shaped
+fields escalate to `hunt-privilege-escalation` for the action proof.
+A 200 response echoing the field is NOT the read-back — servers echo
+what they ignored.

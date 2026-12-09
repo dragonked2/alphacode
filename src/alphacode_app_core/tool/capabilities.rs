@@ -51,6 +51,7 @@ pub(crate) fn family(name: &str) -> &'static str {
         | "authorization_review"
         | "ctf_web_recon"
         | "httpflow"
+        | "http"
         | "jwt"
         | "subfinder"
         | "dnsx"
@@ -101,6 +102,9 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
         "ffuf" | "feroxbuster" | "gobuster" => "content discovery fuzz paths directories",
         "httpflow" => {
             "http request response replay headers cookies actor comparison authorization sessions paywall preview content comparison"
+        }
+        "http" => {
+            "raw http request smuggling duplicate headers host header override chunked transfer encoding desync timing"
         }
         "jwt" => "json web token inspect decode",
         "cad_inspect" => {
@@ -216,6 +220,7 @@ pub(crate) fn brief(names: &[String], advertised: &[ToolDefinition], compact: bo
         ),
         ("scrapling", "page extraction and JavaScript rendering"),
         ("httpflow", "stateful HTTP comparisons"),
+        ("http", "raw HTTP requests with full wire control"),
         ("bg", "inspect, wait for and manage background work"),
     ] {
         if !described.contains(name) && names.iter().any(|allowed| allowed == name) {

@@ -21,18 +21,59 @@ const GITHUB_API_LATEST: &str =
 // managed deployment, in the per-asset environment variable documented on
 // `pinned_bridge_asset_sha256`).
 //
-// FAIL CLOSED: the pinned table below is intentionally EMPTY. No digest was
-// present anywhere in this repository when this check was added, and
-// inventing one would be worse than useless — a fabricated pin either never
-// matches (breaking installs confusingly) or, worse, is mistaken for a real
-// verified digest. With no pin, `verify_bridge_asset` refuses the download
-// and nothing is written or executed. A maintainer cutting a bridge release
-// must add an entry here — `("<asset name>", "<lowercase hex sha256>")` —
-// computed from the release artifact they built/signed, in the same commit
-// that bumps the bridge, exactly like a lockfile update.
+// FAIL CLOSED: an asset with no entry in the pinned table below is
+// refused — nothing is written or executed. The table now carries the
+// digests for bridge release **v0.10.1** (the release
+// `download_browser_binary` fetches as "latest"). Each digest was
+// computed from the downloaded release artifact and cross-checked
+// three ways — local `sha256sum`, the release's own `checksums.txt`,
+// and the GitHub API's per-asset digest — all in agreement
+// (verified 2026-12-07). Before this, the table was empty, so the
+// installer refused *its own* shipped bridge asset and the browser
+// bridge could never be installed at all.
+//
+// MAINTENANCE: the installer fetches the *latest* bridge release, so
+// when a new bridge release ships, these pins stop matching and
+// installs fail closed until the table is bumped — that is the
+// intended behaviour, exactly like a lockfile. Bump the table in the
+// same commit that adopts the new bridge release, computing each
+// digest from the real release artifact (never copied from an older
+// release, never invented). The bridge release ships no linux-arm64
+// assets, so none are pinned; that platform's install fails earlier,
+// with "no download available", and is a separate gap.
 pub const PINNED_BRIDGE_ASSET_SHA256: &[(&str, &str)] = &[
-    // Example shape only (do not uncomment without a real, release-derived
-    // digest): ("browser-linux-x64", "0000…"),
+    (
+        "browser-linux-x64",
+        "6cd6823155bb0c7f9103a3271db240ead7e1f970ef8a51c7d9ef118740dbbaf3",
+    ),
+    (
+        "browser-macos-arm64",
+        "3053729c268a1122aceda5b6caf0c10d2be385e62823fd955d651cffddca9871",
+    ),
+    (
+        "browser-macos-x64",
+        "431b915fc6d21eed21847859b875af0bfb46f7998b9bb648ef18e612f36af3a1",
+    ),
+    (
+        "browser-windows-x64.exe",
+        "2bf7bebb25c4ab8cbcf88776a64a3c7143f4d7d00e134ca26d7620ee8703ac8b",
+    ),
+    (
+        "host-linux-x64",
+        "98b8f06ecb5828436eb20f384d18a4398c1b3cd18817e150842c369948357c97",
+    ),
+    (
+        "host-macos-arm64",
+        "b09e69ab7ee56e7e04bf952348d38544ebbf203a4174249c3547fb7dfd3cb6bb",
+    ),
+    (
+        "host-macos-x64",
+        "91d07a5f7f1d3598c96976207b67b8bd72a376162094006761e7ec5c04b3a644",
+    ),
+    (
+        "host-windows-x64.exe",
+        "b8f8076aaaa26cb112ed2aa9f081c5290941e6144af7ddde7c035735b4eb0931",
+    ),
 ];
 
 /// The pinned SHA-256 (lowercase hex) expected for `asset_name`, if any.
@@ -45,14 +86,14 @@ pub const PINNED_BRIDGE_ASSET_SHA256: &[(&str, &str)] = &[
 /// without rebuilding alphacode; it is never populated implicitly.
 ///
 /// RELEASE CHECKLIST (bridge releases): in the *same commit* that bumps the
-/// bridge, populate [`PINNED_BRIDGE_ASSET_SHA256`] from the real bridge
-/// release digest — compute the SHA-256 from the exact release artifact
-/// being shipped (e.g. `sha256sum <asset>` on the built/signed file), add
-/// one `("<asset name>", "<lowercase hex sha256>")` entry per asset, and
-/// never copy a digest from an older release or invent one. Until an entry
-/// exists, installs fail closed by design. The env override above is an
-/// operator escape hatch for self-built artifacts, not a substitute for
-/// populating the table in a release commit.
+/// bridge, refresh [`PINNED_BRIDGE_ASSET_SHA256`] from the real bridge
+/// release digests — compute the SHA-256 from the exact release artifact
+/// being shipped (e.g. `sha256sum <asset>` on the built/signed file), keep
+/// one `("<asset name>", "<lowercase hex sha256>")` entry per shipped
+/// asset, and never copy a digest from an older release or invent one. An
+/// asset with no entry fails closed by design. The env override above is
+/// an operator escape hatch for self-built artifacts, not a substitute for
+/// refreshing the table in a release commit.
 pub fn pinned_bridge_asset_sha256(asset_name: &str) -> Option<String> {
     if let Some((_, digest)) = PINNED_BRIDGE_ASSET_SHA256
         .iter()
@@ -1241,8 +1282,8 @@ pub async fn run_setup_command() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        bridge_action_probes, is_pong, parse_bridge_probe_results, sha256_hex,
-        verify_bridge_asset_with_pin,
+        PINNED_BRIDGE_ASSET_SHA256, bridge_action_probes, is_pong, parse_bridge_probe_results,
+        pinned_bridge_asset_sha256, sha256_hex, verify_bridge_asset_with_pin,
     };
     use serde_json::json;
 
@@ -1282,6 +1323,38 @@ mod tests {
             verify_bridge_asset_with_pin("browser-linux-x64", b"abc", Some("not-a-hash")).is_err(),
             "malformed pin must fail closed"
         );
+    }
+
+    #[test]
+    fn every_shipped_bridge_asset_has_a_well_formed_pin() {
+        // The installer can only ever accept an asset whose name the
+        // platform asset functions can produce; every such name for
+        // the four shipped platforms must resolve to a pin, and every
+        // pin must be a well-formed digest. (The bridge release ships
+        // no linux-arm64 assets, so that platform has no names here.)
+        for name in [
+            "browser-linux-x64",
+            "browser-macos-arm64",
+            "browser-macos-x64",
+            "browser-windows-x64.exe",
+            "host-linux-x64",
+            "host-macos-arm64",
+            "host-macos-x64",
+            "host-windows-x64.exe",
+        ] {
+            let pin = pinned_bridge_asset_sha256(name)
+                .unwrap_or_else(|| panic!("no pin configured for shipped asset {name}"));
+            assert!(
+                pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+                "pin for {name} is malformed: {pin}"
+            );
+            // Wrong bytes must still fail against the real pin.
+            assert!(
+                verify_bridge_asset_with_pin(name, b"not the bridge", Some(&pin)).is_err(),
+                "pin for {name} must reject other bytes"
+            );
+        }
+        assert_eq!(PINNED_BRIDGE_ASSET_SHA256.len(), 8);
     }
 
     #[test]

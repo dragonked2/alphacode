@@ -1864,6 +1864,21 @@ pub async fn run_workflow(
             );
         }
     }
+    // Plan-time tool-availability binding: a task whose tool — and every
+    // fallback in its chain — is missing would fail as `tool_not_found` at
+    // run time; removing it now records a skip naming the install command
+    // and releases its dependents, instead of failing one task at a time.
+    // Done here rather than in `initialize` so plan construction stays a
+    // pure function of the target, and after resume repair so a tool
+    // uninstalled since the state was written cannot resurrect the task.
+    let bound = orchestrator.bind_tool_availability().await;
+    if !bound.is_empty() {
+        tracing::info!(
+            "plan-time tool availability: skipped {} task(s) whose tools are not installed: {}",
+            bound.len(),
+            bound.join(", ")
+        );
+    }
     write_workflow_receipt(orchestrator, dir, "running", None).await?;
     let result = execute_workflow(orchestrator, dir, &run).await;
     match result {

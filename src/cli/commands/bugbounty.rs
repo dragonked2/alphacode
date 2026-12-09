@@ -279,6 +279,10 @@ async fn orchestrate(
         // profile so the preflight can never disagree with the run.
         let preview = BugBountyOrchestrator::new(target);
         if preview.initialize().await.is_ok() {
+            // Apply the same host-dependent binding the run applies, so the
+            // preflight's "missing" list and skipped steps are the ones the
+            // run will actually use.
+            preview.bind_tool_availability().await;
             let mut planned_tools: Vec<String> = preview
                 .get_pending_tasks()
                 .await
@@ -302,6 +306,26 @@ async fn orchestrate(
                     missing.join(" ")
                 );
             }
+            // Plan-time tool-availability binding: steps initialize()
+            // already removed because their whole tool chain is
+            // missing. Printed from the preview's recorded skips (the
+            // profile skips were already printed above), so the plan
+            // the operator reads is the plan that will run.
+            let profile_skip_ids: std::collections::HashSet<String> =
+                crate::alphacode_app_core::bugbounty_orchestrator::plan_skips(
+                    &preview.target_profile,
+                )
+                .iter()
+                .map(|step| step.task_id.clone())
+                .collect();
+            for step in preview.skipped_plan_steps.read().await.iter() {
+                if !profile_skip_ids.contains(&step.task_id) {
+                    println!(
+                        "Skipped: {} ({}) — {}",
+                        step.task_id, step.tool, step.reason
+                    );
+                }
+            }
         }
         // Hunt-start scope confirmation (P-7): the effective scope is
         // printed before anything runs, in the same summary form the
@@ -316,6 +340,9 @@ async fn orchestrate(
 
     if dry_run {
         orchestrator.initialize().await?;
+        // The dry run must describe the plan that would actually run, so it
+        // applies the same tool-availability binding the run does.
+        orchestrator.bind_tool_availability().await;
         let tasks = orchestrator.get_pending_tasks().await;
         if json {
             let rows: Vec<_> = tasks
@@ -378,6 +405,18 @@ async fn orchestrate(
                     eprintln!("recovery: {hint}");
                 }
             }
+            // Partial emission: a failed or interrupted run must still
+            // say what it produced. The state snapshot in the output
+            // directory is resumable; name it, the progress so far, and
+            // the resume path instead of letting the run end on a bare
+            // error with its findings trapped in the state file.
+            let summary = orchestrator.get_summary().await;
+            eprintln!(
+                "STATUS: incomplete — partial results preserved in {}",
+                output_dir.display()
+            );
+            eprintln!("partial progress: {summary}");
+            eprintln!("re-run with --resume to continue from the preserved state");
             return Err(err);
         }
     };

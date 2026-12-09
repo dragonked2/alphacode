@@ -396,6 +396,34 @@
    {
     "key": "hunt-mobile-api",
     "path": "bundled_skills/bugbounty/hunt-mobile-api/SKILL.md"
+   },
+   {
+    "key": "hunt-command-injection",
+    "path": "bundled_skills/bugbounty/hunt-command-injection/SKILL.md"
+   },
+   {
+    "key": "hunt-privilege-escalation",
+    "path": "bundled_skills/bugbounty/hunt-privilege-escalation/SKILL.md"
+   },
+   {
+    "key": "hunt-information-disclosure",
+    "path": "bundled_skills/bugbounty/hunt-information-disclosure/SKILL.md"
+   },
+   {
+    "key": "hunt-sensitive-data-exposure",
+    "path": "bundled_skills/bugbounty/hunt-sensitive-data-exposure/SKILL.md"
+   },
+   {
+    "key": "hunt-misconfiguration",
+    "path": "bundled_skills/bugbounty/hunt-misconfiguration/SKILL.md"
+   },
+   {
+    "key": "hunt-session",
+    "path": "bundled_skills/bugbounty/hunt-session/SKILL.md"
+   },
+   {
+    "key": "hunt-crypto",
+    "path": "bundled_skills/bugbounty/hunt-crypto/SKILL.md"
    }
   ]
  },

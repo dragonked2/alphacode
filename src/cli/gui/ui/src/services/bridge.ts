@@ -5,6 +5,7 @@
 import type { TodoDisplayStatus } from '../utils/workflowState';
 import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
 import { reconcileSteers, type SteerEntry } from '../utils/steerQueue';
+import { imageListKey } from '../utils/imageSource';
 
 export type PromptImage = [mime: string, data: string];
 
@@ -146,6 +147,13 @@ export interface CapabilitySkillDescriptor {
   auto_invoke?: boolean;
 }
 
+export type McpServerState =
+  | 'connected'
+  | 'connecting'
+  | 'failed'
+  | 'disabled'
+  | 'blocked_project';
+
 export interface CapabilityMcpDescriptor {
   name: string;
   command?: string;
@@ -156,6 +164,57 @@ export interface CapabilityMcpDescriptor {
   project_local?: boolean;
   connected?: boolean;
   tools?: string[];
+  /** Recorded lifecycle state from the backend status store (payload v2).
+   * Absent on older backends — fall back to `connected`. */
+  state?: McpServerState;
+  /** Why the last connection attempt failed, when `state` is 'failed'. */
+  error?: string | null;
+  /** Env variable names only. Values never cross the bridge. */
+  env_keys?: string[];
+  shared?: boolean;
+}
+
+export interface McpProbeTool {
+  name: string;
+  description?: string | null;
+  inputSchema?: unknown;
+}
+
+export interface McpProbeError {
+  kind: string;
+  message: string;
+  detail?: string | null;
+}
+
+export interface McpProbeResult {
+  ok: boolean;
+  name?: string;
+  tools: McpProbeTool[];
+  error: McpProbeError | null;
+}
+
+export interface McpEnvRowPayload {
+  key: string;
+  mode: 'keep' | 'literal' | 'reference';
+  value?: string;
+}
+
+export interface McpServerDraftPayload {
+  command: string;
+  args: string[];
+  env: McpEnvRowPayload[];
+  shared: boolean;
+  enabled: boolean;
+}
+
+export interface McpMutationResult {
+  ok: boolean;
+  name?: string;
+  /** Whether the live session reloaded its MCP config immediately. When
+   * false the change is saved and applies to new sessions. */
+  reloaded?: boolean;
+  enabled?: boolean;
+  error?: string;
 }
 
 export interface CapabilitiesInfo {
@@ -473,6 +532,46 @@ function safeParseJson(raw: string): Record<string, unknown> {
 }
 
 const EMPTY_TURN_TIMING: TurnTiming = { startedAt: null, durationMs: null, outcome: null };
+
+/**
+ * Turn the backend's image records into transcript-ready sources.
+ *
+ * `side_pane_images` are full `RenderedImage`s (base64 pixels inline) produced
+ * by tools and provider-native image calls; they are the images the model
+ * actually rendered into the turn. `generated_images` only carry a filesystem
+ * `path` (no pixels), so they fall back to the workspace media route by path.
+ * Those paths are outside the active workspace, so the route refuses them, but
+ * recording the path still keeps the row from silently dropping the image.
+ */
+function imageDataToSources(
+  sidePane: unknown,
+  generated: unknown,
+): { dataUrl?: string; path?: string }[] {
+  const out: { dataUrl?: string; path?: string }[] = [];
+  const side = Array.isArray(sidePane) ? sidePane : [];
+  for (const item of side) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const data = typeof record.data === 'string' ? record.data.trim() : '';
+    if (data) {
+      const mime = typeof record.media_type === 'string' ? record.media_type : 'image/png';
+      // RenderedImage.data is base64 (no scheme); a data-URI value is passed through.
+      out.push({ dataUrl: /^data:image\//i.test(data) ? data : `data:${mime};base64,${data}` });
+      continue;
+    }
+    if (typeof record.path === 'string' && record.path.trim()) out.push({ path: record.path });
+  }
+  const gen = Array.isArray(generated) ? generated : [];
+  for (const item of gen) {
+    if (item && typeof item === 'object') {
+      const path = (item as Record<string, unknown>).path;
+      if (typeof path === 'string' && path.trim() && !out.some(s => s.path === path)) {
+        out.push({ path });
+      }
+    }
+  }
+  return out;
+}
 
 /** Map the persisted todo status onto the GUI's display states. Kept in
  *  step with `normalizeTodoStatus` in utils/workflowState.ts, which the
@@ -1481,14 +1580,13 @@ class BridgeService {
           })
         : undefined;
 
-    // Extract images if present
-    const rawGenImgs =
-      isOwnedActive && Array.isArray(data.generated_images)
-        ? (data.generated_images as Array<Record<string, unknown>>)
+    // Extract images if present. Prefer the pixel-bearing `side_pane_images`
+    // (base64) so the image renders inline even though the generated-image path
+    // lives outside the chat's workspace; fall back to the path when needed.
+    const images =
+      isOwnedActive
+        ? imageDataToSources(data.side_pane_images, data.generated_images).map(source => source.dataUrl ?? source.path!)
         : [];
-    const images = rawGenImgs
-      .map(img => (typeof img.path === 'string' ? img.path : undefined))
-      .filter((x): x is string => Boolean(x));
 
     // Use backend-isolated current-turn `live_reply` when available so previous turns never leak into the active bubble.
     let assistantText = '';
@@ -1556,7 +1654,9 @@ class BridgeService {
       thinkingText,
       thinkingActive,
       toolCalls,
-      images,
+      // Cheap identity: the images are base64 data URLs, so stringifying the
+      // whole list here would re-serialize megabytes on every poll.
+      imageKey: imageListKey(images),
       effectiveBusy,
       completed,
     });
@@ -2230,6 +2330,77 @@ class BridgeService {
       value,
       session_id: this.activeSessionId,
     });
+  }
+
+  /** Test a connector draft: the backend spawns it, lists its tools, and
+   * kills it. Nothing is saved. */
+  async probeMcpServer(name: string, draft: McpServerDraftPayload): Promise<McpProbeResult> {
+    const res = await this.request<Record<string, unknown>>(
+      {
+        action: 'mcp_probe',
+        value: { name, draft },
+        session_id: this.activeSessionId,
+      },
+      45000,
+    );
+    const rawError = res.error as McpProbeError | string | undefined;
+    return {
+      ok: res.ok === true,
+      name: typeof res.name === 'string' ? res.name : name,
+      tools: Array.isArray(res.tools) ? (res.tools as McpProbeTool[]) : [],
+      error:
+        typeof rawError === 'string'
+          ? { kind: 'invalid', message: rawError, detail: null }
+          : (rawError ?? null),
+    };
+  }
+
+  /** Save a connector (add or edit) into the user's MCP config. */
+  async saveMcpServer(name: string, draft: McpServerDraftPayload): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_save',
+        value: { name, draft },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
+  }
+
+  /** Install a copy of a project-defined connector into the user's own
+   * config. The copy happens entirely on the backend; no env values cross
+   * the bridge in either direction. */
+  async copyProjectMcpServer(name: string): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_save',
+        value: { name, copy_project: true },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
+  }
+
+  async removeMcpServer(name: string): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_remove',
+        value: { name },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
+  }
+
+  async setMcpServerEnabled(name: string, enabled: boolean): Promise<McpMutationResult> {
+    return this.request<McpMutationResult & Record<string, unknown>>(
+      {
+        action: 'mcp_set_enabled',
+        value: { name, enabled },
+        session_id: this.activeSessionId,
+      },
+      60000,
+    );
   }
 
   async copySession(): Promise<string> {

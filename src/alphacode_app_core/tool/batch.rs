@@ -57,9 +57,31 @@ impl BatchExecutionProgress {
     }
 }
 
-fn batch_tool_call(index: usize, tool_name: &str, parameters: &Value) -> ToolCall {
+/// Identity of one batch sub-call, used both for progress correlation and
+/// as the sub-call's `tool_call_id` when it is dispatched.
+///
+/// The id is namespaced by the parent batch call's own id. The engagement
+/// receipt ledger keys recorded calls by `tool_call_id` for the whole
+/// session, so a bare `batch-{index}-{tool}` id is identical for every
+/// `batch` invocation in the session: a second batch containing the same
+/// tool at the same position then collides with the first batch's receipts
+/// in `reserve` and fails with "already recorded or indeterminate" even
+/// though it is a distinct call. Namespacing by the parent call keeps
+/// distinct batches distinct, while a genuine replay of the *same* batch
+/// call re-derives the same sub-call ids and still hits the reconcile
+/// path — the protection the ledger exists for.
+fn subcall_id(parent_call_id: &str, index: usize, tool_name: &str) -> String {
+    format!("{parent_call_id}:batch-{}-{tool_name}", index + 1)
+}
+
+fn batch_tool_call(
+    parent_call_id: &str,
+    index: usize,
+    tool_name: &str,
+    parameters: &Value,
+) -> ToolCall {
     ToolCall {
-        id: format!("batch-{}-{}", index + 1, tool_name),
+        id: subcall_id(parent_call_id, index, tool_name),
         name: tool_name.to_string(),
         input: parameters.clone(),
         intent: ToolCall::intent_from_input(parameters),
@@ -68,6 +90,7 @@ fn batch_tool_call(index: usize, tool_name: &str, parameters: &Value) -> ToolCal
 }
 
 fn ordered_batch_subcalls(
+    parent_call_id: &str,
     subcalls: &[(usize, String, Value)],
     progress: &BatchExecutionProgress,
 ) -> Vec<BatchSubcallProgress> {
@@ -75,7 +98,7 @@ fn ordered_batch_subcalls(
         .iter()
         .map(|(index, tool_name, parameters)| BatchSubcallProgress {
             index: index + 1,
-            tool_call: batch_tool_call(*index, tool_name, parameters),
+            tool_call: batch_tool_call(parent_call_id, *index, tool_name, parameters),
             state: progress
                 .states
                 .get(*index)
@@ -93,7 +116,7 @@ fn publish_batch_progress(
     let running = subcalls
         .iter()
         .filter(|(index, _, _)| progress.running.contains(index))
-        .map(|(index, name, input)| batch_tool_call(*index, name, input))
+        .map(|(index, name, input)| batch_tool_call(&ctx.tool_call_id, *index, name, input))
         .collect();
 
     crate::bus::Bus::global().publish(crate::bus::BusEvent::BatchProgress(
@@ -104,7 +127,7 @@ fn publish_batch_progress(
             completed: progress.completed,
             last_completed: progress.last_completed.clone(),
             running,
-            subcalls: ordered_batch_subcalls(subcalls, progress),
+            subcalls: ordered_batch_subcalls(&ctx.tool_call_id, subcalls, progress),
         },
     ));
 }
@@ -317,7 +340,7 @@ impl Tool for BatchTool {
             let pending = std::mem::take(&mut read_group);
             let futures = pending.into_iter().map(|(i, name, input)| {
                 let registry = self.registry.clone();
-                let sub_ctx = ctx.for_subcall(format!("batch-{}-{}", i + 1, name));
+                let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, i, &name));
                 let progress = Arc::clone(&progress);
                 let subcalls = Arc::clone(&subcalls);
                 let progress_ctx = ctx.clone();
@@ -344,7 +367,7 @@ impl Tool for BatchTool {
             }
 
             record_batch_start(&ctx, &subcalls, &progress, *index).await;
-            let sub_ctx = ctx.for_subcall(format!("batch-{}-{}", index + 1, tool_name));
+            let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, *index, tool_name));
             let result = self
                 .registry
                 .execute(tool_name, parameters.clone(), sub_ctx)
@@ -365,7 +388,7 @@ impl Tool for BatchTool {
         let pending = std::mem::take(&mut read_group);
         let futures = pending.into_iter().map(|(i, name, input)| {
             let registry = self.registry.clone();
-            let sub_ctx = ctx.for_subcall(format!("batch-{}-{}", i + 1, name));
+            let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, i, &name));
             let progress = Arc::clone(&progress);
             let subcalls = Arc::clone(&subcalls);
             let progress_ctx = ctx.clone();
@@ -541,7 +564,7 @@ mod tests {
         ];
         let mut progress = BatchExecutionProgress::new(subcalls.len());
         assert_eq!(
-            ordered_batch_subcalls(&subcalls, &progress)
+            ordered_batch_subcalls("parent-call", &subcalls, &progress)
                 .iter()
                 .map(|call| call.state)
                 .collect::<Vec<_>>(),
@@ -556,7 +579,7 @@ mod tests {
         progress.states[1] = BatchSubcallState::Running;
         progress.running.insert(1);
         assert_eq!(
-            ordered_batch_subcalls(&subcalls, &progress)
+            ordered_batch_subcalls("parent-call", &subcalls, &progress)
                 .iter()
                 .map(|call| call.state)
                 .collect::<Vec<_>>(),
@@ -643,5 +666,170 @@ mod tests {
                 .collect::<Vec<_>>(),
             "batch must preserve images in call order despite concurrent completion",
         );
+    }
+
+    #[test]
+    fn subcall_ids_are_namespaced_by_the_parent_batch_call() {
+        // Distinct batch invocations never share a sub-call id, even with
+        // the same tool at the same position.
+        assert_ne!(
+            subcall_id("call-A", 0, "http"),
+            subcall_id("call-B", 0, "http")
+        );
+        // Distinct positions (and tools) within one batch never share one.
+        assert_ne!(
+            subcall_id("call-A", 0, "http"),
+            subcall_id("call-A", 1, "http")
+        );
+        assert_ne!(
+            subcall_id("call-A", 0, "http"),
+            subcall_id("call-A", 0, "read")
+        );
+        // A genuine replay of the same batch call re-derives the same id,
+        // so the recorded-call guard still reconciles instead of
+        // re-executing.
+        assert_eq!(
+            subcall_id("call-A", 2, "http"),
+            subcall_id("call-A", 2, "http")
+        );
+    }
+
+    struct CountingTool {
+        name: &'static str,
+        class: ToolExecutionClass,
+        executions: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &str {
+            "ledger regression probe"
+        }
+
+        fn parameters_schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "id": { "type": "string" }
+                }
+            })
+        }
+
+        fn execution_class(&self, _input: &Value) -> ToolExecutionClass {
+            self.class
+        }
+
+        async fn execute(&self, _input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::new(format!("{} ok", self.name)))
+        }
+    }
+
+    fn engagement_batch_context(session: &str, parent_call_id: &str) -> ToolContext {
+        ToolContext {
+            session_id: session.to_string(),
+            message_id: "message".to_string(),
+            tool_call_id: parent_call_id.to_string(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::Direct,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batch_subcalls_do_not_collide_across_batches_in_an_engagement_session() {
+        // `Registry::execute` runs the process-global `pre_tool` gate and
+        // the engagement ledger is file-backed; serialize against tests
+        // that install either, as the scheduler probe test above does.
+        let _env_guard = crate::storage::lock_test_env();
+        let session = format!("batch-ledger-{}", uuid::Uuid::new_v4());
+        crate::engagement_runtime::ensure_started(&session, "batch ledger regression")
+            .expect("engagement session should start");
+
+        let executions = Arc::new(AtomicUsize::new(0));
+        let registry = Registry::empty();
+        {
+            let mut tools = registry.tools.write().await;
+            tools.insert(
+                "http".to_string(),
+                Arc::new(CountingTool {
+                    name: "http",
+                    class: ToolExecutionClass::ReadOnly,
+                    executions: Arc::clone(&executions),
+                }),
+            );
+            tools.insert(
+                "probe_write".to_string(),
+                Arc::new(CountingTool {
+                    name: "probe_write",
+                    class: ToolExecutionClass::Mutating,
+                    executions: Arc::clone(&executions),
+                }),
+            );
+        }
+        let batch = BatchTool::new(registry);
+        let calls = || {
+            json!({"tool_calls": [
+                {"tool": "http", "parameters": {"url": "https://fixture.test/one"}},
+                {"tool": "http", "parameters": {"url": "https://fixture.test/two"}},
+                {"tool": "http", "parameters": {"url": "https://fixture.test/three"}},
+                {"tool": "probe_write", "parameters": {"id": "w1"}},
+            ]})
+        };
+
+        // First batch in the session: every sub-call executes, on both the
+        // concurrent read-only path and the serial mutating path.
+        let first = batch
+            .execute(calls(), engagement_batch_context(&session, "call-A"))
+            .await
+            .expect("first batch should execute");
+        assert!(
+            first.output.contains("Completed: 4 succeeded, 0 failed"),
+            "{}",
+            first.output
+        );
+        assert_eq!(executions.load(Ordering::SeqCst), 4);
+
+        // A second, distinct batch with the same tools at the same
+        // positions is not a replay: every sub-call executes again. Before
+        // the fix these all failed with "already recorded or
+        // indeterminate; reconcile before replay", because the ledger keys
+        // were bare `batch-{index}-{tool}` shared by every batch in the
+        // session.
+        let second = batch
+            .execute(calls(), engagement_batch_context(&session, "call-B"))
+            .await
+            .expect("second batch should execute");
+        assert!(
+            second.output.contains("Completed: 4 succeeded, 0 failed"),
+            "{}",
+            second.output
+        );
+        assert_eq!(executions.load(Ordering::SeqCst), 8);
+
+        // A genuine replay of the first batch call — same parent call id,
+        // as a crash-resume re-dispatch produces — still hits the
+        // recorded-call guard on every sub-call and re-executes nothing.
+        let replay = batch
+            .execute(calls(), engagement_batch_context(&session, "call-A"))
+            .await
+            .expect("replay should be reconciled, not executed");
+        assert!(
+            replay.output.contains("Completed: 0 succeeded, 4 failed"),
+            "{}",
+            replay.output
+        );
+        assert!(
+            replay.output.contains("reconcile before replay"),
+            "{}",
+            replay.output
+        );
+        assert_eq!(executions.load(Ordering::SeqCst), 8);
     }
 }

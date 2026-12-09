@@ -262,3 +262,23 @@ During spray:
 After spray:
 - [ ] If hit: STOP, document the find, do NOT log in further
 - [ ] If lockouts likely happened: notify program with audit log timestamps
+
+## ATTEMPT GUARANTEE — DEFAULT CREDENTIALS ARE A NAMED PROBE
+
+Spraying is not the default-credential test. For every login surface
+on a fingerprinted product (appliance, CMS, framework admin, router,
+camera, database UI, the target's own seeded/demo accounts), the
+ledger records a default-credential probe as its own row:
+
+```
+[ ] The vendor/product defaults for the fingerprinted version
+    (admin/admin, admin/password, the product's documented factory
+    pair, and the empty-password form) — a bounded list, from the
+    product's own documentation, not a wordlist
+[ ] Demo/seed accounts the product ships (demo/demo, test/test,
+    guest/guest) where the product is known to seed them
+[ ] Result per pair recorded; ONE success stops the probe — log the
+    pair, do not explore the account beyond proving access
+```
+A login surface with no default-credential row is UNTESTED for this
+class, however much spraying was done against it.

@@ -146,6 +146,20 @@ fn render_turn(messages: &[Message]) -> String {
                     };
                     prompt.push_str(&format!("Tool {status}: {content}\n"));
                 }
+                // Muse has no attachment wire format, so image blocks are not
+                // transmitted. Say so in the turn instead of dropping them
+                // silently: otherwise the user's "can you see this photo?" reaches
+                // Muse with no image and a note that an image came through.
+                ContentBlock::Image { media_type, .. } => {
+                    prompt.push_str(&format!(
+                        "[The user attached an image ({media_type}). Muse does not accept \
+                         image attachments over Alphacode's gateway, so it was not transmitted \
+                         and cannot be seen. Tell the user it did not arrive and cannot be \
+                         viewed with Muse selected, rather than guessing at its contents. A \
+                         text description, or a switch to an image-capable model, is the way \
+                         to get it seen.]\n"
+                    ));
+                }
                 _ => {}
             }
         }
@@ -343,6 +357,32 @@ mod tests {
         let prompt = build_followup_prompt(&history);
         assert!(prompt.contains("Tool succeeded: a.txt"));
         assert!(!prompt.contains("User: list files"));
+    }
+
+    #[test]
+    fn dropped_image_attachment_is_stated_in_the_turn() {
+        // Muse has no attachment wire format; an image must not vanish silently,
+        // or Muse answers "can you see this?" with no knowledge the image existed.
+        let history = vec![Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Image {
+                    media_type: "image/png".to_string(),
+                    data: "AAAA".to_string(),
+                },
+                ContentBlock::Text {
+                    text: "can you see this photo?".to_string(),
+                    cache_control: None,
+                },
+            ],
+            timestamp: None,
+            tool_duration_ms: None,
+        }];
+        let prompt = build_followup_prompt(&history);
+        assert!(prompt.contains("image/png"));
+        assert!(prompt.contains("not transmitted"));
+        assert!(prompt.contains("can you see this photo?"));
+        assert!(!prompt.contains("AAAA"), "raw pixel data must not be sent");
     }
 
     #[test]

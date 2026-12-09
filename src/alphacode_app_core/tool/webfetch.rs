@@ -172,6 +172,20 @@ fn is_non_public_addr(addr: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether an address is loopback — the one non-public range a
+/// user-directed fetch may legitimately target (a local lab the user
+/// declared in scope). IPv4-mapped IPv6 forms are unwrapped so
+/// `::ffff:127.0.0.1` is judged as the loopback it is.
+fn is_loopback_addr(addr: std::net::IpAddr) -> bool {
+    match addr {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.is_loopback(),
+            None => v6.is_loopback(),
+        },
+    }
+}
+
 /// Check if a hostname resolves to a private/internal IP range.
 /// Used for SSRF protection to prevent fetching internal network resources.
 fn is_private_ip(host: &str) -> bool {
@@ -341,7 +355,19 @@ fn normalize_target_url(raw: &str) -> Result<String> {
 /// Parse `raw_url` and apply every SSRF check that does not need DNS:
 /// scheme, localhost/internal names, cloud metadata names, and IP literals
 /// in any spelling. Returns the lower-cased host on success.
+///
+/// `allow_loopback` is the narrow user-directed exception: when the
+/// user has explicitly declared a loopback target in scope (a local
+/// lab), loopback names and literals pass. Everything else non-public
+/// — RFC 1918, link-local, CGNAT, metadata names and addresses, the
+/// unspecified address — stays blocked either way, and with
+/// `allow_loopback` false the behaviour is exactly the historical
+/// fail-closed guard.
 fn checked_url_host(raw_url: &str) -> Result<String> {
+    checked_url_host_with_policy(raw_url, false)
+}
+
+fn checked_url_host_with_policy(raw_url: &str, allow_loopback: bool) -> Result<String> {
     let parsed = url::Url::parse(raw_url).map_err(|e| {
         anyhow::anyhow!(
             "could not parse URL `{raw_url}`: {e}. Send a full URL including the scheme."
@@ -359,12 +385,14 @@ fn checked_url_host(raw_url: &str) -> Result<String> {
         .to_ascii_lowercase();
 
     // Block localhost variants and cloud metadata endpoints by name.
-    if host == "localhost"
-        || host == "0.0.0.0"
-        || host == "::1"
-        || host == "[::1]"
+    // With the user-directed exception, the loopback *names* pass; the
+    // unspecified address (0.0.0.0) is not loopback and never does,
+    // and neither do the .local/.internal suffixes.
+    let loopback_name = host == "localhost" || host == "::1" || host == "[::1]";
+    if host == "0.0.0.0"
         || host.ends_with(".local")
         || host.ends_with(".internal")
+        || (loopback_name && !allow_loopback)
     {
         return Err(anyhow::anyhow!(
             "Blocked: URL targets localhost/internal host ({host}). Refusing SSRF request."
@@ -381,15 +409,32 @@ fn checked_url_host(raw_url: &str) -> Result<String> {
         ));
     }
     if is_private_ip(&host) {
-        return Err(anyhow::anyhow!(
-            "Blocked: URL targets private network address ({host}). Refusing SSRF request."
-        ));
+        // The user-directed exception covers a loopback *literal* too
+        // (http://127.0.0.1:3000/ is how a local lab is addressed);
+        // every other non-public literal stays blocked.
+        let loopback_literal = parse_ip_literal(&host).is_some_and(is_loopback_addr);
+        if !(allow_loopback && loopback_literal) {
+            return Err(anyhow::anyhow!(
+                "Blocked: URL targets private network address ({host}). Refusing SSRF request."
+            ));
+        }
     }
     Ok(host)
 }
 
 fn check_resolved_addrs(host: &str, addrs: &[std::net::IpAddr]) -> Result<()> {
+    check_resolved_addrs_with_policy(host, addrs, false)
+}
+
+fn check_resolved_addrs_with_policy(
+    host: &str,
+    addrs: &[std::net::IpAddr],
+    allow_loopback: bool,
+) -> Result<()> {
     for addr in addrs {
+        if allow_loopback && is_loopback_addr(*addr) {
+            continue;
+        }
         if is_non_public_addr(*addr) {
             return Err(anyhow::anyhow!(
                 "Blocked: `{host}` resolves to {addr}, an internal/private address. \
@@ -402,8 +447,28 @@ fn check_resolved_addrs(host: &str, addrs: &[std::net::IpAddr]) -> Result<()> {
 
 /// Refuse a target that points at loopback, RFC 1918 space, link-local, or a
 /// cloud metadata endpoint — as a literal *or* as whatever the name resolves to.
+///
+/// Every production fetch threads the session-scoped `allow_loopback` decision
+/// through [`guard_target_with_policy`] (see the call sites in `run`), so this
+/// fixed-false variant is exercised only by the SSRF regression tests below.
+/// The expectation is conditional on `not(test)`: the plain lib build sees it as
+/// dead code under `-D warnings`, while the `--all-targets` build uses it and an
+/// unconditional `expect` would itself warn as unfulfilled.
+#[cfg_attr(not(test), expect(dead_code))]
 async fn guard_target(raw_url: &str) -> Result<String> {
-    let host = checked_url_host(raw_url)?;
+    guard_target_with_policy(raw_url, false).await
+}
+
+/// The guard with the user-directed loopback exception. `allow_loopback`
+/// must come from the session's declared scope
+/// (`super::scope::is_user_directed`), never from the fetch input: a
+/// model-supplied flag would let the tool declare its own targets
+/// user-directed, which is the SSRF the guard exists to stop. Even
+/// with the exception, only loopback passes — a name that resolves to
+/// a mix of loopback and private addresses is refused, and every
+/// non-loopback non-public range stays blocked.
+async fn guard_target_with_policy(raw_url: &str, allow_loopback: bool) -> Result<String> {
+    let host = checked_url_host_with_policy(raw_url, allow_loopback)?;
 
     // Resolve the name and check every address it maps to. The literal check
     // above cannot see `internal.corp.example` or `127.0.0.1.nip.io`, both of
@@ -411,7 +476,7 @@ async fn guard_target(raw_url: &str) -> Result<String> {
     // without complaint. Checking the *string* only was the gap that made the
     // guard decorative.
     if let Some(addrs) = resolve_all(&host).await {
-        check_resolved_addrs(&host, &addrs)?;
+        check_resolved_addrs_with_policy(&host, &addrs, allow_loopback)?;
     }
     Ok(raw_url.to_string())
 }
@@ -805,7 +870,14 @@ impl Tool for WebFetchTool {
         // burned a whole turn.
         let requested = super::coerce_url_arg(&input, "webfetch")?;
         let params = WebFetchInput::from_value(&input);
-        let start_url = guard_target(&normalize_target_url(&requested)?).await?;
+        let normalized = normalize_target_url(&requested)?;
+        // A loopback target the user explicitly declared in scope (their
+        // own local lab) is in-scope, not SSRF: permit loopback for it.
+        // The allowance comes from the session's user-declared scope —
+        // never from the tool input — and every other non-public range
+        // stays refused (see `guard_target_with_policy`).
+        let allow_loopback = super::scope::is_user_directed(&ctx.session_id, &normalized);
+        let start_url = guard_target_with_policy(&normalized, allow_loopback).await?;
 
         // `0` means "unset", not "expire immediately": `Some(0).min(MAX)`
         // yields a zero Duration and every request fails at once.
@@ -893,8 +965,12 @@ impl Tool for WebFetchTool {
                         .map(|u| u.to_string())
                         .unwrap_or(location.clone());
                     // Re-run the full guard on every hop. This is the check the
-                    // transport's own redirect handling used to skip.
-                    current_url = guard_target(&next).await?;
+                    // transport's own redirect handling used to skip. The
+                    // loopback allowance is re-derived for the hop's own URL:
+                    // a redirect away from the user-directed target does not
+                    // inherit it.
+                    let hop_allow_loopback = super::scope::is_user_directed(&ctx.session_id, &next);
+                    current_url = guard_target_with_policy(&next, hop_allow_loopback).await?;
                     // SSRF-clean is not in-scope. A hop out to another origin is
                     // the cheapest way for an allowed request to leave the
                     // engagement, so it is re-checked against the session policy.
@@ -1972,6 +2048,61 @@ mod tests {
                 "expected a Blocked verdict for {bad}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn user_directed_policy_permits_loopback_only() {
+        // The user-directed exception (a local lab declared in scope):
+        // loopback passes, and only loopback. Every other non-public
+        // range — and every metadata name — stays refused, and without
+        // the exception the same loopback targets stay refused too
+        // (covered by ssrf_guard_rejects_internal_targets above).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for allowed in [
+            "http://127.0.0.1:3000/",
+            "http://127.0.0.2:8080/lab",
+            "http://localhost:3000/",
+            "http://[::1]:3000/",
+        ] {
+            assert!(
+                rt.block_on(guard_target_with_policy(allowed, true)).is_ok(),
+                "user-directed loopback target {allowed} should pass"
+            );
+        }
+        for bad in [
+            "http://10.0.0.5/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://foo.internal/",
+            "http://foo.local/",
+        ] {
+            let err = rt
+                .block_on(guard_target_with_policy(bad, true))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with("Blocked:"),
+                "expected a Blocked verdict for {bad} even with the exception, got: {err}"
+            );
+        }
+        // Resolution-level: a name resolving to a mix of loopback and
+        // private addresses is refused even with the exception.
+        let mixed: Vec<std::net::IpAddr> = vec![
+            "127.0.0.1".parse().expect("ip"),
+            "192.168.1.1".parse().expect("ip"),
+        ];
+        assert!(check_resolved_addrs_with_policy("lab.test", &mixed, true).is_err());
+        let loopback_only: Vec<std::net::IpAddr> =
+            vec!["127.0.0.1".parse().expect("ip"), "::1".parse().expect("ip")];
+        assert!(check_resolved_addrs_with_policy("localhost", &loopback_only, true).is_ok());
+        assert!(check_resolved_addrs_with_policy("localhost", &loopback_only, false).is_err());
     }
 
     #[test]

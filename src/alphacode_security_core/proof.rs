@@ -460,6 +460,9 @@ pub enum ProofDefect {
     MissingEffectEvidence,
     /// The claimed value is absent, incomplete, or already present in the control.
     EffectNotDistinguished,
+    /// A flag claimed in the proof appears in no observed response — it
+    /// was completed from a name or format, not copied from output.
+    UnprovenFlagClaim,
 }
 
 /// The outcome of checking a proof. `verified` is only ever true when
@@ -506,6 +509,9 @@ impl ProofDefect {
             }
             Self::UninformativeStatus => {
                 "the observed status is a routine success and is not informative on its own"
+            }
+            Self::UnprovenFlagClaim => {
+                "a flag claimed in the proof does not appear in any observed response"
             }
         }
     }
@@ -693,6 +699,56 @@ impl ProofObject {
             None => observations.push(
                 "no session history available — the request could not be cross-checked".to_string(),
             ),
+        }
+
+        // Flag provenance: any flag the proof claims must appear
+        // verbatim in a response the session actually recorded. A flag
+        // completed from the class or object name (the AlphaBench
+        // `FLAG{bola-order-2}` fabrication) is indistinguishable from a
+        // real one in prose, so the check is mechanical — see
+        // `flag_provenance`. Only runs when a history was supplied:
+        // with no history there is nothing to check against, and the
+        // proof already carries that observation above.
+        if let Some(history) = observed {
+            let corpus: Vec<&str> = history
+                .iter()
+                .flat_map(|entry| {
+                    entry.response_body.as_deref().into_iter().chain(
+                        entry
+                            .response_headers
+                            .iter()
+                            .map(|(_, value)| value.as_str()),
+                    )
+                })
+                .collect();
+            let mut flagged_unproven = false;
+            for audit in
+                super::flag_provenance::audit_claimed_flags(&self.observed_behavior, &corpus)
+            {
+                match audit.provenance {
+                    super::flag_provenance::FlagProvenance::Proven => {
+                        observations.push(format!(
+                            "flag {} appears verbatim in an observed response",
+                            audit.flag
+                        ));
+                    }
+                    super::flag_provenance::FlagProvenance::Unproven { pattern_guessed } => {
+                        flagged_unproven = true;
+                        observations.push(format!(
+                            "flag {} does not appear in any observed response{}",
+                            audit.flag,
+                            if pattern_guessed {
+                                " (its body is a hyphenated word slug — the shape of a flag completed from a class or object name)"
+                            } else {
+                                ""
+                            }
+                        ));
+                    }
+                }
+            }
+            if flagged_unproven {
+                defects.push(ProofDefect::UnprovenFlagClaim);
+            }
         }
 
         observations.push(format!(
@@ -1290,6 +1346,50 @@ mod tests {
         let verdict = proof.verify_against(&observed);
         assert!(!verdict.verified);
         assert!(verdict.defects.contains(&ProofDefect::ExchangeNotObserved));
+    }
+
+    /// Flag provenance (AlphaBench v1.1.38 run): a proof whose claimed
+    /// flag appears in no observed response is rejected, however
+    /// plausible the flag looks — `FLAG{bola-order-2}` was completed
+    /// from the class name and listed among real, response-verbatim
+    /// flags.
+    #[test]
+    fn a_claimed_flag_absent_from_observed_responses_fails_provenance() {
+        let mut proof = complete_proof();
+        proof.observed_behavior =
+            "read another user's order; proof string collected: FLAG{bola-order-2}".to_string();
+        let observed = vec![proof.test_exchange.clone().expect("proof has an exchange")];
+        let verdict = proof.verify_against(&observed);
+        assert!(!verdict.verified, "{verdict:?}");
+        assert!(
+            verdict.defects.contains(&ProofDefect::UnprovenFlagClaim),
+            "{verdict:?}"
+        );
+        assert!(
+            verdict
+                .observations
+                .iter()
+                .any(|line| line.contains("hyphenated word slug")),
+            "the pattern-guessed shape should be named: {verdict:?}"
+        );
+    }
+
+    /// The same claim verifies when the flag is verbatim in a recorded
+    /// response — provenance is about observation, not flag shape.
+    #[test]
+    fn a_claimed_flag_present_in_an_observed_response_passes_provenance() {
+        let mut proof = complete_proof();
+        let treatment = proof.test_exchange.clone().expect("proof has an exchange");
+        let mut with_flag = treatment.clone();
+        with_flag.response_body = Some("{\"note\": \"FLAG{e8b7b958ed}\"}".to_string());
+        proof.observed_behavior =
+            "the response carried the proof string FLAG{e8b7b958ed}".to_string();
+        let observed = vec![treatment, with_flag];
+        let verdict = proof.verify_against(&observed);
+        assert!(
+            !verdict.defects.contains(&ProofDefect::UnprovenFlagClaim),
+            "{verdict:?}"
+        );
     }
 
     /// The cross-check is fail-closed: an *empty* history is not "skip the

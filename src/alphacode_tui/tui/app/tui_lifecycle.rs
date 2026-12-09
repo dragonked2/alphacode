@@ -461,6 +461,7 @@ impl App {
             last_resize_redraw: None,
             resize_redraw_pending: false,
             mcp_server_names: Vec::new(),
+            mcp_failed_servers: Vec::new(),
             connection_phase_started: None,
             stream_buffer: StreamBuffer::low_latency(),
             thinking_start: None,
@@ -939,6 +940,7 @@ impl App {
             last_resize_redraw: None,
             resize_redraw_pending: false,
             mcp_server_names: Vec::new(), // Vec<(name, tool_count)>
+            mcp_failed_servers: Vec::new(),
             connection_phase_started: None,
             stream_buffer: StreamBuffer::low_latency(),
             thinking_start: None,

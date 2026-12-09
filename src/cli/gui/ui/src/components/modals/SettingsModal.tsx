@@ -23,6 +23,7 @@ import {
   Play,
   LogOut,
   Search,
+  Plug,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp, type SettingsSection } from '../../context/AppContext';
@@ -40,6 +41,7 @@ import {
 } from '../../services/bridge';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { ProviderIcon } from './ProviderIcon';
+import { ConnectorsHub } from './ConnectorsHub';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { useRequestEpoch } from '../../utils/useRequestEpoch';
 import { buildModelChoices } from '../../utils/modelChoices';
@@ -471,11 +473,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   const sections: { id: SettingsSection; group: 'connect' | 'engine' | 'project' | 'interface'; labelEn: string; labelAr: string; keywords: string; icon: React.ReactNode }[] = [
     { id: 'providers', group: 'connect', labelEn: 'Providers', labelAr: 'المزودات والحسابات', keywords: 'account login sign in api key oauth anthropic openai gemini ollama endpoint token', icon: <Key size={15} /> },
     { id: 'models', group: 'connect', labelEn: 'Models', labelAr: 'النماذج وأدوار الوكلاء', keywords: 'model reasoning effort agent role swarm review judge', icon: <Cpu size={15} /> },
+    { id: 'connectors', group: 'connect', labelEn: 'Connectors', labelAr: 'الموصلات', keywords: 'mcp server connectors tools probe status', icon: <Plug size={15} /> },
     { id: 'config', group: 'engine', labelEn: 'Engine', labelAr: 'الإعدادات والعربية', keywords: 'config arabic shaping alignment diff transport fast mode failover tool calls', icon: <Sliders size={15} /> },
     { id: 'doctor', group: 'engine', labelEn: 'Usage & health', labelAr: 'التشخيص والاستهلاك', keywords: 'doctor diagnostics usage cost tokens limits recon tools', icon: <Stethoscope size={15} /> },
     { id: 'memory', group: 'project', labelEn: 'Memory & schedule', labelAr: 'الذاكرة والجدولة', keywords: 'memory convention schedule jobs timer cron', icon: <Brain size={15} /> },
     { id: 'workspace', group: 'project', labelEn: 'Workspace', labelAr: 'بيئة العمل', keywords: 'workspace folder directory repo path project', icon: <FolderOpen size={15} /> },
     { id: 'appearance', group: 'interface', labelEn: 'Appearance', labelAr: 'المظهر والخطوط', keywords: 'theme dark light font size language arabic english', icon: <Sun size={15} /> },
+
   ];
   const groupLabels = {
     connect: { en: 'Connect', ar: 'الاتصال' },
@@ -983,6 +987,9 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                 )}
               </div>
             )}
+
+            {/* ── Section: Connectors (MCP hub) ── */}
+            {section === 'connectors' && <ConnectorsHub />}
 
             {/* ── Section: Models & Agent Role Mapping (/agents) ── */}
             {section === 'models' && (
