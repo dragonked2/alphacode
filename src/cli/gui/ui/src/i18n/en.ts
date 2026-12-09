@@ -76,6 +76,7 @@ export const en = {
   modelSearch: 'Search models…',
   reasoning: 'Reasoning',
   effortAuto: 'Auto',
+  effortNone: 'None',
   effortLow: 'Low',
   effortMed: 'Medium',
   effortHigh: 'High',
