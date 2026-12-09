@@ -1797,11 +1797,35 @@ class BridgeService {
     // Your own pick always wins over the automatic one: drop its display mask and let a switch
     // that is still in flight finish first, so it can't land after yours and undo it.
     this.pendingPreferredModel = null;
+    // Show the pick at once; it is confirmed in the background and rolled back if refused.
+    const before = this.modelInfo;
+    const optimistic = sessionId === this.activeSessionId;
+    if (optimistic) {
+      const option = before.modelOptions?.find(o => o.id === model);
+      this.pendingPreferredModel = { id: sessionId, model };
+      this.modelInfo = { ...before, model, provider: route?.provider ?? option?.provider ?? before.provider };
+      this.modelSnapshot = JSON.stringify(this.modelInfo);
+      this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+    }
     const send = () => this.changeModelSettings({
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
     });
-    return this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
+    const done = this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
+    return done
+      .catch(error => {
+        if (optimistic && this.activeSessionId === sessionId) {
+          this.modelInfo = before;
+          this.modelSnapshot = JSON.stringify(before);
+          this.notify(this.modelInfoHandlers, h => h(before));
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+          this.pendingPreferredModel = null;
+        }
+      });
   }
 
   private preferredModel: PreferredModel | null =
