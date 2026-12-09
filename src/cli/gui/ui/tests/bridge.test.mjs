@@ -30,10 +30,16 @@ const { outputText: imageSourceText } = ts.transpileModule(imageSource, {
 });
 const imageSourceModuleUrl =
   'data:text/javascript;base64,' + Buffer.from(imageSourceText).toString('base64');
-const bridgeWithImageSource = bridgeOutputText.replace(
-  "from '../utils/imageSource'",
-  `from '${imageSourceModuleUrl}'`,
-);
+const modelPreferenceSource = await readFile(new URL('../src/utils/modelPreference.ts', import.meta.url), 'utf8');
+const { outputText: modelPreferenceText } = ts.transpileModule(modelPreferenceSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const bridgeWithImageSource = bridgeOutputText
+  .replace("from '../utils/imageSource'", `from '${imageSourceModuleUrl}'`)
+  .replace(
+    "from '../utils/modelPreference'",
+    `from 'data:text/javascript;base64,${Buffer.from(modelPreferenceText).toString('base64')}'`,
+  );
 
 async function loadBridge(testName) {
   const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
@@ -491,7 +497,8 @@ test('model and effort switches publish only acknowledged changes in the selecte
 
   const change = bridge.switchModel('shared-model', '__companion__', route);
   assert.deepEqual(sent[0].value, ['Provider A', 'openai-oauth']);
-  assert.equal(bridge.getModelInfo().model, '');
+  // The pick shows at once and is confirmed (or rolled back) when the backend answers.
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
   bridge.handleBackendResponse({
     action: 'model', request_id: sent[0].request_id, ok: true,
     selected_session_id: '__companion__', model: 'shared-model', provider: 'Provider A',

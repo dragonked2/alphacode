@@ -195,9 +195,9 @@ export function Composer({
   const { model } = modelInfo;
   const effort = EFFORTS.find(value => value.toLowerCase() === modelInfo.effort.toLowerCase()) ?? 'Auto';
   const [modelPending, setModelPending] = useState(false);
-  const modelUpdatePending = useRef(false);
+  const modelUpdatesInFlight = useRef(0);
   const [composerError, setComposerError] = useState('');
-  const modelControlsDisabled = modelPending || isStreaming || isLoadingChat || connection !== 'connected';
+  const modelControlsDisabled = isStreaming || isLoadingChat || connection !== 'connected';
   const [modelOpen, setModelOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
   const [toolCount, setToolCount] = useState(() => bridge.getCapabilities().tools.length);
@@ -468,8 +468,9 @@ ${detail.prompt}` : detail.prompt;
   }, [onOpenWorkspace, openSettingsSection]);
 
   const updateModelSettings = useCallback(async (update: () => Promise<unknown>) => {
-    if (modelUpdatePending.current) return;
-    modelUpdatePending.current = true;
+    // Changes queue behind each other in the bridge, so a click never has to wait for the previous
+    // one to be confirmed: the picker already shows each choice, and the last one wins.
+    modelUpdatesInFlight.current += 1;
     setModelPending(true);
     setComposerError('');
     try {
@@ -477,8 +478,8 @@ ${detail.prompt}` : detail.prompt;
     } catch (error) {
       setComposerError(String(error));
     } finally {
-      modelUpdatePending.current = false;
-      setModelPending(false);
+      modelUpdatesInFlight.current -= 1;
+      if (modelUpdatesInFlight.current === 0) setModelPending(false);
     }
   }, []);
 
