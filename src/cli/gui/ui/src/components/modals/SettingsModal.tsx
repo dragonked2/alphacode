@@ -82,6 +82,13 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
   // Provider & Multi-Account Auth State
   const [providers, setProviders] = useState<ProviderDescriptor[]>(() => bridge.getProviders());
   const [accounts, setAccounts] = useState<AccountDescriptor[]>([]);
+  // Providers connected with an API key aren't OAuth accounts, so the backend's account list omits them.
+  // They still count as signed in, so list them next to the accounts.
+  const keyConnections = useMemo(
+    () => providers.filter(p => p.configured && p.api_key && !p.local && p.key_required !== false
+      && !accounts.some(acc => acc.provider === p.id)),
+    [providers, accounts],
+  );
   const [providersStatus, setProvidersStatus] = useState<'loading' | 'ready' | 'error'>(
     () => bridge.getProviders().length > 0 ? 'ready' : 'loading',
   );
@@ -637,19 +644,19 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     <h4 id="ac-accounts-title" className="text-xs font-medium text-[var(--ac-text-muted)]">
                       {isAr ? 'الحسابات المتصلة' : 'Signed-in accounts'}
                     </h4>
-                    {accounts.length > 0 && (
-                      <span className="text-xs text-[var(--ac-text-dim)]">{accounts.length}</span>
+                    {accounts.length + keyConnections.length > 0 && (
+                      <span className="text-xs text-[var(--ac-text-dim)]">{accounts.length + keyConnections.length}</span>
                     )}
                   </div>
                   {accountError && <p role="alert" className="text-xs text-[var(--ac-danger)]">{accountError}</p>}
-                  {accountsStatus === 'loading' && accounts.length === 0 ? (
+                  {accountsStatus === 'loading' && accounts.length === 0 && keyConnections.length === 0 ? (
                     <p className="ac-notice" role="status">{isAr ? 'جاري تحميل الحسابات…' : 'Loading accounts…'}</p>
                   ) : accountsStatus === 'error' ? (
                     <div className="ac-inline-error">
                       <span role="alert">{isAr ? 'تعذر تحميل الحسابات' : 'Could not load accounts.'}</span>
                       <button type="button" onClick={loadAccounts}>{isAr ? 'إعادة المحاولة' : 'Retry'}</button>
                     </div>
-                  ) : accounts.length === 0 ? (
+                  ) : accounts.length === 0 && keyConnections.length === 0 ? (
                     <p className="ac-notice">
                       {isAr
                         ? 'لا توجد حسابات مسجلة. اختر مزودًا بالأسفل وسجّل الدخول ليظهر حسابك هنا.'
@@ -657,6 +664,28 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                     </p>
                   ) : (
                     <ul className="ac-list">
+                      {keyConnections.map(p => (
+                        <li key={`key-${p.id}`} className="ac-acct-row">
+                          <ProviderIcon id={p.id} name={p.name} />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[13px] font-medium text-[var(--ac-text)]"><bdi>{p.name}</bdi></div>
+                            <div className="truncate text-xs text-[var(--ac-text-dim)]">{isAr ? 'مفتاح API' : 'API key'}{p.account ? ` · ${p.account}` : ''}</div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <span className="ac-status ac-status--ok">{isAr ? 'متصل' : 'Connected'}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleLogoutProvider(p.id)}
+                              disabled={loggingOutKey !== null || switchingAccount || isSubmitting || bridgeStatus !== 'connected'}
+                              title={isAr ? 'إزالة المفتاح' : 'Remove the API key'}
+                              aria-label={`${isAr ? 'إزالة المفتاح' : 'Remove key'}: ${p.name}`}
+                              className="ac-mbtn ac-mbtn--icon ac-mbtn--danger"
+                            >
+                              {loggingOutKey === p.id ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <LogOut size={14} aria-hidden="true" />}
+                            </button>
+                          </div>
+                        </li>
+                      ))}
                       {accounts.map((acc, idx) => {
                         const primaryIdentity =
                           acc.email ||
