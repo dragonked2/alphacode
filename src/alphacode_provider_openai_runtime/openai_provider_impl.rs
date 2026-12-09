@@ -1066,6 +1066,13 @@ impl Provider for OpenAIProvider {
     fn uses_alphacode_compaction(&self) -> bool {
         is_chatgpt_web_model(&self.model())
             || self.native_compaction_mode != OpenAINativeCompactionMode::Auto
+            // Auto mode defers to the endpoint's native compaction — but only
+            // where that service exists. On a custom base URL (local server,
+            // third-party OpenAI-compatible endpoint) nothing compacted at
+            // all: the turn loops skipped every proactive check and
+            // `ensure_context_fits` never ran, so the first symptom was the
+            // provider's hard context-limit error.
+            || !self.native_compaction_available()
     }
 
     async fn native_compact(

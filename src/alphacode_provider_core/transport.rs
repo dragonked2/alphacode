@@ -47,18 +47,11 @@ pub async fn send_with_initial_response_timeout(
     let (client, request) = request.build_split();
     let request = request?;
     let origin = request.url().origin();
-    let _permit = loop {
-        let permit = super::gate::acquire_for_origin(&origin).await?;
-        let wait = super::request_budget::try_admit(&origin).await?;
-        if wait.is_zero() {
-            break permit;
-        }
-        drop(permit);
-        if wait > super::retry_after::MAX_AUTOMATIC_WAIT {
-            return Err(super::request_budget::deferred_error(wait));
-        }
-        tokio::time::sleep(wait).await;
-    };
+    // Admission is the in-process gate only (concurrency + bounded pacing).
+    // There is deliberately no cross-process budget/cooldown check here: a
+    // provider 429 surfaces as the response below instead of being parked in
+    // a shared ledger that outlives the request (and any API-key change).
+    let _permit = super::gate::acquire_for_origin(&origin).await?;
 
     super::request_audit::record(request.url(), request.method());
     let response = tokio::time::timeout(timeout, client.execute(request))
@@ -71,8 +64,6 @@ pub async fn send_with_initial_response_timeout(
     if matches!(response.status().as_u16(), 429 | 503) {
         let hint = super::retry_after::retry_after(response.headers()).map(|hint| hint.remaining());
         super::gate::note_rate_limited_for_origin(&origin, hint).await;
-        super::request_budget::note_cooldown(&origin, hint.unwrap_or(Duration::from_secs(5)))
-            .await?;
     } else if response.status().is_success() {
         super::gate::note_success_for_origin(&origin);
     }
@@ -80,10 +71,16 @@ pub async fn send_with_initial_response_timeout(
     Ok(response)
 }
 
-/// Honor cooldown hints carried in gateway errors even when the Retry-After
-/// header is missing or shorter. Callers may redact the body after this step.
+/// Surface the strongest retry hint carried by a gateway error — header or
+/// body — to the caller, even when the Retry-After header is missing or
+/// shorter. Callers may redact the body after this step.
+///
+/// The hint is only *returned*: it feeds the caller's own per-request retry
+/// decision. It is never persisted as a cross-process cooldown, so it cannot
+/// park later requests (or survive an API-key/provider switch) the way the
+/// removed shared-ledger deferral did.
 pub(crate) async fn observe_error_body_retry_after(
-    url: &url::Url,
+    _url: &url::Url,
     status: reqwest::StatusCode,
     header: Option<super::retry_after::RetryAfter>,
     body: &str,
@@ -98,11 +95,7 @@ pub(crate) async fn observe_error_body_retry_after(
     if header.is_some_and(|hint| hint.remaining() >= delay) {
         return header;
     }
-    let retry_after = super::retry_after::RetryAfter::new(delay);
-    if let Err(error) = super::request_budget::note_cooldown(&url.origin(), delay).await {
-        tracing::warn!(%error, "could not persist provider cooldown");
-    }
-    Some(retry_after)
+    Some(super::retry_after::RetryAfter::new(delay))
 }
 
 /// Whether an error message describes a transient transport-level fault
@@ -261,7 +254,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_only_cooldown_blocks_other_paths_on_the_origin() {
+    async fn body_only_cooldown_hint_is_returned_without_blocking_the_origin() {
+        // Regression for the removed shared-cooldown deferral: a long
+        // body-carried hint (the 3,208s shape) is returned to the caller for
+        // its own retry decision, but it must not park later requests to the
+        // same origin — the next request goes out immediately.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let url = url::Url::parse(&format!("http://{address}/chat/completions")).unwrap();
@@ -275,8 +272,18 @@ mod tests {
         .unwrap();
         assert!(hint.remaining() > Duration::from_secs(3207));
 
-        let error = tokio::time::timeout(
-            Duration::from_secs(1),
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            assert!(stream.read(&mut [0_u8; 4096]).unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
             super::send_stream_request(
                 reqwest::Client::builder()
                     .no_proxy()
@@ -286,18 +293,17 @@ mod tests {
             ),
         )
         .await
-        .expect("a long cooldown should fail fast")
-        .unwrap_err();
-        assert!(super::super::retry_after::requires_manual_retry(&error));
-        listener.set_nonblocking(true).unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        .expect("no local deferral may park the next request")
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
     }
 
     #[tokio::test]
-    async fn hour_long_cooldown_does_not_send_a_second_request() {
+    async fn hour_long_retry_after_surfaces_as_a_response_not_a_local_deferral() {
+        // The provider's 429 (even with a 3,541s Retry-After) is returned to
+        // the caller as the response; the transport itself neither hides it
+        // behind a local "deferred" error nor waits it out.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -307,9 +313,9 @@ mod tests {
                 .unwrap();
             assert!(stream.read(&mut [0_u8; 4096]).unwrap() > 0);
             stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3541\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            listener
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let started = Instant::now();
         let first = send_with_initial_response_timeout(
             client.post(format!("http://{address}/chat/completions")),
             Duration::from_secs(3),
@@ -317,23 +323,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(first.status().as_u16(), 429);
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            send_with_initial_response_timeout(
-                client.post(format!("http://{address}/responses")),
-                Duration::from_secs(3),
-            ),
-        )
-        .await
-        .unwrap()
-        .unwrap_err();
-        assert!(crate::alphacode_provider_core::retry_after::requires_manual_retry(&error));
-        let listener = server.join().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the 429 must surface immediately, not after a local wait"
         );
+        server.join().unwrap();
     }
 
     #[tokio::test]
