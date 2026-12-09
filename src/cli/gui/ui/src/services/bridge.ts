@@ -1192,7 +1192,9 @@ class BridgeService {
     // Model info
     if ('model' in data || 'effort' in data || Array.isArray(data.models)) {
       this.modelInfo = {
-        model: typeof data.model === 'string' ? data.model : this.modelInfo.model,
+        model: this.pendingPreferredModel?.id === this.activeSessionId
+          ? this.pendingPreferredModel.model
+          : typeof data.model === 'string' ? data.model : this.modelInfo.model,
         provider: typeof data.provider === 'string' ? data.provider : this.modelInfo.provider,
         catalogAvailable: typeof data.model_catalog_available === 'boolean'
           ? data.model_catalog_available
@@ -1789,6 +1791,7 @@ class BridgeService {
   private preferredModel: PreferredModel | null =
     loadPreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage);
   private preferenceApplied = new Set<string>();
+  private pendingPreferredModel: { id: string; model: string } | null = null;
 
   private rememberModel(model: string, route?: ModelRouteOption) {
     const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
@@ -1808,10 +1811,26 @@ class BridgeService {
     const route = pick.route && option?.routes?.some(r => r.provider === pick.route?.provider && r.method === pick.route?.method)
       ? pick.route
       : undefined;
+    // Show your model at once; the switch confirms in the background. Status updates that still
+    // report the old model are ignored until it does, so the picker doesn't flicker back.
+    const before = this.modelInfo;
+    this.pendingPreferredModel = { id, model: pick.model };
+    this.modelInfo = { ...before, model: pick.model, provider: route?.provider ?? option?.provider ?? before.provider };
+    this.modelSnapshot = JSON.stringify(this.modelInfo);
+    this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
     void this.changeModelSettings({
       action: 'model', session_id: id, model: pick.model,
       value: route ? [route.provider, route.method] : undefined,
-    }).catch(error => console.warn('Could not apply the preferred model', error));
+    }).catch(error => {
+      console.warn('Could not apply the preferred model', error);
+      if (this.activeSessionId === id) {
+        this.modelInfo = before;
+        this.modelSnapshot = JSON.stringify(before);
+        this.notify(this.modelInfoHandlers, h => h(before));
+      }
+    }).finally(() => {
+      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
+    });
   }
 
   switchEffort(effort: string, sessionId = this.activeSessionId) {
