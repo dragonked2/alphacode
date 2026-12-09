@@ -34,7 +34,7 @@ import { copySessionMarkdown } from '../../utils/sessionExport';
 import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge';
 import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
 import { BrandMark } from '../layout/BrandMark';
-import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
+import { parseMarkdownParts, sanitizeMarkdown, type MarkdownPart } from '../../utils/markdown';
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
@@ -1384,13 +1384,30 @@ const MessageBubble = React.memo(function MessageBubble({
   );
 });
 
+function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highlightQuery?: string }) {
+  return (
+    <>
+      {parts.map((part, index) => {
+        if (part.kind === 'code') return <CodeBlock key={index} lang={part.language} code={part.code} />;
+        if (part.kind === 'html') return <MarkdownHtml key={index} html={part.html} highlightQuery={highlightQuery} />;
+        return (
+          <details key={index} open={part.open || undefined} className="ac-details">
+            <summary dir="auto">{part.summary}</summary>
+            <div className="ac-details-body">
+              <MarkdownParts parts={part.parts} highlightQuery={highlightQuery} />
+            </div>
+          </details>
+        );
+      })}
+    </>
+  );
+}
+
 function MarkdownContent({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
   const parts = useMemo(() => parseMarkdownParts(content), [content]);
   return (
     <div className="ac-markdown min-w-0 w-full">
-      {parts.map((part, index) => part.kind === 'code'
-        ? <CodeBlock key={index} lang={part.language} code={part.code} />
-        : <MarkdownHtml key={index} html={part.html} highlightQuery={highlightQuery} />)}
+      <MarkdownParts parts={parts} highlightQuery={highlightQuery} />
     </div>
   );
 }

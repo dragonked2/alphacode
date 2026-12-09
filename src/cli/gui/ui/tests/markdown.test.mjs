@@ -59,3 +59,32 @@ test('workspace file links retain literal filenames and discard line-location su
   assert.equal(workspaceFileDestination('%00bad'), null);
   assert.match(html('[main](src/main.rs:42)'), /href="#workspace-file:src%2Fmain\.rs"/);
 });
+
+test('details and summary become a collapsible section around the code inside', () => {
+  const parts = parseMarkdownParts('Intro\n\n<details>\n<summary>Other runtimes</summary>\n\n```bash\nnpx serve\n```\n\n</details>\n\nAfter');
+  assert.deepEqual(parts.map(p => p.kind), ['html', 'details', 'html']);
+  const group = parts[1];
+  assert.equal(group.summary, 'Other runtimes');
+  assert.equal(group.open, false);
+  assert.deepEqual(group.parts.map(p => p.kind), ['code']);
+  assert.equal(group.parts[0].code, 'npx serve');
+  assert.ok(!parts.some(p => p.kind === 'html' && /details|summary/i.test(p.html)));
+});
+
+test('details on one line, open attribute, and an unfinished section', () => {
+  const one = parseMarkdownParts('<details> <summary>More</summary>\n\nbody text\n\n</details>');
+  assert.equal(one[0].kind, 'details');
+  assert.equal(one[0].summary, 'More');
+  assert.match(one[0].parts[0].html, /body text/);
+  const open = parseMarkdownParts('<details open>\n<summary>Shown</summary>\n\nx\n\n</details>');
+  assert.equal(open[0].open, true);
+  const streaming = parseMarkdownParts('<details>\n<summary>Still coming</summary>\n\npartial');
+  assert.equal(streaming[0].kind, 'details');
+  assert.match(streaming[0].parts[0].html, /partial/);
+});
+
+test('other raw html is still shown as text', () => {
+  const parts = parseMarkdownParts('<script>alert(1)</script>');
+  assert.ok(parts.every(p => p.kind === 'html'));
+  assert.ok(parts[0].html.includes('&lt;script&gt;'));
+});
