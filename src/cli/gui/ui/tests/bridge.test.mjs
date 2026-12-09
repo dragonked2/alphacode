@@ -692,3 +692,24 @@ test('app wires transcript merges and delivery-aware message updates', async () 
   assert.match(appSource, /mergeTranscriptMessages\(c\.messages, t\)/);
   assert.match(appSource, /existing\.delivery === msg\.delivery/);
 });
+
+test('a tool row from the transcript joins its assistant turn instead of becoming a user message', async t => {
+  const bridge = await loadBridge('tool-rows');
+  t.after(() => bridge.stopPolling());
+  const payload = bridge.parseTranscriptPayload({
+    session_id: 's1',
+    transcript: {
+      message_count: 3,
+      messages: [
+        { role: 'user', text: 'make a page' },
+        { role: 'assistant', text: 'Creating it.', tools: [{ name: 'write' }] },
+        { role: 'tool', text: 'Created index.html (3 lines)', tool_data: null },
+      ],
+    },
+  });
+  assert.deepEqual(payload.messages.map(m => m.role), ['user', 'assistant']);
+  const calls = payload.messages[1].toolCalls;
+  assert.equal(calls.length, 2);
+  assert.equal(calls.at(-1).result, 'Created index.html (3 lines)');
+  assert.ok(!payload.messages.some(m => m.role === 'user' && m.content.includes('Created index.html')));
+});

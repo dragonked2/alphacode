@@ -1838,7 +1838,23 @@ class BridgeService {
       return null;
     }
     const tObj = data.transcript as Record<string, unknown>;
-    const rawMsgs = Array.isArray(tObj.messages) ? (tObj.messages as Array<Record<string, unknown>>) : [];
+    const rawRows = Array.isArray(tObj.messages) ? (tObj.messages as Array<Record<string, unknown>>) : [];
+    // An older backend sends a tool's output as its own `tool` row. It belongs to the assistant turn
+    // that called it, so fold it in rather than letting it read as a message the user sent.
+    const rawMsgs: Array<Record<string, unknown>> = [];
+    for (const row of rawRows) {
+      if (row.role !== 'tool') {
+        rawMsgs.push(row);
+        continue;
+      }
+      const entry = { name: 'tool', status: 'done', ...row, result: row.text ?? row.content };
+      const owner = rawMsgs[rawMsgs.length - 1];
+      if (owner && owner.role === 'assistant') {
+        owner.tools = [...(Array.isArray(owner.tools) ? owner.tools : []), entry];
+      } else {
+        rawMsgs.push({ role: 'assistant', text: '', tools: [entry] });
+      }
+    }
     const messageCount = typeof tObj.message_count === 'number' ? tObj.message_count : rawMsgs.length;
     // The payload is the tail window of the history; index messages by
     // their position in the full history so the same message keeps the
