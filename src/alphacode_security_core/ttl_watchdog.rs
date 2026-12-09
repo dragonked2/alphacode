@@ -54,17 +54,16 @@ impl TtlWatchdog {
     /// * `ttl_sec`: seconds from `now_secs`.
     pub fn observe_reply(&mut self, body: &serde_json::Value, now_secs: i64) -> bool {
         let mut found: Option<(i64, &'static str)> = None;
-        if let Some(value) = body.get("expires_at") {
-            if let Some(when) = parse_expires_at(value) {
-                found = Some((when, "expires_at"));
-            }
+        if let Some(value) = body.get("expires_at")
+            && let Some(when) = parse_expires_at(value)
+        {
+            found = Some((when, "expires_at"));
         }
-        if found.is_none() {
-            if let Some(ttl) = body.get("ttl_sec").and_then(|v| v.as_i64()) {
-                if ttl > 0 {
-                    found = Some((now_secs + ttl, "ttl_sec"));
-                }
-            }
+        if found.is_none()
+            && let Some(ttl) = body.get("ttl_sec").and_then(|v| v.as_i64())
+            && ttl > 0
+        {
+            found = Some((now_secs + ttl, "ttl_sec"));
         }
         let Some((when, source)) = found else {
             return false;

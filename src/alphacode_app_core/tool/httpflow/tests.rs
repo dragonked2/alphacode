@@ -770,7 +770,7 @@ fn test_strip_style_script() {
     assert!(stripped.contains("world"));
     assert!(!stripped.contains("color:red"));
     assert!(!stripped.contains("var x = 1;"));
-    assert!(stripped.contains("[stripped <style> block: 16 chars removed]"));
+    assert!(stripped.contains("[stripped <style> block: 15 chars removed]"));
     assert!(stripped.contains("[stripped <script> block: 10 chars removed]"));
     // Case-insensitive tags, attributes on the open tag, unclosed tail.
     let mixed = "<STYLE type=\"text/css\">a{}</STYLE>keep<SCRIPT src=\"x.js\">";

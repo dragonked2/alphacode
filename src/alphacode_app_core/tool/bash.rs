@@ -1551,11 +1551,11 @@ impl Tool for BashTool {
         // the tool's own timeout, which promotes the command to the
         // background and preserves the output instead. An explicit
         // `timeout` parameter wins over the wrapper's duration.
-        if params.timeout.is_none() {
-            if let Some((timeout_ms, inner)) = strip_timeout_wrapper(&params.command) {
-                params.timeout = Some(timeout_ms);
-                params.command = inner;
-            }
+        if params.timeout.is_none()
+            && let Some((timeout_ms, inner)) = strip_timeout_wrapper(&params.command)
+        {
+            params.timeout = Some(timeout_ms);
+            params.command = inner;
         }
 
         // Destructive-command gate: refuse only commands that would destroy a

@@ -175,8 +175,14 @@ fn catastrophic_commands_are_denied() {
             // waved through as an unknown value.
             ("rm -rf $ALPHACODE_SCRATCH_DIR/../../.ssh", "DENY"),
             // The same escape through a redirect target is denied too:
-            // the scratch allowance covers the scratch root only.
-            ("echo x > $ALPHACODE_SCRATCH_DIR/../../etc/passwd", "DENY"),
+            // the scratch allowance covers the scratch root only. The
+            // scratch root is $HOME/.alphacode/scratch, so reaching the
+            // system /etc takes four `..` segments; two land in
+            // $HOME/etc, which is prompt-tier like any other home path.
+            (
+                "echo x > $ALPHACODE_SCRATCH_DIR/../../../../etc/passwd",
+                "DENY",
+            ),
         ]);
     });
 }

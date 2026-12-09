@@ -168,11 +168,12 @@ impl PreflightGate {
                     .as_ref()
                     .is_some_and(|record| record.second_identity_allowed)
             {
-                return Err(format!(
+                return Err(
                     "second identity refused: preflight passed but the operator \
                      has not explicitly allowed a second identity; diagnose the \
                      first registration's transport before re-registering"
-                ));
+                        .to_string(),
+                );
             }
             let missing = self
                 .record
