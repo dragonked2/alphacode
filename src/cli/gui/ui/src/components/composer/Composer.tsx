@@ -25,6 +25,7 @@ import {
   FileText,
   Box,
   Upload,
+  Loader2,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -797,6 +798,8 @@ ${detail.prompt}` : detail.prompt;
 
   const selectedModel =
     modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '' } : null);
+  // The catalog hasn't answered yet (opening a chat, reconnecting): show that, not an empty picker.
+  const modelsLoading = connection === 'connecting' || (connection === 'connected' && modelInfo.catalogAvailable === undefined);
   const modelStatus = connection === 'disconnected'
     ? (isAr ? 'غير متصل بالمحرك' : 'Engine disconnected')
     : connection === 'connecting'
@@ -1051,6 +1054,9 @@ ${detail.prompt}` : detail.prompt;
               <span className="max-w-[180px] truncate">
                 {connection === 'connected' && selectedModel ? selectedModel.name : modelStatus}
               </span>
+              {modelsLoading && (
+                <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />
+              )}
               {selectedModel?.provider && !selectedModel.name.toLowerCase().includes(selectedModel.provider.toLowerCase()) && (
                 <span className="hidden sm:inline text-[11px] font-normal" style={{ color: 'var(--ac-text-dim)' }}>
                   {selectedModel.provider}
@@ -1080,7 +1086,14 @@ ${detail.prompt}` : detail.prompt;
                   />
                 </div>
                 <div className="max-h-[min(18rem,40dvh)] overflow-y-auto p-1">
-                  {filteredModels.length === 0 ? (
+                  {filteredModels.length === 0 && modelsLoading ? (
+                    <div role="status" aria-live="polite" className="space-y-1.5 px-2 py-2.5">
+                      <span className="sr-only">{isAr ? 'جاري تحميل النماذج…' : 'Loading models…'}</span>
+                      {[72, 56, 64].map(width => (
+                        <div key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-8 rounded-md" style={{ width: `${width}%` }} />
+                      ))}
+                    </div>
+                  ) : filteredModels.length === 0 ? (
                     <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
                       {modelList.length === 0
                         ? modelStatus
@@ -1142,10 +1155,19 @@ ${detail.prompt}` : detail.prompt;
           <div
             role="group"
             aria-label={isAr ? 'جهد الاستدلال' : 'Reasoning effort'}
+            aria-busy={modelsLoading || undefined}
             className="ac-effort flex items-center gap-0.5"
             title={modelHasNoEffort ? (isAr ? 'هذا النموذج لا يدعم ضبط جهد الاستدلال' : 'This model has no reasoning-effort setting') : undefined}
           >
-            {EFFORTS.filter(e => e !== 'None' || supportedEfforts?.includes('none')).map(e => {
+            {modelsLoading && (
+              <div role="status" aria-live="polite" className="flex items-center gap-1 px-1">
+                <span className="sr-only">{isAr ? 'جاري تحميل مستويات التفكير…' : 'Loading reasoning levels…'}</span>
+                {[28, 40, 34].map(width => (
+                  <span key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-4 rounded" style={{ width }} />
+                ))}
+              </div>
+            )}
+            {!modelsLoading && EFFORTS.filter(e => e !== 'None' || supportedEfforts?.includes('none')).map(e => {
               const isSelected = effort === e;
               const unsupported = e !== 'Auto' && supportedEfforts !== undefined && !supportedEfforts.includes(e.toLowerCase());
               return (
