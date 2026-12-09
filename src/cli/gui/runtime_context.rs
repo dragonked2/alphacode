@@ -86,7 +86,8 @@ impl Bridge {
             self.effort = value
                 .get("effort")
                 .and_then(Value::as_str)
-                .unwrap_or("none")
+                // No stored effort is "Auto"; an explicit "none" is a real, different choice.
+                .unwrap_or("auto")
                 .to_string();
             self.efforts = value.get("efforts").and_then(Value::as_array).map(|list| {
                 list.iter()

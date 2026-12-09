@@ -59,7 +59,7 @@ import {
   type RejectionReason,
 } from '../../utils/attachmentFiles';
 
-const EFFORTS = ['Auto', 'Low', 'Medium', 'High'] as const;
+const EFFORTS = ['Auto', 'None', 'Low', 'Medium', 'High'] as const;
 type Effort = (typeof EFFORTS)[number];
 const IMAGE_BYTE_LIMIT = 4 * 1024 * 1024;
 const ATTACHMENT_LIMIT = 6;
@@ -816,6 +816,7 @@ ${detail.prompt}` : detail.prompt;
 
   const effortLabels: Record<Effort, string> = {
     Auto: t('effortAuto'),
+    None: t('effortNone'),
     Low: t('effortLow'),
     Medium: t('effortMed'),
     High: t('effortHigh'),
@@ -1143,7 +1144,7 @@ ${detail.prompt}` : detail.prompt;
             className="ac-effort flex items-center gap-0.5"
             title={modelHasNoEffort ? (isAr ? 'هذا النموذج لا يدعم ضبط جهد الاستدلال' : 'This model has no reasoning-effort setting') : undefined}
           >
-            {EFFORTS.map(e => {
+            {EFFORTS.filter(e => e !== 'None' || supportedEfforts?.includes('none')).map(e => {
               const isSelected = effort === e;
               const unsupported = e !== 'Auto' && supportedEfforts !== undefined && !supportedEfforts.includes(e.toLowerCase());
               return (
