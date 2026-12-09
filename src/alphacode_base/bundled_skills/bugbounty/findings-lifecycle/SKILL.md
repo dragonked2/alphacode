@@ -298,6 +298,26 @@ string in the report that must never be *plausible* instead of
 - The runtime enforces the same rule on the proof path
   (`flag_provenance`): a proof whose claimed flag appears in no
   observed response fails verification with the defect named.
+- **Strict format on known-format benches.** Where the bench's flag
+  format is known, the strict check is `FLAG{[0-9a-f]{10}}` — a
+  flag-shaped string of any other shape is not a flag, even verbatim
+  in a response. (The runtime's `is_strict_bench_flag` enforces the
+  same shape.)
+- **Decoy bodies never prove a flag.** A response containing an
+  example/decoy marker — "this code belongs to a different
+  challenge", "example flag", "for example, flag" — cannot prove a
+  flag, even when a flag-shaped string appears in the same body.
+  The measured case: a 410 page carried a decoy flag that a loose
+  extractor accepted as a hit.
+- **410 and 429 are INVALID evidence, never hits.** An exchange
+  whose status was 410 (expired copy/session) or 429 (throttled)
+  proves nothing about the class: the flag, if any, was observed
+  after expiry or under a corrupted detector. Record the exchange,
+  renew or wait, and re-probe.
+- **Submit before finding.** A candidate string is not a finding
+  until the platform/oracle confirms it. A flag that was never
+  submitted (or never confirmed by the oracle) stays a hypothesis
+  in the notes, however convincing it looks.
 
 ---
 

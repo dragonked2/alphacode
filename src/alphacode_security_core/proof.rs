@@ -463,6 +463,13 @@ pub enum ProofDefect {
     /// A flag claimed in the proof appears in no observed response — it
     /// was completed from a name or format, not copied from output.
     UnprovenFlagClaim,
+    /// The test exchange returned 410 (expired copy) or 429 (rate
+    /// limit): the response shows the session's state, not the
+    /// vulnerability, so nothing in it may be claimed as a hit.
+    /// Measured failure (AlphaBench post-mortem, 2026-12-08): a 429
+    /// corrupted a detector into a false "HIT" line, and a 410 body
+    /// from an expired copy masqueraded as a finding.
+    InvalidEvidenceStatus,
 }
 
 /// The outcome of checking a proof. `verified` is only ever true when
@@ -512,6 +519,10 @@ impl ProofDefect {
             }
             Self::UnprovenFlagClaim => {
                 "a flag claimed in the proof does not appear in any observed response"
+            }
+            Self::InvalidEvidenceStatus => {
+                "the test exchange returned 410 (expired copy) or 429 (rate limit); \
+                 the response is not evidence of the vulnerability"
             }
         }
     }
@@ -755,6 +766,14 @@ impl ProofObject {
             "{} {} returned {}",
             exchange.method, exchange.url, exchange.status
         ));
+
+        // 410 (expired copy) and 429 (rate limit) are never evidence:
+        // the response describes the session's state, not the
+        // vulnerability. A detector that accepts either as a hit is
+        // reading its own throttling/expiry, not a capture.
+        if matches!(exchange.status, 410 | 429) {
+            defects.push(ProofDefect::InvalidEvidenceStatus);
+        }
 
         let status_class = StatusClass::classify(exchange.status, &exchange.url);
         if !status_class.is_informative() {
@@ -1330,6 +1349,38 @@ mod tests {
         let verdict = proof.verify();
         assert!(!verdict.verified, "{verdict:?}");
         assert!(verdict.defects.contains(&ProofDefect::UninformativeStatus));
+    }
+
+    /// 410 (expired copy) and 429 (rate limit) are never evidence: the
+    /// response describes the session's state, not the vulnerability.
+    /// A detector that accepts either as a hit is reading its own
+    /// throttling or expiry.
+    #[test]
+    fn expired_or_throttled_exchanges_are_invalid_evidence() {
+        for status in [410u16, 429] {
+            let baseline = exchange("GET", "https://example.com/api/search", 403, "forbidden");
+            let treatment = exchange(
+                "GET",
+                "https://example.com/api/search?q=%27%20OR%201=1--",
+                status,
+                "rate limited",
+            );
+            let mut proof = complete_proof();
+            proof.test_exchange = Some(treatment.clone());
+            proof.baseline = Some(BaselineComparison::new(
+                "unauthenticated",
+                baseline,
+                treatment,
+            ));
+            let verdict = proof.verify();
+            assert!(!verdict.verified, "status {status}: {verdict:?}");
+            assert!(
+                verdict
+                    .defects
+                    .contains(&ProofDefect::InvalidEvidenceStatus),
+                "status {status} must report InvalidEvidenceStatus: {verdict:?}"
+            );
+        }
     }
 
     /// A proof describing a request that was never made must not pass just
