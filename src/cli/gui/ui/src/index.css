@@ -490,6 +490,61 @@ body.light {
   background: var(--ac-bg-canvas);
 }
 .ac-terminal, .ac-diff-view, .ac-file-explorer { border-radius: var(--ac-radius); }
+.ac-terminal {
+  /* The terminal is a dark surface in both themes, like the tool-card terminal, so it re-declares the
+     text and control tokens it uses instead of inheriting the light theme's. */
+  --ac-text: #F3F3ED;
+  --ac-text-muted: #C5CAD4;
+  --ac-text-dim: #A4ADBD;
+  --ac-control: rgba(255, 255, 255, 0.06);
+  --ac-control-hover: rgba(255, 255, 255, 0.11);
+  --ac-border: rgba(255, 255, 255, 0.10);
+  --ac-bg-surface: #20252F;
+  --ac-gold: #F5C451;
+  --ac-gold-soft: rgba(245, 196, 81, 0.16);
+  --ac-gold-text: #1E1605;
+  --ac-border-glow: rgba(245, 196, 81, 0.34);
+  --ac-success: #5CE0A8;
+  --ac-danger: #FB7185;
+  --ac-danger-bg: rgba(225, 29, 72, 0.14);
+  --ac-info: #8BC8FF;
+  --ac-violet: #C4A7FF;
+  --ac-warning: #F5C451;
+  color: var(--ac-text);
+}
+.ac-term-input { transition: border-color 120ms ease, box-shadow 120ms ease; }
+.ac-term-input:focus-within { border-color: var(--ac-border-glow); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ac-gold) 18%, transparent); }
+/* The frame shows focus, so the field inside must not draw the global outline on top of it. */
+.ac-term-input input:focus-visible { outline: none; }
+.ac-term-input input { caret-color: var(--ac-gold); }
+.ac-term-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  padding: .25rem .5rem;
+  border-radius: .5rem;
+  font-size: .75rem;
+  color: var(--ac-text-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.ac-term-btn:hover:not(:disabled) { background: var(--ac-control-hover); color: var(--ac-text); }
+.ac-term-btn:disabled { opacity: .45; cursor: default; }
+.ac-term-chip {
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: .125rem .625rem;
+  border-radius: 999px;
+  border: 1px solid var(--ac-border);
+  background: var(--ac-control);
+  color: var(--ac-text-muted);
+  font-family: var(--ac-font-code);
+  font-size: .75rem;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.ac-term-chip:hover:not(:disabled) { background: var(--ac-gold-soft); color: var(--ac-gold); border-color: var(--ac-border-glow); }
+.ac-term-chip:disabled { opacity: .45; cursor: default; }
 .ac-terminal-output {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 5rem;
