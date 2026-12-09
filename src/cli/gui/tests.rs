@@ -1581,3 +1581,50 @@ fn save_upload_enforces_cap_and_validates_names_and_ids() {
         .is_err()
     );
 }
+
+#[test]
+fn stored_transcript_folds_tool_output_into_the_calling_turn() {
+    let mut sess = crate::session::Session::create(None, Some("Tools".into()));
+    sess.add_message(
+        crate::message::Role::User,
+        vec![crate::message::ContentBlock::Text {
+            text: "make a page".into(),
+            cache_control: None,
+        }],
+    );
+    sess.add_message(
+        crate::message::Role::Assistant,
+        vec![
+            crate::message::ContentBlock::Text {
+                text: "Creating it.".into(),
+                cache_control: None,
+            },
+            crate::message::ContentBlock::ToolUse {
+                id: "call-1".into(),
+                name: "write".into(),
+                input: json!({"file_path": "index.html"}),
+                thought_signature: None,
+            },
+        ],
+    );
+    sess.add_message(
+        crate::message::Role::User,
+        vec![crate::message::ContentBlock::ToolResult {
+            tool_use_id: "call-1".into(),
+            content: "Created index.html (3 lines)".into(),
+            is_error: None,
+        }],
+    );
+    let transcript = build_stored_transcript_json(&sess);
+    let msgs = transcript["messages"].as_array().unwrap();
+    // The tool output is not a row of its own, so it can never read as something the user sent.
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["role"], "user");
+    assert_eq!(msgs[1]["role"], "assistant");
+    let tool = &msgs[1]["tools"][0];
+    assert_eq!(tool["id"], "call-1");
+    assert_eq!(tool["name"], "write");
+    assert_eq!(tool["args"]["file_path"], "index.html");
+    assert_eq!(tool["result"], "Created index.html (3 lines)");
+    assert_eq!(tool["status"], "done");
+}

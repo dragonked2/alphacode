@@ -36,32 +36,92 @@ pub(super) fn extract_thinking_from_stored_message(
     }
 }
 
+/// Whether the stored message behind a rendered tool row recorded a failure.
+fn stored_tool_result_failed(
+    session: &crate::session::Session,
+    stored_index: Option<usize>,
+) -> bool {
+    let Some(message) = stored_index.and_then(|idx| session.messages.get(idx)) else {
+        return false;
+    };
+    message.content.iter().any(|block| {
+        matches!(
+            block,
+            crate::message::ContentBlock::ToolResult {
+                is_error: Some(true),
+                ..
+            }
+        )
+    })
+}
+
 pub(super) fn build_stored_transcript_json(session: &crate::session::Session) -> Value {
     let history = crate::session::render_messages(session);
-    let count = history.len();
-    let messages: Vec<_> = history
-        .into_iter()
-        .skip(count.saturating_sub(40))
-        .map(|message| {
-            let thinking = if message.role == "assistant" {
-                extract_thinking_from_stored_message(session, message.stored_index)
-                    .map(|t| display_text(&t, MAX_THINKING_BYTES))
-            } else {
-                None
-            };
-            let mut row = json!({
-                "role": message.role,
-                "text": display_text(&message.content, 4000),
-                "tools": message.tool_calls,
+    // A tool's output is stored as its own row, but it belongs to the assistant turn that called
+    // the tool. Fold each one into that turn's `tools` so the desktop shows it inside the tool card
+    // and never as a message the user appears to have sent.
+    let mut rows: Vec<Value> = Vec::with_capacity(history.len());
+    for message in history {
+        if message.role == "tool" {
+            let call = message.tool_data.as_ref();
+            let failed = stored_tool_result_failed(session, message.stored_index);
+            let mut entry = json!({
+                "id": call.map(|c| c.id.clone()).unwrap_or_default(),
+                "name": call.map(|c| c.name.clone()).unwrap_or_else(|| "tool".to_string()),
+                "args": call.map(|c| c.input.clone()).unwrap_or(Value::Null),
+                "result": display_text(&message.content, 4000),
+                "status": if failed { "error" } else { "done" },
             });
-            if let Some(thinking_text) = thinking
-                && !thinking_text.trim().is_empty()
-            {
-                row["thinking"] = json!(thinking_text);
+            let owner = rows
+                .last_mut()
+                .filter(|row| row["role"] == "assistant")
+                .and_then(|row| row["tools"].as_array_mut());
+            match owner {
+                Some(tools) => {
+                    // Fill the first placeholder the turn announced by name; otherwise add one.
+                    if let Some(slot) = tools
+                        .iter_mut()
+                        .find(|t| t["id"].as_str().is_none_or(str::is_empty))
+                    {
+                        if entry["name"] == "tool"
+                            && let Some(name) = slot["name"].as_str()
+                        {
+                            entry["name"] = json!(name);
+                        }
+                        *slot = entry;
+                    } else {
+                        tools.push(entry);
+                    }
+                }
+                None => rows.push(json!({"role": "assistant", "text": "", "tools": [entry]})),
             }
-            row
-        })
-        .collect();
+            continue;
+        }
+        let thinking = if message.role == "assistant" {
+            extract_thinking_from_stored_message(session, message.stored_index)
+                .map(|t| display_text(&t, MAX_THINKING_BYTES))
+        } else {
+            None
+        };
+        let tools: Vec<Value> = message
+            .tool_calls
+            .iter()
+            .map(|name| json!({"name": name}))
+            .collect();
+        let mut row = json!({
+            "role": message.role,
+            "text": display_text(&message.content, 4000),
+            "tools": tools,
+        });
+        if let Some(thinking_text) = thinking
+            && !thinking_text.trim().is_empty()
+        {
+            row["thinking"] = json!(thinking_text);
+        }
+        rows.push(row);
+    }
+    let count = rows.len();
+    let messages: Vec<Value> = rows.into_iter().skip(count.saturating_sub(40)).collect();
     json!({"message_count": count, "messages": messages})
 }
 
