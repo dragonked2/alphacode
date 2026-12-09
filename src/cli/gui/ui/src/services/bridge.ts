@@ -2,6 +2,7 @@
 // Connects directly to the real AlphaCode backend engine via WebSocket JSON-line protocol.
 // Zero mock data: live streaming responses, live tools execution, live sessions, live models.
 
+import { loadPreferredModel, savePreferredModel, needsPreferredModel, type PreferredModel } from '../utils/modelPreference';
 import type { TodoDisplayStatus } from '../utils/workflowState';
 import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
 import { reconcileSteers, type SteerEntry } from '../utils/steerQueue';
@@ -1207,6 +1208,7 @@ class BridgeService {
         this.modelSnapshot = snapshot;
         this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
       }
+      this.applyPreferredModel();
     }
 
     // Sessions & working_dir
@@ -1777,10 +1779,39 @@ class BridgeService {
   }
 
   switchModel(model: string, sessionId = this.activeSessionId, route?: ModelRouteOption) {
+    this.rememberModel(model, route);
     return this.changeModelSettings({
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
     });
+  }
+
+  private preferredModel: PreferredModel | null =
+    loadPreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage);
+  private preferenceApplied = new Set<string>();
+
+  private rememberModel(model: string, route?: ModelRouteOption) {
+    const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
+    this.preferredModel = pick;
+    this.preferenceApplied.add(this.activeSessionId);
+    savePreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage, pick);
+  }
+
+  /** A chat opened after you picked a model starts on that model, not on the configured default. */
+  private applyPreferredModel() {
+    const id = this.activeSessionId;
+    if (!id || this.preferenceApplied.has(id) || this.lastAssistantStreaming) return;
+    if (!needsPreferredModel(this.preferredModel, this.modelInfo.model, this.modelInfo.models)) return;
+    this.preferenceApplied.add(id);
+    const pick = this.preferredModel!;
+    const option = this.modelInfo.modelOptions?.find(o => o.id === pick.model);
+    const route = pick.route && option?.routes?.some(r => r.provider === pick.route?.provider && r.method === pick.route?.method)
+      ? pick.route
+      : undefined;
+    void this.changeModelSettings({
+      action: 'model', session_id: id, model: pick.model,
+      value: route ? [route.provider, route.method] : undefined,
+    }).catch(error => console.warn('Could not apply the preferred model', error));
   }
 
   switchEffort(effort: string, sessionId = this.activeSessionId) {
