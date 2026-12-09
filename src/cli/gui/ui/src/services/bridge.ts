@@ -906,6 +906,7 @@ class BridgeService {
 
   setActiveSessionId(sessionId: string) {
     if (this.activeSessionId !== sessionId) {
+      const known = this.modelInfo;
       this.activeSessionId = sessionId;
       this.submittedPromptId = undefined;
       this.publishInputRequest(null);
@@ -924,6 +925,7 @@ class BridgeService {
       };
       this.modelSnapshot = JSON.stringify(this.modelInfo);
       this.notify(this.modelInfoHandlers, handler => handler(this.modelInfo));
+      this.seedPreferredModel(sessionId, known);
       this.minValidStatusSeq = this.statusSeq;
       this.pollStatus();
       this.fetchCapabilities(sessionId);
@@ -1111,7 +1113,11 @@ class BridgeService {
   private updateOwnedSessionId(id: unknown) {
     if (typeof id !== 'string' || !id.trim() || id === this.currentOwnedSessionId) return;
     this.currentOwnedSessionId = id;
-    if (this.activeSessionId === '__companion__') this.activeSessionId = id;
+    if (this.activeSessionId === '__companion__') {
+      this.activeSessionId = id;
+      if (this.pendingPreferredModel?.id === '__companion__') this.pendingPreferredModel = { ...this.pendingPreferredModel, id };
+      if (this.preferenceApplied.has('__companion__')) this.preferenceApplied.add(id);
+    }
     // Steers queued while the chat was still the companion placeholder
     // belong to this session now; move their mirror state across so
     // later transitions keep tracking them under the real id.
@@ -1805,17 +1811,29 @@ class BridgeService {
     const id = this.activeSessionId;
     if (!id || this.preferenceApplied.has(id) || this.lastAssistantStreaming) return;
     if (!needsPreferredModel(this.preferredModel, this.modelInfo.model, this.modelInfo.models)) return;
+    this.sendPreferredModel(id, this.modelInfo);
+  }
+
+  /** A chat that is just opening starts on your model straight away, from the catalog already in hand. */
+  private seedPreferredModel(id: string, known: ModelInfo) {
+    this.preferenceApplied.delete(id);
+    if (!id || !this.preferredModel || !known.models.includes(this.preferredModel.model)) return;
+    this.modelInfo = { ...known, model: '' };
+    this.sendPreferredModel(id, this.modelInfo);
+  }
+
+  private sendPreferredModel(id: string, before: ModelInfo) {
+    const pick = this.preferredModel;
+    if (!pick) return;
     this.preferenceApplied.add(id);
-    const pick = this.preferredModel!;
     const option = this.modelInfo.modelOptions?.find(o => o.id === pick.model);
     const route = pick.route && option?.routes?.some(r => r.provider === pick.route?.provider && r.method === pick.route?.method)
       ? pick.route
       : undefined;
     // Show your model at once; the switch confirms in the background. Status updates that still
     // report the old model are ignored until it does, so the picker doesn't flicker back.
-    const before = this.modelInfo;
     this.pendingPreferredModel = { id, model: pick.model };
-    this.modelInfo = { ...before, model: pick.model, provider: route?.provider ?? option?.provider ?? before.provider };
+    this.modelInfo = { ...this.modelInfo, model: pick.model, provider: route?.provider ?? option?.provider ?? this.modelInfo.provider };
     this.modelSnapshot = JSON.stringify(this.modelInfo);
     this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
     void this.changeModelSettings({
@@ -1823,10 +1841,12 @@ class BridgeService {
       value: route ? [route.provider, route.method] : undefined,
     }).catch(error => {
       console.warn('Could not apply the preferred model', error);
+      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
       if (this.activeSessionId === id) {
         this.modelInfo = before;
         this.modelSnapshot = JSON.stringify(before);
         this.notify(this.modelInfoHandlers, h => h(before));
+        this.pollStatus();
       }
     }).finally(() => {
       if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
@@ -1869,6 +1889,7 @@ class BridgeService {
     this.lastAssistantSignature = '';
     this.lastAssistantStreaming = false;
     this.isBusy = false;
+    this.seedPreferredModel('__companion__', this.modelInfo);
     this.pollStatus();
     this.fetchCapabilities('__companion__');
   }
