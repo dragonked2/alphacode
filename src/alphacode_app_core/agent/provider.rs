@@ -197,6 +197,11 @@ impl Agent {
         self.provider.reasoning_effort()
     }
 
+    /// The reasoning efforts the current model accepts; empty when it has no such setting.
+    pub fn available_reasoning_efforts(&self) -> Vec<&'static str> {
+        self.provider.available_efforts()
+    }
+
     pub fn subagent_model(&self) -> Option<String> {
         self.session.subagent_model.clone()
     }

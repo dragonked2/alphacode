@@ -126,6 +126,8 @@ export interface ModelInfo {
   model: string;
   provider: string;
   effort: string;
+  /** Efforts the model accepts. Absent when unknown (older backend); empty when it has no such setting. */
+  efforts?: string[];
   models: string[];
   modelOptions?: ModelOption[];
   catalogAvailable?: boolean;
@@ -635,6 +637,7 @@ class BridgeService {
   private workflowStreams: ToolStream[] = [];
   private workflowSnapshot = '';
   private modelSnapshot = '';
+  private pendingEffort: { id: string; effort: string } | null = null;
   private sessionsSnapshot = '';
   private storedSessionsSnapshot = '';
   private workflowHandlers = new Set<WorkflowHandler>();
@@ -1196,7 +1199,10 @@ class BridgeService {
         catalogAvailable: typeof data.model_catalog_available === 'boolean'
           ? data.model_catalog_available
           : this.modelInfo.catalogAvailable,
-        effort: String(data.effort || this.modelInfo.effort),
+        effort: this.pendingEffort?.id === this.activeSessionId
+          ? this.pendingEffort.effort
+          : String(data.effort || this.modelInfo.effort),
+        efforts: Array.isArray(data.efforts) ? (data.efforts as string[]) : this.modelInfo.efforts,
         models: Array.isArray(data.models) ? (data.models as string[]) : this.modelInfo.models,
         modelOptions: Array.isArray(data.model_options)
           ? (data.model_options as ModelOption[])
@@ -1784,7 +1790,28 @@ class BridgeService {
   }
 
   switchEffort(effort: string, sessionId = this.activeSessionId) {
-    return this.changeModelSettings({ action: 'effort', session_id: sessionId, effort });
+    // Show the new level at once; status updates that still carry the old one are ignored until the
+    // backend confirms, and the old level comes back if it refuses.
+    const before = this.modelInfo;
+    const optimistic = sessionId === this.activeSessionId;
+    if (optimistic) {
+      this.pendingEffort = { id: sessionId, effort };
+      this.modelInfo = { ...before, effort };
+      this.modelSnapshot = JSON.stringify(this.modelInfo);
+      this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+    }
+    return this.changeModelSettings({ action: 'effort', session_id: sessionId, effort })
+      .catch(error => {
+        if (optimistic && this.activeSessionId === sessionId) {
+          this.modelInfo = { ...this.modelInfo, effort: before.effort };
+          this.modelSnapshot = JSON.stringify(this.modelInfo);
+          this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.pendingEffort?.id === sessionId) this.pendingEffort = null;
+      });
   }
 
   private async changeModelSettings(payload: Record<string, unknown>) {

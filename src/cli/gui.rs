@@ -639,6 +639,7 @@ struct GoodCatalog {
     model: String,
     provider: String,
     effort: String,
+    efforts: Option<Vec<String>>,
     models: Vec<String>,
     model_options: Vec<Value>,
 }
@@ -662,6 +663,8 @@ struct Bridge {
     model: String,
     provider: String,
     effort: String,
+    /// Efforts the selected model accepts; `None` until a probe answers (or on an older daemon).
+    efforts: Option<Vec<String>>,
     runtime_for: Option<String>,
     runtime_available: bool,
     /// Whether `runtime_available` reflects an actual probe answer for the
@@ -1085,7 +1088,8 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
                 "action": "model_catalog", "status_request_id": request_id,
                 "selected_session_id": selected,
                 "model": context.model, "provider": context.provider,
-                "effort": context.effort, "models": context.models,
+                "effort": context.effort, "efforts": context.efforts,
+                "models": context.models,
                 "model_options": context.model_options,
                 "model_catalog_available": context.model_catalog_available_value(),
             });
