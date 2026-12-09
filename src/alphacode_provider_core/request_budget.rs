@@ -1,7 +1,20 @@
-//! Rolling request budgets and cooldowns shared by local Alphacode processes.
-//! Files contain timestamps only; names hash the origin, never credentials.
-//! The OS file lock is released on cancellation/process exit. No lock is held
-//! while sleeping or making network calls.
+//! Rolling request budget for optional background work, shared by local
+//! Alphacode processes. Files contain timestamps only; names hash the key,
+//! never credentials. The OS file lock is released on cancellation/process
+//! exit. No lock is held while sleeping or making network calls.
+//!
+//! Provider requests are deliberately NOT admitted, deferred, or cooled down
+//! here. A previous version of this module also kept a per-origin provider
+//! ledger: it persisted server `Retry-After` hints as cross-process cooldowns
+//! and deferred new requests until they expired (observed in the field as a
+//! 3,147-second local lockout that survived API-key changes, because the
+//! ledger was keyed by origin, not by key). That mechanism was removed at the
+//! user's direction: a provider 429 now surfaces to the caller, whose
+//! per-request retry machinery decides what to do, instead of being parked
+//! locally. Only the small background-work allowance remains, and it *skips*
+//! optional work rather than deferring user requests. Ledger files written by
+//! the old version may still carry a `cooldown_until_ms` field; it is no
+//! longer read and is dropped on the next save.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -18,24 +31,6 @@ pub(super) struct Limits {
     hour: usize,
 }
 
-impl Limits {
-    fn for_origin(origin: &url::Origin) -> Self {
-        // Leave headroom below TokenHarbor's free-account limits. Sharing by
-        // origin intentionally also covers multiple keys on the same account.
-        let tokenharbor = matches!(origin, url::Origin::Tuple(_, host, _) if host.to_string() == "tokenharbor.ai");
-        Self {
-            minute: env_limit(
-                "ALPHACODE_PROVIDER_REQUESTS_PER_MINUTE",
-                if tokenharbor { 50 } else { 0 },
-            ),
-            hour: env_limit(
-                "ALPHACODE_PROVIDER_REQUESTS_PER_HOUR",
-                if tokenharbor { 1500 } else { 0 },
-            ),
-        }
-    }
-}
-
 fn env_limit(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -47,18 +42,11 @@ fn env_limit(name: &str, default: usize) -> usize {
 struct Ledger {
     #[serde(default)]
     starts: Vec<u64>,
-    #[serde(default)]
-    cooldown_until_ms: u64,
 }
 
 /// No reservation is made when admission is deferred. A cancelled request
 /// after admission may conservatively consume one slot, but cannot send twice.
-fn transact(
-    path: &Path,
-    limits: Limits,
-    now_ms: u64,
-    cooldown: Option<Duration>,
-) -> Result<Duration> {
+fn transact(path: &Path, limits: Limits, now_ms: u64) -> Result<Duration> {
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -84,17 +72,11 @@ fn transact(
     } else {
         serde_json::from_slice(&bytes).context("Invalid provider request budget state")?
     };
-    if let Some(delay) = cooldown {
-        let millis = delay.min(super::retry_after::MAX_RETRY_AFTER).as_millis() as u64;
-        ledger.cooldown_until_ms = ledger.cooldown_until_ms.max(now_ms.saturating_add(millis));
-        save(path, &ledger)?;
-        return Ok(Duration::ZERO);
-    }
     ledger
         .starts
         .retain(|&start| now_ms.saturating_sub(start) < 3_600_000);
     ledger.starts.sort_unstable();
-    let mut wait_ms = ledger.cooldown_until_ms.saturating_sub(now_ms);
+    let mut wait_ms = 0_u64;
     for (limit, window) in [(limits.minute, 60_000_u64), (limits.hour, 3_600_000)] {
         if limit == 0 {
             continue;
@@ -162,38 +144,17 @@ fn now_ms() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
-async fn shared(key: String, limits: Limits, cooldown: Option<Duration>) -> Result<Duration> {
+async fn shared(key: String, limits: Limits) -> Result<Duration> {
+    // No budget configured means no limiting; do not touch the disk at all.
+    if limits.minute == 0 && limits.hour == 0 {
+        return Ok(Duration::ZERO);
+    }
     tokio::task::spawn_blocking(move || {
         let path = ledger_path(&key)?;
-        // Unlimited healthy origins need no ledger/lock file. This also keeps
-        // tool fetches across many different hosts from growing the cache.
-        if cooldown.is_none() && limits.minute == 0 && limits.hour == 0 && !path.try_exists()? {
-            return Ok(Duration::ZERO);
-        }
-        transact(&path, limits, now_ms(), cooldown)
+        transact(&path, limits, now_ms())
     })
     .await
     .context("Provider budget worker failed")?
-}
-
-pub(super) async fn try_admit(origin: &url::Origin) -> Result<Duration> {
-    shared(
-        origin.ascii_serialization(),
-        Limits::for_origin(origin),
-        None,
-    )
-    .await
-}
-
-pub(super) async fn note_cooldown(origin: &url::Origin, delay: Duration) -> Result<()> {
-    // A busy file lock defers the write; never silently lose a server cooldown.
-    loop {
-        let wait = shared(origin.ascii_serialization(), Limits::default(), Some(delay)).await?;
-        if wait.is_zero() {
-            return Ok(());
-        }
-        tokio::time::sleep(wait).await;
-    }
 }
 
 /// Sidecar callers skip optional work rather than parking a backlog of memory
@@ -210,19 +171,7 @@ pub(crate) async fn try_background() -> Result<bool> {
         "{key}:{}",
         std::env::var("ALPHACODE_HOME").unwrap_or_default()
     );
-    Ok(shared(key, limits, None).await?.is_zero())
-}
-
-pub(super) fn deferred_error(delay: Duration) -> anyhow::Error {
-    super::retry_after::error_with_retry_after(
-        format!(
-            "Provider request deferred\n  status: 429\n  rate limit cooldown\n\"retry_after_seconds\":{}",
-            delay
-                .as_secs()
-                .saturating_add(u64::from(delay.subsec_nanos() > 0))
-        ),
-        Some(super::retry_after::RetryAfter::new(delay)),
-    )
+    Ok(shared(key, limits).await?.is_zero())
 }
 
 #[cfg(test)]
@@ -234,35 +183,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.json");
         let limits = Limits { minute: 2, hour: 3 };
-        assert!(transact(&path, limits, 0, None).unwrap().is_zero());
-        assert!(transact(&path, limits, 1, None).unwrap().is_zero());
+        assert!(transact(&path, limits, 0).unwrap().is_zero());
+        assert!(transact(&path, limits, 1).unwrap().is_zero());
         assert_eq!(
-            transact(&path, limits, 2, None).unwrap(),
+            transact(&path, limits, 2).unwrap(),
             Duration::from_millis(59_998)
         );
-        assert!(transact(&path, limits, 60_000, None).unwrap().is_zero());
+        assert!(transact(&path, limits, 60_000).unwrap().is_zero());
         assert_eq!(
-            transact(&path, limits, 60_001, None).unwrap(),
+            transact(&path, limits, 60_001).unwrap(),
             Duration::from_millis(3_539_999)
         );
-        assert!(transact(&path, limits, 3_600_000, None).unwrap().is_zero());
+        assert!(transact(&path, limits, 3_600_000).unwrap().is_zero());
     }
 
     #[test]
-    fn long_cooldown_survives_reopen_and_shorter_hints() {
+    fn legacy_cooldown_field_in_ledger_is_ignored() {
+        // Regression: ledger files written by the removed provider-cooldown
+        // mechanism may carry a `cooldown_until_ms` far in the future (the
+        // field observed parking requests for 3,147s across API-key changes).
+        // It must never defer admission again: the field is not read, and the
+        // next save drops it.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.json");
-        transact(
-            &path,
-            Limits::default(),
-            1000,
-            Some(Duration::from_secs(3541)),
-        )
-        .unwrap();
-        transact(&path, Limits::default(), 2000, Some(Duration::from_secs(1))).unwrap();
-        assert_eq!(
-            transact(&path, Limits::default(), 2000, None).unwrap(),
-            Duration::from_secs(3540)
+        std::fs::write(&path, br#"{"starts":[],"cooldown_until_ms":9999999999999}"#).unwrap();
+        let limits = Limits {
+            minute: 12,
+            hour: 120,
+        };
+        assert!(transact(&path, limits, 2000).unwrap().is_zero());
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !saved.contains("cooldown_until_ms"),
+            "legacy cooldown field must be dropped on save: {saved}"
         );
     }
 
@@ -274,7 +227,7 @@ mod tests {
             .map(|_| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    transact(&path, Limits { minute: 1, hour: 0 }, 1000, None)
+                    transact(&path, Limits { minute: 1, hour: 0 }, 1000)
                         .unwrap()
                         .is_zero()
                 })
@@ -296,7 +249,7 @@ mod tests {
             return;
         };
         assert!(
-            transact(Path::new(&path), Limits { minute: 1, hour: 0 }, 1000, None)
+            transact(Path::new(&path), Limits { minute: 1, hour: 0 }, 1000)
                 .unwrap()
                 .is_zero()
         );
@@ -326,7 +279,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout)
         );
         assert_eq!(
-            transact(&path, Limits { minute: 1, hour: 0 }, 1000, None).unwrap(),
+            transact(&path, Limits { minute: 1, hour: 0 }, 1000).unwrap(),
             Duration::from_secs(60)
         );
     }

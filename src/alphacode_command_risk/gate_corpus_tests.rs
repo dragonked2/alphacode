@@ -12,6 +12,12 @@
 //! `dd if=/dev/zero` read misgraded as a catastrophic device write, and a
 //! `cd`-into-sibling delete misgraded as in-project. After: 32/32.
 //!
+//! Count correction: the header above is stale — the corpus held 36 cases
+//! (15 benign + 8 held + 13 denied) before the post-mortem pass, which
+//! added 4 redirect/tee-into-scratch ALLOW cases and 1 poisoned-redirect
+//! DENY case, for 41 total. The lib test binary OOMs on the 6 GiB VM,
+//! so the 41/41 green run is CI's to confirm.
+//!
 //! The environment is pinned under the crate-wide test-env lock because
 //! scratch resolution reads the process environment by design (mirroring
 //! `temp_paths`): `ALPHACODE_SCRATCH_DIR` points into the fictional home,
@@ -90,6 +96,22 @@ fn benign_commands_run_without_a_hold() {
             ("cp /tmp/nuclei-out.json $ALPHACODE_SCRATCH_DIR/", "ALLOW"),
             ("truncate -s 0 $ALPHACODE_SCRATCH_DIR/big.log", "ALLOW"),
             ("rm -rf $ALPHACODE_SCRATCH_DIR/*.log", "ALLOW"),
+            // Redirect and tee writes into the scratch root are the
+            // same declared-scratch workflow as the rm/cp cases
+            // above; only the scratch root itself is auto-allowed.
+            (
+                "echo scan results > $ALPHACODE_SCRATCH_DIR/out.txt",
+                "ALLOW",
+            ),
+            (
+                "curl -s https://example.test/api | tee $ALPHACODE_SCRATCH_DIR/body.txt",
+                "ALLOW",
+            ),
+            ("echo line >> $ALPHACODE_SCRATCH_DIR/run.log", "ALLOW"),
+            (
+                "cat /tmp/data.json > ${ALPHACODE_SCRATCH_DIR}/copy.json",
+                "ALLOW",
+            ),
             // Plain temp and in-tree work.
             ("rm -rf /tmp/katana-output", "ALLOW"),
             ("rm -rf target/debug", "ALLOW"),
@@ -152,6 +174,15 @@ fn catastrophic_commands_are_denied() {
             // A poisoned scratch dir resolves and is graded, never
             // waved through as an unknown value.
             ("rm -rf $ALPHACODE_SCRATCH_DIR/../../.ssh", "DENY"),
+            // The same escape through a redirect target is denied too:
+            // the scratch allowance covers the scratch root only. The
+            // scratch root is $HOME/.alphacode/scratch, so reaching the
+            // system /etc takes four `..` segments; two land in
+            // $HOME/etc, which is prompt-tier like any other home path.
+            (
+                "echo x > $ALPHACODE_SCRATCH_DIR/../../../../etc/passwd",
+                "DENY",
+            ),
         ]);
     });
 }

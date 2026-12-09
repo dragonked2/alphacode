@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, memo, KeyboardEvent } from 'react';
+import { useState, useRef, useEffect, useCallback, memo, KeyboardEvent } from 'react';
 import {
   Terminal,
   Play,
@@ -8,11 +8,33 @@ import {
   Minimize2,
   Trash2,
   Loader2,
+  ChevronDown,
+  ChevronUp,
+  ArrowDown,
+  Folder,
+  Clock,
+  Command,
 } from 'lucide-react';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
 import { useTranslation } from '../../i18n/useTranslation';
 import { bridge } from '../../services/bridge';
 import { parseAnsi } from '../../utils/ansi';
+import {
+  parseBuiltin,
+  isWindowsPath,
+  resolveDirScript,
+  lastLine,
+  folderName,
+  type TerminalBuiltin,
+} from '../../utils/terminalSession';
+import {
+  commandSuggestions,
+  folderSuggestions,
+  pathContext,
+  listDirScript,
+  type Suggestion,
+  type SlashCommandInfo,
+} from '../../utils/terminalSuggest';
 
 export interface CommandHistoryItem {
   id: string;
@@ -23,6 +45,8 @@ export interface CommandHistoryItem {
   stderr?: string;
   exitCode: number;
   durationMs: number;
+  /** Session commands (cd, exit...) that print nothing on success, so no badge or placeholder is shown. */
+  quiet?: boolean;
 }
 
 interface TerminalPaneProps {
@@ -30,6 +54,8 @@ interface TerminalPaneProps {
   active?: boolean;
   initialCommands?: CommandHistoryItem[];
   onOpenChat?: () => void;
+  /** Make a folder the active workspace (the `open <folder>` command). */
+  onOpenFolder?: (path: string) => Promise<boolean>;
   onExecuteCommand?: (cmd: string) => Promise<{ stdout: string; stderr?: string; exitCode: number }>;
 }
 
@@ -48,16 +74,55 @@ function renderAnsi(text: string) {
   ));
 }
 
+
+const HISTORY_KEY = 'alphacode.gui.terminalHistory';
+const HISTORY_LIMIT = 100;
+/** Output taller than this starts collapsed so one noisy command can't bury the rest. */
+const COLLAPSE_LINES = 40;
+
+function loadCommandHistory(): string[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string').slice(-HISTORY_LIMIT) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCommandHistory(commands: string[]) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(commands.slice(-HISTORY_LIMIT)));
+  } catch {
+    /* storage unavailable: recall just won't survive a restart */
+  }
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
+}
+
+function blockText(item: CommandHistoryItem): string {
+  return [`$ ${item.command}`, item.stdout, item.stderr].filter(Boolean).join('\n');
+}
+
 export function TerminalPane({
   className,
   active = true,
   initialCommands,
   onOpenChat,
+  onOpenFolder,
   onExecuteCommand,
 }: TerminalPaneProps) {
   const { dir, lang } = useTranslation();
   const isAr = lang === 'ar';
   const [workingDir, setWorkingDir] = useState<string>(bridge.getActiveWorkingDir());
+  // The session's own directory: starts at the workspace, moves with `cd`, resets when the workspace changes.
+  const [cwd, setCwd] = useState<string>(workingDir);
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+  const previousCwd = useRef('');
 
   const [history, setHistory] = useState<CommandHistoryItem[]>(() => (initialCommands ?? []).slice(-100));
   const [inputVal, setInputVal] = useState('');
@@ -65,6 +130,15 @@ export function TerminalPane({
   const [isRunning, setIsRunning] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [isMaximized, setIsMaximized] = useState(false);
+  const commandHistory = useRef<string[]>(loadCommandHistory());
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [selected, setSelected] = useState(-1);
+  const [dismissed, setDismissed] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
+  const slashCommands = useRef<SlashCommandInfo[] | null>(null);
+  const dirCache = useRef(new Map<string, string[]>());
+  const suggestSeq = useRef(0);
 
   const runningRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -75,6 +149,8 @@ export function TerminalPane({
   useEffect(() => {
     const offDir = bridge.onWorkingDir(nextDir => {
       setWorkingDir(nextDir);
+      setCwd(nextDir);
+      previousCwd.current = '';
     });
     return () => {
       offDir();
@@ -87,9 +163,176 @@ export function TerminalPane({
     }
   }, [active, history, isRunning]);
 
+  // The assistant: suggest commands as you type, and folder names after `cd` / `open`.
   useEffect(() => {
-    if (!active) setIsMaximized(false);
-  }, [active]);
+    const seq = ++suggestSeq.current;
+    const show = (list: Suggestion[]) => {
+      if (seq !== suggestSeq.current) return;
+      setSuggestions(list);
+      setSelected(-1);
+    };
+    if (isRunning || historyIndex !== null || !inputVal.trim()) {
+      show([]);
+      return;
+    }
+    const pathCtx = pathContext(inputVal);
+    if (!pathCtx) {
+      if (inputVal.startsWith('/') && slashCommands.current === null) {
+        slashCommands.current = [];
+        bridge
+          .fetchSlashCommands()
+          .then(list => {
+            slashCommands.current = list.map(c => ({ name: c.name, help: c.help }));
+            if (seq === suggestSeq.current) {
+              show(commandSuggestions(inputVal, { history: commandHistory.current, slash: slashCommands.current }));
+            }
+          })
+          .catch(() => undefined);
+      }
+      show(commandSuggestions(inputVal, { history: commandHistory.current, slash: slashCommands.current ?? [] }));
+      return;
+    }
+    const from = cwd || workingDir;
+    const windows = from ? isWindowsPath(from) : /win/i.test(navigator.platform);
+    const key = `${from}|${pathCtx.dirPart}`;
+    const cached = dirCache.current.get(key);
+    if (cached) {
+      show(folderSuggestions(pathCtx, cached, windows));
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await bridge.shellExec(listDirScript(pathCtx.dirPart, windows), from || undefined, 6000);
+        const entries =
+          res.exit_code === 0
+            ? (res.stdout || '')
+                .split(/[\r\n]+/)
+                .map(l => l.trim())
+                .filter(Boolean)
+            : [];
+        dirCache.current.set(key, entries);
+        show(folderSuggestions(pathCtx, entries, windows));
+      } catch {
+        show([]);
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [inputVal, cwd, workingDir, isRunning, historyIndex]);
+
+  const popupOpen = inputFocused && !dismissed && suggestions.length > 0;
+
+  const acceptSuggestion = useCallback(
+    (index: number) => {
+      const choice = suggestions[index];
+      if (!choice) return;
+      setInputVal(choice.insert);
+      setHistoryIndex(null);
+      setDismissed(false);
+      setSelected(-1);
+      inputRef.current?.focus({ preventScroll: true });
+    },
+    [suggestions],
+  );
+
+  /** Put the caret back in the prompt, unless the user is in the middle of selecting output to copy. */
+  const focusPrompt = useCallback(() => {
+    if (window.getSelection()?.toString()) return;
+    inputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!active) {
+      setIsMaximized(false);
+      return;
+    }
+    focusPrompt();
+    // The prompt always owns the keyboard: typing anywhere in the terminal, or coming back to the
+    // window, lands in it instead of being lost on a button or the output.
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.key.length !== 1) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"], [role="dialog"]')) return;
+      if (document.activeElement === inputRef.current) return;
+      inputRef.current?.focus({ preventScroll: true });
+    };
+    const onWindowFocus = () => focusPrompt();
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [active, focusPrompt]);
+
+  // A finished command hands the keyboard straight back to the prompt.
+  useEffect(() => {
+    if (active && !isRunning) focusPrompt();
+  }, [active, isRunning, focusPrompt]);
+
+  useEffect(() => {
+    if (!isMaximized) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMaximized(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isMaximized]);
+
+  const clearScreen = useCallback(() => {
+    setHistory([]);
+    setHistoryIndex(null);
+  }, []);
+
+  /** Resolve `arg` against the session directory to an existing absolute directory. */
+  const resolveDir = async (arg: string): Promise<string> => {
+    const from = cwdRef.current;
+    const windows = from ? isWindowsPath(from) : /win/i.test(navigator.platform);
+    const res = await bridge.shellExec(resolveDirScript(arg, windows), from || undefined, 8000);
+    const resolved = res.exit_code === 0 ? lastLine(res.stdout || '') : '';
+    if (!resolved) {
+      const reason = (res.stderr || '').split(/\r?\n/).map(l => l.trim()).find(Boolean)?.replace(/^Set-Location\s*:\s*/, '');
+      throw new Error(reason || `${isAr ? 'المجلد غير موجود' : 'No such directory'}: ${arg}`);
+    }
+    return resolved;
+  };
+
+  /** Commands the terminal handles itself because each shell call is a separate process. */
+  const runBuiltin = async (builtin: TerminalBuiltin): Promise<{ stdout: string; exitCode: number; drop?: boolean }> => {
+    switch (builtin.kind) {
+      case 'exit':
+        onOpenChat?.();
+        return { stdout: '', exitCode: 0, drop: true };
+      case 'pwd':
+        return { stdout: cwdRef.current || workingDir, exitCode: 0 };
+      case 'help':
+        return {
+          exitCode: 0,
+          stdout: [
+            'cd <folder>      change directory (cd, cd .., cd -, cd ~)',
+            'open [folder]    make a folder the active workspace',
+            'pwd              print the current directory',
+            'clear            clear the screen (Ctrl+L)',
+            'exit             go back to Chat',
+            '/help            AlphaCode slash commands',
+          ].join('\n'),
+        };
+      case 'cd': {
+        const target = builtin.arg === '-' ? previousCwd.current : builtin.arg;
+        if (!target) throw new Error(isAr ? 'لا يوجد مجلد سابق' : 'No previous directory');
+        const next = await resolveDir(target);
+        if (next !== cwdRef.current) previousCwd.current = cwdRef.current;
+        setCwd(next);
+        return { stdout: '', exitCode: 0 };
+      }
+      case 'open': {
+        if (!onOpenFolder) throw new Error(isAr ? 'فتح المجلدات غير متاح هنا' : 'Opening folders is not available here');
+        const folder = await resolveDir(builtin.arg);
+        const opened = await onOpenFolder(folder);
+        if (!opened) throw new Error(isAr ? 'تعذّر فتح المجلد' : 'Could not open that folder as a workspace');
+        return { stdout: `${isAr ? 'تم فتح مساحة العمل' : 'Opened workspace'}: ${folder}`, exitCode: 0 };
+      }
+    }
+  };
 
   const execute = async (cmdText: string) => {
     const trimmed = cmdText.trim();
@@ -100,10 +343,15 @@ export function TerminalPane({
 
     if (trimmed === 'clear' || trimmed === 'cls') {
       setInputVal('');
-      setHistory([]);
-      setHistoryIndex(null);
+      clearScreen();
       return;
     }
+
+    dirCache.current.clear();
+    const recalled = commandHistory.current.filter(c => c !== trimmed);
+    recalled.push(trimmed);
+    commandHistory.current = recalled.slice(-HISTORY_LIMIT);
+    saveCommandHistory(commandHistory.current);
 
     setInputVal('');
     setHistoryIndex(null);
@@ -119,15 +367,39 @@ export function TerminalPane({
         id,
         command: trimmed,
         timestamp: Date.now(),
-        workingDir,
+        workingDir: cwdRef.current,
         stdout: '',
         exitCode: -1,
         durationMs: 0,
       },
     ]);
 
+    const builtin = parseBuiltin(trimmed);
     try {
-      if (onExecuteCommand) {
+      if (builtin) {
+        try {
+          const out = await runBuiltin(builtin);
+          if (out.drop) {
+            setHistory(prev => prev.filter(item => item.id !== id));
+          } else {
+            setHistory(prev =>
+              prev.map(item =>
+                item.id === id
+                  ? { ...item, stdout: out.stdout, exitCode: out.exitCode, durationMs: 0, quiet: builtin.kind === 'cd' }
+                  : item,
+              ),
+            );
+          }
+        } catch (err) {
+          setHistory(prev =>
+            prev.map(item =>
+              item.id === id
+                ? { ...item, stdout: '', stderr: err instanceof Error ? err.message : String(err), exitCode: 1, durationMs: 0 }
+                : item,
+            ),
+          );
+        }
+      } else if (onExecuteCommand) {
         const res = await onExecuteCommand(trimmed);
         const duration = Math.round(performance.now() - startTime);
         setHistory(prev =>
@@ -208,7 +480,7 @@ export function TerminalPane({
         );
       } else {
         // Real OS shell execution in active workingDir via bridge.shellExec
-        const res = await bridge.shellExec(trimmed, workingDir || undefined);
+        const res = await bridge.shellExec(trimmed, cwdRef.current || workingDir || undefined);
         const duration = res.duration_ms ?? Math.round(performance.now() - startTime);
         setHistory(prev =>
           prev.map(item =>
@@ -247,220 +519,450 @@ export function TerminalPane({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const commands = commandHistory.current;
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'l') {
+        e.preventDefault();
+        clearScreen();
+      } else if (key === 'c' && inputRef.current?.selectionStart === inputRef.current?.selectionEnd) {
+        // Like a shell: abandon the current line (a real selection still copies normally).
+        e.preventDefault();
+        setInputVal('');
+        setHistoryIndex(null);
+      }
+      return;
+    }
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (popupOpen) {
+      const count = suggestions.length;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSelected(i => (i + 1) % count);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSelected(i => (i <= 0 ? count - 1 : i - 1));
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        acceptSuggestion(selected >= 0 ? selected : 0);
+        return;
+      }
+      if (e.key === 'Enter' && selected >= 0) {
+        e.preventDefault();
+        acceptSuggestion(selected);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissed(true);
+        return;
+      }
+    }
     if (e.key === 'Enter') {
       e.preventDefault();
       execute(inputVal);
+    } else if (e.key === 'Escape') {
+      if (inputVal) {
+        e.preventDefault();
+        setInputVal('');
+        setHistoryIndex(null);
+      }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      if (history.length === 0) return;
+      if (commands.length === 0) return;
       if (historyIndex === null) draftBeforeHistory.current = inputVal;
-      const nextIdx = historyIndex === null ? history.length - 1 : Math.max(0, historyIndex - 1);
+      const nextIdx = historyIndex === null ? commands.length - 1 : Math.max(0, historyIndex - 1);
       setHistoryIndex(nextIdx);
-      setInputVal(history[nextIdx]?.command ?? '');
+      setInputVal(commands[nextIdx] ?? '');
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (historyIndex === null) return;
       const nextIdx = historyIndex + 1;
-      if (nextIdx >= history.length) {
+      if (nextIdx >= commands.length) {
         setHistoryIndex(null);
         setInputVal(draftBeforeHistory.current);
       } else {
         setHistoryIndex(nextIdx);
-        setInputVal(history[nextIdx]?.command ?? '');
+        setInputVal(commands[nextIdx] ?? '');
       }
     }
   };
 
   const handleCopyHistory = async () => {
-    const raw = history.map(h => `$ ${h.command}\n${h.stdout}${h.stderr ? `\nERR: ${h.stderr}` : ''}`).join('\n\n');
+    const raw = history.map(blockText).join('\n\n');
     const copied = await copyTextToClipboard(raw);
     setCopyState(copied ? 'copied' : 'failed');
     window.setTimeout(() => setCopyState('idle'), 2000);
   };
 
+  const cwdName = folderName(cwd || workingDir || '');
+
   return (
-    <div
-      className={cn(
-        'flex flex-col bg-[var(--ac-bg-window)] border border-[var(--ac-border)] ac-terminal overflow-hidden h-full',
-        isMaximized && 'fixed inset-4 z-40',
-        className,
+    <>
+      {isMaximized && (
+        <div className="fixed inset-0 z-30 bg-black/50" aria-hidden="true" onClick={() => setIsMaximized(false)} />
       )}
-      dir={dir}
-    >
-      {/* Top Header */}
-      <div className="flex items-center justify-between px-4 py-2.5 bg-[var(--ac-bg-code)] border-b border-[var(--ac-border)] shrink-0 select-none">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ac-text)] min-w-0">
-            <Terminal size={14} className="text-ac-gold shrink-0" />
-            <span>{isAr ? 'طرفية مساحة العمل الحية' : 'Workspace Terminal'}</span>
-            <span className="text-[11px] font-mono text-[var(--ac-text-dim)] truncate">
-              ({workingDir || 'workspace'})
+      <div
+        className={cn(
+          'flex flex-col bg-[var(--ac-term-bg)] border border-[var(--ac-term-border)] ac-terminal overflow-hidden h-full',
+          isMaximized && 'fixed inset-4 z-40 shadow-2xl',
+          className,
+        )}
+        dir={dir}
+        onClick={focusPrompt}
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 px-4 py-2 bg-[var(--ac-term-bar)] border-b border-[var(--ac-term-border)] shrink-0 select-none">
+          <div className="flex items-center gap-2.5 min-w-0 text-xs">
+            <Terminal size={14} className="text-ac-gold shrink-0" aria-hidden="true" />
+            <span className="font-semibold text-[var(--ac-text)] shrink-0">{isAr ? 'الطرفية' : 'Terminal'}</span>
+            <span
+              className="min-w-0 truncate rounded-md bg-[var(--ac-control)] px-2 py-0.5 font-mono text-[11px] text-[var(--ac-text-muted)]"
+              title={cwd || workingDir || undefined}
+              dir="ltr"
+            >
+              {cwdName}
             </span>
+            {isRunning && (
+              <span className="flex items-center gap-1 text-[11px] text-[var(--ac-text-dim)] shrink-0" role="status">
+                <Loader2 size={11} className="animate-spin text-ac-gold" aria-hidden="true" />
+                {isAr ? 'قيد التنفيذ' : 'Running'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            {onOpenChat && (
+              <button type="button" onClick={onOpenChat} className="ac-term-btn">
+                {isAr ? 'فتح المحادثة' : 'Open Chat'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleCopyHistory}
+              disabled={history.length === 0}
+              className="ac-term-btn"
+              title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy all terminal output'}
+            >
+              {copyState === 'copied' ? <Check size={13} className="text-[var(--ac-success)]" /> : <Copy size={13} />}
+              <span aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
+            </button>
+            <button
+              type="button"
+              disabled={isRunning || history.length === 0}
+              onClick={clearScreen}
+              className="ac-term-btn hover:!text-[var(--ac-danger)]"
+              title={isAr ? 'مسح الشاشة (Ctrl+L)' : 'Clear screen (Ctrl+L)'}
+            >
+              <Trash2 size={13} />
+              <span className="hidden sm:inline">{isAr ? 'مسح' : 'Clear'}</span>
+            </button>
+            <button
+              type="button"
+              aria-label={isAr ? 'حجم الطرفية' : 'Toggle terminal size'}
+              aria-pressed={isMaximized}
+              title={isMaximized ? (isAr ? 'تصغير (Esc)' : 'Restore (Esc)') : (isAr ? 'تكبير' : 'Maximize')}
+              onClick={() => setIsMaximized(!isMaximized)}
+              className="ac-term-btn"
+            >
+              {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {onOpenChat && (
-            <button type="button" onClick={onOpenChat} className="px-2.5 py-1 rounded-lg text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)]">
-              {isAr ? 'فتح المحادثة' : 'Open Chat'}
+        {/* Output */}
+        <div className="relative flex-1 min-h-0">
+          <div
+            ref={scrollRef}
+            onScroll={event => {
+              const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
+              const atLatest = scrollHeight - scrollTop - clientHeight < 48;
+              followLatest.current = atLatest;
+              setShowLatest(!atLatest);
+            }}
+            className="absolute inset-0 overflow-y-auto px-4 py-3 font-mono text-[13px] leading-relaxed select-text"
+            style={{ fontFamily: 'var(--ac-font-code)' }}
+            dir="ltr"
+            role="log"
+            aria-label={isAr ? 'مخرجات الطرفية' : 'Terminal output'}
+          >
+            {history.length === 0 ? (
+              <EmptyState isAr={isAr} disabled={isRunning} onRun={execute} />
+            ) : (
+              history.map(item => <TerminalOutput key={item.id} item={item} isAr={isAr} />)
+            )}
+          </div>
+          {showLatest && (
+            <button
+              type="button"
+              onClick={() => {
+                followLatest.current = true;
+                setShowLatest(false);
+                const output = scrollRef.current;
+                if (output) output.scrollTop = output.scrollHeight;
+              }}
+              className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs text-[var(--ac-text)] border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] shadow-lg hover:bg-[var(--ac-control-hover)]"
+            >
+              <ArrowDown size={12} aria-hidden="true" />
+              {isAr ? 'الانتقال إلى الأحدث' : 'Jump to latest'}
             </button>
           )}
-          <button
-            onClick={handleCopyHistory}
-            disabled={history.length === 0}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5 transition-colors cursor-pointer"
-            title={isAr ? 'نسخ مخرجات الطرفية' : 'Copy terminal output'}
-          >
-            {copyState === 'copied' ? <Check size={13} className="text-[var(--ac-success)]" /> : <Copy size={13} />}
-            <span aria-live="polite">{copyState === 'copied' ? (isAr ? 'تم النسخ' : 'Copied') : copyState === 'failed' ? (isAr ? 'تعذر النسخ' : 'Copy failed') : (isAr ? 'نسخ' : 'Copy')}</span>
-          </button>
+        </div>
 
-          <button
-            disabled={isRunning || history.length === 0}
-            onClick={() => { setHistory([]); setHistoryIndex(null); }}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[var(--ac-text-muted)] hover:text-[var(--ac-danger)] hover:bg-rose-500/10 transition-colors cursor-pointer"
-            title={isAr ? 'مسح الشاشة' : 'Clear terminal buffer'}
-          >
-            <Trash2 size={13} />
-            <span className="hidden sm:inline">{isAr ? 'مسح' : 'Clear'}</span>
-          </button>
-
-          <button
-            aria-label={isAr ? 'حجم الطرفية' : 'Toggle terminal size'}
-            aria-pressed={isMaximized}
-            onClick={() => setIsMaximized(!isMaximized)}
-            className="p-1 rounded-lg text-[var(--ac-text-muted)] hover:text-[var(--ac-text)] hover:bg-white/5 transition-colors cursor-pointer"
-          >
-            {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-          </button>
+        {/* Prompt */}
+        <div className="relative shrink-0 border-t border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] px-3 pt-2 pb-3 space-y-2">
+          {popupOpen && (
+            <div className="absolute inset-x-3 bottom-full z-10 mb-1 overflow-hidden rounded-lg border border-[var(--ac-term-border)] bg-[var(--ac-term-bar)] shadow-xl">
+              <ul id="terminal-suggestions" role="listbox" aria-label={isAr ? 'اقتراحات' : 'Suggestions'} className="max-h-56 overflow-y-auto py-1 font-mono text-[13px]" dir="ltr">
+                {suggestions.map((sug, i) => (
+                  <SuggestionRow
+                    key={sug.id}
+                    suggestion={sug}
+                    index={i}
+                    active={i === selected}
+                    typed={sug.kind === 'folder' ? (pathContext(inputVal)?.partial ?? '') : inputVal.trimStart()}
+                    onPick={() => acceptSuggestion(i)}
+                  />
+                ))}
+              </ul>
+              <div className="flex items-center gap-3 border-t border-[var(--ac-term-border)] px-3 py-1 text-[10px] text-[var(--ac-text-dim)] font-sans select-none">
+                <span><kbd className="font-mono">Tab</kbd> {isAr ? 'إكمال' : 'complete'}</span>
+                <span><kbd className="font-mono">↑↓</kbd> {isAr ? 'اختيار' : 'choose'}</span>
+                <span><kbd className="font-mono">Esc</kbd> {isAr ? 'إغلاق' : 'close'}</span>
+              </div>
+            </div>
+          )}
+          {history.length > 0 && (
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              {QUICK_COMMANDS.map(qc => (
+                <button key={qc.cmd} type="button" disabled={isRunning} onClick={() => execute(qc.cmd)} className="ac-term-chip" title={qc.desc}>
+                  {qc.label}
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="ac-term-input flex items-center gap-2 rounded-lg border border-[var(--ac-term-border)] bg-[var(--ac-term-bg)] px-3 py-2 font-mono text-[13px]" dir="ltr">
+            <span className="select-none text-ac-gold font-semibold max-w-[10rem] truncate" title={cwd || workingDir || undefined}>{cwdName}</span>
+            <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
+            <input
+              ref={inputRef}
+              type="text"
+              value={inputVal}
+              onChange={e => {
+                setInputVal(e.target.value);
+                setHistoryIndex(null);
+                setDismissed(false);
+              }}
+              onFocus={() => setInputFocused(true)}
+              onBlur={() => setInputFocused(false)}
+              role="combobox"
+              aria-expanded={popupOpen}
+              aria-controls="terminal-suggestions"
+              aria-autocomplete="list"
+              aria-activedescendant={popupOpen && selected >= 0 ? `terminal-suggestion-${selected}` : undefined}
+              onKeyDown={handleKeyDown}
+              aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
+              placeholder={isRunning ? (isAr ? 'جارٍ تنفيذ أمر…' : 'Waiting for the running command…') : (isAr ? 'أدخل أمرًا أو /help' : 'Type a command or /help')}
+              readOnly={isRunning}
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              autoComplete="off"
+              className="min-w-0 flex-1 bg-transparent text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none font-mono"
+            />
+            <button
+              type="button"
+              onClick={() => execute(inputVal)}
+              disabled={isRunning || !inputVal.trim()}
+              aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
+              title={isAr ? 'تنفيذ (Enter)' : 'Run (Enter)'}
+              className="flex items-center gap-1.5 rounded-md bg-[var(--ac-gold)] px-2 py-1 text-[11px] font-semibold text-ac-gold-text transition hover:brightness-110 disabled:opacity-35 disabled:hover:brightness-100 cursor-pointer"
+            >
+              {isRunning ? <Loader2 size={12} className="animate-spin" /> : <Play size={11} className="fill-current" />}
+              <span className="hidden sm:inline">{isAr ? 'تنفيذ' : 'Run'}</span>
+            </button>
+          </div>
         </div>
       </div>
+    </>
+  );
+}
 
-      {/* Quick Command Pills */}
-      <div className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--ac-bg-code)] border-b border-white/5 overflow-x-auto no-scrollbar shrink-0">
+function SuggestionRow({
+  suggestion,
+  index,
+  active,
+  typed,
+  onPick,
+}: {
+  suggestion: Suggestion;
+  index: number;
+  active: boolean;
+  typed: string;
+  onPick: () => void;
+}) {
+  const matched = suggestion.label.toLowerCase().startsWith(typed.toLowerCase()) ? typed.length : 0;
+  const Icon = suggestion.kind === 'folder' ? Folder : suggestion.kind === 'history' ? Clock : suggestion.kind === 'slash' ? Command : Terminal;
+  return (
+    <li
+      id={`terminal-suggestion-${index}`}
+      role="option"
+      aria-selected={active}
+      // mousedown, not click: the input must not lose focus when a row is picked.
+      onMouseDown={e => {
+        e.preventDefault();
+        onPick();
+      }}
+      className={cn(
+        'flex cursor-pointer items-center gap-2 px-3 py-1',
+        active ? 'bg-[var(--ac-gold-soft)] text-[var(--ac-text)]' : 'text-[var(--ac-text-muted)] hover:bg-[var(--ac-control)]',
+      )}
+    >
+      <Icon size={13} className={cn('shrink-0', suggestion.kind === 'folder' ? 'text-ac-gold' : 'text-[var(--ac-text-dim)]')} aria-hidden="true" />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-semibold text-[var(--ac-text)]">{suggestion.label.slice(0, matched)}</span>
+        {suggestion.label.slice(matched)}
+      </span>
+      {suggestion.detail && <span className="shrink-0 font-sans text-[11px] text-[var(--ac-text-dim)]">{suggestion.detail}</span>}
+    </li>
+  );
+}
+
+function EmptyState({ isAr, disabled, onRun }: { isAr: boolean; disabled: boolean; onRun: (cmd: string) => void }) {
+  return (
+    <div className="flex h-full min-h-[10rem] flex-col items-center justify-center gap-4 text-center font-sans" dir={isAr ? 'rtl' : 'ltr'}>
+      <div className="grid size-10 place-items-center rounded-xl bg-[var(--ac-control)] text-ac-gold">
+        <Terminal size={20} aria-hidden="true" />
+      </div>
+      <div className="space-y-1">
+        <p className="text-sm font-semibold text-[var(--ac-text)]">{isAr ? 'طرفية مساحة العمل' : 'Workspace terminal'}</p>
+        <p className="max-w-sm text-xs text-[var(--ac-text-muted)]">
+          {isAr
+            ? 'نفّذ أوامر النظام داخل مجلد المشروع. لإرسال رسالة إلى AlphaCode، افتح المحادثة.'
+            : 'Run shell commands inside the project folder. To message AlphaCode, open Chat.'}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center justify-center gap-1.5">
         {QUICK_COMMANDS.map(qc => (
-          <button
-            key={qc.cmd}
-            disabled={isRunning}
-            onClick={() => execute(qc.cmd)}
-            className="px-2.5 py-0.5 rounded-full bg-white/5 hover:bg-[var(--ac-gold-soft)] hover:text-[var(--ac-gold)] hover:border-[var(--ac-border-glow)] text-[var(--ac-text-muted)] text-xs font-mono transition-all border border-transparent whitespace-nowrap shrink-0 cursor-pointer"
-            title={qc.desc}
-          >
+          <button key={qc.cmd} type="button" disabled={disabled} onClick={() => onRun(qc.cmd)} className="ac-term-chip" title={qc.desc}>
             {qc.label}
           </button>
         ))}
       </div>
-
-      {/* Terminal Output Area */}
-      <div
-        ref={scrollRef}
-        onScroll={event => {
-          const { scrollTop, scrollHeight, clientHeight } = event.currentTarget;
-          const atLatest = scrollHeight - scrollTop - clientHeight < 48;
-          followLatest.current = atLatest;
-          setShowLatest(!atLatest);
-        }}
-        className="flex-1 overflow-y-auto p-4 font-mono text-xs leading-relaxed space-y-4 select-text"
-        style={{ fontFamily: 'var(--ac-font-code)' }}
-        dir="ltr"
-      >
-        {history.length === 0 && (
-          <p className="text-[var(--ac-text-muted)]">
-            {isAr
-              ? 'نفّذ أوامر النظام مثل git status هنا. لإرسال رسالة إلى AlphaCode، افتح المحادثة.'
-              : 'Run shell commands such as git status here. To message AlphaCode, open Chat.'}
-          </p>
-        )}
-        {history.map(item => (
-          <TerminalOutput key={item.id} item={item} isAr={isAr} />
-        ))}
-      </div>
-
-      {/* Command Input Bar */}
-      {showLatest && (
-        <button
-          type="button"
-          onClick={() => {
-            followLatest.current = true;
-            setShowLatest(false);
-            const output = scrollRef.current;
-            if (output) output.scrollTop = output.scrollHeight;
-          }}
-          className="self-center px-3 py-1.5 my-1 rounded-lg text-xs text-[var(--ac-gold)] border border-[var(--ac-border)] bg-[var(--ac-bg-surface)]"
-        >
-          {isAr ? 'الانتقال إلى أحدث مخرجات' : 'Jump to latest output'}
-        </button>
-      )}
-      <div className="px-4 py-2.5 bg-[var(--ac-bg-surface)] border-t border-[var(--ac-border)] shrink-0 flex items-center gap-2 font-mono text-xs" dir="ltr">
-        <span className="text-[var(--ac-success)] font-bold select-none">➜</span>
-        <input
-          type="text"
-          value={inputVal}
-          onChange={e => {
-            setInputVal(e.target.value);
-            setHistoryIndex(null);
-          }}
-          onKeyDown={handleKeyDown}
-          aria-label={isAr ? 'أمر الطرفية' : 'Shell command'}
-          placeholder={isAr ? 'أدخل أمرًا مثل git status' : 'Enter a shell command or /help'}
-          readOnly={isRunning}
-          className="min-w-0 flex-1 bg-transparent text-[var(--ac-text)] placeholder:text-[var(--ac-text-dim)] outline-none font-mono"
-        />
-        <button
-          onClick={() => execute(inputVal)}
-          disabled={isRunning || !inputVal.trim()}
-          aria-label={isAr ? 'تنفيذ الأمر' : 'Run command'}
-          className="p-1.5 rounded-lg bg-[var(--ac-gold)] text-ac-gold-text font-bold disabled:opacity-40 hover:brightness-110 transition-all cursor-pointer"
-        >
-          {isRunning ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} className="fill-current" />}
-        </button>
-      </div>
+      <p className="text-[11px] text-[var(--ac-text-dim)]">
+        {isAr ? 'cd · open · exit · help — ↑ ↓ للأوامر السابقة · Ctrl+L للمسح' : 'cd · open · exit · help — ↑ ↓ history · Ctrl+L clear'}
+      </p>
     </div>
   );
 }
 
-const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: CommandHistoryItem; isAr: boolean }) {
-  return (
-    <div className="ac-terminal-output space-y-1">
-      <div className="flex items-center gap-2 text-[var(--ac-text-muted)]">
-      <span className="text-[var(--ac-success)] font-bold select-none">➜</span>
-      <span className="text-ac-gold font-semibold select-none">alphacode:</span>
-      <span className="min-w-0 break-all text-[var(--ac-text)] font-semibold">{item.command}</span>
-      <div className="ml-auto shrink-0 flex items-center gap-2 text-[10px] select-none">
-        {item.exitCode >= 0 && (
-          <span
-            className={cn(
-              'px-1.5 py-0.2 rounded font-bold',
-              item.exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]',
-            )}
-          >
-            exit {item.exitCode}
-          </span>
-        )}
-        {item.durationMs > 0 && <span className="text-[var(--ac-text-dim)]">{item.durationMs}ms</span>}
-      </div>
-    </div>
+function useElapsed(running: boolean): number {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!running) return;
+    const start = performance.now();
+    setElapsed(0);
+    const id = window.setInterval(() => setElapsed(Math.round(performance.now() - start)), 200);
+    return () => window.clearInterval(id);
+  }, [running]);
+  return elapsed;
+}
 
-    {item.exitCode === -1 ? (
-      <div className="flex items-center gap-2 text-[var(--ac-text-dim)] py-1 pl-4">
-        <Loader2 size={13} className="animate-spin text-ac-gold" />
-        <span>{isAr ? 'جاري التنفيذ…' : 'Running…'} {item.workingDir}</span>
+const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: CommandHistoryItem; isAr: boolean }) {
+  const running = item.exitCode === -1;
+  const elapsed = useElapsed(running);
+  const [copied, setCopied] = useState(false);
+  const lineCount = (item.stdout.match(/\n/g)?.length ?? 0) + (item.stdout ? 1 : 0);
+  const long = lineCount > COLLAPSE_LINES;
+  const [expanded, setExpanded] = useState(false);
+  const hidden = long && !expanded;
+
+  const copyBlock = async () => {
+    const ok = await copyTextToClipboard(blockText(item));
+    if (!ok) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <div className="ac-terminal-output group space-y-1.5 border-b border-[var(--ac-term-border)] py-3 first:pt-0 last:border-b-0">
+      <div className="flex items-center gap-2 text-[var(--ac-text-muted)]">
+        <span className="text-[var(--ac-success)] font-bold select-none" aria-hidden="true">❯</span>
+        <span className="min-w-0 break-all text-[var(--ac-text)] font-semibold">{item.command}</span>
+        <div className="ml-auto shrink-0 flex items-center gap-2 text-[10px] select-none">
+          {!running && (
+            <button
+              type="button"
+              onClick={copyBlock}
+              aria-label={isAr ? 'نسخ هذا الأمر ومخرجاته' : 'Copy this command and its output'}
+              title={isAr ? 'نسخ' : 'Copy'}
+              className="rounded p-1 text-[var(--ac-text-dim)] opacity-0 transition-opacity hover:text-[var(--ac-text)] focus-visible:opacity-100 group-hover:opacity-100"
+            >
+              {copied ? <Check size={12} className="text-[var(--ac-success)]" /> : <Copy size={12} />}
+            </button>
+          )}
+          {!running && !item.quiet && (
+            <span
+              className={cn(
+                'px-1.5 rounded font-bold leading-4',
+                item.exitCode === 0 ? 'bg-emerald-500/15 text-[var(--ac-success)]' : 'bg-rose-500/15 text-[var(--ac-danger)]',
+              )}
+            >
+              {item.exitCode === 0 ? 'ok' : `exit ${item.exitCode}`}
+            </span>
+          )}
+          {(running ? elapsed > 0 : item.durationMs > 0 && !item.quiet) && (
+            <span className="text-[var(--ac-text-dim)] tabular-nums">{formatDuration(running ? elapsed : item.durationMs)}</span>
+          )}
+        </div>
       </div>
-    ) : (
-      <>
-        {item.stdout && (
-          <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-text)] leading-relaxed overflow-x-auto">
-            {renderAnsi(item.stdout)}
-          </pre>
-        )}
-        {item.stderr && (
-          <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] p-2 rounded border border-[var(--ac-danger-border)]">
-            {renderAnsi(item.stderr)}
-          </pre>
-        )}
-      </>
-    )}
+
+      {running ? (
+        <div className="flex items-center gap-2 text-[var(--ac-text-dim)] py-1 pl-4">
+          <Loader2 size={13} className="animate-spin text-ac-gold" aria-hidden="true" />
+          <span>{isAr ? 'جاري التنفيذ…' : 'Running…'}</span>
+        </div>
+      ) : (
+        <>
+          {item.stdout && (
+            <div className="relative">
+              <pre
+                className={cn(
+                  'whitespace-pre-wrap pl-4 text-[var(--ac-text)] leading-relaxed overflow-x-auto',
+                  hidden && 'max-h-[calc(1.625em*16)] overflow-y-hidden',
+                )}
+              >
+                {renderAnsi(item.stdout)}
+              </pre>
+            </div>
+          )}
+          {long && (
+            <button
+              type="button"
+              onClick={() => setExpanded(v => !v)}
+              aria-expanded={expanded}
+              className="ml-4 flex items-center gap-1 text-[11px] text-[var(--ac-text-muted)] hover:text-[var(--ac-text)]"
+            >
+              {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+              {expanded
+                ? (isAr ? 'عرض أقل' : 'Show less')
+                : (isAr ? `عرض كل ${lineCount} سطرًا` : `Show all ${lineCount} lines`)}
+            </button>
+          )}
+          {item.stderr && (
+            <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] px-3 py-2 rounded-md border-l-2 border-[var(--ac-danger)]">
+              {renderAnsi(item.stderr)}
+            </pre>
+          )}
+          {!item.stdout && !item.stderr && !item.quiet && (
+            <p className="pl-4 text-[var(--ac-text-dim)]">{isAr ? '(لا توجد مخرجات)' : '(no output)'}</p>
+          )}
+        </>
+      )}
     </div>
   );
 });

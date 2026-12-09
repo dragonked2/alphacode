@@ -33,25 +33,67 @@ const parser = new Marked({
 
 export type MarkdownPart =
   | { kind: 'code'; language: string; code: string }
-  | { kind: 'html'; html: string };
+  | { kind: 'html'; html: string }
+  /** A collapsible section the model wrote as <details><summary>…</summary>…</details>. */
+  | { kind: 'details'; summary: string; open: boolean; parts: MarkdownPart[] };
 
-/** Keep fenced/indented code as React components, including unfinished fences. */
+const DETAILS_TAG = /<details(\s[^>]*)?>|<\/details>/i;
+const SUMMARY_AT_START = /^\s*<summary[^>]*>([\s\S]*?)<\/summary>/i;
+
+/**
+ * Keep fenced/indented code as React components, including unfinished fences, and turn
+ * <details>/<summary> into real collapsible sections. Every other raw HTML stays text.
+ */
 export function parseMarkdownParts(content: string): MarkdownPart[] {
   const tokens = parser.lexer(content);
-  const parts: MarkdownPart[] = [];
+  const root: MarkdownPart[] = [];
+  const open: Array<{ summary: string; open: boolean; parts: MarkdownPart[] }> = [];
   let pending: Token[] = [];
+  const current = () => (open.length ? open[open.length - 1].parts : root);
   const flush = () => {
-    if (pending.length) parts.push({ kind: 'html', html: parser.parser(pending) });
+    // Blank tokens (the space around a tag) render to nothing; don't add an empty part for them.
+    const html = pending.length ? parser.parser(pending) : '';
+    if (html.trim()) current().push({ kind: 'html', html });
     pending = [];
+  };
+  const close = () => {
+    const group = open.pop();
+    if (group) current().push({ kind: 'details', ...group });
   };
   for (const token of tokens) {
     if (token.type === 'code') {
       flush();
-      parts.push({ kind: 'code', language: token.lang?.split(/\s+/)[0] || 'code', code: token.text });
-    } else pending.push(token);
+      current().push({ kind: 'code', language: token.lang?.split(/\s+/)[0] || 'code', code: token.text });
+      continue;
+    }
+    if (token.type !== 'html' || !DETAILS_TAG.test(token.text)) {
+      pending.push(token);
+      continue;
+    }
+    let rest = token.text;
+    for (let tag = DETAILS_TAG.exec(rest); tag; tag = DETAILS_TAG.exec(rest)) {
+      const before = rest.slice(0, tag.index);
+      if (before.trim()) pending.push(...parser.lexer(before));
+      flush();
+      rest = rest.slice(tag.index + tag[0].length);
+      if (tag[0].startsWith('</')) {
+        close();
+        continue;
+      }
+      const summary = SUMMARY_AT_START.exec(rest);
+      if (summary) rest = rest.slice(summary[0].length);
+      open.push({
+        summary: summary ? summary[1].replace(/<[^>]*>/g, '').trim() || 'Details' : 'Details',
+        open: /\bopen\b/i.test(tag[1] ?? ''),
+        parts: [],
+      });
+    }
+    if (rest.trim()) pending.push(...parser.lexer(rest));
   }
   flush();
-  return parts;
+  // A section the model never closed (still streaming) stays open around what has arrived.
+  while (open.length) close();
+  return root;
 }
 
 /** Defense in depth: only structural Markdown survives into the live DOM. */
@@ -69,6 +111,11 @@ export function sanitizeMarkdown(html: string, query?: string): string {
     RETURN_DOM_FRAGMENT: true,
   });
   for (const element of fragment.querySelectorAll('table, pre')) element.setAttribute('tabindex', '0');
+  // Let every text block resolve its own direction from its first strong character. (List items follow
+  // their list, so bullets and numbers stay on the same side as the text they belong to.)
+  for (const element of fragment.querySelectorAll('p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, th, td')) {
+    element.setAttribute('dir', 'auto');
+  }
   const serialize = () => {
     const container = document.createElement('div');
     container.append(fragment);

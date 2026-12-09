@@ -204,6 +204,11 @@ impl Provider for OpenRouterProvider {
                 if effort != "none" {
                     request["reasoning_effort"] = serde_json::json!(effort);
                     sent_reasoning_config = true;
+                } else if !strict_openai_schema {
+                    // "None" must switch thinking off. Leaving the field out hands the
+                    // choice back to the model, which thinks by default.
+                    request["thinking"] = serde_json::json!({ "type": "disabled" });
+                    sent_reasoning_config = true;
                 }
             } else if self.supports_openai_reasoning_effort() {
                 // GPT-family models on direct compat gateways (e.g. OpenCode

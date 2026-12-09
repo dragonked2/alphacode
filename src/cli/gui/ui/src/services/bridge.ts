@@ -2,6 +2,7 @@
 // Connects directly to the real AlphaCode backend engine via WebSocket JSON-line protocol.
 // Zero mock data: live streaming responses, live tools execution, live sessions, live models.
 
+import { loadPreferredModel, savePreferredModel, needsPreferredModel, type PreferredModel } from '../utils/modelPreference';
 import type { TodoDisplayStatus } from '../utils/workflowState';
 import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
 import { reconcileSteers, type SteerEntry } from '../utils/steerQueue';
@@ -908,6 +909,7 @@ class BridgeService {
 
   setActiveSessionId(sessionId: string) {
     if (this.activeSessionId !== sessionId) {
+      const known = this.modelInfo;
       this.activeSessionId = sessionId;
       this.submittedPromptId = undefined;
       this.publishInputRequest(null);
@@ -926,6 +928,7 @@ class BridgeService {
       };
       this.modelSnapshot = JSON.stringify(this.modelInfo);
       this.notify(this.modelInfoHandlers, handler => handler(this.modelInfo));
+      this.seedPreferredModel(sessionId, known);
       this.minValidStatusSeq = this.statusSeq;
       this.pollStatus();
       this.fetchCapabilities(sessionId);
@@ -1113,7 +1116,11 @@ class BridgeService {
   private updateOwnedSessionId(id: unknown) {
     if (typeof id !== 'string' || !id.trim() || id === this.currentOwnedSessionId) return;
     this.currentOwnedSessionId = id;
-    if (this.activeSessionId === '__companion__') this.activeSessionId = id;
+    if (this.activeSessionId === '__companion__') {
+      this.activeSessionId = id;
+      if (this.pendingPreferredModel?.id === '__companion__') this.pendingPreferredModel = { ...this.pendingPreferredModel, id };
+      if (this.preferenceApplied.has('__companion__')) this.preferenceApplied.add(id);
+    }
     // Steers queued while the chat was still the companion placeholder
     // belong to this session now; move their mirror state across so
     // later transitions keep tracking them under the real id.
@@ -1194,7 +1201,9 @@ class BridgeService {
     // Model info
     if ('model' in data || 'effort' in data || Array.isArray(data.models)) {
       this.modelInfo = {
-        model: typeof data.model === 'string' ? data.model : this.modelInfo.model,
+        model: this.pendingPreferredModel?.id === this.activeSessionId
+          ? this.pendingPreferredModel.model
+          : typeof data.model === 'string' ? data.model : this.modelInfo.model,
         provider: typeof data.provider === 'string' ? data.provider : this.modelInfo.provider,
         catalogAvailable: typeof data.model_catalog_available === 'boolean'
           ? data.model_catalog_available
@@ -1213,6 +1222,7 @@ class BridgeService {
         this.modelSnapshot = snapshot;
         this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
       }
+      this.applyPreferredModel();
     }
 
     // Sessions & working_dir
@@ -1783,10 +1793,105 @@ class BridgeService {
   }
 
   switchModel(model: string, sessionId = this.activeSessionId, route?: ModelRouteOption) {
-    return this.changeModelSettings({
+    // Keep the automatic restore off this chat right away; the pick itself is only remembered once
+    // the backend accepts it, so a refused pick never becomes the model every new chat tries.
+    this.preferenceApplied.add(this.activeSessionId);
+    // Your own pick always wins over the automatic one: drop its display mask and let a switch
+    // that is still in flight finish first, so it can't land after yours and undo it.
+    this.pendingPreferredModel = null;
+    // Show the pick at once; it is confirmed in the background and rolled back if refused.
+    const before = this.modelInfo;
+    const optimistic = sessionId === this.activeSessionId;
+    if (optimistic) {
+      const option = before.modelOptions?.find(o => o.id === model);
+      this.pendingPreferredModel = { id: sessionId, model };
+      this.modelInfo = { ...before, model, provider: route?.provider ?? option?.provider ?? before.provider };
+      this.modelSnapshot = JSON.stringify(this.modelInfo);
+      this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+    }
+    const send = () => this.changeModelSettings({
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
+    }).then(result => {
+      this.rememberModel(model, route);
+      return result;
     });
+    const done = this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
+    return done
+      .catch(error => {
+        if (optimistic && this.activeSessionId === sessionId) {
+          this.modelInfo = before;
+          this.modelSnapshot = JSON.stringify(before);
+          this.notify(this.modelInfoHandlers, h => h(before));
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.pendingPreferredModel?.id === sessionId && this.pendingPreferredModel.model === model) {
+          this.pendingPreferredModel = null;
+        }
+      });
+  }
+
+  private preferredModel: PreferredModel | null =
+    loadPreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage);
+  private preferenceApplied = new Set<string>();
+  private preferredApplyInFlight: Promise<void> | null = null;
+  private pendingPreferredModel: { id: string; model: string } | null = null;
+
+  private rememberModel(model: string, route?: ModelRouteOption) {
+    const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
+    this.preferredModel = pick;
+    savePreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage, pick);
+  }
+
+  /** A chat opened after you picked a model starts on that model, not on the configured default. */
+  private applyPreferredModel() {
+    const id = this.activeSessionId;
+    if (!id || this.preferenceApplied.has(id) || this.lastAssistantStreaming) return;
+    if (!needsPreferredModel(this.preferredModel, this.modelInfo.model, this.modelInfo.models)) return;
+    this.sendPreferredModel(id, this.modelInfo);
+  }
+
+  /** A chat that is just opening starts on your model straight away, from the catalog already in hand. */
+  private seedPreferredModel(id: string, known: ModelInfo) {
+    this.preferenceApplied.delete(id);
+    if (!id || !this.preferredModel || !known.models.includes(this.preferredModel.model)) return;
+    this.modelInfo = { ...known, model: '' };
+    this.sendPreferredModel(id, this.modelInfo);
+  }
+
+  private sendPreferredModel(id: string, before: ModelInfo) {
+    const pick = this.preferredModel;
+    if (!pick) return;
+    this.preferenceApplied.add(id);
+    const option = this.modelInfo.modelOptions?.find(o => o.id === pick.model);
+    const route = pick.route && option?.routes?.some(r => r.provider === pick.route?.provider && r.method === pick.route?.method)
+      ? pick.route
+      : undefined;
+    // Show your model at once; the switch confirms in the background. Status updates that still
+    // report the old model are ignored until it does, so the picker doesn't flicker back.
+    this.pendingPreferredModel = { id, model: pick.model };
+    this.modelInfo = { ...this.modelInfo, model: pick.model, provider: route?.provider ?? option?.provider ?? this.modelInfo.provider };
+    this.modelSnapshot = JSON.stringify(this.modelInfo);
+    this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
+    const apply: Promise<void> = this.changeModelSettings({
+      action: 'model', session_id: id, model: pick.model,
+      value: route ? [route.provider, route.method] : undefined,
+    }).then(() => undefined).catch(error => {
+      console.warn('Could not apply the preferred model', error);
+      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
+      if (this.activeSessionId === id) {
+        this.modelInfo = before;
+        this.modelSnapshot = JSON.stringify(before);
+        this.notify(this.modelInfoHandlers, h => h(before));
+        this.pollStatus();
+      }
+    }).finally(() => {
+      if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
+      if (this.preferredApplyInFlight === apply) this.preferredApplyInFlight = null;
+    });
+    this.preferredApplyInFlight = apply;
   }
 
   switchEffort(effort: string, sessionId = this.activeSessionId) {
@@ -1846,6 +1951,7 @@ class BridgeService {
     this.lastAssistantSignature = '';
     this.lastAssistantStreaming = false;
     this.isBusy = false;
+    this.seedPreferredModel('__companion__', this.modelInfo);
     this.pollStatus();
     this.fetchCapabilities('__companion__');
   }
@@ -1865,7 +1971,23 @@ class BridgeService {
       return null;
     }
     const tObj = data.transcript as Record<string, unknown>;
-    const rawMsgs = Array.isArray(tObj.messages) ? (tObj.messages as Array<Record<string, unknown>>) : [];
+    const rawRows = Array.isArray(tObj.messages) ? (tObj.messages as Array<Record<string, unknown>>) : [];
+    // An older backend sends a tool's output as its own `tool` row. It belongs to the assistant turn
+    // that called it, so fold it in rather than letting it read as a message the user sent.
+    const rawMsgs: Array<Record<string, unknown>> = [];
+    for (const row of rawRows) {
+      if (row.role !== 'tool') {
+        rawMsgs.push(row);
+        continue;
+      }
+      const entry = { name: 'tool', status: 'done', ...row, result: row.text ?? row.content };
+      const owner = rawMsgs[rawMsgs.length - 1];
+      if (owner && owner.role === 'assistant') {
+        owner.tools = [...(Array.isArray(owner.tools) ? owner.tools : []), entry];
+      } else {
+        rawMsgs.push({ role: 'assistant', text: '', tools: [entry] });
+      }
+    }
     const messageCount = typeof tObj.message_count === 'number' ? tObj.message_count : rawMsgs.length;
     // The payload is the tail window of the history; index messages by
     // their position in the full history so the same message keeps the

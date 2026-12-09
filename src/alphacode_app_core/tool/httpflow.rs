@@ -156,6 +156,16 @@ struct HttpFlowInput {
         deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
     )]
     timeout: Option<u64>,
+    /// `max_body_chars`: how many characters of the response body to
+    /// display (default 8192). Larger only on an explicit request —
+    /// the hunt path never needs a full 100 KB page to decide the next
+    /// probe, and full-body dumps were ~120k characters of context in
+    /// the measured run.
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
+    max_body_chars: Option<u64>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -312,6 +322,10 @@ impl Tool for HttpFlowTool {
                 "timeout": {
                     "type": "integer",
                     "description": "Per-request timeout in seconds (default: 60, max: 120)."
+                },
+                "max_body_chars": {
+                    "type": "integer",
+                    "description": "Response body characters to display (default: 8192). Bodies are truncated and <style>/<script> blocks stripped; request more only for a named byte range you actually need."
                 }
             }
         })
@@ -862,6 +876,23 @@ impl HttpFlowTool {
                     output.push_str(&format!("{}: {}\n", h, val));
                 }
             }
+            // Headers are a proof channel, not decoration: the
+            // measured run carried flags in x-cors-proof,
+            // x-redirect-proof and x-download-proof, which a
+            // body-only diff never sees. Print every x-*-proof
+            // header so the proof survives the display.
+            let mut proof_headers: Vec<(&String, &String)> = result
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    let lower = name.to_ascii_lowercase();
+                    lower.starts_with("x-") && lower.contains("proof")
+                })
+                .collect();
+            proof_headers.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, val) in proof_headers {
+                output.push_str(&format!("{name}: {val}\n"));
+            }
 
             if !result.cookies.is_empty() {
                 output.push_str(&format!(
@@ -891,7 +922,20 @@ impl HttpFlowTool {
                 ));
             }
 
-            output.push_str(&format!("\n{}", truncate_body(display_body, 30000)));
+            // Output hygiene (AlphaBench post-mortem P1): full HTML
+            // bodies dumped ~120k characters of context in the
+            // measured run. <style>/<script> blocks are stripped
+            // before display, and the default display cap is 8 KB —
+            // larger only on an explicit max_body_chars request.
+            let display_body = strip_style_script(display_body);
+            let max_body_chars = params
+                .max_body_chars
+                .map(|n| usize::try_from(n).unwrap_or(DEFAULT_DISPLAY_BODY_CHARS))
+                .unwrap_or(DEFAULT_DISPLAY_BODY_CHARS);
+            output.push_str(&format!(
+                "\n{}",
+                truncate_body(&display_body, max_body_chars)
+            ));
 
             return Ok(ToolOutput::new(output));
         }
@@ -1322,6 +1366,62 @@ fn status_text(status: u16) -> &'static str {
         500 => "Internal Server Error",
         _ => "",
     }
+}
+
+/// Default response-body characters displayed on the hunt path.
+/// The measured run dumped 108–126 KB bodies into context to check
+/// one cookie header; 8 KB decides the next probe, and anything
+/// larger needs an explicit `max_body_chars` request.
+const DEFAULT_DISPLAY_BODY_CHARS: usize = 8192;
+
+/// Strip `<style>…</style>` and `<script>…</script>` blocks from a
+/// response body before display, replacing each with a one-line
+/// marker naming the bytes removed. Tags are matched
+/// case-insensitively; an unclosed block is cut at the body end.
+/// The marker keeps the display honest about what was hidden: a
+/// proof that lived inside a script block is not silently gone, it
+/// is named as removed (use `max_body_chars` with a targeted range
+/// to read it).
+fn strip_style_script(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let style = lower.find("<style");
+        let script = lower.find("<script");
+        let Some(start) = [style, script].into_iter().flatten().min() else {
+            out.push_str(rest);
+            break;
+        };
+        let is_style = style == Some(start);
+        let tag = if is_style { "style" } else { "script" };
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start..];
+        let Some(close_tag) = after_open.find('>') else {
+            out.push_str(&format!("\n[stripped <{tag}> block: unclosed]\n"));
+            break;
+        };
+        let content_start = start + close_tag + 1;
+        let close = format!("</{tag}>");
+        let lower_tail = rest[content_start..].to_ascii_lowercase();
+        match lower_tail.find(&close) {
+            Some(end) => {
+                let removed = end;
+                out.push_str(&format!(
+                    "\n[stripped <{tag}> block: {removed} chars removed]\n"
+                ));
+                rest = &rest[content_start + end + close.len()..];
+            }
+            None => {
+                let removed = rest.len() - content_start;
+                out.push_str(&format!(
+                    "\n[stripped <{tag}> block: {removed} chars removed]\n"
+                ));
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn truncate_body(body: &str, max_chars: usize) -> String {

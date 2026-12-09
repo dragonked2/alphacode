@@ -2160,7 +2160,8 @@ async fn configured_hunt_fixture_with_budget(
     }}), ctx.clone()).await.unwrap();
     registry.execute("investigation", json!({"action":"configure_session","session_guard":{
         "provision":{"identities":[{"identity_id":"a","owned":true,"session_reference":"owned-a"},{"identity_id":"b","owned":true,"session_reference":"owned-b"}],"self_test_passed":true,"canary_passed":true},
-        "canary":{"tool":"httpflow","input":{"url":"https://fixture.test/health","method":"GET","session":"owned-b"}},"expected_status":200,"body_contains":"owned-fixture-canary","identity_pointer":"/id","refresh":null
+        "canary":{"tool":"httpflow","input":{"url":"https://fixture.test/health","method":"GET","session":"owned-b"}},"expected_status":200,"body_contains":"owned-fixture-canary","identity_pointer":"/id","refresh":null,
+        "preflight":{"listeners":[{"address":"fixture.test:443","service":"fixture"}],"base_paths":[{"url":"https://fixture.test/","status":200}],"canary":{"url":"https://fixture.test/health","status":200},"second_identity_allowed":false}
     }}), ctx.clone()).await.unwrap();
     for _ in 0..4 {
         registry

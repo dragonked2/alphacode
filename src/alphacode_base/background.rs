@@ -396,6 +396,47 @@ impl BackgroundTaskManager {
         );
     }
 
+    /// Refuse a new wake:true background job when one is already
+    /// running in the same session for the same tool.
+    ///
+    /// Measured failure (AlphaBench post-mortem, 2026-12-08): a hunt
+    /// ran a background brute force concurrently with foreground
+    /// probing against one target; both hit the target's 120 req/10s
+    /// limit and the 429s corrupted detectors into false "HIT" lines.
+    /// A wake:true job resumes the agent on completion, so two of
+    /// them against one host race each other and the rate limit.
+    /// Serialize instead: wait for the running job, or start the new
+    /// one with wake:false. Non-waking jobs are unaffected, and jobs
+    /// for other tools or sessions are unaffected — the manager
+    /// cannot see the host a job targets, so same-tool in one
+    /// session is the enforceable approximation of "same host".
+    pub async fn check_wake_overlap(
+        &self,
+        tool_name: &str,
+        session_id: &str,
+        wake: bool,
+    ) -> Result<(), String> {
+        if !wake {
+            return Ok(());
+        }
+        let running = self.list().await;
+        if let Some(existing) = running.iter().find(|task| {
+            task.session_id == session_id
+                && task.tool_name == tool_name
+                && task.wake
+                && task.status == BackgroundTaskStatus::Running
+        }) {
+            return Err(format!(
+                "a wake:true '{tool_name}' background job is already running in this session \
+                 (task {}; started {}); overlapping wake:true jobs against one host share \
+                 the target's rate limit and corrupt detectors with 429s. Wait for it with \
+                 `bg action=wait task_id={}` or start this job with wake:false",
+                existing.task_id, existing.started_at, existing.task_id
+            ));
+        }
+        Ok(())
+    }
+
     /// Spawn a background task
     ///
     /// The `execute_fn` receives the output file path and should write output there.

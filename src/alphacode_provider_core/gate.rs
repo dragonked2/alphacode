@@ -26,8 +26,12 @@
 //!      request start pauses briefly, so the retry wave backs off together
 //!      instead of re-tripping the limit it just hit.
 //!
-//! Rolling rate budgets and cross-process cooldowns are additionally enforced
-//! by `request_budget` at the shared HTTP transport boundary.
+//! Cooldowns here are process-local and strictly bounded (see
+//! [`MAX_COOLDOWN_MS`]): a provider 429 surfaces to the caller instead of
+//! being parked in a cross-process ledger. An earlier design additionally
+//! persisted server `Retry-After` hints across processes and deferred new
+//! requests for their full duration (observed at 3,147 seconds, surviving
+//! API-key changes); that deferral was removed at the user's direction.
 //!
 //! The permit covers only the wait for response headers (the request
 //! *initiation*), not the streaming body: long legitimate streams must not hold
@@ -54,6 +58,12 @@ const DEFAULT_MIN_INTERVAL_MS: u64 = 150;
 /// How long all new request starts pause after any request observes a 429.
 /// Long enough to break a retry storm, short enough not to stall recovery.
 const RATE_LIMIT_COOLDOWN_MS: u64 = 5_000;
+
+/// Hard ceiling for any gate cooldown, including server-supplied hints. A
+/// provider may ask for minutes or hours, but that decision belongs to the
+/// caller's retry handling (which surfaces the 429 past the automatic-wait
+/// bound); the admission gate only ever paces on a seconds scale.
+const MAX_COOLDOWN_MS: u64 = 60_000;
 
 /// Consecutive 429s (with no success between them) required before concurrency
 /// is halved. Avoids collapsing to 1 off a single blip.
@@ -228,6 +238,9 @@ pub async fn acquire() -> anyhow::Result<GatePermit> {
 async fn acquire_on(gate: Arc<Gate>) -> anyhow::Result<GatePermit> {
     loop {
         // 1. Honor any active 429 cooldown before competing for a slot.
+        //    Cooldowns are clamped to MAX_COOLDOWN_MS when recorded, so this
+        //    wait is always on a seconds scale and never turns into the
+        //    multi-thousand-second local deferral that was removed.
         let cooldown = {
             let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
             state
@@ -235,9 +248,6 @@ async fn acquire_on(gate: Arc<Gate>) -> anyhow::Result<GatePermit> {
                 .saturating_duration_since(Instant::now())
         };
         if !cooldown.is_zero() {
-            if cooldown > super::retry_after::MAX_AUTOMATIC_WAIT {
-                return Err(super::request_budget::deferred_error(cooldown));
-            }
             tokio::time::sleep(cooldown).await;
             continue;
         }
@@ -267,10 +277,9 @@ async fn acquire_on(gate: Arc<Gate>) -> anyhow::Result<GatePermit> {
         };
 
         // 3. No slot (or pacing): wait, then retry the whole decision.
+        //    Pacing delays are bounded by the gate's own constants
+        //    (min_interval, or a cooldown already clamped to MAX_COOLDOWN_MS).
         match pace_delay {
-            Some(delay) if delay > super::retry_after::MAX_AUTOMATIC_WAIT => {
-                return Err(super::request_budget::deferred_error(delay));
-            }
             Some(delay) => tokio::time::sleep(delay).await,
             // Bounded wait so a missed wake cannot stall a worker indefinitely.
             None => {
@@ -295,10 +304,14 @@ fn note_limit(gate: &Gate, hint: Option<Duration>) {
         let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
         let fallback_ms = RATE_LIMIT_COOLDOWN_MS
             .saturating_mul(1_u64 << state.consecutive_limits.min(4))
-            .min(60_000);
+            .min(MAX_COOLDOWN_MS);
+        // A server hint may pace the gate, but never past the gate's own
+        // ceiling: hour-scale hints are the caller's retry decision, not an
+        // admission lockout (previously a 3,541s hint parked every new
+        // request start behind a local deferral error).
         let delay = hint
             .unwrap_or(Duration::from_millis(fallback_ms))
-            .min(super::retry_after::MAX_RETRY_AFTER);
+            .min(Duration::from_millis(MAX_COOLDOWN_MS));
         let candidate = Instant::now() + delay;
         if candidate > state.cooldown_until {
             state.cooldown_until = candidate;
@@ -517,20 +530,25 @@ mod tests {
         assert!(!Arc::ptr_eq(&first_gate, &second_gate));
     }
 
-    #[tokio::test]
-    async fn long_cooldown_stops_admission_without_shortening_deadline() {
-        let gate = Arc::new(local_gate(2, 0));
+    #[test]
+    fn long_cooldown_hint_is_clamped_to_the_gate_ceiling() {
+        // Regression for the removed local deferral: a 3,541s server hint
+        // used to park every new request start behind a "deferred" error for
+        // its full duration. The gate now clamps any hint to MAX_COOLDOWN_MS
+        // of pacing, and admission bookkeeping is untouched by the hint.
+        let gate = local_gate(2, 0);
         note_limit(&gate, Some(Duration::from_secs(3541)));
-        let error = acquire_on(gate.clone()).await.err().unwrap();
-        assert!(super::super::retry_after::requires_manual_retry(&error));
+        let remaining = gate
+            .state
+            .lock()
+            .unwrap()
+            .cooldown_until
+            .duration_since(Instant::now());
         assert!(
-            gate.state
-                .lock()
-                .unwrap()
-                .cooldown_until
-                .duration_since(Instant::now())
-                > Duration::from_secs(3540)
+            remaining <= Duration::from_millis(MAX_COOLDOWN_MS),
+            "gate cooldown must be clamped to the ceiling, got {remaining:?}"
         );
+        assert!(remaining > Duration::ZERO, "a 429 must still pace the gate");
         assert_eq!(gate.state.lock().unwrap().in_flight, 0);
     }
 }

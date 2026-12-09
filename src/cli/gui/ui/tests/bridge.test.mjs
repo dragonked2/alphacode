@@ -30,10 +30,16 @@ const { outputText: imageSourceText } = ts.transpileModule(imageSource, {
 });
 const imageSourceModuleUrl =
   'data:text/javascript;base64,' + Buffer.from(imageSourceText).toString('base64');
-const bridgeWithImageSource = bridgeOutputText.replace(
-  "from '../utils/imageSource'",
-  `from '${imageSourceModuleUrl}'`,
-);
+const modelPreferenceSource = await readFile(new URL('../src/utils/modelPreference.ts', import.meta.url), 'utf8');
+const { outputText: modelPreferenceText } = ts.transpileModule(modelPreferenceSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const bridgeWithImageSource = bridgeOutputText
+  .replace("from '../utils/imageSource'", `from '${imageSourceModuleUrl}'`)
+  .replace(
+    "from '../utils/modelPreference'",
+    `from 'data:text/javascript;base64,${Buffer.from(modelPreferenceText).toString('base64')}'`,
+  );
 
 async function loadBridge(testName) {
   const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
@@ -491,7 +497,8 @@ test('model and effort switches publish only acknowledged changes in the selecte
 
   const change = bridge.switchModel('shared-model', '__companion__', route);
   assert.deepEqual(sent[0].value, ['Provider A', 'openai-oauth']);
-  assert.equal(bridge.getModelInfo().model, '');
+  // The pick shows at once and is confirmed (or rolled back) when the backend answers.
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
   bridge.handleBackendResponse({
     action: 'model', request_id: sent[0].request_id, ok: true,
     selected_session_id: '__companion__', model: 'shared-model', provider: 'Provider A',
@@ -691,4 +698,25 @@ test('app wires transcript merges and delivery-aware message updates', async () 
   const appSource = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8');
   assert.match(appSource, /mergeTranscriptMessages\(c\.messages, t\)/);
   assert.match(appSource, /existing\.delivery === msg\.delivery/);
+});
+
+test('a tool row from the transcript joins its assistant turn instead of becoming a user message', async t => {
+  const bridge = await loadBridge('tool-rows');
+  t.after(() => bridge.stopPolling());
+  const payload = bridge.parseTranscriptPayload({
+    session_id: 's1',
+    transcript: {
+      message_count: 3,
+      messages: [
+        { role: 'user', text: 'make a page' },
+        { role: 'assistant', text: 'Creating it.', tools: [{ name: 'write' }] },
+        { role: 'tool', text: 'Created index.html (3 lines)', tool_data: null },
+      ],
+    },
+  });
+  assert.deepEqual(payload.messages.map(m => m.role), ['user', 'assistant']);
+  const calls = payload.messages[1].toolCalls;
+  assert.equal(calls.length, 2);
+  assert.equal(calls.at(-1).result, 'Created index.html (3 lines)');
+  assert.ok(!payload.messages.some(m => m.role === 'user' && m.content.includes('Created index.html')));
 });
