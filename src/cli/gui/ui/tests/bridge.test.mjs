@@ -497,7 +497,8 @@ test('model and effort switches publish only acknowledged changes in the selecte
 
   const change = bridge.switchModel('shared-model', '__companion__', route);
   assert.deepEqual(sent[0].value, ['Provider A', 'openai-oauth']);
-  assert.equal(bridge.getModelInfo().model, '');
+  // The pick shows at once and is confirmed (or rolled back) when the backend answers.
+  assert.equal(bridge.getModelInfo().model, 'shared-model');
   bridge.handleBackendResponse({
     action: 'model', request_id: sent[0].request_id, ok: true,
     selected_session_id: '__companion__', model: 'shared-model', provider: 'Provider A',
