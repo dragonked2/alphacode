@@ -270,11 +270,12 @@ mod tests {
             async { Ok("No differential effect observed".into()) }
         })
         .await;
-        let calls = calls.lock().unwrap();
+        let calls_len = calls.lock().unwrap().len();
+        let calls_snapshot = calls.lock().unwrap().clone();
         assert_eq!(
-            calls.len(),
+            calls_len,
             60,
-            "the 61st signal-less trial of the class must never run: {calls:?}"
+            "the 61st signal-less trial of the class must never run: {calls_snapshot:?}"
         );
         assert_eq!(hunt.hypothesis_trials.read().await.len(), 60);
     }
