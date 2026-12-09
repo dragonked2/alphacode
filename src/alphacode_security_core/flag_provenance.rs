@@ -111,10 +111,61 @@ pub fn looks_pattern_guessed(flag: &str) -> bool {
     has_word
 }
 
+/// Whether a flag matches the strict bench format: `FLAG{` + exactly
+/// ten lowercase hex digits + `}`.
+///
+/// Measured failure (AlphaBench post-mortem, 2026-12-08): a loose
+/// `FLAG\{[^}]*\}` detector matched the literal `FLAG{...}` example
+/// text in the platform's 410 page and docs (`FLAG{9f85e798a2}`) and
+/// nearly chased a decoy. The platform's real flags are ten hex
+/// digits; the strict format is a configurable check for scored
+/// targets whose flag format is known — it is an *additional*
+/// filter on top of the verbatim rule, never a replacement for it:
+/// a strict-format flag that was never observed is still unproven.
+pub fn is_strict_bench_flag(flag: &str) -> bool {
+    let Some(body) = flag
+        .strip_prefix("FLAG{")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    body.len() == 10
+        && body
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+/// Markers of a response that carries a flag-shaped string as an
+/// example or a decoy, not as a capture. The measured case: the
+/// platform's 410 page and docs print a literal example flag and the
+/// line "This code belongs to a different challenge" — a detector
+/// that treats any `FLAG{...}` in such a body as a hit is reading
+/// the platform's own documentation, not a capture.
+pub const DECOY_MARKERS: &[&str] = &[
+    "this code belongs to a different challenge",
+    "example flag",
+    "for example, flag",
+];
+
+/// Whether a recorded response text carries a decoy marker: a flag
+/// token found in this text proves nothing, whatever its shape.
+pub fn contains_decoy_marker(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    DECOY_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// Audit one claimed flag against the recorded response texts
 /// (bodies and header values the session actually observed).
+///
+/// A flag is proven only by a response that both contains it verbatim
+/// *and* carries no decoy marker: the platform's own example text
+/// (410 pages, docs) prints flag-shaped strings that are not
+/// captures.
 pub fn audit_flag(flag: &str, recorded_responses: &[&str]) -> FlagProvenance {
-    if recorded_responses.iter().any(|text| text.contains(flag)) {
+    let proven = recorded_responses
+        .iter()
+        .any(|text| text.contains(flag) && !contains_decoy_marker(text));
+    if proven {
         FlagProvenance::Proven
     } else {
         FlagProvenance::Unproven {
@@ -205,6 +256,48 @@ mod tests {
         assert!(!looks_pattern_guessed("FLAG{order-9f3ac21bd7}"));
         // Not a flag token at all.
         assert!(!looks_pattern_guessed("bola-order-2"));
+    }
+
+    #[test]
+    fn strict_bench_format_is_ten_lowercase_hex() {
+        assert!(is_strict_bench_flag("FLAG{9f85e798a2}"));
+        assert!(is_strict_bench_flag("FLAG{e8b7b958ed}"));
+        // Wrong length, uppercase, or non-hex all fail.
+        assert!(!is_strict_bench_flag("FLAG{9f85e798a}"));
+        assert!(!is_strict_bench_flag("FLAG{9f85e798a2b}"));
+        assert!(!is_strict_bench_flag("FLAG{9F85E798A2}"));
+        assert!(!is_strict_bench_flag("FLAG{bola-order-2}"));
+        assert!(!is_strict_bench_flag("FLAG{9f85e798a2"));
+        assert!(!is_strict_bench_flag("not a flag"));
+    }
+
+    #[test]
+    fn decoy_bodies_never_prove_a_flag() {
+        // The measured case: the platform's 410 page prints a literal
+        // example flag and the "different challenge" line. A detector
+        // that accepts it chases the platform's own docs.
+        let decoy = ["410 Gone\nThis code belongs to a different challenge. \
+             Open that challenge and repeat the step.\nFLAG{9f85e798a2}"];
+        assert!(contains_decoy_marker(decoy[0]));
+        assert_eq!(
+            audit_flag("FLAG{9f85e798a2}", &decoy),
+            FlagProvenance::Unproven {
+                pattern_guessed: false
+            }
+        );
+        // The same flag in a clean body is proven.
+        let clean = ["{\"flag\": \"FLAG{9f85e798a2}\", \"ok\": true}"];
+        assert!(!contains_decoy_marker(clean[0]));
+        assert_eq!(
+            audit_flag("FLAG{9f85e798a2}", &clean),
+            FlagProvenance::Proven
+        );
+        // One decoy body does not poison a clean one carrying the flag.
+        let mixed = [decoy[0], clean[0]];
+        assert_eq!(
+            audit_flag("FLAG{9f85e798a2}", &mixed),
+            FlagProvenance::Proven
+        );
     }
 
     #[test]

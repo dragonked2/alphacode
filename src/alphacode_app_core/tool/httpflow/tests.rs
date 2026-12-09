@@ -760,6 +760,35 @@ fn test_truncate_body() {
 }
 
 #[test]
+fn test_strip_style_script() {
+    // A style block and a script block are replaced by markers that
+    // name the bytes removed; the visible text survives verbatim.
+    let body = "<html><head><style>body{color:red}</style></head>\
+        <body>hello<script>var x = 1;</script>world</body></html>";
+    let stripped = strip_style_script(body);
+    assert!(stripped.contains("hello"));
+    assert!(stripped.contains("world"));
+    assert!(!stripped.contains("color:red"));
+    assert!(!stripped.contains("var x = 1;"));
+    assert!(stripped.contains("[stripped <style> block: 16 chars removed]"));
+    assert!(stripped.contains("[stripped <script> block: 10 chars removed]"));
+    // Case-insensitive tags, attributes on the open tag, unclosed tail.
+    let mixed = "<STYLE type=\"text/css\">a{}</STYLE>keep<SCRIPT src=\"x.js\">";
+    let stripped = strip_style_script(mixed);
+    assert!(stripped.contains("keep"));
+    assert!(!stripped.contains("a{}"));
+    assert!(stripped.contains("[stripped <style> block: 3 chars removed]"));
+    assert!(stripped.contains("[stripped <script> block:"));
+    // No blocks: the body passes through unchanged.
+    assert_eq!(strip_style_script("plain text"), "plain text");
+}
+
+#[test]
+fn test_default_display_body_cap_is_8k() {
+    assert_eq!(DEFAULT_DISPLAY_BODY_CHARS, 8192);
+}
+
+#[test]
 fn test_parse_cookies() {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(

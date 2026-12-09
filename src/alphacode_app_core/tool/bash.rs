@@ -1429,6 +1429,11 @@ async fn resolve_python_command(command: &str) -> String {
     format!("{}{}{}", &command[..leading], quoted, &trimmed[token_end..])
 }
 
+#[path = "bash/timeout_wrapper.rs"]
+mod timeout_wrapper;
+#[cfg(windows)]
+use timeout_wrapper::convert_posix_drive_paths;
+use timeout_wrapper::strip_timeout_wrapper;
 #[path = "bash_destructive_gate.rs"]
 mod destructive_gate;
 use destructive_gate::destructive_command_refusal;
@@ -1535,6 +1540,22 @@ impl Tool for BashTool {
         #[cfg(windows)]
         {
             params.command = resolve_python_command(&params.command).await;
+            // Native Windows Python does not understand Git Bash drive
+            // prefixes (`/c/Users/...`); rewrite them to `C:/...`
+            // before the command runs.
+            params.command = convert_posix_drive_paths(&params.command);
+        }
+
+        // A leading GNU `timeout` wrapper kills the child on expiry
+        // and discards its partial output (exit 124). Convert it to
+        // the tool's own timeout, which promotes the command to the
+        // background and preserves the output instead. An explicit
+        // `timeout` parameter wins over the wrapper's duration.
+        if params.timeout.is_none() {
+            if let Some((timeout_ms, inner)) = strip_timeout_wrapper(&params.command) {
+                params.timeout = Some(timeout_ms);
+                params.command = inner;
+            }
         }
 
         // Destructive-command gate: refuse only commands that would destroy a
@@ -2179,6 +2200,14 @@ impl BashTool {
         // without the result.
         let wake = wake_for_background_run(params.wake, params.run_in_background);
         let notify = params.notify || wake;
+        // Background-task hygiene (AlphaBench post-mortem P2): no
+        // overlapping wake:true jobs against one host — the second
+        // writer shares the target's rate limit with the first and
+        // the 429s corrupt detectors into false HITs.
+        crate::background::global()
+            .check_wake_overlap("bash", &ctx.session_id, wake)
+            .await
+            .map_err(anyhow::Error::msg)?;
         let info = crate::background::global()
             .spawn_with_notify(
                 "bash",

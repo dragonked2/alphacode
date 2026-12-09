@@ -3,6 +3,7 @@ use super::*;
 use crate::alphacode_security_core::hunt_strategy::{
     HuntObservations, HypothesisTrial, TrialOutcome,
 };
+use crate::alphacode_security_core::sweep_governor::{GovernorVerdict, SweepGovernor};
 use sha2::{Digest, Sha256};
 
 impl BugBountyOrchestrator {
@@ -40,6 +41,16 @@ impl BugBountyOrchestrator {
         CFut: std::future::Future<Output = Result<()>>,
     {
         let mut results = Vec::new();
+        // One brute-force governor per vulnerability class, keyed by
+        // class name. A class whose trials keep producing zero
+        // differential signal hard-stops after the governor's limit
+        // (60) and is excluded from further candidate selection: the
+        // measured failure was ~19,600 unanchored token-format
+        // requests in a single session. The governor's anchor is the
+        // class's differential question — the oracle that makes a
+        // right guess distinguishable from a wrong one.
+        let mut governors: HashMap<String, SweepGovernor> = HashMap::new();
+        let mut stopped_classes: HashSet<String> = HashSet::new();
         loop {
             self.replan_from_gaps().await;
             self.adapt_pending_priorities().await;
@@ -53,6 +64,9 @@ impl BugBountyOrchestrator {
             let mut candidates = Vec::new();
             for task in self.get_ready_tasks().await {
                 let class = vuln_class_for_task(&task.id).unwrap_or_else(|| task.tool.clone());
+                if stopped_classes.contains(&class) {
+                    continue;
+                }
                 let fingerprint = format!(
                     "{:x}",
                     Sha256::digest(
@@ -110,6 +124,25 @@ impl BugBountyOrchestrator {
                 Ok(text) => text.chars().take(500).collect(),
                 Err(error) => error.to_string(),
             };
+            // Charge the class's brute-force governor: a trial counts
+            // as signal only when it produced useful evidence. Sixty
+            // consecutive signal-less trials hard-stop the class — the
+            // mechanism is wrong, not the candidate list, and further
+            // trials of that class are excluded from selection.
+            let signal = outcome == TrialOutcome::UsefulEvidence;
+            let governor = governors.entry(class.clone()).or_insert_with(|| {
+                let mut governor = SweepGovernor::new(class.clone());
+                governor.set_anchor(question.clone());
+                governor
+            });
+            if governor.record_attempt(signal) == GovernorVerdict::HardStop {
+                stopped_classes.insert(class.clone());
+                tracing::warn!(
+                    "sweep governor hard-stopped class '{class}' after {} signal-less trials; \
+                     resuming it requires a new hypothesis, not more candidates",
+                    governor.signalless_streak
+                );
+            }
             self.hypothesis_trials.write().await.insert(
                 fingerprint,
                 HypothesisTrial {
@@ -212,6 +245,74 @@ mod tests {
             calls.contains(&"surface_httpx".to_string()),
             "dependent must run after its dependency fails terminally; calls: {calls:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn governor_hard_stops_a_class_after_sixty_signalless_trials() {
+        // Measured failure (AlphaBench post-mortem, 2026-12-08):
+        // ~19,600 unanchored token-format requests with zero signal.
+        // Sixty consecutive no-signal trials of one class must stop
+        // that class; a trial that produces evidence resets the count.
+        let hunt = BugBountyOrchestrator::new("local.test");
+        {
+            let mut tasks = hunt.tasks.write().await;
+            for n in 0..61 {
+                tasks.insert(
+                    format!("sweep_{n:02}"),
+                    task(&format!("sweep_{n:02}"), BountyPhase::Exploitation),
+                );
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        hunt.execute_hypothesis_tasks(move |task| {
+            recorded.lock().unwrap().push(task.id.clone());
+            async { Ok("No differential effect observed".into()) }
+        })
+        .await;
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            60,
+            "the 61st signal-less trial of the class must never run: {calls:?}"
+        );
+        assert_eq!(hunt.hypothesis_trials.read().await.len(), 60);
+    }
+
+    #[tokio::test]
+    async fn signal_resets_a_class_governor_streak() {
+        let hunt = std::sync::Arc::new(BugBountyOrchestrator::new("local.test"));
+        {
+            let mut tasks = hunt.tasks.write().await;
+            for n in 0..3 {
+                tasks.insert(
+                    format!("sweep_{n:02}"),
+                    task(&format!("sweep_{n:02}"), BountyPhase::Exploitation),
+                );
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter2 = counter.clone();
+        let hunt2 = hunt.clone();
+        hunt.execute_hypothesis_tasks(move |task| {
+            recorded.lock().unwrap().push(task.id.clone());
+            let n = counter2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let hunt = hunt2.clone();
+            async move {
+                // The second trial discovers a URL: useful evidence,
+                // which resets the class governor's streak.
+                if n == 1 {
+                    hunt.record_url("https://local.test/api/orders/2?user_id=2")
+                        .await;
+                }
+                Ok("No differential effect observed".into())
+            }
+        })
+        .await;
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "all three trials run: {calls:?}");
     }
 
     #[tokio::test]

@@ -1001,3 +1001,64 @@ async fn registry_contention_is_unknown_and_never_authorizes_duplicate_work() {
     assert_eq!(manager.try_is_live_task("unregistered"), Some(false));
     assert!(!manager.is_live_task("unregistered"));
 }
+
+#[tokio::test]
+async fn wake_overlap_is_refused_for_same_tool_and_session() -> Result<()> {
+    // Measured failure (AlphaBench post-mortem, 2026-12-08): a second
+    // wake:true job against the same host shares the target's rate
+    // limit with the first and the 429s corrupt detectors.
+    let tmp = tempdir()?;
+    let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());
+    let session = "wake-overlap-session";
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let first = manager
+        .spawn_with_notify(
+            "bash",
+            Some("sweep one".to_string()),
+            session,
+            true,
+            true,
+            |_output_path| async move {
+                blocked.await?;
+                Ok(TaskResult::completed(Some(0)))
+            },
+        )
+        .await;
+    // A second wake:true bash job in the same session is refused.
+    let err = manager
+        .check_wake_overlap("bash", session, true)
+        .await
+        .unwrap_err();
+    assert!(err.contains(&first.task_id), "{err}");
+    assert!(err.contains("already running"), "{err}");
+    // A non-waking job is unaffected, and so is another tool or session.
+    manager
+        .check_wake_overlap("bash", session, false)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    manager
+        .check_wake_overlap("httpflow", session, true)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    manager
+        .check_wake_overlap("bash", "another-session", true)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    // Once the first job finishes, the overlap clears.
+    let _ = release.send(());
+    for _ in 0..100 {
+        if manager
+            .status(&first.task_id)
+            .await
+            .is_some_and(|status| status.status != BackgroundTaskStatus::Running)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    manager
+        .check_wake_overlap("bash", session, true)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    Ok(())
+}

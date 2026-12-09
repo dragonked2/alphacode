@@ -33,6 +33,7 @@ pub mod noise;
 pub mod observation;
 pub mod operator;
 pub mod orchestrator;
+pub mod preflight;
 pub mod prioritization;
 pub mod priority_score;
 pub mod probe_runtime;
@@ -48,8 +49,11 @@ pub mod severity;
 pub mod skill_router;
 pub mod source_integrity;
 pub mod state;
+pub mod sweep_governor;
+pub mod target_contract;
 pub mod totp;
 pub mod trajectory;
+pub mod ttl_watchdog;
 pub mod validation;
 pub mod verification_quality;
 pub mod web3;
@@ -116,6 +120,7 @@ pub use observation::{
 };
 pub use operator::{AgentAssignment, OperatorAction, OperatorDecision, SecurityOperator};
 pub use orchestrator::{AdaptiveCycle, AdaptiveSnapshot};
+pub use preflight::{CanaryResult, Listener, PreflightGate, PreflightRecord};
 pub use prioritization::{
     PrioritizationTarget, PrioritizedComponent, PrioritizedPlan, PrioritizerConfig,
     ReviewDepthHint, RiskFactor, RiskFactorEvidence, prioritize,
@@ -163,9 +168,12 @@ pub use state::{
     Assumption, Contradiction, Objective, Provenance, ResourceConsumption, StrategyRecord,
     Uncertainty, VerificationStatus, WorldState,
 };
+pub use sweep_governor::{DEFAULT_SIGNALLESS_LIMIT, GovernorVerdict, SweepGate, SweepGovernor};
+pub use target_contract::{TargetContract, TargetContractStore};
 pub use trajectory::{
     CachedDecision, DecisionCache, Trajectory, TrajectorySnapshot, TrajectoryStep,
 };
+pub use ttl_watchdog::{TtlVerdict, TtlWatchdog, WARN_THRESHOLD_SECS};
 pub use validation::{
     AdversarialReview, GateResult, QualityControl, ValidationEngine, ValidationGate,
     ValidationResult,

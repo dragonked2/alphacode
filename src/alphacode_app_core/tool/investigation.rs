@@ -629,6 +629,10 @@ impl Tool for InvestigationTool {
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("session_guard required"))?;
                 guard.validate()?;
+                // The preflight gate (AlphaBench post-mortem P0): no
+                // identity is minted before listeners are enumerated,
+                // base paths probed, and one canary returns 2xx.
+                guard.require_preflight()?;
                 ensure!(
                     state.in_flight.is_empty(),
                     "cannot replace fixtures during an experiment"
