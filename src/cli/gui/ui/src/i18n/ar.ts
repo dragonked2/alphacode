@@ -76,6 +76,7 @@ export const ar = {
   modelSearch: 'البحث في النماذج…',
   reasoning: 'التفكير',
   effortAuto: 'تلقائي',
+  effortNone: 'بدون',
   effortLow: 'منخفض',
   effortMed: 'متوسط',
   effortHigh: 'عالٍ',
