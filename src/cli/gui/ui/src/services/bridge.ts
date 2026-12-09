@@ -1793,7 +1793,9 @@ class BridgeService {
   }
 
   switchModel(model: string, sessionId = this.activeSessionId, route?: ModelRouteOption) {
-    this.rememberModel(model, route);
+    // Keep the automatic restore off this chat right away; the pick itself is only remembered once
+    // the backend accepts it, so a refused pick never becomes the model every new chat tries.
+    this.preferenceApplied.add(this.activeSessionId);
     // Your own pick always wins over the automatic one: drop its display mask and let a switch
     // that is still in flight finish first, so it can't land after yours and undo it.
     this.pendingPreferredModel = null;
@@ -1810,6 +1812,9 @@ class BridgeService {
     const send = () => this.changeModelSettings({
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
+    }).then(result => {
+      this.rememberModel(model, route);
+      return result;
     });
     const done = this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
     return done
@@ -1837,7 +1842,6 @@ class BridgeService {
   private rememberModel(model: string, route?: ModelRouteOption) {
     const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
     this.preferredModel = pick;
-    this.preferenceApplied.add(this.activeSessionId);
     savePreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage, pick);
   }
 
