@@ -30,7 +30,6 @@ import {
   XCircle,
   FileText,
   Image as ImageIcon,
-  Play,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -41,7 +40,6 @@ import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/Workspace
 import { BrandMark } from '../layout/BrandMark';
 import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
 import { textDirection } from '../../utils/textDirection';
-import { isRunnableLang, commandToRun, formatRunDuration, CODE_COLLAPSE_LINES, CODE_COLLAPSED_PREVIEW_LINES } from '../../utils/codeRun';
 import { splitUserMessage, isLongMessage, type SentAttachment } from '../../utils/userMessage';
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
@@ -1466,11 +1464,8 @@ function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?:
   );
 }
 
-type RunState =
-  | { phase: 'idle' }
-  | { phase: 'running' }
-  | { phase: 'done'; exitCode: number; stdout: string; stderr: string; durationMs: number; timedOut: boolean; truncated: boolean }
-  | { phase: 'failed'; message: string };
+const CODE_COLLAPSE_LINES = 24;
+const CODE_COLLAPSED_PREVIEW_LINES = 12;
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const { t, lang: appLang } = useTranslation();
@@ -1502,31 +1497,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [expanded, setExpanded] = useState(false);
   const shown = collapsible && !expanded ? body.split('\n').slice(0, CODE_COLLAPSED_PREVIEW_LINES).join('\n') : body;
 
-  const runnable = isRunnableLang(lang);
-  const command = useMemo(() => (runnable ? commandToRun(code) : ''), [runnable, code]);
-  const [run, setRun] = useState<RunState>({ phase: 'idle' });
-  const runCommand = useCallback(async () => {
-    if (!command || run.phase === 'running') return;
-    setRun({ phase: 'running' });
-    try {
-      const result = await bridge.shellExec(command, undefined, 60_000);
-      setRun({
-        phase: 'done',
-        exitCode: result.exit_code,
-        stdout: result.stdout ?? '',
-        stderr: result.stderr ?? '',
-        durationMs: result.duration_ms,
-        timedOut: Boolean(result.timed_out),
-        truncated: Boolean(result.truncated),
-      });
-    } catch (error) {
-      setRun({ phase: 'failed', message: error instanceof Error ? error.message : String(error) });
-    }
-  }, [command, run.phase]);
-
   const headerButton = 'flex items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors cursor-pointer text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:cursor-default disabled:opacity-60';
-  const ranOk = run.phase === 'done' && run.exitCode === 0 && !run.timedOut;
-  const output = run.phase === 'done' ? [run.stdout, run.stderr].filter(part => part.trim() !== '').join(run.stdout.trim() && run.stderr.trim() ? '\n' : '') : '';
 
   return (
     <div
@@ -1550,21 +1521,6 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-0.5">
-          {runnable && command && (
-            <button
-              type="button"
-              onClick={() => void runCommand()}
-              disabled={run.phase === 'running'}
-              title={isAr ? 'شغّل الأمر في مساحة العمل' : 'Run this command in the workspace'}
-              className={headerButton}
-              style={run.phase === 'running' ? undefined : { color: 'var(--ac-gold)' }}
-            >
-              {run.phase === 'running'
-                ? <Loader2 size={12} className="animate-spin" aria-hidden="true" />
-                : <Play size={12} aria-hidden="true" />}
-              <span>{run.phase === 'running' ? (isAr ? 'يعمل…' : 'Running…') : run.phase === 'idle' ? (isAr ? 'تشغيل' : 'Run') : (isAr ? 'تشغيل مجددًا' : 'Run again')}</span>
-            </button>
-          )}
           {canPreviewHtml && (
             <button type="button" aria-pressed={showHtml} onClick={() => setShowHtml(value => !value)} className={headerButton}>
               {showHtml ? (isAr ? 'عرض المصدر' : 'Show source') : (isAr ? 'معاينة HTML' : 'Preview HTML')}
@@ -1619,46 +1575,6 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
             </button>
           )}
         </>
-      )}
-      {run.phase !== 'idle' && (
-        <div role="status" aria-live="polite" className="border-t" style={{ borderColor: 'var(--ac-border-subtle)' }}>
-          <div className="flex items-center gap-2 px-3 py-1.5 text-[11px]" style={{ color: 'var(--ac-text-muted)' }}>
-            {run.phase === 'running' && (<><Loader2 size={12} className="animate-spin" aria-hidden="true" />{isAr ? 'يعمل…' : 'Running…'}</>)}
-            {run.phase === 'failed' && (<><XCircle size={12} style={{ color: 'var(--ac-danger)' }} aria-hidden="true" /><span style={{ color: 'var(--ac-danger)' }}>{run.message}</span></>)}
-            {run.phase === 'done' && (
-              <>
-                {ranOk
-                  ? <Check size={12} style={{ color: 'var(--ac-success)' }} aria-hidden="true" />
-                  : <XCircle size={12} style={{ color: 'var(--ac-danger)' }} aria-hidden="true" />}
-                <span style={{ color: ranOk ? 'var(--ac-success)' : 'var(--ac-danger)' }}>
-                  {run.timedOut ? (isAr ? 'انتهت المهلة' : 'Timed out') : ranOk ? (isAr ? 'تم' : 'Done') : `${isAr ? 'فشل' : 'Failed'} · exit ${run.exitCode}`}
-                </span>
-                <span className="font-mono" style={{ color: 'var(--ac-text-dim)' }}>{formatRunDuration(run.durationMs)}</span>
-                {output === '' && ranOk && <span style={{ color: 'var(--ac-text-dim)' }}>{isAr ? 'بدون مخرجات' : 'no output'}</span>}
-              </>
-            )}
-          </div>
-          {run.phase === 'done' && output !== '' && (
-            <pre
-              dir="ltr"
-              tabIndex={0}
-              className="max-h-60 overflow-auto whitespace-pre-wrap select-text"
-              style={{
-                margin: 0,
-                padding: '0.5rem 1rem 0.75rem',
-                border: 0,
-                borderRadius: 0,
-                background: 'transparent',
-                fontFamily: 'var(--ac-font-code)',
-                fontSize: '0.75rem',
-                color: 'var(--ac-text-muted)',
-                lineHeight: 1.55,
-              }}
-            >
-              {output}{run.truncated ? '\n…' : ''}
-            </pre>
-          )}
-        </div>
       )}
     </div>
   );
