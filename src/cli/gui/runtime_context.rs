@@ -10,6 +10,7 @@ impl Bridge {
             self.models.clear();
             self.model_options.clear();
             self.effort.clear();
+            self.efforts = None;
             self.runtime_available = false;
             // The catalog for the new selection is unknown until a probe
             // answers for it; the last good catalog is kept so a failed
@@ -87,6 +88,12 @@ impl Bridge {
                 .and_then(Value::as_str)
                 .unwrap_or("none")
                 .to_string();
+            self.efforts = value.get("efforts").and_then(Value::as_array).map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
             if self.is_owned_selected(Some(selected)) {
                 let mut owned = self.owned.lock().unwrap_or_else(|error| error.into_inner());
                 if let Some(saved) = value.get("saved").and_then(Value::as_bool) {
@@ -149,6 +156,7 @@ impl Bridge {
                 model: self.model.clone(),
                 provider: self.provider.clone(),
                 effort: self.effort.clone(),
+                efforts: self.efforts.clone(),
                 models: self.models.clone(),
                 model_options: self.model_options.clone(),
             });
@@ -187,6 +195,7 @@ impl Bridge {
         self.model = good.model;
         self.provider = good.provider;
         self.effort = good.effort;
+        self.efforts = good.efforts;
         self.models = good.models;
         self.model_options = good.model_options;
         self.runtime_available = true;

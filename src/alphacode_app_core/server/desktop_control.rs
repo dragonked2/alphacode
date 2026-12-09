@@ -80,6 +80,7 @@ fn desktop_state_payload(agent: &crate::alphacode_app_core::agent::Agent) -> Val
         "models": desktop_model_options(catalog),
         "model_options": choices,
         "effort": agent.current_reasoning_effort(),
+        "efforts": agent.available_reasoning_efforts(),
         "title": agent.session_display_title(),
         "saved": saved,
         "save_label": label,
@@ -330,6 +331,7 @@ pub(super) async fn execute(
                     "model": agent.provider_model(),
                     "provider": agent.provider_name(),
                     "effort": agent.current_reasoning_effort(),
+                    "efforts": agent.available_reasoning_efforts(),
                     "supports_image_input": agent.provider_supports_image_input(),
                 })),
                 "input_capabilities" => Ok(json!({

@@ -440,6 +440,7 @@ async fn failed_probe_after_switching_chats_keeps_the_last_good_catalog() {
         model: "model-a".to_string(),
         provider: "provider-a".to_string(),
         effort: "medium".to_string(),
+        efforts: None,
         models: vec!["model-a".to_string()],
         model_options: vec![json!({"id": "model-a", "provider": "provider-a"})],
     });
