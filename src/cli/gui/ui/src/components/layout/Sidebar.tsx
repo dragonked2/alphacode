@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef, KeyboardEvent, MouseEvent, ReactNode, useMemo } from 'react';
 import {
   MessageSquarePlus,
+  Loader2,
   Search,
   FolderPlus,
   FolderSync,
@@ -41,6 +42,8 @@ export interface Chat {
   workingDir?: string;
   saved?: boolean;
   pinned?: boolean;
+  /** What the agent is doing in this chat right now: running a turn, or waiting on you. */
+  activity?: 'working' | 'attention';
 }
 
 interface SidebarProps {
@@ -224,7 +227,11 @@ function ChatRow({
             className="flex-1 min-w-0 flex items-center gap-2 py-[7px] text-start text-[13px] cursor-pointer"
           >
             <span className="w-4 shrink-0 flex items-center justify-center" aria-hidden="true">
-              {chat.pinned ? (
+              {chat.activity === 'working' ? (
+                <Loader2 size={14} className="animate-spin text-[var(--ac-gold)]" />
+              ) : chat.activity === 'attention' ? (
+                <span className="size-2 rounded-full bg-[var(--ac-warning)]" />
+              ) : chat.pinned ? (
                 <Pin size={14} className="text-[var(--ac-gold)]" />
               ) : chat.saved ? (
                 <Star size={14} className="text-[var(--ac-warning)] fill-current" />
@@ -236,11 +243,19 @@ function ChatRow({
               )}
             </span>
             <span dir="auto" className={cn('truncate', active && 'font-semibold')}>{chat.title}</span>
-            {chat.isLive && <span className="sr-only">{t('sidebarLiveBadge')}</span>}
+            {chat.activity === 'working' ? (
+              <span className="sr-only">{isAr ? 'يعمل' : 'Working'}</span>
+            ) : chat.activity === 'attention' ? (
+              <span className="sr-only">{isAr ? 'يحتاج إلى انتباهك' : 'Needs your attention'}</span>
+            ) : (
+              chat.isLive && <span className="sr-only">{t('sidebarLiveBadge')}</span>
+            )}
           </button>
           <div className="ac-conv-trail">
             <span className="ac-conv-time" aria-hidden="true">
-              {compactTime(chat.timestamp, t, isAr)}
+              {chat.activity === 'working'
+                ? (isAr ? 'يعمل…' : 'working…')
+                : compactTime(chat.timestamp, t, isAr)}
             </span>
             <button
               type="button"

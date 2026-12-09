@@ -25,6 +25,7 @@ import {
   FileText,
   Box,
   Upload,
+  Loader2,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -200,7 +201,6 @@ export function Composer({
   // `undefined` means the backend didn't say (older build): leave every level enabled, as before.
   const supportedEfforts = modelInfo.efforts?.map(value => value.toLowerCase());
   const modelHasNoEffort = supportedEfforts !== undefined && supportedEfforts.length === 0;
-  const modelControlsDisabled = modelPending || isStreaming || isLoadingChat || connection !== 'connected';
   const modelControlsDisabled = isStreaming || isLoadingChat || connection !== 'connected';
   const [modelOpen, setModelOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
@@ -798,6 +798,8 @@ ${detail.prompt}` : detail.prompt;
 
   const selectedModel =
     modelList.find(m => m.id === model) || (model ? { id: model, key: model, name: model, label: model, provider: modelInfo.provider || '' } : null);
+  // The catalog hasn't answered yet (opening a chat, reconnecting): show that, not an empty picker.
+  const modelsLoading = connection === 'connecting' || (connection === 'connected' && modelInfo.catalogAvailable === undefined);
   const modelStatus = connection === 'disconnected'
     ? (isAr ? 'غير متصل بالمحرك' : 'Engine disconnected')
     : connection === 'connecting'
@@ -830,7 +832,7 @@ ${detail.prompt}` : detail.prompt;
     <div
       ref={rootRef}
       className="ac-composer shrink-0 px-4 pb-4 pt-2.5 relative"
-      style={{ background: 'var(--ac-bg-canvas)', borderTop: '1px solid var(--ac-border)' }}
+      style={{ background: 'var(--ac-bg-canvas)' }}
     >
       {dragActive && createPortal(
         <div className="ac-drop-overlay" data-blocked={dropReason ? 'true' : undefined} aria-hidden="true">
@@ -997,6 +999,7 @@ ${detail.prompt}` : detail.prompt;
 
       <div
         className="ac-composer-editor rounded-2xl overflow-visible transition-colors"
+        data-busy={isStreaming || undefined}
         style={{
           background: 'var(--ac-bg-surface)',
           border: '1px solid var(--ac-border)',
@@ -1051,7 +1054,10 @@ ${detail.prompt}` : detail.prompt;
               <span className="max-w-[180px] truncate">
                 {connection === 'connected' && selectedModel ? selectedModel.name : modelStatus}
               </span>
-              {selectedModel?.provider && (
+              {modelsLoading && (
+                <Loader2 size={12} className="animate-spin shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />
+              )}
+              {selectedModel?.provider && !selectedModel.name.toLowerCase().includes(selectedModel.provider.toLowerCase()) && (
                 <span className="hidden sm:inline text-[11px] font-normal" style={{ color: 'var(--ac-text-dim)' }}>
                   {selectedModel.provider}
                 </span>
@@ -1080,7 +1086,14 @@ ${detail.prompt}` : detail.prompt;
                   />
                 </div>
                 <div className="max-h-[min(18rem,40dvh)] overflow-y-auto p-1">
-                  {filteredModels.length === 0 ? (
+                  {filteredModels.length === 0 && modelsLoading ? (
+                    <div role="status" aria-live="polite" className="space-y-1.5 px-2 py-2.5">
+                      <span className="sr-only">{isAr ? 'جاري تحميل النماذج…' : 'Loading models…'}</span>
+                      {[72, 56, 64].map(width => (
+                        <div key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-8 rounded-md" style={{ width: `${width}%` }} />
+                      ))}
+                    </div>
+                  ) : filteredModels.length === 0 ? (
                     <div className="px-3 py-4 text-center text-xs" style={{ color: 'var(--ac-text-dim)' }}>
                       {modelList.length === 0
                         ? modelStatus
@@ -1142,10 +1155,19 @@ ${detail.prompt}` : detail.prompt;
           <div
             role="group"
             aria-label={isAr ? 'جهد الاستدلال' : 'Reasoning effort'}
+            aria-busy={modelsLoading || undefined}
             className="ac-effort flex items-center gap-0.5"
             title={modelHasNoEffort ? (isAr ? 'هذا النموذج لا يدعم ضبط جهد الاستدلال' : 'This model has no reasoning-effort setting') : undefined}
           >
-            {EFFORTS.filter(e => e !== 'None' || supportedEfforts?.includes('none')).map(e => {
+            {modelsLoading && (
+              <div role="status" aria-live="polite" className="flex items-center gap-1 px-1">
+                <span className="sr-only">{isAr ? 'جاري تحميل مستويات التفكير…' : 'Loading reasoning levels…'}</span>
+                {[28, 40, 34].map(width => (
+                  <span key={width} aria-hidden="true" className="ac-skeleton ac-skeleton--shimmer h-4 rounded" style={{ width }} />
+                ))}
+              </div>
+            )}
+            {!modelsLoading && EFFORTS.filter(e => e !== 'None' || supportedEfforts?.includes('none')).map(e => {
               const isSelected = effort === e;
               const unsupported = e !== 'Auto' && supportedEfforts !== undefined && !supportedEfforts.includes(e.toLowerCase());
               return (
@@ -1174,13 +1196,6 @@ ${detail.prompt}` : detail.prompt;
             <Wrench size={12} aria-hidden="true" />
             <span>{toolCount > 0 ? `${toolCount} ${isAr ? 'أداة' : 'Tools'}` : (isAr ? 'الأدوات' : 'Tools')}</span>
           </button>
-
-          {/* History prompt indicator hint */}
-          {promptHistory.length > 0 && !text && (
-            <span className="hidden sm:inline-block text-[10px] font-mono" style={{ color: 'var(--ac-text-dim)' }}>
-              (↑ {isAr ? 'السجل' : 'history'})
-            </span>
-          )}
 
           <div className="flex-1" />
 
@@ -1417,7 +1432,7 @@ ${detail.prompt}` : detail.prompt;
                 ? (isAr ? 'Enter يوجّه رسالة إلى الدور الجاري' : 'Enter queues a steering message for the running turn')
                 : (isAr ? 'الوكيل يعمل — اكتب لتوجيهه' : 'Agent is working — type to steer it')
               : activeWorkspacePath
-              ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد · اسحب الملفات هنا' : 'Enter to send · Shift+Enter for newline · drop files to attach')
+              ? (isAr ? 'Enter للإرسال · Shift+Enter لسطر جديد' : 'Enter to send · Shift+Enter for a new line')
               : (isAr ? 'يلزم فتح مجلد مشروع قبل الإرسال' : 'A project folder must be open to send')}
           </span>
 
