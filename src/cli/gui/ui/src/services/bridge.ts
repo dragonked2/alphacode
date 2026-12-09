@@ -1788,15 +1788,20 @@ class BridgeService {
 
   switchModel(model: string, sessionId = this.activeSessionId, route?: ModelRouteOption) {
     this.rememberModel(model, route);
-    return this.changeModelSettings({
+    // Your own pick always wins over the automatic one: drop its display mask and let a switch
+    // that is still in flight finish first, so it can't land after yours and undo it.
+    this.pendingPreferredModel = null;
+    const send = () => this.changeModelSettings({
       action: 'model', session_id: sessionId, model,
       value: route ? [route.provider, route.method] : undefined,
     });
+    return this.preferredApplyInFlight ? this.preferredApplyInFlight.then(send) : send();
   }
 
   private preferredModel: PreferredModel | null =
     loadPreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage);
   private preferenceApplied = new Set<string>();
+  private preferredApplyInFlight: Promise<void> | null = null;
   private pendingPreferredModel: { id: string; model: string } | null = null;
 
   private rememberModel(model: string, route?: ModelRouteOption) {
@@ -1836,10 +1841,10 @@ class BridgeService {
     this.modelInfo = { ...this.modelInfo, model: pick.model, provider: route?.provider ?? option?.provider ?? this.modelInfo.provider };
     this.modelSnapshot = JSON.stringify(this.modelInfo);
     this.notify(this.modelInfoHandlers, h => h(this.modelInfo));
-    void this.changeModelSettings({
+    const apply: Promise<void> = this.changeModelSettings({
       action: 'model', session_id: id, model: pick.model,
       value: route ? [route.provider, route.method] : undefined,
-    }).catch(error => {
+    }).then(() => undefined).catch(error => {
       console.warn('Could not apply the preferred model', error);
       if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
       if (this.activeSessionId === id) {
@@ -1850,7 +1855,9 @@ class BridgeService {
       }
     }).finally(() => {
       if (this.pendingPreferredModel?.id === id) this.pendingPreferredModel = null;
+      if (this.preferredApplyInFlight === apply) this.preferredApplyInFlight = null;
     });
+    this.preferredApplyInFlight = apply;
   }
 
   switchEffort(effort: string, sessionId = this.activeSessionId) {
