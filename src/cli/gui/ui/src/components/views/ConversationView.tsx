@@ -28,6 +28,8 @@ import {
   Loader2,
   Clock,
   XCircle,
+  FileText,
+  Image as ImageIcon,
 } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import { useApp } from '../../context/AppContext';
@@ -38,6 +40,7 @@ import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/Workspace
 import { BrandMark } from '../layout/BrandMark';
 import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
 import { textDirection } from '../../utils/textDirection';
+import { splitUserMessage, isLongMessage, type SentAttachment } from '../../utils/userMessage';
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
@@ -1143,6 +1146,9 @@ const MessageBubble = React.memo(function MessageBubble({
     : extractThinking(message.content, message.isStreaming);
   const structuredThinking = !isUser && message.thinking ? message.thinking : extracted.thinking;
   const cleanContent = extracted.cleanContent;
+  const userParts = useMemo(() => (isUser ? splitUserMessage(cleanContent) : null), [isUser, cleanContent]);
+  // What goes in the bubble: your words; files you attached are shown as chips instead of dumped inline.
+  const bubbleText = userParts ? userParts.prose : cleanContent;
   const images = message.images ?? [];
   const isErrorBanner = !isUser && cleanContent.trim().startsWith('⚠️');
 
@@ -1229,7 +1235,7 @@ const MessageBubble = React.memo(function MessageBubble({
             onOpenProviderSettings={onOpenProviderSettings}
           />
         ) : (
-          (cleanContent.trim().length > 0 || message.isStreaming) && (
+          (bubbleText.trim().length > 0 || (!isUser && message.isStreaming)) && (
             <div
               className={cn(
                 'max-w-full text-sm leading-relaxed [overflow-wrap:anywhere] select-text cursor-text',
@@ -1254,9 +1260,11 @@ const MessageBubble = React.memo(function MessageBubble({
                   : { color: 'var(--ac-text)' }
               }
             >
-              {cleanContent.trim().length > 0 ? (
+              {bubbleText.trim().length > 0 ? (
                 <>
-                  <MarkdownContent content={cleanContent} highlightQuery={highlightQuery} />
+                  <ClampedBody enabled={isUser && isLongMessage(bubbleText)} isAr={isAr}>
+                    <MarkdownContent content={bubbleText} highlightQuery={highlightQuery} />
+                  </ClampedBody>
                   {message.isStreaming && (
                     <span
                       aria-hidden="true"
@@ -1282,6 +1290,8 @@ const MessageBubble = React.memo(function MessageBubble({
             </div>
           )
         )}
+
+        {userParts && userParts.files.length > 0 && <SentAttachments files={userParts.files} isAr={isAr} />}
 
         {/* Structured Generated Images / Side-Pane Visuals */}
         {images.length > 0 && (
@@ -1313,6 +1323,17 @@ const MessageBubble = React.memo(function MessageBubble({
             style={{ color: 'var(--ac-text-dim)' }}
           >
             <span className="px-1 tabular-nums">{formatTime(message.timestamp)}</span>
+            {userParts && userParts.prose && message.delivery !== 'queued' && (
+              <button
+                type="button"
+                onClick={() => dispatchPrefillPrompt(userParts.prose)}
+                className="flex items-center gap-1 px-1.5 py-0.5 rounded hover:text-[var(--ac-text)] hover:bg-[var(--ac-control-hover)] transition cursor-pointer"
+                title={isAr ? 'انسخ إلى مربع الكتابة لتعديلها وإرسالها مجددًا' : 'Put it back in the composer to edit and send again'}
+              >
+                <Edit2 size={11} />
+                <span>{isAr ? 'تعديل' : 'Edit'}</span>
+              </button>
+            )}
             {cleanContent.trim().length > 0 && (
               <button
                 type="button"
@@ -1335,6 +1356,81 @@ const MessageBubble = React.memo(function MessageBubble({
     </div>
   );
 });
+
+/** A long message starts clamped, with a control to read the rest, so one big paste doesn't fill the screen. */
+function ClampedBody({ enabled, isAr, children }: { enabled: boolean; isAr: boolean; children: React.ReactNode }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!enabled) return <>{children}</>;
+  return (
+    <>
+      <div className={cn(!expanded && 'max-h-60 overflow-hidden')}>{children}</div>
+      <button
+        type="button"
+        onClick={() => setExpanded(v => !v)}
+        aria-expanded={expanded}
+        className="mt-2 flex items-center gap-1 text-[11px] font-medium cursor-pointer hover:text-[var(--ac-text)]"
+        style={{ color: 'var(--ac-text-muted)' }}
+      >
+        {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+        {expanded ? (isAr ? 'عرض أقل' : 'Show less') : (isAr ? 'عرض المزيد' : 'Show more')}
+      </button>
+    </>
+  );
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Files attached to a sent message, as compact chips; a text file opens to show what was sent. */
+function SentAttachments({ files, isAr }: { files: SentAttachment[]; isAr: boolean }) {
+  const [open, setOpen] = useState<number | null>(null);
+  const opened = open !== null ? files[open] : null;
+  return (
+    <div className="flex w-full max-w-full flex-col items-end gap-1.5">
+      <div className="flex flex-wrap justify-end gap-1.5">
+        {files.map((file, index) => {
+          const inspectable = file.kind === 'text' && file.text !== undefined;
+          const meta =
+            file.kind === 'text'
+              ? `${file.lines ?? 0} ${isAr ? 'سطر' : file.lines === 1 ? 'line' : 'lines'}`
+              : file.kind === 'cad'
+                ? (file.bytes ? formatBytes(file.bytes) : 'CAD')
+                : (isAr ? 'صورة' : 'image');
+          const Icon = file.kind === 'image' ? ImageIcon : FileText;
+          return (
+            <button
+              key={`${file.name}-${index}`}
+              type="button"
+              disabled={!inspectable}
+              aria-expanded={inspectable ? open === index : undefined}
+              onClick={() => setOpen(prev => (prev === index ? null : index))}
+              className="flex max-w-[16rem] items-center gap-2 rounded-lg border px-2.5 py-1.5 text-start text-xs enabled:cursor-pointer enabled:hover:bg-[var(--ac-control)]"
+              style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-user-msg)', color: 'var(--ac-text)' }}
+              title={file.name}
+            >
+              <Icon size={14} className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} aria-hidden="true" />
+              <span className="min-w-0 truncate font-medium" dir="auto">{file.name}</span>
+              <span className="shrink-0 tabular-nums text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>{meta}</span>
+            </button>
+          );
+        })}
+      </div>
+      {opened?.text !== undefined && (
+        <pre
+          dir="ltr"
+          tabIndex={0}
+          className="max-h-64 w-full overflow-auto rounded-lg border p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap select-text"
+          style={{ borderColor: 'var(--ac-border)', background: 'var(--ac-bg-code)', color: 'var(--ac-text)', fontFamily: 'var(--ac-font-code)' }}
+        >
+          {opened.text}
+        </pre>
+      )}
+    </div>
+  );
+}
 
 function MarkdownContent({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
   const parts = useMemo(() => parseMarkdownParts(content), [content]);
