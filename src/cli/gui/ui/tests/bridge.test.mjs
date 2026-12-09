@@ -30,10 +30,16 @@ const { outputText: imageSourceText } = ts.transpileModule(imageSource, {
 });
 const imageSourceModuleUrl =
   'data:text/javascript;base64,' + Buffer.from(imageSourceText).toString('base64');
-const bridgeWithImageSource = bridgeOutputText.replace(
-  "from '../utils/imageSource'",
-  `from '${imageSourceModuleUrl}'`,
-);
+const modelPreferenceSource = await readFile(new URL('../src/utils/modelPreference.ts', import.meta.url), 'utf8');
+const { outputText: modelPreferenceText } = ts.transpileModule(modelPreferenceSource, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+});
+const bridgeWithImageSource = bridgeOutputText
+  .replace("from '../utils/imageSource'", `from '${imageSourceModuleUrl}'`)
+  .replace(
+    "from '../utils/modelPreference'",
+    `from 'data:text/javascript;base64,${Buffer.from(modelPreferenceText).toString('base64')}'`,
+  );
 
 async function loadBridge(testName) {
   const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
