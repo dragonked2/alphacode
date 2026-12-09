@@ -28,6 +28,8 @@ import { bridge } from '../../services/bridge';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { groupChatsByRecency, type ChatBucket } from '../../utils/chatGroups';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
+import { useSidebarResize } from '../../utils/useSidebarResize';
+import { SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from '../../utils/sidebarWidth';
 import { createUndoDelete, type UndoDelete, type UndoDeleteState } from '../../utils/undoDelete';
 
 export interface Chat {
@@ -279,6 +281,7 @@ export function Sidebar({
 }: SidebarProps) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
+  const resize = useSidebarResize(isAr);
   const drawer = useResponsiveDialog('(max-width: 740px)', onClose);
 
   const [favoritesOnly, setFavoritesOnly] = useState(false);
@@ -536,12 +539,27 @@ export function Sidebar({
       aria-label={t('sidebarAriaWorkspaces')}
       tabIndex={drawer.compact ? -1 : undefined}
       id="workspace-sidebar"
-      className="ac-sidebar relative flex flex-col w-64 md:w-72 shrink-0 h-full select-none"
+      className="ac-sidebar relative flex flex-col shrink-0 h-full select-none"
       style={{
         background: 'var(--ac-bg-sidebar)',
         borderInlineEnd: '1px solid var(--ac-border)',
+        ...(drawer.compact ? null : { inlineSize: resize.width }),
       }}
     >
+      {!drawer.compact && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={isAr ? 'تغيير عرض الشريط الجانبي' : 'Resize sidebar'}
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          aria-valuenow={resize.width}
+          tabIndex={0}
+          data-dragging={resize.dragging || undefined}
+          className="ac-sidebar-resizer"
+          {...resize.handleProps}
+        />
+      )}
       {drawer.compact && (
         <button
           type="button"
