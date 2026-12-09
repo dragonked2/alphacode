@@ -20,6 +20,8 @@ import {
   FolderGit2,
   Cpu,
   Code2,
+  Bug,
+  ListChecks,
   Wrench,
   SlidersHorizontal,
   ArrowUpRight,
@@ -35,6 +37,7 @@ import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge'
 import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
 import { BrandMark } from '../layout/BrandMark';
 import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
+import { textDirection } from '../../utils/textDirection';
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
@@ -380,6 +383,24 @@ export function ConversationView({
       ),
     },
     {
+      icon: Bug,
+      title: isAr ? 'راجع تغييراتي' : 'Review my changes',
+      onClick: () => dispatchPrefillPrompt(
+        isAr
+          ? 'راجع التغييرات غير المحفوظة في git وحدد أي أخطاء أو مشكلات محتملة.'
+          : 'Review the uncommitted changes and point out bugs or risky spots.',
+      ),
+    },
+    {
+      icon: ListChecks,
+      title: isAr ? 'خطّط لميزة' : 'Plan a feature',
+      onClick: () => dispatchPrefillPrompt(
+        isAr
+          ? 'ساعدني في تخطيط ميزة جديدة: اسألني عما تحتاجه ثم اقترح خطوات التنفيذ.'
+          : 'Help me plan a new feature: ask what you need to know, then propose the steps.',
+      ),
+    },
+    {
       icon: Wrench,
       title: isAr ? 'تصفح الأدوات' : 'Browse tools',
       onClick: () => setToolsCatalogOpen(true),
@@ -641,91 +662,48 @@ export function ConversationView({
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
         {isLoadingChat && messages.length === 0 ? (
-          !showLoadingSkeleton ? null : <div className="min-h-full flex items-center justify-center py-6">
-            <div className="w-full max-w-2xl mx-auto flex flex-col gap-6 fade-in">
-              {/* Loading Header */}
-              <div className="flex flex-col items-center text-center gap-3">
-                <div
-                  className="relative w-14 h-14 rounded-2xl flex items-center justify-center"
-                  style={{
-                    background: 'var(--ac-gold-soft)',
-                    border: '1px solid var(--ac-border-glow)',
-                    boxShadow: '0 8px 28px rgba(245, 196, 81, 0.16)',
-                  }}
-                >
-                  <Loader2 size={26} className="animate-spin" style={{ color: 'var(--ac-gold)' }} />
-                </div>
-                <div className="space-y-1">
-                  <h2 className="text-base font-bold" style={{ color: 'var(--ac-text)' }}>
-                    {isAr ? 'جاري تحميل المحادثة…' : 'Loading conversation messages…'}
-                  </h2>
-                  <p className="text-xs" style={{ color: 'var(--ac-text-muted)' }}>
-                    {chatTitle || (isAr ? 'استرجاع سجل الرسائل والأدوات…' : 'Restoring session transcript…')}
-                  </p>
+          !showLoadingSkeleton ? null : (
+            <div
+              className="mx-auto flex w-full max-w-[54rem] flex-col gap-8 py-6 fade-in"
+              role="status"
+              aria-live="polite"
+            >
+              <span className="sr-only">{isAr ? 'جاري تحميل المحادثة…' : 'Loading conversation…'}</span>
+              <div className="flex justify-end" aria-hidden="true">
+                <div className="ac-skeleton ac-skeleton--shimmer h-10 w-[34%] rounded-2xl" />
+              </div>
+              <div className="flex gap-3" aria-hidden="true">
+                <div className="ac-skeleton size-7 shrink-0 rounded-full" />
+                <div className="flex-1 space-y-2.5 pt-1">
+                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-1/4 rounded" />
+                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-full rounded" />
+                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-11/12 rounded" />
+                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-2/3 rounded" />
                 </div>
               </div>
-
-              {/* Skeleton Message Bubbles */}
-              <div className="space-y-4">
-                <div className="flex justify-end gap-3">
-                  <div
-                    className="w-[58%] rounded-2xl p-4 space-y-2 border"
-                    style={{
-                      background: 'var(--ac-bg-user-msg)',
-                      borderColor: 'rgba(245, 196, 81, 0.18)',
-                    }}
-                  >
-                    <div className="h-3 w-3/4 rounded ac-skeleton ac-skeleton--shimmer" />
-                    <div className="h-3 w-1/2 rounded ac-skeleton ac-skeleton--shimmer" />
-                  </div>
-                  <div
-                    className="w-7 h-7 rounded-full shrink-0"
-                    style={{ background: 'var(--ac-gold-soft)', border: '1px solid var(--ac-border-glow)' }}
-                  />
-                </div>
-
-                <div className="flex justify-start gap-3">
-                  <div
-                    className="w-7 h-7 rounded-full shrink-0"
-                    style={{ background: 'var(--ac-bg-elevated)', border: '1px solid var(--ac-border)' }}
-                  />
-                  <div
-                    className="w-[72%] rounded-2xl p-4 space-y-2.5 border"
-                    style={{
-                      background: 'var(--ac-bg-surface)',
-                      borderColor: 'var(--ac-border)',
-                    }}
-                  >
-                    <div className="h-3 w-1/3 rounded bg-amber-400/15" />
-                    <div className="h-3 w-full rounded ac-skeleton ac-skeleton--shimmer" />
-                    <div className="h-3 w-5/6 rounded ac-skeleton ac-skeleton--shimmer" />
-                    <div className="h-3 w-2/3 rounded ac-skeleton ac-skeleton--shimmer" />
-                  </div>
-                </div>
-
-                <div className="flex justify-end gap-3">
-                  <div
-                    className="w-[44%] rounded-2xl p-3.5 space-y-2 border"
-                    style={{
-                      background: 'var(--ac-bg-user-msg)',
-                      borderColor: 'rgba(245, 196, 81, 0.14)',
-                    }}
-                  >
-                    <div className="h-3 w-4/5 rounded ac-skeleton ac-skeleton--shimmer" />
-                  </div>
-                  <div
-                    className="w-7 h-7 rounded-full shrink-0"
-                    style={{ background: 'var(--ac-gold-soft)', border: '1px solid var(--ac-border-glow)' }}
-                  />
+              <div className="flex justify-end" aria-hidden="true">
+                <div className="ac-skeleton ac-skeleton--shimmer h-10 w-[22%] rounded-2xl" />
+              </div>
+              <div className="flex gap-3" aria-hidden="true">
+                <div className="ac-skeleton size-7 shrink-0 rounded-full" />
+                <div className="flex-1 space-y-2.5 pt-1">
+                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-1/4 rounded" />
+                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-5/6 rounded" />
+                  <div className="ac-skeleton ac-skeleton--shimmer h-3 w-3/5 rounded" />
                 </div>
               </div>
+              {chatTitle && (
+                <p className="text-center text-xs" style={{ color: 'var(--ac-text-dim)' }} dir="auto">
+                  {chatTitle}
+                </p>
+              )}
             </div>
-          </div>
+          )
         ) : messages.length === 0 && (
           <div className="ac-chat-welcome-frame">
             <div className="ac-chat-welcome">
-              <div className="flex items-center gap-4">
-                <BrandMark size={56} />
+              <div className="flex flex-col items-center gap-4 text-center">
+                <BrandMark size={48} />
                 <div className="min-w-0">
                   <h1 className="ac-chat-welcome-title">
                     {effectiveHasWorkspace ? (isAr ? 'محادثة جديدة' : 'Start a conversation') : (isAr ? 'افتح مساحة عمل' : 'Open a workspace')}
@@ -739,7 +717,7 @@ export function ConversationView({
               </div>
 
               {/* Workspace & Active Model Pills */}
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
                 {effectiveHasWorkspace && effectiveWorkingDir ? (
                   <button
                     type="button"
@@ -819,17 +797,17 @@ export function ConversationView({
               </div>
 
               {effectiveHasWorkspace && (
-              <div className="flex flex-wrap gap-2 border-t border-[var(--ac-border)] pt-4">
+              <div className="grid w-full grid-cols-1 gap-2 pt-2 sm:grid-cols-2">
                 {starterActions.map(({ icon: Icon, title, onClick }) => (
                   <button
                     key={title}
                     type="button"
                     onClick={onClick}
-                    className="flex items-center gap-2 rounded-md px-2.5 py-2 text-sm text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)]"
+                    className="ac-starter group/starter flex items-center gap-3 rounded-xl border px-3.5 py-3 text-start text-sm"
                   >
-                    <Icon size={15} className="text-[var(--ac-gold)]" />
-                    {title}
-                    <ArrowUpRight size={13} aria-hidden="true" />
+                    <Icon size={16} className="shrink-0 text-[var(--ac-gold)]" aria-hidden="true" />
+                    <span className="min-w-0 flex-1" dir="auto">{title}</span>
+                    <ArrowUpRight size={13} className="shrink-0 opacity-0 transition-opacity group-hover/starter:opacity-60 rtl:-scale-x-100" aria-hidden="true" />
                   </button>
                 ))}
               </div>
@@ -954,10 +932,12 @@ function ThinkingProcessCard({
 }) {
   const [collapsed, setCollapsed] = useState(true);
   const [copiedThinking, setCopiedThinking] = useState(false);
-  const lineCount = thinking.split('\n').filter(line => line.trim()).length;
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const scrollRef = useRef<HTMLDivElement>(null);
+  const thoughtLines = useMemo(() => thinking.split('\n').map(line => line.trim()).filter(Boolean), [thinking]);
+  // While reasoning, the collapsed row shows the newest thought; afterwards, the first one.
+  const preview = (isThinking ? thoughtLines[thoughtLines.length - 1] : thoughtLines[0]) ?? '';
 
   useEffect(() => {
     if (isThinking && !collapsed && scrollRef.current) {
@@ -966,77 +946,49 @@ function ThinkingProcessCard({
   }, [thinking, isThinking, collapsed]);
 
   return (
-    <div
-      className="w-full mb-2 rounded-xl border overflow-hidden shadow-sm"
-      style={{
-        background: 'var(--ac-bg-surface)',
-        borderColor: 'var(--ac-border-glow)',
-        boxShadow: 'var(--ac-surface-sheen)',
-      }}
-    >
-      <div
-        className="w-full flex items-center justify-between px-3 py-2 transition-colors text-xs font-semibold"
-        style={{
-          background: 'var(--ac-gold-soft)',
-          color: 'var(--ac-gold)',
-        }}
-      >
+    <div className="group/think w-full min-w-0 mb-1">
+      <div className="flex min-w-0 items-center gap-1">
         <button
           type="button"
           aria-expanded={!collapsed}
           onClick={() => setCollapsed(v => !v)}
-          className="flex items-center gap-2 flex-1 text-start cursor-pointer"
+          className="flex min-w-0 max-w-full items-center gap-2 rounded-md px-1.5 py-1 text-start text-xs cursor-pointer hover:bg-[var(--ac-control)]"
+          style={{ color: 'var(--ac-text-muted)' }}
         >
-          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-          <Brain size={14} className={cn(isThinking && 'animate-pulse')} style={{ color: 'var(--ac-gold)' }} />
-          <span>{isAr ? 'عملية التفكير والتحليل' : 'Thinking Process'}</span>
-        </button>
-        <div className="flex items-center gap-2 text-[10px] font-mono shrink-0" style={{ color: 'var(--ac-text-dim)' }}>
-          {isThinking ? (
-            <span className="flex items-center gap-1" style={{ color: 'var(--ac-gold)' }}>
-              <Sparkles size={11} className="animate-spin" />
-              <span>{isAr ? 'جاري التحليل…' : 'Reasoning…'}</span>
-            </span>
-          ) : (
-            <span
-              className="px-1.5 py-0.2 rounded border"
-              style={{
-                background: 'var(--ac-bg-elevated)',
-                borderColor: 'var(--ac-border)',
-                color: 'var(--ac-text-muted)',
-              }}
-            >
-              {lineCount} {isAr ? 'أسطر' : lineCount === 1 ? 'line' : 'lines'}
+          {collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+          <Brain size={13} className={cn('shrink-0', isThinking && 'animate-pulse')} style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-dim)' }} aria-hidden="true" />
+          <span className="shrink-0 font-medium" style={{ color: isThinking ? 'var(--ac-gold)' : 'var(--ac-text-muted)' }}>
+            {isThinking ? (isAr ? 'يفكّر…' : 'Thinking…') : (isAr ? 'التفكير' : 'Thought')}
+          </span>
+          {collapsed && preview && (
+            <span dir="auto" className="min-w-0 max-w-[34rem] truncate" style={{ color: 'var(--ac-text-dim)' }}>
+              {preview}
             </span>
           )}
-          <button
-            type="button"
-            onClick={async e => {
-              e.stopPropagation();
-              if (await copyTextToClipboard(thinking)) {
-                setCopiedThinking(true);
-                window.setTimeout(() => setCopiedThinking(false), 1600);
-              }
-            }}
-            className="p-1 rounded hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-gold)] cursor-pointer"
-            style={{ color: 'var(--ac-text-muted)' }}
-            title={isAr ? 'نسخ التفكير' : 'Copy thinking'}
-            aria-label={isAr ? 'نسخ التفكير' : 'Copy thinking'}
-          >
-            {copiedThinking ? <Check size={11} style={{ color: 'var(--ac-success)' }} /> : <Copy size={11} />}
-          </button>
-        </div>
+        </button>
+        <button
+          type="button"
+          onClick={async () => {
+            if (await copyTextToClipboard(thinking)) {
+              setCopiedThinking(true);
+              window.setTimeout(() => setCopiedThinking(false), 1600);
+            }
+          }}
+          className="shrink-0 rounded p-1 opacity-0 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/think:opacity-100 cursor-pointer"
+          style={{ color: 'var(--ac-text-dim)' }}
+          title={isAr ? 'نسخ التفكير' : 'Copy thinking'}
+          aria-label={isAr ? 'نسخ التفكير' : 'Copy thinking'}
+        >
+          {copiedThinking ? <Check size={12} style={{ color: 'var(--ac-success)' }} /> : <Copy size={12} />}
+        </button>
       </div>
 
       {!collapsed && (
         <div
           ref={scrollRef}
-          className="p-3 font-mono text-xs whitespace-pre-wrap leading-relaxed border-t max-h-60 overflow-y-auto select-text cursor-text"
-          style={{
-            background: 'var(--ac-bg-code)',
-            borderColor: 'var(--ac-border)',
-            color: 'var(--ac-text-muted)',
-          }}
+          dir="auto"
+          className="ms-3 mt-1 max-h-72 overflow-y-auto border-s-2 ps-3 pe-1 py-1 text-[13px] whitespace-pre-wrap leading-relaxed select-text cursor-text"
+          style={{ borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}
         >
           {thinking}
         </div>
@@ -1208,6 +1160,9 @@ const MessageBubble = React.memo(function MessageBubble({
   return (
     <div
       id={`msg-${message.id}`}
+      // An Arabic reply lays out right-to-left as a whole (avatar, name, tools), an English one left-to-right,
+      // whatever the interface language is.
+      dir={isUser ? undefined : (textDirection(cleanContent) ?? undefined)}
       onContextMenu={e => onContextMenu?.(e, cleanContent || message.content)}
       className={cn(
         'ac-message-slot group/msg flex gap-3 rounded-xl px-1 py-2 select-text',
@@ -1344,10 +1299,7 @@ const MessageBubble = React.memo(function MessageBubble({
 
         {/* Structured Tool calls */}
         {message.toolCalls && message.toolCalls.length > 0 && (
-          <ToolCallsCard
-            toolCalls={message.toolCalls}
-            defaultExpanded={Boolean(message.isStreaming) || message.toolCalls.some(tc => tc.status === 'running' || tc.status === 'error')}
-          />
+          <ToolCallsCard toolCalls={message.toolCalls} />
         )}
         {message.completed && <span className="sr-only" role="status">{isAr ? 'اكتمل الرد' : 'Response complete'}</span>}
 
@@ -1445,6 +1397,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     <div
       className="rounded-xl overflow-hidden text-xs my-2.5"
       style={{ background: 'var(--ac-bg-code)', border: '1px solid var(--ac-border)' }}
+      dir="ltr"
     >
       {/* Header bar */}
       <div

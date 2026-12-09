@@ -55,6 +55,7 @@ interface Chat {
   workingDir?: string;
   saved?: boolean;
   pinned?: boolean;
+  activity?: 'working' | 'attention';
 }
 
 const UUID_TITLE_RE = /^(?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -366,11 +367,14 @@ export default function App() {
   // have open (and not at all while the app is still settling at launch), so a warmed or abandoned draft never
   // appears as a row that later disappears.
   const sidebarChats = useMemo(
-    () => chats.filter(c => {
-      if (c.messages.length > 0 || storedIdsRef.current.has(c.id)) return true;
-      return !startupSettling && c.id === activeChatId;
-    }),
-    [chats, startupSettling, activeChatId],
+    () => chats
+      .filter(c => {
+        if (c.messages.length > 0 || storedIdsRef.current.has(c.id)) return true;
+        return !startupSettling && c.id === activeChatId;
+      })
+      // The open chat reflects the live stream right away, without waiting for the next session snapshot.
+      .map(c => (isStreaming && c.id === activeChatId && c.activity !== 'working' ? { ...c, activity: 'working' as const } : c)),
+    [chats, startupSettling, activeChatId, isStreaming],
   );
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
   const hasWorkspace = Boolean(activeWorkspacePath);
@@ -648,6 +652,7 @@ export default function App() {
                 workingDir: nextDir,
               }),
               preview: s.detail || updated[idx].preview,
+              activity: s.state === 'working' ? 'working' : s.state === 'attention' ? 'attention' : undefined,
               isLive: liveIds.has(targetId),
               saved: Boolean(s.saved),
               workingDir: nextDir,
@@ -663,6 +668,7 @@ export default function App() {
               }),
               preview: s.detail || 'Live session',
               timestamp: Date.now(),
+              activity: s.state === 'working' ? 'working' : s.state === 'attention' ? 'attention' : undefined,
               isLive: liveIds.has(s.id),
               saved: Boolean(s.saved),
               messages: [],
