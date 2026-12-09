@@ -922,6 +922,24 @@ kbd {
   color: var(--ac-gold);
   font-size: .9em;
 }
+.ac-markdown .ac-details {
+  margin-block: .6rem;
+  border: 1px solid var(--ac-border-subtle);
+  border-radius: .6rem;
+  background: var(--ac-control);
+}
+.ac-markdown .ac-details > summary {
+  padding: .45rem .75rem;
+  cursor: pointer;
+  color: var(--ac-text-muted);
+  font-size: .8125rem;
+  font-weight: 500;
+  list-style-position: inside;
+}
+.ac-markdown .ac-details > summary:hover { color: var(--ac-text); }
+.ac-markdown .ac-details[open] > summary { border-block-end: 1px solid var(--ac-border-subtle); }
+.ac-markdown .ac-details-body { padding: .25rem .75rem .5rem; }
+.ac-markdown .ac-details-body > :first-child { margin-top: 0; }
 .ac-markdown pre {
   direction: ltr;
   text-align: start;

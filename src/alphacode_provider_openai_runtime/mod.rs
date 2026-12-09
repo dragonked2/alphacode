@@ -1213,6 +1213,38 @@ impl OpenAIProvider {
         crate::alphacode_base::provider::openai::resolve_api_base()
     }
 
+    /// Whether the given API base URL names a backend that implements
+    /// OpenAI's native (server-side) compaction. That service exists only on
+    /// the genuine OpenAI and ChatGPT backends. A custom base URL — a local
+    /// model server or a third-party OpenAI-compatible endpoint — has no
+    /// native compaction service, so in `Auto` native-compaction mode
+    /// AlphaCode must run its own compaction there; previously it ran
+    /// neither, and automatic compaction silently never happened for those
+    /// endpoints.
+    pub(crate) fn native_compaction_supported_at_base(api_base: &str) -> bool {
+        let host = api_base
+            .trim()
+            .split_once("://")
+            .map_or(api_base.trim(), |(_, rest)| rest)
+            .split(['/', ':', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        matches!(host, "api.openai.com" | "chatgpt.com")
+    }
+
+    /// Whether native compaction can serve the *current* configuration:
+    /// ChatGPT/Codex OAuth mode always talks to the fixed ChatGPT backend
+    /// (which implements it) regardless of any base-URL override; API-key
+    /// mode depends on the resolved base URL.
+    fn native_compaction_available(&self) -> bool {
+        if let Ok(credentials) = self.credentials.try_read()
+            && Self::is_chatgpt_mode(&credentials)
+        {
+            return true;
+        }
+        Self::native_compaction_supported_at_base(&Self::resolve_api_base())
+    }
+
     fn responses_ws_url(credentials: &CodexCredentials) -> String {
         let base = Self::responses_url(credentials);
         base.replace("https://", "wss://")
@@ -1454,5 +1486,29 @@ mod effort_control_tests {
         assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
         provider.set_reasoning_effort(" AUTO ").unwrap();
         assert_eq!(provider.reasoning_effort(), None);
+    }
+
+    #[test]
+    fn native_compaction_is_only_available_on_genuine_openai_backends() {
+        // Genuine backends implement server-side compaction.
+        assert!(OpenAIProvider::native_compaction_supported_at_base(
+            "https://api.openai.com/v1"
+        ));
+        assert!(OpenAIProvider::native_compaction_supported_at_base(
+            "https://chatgpt.com/backend-api/codex"
+        ));
+        // Custom base URLs (local servers, third-party OpenAI-compatible
+        // endpoints) do not: Auto mode must fall back to AlphaCode-managed
+        // compaction there instead of never compacting.
+        assert!(!OpenAIProvider::native_compaction_supported_at_base(
+            "https://tokenharbor.ai/v1"
+        ));
+        assert!(!OpenAIProvider::native_compaction_supported_at_base(
+            "http://127.0.0.1:1234/v1"
+        ));
+        assert!(!OpenAIProvider::native_compaction_supported_at_base(
+            "https://api.openai.com.evil.example/v1"
+        ));
+        assert!(!OpenAIProvider::native_compaction_supported_at_base(""));
     }
 }

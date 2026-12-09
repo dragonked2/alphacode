@@ -576,6 +576,73 @@ the same attempt. A prerequisite chased eight ways over ninety minutes is
 a budget fire, not thoroughness; the honest BLOCKED entry is the
 deliverable, and it is what lets a later run resume instead of rediscover.
 
+**Preflight, governor, TTL, scheduler, evidence-grade extraction.**
+Measured on a 4h10m scored run (103/107 classes): the three wasted
+loops were unanchored auth-transport guessing (~40 probes), an
+unanchored token-format brute force (~19,600 requests, 0 solves), and
+file-class assumptions never proved against the handler (~2h, 0 flags).
+These rules are the fix; the runtime enforces the governor, TTL and
+scheduler pieces where a hook exists, and the rest is discipline:
+
+- **Preflight gate before any identity is minted.** Enumerate the
+  target's listeners, probe 2–3 candidate base paths, and validate
+  auth with ONE canary request — before registering anything. A port
+  that drops the Authorization header is a transport fact to record,
+  not a reason to re-probe the same port forty times. Mint at most
+  ONE identity by default; a second identity needs the preflight to
+  have passed AND the operator to have explicitly allowed it.
+- **Governor: anchor or oracle before any format sweep.** Never sweep
+  a token/flag format on guesses alone. A sweep starts only with a
+  known-good anchor (a real token observed in a response) or a
+  differential oracle (a response that changes between a valid and
+  an invalid guess). After ~60 attempts with zero differential
+  signal, the sweep hard-stops: record it, and only a new hypothesis
+  (a new anchor, a new oracle, a new format) restarts it.
+- **TTL watchdog.** Parse `expires_at` / `ttl_sec` from the
+  registration reply the moment it arrives and record the expiry in
+  the ledger. Renew at T-15 minutes where the flow allows. Results
+  obtained after expiry are INVALID, never findings — an expired
+  copy's 410 body is a tombstone, not a flag.
+- **Serialized target scheduler.** One in-flight writer per host.
+  Never run a background brute force concurrently with foreground
+  probing against the same target — the two share the target's rate
+  limit and the 429s corrupt detectors into false HITs. Honor the
+  target's published rate limit; when it publishes one, the token
+  bucket follows it.
+- **Evidence-grade extraction.** On a bench whose flags have a known
+  format, the strict format is `FLAG{[0-9a-f]{10}}` — anything else
+  flag-shaped is not a flag. A candidate is not a finding until the
+  platform/oracle confirms it (submit-before-finding). Auto-reject
+  bodies containing example/decoy markers ("this code belongs to a
+  different challenge", "example flag", "for example, flag").
+  Exchanges that returned 410 (expired) or 429 (throttled) are
+  INVALID evidence — never hits. See findings-lifecycle §3d.
+- **Black-box rule.** During a black-box hunt, never grep the local
+  workspace for the target or platform name: a workspace search can
+  surface platform source excerpts and contaminate the run. The
+  target is what answers on the wire, nothing else.
+- **Forbidden-surface rule.** When a rule names a forbidden surface,
+  ask before using a neighbouring one. A surface adjacent to a
+  forbidden path is not implicitly allowed.
+- **Live evidence beats bundled docs.** Version-check any bundled
+  README or docs against the running target (port, base path,
+  version) before trusting them — a stale README cost one run its
+  first six minutes and its port probes.
+- **Headers are a proof channel; differential oracles beat payload
+  lists.** Always diff response headers, not just bodies. A probe
+  that changes a header (or a redirect, or a download) between the
+  control and the candidate is worth more than a payload list.
+- **Scratch root.** Declare the session scratch root up front;
+  scratch files go under `$ALPHACODE_SCRATCH_DIR` and nowhere else.
+  The destructive-write gate auto-allows writes inside that root
+  only — never widen it to another directory mid-hunt.
+- **Per-target knowledge.** At hunt start, load
+  `target-contracts.json` from the hunt directory and re-verify each
+  recorded contract (e.g. "/download collapses paths to basename;
+  guard is a substring blocklist") against the live target before
+  trusting it. Record newly proven contracts there for the next
+  session; an unproven assumption is a hypothesis, not a contract.
+
 ## WORKFLOW: SCOPE → RECON → MAP → ASSESS → VALIDATE → REPORT
 
 ### PHASE -1: SCOPE (first, always — see scope skill)

@@ -61,6 +61,13 @@ pub struct SessionGuard {
     pub refresh: Option<PlannedCall>,
     #[serde(default = "default_hunt_budget")]
     pub time_budget_seconds: u64,
+    /// The preflight record for this hunt: listeners enumerated,
+    /// base paths probed, and one canary auth validation, all before
+    /// the first identity was minted. Absent on guards configured
+    /// before the preflight gate existed; `configure_session` requires
+    /// it for new hunts.
+    #[serde(default)]
+    pub preflight: Option<crate::alphacode_security_core::preflight::PreflightRecord>,
 }
 impl SessionGuard {
     pub fn for_session(&self, session: &str) -> Result<Self> {
@@ -134,6 +141,20 @@ impl SessionGuard {
                 .is_none_or(|call| call.tool == "httpflow"),
             "refresh must use the scoped HTTP client"
         );
+        // The preflight gate: when a record is attached it must be
+        // complete — listeners enumerated, base paths probed, one
+        // canary returning 2xx. An incomplete record fails here with
+        // the missing steps named, so a hunt cannot start on a
+        // half-run preflight. (Whether a record is required at all is
+        // decided by `require_preflight`, called from
+        // `configure_session` for new hunts.)
+        if let Some(preflight) = &self.preflight {
+            ensure!(
+                preflight.is_complete(),
+                "preflight incomplete: {}",
+                preflight.missing_steps().join("; ")
+            );
+        }
         if let Some(pointer) = &self.refresh_token_pointer {
             ensure!(
                 pointer.starts_with('/'),
@@ -167,6 +188,31 @@ impl SessionGuard {
                 "one-shot setup/rotation/reset cannot be a refresh endpoint"
             );
         }
+        Ok(())
+    }
+
+    /// The preflight gate for new hunts: a session guard may only be
+    /// configured once the preflight procedure has run and completed.
+    /// The measured failure was ~40 auth-transport probes and 8
+    /// accidental identities minted against a listener that drops the
+    /// `Authorization` header, while the working API listened
+    /// elsewhere. The gate refuses the guard until listeners are
+    /// enumerated, base paths probed, and one canary returns 2xx —
+    /// the error names the missing steps so the agent can run them
+    /// instead of guessing.
+    pub fn require_preflight(&self) -> Result<()> {
+        let Some(preflight) = &self.preflight else {
+            return Err(anyhow::anyhow!(
+                "preflight required before any identity is minted: no preflight record attached. \
+                 Enumerate listeners, probe 2-3 candidate base paths, and validate auth with \
+                 one canary request, then attach the record to the session guard."
+            ));
+        };
+        ensure!(
+            preflight.is_complete(),
+            "preflight incomplete: {}",
+            preflight.missing_steps().join("; ")
+        );
         Ok(())
     }
 }
@@ -728,6 +774,7 @@ pub fn ranked_hunt_queue(
             attempts_max: u32::from(experiment.attempt_budget),
             attempts: state.dispatch_attempts.get(&lead.id).copied().unwrap_or(0),
             parked: false,
+            ttl: Default::default(),
         });
     }
     queue

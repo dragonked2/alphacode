@@ -333,6 +333,17 @@ impl Agent {
             return false;
         }
         let compaction = self.registry.compaction();
+        // Decide against the *active* model's window and trigger, not
+        // whatever the manager was seeded with: a model can change without
+        // reseeding (provider-internal switches, forked providers), and a
+        // stale pair silently disables the trigger — e.g. a 256k working-set
+        // trigger evaluated against a previous model's budget, or vice
+        // versa. The context-limit recovery path already syncs for exactly
+        // this reason; the proactive path must not be the one place that
+        // forgets.
+        if let Ok(mut manager) = compaction.try_write() {
+            manager.sync_budget_for_provider(&*self.provider);
+        }
         let should_compact = match compaction.try_read() {
             Ok(manager) => {
                 let messages = self.session.provider_messages();

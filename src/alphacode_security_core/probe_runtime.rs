@@ -14,6 +14,12 @@ pub struct ProbeBudget {
     pub attempts_max: u32,
     pub attempts: u32,
     pub parked: bool,
+    /// The TTL watchdog for the session behind this budget: it learns
+    /// the copy's expiry from replies (`expires_at` / `ttl_sec`) and
+    /// invalidates measurements taken after it. Defaulted for budgets
+    /// persisted before the watchdog existed.
+    #[serde(default)]
+    pub ttl: super::ttl_watchdog::TtlWatchdog,
 }
 
 impl ProbeBudget {
@@ -44,6 +50,11 @@ pub struct ProbeResponse {
     pub headers: BTreeMap<String, String>,
     pub body: serde_json::Value,
     pub session_valid: bool,
+    /// Set when the copy's remaining lifetime dropped under the
+    /// watchdog's warning threshold on this reply: renew before it
+    /// expires, or the next measurement is INVALID.
+    #[serde(default)]
+    pub ttl_warning: Option<String>,
 }
 
 /// Implementations own login/MFA and credential persistence. Refresh is bounded
@@ -62,8 +73,31 @@ pub fn execute_probe(
     if !transport.canary() {
         return Err("invalid: pre-probe canary failed".into());
     }
+    // The TTL watchdog: a copy that has expired must never be probed
+    // as if it were live. The measured failure was a copy expiring
+    // silently mid-run, after which a 410 body masqueraded as a
+    // finding. Expiry is checked here, before any attempt is charged.
+    let now = chrono::Utc::now().timestamp();
+    if budget.ttl.is_expired(now) {
+        return Err(
+            "invalid: session expired (copy lifetime ended); renew the session \
+             before probing again — results from an expired copy are INVALID"
+                .into(),
+        );
+    }
     budget.begin_attempt().map_err(str::to_owned)?;
     let mut response = transport.request(&budget.hypothesis_id)?;
+    // Learn the copy's expiry from every reply, and warn once inside
+    // the final fifteen minutes so the session can be renewed before
+    // it dies mid-hunt.
+    budget.ttl.observe_reply(&response.body, now);
+    if budget.ttl.warn_due(now) {
+        let remaining = budget.ttl.remaining_secs(now).unwrap_or(0).max(0);
+        response.ttl_warning = Some(format!(
+            "session copy expires in {remaining}s; renew before it ends, \
+             or measurements after expiry are INVALID"
+        ));
+    }
     if response.status == 401 {
         transport.refresh()?;
         // Never replay a mutation automatically: its first response may have
@@ -73,6 +107,7 @@ pub fn execute_probe(
         }
         budget.begin_attempt().map_err(str::to_owned)?;
         response = transport.request(&budget.hypothesis_id)?;
+        budget.ttl.observe_reply(&response.body, now);
     }
     response.session_valid = transport.canary() && response.session_valid;
     if !response.session_valid {
@@ -112,6 +147,22 @@ impl ProbePool {
             slots: Arc::new(Semaphore::new(concurrency)),
             resources: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Acquire a write permit for one host: at most one writer per
+    /// host is in flight at a time. Reads are unaffected. The measured
+    /// failure was a background brute force and foreground probing
+    /// writing to the same target concurrently and sharing one rate
+    /// limit; serializing writers per host means a second writer
+    /// waits for the first instead of both burning the budget
+    /// together. The host key is normalized the same way the rate
+    /// limiter normalizes it.
+    pub async fn acquire_writer(&self, host: &str) -> Result<ProbePermit, String> {
+        if host.trim().is_empty() {
+            return Err("host required".into());
+        }
+        self.acquire(Some(&format!("writer:{}", normalize_host_key(host))))
+            .await
     }
 
     pub async fn acquire(&self, mutation_resource: Option<&str>) -> Result<ProbePermit, String> {
@@ -278,6 +329,60 @@ impl HostRateLimiter {
             .insert(normalize_host_key(host), profile);
     }
 
+    /// Learn a host's pacing profile from the rate limit the target
+    /// itself publishes (`x-ratelimit-limit` per window). The measured
+    /// failure (AlphaBench post-mortem, 2026-12-08): a hunt ran a
+    /// background brute force concurrently with foreground probing
+    /// against a target that publishes "120 requests / 10 s", and the
+    /// resulting 429s corrupted detectors into false HITs. The limiter
+    /// previously used a fixed profile and never read the published
+    /// limit; now a published limit caps the sustained rate and the
+    /// burst, so the hunt paces itself to what the target allows
+    /// instead of discovering the limit through 429s.
+    ///
+    /// `requests_per_window` is the published request count and
+    /// `window_secs` the window it applies to (10 s when the target
+    /// publishes no window). The sustained rate becomes
+    /// `ceil(limit / window)` requests per second, and the burst is
+    /// capped at the limit so one burst can never exceed a whole
+    /// window's allowance.
+    pub fn observe_published_limit(&self, host: &str, requests_per_window: u32, window_secs: u64) {
+        if requests_per_window == 0 || window_secs == 0 {
+            return;
+        }
+        let rate = requests_per_window
+            .div_ceil(u32::try_from(window_secs).unwrap_or(u32::MAX))
+            .max(1);
+        let current = self.profile_for(host);
+        let burst = current.burst.min(requests_per_window).max(1);
+        if let Ok(profile) = HostPacingProfile::new(rate, burst) {
+            self.set_profile(host, profile);
+        }
+    }
+
+    /// Learn a host's pacing profile from one response's headers:
+    /// `x-ratelimit-limit` (requests per window) and
+    /// `x-ratelimit-window` (window in seconds, 10 when absent).
+    /// Headers are matched case-insensitively. A response without a
+    /// published limit changes nothing.
+    pub fn observe_response_headers(&self, host: &str, headers: &BTreeMap<String, String>) {
+        let lookup = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        };
+        let Some(limit) =
+            lookup("x-ratelimit-limit").and_then(|value| value.trim().parse::<u32>().ok())
+        else {
+            return;
+        };
+        let window = lookup("x-ratelimit-window")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(10);
+        self.observe_published_limit(host, limit, window);
+    }
+
     /// The profile that governs one host: its explicit profile, or the
     /// default when it has none.
     pub fn profile_for(&self, host: &str) -> HostPacingProfile {
@@ -363,6 +468,7 @@ mod tests {
             attempts_max: 2,
             attempts: 0,
             parked: false,
+            ttl: Default::default(),
         }
     }
     #[test]
@@ -413,6 +519,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 body: serde_json::Value::Null,
                 session_valid: true,
+                ttl_warning: None,
             })
         }
     }
@@ -536,6 +643,128 @@ mod tests {
             start.elapsed() < std::time::Duration::from_millis(500),
             "another host must not inherit the wait: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn published_limit_caps_rate_and_burst() {
+        // The measured case: a target publishing 120 requests / 10 s.
+        let limiter = HostRateLimiter::new(1).unwrap();
+        limiter.observe_published_limit("limited.example.test", 120, 10);
+        assert_eq!(
+            limiter.profile_for("limited.example.test"),
+            HostPacingProfile::new(12, 1).unwrap()
+        );
+        // A burst larger than the window's allowance is capped.
+        let limiter =
+            HostRateLimiter::from_profiles(HostPacingProfile::new(1, 10).unwrap(), BTreeMap::new());
+        limiter.observe_published_limit("small.example.test", 5, 10);
+        assert_eq!(
+            limiter.profile_for("small.example.test"),
+            HostPacingProfile::new(1, 5).unwrap()
+        );
+        // Zero limit or window changes nothing.
+        limiter.observe_published_limit("small.example.test", 0, 10);
+        limiter.observe_published_limit("small.example.test", 5, 0);
+        assert_eq!(
+            limiter.profile_for("small.example.test"),
+            HostPacingProfile::new(1, 5).unwrap()
+        );
+    }
+
+    #[test]
+    fn published_limit_is_read_from_response_headers() {
+        let limiter = HostRateLimiter::new(1).unwrap();
+        let mut headers = BTreeMap::new();
+        headers.insert("X-RateLimit-Limit".to_string(), "120".to_string());
+        headers.insert("X-RateLimit-Window".to_string(), "10".to_string());
+        limiter.observe_response_headers("limited.example.test", &headers);
+        assert_eq!(
+            limiter.profile_for("limited.example.test"),
+            HostPacingProfile::new(12, 1).unwrap()
+        );
+        // No published limit: the profile is untouched.
+        let limiter = HostRateLimiter::new(1).unwrap();
+        limiter.observe_response_headers("unlimited.example.test", &BTreeMap::new());
+        assert_eq!(
+            limiter.profile_for("unlimited.example.test"),
+            HostPacingProfile::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn writers_serialize_per_host_but_not_across_hosts() {
+        let pool = ProbePool::new(2).unwrap();
+        let first = pool.acquire_writer("a.example.test").await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                pool.acquire_writer("a.example.test")
+            )
+            .await
+            .is_err()
+        );
+        assert!(pool.acquire_writer("b.example.test").await.is_ok());
+        drop(first);
+        assert!(pool.acquire_writer("a.example.test").await.is_ok());
+    }
+
+    #[test]
+    fn expired_session_is_never_probed() {
+        // The TTL watchdog: a copy whose lifetime ended invalidates
+        // the measurement instead of dispatching into an expired copy.
+        struct ExpiredTransport;
+        impl ProbeTransport for ExpiredTransport {
+            fn canary(&mut self) -> bool {
+                true
+            }
+            fn refresh(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn request(&mut self, _: &str) -> Result<ProbeResponse, String> {
+                panic!("must not dispatch into an expired session")
+            }
+        }
+        let mut budget = budget();
+        budget.ttl.observe_reply(
+            &serde_json::json!({"ttl_sec": 60}),
+            chrono::Utc::now().timestamp() - 61,
+        );
+        let mut transport = ExpiredTransport;
+        let err = execute_probe(&mut transport, &mut budget, true).unwrap_err();
+        assert!(err.contains("session expired"), "{err}");
+        assert_eq!(budget.attempts, 0, "no attempt is charged for expiry");
+    }
+
+    #[test]
+    fn ttl_warning_is_attached_inside_fifteen_minutes() {
+        struct WarningTransport;
+        impl ProbeTransport for WarningTransport {
+            fn canary(&mut self) -> bool {
+                true
+            }
+            fn refresh(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn request(&mut self, _: &str) -> Result<ProbeResponse, String> {
+                Ok(ProbeResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: serde_json::json!({"ttl_sec": 60}),
+                    session_valid: true,
+                    ttl_warning: None,
+                })
+            }
+        }
+        // The reply itself carries a 60s lifetime: the warning is due
+        // on this very reply because 60s < 15 minutes.
+        let mut budget = budget();
+        budget.attempts_max = 5;
+        let mut transport = WarningTransport;
+        let response = execute_probe(&mut transport, &mut budget, true).unwrap();
+        assert!(
+            response.ttl_warning.is_some(),
+            "a 60s lifetime must warn: {response:?}"
         );
     }
 }
