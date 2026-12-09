@@ -69,6 +69,11 @@ export function sanitizeMarkdown(html: string, query?: string): string {
     RETURN_DOM_FRAGMENT: true,
   });
   for (const element of fragment.querySelectorAll('table, pre')) element.setAttribute('tabindex', '0');
+  // Let every text block resolve its own direction from its first strong character. (List items follow
+  // their list, so bullets and numbers stay on the same side as the text they belong to.)
+  for (const element of fragment.querySelectorAll('p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, th, td')) {
+    element.setAttribute('dir', 'auto');
+  }
   const serialize = () => {
     const container = document.createElement('div');
     container.append(fragment);
