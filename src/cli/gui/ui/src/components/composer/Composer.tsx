@@ -197,14 +197,11 @@ export function Composer({
   const [modelPending, setModelPending] = useState(false);
   const modelUpdatesInFlight = useRef(0);
   const [composerError, setComposerError] = useState('');
-<<<<<<< HEAD
   // `undefined` means the backend didn't say (older build): leave every level enabled, as before.
   const supportedEfforts = modelInfo.efforts?.map(value => value.toLowerCase());
   const modelHasNoEffort = supportedEfforts !== undefined && supportedEfforts.length === 0;
   const modelControlsDisabled = modelPending || isStreaming || isLoadingChat || connection !== 'connected';
-=======
   const modelControlsDisabled = isStreaming || isLoadingChat || connection !== 'connected';
->>>>>>> origin/main
   const [modelOpen, setModelOpen] = useState(false);
   const [modelSearch, setModelSearch] = useState('');
   const [toolCount, setToolCount] = useState(() => bridge.getCapabilities().tools.length);
