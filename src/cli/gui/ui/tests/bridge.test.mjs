@@ -51,8 +51,9 @@ test('backend request backpressure rejects before sending more work', async () =
   assert.equal(bridge.pendingRequests.size, 256);
 });
 
-test('Stop retains bounded request capacity during overload', async () => {
+test('Stop retains bounded request capacity during overload', async t => {
   const bridge = await loadBridge('cancel-capacity');
+  t.after(() => bridge.stopPolling());
   const sent = [];
   bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
   for (let index = 0; index < 256; index++) bridge.pendingRequests.set(String(index), {});
