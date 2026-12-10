@@ -2,6 +2,21 @@
 use super::*;
 
 #[test]
+fn noisy_encoded_previews_use_compact_rows_without_changing_raw_content() {
+    let encoded = r"\nia,312,u,120".repeat(1000);
+    let marker = "[Output truncated: kept first 18000 and last 12000 of 75677 chars (~11k tokens)]";
+    let mut rows = Vec::new();
+    super::super::push_output_preview(&mut rows, [marker, encoded.as_str()].into_iter(), 0, 100, false);
+    let rendered = rows.iter().map(extract_line_text).collect::<Vec<_>>().join("\n");
+    assert!(rendered.contains("Output shortened"));
+    assert!(rendered.contains("Encoded output"));
+    assert!(!rendered.contains("~11k tokens"));
+    assert!(!rendered.contains(r"\nia,312"));
+    assert!(rows.iter().all(|row| row.width() <= 100));
+    assert!(encoded.starts_with(r"\nia,312,u,120"));
+}
+
+#[test]
 fn render_tool_message_uses_scheduled_card() {
     // Reads the ambient `TERM_PROGRAM`/`TERM` glyph capability, so it has to
     // exclude the kitty test.

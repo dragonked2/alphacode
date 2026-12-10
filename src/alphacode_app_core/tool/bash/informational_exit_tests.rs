@@ -1,4 +1,36 @@
 use super::{CommandFailure, command_output_is_informational, format_command_output};
+
+#[test]
+fn bounded_search_pipeline_handles_only_the_expected_sigpipe() {
+    let command = r#"grep -rn "1.1.41\|1.1.40" Cargo.toml src 2>/dev/null | head -20"#;
+    let wrapped = super::bounded_read_pipeline(command).expect("bounded reader");
+    assert!(wrapped.contains("-eq 141"));
+    assert!(wrapped.ends_with("| head -20"));
+    assert!(wrapped.contains(r#""1.1.41\|1.1.40""#));
+    for command in [
+        "exit 141", "cargo build | head -20", "cat a | grep b | head -20",
+        "grep a file && cat file | head -20", "cat file | head -20 another-file",
+        "cat file | head --invalid", "cat $(command) | head -20", r#"echo "a | head -20""#,
+    ] {
+        assert!(super::bounded_read_pipeline(command).is_none(), "{command}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn bounded_reader_succeeds_without_masking_real_producer_failures() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("large.txt"), "match\n".repeat(100_000)).unwrap();
+    let run = |command: &str| std::process::Command::new("bash")
+        .arg("-c").arg(super::with_pipefail(command))
+        .current_dir(directory.path()).output().unwrap();
+    let bounded = run("cat large.txt | head -n 1");
+    assert!(bounded.status.success());
+    assert_eq!(bounded.stdout, b"match\n");
+    assert_eq!(run("grep --not-a-real-option large.txt | head -20").status.code(), Some(2));
+    assert!(!run("cat missing-file | head -20").status.success());
+    assert_eq!(run("exit 141").status.code(), Some(141));
+}
 use crate::alphacode_tool_types::ToolOutput;
 use serde_json::json;
 

@@ -25,6 +25,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Stop marking simple read-only `grep`/`rg`/`find`/`cat`/`ls` pipelines ending
+  in bounded `head` commands as failures when the producer receives SIGPIPE.
+  Preserve other producer exit statuses, downstream errors, and standalone 141.
+- Show compact TUI truncation and long encoded-output previews while preserving
+  the captured tool output for inspection and copying.
 - Recover stalled desktop WebSocket connections after 15 seconds, preserve the
   selected session when reconnecting, and use secure WebSockets on HTTPS pages.
 - Atomically persist MCP schemas and secret-bearing connector configuration.
