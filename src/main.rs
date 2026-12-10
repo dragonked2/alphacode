@@ -70,7 +70,11 @@ fn run_main() -> Result<()> {
         return alphacode::setup_hints::run_macos_hotkey_listener_main_thread();
     }
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    #[expect(
+        deprecated,
+        reason = "Keep the portable ring backend until native path remapping is available for AWS-LC"
+    )]
+    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Optimize tokio runtime: pin thread count based on available CPUs,
     // enable both IO and time drivers, and configure the scheduler for
