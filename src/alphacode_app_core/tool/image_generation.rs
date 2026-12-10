@@ -295,7 +295,8 @@ async fn save_response(
     ))
     .with_title("Generated image")
     .with_metadata(metadata)
-    .with_image("image/png", encoded))
+    .with_image("image/png", encoded)
+    .with_saved_file(&path))
 }
 
 #[cfg(test)]

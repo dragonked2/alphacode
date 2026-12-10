@@ -3737,14 +3737,21 @@ async fn screenshot_via_bridge(
         .await
         .map_err(|error| enrich_browser_error("screenshot", error))?;
 
-    let (media_type, payload, size) =
+    let (media_type, payload, bytes) =
         if let Some((media_type, payload)) = screenshot_data_url(&result) {
-            let size = STANDARD
+            anyhow::ensure!(
+                payload.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES.div_ceil(3) * 4,
+                "Screenshot exceeds the 64 MiB limit"
+            );
+            let bytes = STANDARD
                 .decode(&payload)
-                .context("Invalid screenshot image data")?
-                .len();
-            (media_type, payload, size)
+                .context("Invalid screenshot image data")?;
+            (media_type, payload, bytes)
         } else if is_requested_screenshot(&result, &file) {
+            anyhow::ensure!(
+                tokio::fs::metadata(&file).await?.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64,
+                "Screenshot exceeds the 64 MiB limit"
+            );
             let bytes = tokio::fs::read(&file)
                 .await
                 .context("Could not read browser screenshot")?;
@@ -3755,13 +3762,18 @@ async fn screenshot_via_bridge(
             } else {
                 anyhow::bail!("Browser bridge saved an unrecognized screenshot format");
             };
-            (media_type.into(), STANDARD.encode(&bytes), bytes.len())
+            (media_type.into(), STANDARD.encode(&bytes), bytes)
         } else {
             anyhow::bail!(
                 "Browser bridge did not return a usable screenshot. Bridge response: {}",
                 summarize_bridge_result(&result)
             );
         };
+    let size = bytes.len();
+    let save_type = media_type.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        super::saved_artifacts::persist_screenshot(&bytes, &save_type)
+    }).await??;
 
     let mut metadata = merge_into_metadata_object(Some(result));
     for key in ["dataUrl", "data_url", "saved"] {
@@ -3776,7 +3788,8 @@ async fn screenshot_via_bridge(
     ))
     .with_title(title)
     .with_metadata(Value::Object(metadata))
-    .with_labeled_image(media_type, payload, "browser screenshot".to_string()))
+    .with_labeled_image(media_type, payload, "browser screenshot".to_string())
+    .with_saved_file(&saved))
 }
 
 fn is_requested_screenshot(result: &Value, requested: &Path) -> bool {

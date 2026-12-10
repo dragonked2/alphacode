@@ -124,6 +124,7 @@ fn is_resize_event(event: &io::Result<Event>) -> bool {
 struct EventCoalescer {
     pending_drag: Option<ReadEvent>,
     pending_resize: Option<ReadEvent>,
+    drag_after_resize: bool,
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -133,22 +134,18 @@ impl EventCoalescer {
         if is_mouse_drag(&event.event) {
             // Supersede any unsent drag: only the newest position can
             // change the selection.
+            self.drag_after_resize = self.pending_resize.is_some();
             self.pending_drag = Some(event);
             return Vec::new();
         }
         if is_resize_event(&event.event) {
             // Supersede any unsent resize: only the newest size is ever
             // painted.
+            self.drag_after_resize = false;
             self.pending_resize = Some(event);
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(3);
-        if let Some(drag) = self.pending_drag.take() {
-            out.push(drag);
-        }
-        if let Some(resize) = self.pending_resize.take() {
-            out.push(resize);
-        }
+        let mut out = self.flush();
         out.push(event);
         out
     }
@@ -156,12 +153,16 @@ impl EventCoalescer {
     /// Emit whatever is still held at the end of a batch, so a trailing
     /// drag/resize lands without waiting for the next batch.
     fn flush(&mut self) -> Vec<ReadEvent> {
-        let mut out = Vec::with_capacity(2);
-        if let Some(drag) = self.pending_drag.take() {
-            out.push(drag);
-        }
-        if let Some(resize) = self.pending_resize.take() {
-            out.push(resize);
+        let mut out = Vec::with_capacity(3);
+        let drag = self.pending_drag.take();
+        let resize = self.pending_resize.take();
+        let ordered = if self.drag_after_resize {
+            [resize, drag]
+        } else {
+            [drag, resize]
+        };
+        for event in ordered.into_iter().flatten() {
+            out.push(event);
         }
         out
     }
@@ -451,12 +452,12 @@ mod tests {
         let out = coalescer.push(scripted(key.clone()));
         assert_eq!(out.len(), 3, "one drag + one resize + the key");
         assert!(
-            matches!(out[0].event, Ok(Event::Mouse(m)) if m.column == 49),
-            "the newest drag comes first"
+            matches!(out[0].event, Ok(Event::Resize(149, 40))),
+            "the latest resize was read before the latest drag"
         );
         assert!(
-            matches!(out[1].event, Ok(Event::Resize(149, 40))),
-            "then the newest resize"
+            matches!(out[1].event, Ok(Event::Mouse(m)) if m.column == 49),
+            "then the latest drag, in reader order"
         );
         assert_eq!(out[2].event.as_ref().unwrap(), &key);
         assert!(coalescer.flush().is_empty());

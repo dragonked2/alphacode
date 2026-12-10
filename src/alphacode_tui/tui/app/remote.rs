@@ -797,6 +797,7 @@ pub(super) fn handle_disconnect(
     state: &mut RemoteRunState,
     reason: Option<RemoteDisconnectReason>,
 ) {
+    let disconnected_duration = app.display_turn_duration_secs();
     let detail = if state.server_reload_in_progress {
         "server reload in progress".to_string()
     } else if let Some(reason) = reason.as_ref() {
@@ -840,11 +841,19 @@ pub(super) fn handle_disconnect(
                 role: "assistant".to_string(),
                 content,
                 tool_calls: vec![],
-                duration_secs: None,
+                duration_secs: disconnected_duration,
                 title: None,
                 tool_data: None,
             });
         }
+    }
+    if let Some(seconds) = disconnected_duration {
+        app.push_display_message(DisplayMessage::system(format!(
+            "Worked for {} before connection closed",
+            crate::alphacode_message_types::Message::format_duration(
+                (seconds.max(0.0) * 1000.0).round() as u64
+            )
+        )));
     }
     app.clear_streaming_render_state();
     app.streaming_tool_calls.clear();
@@ -862,6 +871,7 @@ pub(super) fn handle_disconnect(
     app.is_processing = false;
     app.status = ProcessingStatus::Idle;
     app.stream_message_ended = false;
+    app.processing_started = None;
     app.clear_visible_turn_started();
     state.disconnect_start = Some(Instant::now());
     state.reconnect_attempts = state.reconnect_attempts.max(1);

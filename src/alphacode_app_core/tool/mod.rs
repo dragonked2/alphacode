@@ -3,6 +3,7 @@ mod amass;
 pub mod ambient;
 mod anew;
 mod apply_patch;
+mod saved_artifacts;
 mod assetfinder;
 mod authorization_review;
 mod bash;

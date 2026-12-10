@@ -4,6 +4,7 @@ pub mod args;
 pub mod auth_test;
 pub mod commands;
 mod console_client;
+mod work_time;
 pub mod debug;
 pub mod dispatch;
 pub mod doctor;
