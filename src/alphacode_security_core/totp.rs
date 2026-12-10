@@ -1,5 +1,5 @@
 //! RFC 6238 SHA-1 TOTP for caller-owned login fixtures only.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
