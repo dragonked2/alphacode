@@ -35,7 +35,7 @@ import { getToolById } from '../../data/toolsRegistry';
 import { ToolIcon } from './ToolIcon';
 import { useTranslation } from '../../i18n/useTranslation';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
-import { todoItems, todoProgress, editView, fileLabel, codeAction, toolSummary, type TodoItem } from '../../utils/toolView';
+import { todoItems, todoProgress, editView, fileLabel, codeAction, toolSummary, savedItemPaths, type TodoItem } from '../../utils/toolView';
 
 export interface ToolCardProps {
   toolCall: ToolCall;
@@ -55,10 +55,12 @@ export function ToolCard({
   const [isExpanded, setIsExpanded] = useState(defaultExpanded);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const bodyId = useId();
 
   const toolMeta = useMemo(() => getToolById(toolCall.name), [toolCall.name]);
   const summary = useMemo(() => toolSummary(toolCall.name, toolCall.args, toolCall.result), [toolCall.name, toolCall.args, toolCall.result]);
+  const savedPaths = useMemo(() => toolCall.status === 'done' ? savedItemPaths(toolCall.result) : [], [toolCall.status, toolCall.result]);
 
   const copyResult = useCallback(async () => {
     const textToCopy = toolCall.result || JSON.stringify(toolCall.args, null, 2);
@@ -132,6 +134,26 @@ export function ToolCard({
           {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
         </button>
       </div>
+
+      {savedPaths.length > 0 && (
+        <div className="ac-saved-items" aria-label={isAr ? 'العناصر المحفوظة' : 'Saved items'}>
+          {savedPaths.map(path => (
+            <div key={path} className="ac-saved-item">
+              <FilePlus2 size={14} aria-hidden="true" />
+              <code dir="ltr">{path}</code>
+              <button type="button" className="ac-mbtn ac-mbtn--icon"
+                aria-label={`${isAr ? 'نسخ المسار' : 'Copy saved path'}: ${path}`}
+                onClick={async () => {
+                  const success = await copyTextToClipboard(path);
+                  setCopiedPath(success ? path : null);
+                  setCopyFailed(!success);
+                }}>
+                {copiedPath === path ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Expanded Body with Specialized Renderer */}
       {copyFailed && (

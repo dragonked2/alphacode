@@ -20,5 +20,6 @@ pub mod selfdev;
 pub mod startup;
 pub mod terminal;
 pub mod tui_launch;
+mod work_time;
 
 pub(crate) mod server_spawn;

@@ -10,6 +10,17 @@ export interface TodoItem {
   group?: string;
 }
 
+/** Saved paths are derived from successful output, never from requested inputs. */
+export function savedItemPaths(result: string | undefined): string[] {
+  const paths = new Set<string>();
+  for (const line of (result ?? '').split(/\r?\n/)) {
+    const match = line.match(/^Saved (?:file|image|screenshot): (.+)$/);
+    const path = match?.[1]?.trim();
+    if (path && (/^\//.test(path) || /^[a-z]:[\\/]/i.test(path) || /^\\\\/.test(path))) paths.add(path);
+  }
+  return [...paths];
+}
+
 function normalizeStatus(raw: unknown): TodoStatus {
   const value = String(raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
   if (['completed', 'complete', 'done', 'finished'].includes(value)) return 'completed';

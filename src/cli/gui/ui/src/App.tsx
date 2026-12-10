@@ -533,6 +533,8 @@ export default function App() {
               existing.content === msg.content &&
               existing.isStreaming === msg.isStreaming &&
               existing.completed === msg.completed &&
+              existing.workDurationMs === msg.workDurationMs &&
+              existing.workOutcome === msg.workOutcome &&
               existing.delivery === msg.delivery &&
               (msg.thinking ?? existing.thinking) === existing.thinking &&
               msg.thinkingActive === existing.thinkingActive &&
@@ -544,6 +546,8 @@ export default function App() {
             newMessages = [...chat.messages];
             newMessages[existingIdx] = {
               ...msg,
+              workDurationMs: msg.workDurationMs ?? existing.workDurationMs,
+              workOutcome: msg.workOutcome ?? existing.workOutcome,
               thinking: msg.thinking || existing.thinking,
             };
           } else {

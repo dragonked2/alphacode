@@ -345,7 +345,8 @@ impl Tool for WriteTool {
                 line_count,
                 params.file_path
             ))
-            .with_title(params.file_path.clone()))
+            .with_title(path.to_string_lossy())
+            .with_saved_file(&path))
         } else if existed {
             Ok(ToolOutput::new(format!(
                 "Updated {} ({} lines){}\n{}",
@@ -354,13 +355,15 @@ impl Tool for WriteTool {
                 if diff.is_empty() { "" } else { ":" },
                 diff
             ))
-            .with_title(params.file_path.clone()))
+            .with_title(path.to_string_lossy())
+            .with_saved_file(&path))
         } else {
             Ok(ToolOutput::new(format!(
                 "Created {} ({} lines):\n{}",
                 params.file_path, line_count, diff
             ))
-            .with_title(params.file_path.clone()))
+            .with_title(path.to_string_lossy())
+            .with_saved_file(&path))
         }
     }
 }
