@@ -130,9 +130,7 @@ impl ModelCatalogService {
         if let Ok(mut observed_at_map) = self.observed_at.write() {
             observed_at_map.insert(scope.to_string(), observed_at);
         }
-        if changed
-            && let Ok(mut revision) = self.revision.write()
-        {
+        if changed && let Ok(mut revision) = self.revision.write() {
             *revision = revision.wrapping_add(1);
         }
         true
