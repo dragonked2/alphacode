@@ -87,6 +87,7 @@ jobs:
         run: npm ci
 
       - name: Test GUI bridge
+        timeout-minutes: 5
         working-directory: src/cli/gui/ui
         run: npm test
 
