@@ -65,6 +65,7 @@ fn capture_to_temp(extra_args: &[&str]) -> Result<Vec<u8>> {
 
 pub fn screenshot() -> Result<ToolOutput> {
     let bytes = capture_to_temp(&[])?;
+    let saved = super::super::saved_artifacts::persist_screenshot(&bytes, "image/png")?;
     let bounds = CGDisplay::main().bounds();
     let point_w = bounds.size.width;
     let point_h = bounds.size.height;
@@ -85,12 +86,14 @@ pub fn screenshot() -> Result<ToolOutput> {
         .with_metadata(json!({
             "width_points": point_w, "height_points": point_h,
             "width_pixels": pixel_w, "height_pixels": pixel_h, "scale": scale,
-        })))
+        }))
+        .with_saved_file(&saved))
 }
 
 /// Screenshot a single window by its CoreGraphics window id, even if occluded.
 pub fn window_screenshot(window_id: i64) -> Result<ToolOutput> {
     let bytes = capture_to_temp(&["-o", "-l", &window_id.to_string()])?;
+    let saved = super::super::saved_artifacts::persist_screenshot(&bytes, "image/png")?;
     let (pixel_w, pixel_h) = png_dimensions(&bytes).unwrap_or((0, 0));
     Ok(ToolOutput::new(format!(
         "Captured window {window_id}: {pixel_w}x{pixel_h} pixels."
@@ -99,7 +102,8 @@ pub fn window_screenshot(window_id: i64) -> Result<ToolOutput> {
     .with_labeled_image("image/png", STANDARD.encode(&bytes), "window")
     .with_metadata(
         json!({ "window_id": window_id, "width_pixels": pixel_w, "height_pixels": pixel_h }),
-    ))
+    )
+    .with_saved_file(&saved))
 }
 
 /// OCR a region (or the whole screen) using the macOS Vision framework via a

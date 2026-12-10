@@ -22,6 +22,8 @@ export interface ChatMessage {
   images?: string[];
   isStreaming?: boolean;
   completed?: boolean;
+  workDurationMs?: number;
+  workOutcome?: TurnOutcome;
   /** Delivery state for a message sent as a mid-turn steer: 'queued'
    *  while it waits in the server's soft-interrupt queue, 'discarded'
    *  when it left that queue without ever reaching the model. Absent for
@@ -663,6 +665,7 @@ class BridgeService {
   private steerClaims: Array<{ sessionKey: string; content: string; images?: string[]; timestamp: number }> = [];
   private turnTimingHandlers = new Set<(timing: TurnTiming) => void>();
   private turnTiming: TurnTiming = EMPTY_TURN_TIMING;
+  private settledTurnTimings = new Map<string, TurnTiming>();
   private modelInfoHandlers = new Set<ModelInfoHandler>();
   private workingDirHandlers = new Set<WorkingDirHandler>();
   private capabilitiesHandlers = new Set<CapabilitiesHandler>();
@@ -1032,6 +1035,10 @@ class BridgeService {
   }
 
   private failStreamingTurn(message: string) {
+    if (this.turnTiming.startedAt !== null) {
+      this.publishTurnTiming({ owned_busy: false,
+        turn_duration_ms: Math.max(0, Date.now() - this.turnTiming.startedAt), turn_outcome: 'failed' });
+    }
     this.isBusy = false;
     this.lastAssistantStreaming = false;
     if (!this.activeAssistantMsgId) return;
@@ -1043,6 +1050,8 @@ class BridgeService {
         content: `⚠️ ${message}`,
         timestamp: Date.now(),
         isStreaming: false,
+        workDurationMs: this.turnTiming.durationMs ?? undefined,
+        workOutcome: this.turnTiming.outcome ?? undefined,
       }),
     );
   }
@@ -1187,19 +1196,18 @@ class BridgeService {
     this.notify(this.inputRequestHandlers, handler => handler(input));
   }
 
-  private resetTurnTiming() {
-    if (
-      this.turnTiming.startedAt === null &&
-      this.turnTiming.durationMs === null &&
-      this.turnTiming.outcome === null
-    ) return;
-    this.turnTiming = EMPTY_TURN_TIMING;
+  private resetTurnTiming(sessionId = this.activeSessionId) {
+    const next = this.settledTurnTimings.get(sessionId) ?? EMPTY_TURN_TIMING;
+    if (this.turnTiming === next) return;
+    this.turnTiming = next;
     this.notify(this.turnTimingHandlers, handler => handler(this.turnTiming));
   }
 
   private publishTurnTiming(data: Record<string, unknown>) {
-    const startedAt = typeof data.turn_started_epoch_ms === 'number' ? data.turn_started_epoch_ms : null;
-    const durationMs = typeof data.turn_duration_ms === 'number' ? data.turn_duration_ms : null;
+    const startedAt = typeof data.turn_started_epoch_ms === 'number' && Number.isFinite(data.turn_started_epoch_ms)
+      && data.turn_started_epoch_ms > 0 ? data.turn_started_epoch_ms : null;
+    const durationMs = typeof data.turn_duration_ms === 'number' && Number.isFinite(data.turn_duration_ms)
+      && data.turn_duration_ms >= 0 ? data.turn_duration_ms : null;
     const outcome =
       data.turn_outcome === 'finished' || data.turn_outcome === 'cancelled' || data.turn_outcome === 'failed'
         ? (data.turn_outcome as TurnOutcome)
@@ -1208,12 +1216,17 @@ class BridgeService {
     // belongs to an earlier turn. Once idle, only a complete settled pair
     // replaces the timing; partial status polls must not erase it.
     const next: TurnTiming = data.owned_busy
-      ? { startedAt, durationMs: null, outcome: null }
+      ? { startedAt: startedAt ?? this.turnTiming.startedAt ?? Date.now(), durationMs: null, outcome: null }
       : durationMs !== null && outcome !== null
         ? { startedAt: null, durationMs, outcome }
-        : this.turnTiming.startedAt !== null && durationMs === null
-          ? this.turnTiming
-          : { startedAt: null, durationMs, outcome };
+        : this.turnTiming;
+    if (next.durationMs !== null && next.outcome !== null && this.activeSessionId !== '__companion__') {
+      this.settledTurnTimings.set(this.activeSessionId, next);
+      if (this.settledTurnTimings.size > 128) {
+        const oldest = this.settledTurnTimings.keys().next().value;
+        if (oldest !== undefined) this.settledTurnTimings.delete(oldest);
+      }
+    }
     if (JSON.stringify(next) === JSON.stringify(this.turnTiming)) return;
     this.turnTiming = next;
     this.notify(this.turnTimingHandlers, handler => handler(next));
@@ -1582,6 +1595,11 @@ class BridgeService {
       sessionsList.find(s => String(s.id || '') === this.activeSessionId) ??
       (this.activeSessionId === '__companion__' ? sessionsList[0] : undefined);
     const effectiveBusy = isOwnedActive ? ownedBusy : activeBackendSession?.state === 'working';
+    if (isOwnedActive && !effectiveBusy && this.turnTiming.startedAt !== null && !data.input_request) {
+      this.publishTurnTiming({ owned_busy: false,
+        turn_duration_ms: Math.max(0, Date.now() - this.turnTiming.startedAt),
+        turn_outcome: data.owned_error ? 'failed' : 'finished' });
+    }
     this.isBusy = effectiveBusy;
     const reply = isOwnedActive
       ? typeof data.reply === 'string'
@@ -1705,6 +1723,8 @@ class BridgeService {
       imageKey: imageListKey(images),
       effectiveBusy,
       completed,
+      workDurationMs: !effectiveBusy ? this.turnTiming.durationMs : null,
+      workOutcome: !effectiveBusy ? this.turnTiming.outcome : null,
     });
 
     if (
@@ -1743,6 +1763,8 @@ class BridgeService {
       images: images.length > 0 ? images : undefined,
       isStreaming: effectiveBusy,
       completed,
+      workDurationMs: !effectiveBusy ? this.turnTiming.durationMs ?? undefined : undefined,
+      workOutcome: !effectiveBusy ? this.turnTiming.outcome ?? undefined : undefined,
     };
 
     this.notify(this.messageHandlers, h => h(assistantMsg));
@@ -1782,6 +1804,7 @@ class BridgeService {
     this.lastAssistantStreaming = true;
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = true;
+    this.publishTurnTiming({ owned_busy: true, turn_started_epoch_ms: Date.now() });
 
     // Emit immediate streaming placeholder so typing/thinking animation starts on keypress
     this.notify(this.messageHandlers, h =>
@@ -2067,7 +2090,7 @@ class BridgeService {
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = false;
     if (this.activeSessionId !== sessionId) {
-      this.resetTurnTiming();
+      this.resetTurnTiming(sessionId);
       this.resetWorkflow();
     }
     this.activeSessionId = sessionId;

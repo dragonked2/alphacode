@@ -7,8 +7,14 @@ fn filesystem_references_are_relative_bounded_and_support_subdirectories() {
     std::fs::write(dir.path().join("references/guide.md"), "reference content").unwrap();
     let mut skill = test_skill("references", "Test", "");
     skill.path = dir.path().join("SKILL.md");
-    assert_eq!(skill.load_file("references/guide.md").unwrap(), "reference content");
-    assert_eq!(skill.load_file("references\\guide.md").unwrap(), "reference content");
+    assert_eq!(
+        skill.load_file("references/guide.md").unwrap(),
+        "reference content"
+    );
+    assert_eq!(
+        skill.load_file("references\\guide.md").unwrap(),
+        "reference content"
+    );
     assert!(skill.load_file("../outside.md").is_err());
     assert!(skill.load_file("references").is_err());
     std::fs::write(dir.path().join("large.md"), vec![b'x'; 2 * 1024 * 1024 + 1]).unwrap();
@@ -21,7 +27,11 @@ fn filesystem_references_cannot_follow_symlinks_outside_the_skill() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("outside.md"), "outside").unwrap();
-    std::os::unix::fs::symlink(outside.path().join("outside.md"), dir.path().join("link.md")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("outside.md"),
+        dir.path().join("link.md"),
+    )
+    .unwrap();
     let mut skill = test_skill("references", "Test", "");
     skill.path = dir.path().join("SKILL.md");
     assert!(skill.load_file("link.md").is_err());

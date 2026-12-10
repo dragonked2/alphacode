@@ -26,12 +26,7 @@ mod tests {
         assert_eq!(resolve("claude-sonnet-4-5"), 200_000);
     }
 
-    // -- SSE state machine (parent module) --------------------------------
-    //
-    // `parse_sse_event` / `process_sse_event` and the `sse_types` payloads
-    // live in the parent `mod.rs`, which another work stream owns; Rust
-    // visibility lets this child module's tests reach the parent's private
-    // items, so the coverage lives here without touching that file.
+    // Exercise the parent module's SSE framing and state machine.
 
     fn sse(event_type: &str, data: &str) -> super::super::SseEvent {
         super::super::SseEvent {
@@ -41,18 +36,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_sse_event_splits_on_the_blank_line_and_keeps_the_rest() {
-        let mut buffer = "event: ping\ndata: {}\n\nevent: message_stop\ndata: {}\n\n".to_string();
-        let first = super::super::parse_sse_event(&mut buffer).expect("first event");
+    fn sse_buffer_splits_on_the_blank_line_and_keeps_the_rest() {
+        let mut buffer = super::super::SseBuffer::default();
+        buffer.push("event: ping\ndata: {}").unwrap();
+        assert!(buffer.next_event().is_none());
+        // Complete the first frame and append another complete event.
+        buffer
+            .push("\n\nevent: message_stop\ndata: {}\n\n")
+            .unwrap();
+        let first = buffer.next_event().expect("first event");
         assert_eq!(first.event_type, "ping");
         assert_eq!(first.data, "{}");
-        let second = super::super::parse_sse_event(&mut buffer).expect("second event");
+        let second = buffer.next_event().expect("second event");
         assert_eq!(second.event_type, "message_stop");
-        assert!(buffer.is_empty());
-        // A partial event (no terminating blank line) is left buffered.
-        let mut partial = "event: ping\ndata: {}".to_string();
-        assert!(super::super::parse_sse_event(&mut partial).is_none());
-        assert_eq!(partial, "event: ping\ndata: {}");
+        assert!(buffer.next_event().is_none());
+        assert_eq!(buffer.consumed, buffer.text.len());
+        // A partial event is retained until its terminating blank line arrives.
+        buffer.push("event: ping\ndata: {}").unwrap();
+        assert!(buffer.next_event().is_none());
+        buffer.push("\n\n").unwrap();
+        assert_eq!(
+            buffer.next_event().expect("completed event").event_type,
+            "ping"
+        );
+        assert!(buffer.next_event().is_none());
     }
 
     #[test]

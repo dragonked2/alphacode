@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useId } from 'react';
+import { useState, useEffect, useRef, useMemo, useId, useCallback, useDeferredValue } from 'react';
 import { useDialogA11y } from '../../utils/useDialogA11y';
 import { Search, File, FileCode, FileJson, FileText, FileType, X, CornerDownLeft } from 'lucide-react';
 import { cn } from '../../utils/helpers';
@@ -54,16 +54,21 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
     return () => { current = false; };
   }, [isOpen, workingDir, attempt]);
 
-  const filtered = useMemo(() => {
-    if (!query.trim()) return files.slice(0, 50);
-    const q = query.toLowerCase().trim().replace(/\\/g, '/');
+  const searchIndex = useMemo(() => files.map(file => ({
+    file, searchable: file.toLowerCase().replace(/\\/g, '/'),
+  })), [files]);
+  const deferredQuery = useDeferredValue(query);
+  const findMatches = useCallback((value: string) => {
+    if (!value.trim()) return files.slice(0, 50);
+    const q = value.toLowerCase().trim().replace(/\\/g, '/');
     const matches: string[] = [];
-    for (const file of files) {
-      if (file.toLowerCase().replace(/\\/g, '/').includes(q)) matches.push(file);
+    for (const entry of searchIndex) {
+      if (entry.searchable.includes(q)) matches.push(entry.file);
       if (matches.length === 50) break;
     }
     return matches;
-  }, [files, query]);
+  }, [files, searchIndex]);
+  const filtered = useMemo(() => findMatches(deferredQuery), [findMatches, deferredQuery]);
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -84,9 +89,12 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
       setSelectedIndex(prev => (filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (filtered[selectedIndex]) {
+      // Enter applies the current input even if the deferred result frame has
+      // not committed yet; never open a match for the preceding query.
+      const file = query === deferredQuery ? filtered[selectedIndex] : findMatches(query)[0];
+      if (file) {
         onClose();
-        onOpenFile(filtered[selectedIndex]);
+        onOpenFile(file);
       }
     }
   };
@@ -137,7 +145,7 @@ export function QuickOpenModal({ isOpen, workingDir, onClose, onOpenFile }: Quic
         </div>
 
         {/* Results List */}
-        <div ref={listRef} id={resultsId} role="listbox" aria-label={isAr ? 'الملفات' : 'Files'} className="min-h-0 max-h-[380px] overflow-y-auto p-1.5">
+        <div ref={listRef} id={resultsId} role="listbox" aria-busy={query !== deferredQuery || loadState === 'loading'} aria-label={isAr ? 'الملفات' : 'Files'} className="min-h-0 max-h-[380px] overflow-y-auto p-1.5">
           {filtered.length === 0 ? (
             <div className="p-8 text-center text-sm text-[var(--ac-text-dim)]">
               {!workingDir ? (isAr ? 'افتح مساحة عمل أولًا.' : 'Open a workspace to search its files.')

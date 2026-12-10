@@ -43,10 +43,7 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// incremental handling and must not use this helper.
 /// Reads allow up to 60 seconds without a body chunk and five minutes total.
 /// These deadlines apply only to this non-streaming helper, never SSE.
-pub async fn read_body_capped(
-    response: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
+pub async fn read_body_capped(response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     read_body_capped_with_timeouts(
         response,
         max_bytes,
@@ -76,14 +73,15 @@ async fn read_body_capped_with_timeouts(
     let deadline = tokio::time::Instant::now() + total_timeout;
     loop {
         let idle_deadline = tokio::time::Instant::now() + idle_timeout;
-        let chunk = match tokio::time::timeout_at(deadline.min(idle_deadline), response.chunk()).await {
-            Ok(chunk) => chunk?,
-            Err(_) => anyhow::bail!(
-                "response body read timed out ({}s idle / {}s total limit)",
-                idle_timeout.as_secs(),
-                total_timeout.as_secs()
-            ),
-        };
+        let chunk =
+            match tokio::time::timeout_at(deadline.min(idle_deadline), response.chunk()).await {
+                Ok(chunk) => chunk?,
+                Err(_) => anyhow::bail!(
+                    "response body read timed out ({}s idle / {}s total limit)",
+                    idle_timeout.as_secs(),
+                    total_timeout.as_secs()
+                ),
+            };
         let Some(chunk) = chunk else {
             break;
         };
@@ -246,7 +244,10 @@ mod body_read_tests {
     #[tokio::test]
     async fn capped_body_preserves_bytes_and_rejects_oversize() {
         let response = || reqwest::Response::from(http::Response::new("hello"));
-        assert_eq!(read_body_capped(response(), 5).await.unwrap().as_slice(), b"hello");
+        assert_eq!(
+            read_body_capped(response(), 5).await.unwrap().as_slice(),
+            b"hello"
+        );
         assert!(read_body_capped(response(), 4).await.is_err());
     }
 
@@ -257,9 +258,8 @@ mod body_read_tests {
             (Duration::from_secs(1), Duration::from_millis(1)),
         ] {
             let stream = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
-            let response = reqwest::Response::from(http::Response::new(
-                reqwest::Body::wrap_stream(stream),
-            ));
+            let response =
+                reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(stream)));
             let error = read_body_capped_with_timeouts(response, 1024, idle, total)
                 .await
                 .unwrap_err();

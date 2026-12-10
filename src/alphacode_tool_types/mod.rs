@@ -68,6 +68,28 @@ impl ToolOutput {
         self
     }
 
+    /// Report a confirmed on-disk result before verbose tool output can be
+    /// truncated. Call only after the write has succeeded.
+    pub fn with_saved_file(mut self, path: &std::path::Path) -> Self {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let location = absolute.to_string_lossy().into_owned();
+        self.output = format!("Saved file: {location}\n{}", self.output);
+        let metadata = self.metadata.get_or_insert_with(|| serde_json::json!({}));
+        if let Some(object) = metadata.as_object_mut() {
+            let paths = object
+                .entry("saved_paths")
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(paths) = paths.as_array_mut()
+                && !paths
+                    .iter()
+                    .any(|path| path.as_str() == Some(location.as_str()))
+            {
+                paths.push(serde_json::Value::String(location));
+            }
+        }
+        self
+    }
+
     pub fn with_image(mut self, media_type: impl Into<String>, data: impl Into<String>) -> Self {
         self.images.push(ToolImage {
             media_type: media_type.into(),

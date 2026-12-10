@@ -980,7 +980,67 @@ fn build_shell_command(cmd_str: &str) -> TokioCommand {
 fn with_pipefail(cmd_str: &str) -> String {
     // `2>/dev/null` keeps shells that predate pipefail silent; if the option is
     // unavailable the command still runs exactly as before.
-    format!("set -o pipefail 2>/dev/null; {cmd_str}")
+    let command = bounded_read_pipeline(cmd_str).unwrap_or_else(|| cmd_str.to_string());
+    format!("set -o pipefail 2>/dev/null; {command}")
+}
+
+/// A successful bounded reader deliberately closes its pipe early. Accept
+/// SIGPIPE only for that producer; preserve all other statuses and head errors.
+/// Compound commands, substitutions and arbitrary pipeline stages stay intact.
+fn bounded_read_pipeline(command: &str) -> Option<String> {
+    if command.contains(['\n', '`']) || command.contains("$(") || command.contains("<<") {
+        return None;
+    }
+    let tokens = crate::alphacode_command_risk::tokenize(command);
+    if tokens
+        .iter()
+        .filter(|token| token.is_operator && token.text == "|")
+        .count()
+        != 1
+        || tokens
+            .iter()
+            .any(|token| token.is_operator && token.text != "|")
+    {
+        return None;
+    }
+    let segments = crate::alphacode_command_risk::split_segments(command);
+    let [producer, reader] = segments.as_slice() else {
+        return None;
+    };
+    if !matches!(
+        producer.first()?.basename().as_str(),
+        "grep" | "rg" | "find" | "cat" | "ls"
+    ) || reader.first()?.basename() != "head"
+    {
+        return None;
+    }
+    let arguments: Vec<&str> = reader
+        .iter()
+        .skip(1)
+        .map(|token| token.text.as_str())
+        .collect();
+    let count = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let bounded = match arguments.as_slice() {
+        [] => true,
+        [flag, number] if matches!(*flag, "-n" | "-c") => count(number),
+        [argument] => argument
+            .strip_prefix("--lines=")
+            .or_else(|| argument.strip_prefix("--bytes="))
+            .or_else(|| argument.strip_prefix("-n"))
+            .or_else(|| argument.strip_prefix("-c"))
+            .or_else(|| argument.strip_prefix('-'))
+            .is_some_and(count),
+        _ => false,
+    };
+    if !bounded {
+        return None;
+    }
+    let (producer, reader) = command.rsplit_once('|')?;
+    Some(format!(
+        "( {}; __alphacode_pipe_status=$?; if [ \"$__alphacode_pipe_status\" -eq 141 ]; then exit 0; fi; exit \"$__alphacode_pipe_status\" ) | {}",
+        producer.trim(),
+        reader.trim()
+    ))
 }
 
 /// Whether an empty "ok" may be masking a failed upstream pipeline stage.
