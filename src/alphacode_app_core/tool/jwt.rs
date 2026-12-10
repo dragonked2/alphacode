@@ -517,6 +517,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hmac_signatures_match_rfc4231_vectors() {
+        let key = "\x0b".repeat(20);
+        assert_eq!(
+            sign_hs256("Hi There", &key).unwrap(),
+            "sDRMYdjbOFNcqK_OrwvxK4gdwgDJgz2nJuk3bC4yz_c"
+        );
+        assert_eq!(
+            sign_hs384("Hi There", &key).unwrap(),
+            "r9A5RNhIlWJrCCX0q0aQfxX52tvkEB7GgqoDTHzrxZz66p6pB27ef0rxUuiy-py2"
+        );
+        assert_eq!(
+            sign_hs512("Hi There", &key).unwrap(),
+            "h6p83qXvYZ1P8LQkGh1ssCN59OLOTsJ4etCzBUXhfN7aqDO31rinAgOLJ06uo_Tkvp2RTuth8XAuaWwgOhJoVA"
+        );
+    }
+
+    #[test]
     fn test_decode_jwt() {
         let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
         let parts: Vec<&str> = token.split('.').collect();
