@@ -1180,12 +1180,12 @@ mod hash_tests {
     fn streaming_file_hash_matches_known_digests_across_buffer_boundaries() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.json");
-        std::fs::write(&path, Vec::new()).unwrap();
+        std::fs::write(&path, b"").unwrap();
         assert_eq!(
             super::sha256_file(&path).unwrap(),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-        std::fs::write(&path, b"abc".to_vec()).unwrap();
+        std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
             super::sha256_file(&path).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
