@@ -3749,7 +3749,8 @@ async fn screenshot_via_bridge(
             (media_type, payload, bytes)
         } else if is_requested_screenshot(&result, &file) {
             anyhow::ensure!(
-                tokio::fs::metadata(&file).await?.len() <= super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64,
+                tokio::fs::metadata(&file).await?.len()
+                    <= super::saved_artifacts::MAX_SCREENSHOT_BYTES as u64,
                 "Screenshot exceeds the 64 MiB limit"
             );
             let bytes = tokio::fs::read(&file)
@@ -3773,7 +3774,8 @@ async fn screenshot_via_bridge(
     let save_type = media_type.clone();
     let saved = tokio::task::spawn_blocking(move || {
         super::saved_artifacts::persist_screenshot(&bytes, &save_type)
-    }).await??;
+    })
+    .await??;
 
     let mut metadata = merge_into_metadata_object(Some(result));
     for key in ["dataUrl", "data_url", "saved"] {

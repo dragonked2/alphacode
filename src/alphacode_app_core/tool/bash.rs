@@ -992,8 +992,14 @@ fn bounded_read_pipeline(command: &str) -> Option<String> {
         return None;
     }
     let tokens = crate::alphacode_command_risk::tokenize(command);
-    if tokens.iter().filter(|token| token.is_operator && token.text == "|").count() != 1
-        || tokens.iter().any(|token| token.is_operator && token.text != "|")
+    if tokens
+        .iter()
+        .filter(|token| token.is_operator && token.text == "|")
+        .count()
+        != 1
+        || tokens
+            .iter()
+            .any(|token| token.is_operator && token.text != "|")
     {
         return None;
     }
@@ -1001,17 +1007,24 @@ fn bounded_read_pipeline(command: &str) -> Option<String> {
     let [producer, reader] = segments.as_slice() else {
         return None;
     };
-    if !matches!(producer.first()?.basename().as_str(), "grep" | "rg" | "find" | "cat" | "ls")
-        || reader.first()?.basename() != "head"
+    if !matches!(
+        producer.first()?.basename().as_str(),
+        "grep" | "rg" | "find" | "cat" | "ls"
+    ) || reader.first()?.basename() != "head"
     {
         return None;
     }
-    let arguments: Vec<&str> = reader.iter().skip(1).map(|token| token.text.as_str()).collect();
+    let arguments: Vec<&str> = reader
+        .iter()
+        .skip(1)
+        .map(|token| token.text.as_str())
+        .collect();
     let count = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     let bounded = match arguments.as_slice() {
         [] => true,
         [flag, number] if matches!(*flag, "-n" | "-c") => count(number),
-        [argument] => argument.strip_prefix("--lines=")
+        [argument] => argument
+            .strip_prefix("--lines=")
             .or_else(|| argument.strip_prefix("--bytes="))
             .or_else(|| argument.strip_prefix("-n"))
             .or_else(|| argument.strip_prefix("-c"))
@@ -1025,7 +1038,8 @@ fn bounded_read_pipeline(command: &str) -> Option<String> {
     let (producer, reader) = command.rsplit_once('|')?;
     Some(format!(
         "( {}; __alphacode_pipe_status=$?; if [ \"$__alphacode_pipe_status\" -eq 141 ]; then exit 0; fi; exit \"$__alphacode_pipe_status\" ) | {}",
-        producer.trim(), reader.trim()
+        producer.trim(),
+        reader.trim()
     ))
 }
 

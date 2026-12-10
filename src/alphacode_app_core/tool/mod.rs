@@ -3,7 +3,6 @@ mod amass;
 pub mod ambient;
 mod anew;
 mod apply_patch;
-mod saved_artifacts;
 mod assetfinder;
 mod authorization_review;
 mod bash;
@@ -11,6 +10,7 @@ mod batch;
 mod bg;
 pub mod bounty_bridge;
 mod browser;
+mod saved_artifacts;
 pub(crate) use browser::normalize_action as normalize_browser_action;
 
 /// Read the browser's cookies for `url` (HttpOnly included).

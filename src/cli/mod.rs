@@ -4,7 +4,6 @@ pub mod args;
 pub mod auth_test;
 pub mod commands;
 mod console_client;
-mod work_time;
 pub mod debug;
 pub mod dispatch;
 pub mod doctor;
@@ -21,5 +20,6 @@ pub mod selfdev;
 pub mod startup;
 pub mod terminal;
 pub mod tui_launch;
+mod work_time;
 
 pub(crate) mod server_spawn;

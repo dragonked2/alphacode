@@ -76,10 +76,13 @@ impl ToolOutput {
         self.output = format!("Saved file: {location}\n{}", self.output);
         let metadata = self.metadata.get_or_insert_with(|| serde_json::json!({}));
         if let Some(object) = metadata.as_object_mut() {
-            let paths = object.entry("saved_paths")
+            let paths = object
+                .entry("saved_paths")
                 .or_insert_with(|| serde_json::json!([]));
             if let Some(paths) = paths.as_array_mut()
-                && !paths.iter().any(|path| path.as_str() == Some(location.as_str()))
+                && !paths
+                    .iter()
+                    .any(|path| path.as_str() == Some(location.as_str()))
             {
                 paths.push(serde_json::Value::String(location));
             }

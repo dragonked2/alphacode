@@ -42,12 +42,17 @@ pub(in crate::alphacode_tui::tui::ui) fn edit_tool_inline_diff_is_expandable(
 pub(crate) fn clip_preview_line(line: &str, budget: usize) -> String {
     if line.trim_start().starts_with("[Output truncated:") {
         return crate::alphacode_tui_tool_display::truncate_tail_display(
-            "Output shortened · beginning and end retained", budget,
+            "Output shortened · beginning and end retained",
+            budget,
         );
     }
     if line.len() > 4096 && line.match_indices("\\n").take(5).count() == 5 {
         return crate::alphacode_tui_tool_display::truncate_tail_display(
-            &format!("Encoded output · {} bytes (copy tool output to inspect)", line.len()), budget,
+            &format!(
+                "Encoded output · {} bytes (copy tool output to inspect)",
+                line.len()
+            ),
+            budget,
         );
     }
     crate::alphacode_tui_tool_display::truncate_tail_display(line, budget)

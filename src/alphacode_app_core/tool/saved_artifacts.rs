@@ -7,7 +7,10 @@ pub(super) const MAX_SCREENSHOT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn persist_screenshot(bytes: &[u8], media_type: &str) -> Result<PathBuf> {
     anyhow::ensure!(!bytes.is_empty(), "Screenshot image was empty");
-    anyhow::ensure!(bytes.len() <= MAX_SCREENSHOT_BYTES, "Screenshot exceeds the 64 MiB limit");
+    anyhow::ensure!(
+        bytes.len() <= MAX_SCREENSHOT_BYTES,
+        "Screenshot exceeds the 64 MiB limit"
+    );
     let extension = match media_type {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
@@ -19,8 +22,12 @@ pub(super) fn persist_screenshot(bytes: &[u8], media_type: &str) -> Result<PathB
     let path = directory.join(format!("screenshot-{}.{}", uuid::Uuid::new_v4(), extension));
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
     crate::alphacode_core::fs::set_permissions_owner_only(temporary.path())?;
-    temporary.write_all(bytes).context("Could not write screenshot")?;
+    temporary
+        .write_all(bytes)
+        .context("Could not write screenshot")?;
     temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(&path).context("Could not save screenshot")?;
+    temporary
+        .persist_noclobber(&path)
+        .context("Could not save screenshot")?;
     Ok(path)
 }

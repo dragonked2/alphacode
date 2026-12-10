@@ -9,7 +9,11 @@ pub(super) struct WorkTime {
 
 impl WorkTime {
     pub(super) fn new(enabled: bool) -> Self {
-        Self { started: Instant::now(), outcome: "stopped", enabled }
+        Self {
+            started: Instant::now(),
+            outcome: "stopped",
+            enabled,
+        }
     }
 
     pub(super) fn set_outcome(&mut self, outcome: &'static str) {
@@ -19,8 +23,14 @@ impl WorkTime {
 
 impl Drop for WorkTime {
     fn drop(&mut self) {
-        if !self.enabled { return; }
-        let outcome = if std::thread::panicking() { "crashed" } else { self.outcome };
+        if !self.enabled {
+            return;
+        }
+        let outcome = if std::thread::panicking() {
+            "crashed"
+        } else {
+            self.outcome
+        };
         let milliseconds = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         let duration = crate::alphacode_message_types::Message::format_duration(milliseconds);
         // A closed stderr must never cause a second panic during unwinding.

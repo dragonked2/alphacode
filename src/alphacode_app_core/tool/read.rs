@@ -250,8 +250,7 @@ impl Tool for ReadTool {
                     Ok(out) => out.output,
                     Err(error) => format!("Error reading {path}: {error:#}"),
                 };
-                sections.push(format!("===== {path} =====
-{section}"));
+                sections.push(format!("===== {path} =====\n{section}"));
             }
             return Ok(ToolOutput::new(sections.join("\n\n"))
                 .with_title(format!("{} files", paths.len()))

@@ -481,7 +481,10 @@ impl Tool for ApplyPatchTool {
             let mut output = ToolOutput::new(summary).with_metadata(metadata);
             for path in touched_paths.iter().rev() {
                 let resolved = ctx.resolve_path(Path::new(path));
-                if tokio::fs::metadata(&resolved).await.is_ok_and(|entry| entry.is_file()) {
+                if tokio::fs::metadata(&resolved)
+                    .await
+                    .is_ok_and(|entry| entry.is_file())
+                {
                     output = output.with_saved_file(&resolved);
                 }
             }
