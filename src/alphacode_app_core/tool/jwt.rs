@@ -462,15 +462,15 @@ fn decode_base64_url(input: &str) -> Result<String> {
     while !padded.len().is_multiple_of(4) {
         padded.push('=');
     }
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let decoded = base64::engine::general_purpose::URL_SAFE
         .decode(&padded)
         .or_else(|_| base64::engine::general_purpose::STANDARD.decode(&padded))?;
     Ok(String::from_utf8_lossy(&decoded).to_string())
 }
 
-fn encode_base64_url(input: &str) -> String {
+fn encode_base64_url(input: impl AsRef<[u8]>) -> String {
     use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input.as_bytes())
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input.as_ref())
 }
 
 fn sign_hs256(data: &str, secret: &str) -> Result<String> {
@@ -481,9 +481,7 @@ fn sign_hs256(data: &str, secret: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("HMAC error: {}", e))?;
     mac.update(data.as_bytes());
     let result = mac.finalize();
-    Ok(encode_base64_url(&String::from_utf8_lossy(
-        &result.into_bytes(),
-    )))
+    Ok(encode_base64_url(result.into_bytes()))
 }
 
 fn sign_hs384(data: &str, secret: &str) -> Result<String> {
@@ -494,9 +492,7 @@ fn sign_hs384(data: &str, secret: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("HMAC error: {}", e))?;
     mac.update(data.as_bytes());
     let result = mac.finalize();
-    Ok(encode_base64_url(&String::from_utf8_lossy(
-        &result.into_bytes(),
-    )))
+    Ok(encode_base64_url(result.into_bytes()))
 }
 
 fn sign_hs512(data: &str, secret: &str) -> Result<String> {
@@ -507,9 +503,7 @@ fn sign_hs512(data: &str, secret: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("HMAC error: {}", e))?;
     mac.update(data.as_bytes());
     let result = mac.finalize();
-    Ok(encode_base64_url(&String::from_utf8_lossy(
-        &result.into_bytes(),
-    )))
+    Ok(encode_base64_url(result.into_bytes()))
 }
 
 #[cfg(test)]
@@ -531,6 +525,14 @@ mod tests {
             sign_hs512("Hi There", &key).unwrap(),
             "h6p83qXvYZ1P8LQkGh1ssCN59OLOTsJ4etCzBUXhfN7aqDO31rinAgOLJ06uo_Tkvp2RTuth8XAuaWwgOhJoVA"
         );
+    }
+
+    #[test]
+    fn url_safe_payloads_decode_with_and_without_padding() {
+        // This valid UTF-8 payload encodes with URL-safe '_' and needs padding.
+        assert_eq!(decode_base64_url("4L-_4L-_4L-_").unwrap(), "࿿࿿࿿");
+        assert_eq!(decode_base64_url("8J-YgA").unwrap(), "😀");
+        assert_eq!(decode_base64_url("8J-YgA==").unwrap(), "😀");
     }
 
     #[test]
