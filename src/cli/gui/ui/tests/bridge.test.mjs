@@ -41,6 +41,50 @@ const bridgeWithImageSource = bridgeOutputText
     `from 'data:text/javascript;base64,${Buffer.from(modelPreferenceText).toString('base64')}'`,
   );
 
+test('backend request backpressure rejects before sending more work', async () => {
+  const bridge = await loadBridge('request-backpressure');
+  let sent = 0;
+  bridge.ws = { readyState: WebSocket.OPEN, send() { sent++; } };
+  for (let index = 0; index < 256; index++) bridge.pendingRequests.set(String(index), {});
+  await assert.rejects(bridge.request({ action: 'files' }), /Too many pending/);
+  assert.equal(sent, 0);
+  assert.equal(bridge.pendingRequests.size, 256);
+});
+
+test('Stop retains bounded request capacity during overload', async () => {
+  const bridge = await loadBridge('cancel-capacity');
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  for (let index = 0; index < 256; index++) bridge.pendingRequests.set(String(index), {});
+  const cancelled = bridge.request({ action: 'cancel', session_id: 'session' });
+  assert.equal(sent[0].action, 'cancel');
+  bridge.handleBackendResponse({ request_id: sent[0].request_id, ok: true });
+  await cancelled;
+  for (let index = 256; index < 264; index++) bridge.pendingRequests.set(String(index), {});
+  await assert.rejects(bridge.request({ action: 'cancel' }), /Too many pending/);
+});
+
+test('stream deduplication preserves changed text of the same length', async t => {
+  const bridge = await loadBridge('stream-text-identity');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  const messages = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.onMessage(message => messages.push(message));
+  bridge.sendMessage('hello', '', 'Auto');
+  const snapshot = {
+    action: 'live_status', owned_session_id: 'local-session',
+    client_prompt_id: sent[0].request_id, owned_busy: true,
+  };
+  bridge.handleBackendResponse({ ...snapshot, owned_snapshot_seq: 1, live_reply: 'A' });
+  const count = messages.length;
+  bridge.handleBackendResponse({ ...snapshot, owned_snapshot_seq: 2, live_reply: 'A' });
+  assert.equal(messages.length, count);
+  bridge.handleBackendResponse({ ...snapshot, owned_snapshot_seq: 3, live_reply: 'B' });
+  assert.equal(messages.length, count + 1);
+  assert.equal(messages.at(-1).content, 'B');
+});
+
 async function loadBridge(testName) {
   const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
   return (await import(url + '#' + testName)).bridge;

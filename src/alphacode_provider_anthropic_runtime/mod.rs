@@ -1010,38 +1010,77 @@ struct ToolUseAccumulator {
     input_json: String,
 }
 
-/// Parse a single SSE event from the buffer
-fn parse_sse_event(buffer: &mut String) -> Option<SseEvent> {
-    loop {
-        let delimiter = [("\n\n", 2), ("\r\n\r\n", 4)]
-            .into_iter()
-            .filter_map(|(separator, len)| buffer.find(separator).map(|pos| (pos, len)))
-            .min_by_key(|(pos, _)| *pos);
-        let (event_end, delimiter_len) = delimiter?;
-        let mut event_type = String::new();
-        let mut data = String::new();
-        let mut has_data = false;
-
-        for line in buffer[..event_end].lines() {
-            if let Some(rest) = line.strip_prefix("event:") {
-                event_type = rest.strip_prefix(' ').unwrap_or(rest).to_string();
-            } else if let Some(rest) = crate::alphacode_base::util::sse_data_line(line) {
-                if has_data {
-                    data.push('\n');
-                }
-                data.push_str(rest);
-                has_data = true;
-            }
-        }
-        buffer.drain(..event_end + delimiter_len);
-        if !event_type.is_empty() || has_data {
-            return Some(SseEvent { event_type, data });
-        }
-        // Keep draining after heartbeat/comment frames: an already-buffered
-        // message must not wait for another network chunk to become visible.
-    }
+/// Cursor-based framing avoids rescanning partial events and moving the
+/// remaining payload after every event in a coalesced network chunk.
+#[derive(Default)]
+struct SseBuffer {
+    text: String,
+    consumed: usize,
+    scan: usize,
 }
 
+impl SseBuffer {
+    fn push_bytes(
+        &mut self,
+        utf8: &mut crate::alphacode_core::util::Utf8StreamDecoder,
+        chunk: &[u8],
+    ) -> Result<()> {
+        if !utf8.has_pending_bytes()
+            && let Ok(text) = std::str::from_utf8(chunk)
+        {
+            return self.push(text);
+        }
+        self.push(&utf8.decode(chunk))
+    }
+
+    fn push(&mut self, chunk: &str) -> Result<()> {
+        crate::alphacode_provider_core::ensure_sse_incomplete_within_cap(
+            self.text
+                .len()
+                .saturating_sub(self.consumed)
+                .saturating_add(chunk.len()),
+        )?;
+        if self.consumed > 0 && self.consumed >= self.text.len() / 2 {
+            self.text.drain(..self.consumed);
+            self.scan = self.scan.saturating_sub(self.consumed);
+            self.consumed = 0;
+        }
+        self.text.push_str(chunk);
+        Ok(())
+    }
+
+    fn next_event(&mut self) -> Option<SseEvent> {
+        loop {
+            let (event_end, next) = crate::alphacode_core::util::sse_frame_end(
+                &self.text,
+                self.consumed,
+                &mut self.scan,
+            )?;
+            let mut event_type = String::new();
+            let mut data = String::new();
+            let mut has_data = false;
+
+            for line in self.text[self.consumed..event_end].lines() {
+                if let Some(rest) = line.strip_prefix("event:") {
+                    event_type = rest.strip_prefix(' ').unwrap_or(rest).to_string();
+                } else if let Some(rest) = crate::alphacode_base::util::sse_data_line(line) {
+                    if has_data {
+                        data.push('\n');
+                    }
+                    data.push_str(rest);
+                    has_data = true;
+                }
+            }
+            self.consumed = next;
+            self.scan = next;
+            if !event_type.is_empty() || has_data {
+                return Some(SseEvent { event_type, data });
+            }
+            // Keep draining after heartbeat/comment frames: an already-buffered
+            // message must not wait for another network chunk to become visible.
+        }
+    }
+}
 
 /// SSE event from the stream
 struct SseEvent {
@@ -1294,17 +1333,50 @@ use http_transport::run_stream_with_retries;
 
 #[cfg(test)]
 mod stream_framing_tests {
-    use super::parse_sse_event;
+    use super::SseBuffer;
+
+    #[test]
+    fn partial_delimiter_survives_compaction_and_events_stay_ordered() {
+        let mut buffer = SseBuffer::default();
+        buffer
+            .push("data: first event with a longer body\n\ndata: second\r\n\r")
+            .unwrap();
+        assert_eq!(
+            buffer.next_event().unwrap().data,
+            "first event with a longer body"
+        );
+        assert!(buffer.next_event().is_none());
+        buffer.push("\ndata: third\n\n").unwrap();
+        assert_eq!(buffer.consumed, 0, "the consumed prefix was compacted");
+        assert_eq!(buffer.next_event().unwrap().data, "second");
+        assert_eq!(buffer.next_event().unwrap().data, "third");
+        assert!(buffer.next_event().is_none());
+    }
+
+    #[test]
+    fn consumed_events_do_not_count_against_the_pending_limit() {
+        let mut buffer = SseBuffer::default();
+        for _ in 0..1000 {
+            buffer.push("data: complete\n\n").unwrap();
+            assert_eq!(buffer.next_event().unwrap().data, "complete");
+        }
+        assert!(buffer.text.len() < 1024);
+        let before = buffer.text.clone();
+        let large = "x".repeat(crate::alphacode_provider_core::MAX_SSE_INCOMPLETE_BUFFER_BYTES + 1);
+        assert!(buffer.push(&large).is_err());
+        assert_eq!(buffer.text, before);
+    }
 
     #[test]
     fn heartbeat_does_not_delay_buffered_crlf_event() {
-        let mut buffer = String::from(
-            ": ping\r\n\r\nevent:content_block_delta\r\ndata: first\r\ndata: second\r\n\r\n",
-        );
-        let event = parse_sse_event(&mut buffer).expect("complete event");
+        let mut buffer = SseBuffer::default();
+        buffer
+            .push(": ping\r\n\r\nevent:content_block_delta\r\ndata: first\r\ndata: second\r\n\r\n")
+            .unwrap();
+        let event = buffer.next_event().expect("complete event");
         assert_eq!(event.event_type, "content_block_delta");
         assert_eq!(event.data, "first\nsecond");
-        assert!(buffer.is_empty());
+        assert_eq!(buffer.consumed, buffer.text.len());
     }
 
     #[test]
@@ -1312,9 +1384,14 @@ mod stream_framing_tests {
         let wire = "event: content_block_delta\ndata: مرحبا 世界 🦀\n\n";
         for split in 0..=wire.len() {
             let mut decoder = crate::alphacode_core::util::Utf8StreamDecoder::new();
-            let mut buffer = decoder.decode(&wire.as_bytes()[..split]);
-            buffer.push_str(&decoder.decode(&wire.as_bytes()[split..]));
-            let event = parse_sse_event(&mut buffer).expect("complete event");
+            let mut buffer = SseBuffer::default();
+            buffer
+                .push_bytes(&mut decoder, &wire.as_bytes()[..split])
+                .unwrap();
+            buffer
+                .push_bytes(&mut decoder, &wire.as_bytes()[split..])
+                .unwrap();
+            let event = buffer.next_event().expect("complete event");
             assert_eq!(event.data, "مرحبا 世界 🦀");
             assert!(!decoder.has_pending_bytes());
         }

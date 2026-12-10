@@ -1590,8 +1590,42 @@ impl Skill {
             .path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("No parent dir"))?;
-        let file_path = skill_dir.join(filename);
-        Ok(std::fs::read_to_string(file_path)?)
+        let normalized = filename.replace('\\', "/");
+        let relative = Path::new(&normalized);
+        anyhow::ensure!(
+            !relative.as_os_str().is_empty()
+                && relative.components().all(|part| matches!(
+                    part,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )),
+            "Skill reference must be a relative path without parent traversal"
+        );
+        let root = skill_dir.canonicalize()?;
+        let file_path = root.join(relative).canonicalize()?;
+        anyhow::ensure!(
+            file_path.starts_with(&root),
+            "Skill reference escapes the skill directory"
+        );
+        anyhow::ensure!(
+            std::fs::metadata(&file_path)?.is_file(),
+            "Skill reference must be a regular file"
+        );
+        let file = std::fs::File::open(file_path)?;
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "Skill reference must be a regular file"
+        );
+        const MAX_REFERENCE_BYTES: u64 = 2 * 1024 * 1024;
+        let mut content = String::new();
+        std::io::Read::read_to_string(
+            &mut std::io::Read::take(file, MAX_REFERENCE_BYTES + 1),
+            &mut content,
+        )?;
+        anyhow::ensure!(
+            content.len() as u64 <= MAX_REFERENCE_BYTES,
+            "Skill reference exceeds the 2 MiB limit"
+        );
+        Ok(content)
     }
 
     /// Whether this skill was loaded from a project-local directory

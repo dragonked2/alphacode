@@ -41,17 +41,52 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// would exceed `max_bytes`. Use this for every non-streaming read where the
 /// peer controls the body size; streaming (SSE) callers keep their own
 /// incremental handling and must not use this helper.
+/// Reads allow up to 60 seconds without a body chunk and five minutes total.
+/// These deadlines apply only to this non-streaming helper, never SSE.
 pub async fn read_body_capped(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    read_body_capped_with_timeouts(
+        response,
+        max_bytes,
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+    )
+    .await
+}
+
+async fn read_body_capped_with_timeouts(
     mut response: reqwest::Response,
     max_bytes: usize,
+    idle_timeout: Duration,
+    total_timeout: Duration,
 ) -> Result<Vec<u8>> {
     if let Some(declared) = response.content_length()
         && declared > max_bytes as u64
     {
         anyhow::bail!("response body of {declared} bytes exceeds the {max_bytes}-byte limit");
     }
-    let mut collected: Vec<u8> = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    let initial_capacity = response
+        .content_length()
+        .unwrap_or(0)
+        .min(max_bytes as u64)
+        .min(64 * 1024) as usize;
+    let mut collected = Vec::with_capacity(initial_capacity);
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    loop {
+        let idle_deadline = tokio::time::Instant::now() + idle_timeout;
+        let chunk = match tokio::time::timeout_at(deadline.min(idle_deadline), response.chunk()).await {
+            Ok(chunk) => chunk?,
+            Err(_) => anyhow::bail!(
+                "response body read timed out ({}s idle / {}s total limit)",
+                idle_timeout.as_secs(),
+                total_timeout.as_secs()
+            ),
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
         if collected.len().saturating_add(chunk.len()) > max_bytes {
             anyhow::bail!("response body exceeds the {max_bytes}-byte limit");
         }
@@ -202,4 +237,33 @@ pub fn fresh_transport_client() -> reqwest::Client {
         .pool_max_idle_per_host(0)
         .build()
         .unwrap_or_else(|_| shared_http_client())
+}
+
+#[cfg(test)]
+mod body_read_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn capped_body_preserves_bytes_and_rejects_oversize() {
+        let response = || reqwest::Response::from(http::Response::new("hello"));
+        assert_eq!(read_body_capped(response(), 5).await.unwrap().as_slice(), b"hello");
+        assert!(read_body_capped(response(), 4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn both_idle_and_total_deadlines_stop_a_stalled_body() {
+        for (idle, total) in [
+            (Duration::from_millis(1), Duration::from_secs(1)),
+            (Duration::from_secs(1), Duration::from_millis(1)),
+        ] {
+            let stream = futures::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+            let response = reqwest::Response::from(http::Response::new(
+                reqwest::Body::wrap_stream(stream),
+            ));
+            let error = read_body_capped_with_timeouts(response, 1024, idle, total)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("timed out"));
+        }
+    }
 }

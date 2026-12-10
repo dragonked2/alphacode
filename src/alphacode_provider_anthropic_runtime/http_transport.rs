@@ -423,7 +423,7 @@ pub(super) async fn stream_response(
 
     // Parse SSE stream
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = SseBuffer::default();
     let mut utf8 = crate::alphacode_core::util::Utf8StreamDecoder::new();
     let mut sse_state = SseStreamState {
         requested_model_base,
@@ -450,15 +450,13 @@ pub(super) async fn stream_response(
                 );
             }
         };
-        let chunk_str = utf8.decode(&chunk);
-        // Cap the reassembly buffer (audit W-01): a delimiter-free trickle
-        // would otherwise grow `buffer` without bound, since
-        // `parse_sse_event` only drains complete events.
-        crate::alphacode_provider_core::append_sse_chunk(&mut buffer, &chunk_str)
+        // Bound pending data before appending, retaining the framing cursor.
+        buffer
+            .push_bytes(&mut utf8, &chunk)
             .context("Anthropic SSE stream buffer limit exceeded")?;
 
         // Process complete SSE events
-        while let Some(event) = parse_sse_event(&mut buffer) {
+        while let Some(event) = buffer.next_event() {
             let events = process_sse_event(&event, &mut sse_state, is_oauth);
             for stream_event in events {
                 if let StreamEvent::Error { ref message, .. } = stream_event

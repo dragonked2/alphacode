@@ -619,6 +619,8 @@ class BridgeService {
   // Persistent assistant message tracking across polls
   private activeAssistantMsgId: string | null = null;
   private lastAssistantSignature = '';
+  private lastAssistantText = '';
+  private lastAssistantThinking: string | undefined;
   private lastAssistantStreaming: boolean | null = null;
   private statusSeq = 0;
   private minValidStatusSeq = 0;
@@ -838,6 +840,11 @@ class BridgeService {
   ): Promise<T> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Bridge is not connected'));
+    }
+    // Reserve bounded control capacity so overload cannot disable Stop.
+    const pendingLimit = payload.action === 'cancel' ? 264 : 256;
+    if (this.pendingRequests.size >= pendingLimit) {
+      return Promise.reject(new Error('Too many pending backend requests; wait for current requests to finish'));
     }
 
     const requestId = crypto.randomUUID();
@@ -1691,8 +1698,6 @@ class BridgeService {
     }
 
     const signature = JSON.stringify({
-      displayContent,
-      thinkingText,
       thinkingActive,
       toolCalls,
       // Cheap identity: the images are base64 data URLs, so stringifying the
@@ -1704,6 +1709,8 @@ class BridgeService {
 
     if (
       this.activeAssistantMsgId &&
+      this.lastAssistantText === displayContent &&
+      this.lastAssistantThinking === thinkingText &&
       this.lastAssistantSignature === signature &&
       this.lastAssistantStreaming === effectiveBusy
     ) {
@@ -1720,6 +1727,8 @@ class BridgeService {
     }
 
     this.lastAssistantSignature = signature;
+    this.lastAssistantText = displayContent;
+    this.lastAssistantThinking = thinkingText;
     this.lastAssistantStreaming = effectiveBusy;
 
     const assistantMsg: ChatMessage = {

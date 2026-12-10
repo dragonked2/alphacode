@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn filesystem_references_are_relative_bounded_and_support_subdirectories() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("references")).unwrap();
+    std::fs::write(dir.path().join("references/guide.md"), "reference content").unwrap();
+    let mut skill = test_skill("references", "Test", "");
+    skill.path = dir.path().join("SKILL.md");
+    assert_eq!(skill.load_file("references/guide.md").unwrap(), "reference content");
+    assert_eq!(skill.load_file("references\\guide.md").unwrap(), "reference content");
+    assert!(skill.load_file("../outside.md").is_err());
+    assert!(skill.load_file("references").is_err());
+    std::fs::write(dir.path().join("large.md"), vec![b'x'; 2 * 1024 * 1024 + 1]).unwrap();
+    assert!(skill.load_file("large.md").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn filesystem_references_cannot_follow_symlinks_outside_the_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("outside.md"), "outside").unwrap();
+    std::os::unix::fs::symlink(outside.path().join("outside.md"), dir.path().join("link.md")).unwrap();
+    let mut skill = test_skill("references", "Test", "");
+    skill.path = dir.path().join("SKILL.md");
+    assert!(skill.load_file("link.md").is_err());
+}
+
+#[test]
 fn unclosed_dynamic_context_marker_is_literal_and_terminates() {
     let content = "prefix !`unclosed command مرحبا";
     let skill = test_skill("literal-marker", "Test", content);

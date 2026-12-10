@@ -4,7 +4,7 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.41]
 
 ### Changed
 
@@ -17,6 +17,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Avoid replacing identical provider model sets and use shared read locks for
   unexpired model unavailability markers.
 - Add explicit coverage and measurement discipline to broad improvement work.
+- Parse Anthropic SSE with persistent scan/consumption cursors and amortized
+  compaction. Valid UTF-8 chunks append without a temporary decoded string.
+- Compare desktop response and reasoning text directly instead of serializing
+  their full contents into every snapshot signature.
+- Preallocate a bounded initial HTTP body buffer from the declared content size.
 
 ### Fixed
 
@@ -34,17 +39,6 @@ adheres to [Semantic Versioning](https://semver.org/).
   vector.
 - Bound consecutive blank harness frames and enforce the receive deadline after
   a blocking read returns.
-
-### Validation
-
-- These follow-up changes have not been checked, compiled, tested, benchmarked,
-  or packaged, at the user's request. No 10× improvement is established.
-  The published v1.1.41 tag remains unchanged.
-
-## [1.1.41]
-
-### Fixed
-
 - Preserve multilingual response text and tool arguments when Anthropic streams
   split a UTF-8 character across network chunks.
 - Accept CRLF-delimited Anthropic stream events, event fields without a space,
@@ -55,13 +49,23 @@ adheres to [Semantic Versioning](https://semver.org/).
   peers cannot grow a frame indefinitely. Reconnect after an oversized frame.
 - Avoid overflow for unusually large harness receive timeouts and clarify that
   blocking transports must configure their own read timeout.
+- Bound non-streaming response body reads to 60 seconds idle and 300 seconds
+  total without imposing a total deadline on SSE generations.
+- Reject desktop bridge requests above 256 outstanding operations before sending
+  more work, with eight reserved slots for Stop. Mutations are never
+  automatically replayed by this limit.
+- Restrict filesystem skill references to regular files inside the skill's
+  directory, reject parent traversal and symlink escapes, and cap reads at 2 MiB.
 
 ### Release validation
 
-- Source-only release. No checks, tests, compilation, performance benchmarks,
-  or binary builds were run for this version, at the user's request. Regression
-  tests were added but have not been executed. Performance and stability gains
-  are not benchmarked. Existing binary releases remain the installer default.
+- Source-only release. Checks, tests, compilation, benchmarks and binary builds
+  were skipped at the user's request. Regression tests were added but not run.
+  No 10× performance or quality gain has been established.
+- All improvement rounds are included in this version. At the user's explicit
+  request, the original v1.1.41 source tag (4eefe820) was replaced with this
+  consolidated revision. Previously downloaded source archives may differ.
+  Version 1.1.40 remains the default binary download.
 
 ## [1.1.40]
 
