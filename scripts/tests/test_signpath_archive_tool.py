@@ -10,6 +10,11 @@ release uninstallable.
 """
 
 import hashlib
+import os
+import shutil
+import subprocess
+
+import yaml
 import importlib.util
 from pathlib import Path
 import sys
@@ -112,6 +117,51 @@ class ArchiveToolTests(unittest.TestCase):
             self.assertEqual(
                 expected, hashlib.sha256(archive.read_bytes()).hexdigest()
             )
+
+
+class ReleaseSigningPolicyTests(unittest.TestCase):
+    """Exercise the real workflow gate without contacting the signing service."""
+
+    def run_policy(self, token, policy):
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash is required to exercise the release signing gate")
+        workflow = yaml.safe_load(
+            (_HERE.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        )
+        step = next(
+            step for step in workflow["jobs"]["build"]["steps"]
+            if step.get("id") == "signpath"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-output"
+            result = subprocess.run(
+                [bash, "-c", step["run"]],
+                env={**os.environ, "TOKEN": token, "POLICY": policy,
+                     "GITHUB_OUTPUT": output.as_posix()},
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+            return result.returncode, output.read_text(encoding="utf-8")
+
+    def test_missing_token_blocks_publication(self):
+        code, output = self.run_policy("", "release-signing")
+        self.assertNotEqual(code, 0)
+        self.assertIn("enabled=false", output)
+
+    def test_missing_policy_blocks_publication(self):
+        code, output = self.run_policy("fixture-token", "")
+        self.assertNotEqual(code, 0)
+        self.assertIn("enabled=false", output)
+
+    def test_test_certificate_policy_blocks_publication(self):
+        code, output = self.run_policy("fixture-token", "test-signing")
+        self.assertNotEqual(code, 0)
+        self.assertIn("enabled=false", output)
+
+    def test_production_policy_enables_signing(self):
+        code, output = self.run_policy("fixture-token", "release-signing")
+        self.assertEqual(code, 0)
+        self.assertIn("enabled=true", output)
 
 
 if __name__ == "__main__":

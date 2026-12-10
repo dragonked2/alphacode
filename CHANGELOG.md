@@ -16,7 +16,6 @@ adheres to [Semantic Versioning](https://semver.org/).
   prune removed servers using set membership.
 - Avoid replacing identical provider model sets and use shared read locks for
   unexpired model unavailability markers.
-- Add explicit coverage and measurement discipline to broad improvement work.
 - Parse Anthropic SSE with persistent scan/consumption cursors and amortized
   compaction. Valid UTF-8 chunks append without a temporary decoded string.
 - Compare desktop response and reasoning text directly instead of serializing
@@ -68,13 +67,13 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Release validation
 
-- Source-only release. Checks, tests, compilation, benchmarks and binary builds
-  were skipped at the user's request. Regression tests were added but not run.
-  No 10× performance or quality gain has been established.
-- All improvement rounds are included in this version. At the user's explicit
-  request, the original v1.1.41 source tag (4eefe820) was replaced with this
-  consolidated revision. Previously downloaded source archives may differ.
-  Version 1.1.40 remains the default binary download.
+- Publication requires green CI on the exact tagged revision, all eight platform
+  archives, verified checksums, and clean-install checks.
+- Windows binaries must pass production signing and Authenticode trust checks
+  before this release is published. Missing signing configuration blocks release.
+- This release replaces the earlier unpublished source-only 1.1.41 draft at the
+  user's request. Previously downloaded source archives may differ.
+- Performance gates check the required budgets; no 10× gain is claimed.
 
 ## [1.1.40]
 

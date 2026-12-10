@@ -384,12 +384,8 @@ jobs:
       #   * SIGNPATH_SIGNING_POLICY_SLUG names a *production* policy (anything
       #     other than the self-signed test policy).
       #
-      # Anything else publishes the archive unsigned with a warning, and never
-      # fails the release: a signing misconfiguration must not block shipping a
-      # build that passed every other gate. In particular, a release is never
-      # signed with the self-signed test certificate -- Windows reads that as
-      # "Unknown publisher", the same as unsigned, but it *looks* signed, so it
-      # is worse than shipping nothing. `test-signing` is rejected explicitly.
+      # Missing production signing configuration blocks publication. Never ship
+      # an unsigned archive or a self-signed test certificate as a signed release.
       # See docs/engineering/code-signing.md.
       #
       # Why the archive is replaced and its checksum recomputed here: install.ps1
@@ -417,13 +413,16 @@ jobs:
           emit() { echo "$1" >> "$GITHUB_OUTPUT"; }
           if [ -z "${TOKEN:-}" ]; then
             emit "enabled=false"
-            echo "::notice::SIGNPATH_API_TOKEN is not set; publishing the Windows archive unsigned."
+            echo "::error::SIGNPATH_API_TOKEN is required for a signed Windows release."
+            exit 1
           elif [ -z "${POLICY:-}" ]; then
             emit "enabled=false"
-            echo "::warning::SIGNPATH_SIGNING_POLICY_SLUG is not set; publishing the Windows archive unsigned. Set it to the production policy (e.g. release-signing) once SignPath issues the certificate."
+            echo "::error::SIGNPATH_SIGNING_POLICY_SLUG must name a production signing policy."
+            exit 1
           elif [ "${POLICY}" = "test-signing" ]; then
             emit "enabled=false"
-            echo "::warning::SIGNPATH_SIGNING_POLICY_SLUG is 'test-signing'. A release must not ship a self-signed test signature (Windows reads it as Unknown publisher while it looks signed). Publishing unsigned instead; switch to the production policy when the certificate is issued."
+            echo "::error::A release requires production signing; test-signing is not permitted."
+            exit 1
           else
             emit "enabled=true"
             echo "SignPath is configured with policy '${POLICY}'; the Windows archive will be signed."
