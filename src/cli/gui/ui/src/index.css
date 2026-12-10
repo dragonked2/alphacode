@@ -1538,3 +1538,55 @@ kbd {
 .ac-settings-content .ac-msearch input:focus-visible {
   background-color: transparent; border-color: transparent; border-radius: 0; box-shadow: none; min-block-size: 0;
 }
+
+/* Scroll regions remain keyboard reachable without a ring clipped by their
+   parent's overflow. Insets also keep the active row clear of sticky edges. */
+.ac-saved-items {
+  display: grid;
+  gap: .375rem;
+  margin: .125rem .5rem .5rem;
+  padding: .625rem .75rem;
+  border: 1px solid var(--ac-border-subtle);
+  border-radius: .625rem;
+  background: var(--ac-bg-surface);
+}
+.ac-saved-item { display: flex; align-items: flex-start; gap: .5rem; color: var(--ac-text-muted); }
+.ac-saved-item > svg { flex: none; margin-block-start: .25rem; }
+.ac-saved-item code { flex: 1; min-inline-size: 0; overflow-wrap: anywhere; unicode-bidi: isolate; user-select: text; padding-block: .125rem; }
+.ac-saved-item button { flex: none; }
+.ac-work-duration { display: flex; align-items: center; gap: .375rem; margin-block-start: .625rem; font-size: .75rem; font-variant-numeric: tabular-nums; color: var(--ac-text-muted); }
+
+.ac-transcript, [role="log"], [role="listbox"] {
+  scroll-padding-block: 1rem;
+}
+.ac-transcript:focus-visible, [role="log"]:focus-visible {
+  outline-offset: -3px;
+}
+
+/* Touch must expose the actions that a pointer normally reveals on hover. */
+@media (hover: none) {
+  .ac-transcript button[class~="opacity-0"],
+  .ac-transcript [class~="opacity-0"]:has(button),
+  [role="log"] button[class~="opacity-0"] { opacity: 1; }
+}
+@media (pointer: coarse) {
+  .ac-mbtn--icon, .ac-hbtn, .ac-term-btn, .ac-model-trigger {
+    min-inline-size: 2.75rem;
+    min-block-size: 2.75rem;
+  }
+  .ac-model-option { min-block-size: 2.75rem; }
+}
+
+@media (forced-colors: active) {
+  .ac-composer-editor:focus-within {
+    border-color: Highlight !important;
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none !important;
+  }
+  [role="option"][aria-selected="true"], .ac-prov-row[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .ac-meter, .ac-avatar, .ac-picon-tile { border: 1px solid CanvasText; }
+}

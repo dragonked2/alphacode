@@ -38,6 +38,8 @@ pub const ASCII_ONLY_ENV: &str = "ALPHACODE_ASCII";
 /// Overrides the detected terminal width (used by tests and by callers that
 /// already know the real width, e.g. a renderer inside the TUI).
 pub const WIDTH_ENV: &str = "ALPHACODE_WIDTH";
+/// Explicit console height override, ahead of the conventional `LINES` hint.
+pub const HEIGHT_ENV: &str = "ALPHACODE_HEIGHT";
 
 /// Fallback width when nothing can be detected (pipes, CI, dumb terminals).
 pub const FALLBACK_WIDTH: usize = 80;
@@ -221,27 +223,21 @@ pub fn color_disabled_by_env() -> bool {
 /// * stderr is a terminal, the console can accept escapes, and nothing in the
 ///   environment has opted out of color.
 ///
-/// The result is cached after the first call, because it performs an ioctl on
-/// Windows; [`set_ansi_enabled_override`] exists for tests that need to change
-/// the answer afterwards.
+/// Cache only the terminal capability probe. Environment preferences and quiet
+/// mode remain live when a long-running console session changes its policy.
 pub fn ansi_enabled() -> bool {
     match ANSI_OVERRIDE.load(Ordering::Relaxed) {
         1 => return true,
         2 => return false,
         _ => {}
     }
-    *ANSI_CACHE.get_or_init(|| {
-        if color_forced() {
-            return true;
-        }
-        if color_disabled_by_env() {
-            return false;
-        }
-        if quiet_requested() {
-            return false;
-        }
-        stderr_supports_ansi()
-    })
+    if color_forced() {
+        return true;
+    }
+    if color_disabled_by_env() || quiet_requested() {
+        return false;
+    }
+    *ANSI_CACHE.get_or_init(stderr_supports_ansi)
 }
 
 /// Whether the process is in quiet mode (suppresses incidental output).
@@ -374,7 +370,11 @@ pub fn terminal_width() -> usize {
 }
 
 fn env_width() -> Option<usize> {
-    for key in [WIDTH_ENV, "COLUMNS"] {
+    env_dimension(&[WIDTH_ENV, "COLUMNS"])
+}
+
+fn env_dimension(keys: &[&str]) -> Option<usize> {
+    for key in keys {
         if let Some(width) = std::env::var(key)
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -395,6 +395,9 @@ fn clamp_width(width: usize) -> usize {
 /// Like width, height is not cached: it changes whenever the user resizes,
 /// and layout decisions (how many rows to show) must track a resize.
 pub fn terminal_height() -> Option<usize> {
+    if let Some(rows) = env_dimension(&[HEIGHT_ENV, "LINES"]) {
+        return Some(rows.min(u16::MAX as usize));
+    }
     crossterm::terminal::size()
         .ok()
         .map(|(_, rows)| rows as usize)

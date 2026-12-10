@@ -106,7 +106,6 @@ pub fn read_frame<R: BufRead, T: serde::de::DeserializeOwned>(
     }
 }
 
-
 /// Minimal blocking harness client over any read/write pair.
 ///
 /// Handles id assignment and the version handshake. Transport-agnostic:

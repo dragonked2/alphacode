@@ -14,6 +14,7 @@ pub(super) fn apply(
             false
         }
         ServerEvent::Interrupted => {
+            let interrupted_duration = app.display_turn_duration_secs();
             crate::logging::info(&format!(
                 "REMOTE_INTERRUPT_EVENT_RECEIVED kind=interrupted session={:?} current_message_id={:?} is_processing={} status={:?} streaming_text_bytes={} pending_soft_interrupts={} queued_messages={}",
                 app.remote_session_id,
@@ -47,6 +48,9 @@ pub(super) fn apply(
                         tool_data: None,
                     });
                 }
+            }
+            if interrupted_duration.is_some() {
+                app.push_turn_footer(interrupted_duration);
             }
             app.clear_streaming_render_state();
             app.stream_buffer.clear();
@@ -168,7 +172,7 @@ pub(super) fn apply(
                         });
                     }
                     app.push_turn_footer(duration);
-                } else if app.has_streaming_footer_stats() {
+                } else if app.has_streaming_footer_stats() || turn_duration_secs.is_some() {
                     let duration = app.display_turn_duration_secs();
                     app.push_turn_footer(duration);
                 }
@@ -298,7 +302,11 @@ pub(super) fn apply(
             if provider_busy {
                 crate::logging::warn(&format!("Provider request deferred or rejected: {message}"));
             }
+            let failed_duration = app.display_turn_duration_secs();
             app.commit_pending_streaming_assistant_message();
+            if failed_duration.is_some() {
+                app.push_turn_footer(failed_duration);
+            }
             app.clear_streaming_render_state();
             app.streaming_tool_calls.clear();
             app.batch_progress = None;

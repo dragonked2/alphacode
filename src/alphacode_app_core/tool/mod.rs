@@ -10,6 +10,7 @@ mod batch;
 mod bg;
 pub mod bounty_bridge;
 mod browser;
+mod saved_artifacts;
 pub(crate) use browser::normalize_action as normalize_browser_action;
 
 /// Read the browser's cookies for `url` (HttpOnly included).

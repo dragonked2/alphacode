@@ -239,10 +239,13 @@ mod tests {
 
     #[test]
     fn unchanged_and_reordered_schemas_are_equal_but_schema_edits_are_not() {
-        let tool = |name: &str| serde_json::from_value::<McpToolDef>(json!({
-            "name": name,
-            "inputSchema": {"type": "object"}
-        })).unwrap();
+        let tool = |name: &str| {
+            serde_json::from_value::<McpToolDef>(json!({
+                "name": name,
+                "inputSchema": {"type": "object"}
+            }))
+            .unwrap()
+        };
         let a = vec![tool("first"), tool("second")];
         assert!(tool_defs_equal(&a, &a));
         let mut b = vec![tool("second"), tool("first")];
