@@ -25,6 +25,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Preserve binary HMAC signatures when signing JWTs, and decode URL-safe payloads
+  correctly with or without Base64 padding. Forge and manipulate operations
+  honor HS384 and HS512 rather than always signing with HS256.
+
 - Stop marking simple read-only `grep`/`rg`/`find`/`cat`/`ls` pipelines ending
   in bounded `head` commands as failures when the producer receives SIGPIPE.
   Preserve other producer exit statuses, downstream errors, and standalone 141.
