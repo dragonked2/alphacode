@@ -75,7 +75,7 @@ dirs = "5"
 anyhow = "1"
 libc = "0.2"
 chrono = { version = "0.4", features = ["serde", "clock"], default-features = false }
-sha2 = "0.10"
+sha2 = "0.11"
 # Muse.ai remote-agent transport: Noise_XX_25519_AESGCM_SHA256 over WebSocket.
 snow = { version = "0.10", default-features = false, features = ["ring-resolver", "std"] }
 curve25519-dalek = { version = "5.1", default-features = false }
