@@ -303,7 +303,12 @@ impl JwtTool {
             String::new()
         } else if algorithm.starts_with("HS") {
             let secret = params.secret.as_deref().unwrap_or("secret");
-            sign_hs256(&signing_input, secret)?
+            match algorithm {
+                "HS256" => sign_hs256(&signing_input, secret)?,
+                "HS384" => sign_hs384(&signing_input, secret)?,
+                "HS512" => sign_hs512(&signing_input, secret)?,
+                _ => anyhow::bail!("Unsupported HMAC algorithm: {algorithm}"),
+            }
         } else {
             return Err(anyhow::anyhow!(
                 "Algorithm {} requires a private key. Use forge_secret with a PEM key.",
@@ -384,7 +389,12 @@ impl JwtTool {
             String::new()
         } else if algorithm.starts_with("HS") {
             let secret = params.secret.as_deref().unwrap_or("secret");
-            sign_hs256(&signing_input, secret)?
+            match algorithm {
+                "HS256" => sign_hs256(&signing_input, secret)?,
+                "HS384" => sign_hs384(&signing_input, secret)?,
+                "HS512" => sign_hs512(&signing_input, secret)?,
+                _ => anyhow::bail!("Unsupported HMAC algorithm: {algorithm}"),
+            }
         } else {
             return Err(anyhow::anyhow!(
                 "Algorithm {} requires a private key for signing.",
@@ -468,9 +478,13 @@ fn decode_base64_url(input: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&decoded).to_string())
 }
 
-fn encode_base64_url(input: impl AsRef<[u8]>) -> String {
+fn encode_base64_url(input: &str) -> String {
+    encode_base64_url_bytes(input.as_bytes())
+}
+
+fn encode_base64_url_bytes(input: &[u8]) -> String {
     use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input.as_ref())
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input)
 }
 
 fn sign_hs256(data: &str, secret: &str) -> Result<String> {
@@ -481,7 +495,7 @@ fn sign_hs256(data: &str, secret: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("HMAC error: {}", e))?;
     mac.update(data.as_bytes());
     let result = mac.finalize();
-    Ok(encode_base64_url(result.into_bytes()))
+    Ok(encode_base64_url_bytes(&result.into_bytes()))
 }
 
 fn sign_hs384(data: &str, secret: &str) -> Result<String> {
@@ -492,7 +506,7 @@ fn sign_hs384(data: &str, secret: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("HMAC error: {}", e))?;
     mac.update(data.as_bytes());
     let result = mac.finalize();
-    Ok(encode_base64_url(result.into_bytes()))
+    Ok(encode_base64_url_bytes(&result.into_bytes()))
 }
 
 fn sign_hs512(data: &str, secret: &str) -> Result<String> {
@@ -503,7 +517,7 @@ fn sign_hs512(data: &str, secret: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("HMAC error: {}", e))?;
     mac.update(data.as_bytes());
     let result = mac.finalize();
-    Ok(encode_base64_url(result.into_bytes()))
+    Ok(encode_base64_url_bytes(&result.into_bytes()))
 }
 
 #[cfg(test)]
@@ -533,6 +547,39 @@ mod tests {
         assert_eq!(decode_base64_url("4L-_4L-_4L-_").unwrap(), "࿿࿿࿿");
         assert_eq!(decode_base64_url("8J-YgA").unwrap(), "😀");
         assert_eq!(decode_base64_url("8J-YgA==").unwrap(), "😀");
+    }
+
+    #[test]
+    fn forging_and_manipulation_preserve_the_selected_hmac_algorithm() {
+        for (algorithm, signer) in [
+            ("HS256", sign_hs256 as fn(&str, &str) -> Result<String>),
+            ("HS384", sign_hs384),
+            ("HS512", sign_hs512),
+        ] {
+            let params: JwtInput = serde_json::from_value(json!({
+                "action": "forge", "algorithm": algorithm,
+                "payload": "{\"sub\":\"fixture\"}", "secret": "fixture-key"
+            }))
+            .unwrap();
+            let forged = JwtTool.forge_token(&params).unwrap();
+            let token = forged.output.lines().nth(1).unwrap();
+            let parts: Vec<_> = token.split('.').collect();
+            assert_eq!(
+                parts[2],
+                signer(&format!("{}.{}", parts[0], parts[1]), "fixture-key").unwrap()
+            );
+            let params: JwtInput = serde_json::from_value(json!({
+                "action": "manipulate", "token": token, "secret": "fixture-key",
+                "claim_key": "sub", "claim_value": "updated"
+            }))
+            .unwrap();
+            let modified = JwtTool.manipulate_token(&params).unwrap();
+            let parts: Vec<_> = modified.output.lines().nth(1).unwrap().split('.').collect();
+            assert_eq!(
+                parts[2],
+                signer(&format!("{}.{}", parts[0], parts[1]), "fixture-key").unwrap()
+            );
+        }
     }
 
     #[test]
