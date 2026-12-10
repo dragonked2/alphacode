@@ -329,7 +329,7 @@ impl SourceEvidenceManifest {
             };
             self.marker = Some(ValidationMarker {
                 finding_id: self.finding_id.clone(),
-                manifest_sha256: format!("{:x}", Sha256::digest(encoded)),
+                manifest_sha256: hex::encode(Sha256::digest(encoded)),
                 validated_at: now,
             });
         }

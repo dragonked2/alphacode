@@ -1012,7 +1012,7 @@ fn canonical_json(value: &Value) -> String {
 /// The stable signature of one (tool, input) invocation.
 pub fn invocation_signature(tool: &str, input: &Value) -> String {
     let digest = Sha256::digest(format!("{tool}\n{}", canonical_json(input)).as_bytes());
-    format!("{digest:x}")
+    hex::encode(digest)
 }
 
 /// One permanently failed invocation, remembered.

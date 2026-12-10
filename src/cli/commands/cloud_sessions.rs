@@ -329,11 +329,23 @@ pub(super) fn is_syncable_session_stem(stem: &str) -> bool {
 
 pub(super) fn sha256_file(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
+    use std::io::Read as _;
     let mut file = std::fs::File::open(path)
         .map_err(|err| anyhow::anyhow!("failed to open {}: {err}", path.display()))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
-        .map_err(|err| anyhow::anyhow!("failed to hash {}: {err}", path.display()))?;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => {
+                result.map_err(|err| anyhow::anyhow!("failed to hash {}: {err}", path.display()))?
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 

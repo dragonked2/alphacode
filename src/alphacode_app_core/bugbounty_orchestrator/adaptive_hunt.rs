@@ -58,8 +58,7 @@ impl BugBountyOrchestrator {
             let rules = self.program_rules.read().await.clone();
             let evidence =
                 serde_json::json!({"urls": observations.urls, "services": observations.services});
-            let evidence_fingerprint =
-                format!("{:x}", Sha256::digest(evidence.to_string().as_bytes()));
+            let evidence_fingerprint = hex::encode(Sha256::digest(evidence.to_string().as_bytes()));
             let history = self.hypothesis_trials.read().await;
             let mut candidates = Vec::new();
             for task in self.get_ready_tasks().await {
@@ -67,16 +66,13 @@ impl BugBountyOrchestrator {
                 if stopped_classes.contains(&class) {
                     continue;
                 }
-                let fingerprint = format!(
-                    "{:x}",
-                    Sha256::digest(
-                        format!(
-                            "{}:{}:{}:{}",
-                            task.id, task.params, task.retry_count, evidence_fingerprint
-                        )
-                        .as_bytes()
+                let fingerprint = hex::encode(Sha256::digest(
+                    format!(
+                        "{}:{}:{}:{}",
+                        task.id, task.params, task.retry_count, evidence_fingerprint
                     )
-                );
+                    .as_bytes(),
+                ));
                 if history.contains_key(&fingerprint) {
                     continue;
                 }

@@ -301,7 +301,7 @@ fn workflow_context_fingerprint(
     use sha2::{Digest, Sha256};
 
     let context = serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), policy))?;
-    Ok(format!("{:x}", Sha256::digest(context)))
+    Ok(hex::encode(Sha256::digest(context)))
 }
 
 /// Atomically write `bytes` to `path` (temp file + rename) so a crash cannot
@@ -1526,7 +1526,7 @@ async fn execute_task(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let identity = format!("{:x}", Sha256::digest(task.id.as_bytes()));
+    let identity = hex::encode(Sha256::digest(task.id.as_bytes()));
     let prefix = format!("{}-{stamp}", &identity[..16]);
     let audit_dir = dir.join("coverage");
     std::fs::create_dir_all(&audit_dir)?;
@@ -1910,12 +1910,12 @@ async fn execute_workflow(
 
     use sha2::{Digest, Sha256};
     let session_id = format!(
-        "bounty:{:x}",
-        Sha256::digest(format!(
+        "bounty:{}",
+        hex::encode(Sha256::digest(format!(
             "{}:{}",
             orchestrator.target,
             std::fs::canonicalize(dir)?.display()
-        ))
+        )))
     );
     crate::engagement_runtime::ensure_started(
         &session_id,
@@ -2240,8 +2240,12 @@ fn adjudication_inputs_for_run(
         return (None, None);
     };
     let session_id = format!(
-        "bounty:{:x}",
-        Sha256::digest(format!("{}:{}", orchestrator.target, canonical.display()))
+        "bounty:{}",
+        hex::encode(Sha256::digest(format!(
+            "{}:{}",
+            orchestrator.target,
+            canonical.display()
+        )))
     );
     match crate::engagement_runtime::read(&session_id) {
         Ok(Some(state)) => crate::engagement_runtime::adjudication_counts(

@@ -133,7 +133,10 @@ fn ledger_path(key: &str) -> Result<PathBuf> {
         std::process::id()
     ));
     std::fs::create_dir_all(&root)?;
-    Ok(root.join(format!("{:x}.json", Sha256::digest(key.as_bytes()))))
+    Ok(root.join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(key.as_bytes()))
+    )))
 }
 
 fn now_ms() -> u64 {

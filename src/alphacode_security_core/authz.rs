@@ -540,7 +540,7 @@ pub fn normalised_body_hash(body: &str) -> String {
         normalised.trim().to_string(),
         "$1",
     );
-    format!("{:x}", Sha256::digest(normalised.as_bytes()))
+    hex::encode(Sha256::digest(normalised.as_bytes()))
 }
 
 /// A reason a candidate authorization finding is probably not real.

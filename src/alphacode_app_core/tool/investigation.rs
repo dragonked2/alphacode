@@ -1238,8 +1238,8 @@ impl Tool for InvestigationTool {
                     runtime::path(&ctx.session_id)?
                         .with_extension("")
                         .join(format!(
-                            "{:x}.receipt.json",
-                            sha2::Sha256::digest(params.evidence_id.as_bytes())
+                            "{}.receipt.json",
+                            hex::encode(sha2::Sha256::digest(params.evidence_id.as_bytes()))
                         ));
                 crate::storage::write_json_fast(&artifact_path, receipt)?;
                 let artifact_bytes = std::fs::read(&artifact_path)?;
@@ -1250,7 +1250,7 @@ impl Tool for InvestigationTool {
                         id: params.evidence_id.clone(),
                         source: receipt.tool.clone(),
                         artifact: artifact_path.display().to_string(),
-                        sha256: format!("{:x}", sha2::Sha256::digest(&artifact_bytes)),
+                        sha256: hex::encode(sha2::Sha256::digest(&artifact_bytes)),
                         collected_at: receipt.completed_at.clone().ok_or_else(|| {
                             anyhow::anyhow!("receipt has no completion timestamp")
                         })?,

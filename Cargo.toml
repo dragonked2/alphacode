@@ -82,7 +82,7 @@ curve25519-dalek = { version = "5.1", default-features = false }
 subtle = "2"
 prost = "0.14"
 sha1 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 hex = "0.4"
 open = "5"
 uuid = { version = "1", features = ["v4", "v5"] }

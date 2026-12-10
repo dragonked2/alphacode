@@ -23,7 +23,7 @@ fn audit_session_id(session: &str) -> String {
     block_key[..key.len()].copy_from_slice(key);
     let mut mac = <HmacSha256 as hmac::digest::KeyInit>::new(&block_key);
     mac.update(session.as_bytes());
-    format!("{:x}", mac.finalize().into_bytes())
+    hex::encode(mac.finalize().into_bytes())
 }
 
 pub(super) async fn suppress<T>(future: impl Future<Output = T>) -> T {

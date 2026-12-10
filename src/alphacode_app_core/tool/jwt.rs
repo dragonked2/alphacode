@@ -474,7 +474,7 @@ fn encode_base64_url(input: &str) -> String {
 }
 
 fn sign_hs256(data: &str, secret: &str) -> Result<String> {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
@@ -487,7 +487,7 @@ fn sign_hs256(data: &str, secret: &str) -> Result<String> {
 }
 
 fn sign_hs384(data: &str, secret: &str) -> Result<String> {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha384;
     type HmacSha384 = Hmac<Sha384>;
     let mut mac = HmacSha384::new_from_slice(secret.as_bytes())
@@ -500,7 +500,7 @@ fn sign_hs384(data: &str, secret: &str) -> Result<String> {
 }
 
 fn sign_hs512(data: &str, secret: &str) -> Result<String> {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha512;
     type HmacSha512 = Hmac<Sha512>;
     let mut mac = HmacSha512::new_from_slice(secret.as_bytes())

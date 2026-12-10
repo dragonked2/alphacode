@@ -249,7 +249,7 @@ fn capture_fingerprint(capture: &HttpExchange) -> Result<String, String> {
         &capture.response_body,
     ))
     .map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(hex::encode(Sha256::digest(bytes)))
 }
 
 impl InvestigationIntelligence {
@@ -391,7 +391,7 @@ impl InvestigationIntelligence {
         }
         let identity = serde_json::to_vec(&(&asset, category.trim(), claim.trim()))
             .map_err(|e| e.to_string())?;
-        let id = format!("lead:{:x}", Sha256::digest(identity));
+        let id = format!("lead:{}", hex::encode(Sha256::digest(identity)));
         self.leads
             .entry(id.clone())
             .or_insert_with(|| InvestigationLead {
@@ -1107,7 +1107,7 @@ mod tests {
             id: id.into(),
             source: "httpflow".into(),
             artifact: format!("evidence/{id}.json"),
-            sha256: format!("{:x}", Sha256::digest(id.as_bytes())),
+            sha256: hex::encode(Sha256::digest(id.as_bytes())),
             collected_at: now(),
             redacted: true,
         }
@@ -1658,7 +1658,7 @@ mod tests {
         state.record_evidence(evidence(positive)).unwrap();
         let attempt = ExperimentAttempt {
             id: "attempt-1".into(),
-            request_fingerprint: format!("{:x}", Sha256::digest(b"redacted-capture-1")),
+            request_fingerprint: hex::encode(Sha256::digest(b"redacted-capture-1")),
             outcome: AttemptOutcome::Supports,
             observation: "The unauthorized actor received the private marker".into(),
             evidence_ids: BTreeSet::from([positive.into()]),
@@ -1713,7 +1713,7 @@ mod tests {
                 &id,
                 ExperimentAttempt {
                     id: "attempt-2".into(),
-                    request_fingerprint: format!("{:x}", Sha256::digest(b"redacted-capture-2")),
+                    request_fingerprint: hex::encode(Sha256::digest(b"redacted-capture-2")),
                     outcome: AttemptOutcome::Contradicts,
                     observation: "The matched unauthorized request was denied".into(),
                     evidence_ids: BTreeSet::from([negative.into()]),
