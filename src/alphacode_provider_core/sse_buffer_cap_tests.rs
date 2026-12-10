@@ -26,7 +26,15 @@ fn delimiter_free_chunks_past_the_cap_error_out() {
         err.to_string().contains("incomplete-event"),
         "unexpected error: {err}"
     );
-    assert!(buffer.len() > MAX_SSE_INCOMPLETE_BUFFER_BYTES);
+    assert!(buffer.len() <= MAX_SSE_INCOMPLETE_BUFFER_BYTES);
+}
+
+#[test]
+fn rejected_sse_chunk_preserves_buffer() {
+    let mut buffer = String::from("data: retained");
+    let oversized = "x".repeat(MAX_SSE_INCOMPLETE_BUFFER_BYTES);
+    assert!(append_sse_chunk(&mut buffer, &oversized).is_err());
+    assert_eq!(buffer, "data: retained");
 }
 
 #[test]

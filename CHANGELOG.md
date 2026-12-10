@@ -4,6 +4,28 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.41]
+
+### Fixed
+
+- Preserve multilingual response text and tool arguments when Anthropic streams
+  split a UTF-8 character across network chunks.
+- Accept CRLF-delimited Anthropic stream events, event fields without a space,
+  and multiline data. Drain buffered events after heartbeat comments without
+  waiting for another network chunk.
+- Reject oversized SSE chunks before extending the reassembly buffer.
+- Bound harness NDJSON frames to 32 MiB, including blank lines, so malformed
+  peers cannot grow a frame indefinitely. Reconnect after an oversized frame.
+- Avoid overflow for unusually large harness receive timeouts and clarify that
+  blocking transports must configure their own read timeout.
+
+### Release validation
+
+- Source-only release. No checks, tests, compilation, performance benchmarks,
+  or binary builds were run for this version, at the user's request. Regression
+  tests were added but have not been executed. Performance and stability gains
+  are not benchmarked. Existing binary releases remain the installer default.
+
 ## [1.1.40]
 
 ### Fixed

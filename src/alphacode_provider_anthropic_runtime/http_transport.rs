@@ -424,6 +424,7 @@ pub(super) async fn stream_response(
     // Parse SSE stream
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
+    let mut utf8 = crate::alphacode_core::util::Utf8StreamDecoder::new();
     let mut sse_state = SseStreamState {
         requested_model_base,
         ..SseStreamState::default()
@@ -449,7 +450,7 @@ pub(super) async fn stream_response(
                 );
             }
         };
-        let chunk_str = String::from_utf8_lossy(&chunk);
+        let chunk_str = utf8.decode(&chunk);
         // Cap the reassembly buffer (audit W-01): a delimiter-free trickle
         // would otherwise grow `buffer` without bound, since
         // `parse_sse_event` only drains complete events.

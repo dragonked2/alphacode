@@ -1012,28 +1012,36 @@ struct ToolUseAccumulator {
 
 /// Parse a single SSE event from the buffer
 fn parse_sse_event(buffer: &mut String) -> Option<SseEvent> {
-    // Look for complete event (ends with double newline)
-    let event_end = buffer.find("\n\n")?;
-    let event_str = buffer[..event_end].to_string();
-    buffer.drain(..event_end + 2);
+    loop {
+        let delimiter = [("\n\n", 2), ("\r\n\r\n", 4)]
+            .into_iter()
+            .filter_map(|(separator, len)| buffer.find(separator).map(|pos| (pos, len)))
+            .min_by_key(|(pos, _)| *pos);
+        let (event_end, delimiter_len) = delimiter?;
+        let mut event_type = String::new();
+        let mut data = String::new();
+        let mut has_data = false;
 
-    let mut event_type = String::new();
-    let mut data = String::new();
-
-    for line in event_str.lines() {
-        if let Some(rest) = line.strip_prefix("event: ") {
-            event_type = rest.to_string();
-        } else if let Some(rest) = crate::alphacode_base::util::sse_data_line(line) {
-            data = rest.to_string();
+        for line in buffer[..event_end].lines() {
+            if let Some(rest) = line.strip_prefix("event:") {
+                event_type = rest.strip_prefix(' ').unwrap_or(rest).to_string();
+            } else if let Some(rest) = crate::alphacode_base::util::sse_data_line(line) {
+                if has_data {
+                    data.push('\n');
+                }
+                data.push_str(rest);
+                has_data = true;
+            }
         }
+        buffer.drain(..event_end + delimiter_len);
+        if !event_type.is_empty() || has_data {
+            return Some(SseEvent { event_type, data });
+        }
+        // Keep draining after heartbeat/comment frames: an already-buffered
+        // message must not wait for another network chunk to become visible.
     }
-
-    if event_type.is_empty() && data.is_empty() {
-        return None;
-    }
-
-    Some(SseEvent { event_type, data })
 }
+
 
 /// SSE event from the stream
 struct SseEvent {
@@ -1283,3 +1291,32 @@ mod provider_interface;
 mod http_transport;
 use http_transport::force_refresh_oauth_token;
 use http_transport::run_stream_with_retries;
+
+#[cfg(test)]
+mod stream_framing_tests {
+    use super::parse_sse_event;
+
+    #[test]
+    fn heartbeat_does_not_delay_buffered_crlf_event() {
+        let mut buffer = String::from(
+            ": ping\r\n\r\nevent:content_block_delta\r\ndata: first\r\ndata: second\r\n\r\n",
+        );
+        let event = parse_sse_event(&mut buffer).expect("complete event");
+        assert_eq!(event.event_type, "content_block_delta");
+        assert_eq!(event.data, "first\nsecond");
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn every_utf8_chunk_boundary_preserves_event_data() {
+        let wire = "event: content_block_delta\ndata: مرحبا 世界 🦀\n\n";
+        for split in 0..=wire.len() {
+            let mut decoder = crate::alphacode_core::util::Utf8StreamDecoder::new();
+            let mut buffer = decoder.decode(&wire.as_bytes()[..split]);
+            buffer.push_str(&decoder.decode(&wire.as_bytes()[split..]));
+            let event = parse_sse_event(&mut buffer).expect("complete event");
+            assert_eq!(event.data, "مرحبا 世界 🦀");
+            assert!(!decoder.has_pending_bytes());
+        }
+    }
+}

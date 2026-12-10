@@ -14,6 +14,10 @@ const DEFAULT_RECV_TIMEOUT: Duration = Duration::from_secs(30);
 /// circuit breaker against infinite loops of unrecognized events.
 const MAX_CONSECUTIVE_UNKNOWN: usize = 100;
 
+/// Maximum encoded frame size, including its newline. A peer that exceeds
+/// this limit must reconnect; the oversized frame is not drained.
+pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
 /// Errors from reading or writing a frame.
 #[derive(Debug)]
 pub enum FrameError {
@@ -67,14 +71,22 @@ pub fn write_frame<W: Write, T: serde::Serialize>(
     Ok(())
 }
 
-/// Read one frame from a buffered reader. Skips blank lines.
+/// Read one frame from a buffered reader. Skips blank lines and bounds each
+/// line to [`MAX_FRAME_BYTES`]. Reconnect after an oversized-frame error.
 pub fn read_frame<R: BufRead, T: serde::de::DeserializeOwned>(
     reader: &mut R,
 ) -> Result<T, FrameError> {
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line)?;
+        let n =
+            std::io::Read::take(&mut *reader, (MAX_FRAME_BYTES + 1) as u64).read_line(&mut line)?;
+        if n > MAX_FRAME_BYTES {
+            return Err(FrameError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "harness API frame exceeds the 32 MiB limit; reconnect required",
+            )));
+        }
         if n == 0 {
             return Err(FrameError::Eof);
         }
@@ -84,6 +96,7 @@ pub fn read_frame<R: BufRead, T: serde::de::DeserializeOwned>(
         return Ok(serde_json::from_str(line.trim())?);
     }
 }
+
 
 /// Minimal blocking harness client over any read/write pair.
 ///
@@ -130,17 +143,18 @@ impl<R: BufRead, W: Write> HarnessClient<R, W> {
         self.recv_with_timeout(DEFAULT_RECV_TIMEOUT)
     }
 
-    /// Receive the next server frame with a timeout for the overall operation.
+    /// Receive the next server frame with a timeout between decoded frames.
     ///
     /// Skips unknown events but returns `FrameError::Timeout` if a non-unknown
     /// frame is not received within `timeout`. Also applies a circuit breaker
-    /// on consecutive unknown frames to prevent infinite loops.
+    /// on consecutive unknown frames to prevent infinite loops. Blocking I/O
+    /// requires a transport read timeout; this cannot interrupt `read_frame`.
     pub fn recv_with_timeout(&mut self, timeout: Duration) -> Result<ServerFrame, FrameError> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
         let mut consecutive_unknowns = 0usize;
 
         loop {
-            if Instant::now() >= deadline {
+            if started.elapsed() >= timeout {
                 return Err(FrameError::Timeout(timeout));
             }
 
@@ -154,5 +168,33 @@ impl<R: BufRead, W: Write> HarnessClient<R, W> {
             }
             return Ok(frame);
         }
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::{FrameError, MAX_FRAME_BYTES, read_frame};
+    use std::io::{self, BufReader, Cursor, Read};
+
+    #[test]
+    fn oversized_line_stops_reading_at_the_limit() {
+        let mut reader = BufReader::new(io::repeat(b' ').take((MAX_FRAME_BYTES + 100) as u64));
+        let result = read_frame::<_, serde_json::Value>(&mut reader);
+        assert!(
+            matches!(result, Err(FrameError::Io(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+    }
+
+    #[test]
+    fn blank_lines_and_adjacent_frames_preserve_order() {
+        let mut reader = Cursor::new(b"\n  \r\n{\"id\":1}\n{\"id\":2}\n");
+        let first: serde_json::Value = read_frame(&mut reader).unwrap();
+        let second: serde_json::Value = read_frame(&mut reader).unwrap();
+        assert_eq!(first["id"], 1);
+        assert_eq!(second["id"], 2);
+        assert!(matches!(
+            read_frame::<_, serde_json::Value>(&mut reader),
+            Err(FrameError::Eof)
+        ));
     }
 }

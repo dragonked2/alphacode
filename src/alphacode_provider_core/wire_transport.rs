@@ -102,8 +102,9 @@ pub const MAX_MALFORMED_SSE_EVENTS: usize = 100;
 /// [`ensure_sse_incomplete_within_cap`] with `buffer.len() - consumed`
 /// after draining instead.
 pub fn append_sse_chunk(buffer: &mut String, chunk: &str) -> Result<()> {
+    ensure_sse_incomplete_within_cap(buffer.len().saturating_add(chunk.len()))?;
     buffer.push_str(chunk);
-    ensure_sse_incomplete_within_cap(buffer.len())
+    Ok(())
 }
 
 /// Fail when `incomplete_len` — the bytes buffered for an SSE event that
