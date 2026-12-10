@@ -8,8 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Read up to eight ordinary files concurrently in multi-path `read` calls while
-  preserving output order and per-file failures; image/PDF batches stay serial.
+- Read several files in multi-path `read` calls while preserving output order
+  and reporting per-file failures without aborting the batch.
 - Cache normalized workspace paths and model search fields, and defer model
   filtering so search work does not share the urgent input update.
 - Avoid schema serialization and sorting when MCP tool lists are unchanged;
