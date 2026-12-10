@@ -870,10 +870,10 @@ fn map_xa11y_error(err: xa11y::Error) -> anyhow::Error {
                 "ElementNotFound: selector '{selector}' did not match any element.{diag}"
             )
         }
-        xa11y::Error::ElementStale { selector } => {
-            anyhow::anyhow!(
-                "StaleElement: selector '{selector}' targeted a stale node. Re-run desktop action='find'."
-            )
+        xa11y::Error::ElementStale {
+            reason, element, ..
+        } => {
+            anyhow::anyhow!("StaleElement: {reason} ({element:?}). Re-run desktop action='find'.")
         }
         xa11y::Error::Timeout { elapsed, diagnosis } => {
             let diag = diagnosis
@@ -887,7 +887,7 @@ fn map_xa11y_error(err: xa11y::Error) -> anyhow::Error {
         xa11y::Error::Unsupported { feature } => {
             anyhow::anyhow!("Unsupported: {feature} is not available on this platform.")
         }
-        xa11y::Error::Platform { code, message } => {
+        xa11y::Error::Platform { code, message, .. } => {
             anyhow::anyhow!("PlatformError (code {code}): {message}")
         }
         other => anyhow::anyhow!("xa11y error: {other}"),
