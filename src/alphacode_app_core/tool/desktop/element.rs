@@ -191,20 +191,16 @@ mod tests {
 
     #[test]
     fn format_states_focused() {
-        let states = xa11y::StateSet {
-            focused: true,
-            ..Default::default()
-        };
+        let mut states = xa11y::StateSet::default();
+        states.focused = true;
         let formatted = format_states(&states);
         assert!(formatted.contains("focused"));
     }
 
     #[test]
     fn format_states_checked() {
-        let states = xa11y::StateSet {
-            checked: Some(xa11y::Toggled::On),
-            ..Default::default()
-        };
+        let mut states = xa11y::StateSet::default();
+        states.checked = Some(xa11y::Toggled::On);
         let formatted = format_states(&states);
         assert!(formatted.contains("checked"));
     }
