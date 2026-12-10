@@ -29,7 +29,7 @@ export function turnPhase(isStreaming: boolean, timing: TurnTiming): TurnPhase {
 
 /** Format an elapsed duration as MM:SS, or H:MM:SS once it reaches an hour. */
 export function formatElapsed(milliseconds: number): string {
-  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1000));
+  const totalSeconds = Number.isFinite(milliseconds) ? Math.max(0, Math.floor(milliseconds / 1000)) : 0;
   const seconds = totalSeconds % 60;
   const totalMinutes = Math.floor(totalSeconds / 60);
   const minutes = totalMinutes % 60;

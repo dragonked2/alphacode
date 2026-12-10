@@ -688,6 +688,8 @@ export function TerminalPane({
             style={{ fontFamily: 'var(--ac-font-code)' }}
             dir="ltr"
             role="log"
+            tabIndex={0}
+            aria-busy={isRunning}
             aria-label={isAr ? 'مخرجات الطرفية' : 'Terminal output'}
           >
             {history.length === 0 ? (

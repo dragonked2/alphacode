@@ -9,6 +9,9 @@ pub async fn run_single_message_command(
     emit_json: bool,
     emit_ndjson: bool,
 ) -> Result<()> {
+    let mut work_time = super::super::work_time::WorkTime::new(
+        !emit_json && !emit_ndjson && !super::super::output::quiet_enabled(),
+    );
     // Session-layer route guard: cap concurrent sessions per route,
     // queue visibly instead of piling onto a saturated route, and refuse
     // to launch onto a route whose recent sessions kept stalling. Held
@@ -121,6 +124,7 @@ pub async fn run_single_message_command(
         match outcome {
             Ok(()) => {
                 supervisor.finish("completed", None);
+                work_time.set_outcome("finished");
                 return Ok(());
             }
             Err(err) => {
@@ -158,6 +162,7 @@ pub async fn run_single_message_command(
                     }
                     _ => {
                         supervisor.finish("failed", Some(err.to_string()));
+                        work_time.set_outcome("failed");
                         return Err(err);
                     }
                 }

@@ -90,6 +90,7 @@ async fn run_console_chat(
             "quit" | "exit" => break,
             _ => {}
         }
+        let mut work_time = super::work_time::WorkTime::new(!super::output::quiet_enabled());
         let msg_id = client
             .send_message(input.trim_end_matches(['\r', '\n']))
             .await
@@ -103,8 +104,12 @@ async fn run_console_chat(
                     stdout.flush()?;
                     line_open = !text.ends_with('\n');
                 }
-                Ok(ServerEvent::Done { id }) if id == msg_id => break Ok(()),
+                Ok(ServerEvent::Done { id }) if id == msg_id => {
+                    work_time.set_outcome("finished");
+                    break Ok(());
+                }
                 Ok(ServerEvent::Interrupted) => {
+                    work_time.set_outcome("cancelled");
                     finish_response_line(&mut stdout, &mut line_open)?;
                     writeln!(stderr, "Response interrupted.")?;
                     break Ok(());
@@ -118,6 +123,7 @@ async fn run_console_chat(
                     break Err(anyhow::anyhow!(message));
                 }
                 Ok(ServerEvent::Error { id, message, .. }) if id == msg_id => {
+                    work_time.set_outcome("failed");
                     finish_response_line(&mut stdout, &mut line_open)?;
                     writeln!(stderr, "{}", error_message(&message))?;
                     break Ok(());

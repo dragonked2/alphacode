@@ -45,6 +45,7 @@ import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
 import { ScrollFollower } from '../../utils/scrollFollow';
+import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
 import { ToolCallsCard } from '../tools';
 
 interface ConversationViewProps {
@@ -647,6 +648,10 @@ export function ConversationView({
       {/* Messages Scroll Area */}
       <div
         ref={transcriptRef}
+        role="region"
+        aria-label={chatTitle || (isAr ? 'المحادثة' : 'Conversation')}
+        aria-busy={isLoadingChat}
+        tabIndex={0}
         onScroll={event => {
           if (activeTab !== 'chat') return;
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
@@ -1312,6 +1317,14 @@ const MessageBubble = React.memo(function MessageBubble({
           <ToolCallsCard toolCalls={message.toolCalls} />
         )}
         {message.completed && <span className="sr-only" role="status">{isAr ? 'اكتمل الرد' : 'Response complete'}</span>}
+        {!message.isStreaming && typeof message.workDurationMs === 'number' && (
+          <div className="ac-work-duration" aria-live="off">
+            <Clock size={13} aria-hidden="true" />
+            {message.workOutcome
+              ? elapsedLabel(message.workOutcome, message.workDurationMs, isAr)
+              : `${isAr ? 'مدة العمل' : 'Worked for'} ${formatElapsed(message.workDurationMs)}`}
+          </div>
+        )}
 
         {/* Quiet actions: time and copy appear on hover or keyboard focus, never as permanent clutter. */}
         {!message.isStreaming && !isErrorBanner && (
