@@ -38,7 +38,7 @@ import { copySessionMarkdown } from '../../utils/sessionExport';
 import { bridge, type ChatMessage, type ModelInfo } from '../../services/bridge';
 import { HtmlPreview, WorkspaceMedia, isMediaFile } from '../workbench/WorkspacePreview';
 import { BrandMark } from '../layout/BrandMark';
-import { parseMarkdownParts, sanitizeMarkdown } from '../../utils/markdown';
+import { parseMarkdownParts, sanitizeMarkdown, type MarkdownPart } from '../../utils/markdown';
 import { textDirection } from '../../utils/textDirection';
 import { splitUserMessage, isLongMessage, type SentAttachment } from '../../utils/userMessage';
 import { openExternalLink } from '../../utils/externalLinks';
@@ -1436,11 +1436,27 @@ function MarkdownContent({ content, highlightQuery }: { content: string; highlig
   const parts = useMemo(() => parseMarkdownParts(content), [content]);
   return (
     <div className="ac-markdown min-w-0 w-full">
-      {parts.map((part, index) => part.kind === 'code'
-        ? <CodeBlock key={index} lang={part.language} code={part.code} />
-        : <MarkdownHtml key={index} html={part.html} highlightQuery={highlightQuery} />)}
+      <MarkdownParts parts={parts} highlightQuery={highlightQuery} />
     </div>
   );
+}
+
+function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highlightQuery?: string }) {
+  return <>{parts.map((part, index) => {
+    switch (part.kind) {
+      case 'code':
+        return <CodeBlock key={index} lang={part.language} code={part.code} />;
+      case 'details':
+        return (
+          <details key={index} open={part.open}>
+            <summary dir="auto">{part.summary}</summary>
+            <MarkdownParts parts={part.parts} highlightQuery={highlightQuery} />
+          </details>
+        );
+      case 'html':
+        return <MarkdownHtml key={index} html={part.html} highlightQuery={highlightQuery} />;
+    }
+  })}</>;
 }
 
 function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {

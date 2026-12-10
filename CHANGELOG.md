@@ -4,6 +4,23 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.40]
+
+### Fixed
+
+- Restore release builds and downloads by keeping the package and lockfile
+  versions aligned.
+- Show reasoning effort choices supported by the selected model, including
+  None where available, and update the control immediately when switching models.
+- Show loading states while model and reasoning effort choices are refreshed.
+- Render collapsible Markdown sections with their nested prose and code blocks
+  instead of failing the desktop production build.
+
+### Changed
+
+- Refine desktop chat message layouts, code blocks, tool cards, and loading
+  indicators.
+
 ## [1.1.39]
 
 This is the cut that lands the AlphaBench run fixes and the modules the 1.1.38
