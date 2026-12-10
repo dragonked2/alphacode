@@ -61,7 +61,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
-toml = "0.8"
+toml = "1.2"
 serde_yaml = "0.9"
 pulldown-cmark = "0.12"
 scraper = "0.29"
