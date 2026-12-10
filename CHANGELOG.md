@@ -4,6 +4,43 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Read up to eight ordinary files concurrently in multi-path `read` calls while
+  preserving output order and per-file failures; image/PDF batches stay serial.
+- Cache normalized workspace paths and model search fields, and defer model
+  filtering so search work does not share the urgent input update.
+- Avoid schema serialization and sorting when MCP tool lists are unchanged;
+  prune removed servers using set membership.
+- Avoid replacing identical provider model sets and use shared read locks for
+  unexpired model unavailability markers.
+- Add explicit coverage and measurement discipline to broad improvement work.
+
+### Fixed
+
+- Recover stalled desktop WebSocket connections after 15 seconds, preserve the
+  selected session when reconnecting, and use secure WebSockets on HTTPS pages.
+- Atomically persist MCP schemas and secret-bearing connector configuration.
+  Invalidate schemas on transport/URL changes and suppress cached tools for
+  disabled, project-local, or unsupported servers.
+- Terminate parsing of unclosed dynamic skill markers and avoid repeatedly
+  copying the remaining skill content while expanding commands.
+- Decline equally strong automatic skill intent matches; explicit skill
+  mentions continue to take precedence.
+- Normalize invalid ambient intervals and reserves, handle zero-token cycle
+  estimates, prune old usage on load, and compute averages without a temporary
+  vector.
+- Bound consecutive blank harness frames and enforce the receive deadline after
+  a blocking read returns.
+
+### Validation
+
+- These follow-up changes have not been checked, compiled, tested, benchmarked,
+  or packaged, at the user's request. No 10× improvement is established.
+  The published v1.1.41 tag remains unchanged.
+
 ## [1.1.41]
 
 ### Fixed

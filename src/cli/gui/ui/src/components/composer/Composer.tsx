@@ -6,6 +6,7 @@ import {
   useEffect,
   useLayoutEffect,
   useId,
+  useDeferredValue,
   KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -376,6 +377,11 @@ ${detail.prompt}` : detail.prompt;
   }, [modelOpen]);
 
   const modelList = useMemo(() => buildModelChoices(modelInfo), [modelInfo]);
+  const modelSearchIndex = useMemo(() => modelList.map(model => ({
+    model,
+    fields: [model.label, model.id, model.provider].map(value => value.toLowerCase()),
+  })), [modelList]);
+  const deferredModelSearch = useDeferredValue(modelSearch);
 
   // Detect slash commands and '@' file mentions in the input
   useEffect(() => {
@@ -813,10 +819,11 @@ ${detail.prompt}` : detail.prompt;
           : (isAr ? 'اتصل بمزود في الإعدادات' : 'Connect a provider in Settings');
 
   const filteredModels = useMemo(() => {
-    const query = modelSearch.trim().toLowerCase();
-    return modelList.filter(m => m.label.toLowerCase().includes(query)
-      || m.id.toLowerCase().includes(query) || m.provider.toLowerCase().includes(query));
-  }, [modelList, modelSearch]);
+    const query = deferredModelSearch.trim().toLowerCase();
+    if (!query) return modelList;
+    return modelSearchIndex.filter(entry => entry.fields.some(field => field.includes(query)))
+      .map(entry => entry.model);
+  }, [modelList, modelSearchIndex, deferredModelSearch]);
 
   const effortLabels: Record<Effort, string> = {
     Auto: t('effortAuto'),

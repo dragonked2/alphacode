@@ -5,6 +5,7 @@ use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
 use crate::alphacode_terminal_image::{ImageDisplayParams, ImageProtocol, display_image};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio::io::AsyncBufReadExt as _;
@@ -237,19 +238,34 @@ impl Tool for ReadTool {
                 "read accepts at most {MAX_MULTI_READ_PATHS} paths per call, got {}",
                 paths.len()
             );
-            let mut sections = Vec::with_capacity(paths.len());
-            for path in &paths {
+            // Poll independent file reads together, retain source order, and
+            // keep image rendering and memory-heavy PDF extraction serialized.
+            let concurrency = if paths.iter().any(|path| {
+                let path = Path::new(path);
+                is_image_file(path) || is_pdf_file(path)
+            }) {
+                1
+            } else {
+                8
+            };
+            let sections: Vec<String> = stream::iter(paths.iter().map(|path| {
                 let mut sub_input = input.clone();
                 if let Some(obj) = sub_input.as_object_mut() {
                     obj.remove("paths");
                     obj.insert("file_path".to_string(), Value::String(path.clone()));
                 }
-                let section = match Box::pin(self.execute(sub_input, ctx.clone())).await {
-                    Ok(out) => out.output,
-                    Err(error) => format!("Error reading {path}: {error:#}"),
-                };
-                sections.push(format!("===== {path} =====\n{section}"));
-            }
+                let sub_context = ctx.clone();
+                async move {
+                    let section = match Box::pin(self.execute(sub_input, sub_context)).await {
+                        Ok(out) => out.output,
+                        Err(error) => format!("Error reading {path}: {error:#}"),
+                    };
+                    format!("===== {path} =====\n{section}")
+                }
+            }))
+            .buffered(concurrency)
+            .collect()
+            .await;
             return Ok(ToolOutput::new(sections.join("\n\n"))
                 .with_title(format!("{} files", paths.len()))
                 .with_metadata(json!({

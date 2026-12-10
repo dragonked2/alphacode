@@ -1009,9 +1009,10 @@ impl SkillRegistry {
         let covered = |term: &String| msg_set.contains(term) || msg_words.contains(term);
 
         // Highest coverage wins; ties prefer the larger vocabulary (more
-        // specific skill), then the name, so a HashMap's iteration order can
-        // never change which skill is chosen.
+        // specific skill). Equally strong candidates are ambiguous, regardless
+        // of their names or HashMap iteration order.
         let mut best: Option<(usize, usize, &str)> = None;
+        let mut ambiguous = false;
         for skill in self.skills.values() {
             if !skill.auto_invoke {
                 continue;
@@ -1048,11 +1049,18 @@ impl SkillRegistry {
                 continue;
             }
             let candidate = (score, vocabulary, skill.name.as_str());
-            if best.is_none_or(|best| candidate > best) {
+            if best.is_none_or(|best| (score, vocabulary) > (best.0, best.1)) {
                 best = Some(candidate);
+                ambiguous = false;
+            } else if best.is_some_and(|best| (score, vocabulary) == (best.0, best.1)) {
+                ambiguous = true;
             }
         }
-        best.map(|(_, _, name)| name.to_string())
+        if ambiguous {
+            None
+        } else {
+            best.map(|(_, _, name)| name.to_string())
+        }
     }
 
     /// Reload a specific skill by name
@@ -1629,9 +1637,8 @@ impl Skill {
         if !self.dynamic_context_allowed() && self.content.contains("!\u{60}") {
             return resolve_dynamic_context_blocked(&self.content);
         }
-        let mut result = self.content.clone();
-        let mut remaining = result.clone();
-        result.clear();
+        let mut result = String::with_capacity(self.content.len());
+        let mut remaining = self.content.as_str();
 
         const MARKER: &str = "!\u{60}"; // !` — backtick is one codepoint but the literal form
         // collides with the closing delimiter; use the unicode escape so the
@@ -1644,18 +1651,13 @@ impl Skill {
             let after_open = &remaining[start + MARKER.len()..];
 
             if let Some(end) = after_open.find('\u{60}') {
-                // Copy the command text out of `remaining` before re-assigning
-                // `remaining` so the borrow checker can see the lifetime.
-                let command = after_open[..end].to_string();
-                let rest = after_open[end + 1..].to_string();
-                // `after_open` is a `&str` (Copy), so dropping it is implicit
-                // when the next statement reassigns `remaining`. The earlier
-                // explicit `drop` was a no-op and produced a warning.
+                let command = &after_open[..end];
+                let rest = &after_open[end + 1..];
 
                 // Try to execute the command
                 let output = std::process::Command::new("sh")
                     .arg("-c")
-                    .arg(&command)
+                    .arg(command)
                     .output();
                 remaining = rest;
 
@@ -1683,10 +1685,12 @@ impl Skill {
             } else {
                 // No closing backtick, treat as literal
                 result.push_str("!`");
+                result.push_str(after_open);
+                return result;
             }
         }
 
-        result.push_str(&remaining);
+        result.push_str(remaining);
         result
     }
 

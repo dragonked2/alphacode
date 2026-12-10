@@ -115,18 +115,24 @@ impl ModelCatalogService {
             return false;
         }
 
-        if let Ok(mut available) = self.available_models.write() {
-            available.insert(scope.to_string(), models);
+        let changed = if let Ok(mut available) = self.available_models.write() {
+            let changed = available.get(scope) != Some(&models);
+            if changed {
+                available.insert(scope.to_string(), models);
+            }
+            changed
         } else {
             return false;
-        }
+        };
         if let Ok(mut fetched_at_map) = self.fetched_at.write() {
             fetched_at_map.insert(scope.to_string(), fetched_at);
         }
         if let Ok(mut observed_at_map) = self.observed_at.write() {
             observed_at_map.insert(scope.to_string(), observed_at);
         }
-        if let Ok(mut revision) = self.revision.write() {
+        if changed
+            && let Ok(mut revision) = self.revision.write()
+        {
             *revision = revision.wrapping_add(1);
         }
         true
@@ -155,6 +161,15 @@ impl ModelCatalogService {
         scope: &str,
         model: &str,
     ) -> Option<RuntimeModelUnavailability> {
+        {
+            let unavailable = self.runtime_unavailable_models.read().ok()?;
+            let entry = unavailable.get(scope)?.get(model)?;
+            if entry.recorded_at.elapsed() <= self.runtime_unavailable_ttl {
+                return Some(entry.clone());
+            }
+        }
+        // Only expired entries need an exclusive lock. Recheck after taking
+        // it in case another request refreshed the marker in the meantime.
         let mut unavailable = self.runtime_unavailable_models.write().ok()?;
         let models = unavailable.get_mut(scope)?;
         if let Some(entry) = models.get(model)
@@ -364,6 +379,19 @@ mod tests {
         );
         assert!(service.is_fresh("default"));
         assert_eq!(service.revision(), 1);
+    }
+
+    #[test]
+    fn identical_refresh_updates_freshness_without_invalidating_catalog() {
+        let service = service();
+        let models = HashSet::from(["example-model".to_string()]);
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        assert!(service.hydrate_scope_models_from_snapshot("account", models.clone(), old));
+        assert!(!service.is_fresh("account"));
+        let revision = service.revision();
+        assert!(service.replace_scope_models("account", models, SystemTime::now()));
+        assert!(service.is_fresh("account"));
+        assert_eq!(service.revision(), revision);
     }
 
     #[test]

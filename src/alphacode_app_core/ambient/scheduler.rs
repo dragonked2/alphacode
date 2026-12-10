@@ -38,11 +38,13 @@ impl UsageLog {
         } else {
             Vec::new()
         };
-        UsageLog {
+        let mut log = UsageLog {
             records,
             path,
             unsaved_count: 0,
-        }
+        };
+        log.prune();
+        log
     }
 
     fn default_path() -> PathBuf {
@@ -89,19 +91,19 @@ impl UsageLog {
 
     /// Average tokens per ambient cycle (last N cycles).
     pub fn avg_tokens_per_ambient_cycle(&self, last_n: usize) -> Option<f64> {
-        let ambient: Vec<u64> = self
+        let (sum, count) = self
             .records
             .iter()
             .rev()
             .filter(|r| r.source == UsageSource::Ambient)
             .take(last_n)
-            .map(|r| r.total_tokens())
-            .collect();
-        if ambient.is_empty() {
+            .fold((0u64, 0usize), |(sum, count), record| {
+                (sum.saturating_add(record.total_tokens()), count + 1)
+            });
+        if count == 0 {
             return None;
         }
-        let sum: u64 = ambient.iter().sum();
-        Some(sum as f64 / ambient.len() as f64)
+        Some(sum as f64 / count as f64)
     }
 
     /// Persist to disk, pruning old records.
@@ -186,8 +188,7 @@ impl AdaptiveScheduler {
 
     /// Core interval calculation following the algorithm in AMBIENT_MODE.md.
     pub fn calculate_interval(&self, rate_limit_info: Option<&RateLimitInfo>) -> Duration {
-        let max = Duration::from_secs(self.config.max_interval_minutes as u64 * 60);
-        let min = Duration::from_secs(self.config.min_interval_minutes as u64 * 60);
+        let (min, max) = self.interval_bounds();
 
         // If no rate limit info, fall back to max interval.
         let info = match rate_limit_info {
@@ -220,7 +221,12 @@ impl AdaptiveScheduler {
         let user_projected = user_rate * window_remaining_minutes;
 
         // Ambient budget = (remaining - user_projected) * (1 - reserve)
-        let ambient_fraction = 1.0 - self.config.user_budget_reserve as f64;
+        let reserve = if self.config.user_budget_reserve.is_finite() {
+            self.config.user_budget_reserve.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let ambient_fraction = 1.0 - reserve as f64;
         let ambient_budget = (tokens_remaining - user_projected) * ambient_fraction;
 
         if ambient_budget <= 0.0 {
@@ -232,7 +238,8 @@ impl AdaptiveScheduler {
         let tokens_per_cycle = self
             .usage_log
             .avg_tokens_per_ambient_cycle(5)
-            .unwrap_or(10_000.0); // conservative default
+            .unwrap_or(10_000.0)
+            .max(1.0); // a zero-token cycle must not create an infinite rate
 
         let cycles_available = ambient_budget / tokens_per_cycle;
 
@@ -242,7 +249,7 @@ impl AdaptiveScheduler {
             window_remaining_secs
         };
 
-        let interval = Duration::from_secs_f64(interval_secs);
+        let interval = Duration::try_from_secs_f64(interval_secs).unwrap_or(max);
         self.apply_backoff(interval.clamp(min, max))
     }
 
@@ -269,10 +276,18 @@ impl AdaptiveScheduler {
     // -- internal --
 
     fn apply_backoff(&self, interval: Duration) -> Duration {
-        let min = Duration::from_secs(self.config.min_interval_minutes as u64 * 60);
-        let max = Duration::from_secs(self.config.max_interval_minutes as u64 * 60);
+        let (min, max) = self.interval_bounds();
         let adjusted = interval.saturating_mul(self.backoff_multiplier);
         adjusted.clamp(min, max)
+    }
+
+    fn interval_bounds(&self) -> (Duration, Duration) {
+        let min_minutes = self.config.min_interval_minutes.max(1);
+        let max_minutes = self.config.max_interval_minutes.max(min_minutes);
+        (
+            Duration::from_secs(u64::from(min_minutes) * 60),
+            Duration::from_secs(u64::from(max_minutes) * 60),
+        )
     }
 }
 
@@ -283,6 +298,37 @@ impl AdaptiveScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_scheduler_settings_are_bounded_without_panicking() {
+        let scheduler = AdaptiveScheduler {
+            usage_log: UsageLog {
+                records: Vec::new(),
+                path: PathBuf::new(),
+                unsaved_count: 0,
+            },
+            config: AmbientSchedulerConfig {
+                min_interval_minutes: 10,
+                max_interval_minutes: 0,
+                user_budget_reserve: f32::NAN,
+                ..Default::default()
+            },
+            backoff_multiplier: 64,
+            user_active: false,
+        };
+        let info = RateLimitInfo {
+            limit_tokens: None,
+            remaining_tokens: Some(1_000_000),
+            limit_requests: None,
+            remaining_requests: None,
+            reset_at: None,
+        };
+        assert_eq!(scheduler.calculate_interval(None), Duration::from_secs(600));
+        assert_eq!(
+            scheduler.calculate_interval(Some(&info)),
+            Duration::from_secs(600)
+        );
+    }
 
     fn make_record(source: UsageSource, tokens: u32, mins_ago: i64) -> UsageRecord {
         UsageRecord {

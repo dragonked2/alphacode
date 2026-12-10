@@ -623,6 +623,7 @@ class BridgeService {
   private statusSeq = 0;
   private minValidStatusSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectionTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempts = 0;
 
   private pendingRequests = new Map<
@@ -702,6 +703,9 @@ class BridgeService {
   };
 
   private workspaceFileCache?: WorkspaceFileCache;
+  // Normalize only visited paths, once per immutable workspace snapshot.
+  // Weak keys let expired snapshots and their search indexes be collected.
+  private workspaceSearchPaths = new WeakMap<string[], string[]>();
 
   private providersList: ProviderDescriptor[] = [];
   private providerConnection: ProviderConnectionStatus | null = null;
@@ -724,9 +728,9 @@ class BridgeService {
     }
 
     if (!url) {
-      const port = window.location.port || '9731';
-      const host = window.location.hostname || '127.0.0.1';
-      url = `ws://${host}:${port}/ws`;
+      const authority = window.location.host || '127.0.0.1:9731';
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      url = `${protocol}//${authority}/ws`;
     }
 
     this.setStatus('connecting');
@@ -734,9 +738,20 @@ class BridgeService {
     try {
       const socket = new WebSocket(url);
       this.ws = socket;
+      this.clearConnectionTimer();
+      this.connectionTimer = setTimeout(() => {
+        this.connectionTimer = null;
+        if (this.ws !== socket || socket.readyState !== WebSocket.CONNECTING) return;
+        // Detach before closing so a late event cannot affect a replacement.
+        this.ws = null;
+        socket.close();
+        this.setStatus('disconnected');
+        this.scheduleReconnect(url);
+      }, 15000);
 
       socket.onopen = () => {
         if (this.ws !== socket) return;
+        this.clearConnectionTimer();
         this.reconnectAttempts = 0;
         this.lastOwnedSnapshot = 0;
         this.liveUpdatesSupported = false;
@@ -751,6 +766,8 @@ class BridgeService {
         const subscribePayload = {
           action: 'subscribe',
           working_dir: this.activeWorkingDir || undefined,
+          session_id: this.activeSessionId && this.activeSessionId !== '__companion__'
+            ? this.activeSessionId : undefined,
         };
         this.ws!.send(JSON.stringify(subscribePayload));
 
@@ -768,6 +785,7 @@ class BridgeService {
 
       socket.onclose = () => {
         if (this.ws !== socket) return;
+        this.clearConnectionTimer();
         this.ws = null;
         this.publishInputRequest(null);
         this.setStatus('disconnected');
@@ -804,6 +822,13 @@ class BridgeService {
       clearTimeout(entry.timer);
       entry.reject(err);
       this.pendingRequests.delete(id);
+    }
+  }
+
+  private clearConnectionTimer() {
+    if (this.connectionTimer !== null) {
+      clearTimeout(this.connectionTimer);
+      this.connectionTimer = null;
     }
   }
 
@@ -2208,9 +2233,16 @@ class BridgeService {
     const { files } = await this.listWorkspaceEntries(workingDir);
     const needle = query.toLowerCase().trim().replace(/\\/g, '/');
     if (!needle) return files.slice(0, 100);
+    let normalized = this.workspaceSearchPaths.get(files);
+    if (!normalized) {
+      normalized = [];
+      this.workspaceSearchPaths.set(files, normalized);
+    }
     const matches: string[] = [];
-    for (const path of files) {
-      if (path.toLowerCase().replace(/\\/g, '/').includes(needle)) matches.push(path);
+    for (let index = 0; index < files.length; index++) {
+      const path = files[index];
+      const searchable = normalized[index] ?? (normalized[index] = path.toLowerCase().replace(/\\/g, '/'));
+      if (searchable.includes(needle)) matches.push(path);
       if (matches.length === 100) break;
     }
     return matches;
@@ -3008,6 +3040,7 @@ class BridgeService {
   }
 
   disconnect() {
+    this.clearConnectionTimer();
     this.reconnectAttempts = 0;
     this.workspaceFileCache = undefined;
     this.stopPolling();

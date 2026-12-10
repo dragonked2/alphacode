@@ -59,6 +59,47 @@ test('file mention search matches Windows separators and caps results in source 
   assert.equal(matches[99], 'src/99.rs');
 });
 
+test('file mention searches reuse normalized paths within a snapshot', async () => {
+  const bridge = await loadBridge('file-search-cache');
+  const files = ['SRC/One.rs', 'SRC/Two.rs'];
+  bridge.listWorkspaceEntries = async () => ({ files, folders: [], limited: false });
+  assert.deepEqual(await bridge.fetchFiles('one', '/workspace'), ['SRC/One.rs']);
+  const index = bridge.workspaceSearchPaths.get(files);
+  assert.deepEqual(index, ['src/one.rs', 'src/two.rs']);
+  assert.deepEqual(await bridge.fetchFiles('two', '/workspace'), ['SRC/Two.rs']);
+  assert.equal(bridge.workspaceSearchPaths.get(files), index);
+});
+
+test('a stalled connection retries and ignores stale socket events', async t => {
+  const bridge = await loadBridge('connect-deadline');
+  const originalSocket = globalThis.WebSocket;
+  const sockets = [];
+  class FakeSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 0;
+    constructor(url) { this.url = url; sockets.push(this); }
+    close() { this.readyState = 3; this.onclose?.(); }
+  }
+  globalThis.WebSocket = FakeSocket;
+  t.after(() => { bridge.disconnect(); globalThis.WebSocket = originalSocket; });
+  let deadline;
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    if (delay === 15000) deadline = callback;
+    return 1;
+  });
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+  const retries = [];
+  bridge.scheduleReconnect = url => retries.push(url);
+  bridge.connect('ws://example.invalid/ws');
+  deadline();
+  assert.equal(bridge.getStatus(), 'disconnected');
+  assert.equal(bridge.ws, null);
+  assert.deepEqual(retries, ['ws://example.invalid/ws']);
+  sockets[0].onopen();
+  assert.equal(bridge.getStatus(), 'disconnected');
+});
+
 test('abandoned media previews skip request or decoding as appropriate', async () => {
   const bridge = await loadBridge('cancelled-preview');
   const alreadyCancelled = new AbortController();

@@ -14,6 +14,8 @@ An authorized objective permits ordinary supporting inspections, reversible edit
 
 Execute → inspect the actual result → update evidence → adapt → verify → continue. Planning, todo maintenance, repeated summaries, and tool volume are not progress. Keep enough time and context for validation and delivery.
 
+For broad improvement requests, maintain a coverage ledger for every requested area: the observed problem, concrete change, evidence, remaining limitations, and next action. Do not replace a broad objective with a few easy fixes or describe instructions alone as a runtime improvement. Treat numerical goals such as “10× faster” as measurement targets: name the metric, baseline, workload, and correctness constraints before claiming a gain. Separate local overhead from provider latency and model quality. If checks or builds are explicitly excluded, honor that constraint, label changes unverified, and leave published tags immutable.
+
 ## Recovery and asynchronous work
 
 When a prerequisite is missing, identify the specific action that depends on it and keep working on independent permitted steps. A request to proceed removes redundant confirmation for decisions already delegated and leaves approval and scope requirements in force. Ask once for an unresolved prerequisite only when it is needed for further useful work.

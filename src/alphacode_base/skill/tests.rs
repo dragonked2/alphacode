@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn unclosed_dynamic_context_marker_is_literal_and_terminates() {
+    let content = "prefix !`unclosed command مرحبا";
+    let skill = test_skill("literal-marker", "Test", content);
+    assert_eq!(skill.resolve_dynamic_context(), content);
+}
+
+#[test]
+fn equally_strong_skill_intents_do_not_choose_by_name() {
+    let mut registry = SkillRegistry::default();
+    for name in ["alpha-mode", "beta-mode"] {
+        let mut skill = test_skill(name, "Specialist", "");
+        skill.auto_invoke = true;
+        skill.triggers = vec!["zirconium".into(), "lattice".into()];
+        registry.skills_mut().insert(name.into(), Arc::new(skill));
+    }
+    assert_eq!(
+        registry.find_auto_invoke_match("inspect zirconium lattice"),
+        None
+    );
+    assert_eq!(
+        registry.find_auto_invoke_match("use /alpha-mode for zirconium lattice"),
+        Some("alpha-mode".into())
+    );
+}
+
+#[test]
 fn embedded_skill_rejects_a_mismatched_declared_name() {
     let body = "---\nname: recon-ops\ndescription: Test\n---\n\n# Recon";
     let error = SkillRegistry::parse_embedded_skill("tui-desgin", body, &[]).unwrap_err();

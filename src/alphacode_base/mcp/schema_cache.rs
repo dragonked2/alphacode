@@ -80,6 +80,8 @@ pub fn fingerprint_config(config: &McpServerConfig) -> String {
         0u8.hash(&mut hasher);
     }
     config.shared.hash(&mut hasher);
+    config.transport.hash(&mut hasher);
+    config.url.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
@@ -110,6 +112,9 @@ impl McpSchemaCache {
     /// the current config. A mismatch means the server was reconfigured, so the
     /// stale schemas must not be advertised.
     pub fn tools_for(&self, server: &str, config: &McpServerConfig) -> Option<&[McpToolDef]> {
+        if !config.can_auto_connect() || !config.is_stdio() {
+            return None;
+        }
         let entry = self.servers.get(server)?;
         if entry.fingerprint == fingerprint_config(config) {
             Some(&entry.tools)
@@ -147,8 +152,10 @@ impl McpSchemaCache {
     /// Returns true if anything was pruned.
     pub fn retain_servers(&mut self, current_servers: &[String]) -> bool {
         let before = self.servers.len();
+        let current: std::collections::HashSet<&str> =
+            current_servers.iter().map(String::as_str).collect();
         self.servers
-            .retain(|name, _| current_servers.iter().any(|n| n == name));
+            .retain(|name, _| current.contains(name.as_str()));
         self.servers.len() != before
     }
 
@@ -158,22 +165,12 @@ impl McpSchemaCache {
         let Some(path) = cache_path() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match serde_json::to_string_pretty(self) {
-            Ok(json) => {
-                if let Err(err) = std::fs::write(&path, json) {
-                    crate::logging::error(&format!(
-                        "MCP schema cache: failed to write {}: {}",
-                        path.display(),
-                        err
-                    ));
-                }
-            }
-            Err(err) => {
-                crate::logging::error(&format!("MCP schema cache: failed to serialize: {}", err));
-            }
+        if let Err(err) = crate::storage::write_json_fast(&path, self) {
+            crate::logging::error(&format!(
+                "MCP schema cache: failed to write {}: {}",
+                path.display(),
+                err
+            ));
         }
     }
 
@@ -189,6 +186,13 @@ fn tool_defs_equal(a: &[McpToolDef], b: &[McpToolDef]) -> bool {
     if a.len() != b.len() {
         return false;
     }
+    // Most servers return the same ordered list. Avoid cloning names and
+    // serializing every schema just to discover that nothing changed.
+    if a.iter().zip(b).all(|(a, b)| {
+        a.name == b.name && a.description == b.description && a.input_schema == b.input_schema
+    }) {
+        return true;
+    }
     let key = |t: &McpToolDef| {
         (
             t.name.clone(),
@@ -201,4 +205,49 @@ fn tool_defs_equal(a: &[McpToolDef], b: &[McpToolDef]) -> bool {
     a_keys.sort();
     b_keys.sort();
     a_keys == b_keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config() -> McpServerConfig {
+        serde_json::from_value(json!({"command": "example-server"})).unwrap()
+    }
+
+    #[test]
+    fn disabled_or_unsupported_servers_do_not_advertise_cached_tools() {
+        let mut config = config();
+        let mut cache = McpSchemaCache::default();
+        assert!(cache.update("example", &config, Vec::new()));
+        assert!(cache.tools_for("example", &config).is_some());
+        config.enabled = Some(false);
+        assert!(cache.tools_for("example", &config).is_none());
+        config.enabled = Some(true);
+        config.transport = Some("http".into());
+        assert!(cache.tools_for("example", &config).is_none());
+    }
+
+    #[test]
+    fn transport_changes_invalidate_schema_fingerprint() {
+        let mut config = config();
+        let original = fingerprint_config(&config);
+        config.url = Some("https://example.invalid/mcp".into());
+        assert_ne!(fingerprint_config(&config), original);
+    }
+
+    #[test]
+    fn unchanged_and_reordered_schemas_are_equal_but_schema_edits_are_not() {
+        let tool = |name: &str| serde_json::from_value::<McpToolDef>(json!({
+            "name": name,
+            "inputSchema": {"type": "object"}
+        })).unwrap();
+        let a = vec![tool("first"), tool("second")];
+        assert!(tool_defs_equal(&a, &a));
+        let mut b = vec![tool("second"), tool("first")];
+        assert!(tool_defs_equal(&a, &b));
+        b[0].input_schema = json!({"type": "string"});
+        assert!(!tool_defs_equal(&a, &b));
+    }
 }

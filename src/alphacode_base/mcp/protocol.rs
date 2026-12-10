@@ -273,12 +273,7 @@ impl McpConfig {
 
     /// Save config to a JSON file
     pub fn save_to_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        crate::storage::write_json_secret(path, self)
     }
 
     /// Import MCP servers from Claude Code and Codex CLI on first run.

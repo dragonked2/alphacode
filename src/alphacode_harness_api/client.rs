@@ -17,6 +17,7 @@ const MAX_CONSECUTIVE_UNKNOWN: usize = 100;
 /// Maximum encoded frame size, including its newline. A peer that exceeds
 /// this limit must reconnect; the oversized frame is not drained.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_BLANK_LINES: usize = 100;
 
 /// Errors from reading or writing a frame.
 #[derive(Debug)]
@@ -77,6 +78,7 @@ pub fn read_frame<R: BufRead, T: serde::de::DeserializeOwned>(
     reader: &mut R,
 ) -> Result<T, FrameError> {
     let mut line = String::new();
+    let mut blank_lines = 0usize;
     loop {
         line.clear();
         let n =
@@ -91,6 +93,13 @@ pub fn read_frame<R: BufRead, T: serde::de::DeserializeOwned>(
             return Err(FrameError::Eof);
         }
         if line.trim().is_empty() {
+            blank_lines += 1;
+            if blank_lines >= MAX_BLANK_LINES {
+                return Err(FrameError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "harness API received too many consecutive blank lines",
+                )));
+            }
             continue;
         }
         return Ok(serde_json::from_str(line.trim())?);
@@ -159,6 +168,9 @@ impl<R: BufRead, W: Write> HarnessClient<R, W> {
             }
 
             let frame: ServerFrame = read_frame(&mut self.reader)?;
+            if started.elapsed() >= timeout {
+                return Err(FrameError::Timeout(timeout));
+            }
             if matches!(frame.event, ApiEvent::Unknown) {
                 consecutive_unknowns += 1;
                 if consecutive_unknowns >= MAX_CONSECUTIVE_UNKNOWN {
@@ -175,6 +187,15 @@ impl<R: BufRead, W: Write> HarnessClient<R, W> {
 mod framing_tests {
     use super::{FrameError, MAX_FRAME_BYTES, read_frame};
     use std::io::{self, BufReader, Cursor, Read};
+
+    #[test]
+    fn endless_blank_lines_trip_the_circuit_breaker() {
+        let mut reader = BufReader::new(io::repeat(b'\n'));
+        let result = read_frame::<_, serde_json::Value>(&mut reader);
+        assert!(
+            matches!(result, Err(FrameError::Io(error)) if error.kind() == io::ErrorKind::InvalidData)
+        );
+    }
 
     #[test]
     fn oversized_line_stops_reading_at_the_limit() {
