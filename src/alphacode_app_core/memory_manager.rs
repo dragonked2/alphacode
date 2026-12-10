@@ -584,12 +584,28 @@ mod tests {
                 std::thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..16 {
-                        manager
-                            .update_state(|state| {
+                        let started = std::time::Instant::now();
+                        loop {
+                            let result = manager.update_state(|state| {
                                 std::thread::yield_now();
                                 state.statistics.total_turns += 1;
-                            })
-                            .unwrap();
+                            });
+                            match result {
+                                Ok(_) => break,
+                                Err(error) => {
+                                    // OS file locks do not promise FIFO ordering. A
+                                    // bounded busy response under contention is not
+                                    // a lost update: retry only that response, and
+                                    // keep a deadline so a stuck lock still fails.
+                                    assert!(
+                                        error.to_string().starts_with("Project state is busy:")
+                                            && started.elapsed()
+                                                < std::time::Duration::from_secs(60),
+                                        "state transaction failed: {error:#}"
+                                    );
+                                }
+                            }
+                        }
                     }
                 })
             })
