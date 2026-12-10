@@ -109,7 +109,7 @@ tar = "0.4"
 # the 9.x lineage is intended (and its archive-extraction API is the one
 # the updater builds against) before the next dependency bump.
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
-thiserror = "1"
+thiserror = "2"
 proctitle = "0.1"
 memchr = "2"
 http = "1"
