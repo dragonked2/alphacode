@@ -190,7 +190,7 @@ jobs:
               for path in (bin_path, host_path):
                   zf.write(path, arcname=os.path.basename(path))
           PY
-          unzip -l "${ARCHIVE_BASE}.zip"
+          python -m zipfile -l "${ARCHIVE_BASE}.zip"
 
       # The same structural guards the release runs, applied before signing, so
       # a rehearsal failure is distinguishable from a signing failure.
@@ -205,11 +205,7 @@ jobs:
           python scripts/verify-no-av-triggers.py  "target/$TARGET/release/alphacode.exe"
           python scripts/verify-pe-metadata.py     "target/$TARGET/release/AlphaCode.Desktop.exe"
           python scripts/verify-no-av-triggers.py  "target/$TARGET/release/AlphaCode.Desktop.exe"
-          listing="$(unzip -Z1 "${ARCHIVE_BASE}.zip")"
-          for required in alphacode.exe AlphaCode.Desktop.exe; do
-            grep -qx "$required" <<<"$listing" || {
-              echo "::error::${ARCHIVE_BASE}.zip is missing $required at the archive root"; exit 1; }
-          done
+          python scripts/signpath/archive-tool.py "${ARCHIVE_BASE}.zip"
 
       # Upload the two binaries LOOSE, not as a pre-made zip.
       #

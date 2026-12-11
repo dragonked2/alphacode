@@ -318,7 +318,7 @@ jobs:
               for path in (bin_path, host_path):
                   zf.write(path, arcname=os.path.basename(path))
           PY
-          unzip -l "${ARCHIVE_BASE}.zip"
+          python -m zipfile -l "${ARCHIVE_BASE}.zip"
           python - "${ARCHIVE_BASE}.zip" "${ARCHIVE_BASE}.sha256" <<'PY'
           import hashlib, os, sys
 
@@ -361,13 +361,7 @@ jobs:
           python scripts/verify-pe-metadata.py "target/$TARGET/release/alphacode.exe"
           python scripts/verify-no-av-triggers.py "target/$TARGET/release/AlphaCode.Desktop.exe"
           # The archive must carry both files at its root as siblings.
-          listing="$(unzip -Z1 "${ARCHIVE_BASE}.zip")"
-          for required in alphacode.exe AlphaCode.Desktop.exe; do
-            if ! grep -qx "$required" <<<"$listing"; then
-              echo "::error::${ARCHIVE_BASE}.zip is missing $required at the archive root"
-              exit 1
-            fi
-          done
+          python scripts/signpath/archive-tool.py "${ARCHIVE_BASE}.zip"
           echo "OK: single-PE alphacode.exe with the GUI host shipped separately"
 
 
@@ -554,7 +548,7 @@ jobs:
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           if [ -f "${ARCHIVE_BASE}.zip" ]; then
-            unzip -q "${ARCHIVE_BASE}.zip" -d "$TMP_DIR"
+            python -m zipfile -e "${ARCHIVE_BASE}.zip" "$TMP_DIR"
           elif [ -f "${ARCHIVE_BASE}.tar.gz" ]; then
             tar -xzf "${ARCHIVE_BASE}.tar.gz" -C "$TMP_DIR"
           else
@@ -625,7 +619,7 @@ jobs:
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           if [ -f "${ARCHIVE_BASE}.zip" ]; then
-            unzip -q "${ARCHIVE_BASE}.zip" -d "$TMP_DIR"
+            python -m zipfile -e "${ARCHIVE_BASE}.zip" "$TMP_DIR"
           elif [ -f "${ARCHIVE_BASE}.tar.gz" ]; then
             tar -xzf "${ARCHIVE_BASE}.tar.gz" -C "$TMP_DIR"
           else
