@@ -10,10 +10,6 @@ pub(super) enum WsAuthSource {
     Query,
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "Tungstenite handshake APIs require returning ErrorResponse directly"
-)]
 pub(super) fn extract_ws_auth(
     request: &tokio_tungstenite::tungstenite::handshake::server::Request,
 ) -> std::result::Result<WsAuth, tokio_tungstenite::tungstenite::handshake::server::ErrorResponse> {
@@ -134,10 +130,6 @@ pub(super) struct AuthorizedDevice {
 /// real 401, so clients with revoked/unknown tokens see an auth failure they
 /// can react to (re-pair) instead of an accepted-then-dropped socket that is
 /// indistinguishable from a network problem.
-#[expect(
-    clippy::result_large_err,
-    reason = "Tungstenite handshake APIs require returning ErrorResponse directly"
-)]
 pub(super) fn authorize_ws_device(
     registry: &super::DeviceRegistry,
     token: &str,

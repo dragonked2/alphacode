@@ -367,10 +367,6 @@ async fn handle_ws_connection(
         GATEWAY_HANDSHAKE_TIMEOUT,
         tokio_tungstenite::accept_hdr_async(
             tcp_stream,
-            #[expect(
-                clippy::result_large_err,
-                reason = "Tungstenite handshake APIs require returning ErrorResponse directly"
-            )]
             |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
              response: tokio_tungstenite::tungstenite::handshake::server::Response| {
                 if request.uri().path() != "/ws" {

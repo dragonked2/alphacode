@@ -336,6 +336,10 @@ async fn read_response<S: AsyncRead + Unpin>(
 }
 
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    #[expect(
+        deprecated,
+        reason = "Keep the portable ring backend until native path remapping is available for AWS-LC"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
