@@ -1,0 +1,104 @@
+name: windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published Alphacode version (without v)
+        default: '1.1.41'
+        required: true
+        type: string
+
+concurrency:
+  group: windows-installer-${{ inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      VERSION: ${{ inputs.version }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download and verify signed release payload and compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
+          New-Item -ItemType Directory -Path payload -Force | Out-Null
+          gh release download "v$env:VERSION" --pattern alphacode-windows-x86_64.zip --pattern alphacode-windows-x86_64.sha256
+          if ($LASTEXITCODE) { throw 'Release download failed' }
+          $expected = ((Get-Content alphacode-windows-x86_64.sha256 -Raw) -split '\s+')[0]
+          if ((Get-FileHash alphacode-windows-x86_64.zip).Hash -ne $expected) { throw 'Release checksum mismatch' }
+          Expand-Archive alphacode-windows-x86_64.zip payload
+          Copy-Item LICENSE payload/LICENSE.txt
+          Copy-Item assets/app-icons/alphacode.ico payload/alphacode.ico
+          gh release download is-6_4_3 --repo jrsoftware/issrc --pattern innosetup-6.4.3.exe
+          if ($LASTEXITCODE) { throw 'Compiler download failed' }
+          if ((Get-FileHash innosetup-6.4.3.exe).Hash -ne 'f3c42116542c4cc57263c5ba6c4feabfc49fe771f2f98a79d2f7628b8762723b') { throw 'Compiler checksum mismatch' }
+          if ((Get-AuthenticodeSignature innosetup-6.4.3.exe).Status -ne 'Valid') { throw 'Compiler signature invalid' }
+          $tool = Join-Path $env:RUNNER_TEMP 'inno'
+          $p = Start-Process ./innosetup-6.4.3.exe -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-','/PORTABLE=1',"/DIR=`"$tool`"") -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode) { throw 'Compiler setup failed' }
+          "COMPILER=$tool\ISCC.exe" >> $env:GITHUB_ENV
+      - name: Generate uninstaller for signing
+        shell: pwsh
+        run: ./scripts/windows-installer/build.ps1 -Version $env:VERSION -PayloadDir payload -WorkDir build -Compiler $env:COMPILER -Phase Prepare
+      - uses: actions/upload-artifact@v7
+        id: uninstaller
+        with:
+          name: unsigned-uninstaller
+          path: build/sign-input/Alphacode-Setup-Uninstaller.exe
+          if-no-files-found: error
+      - name: Sign uninstaller
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: windows-installer
+          github-artifact-id: ${{ steps.uninstaller.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-uninstaller
+      - name: Build installer with signed uninstaller
+        shell: pwsh
+        run: ./scripts/windows-installer/build.ps1 -Version $env:VERSION -PayloadDir payload -WorkDir build -Compiler $env:COMPILER -Phase Finish -SignedUninstaller signed-uninstaller/Alphacode-Setup-Uninstaller.exe
+      - uses: actions/upload-artifact@v7
+        id: installer
+        with:
+          name: unsigned-installer
+          path: build/output/Alphacode-Setup-*.exe
+          if-no-files-found: error
+      - name: Sign installer
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: windows-installer
+          github-artifact-id: ${{ steps.installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-installer
+      - name: Verify signed installer and silent install-uninstall
+        shell: pwsh
+        run: |
+          ./scripts/windows-installer/smoke-test.ps1 -Installer "signed-installer/Alphacode-Setup-$env:VERSION-x64.exe" -RequireSigned
+      - name: Publish verified installer and checksum
+        shell: pwsh
+        run: |
+          $file = "signed-installer/Alphacode-Setup-$env:VERSION-x64.exe"
+          $digest = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$file.sha256", "$digest  $([IO.Path]::GetFileName($file))`n", [Text.Encoding]::ASCII)
+          gh release upload "v$env:VERSION" $file "$file.sha256"
+          if ($LASTEXITCODE) { throw 'Installer upload failed' }
