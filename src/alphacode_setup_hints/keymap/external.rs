@@ -113,7 +113,7 @@ fn chord_from_tokens<'a>(
 /// `binding = "Unassigned"` entries are skipped. The `hyperTrigger` value (or a
 /// default of Option) expands any `Hyper+...` binding.
 pub fn parse_omniwm(text: &str) -> Vec<DiscoveredBinding> {
-    let Ok(value) = text.parse::<toml::Value>() else {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
         return Vec::new();
     };
 
@@ -184,7 +184,7 @@ pub fn read_omniwm() -> Vec<DiscoveredBinding> {
 /// cmd-shift-l = ['move right', 'mode main']
 /// ```
 pub fn parse_aerospace(text: &str) -> Vec<DiscoveredBinding> {
-    let Ok(value) = text.parse::<toml::Value>() else {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
         return Vec::new();
     };
     let Some(modes) = value.get("mode").and_then(|m| m.as_table()) else {

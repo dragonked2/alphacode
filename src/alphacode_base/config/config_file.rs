@@ -73,7 +73,7 @@ impl Config {
         if self.sponsors.enabled {
             return;
         }
-        let Ok(doc) = raw.parse::<toml::Value>() else {
+        let Ok(doc) = toml::from_str::<toml::Value>(raw) else {
             return;
         };
         let Some(table) = doc.get("sponsors").and_then(toml::Value::as_table) else {
@@ -200,7 +200,7 @@ impl Config {
         let Ok(content) = std::fs::read_to_string(&path) else {
             return false;
         };
-        let Ok(doc) = content.parse::<toml::Value>() else {
+        let Ok(doc) = toml::from_str::<toml::Value>(&content) else {
             return false;
         };
         let Some(provider) = doc.get("provider").and_then(toml::Value::as_table) else {
