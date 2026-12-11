@@ -581,7 +581,7 @@ impl HttpFlowTool {
                     Some(false)
                 }
             });
-            rows.push(json!({"role":role,"session":actor,"url":url,"status":status,"sample_bytes":body.len(),"sample_sha256":format!("{:x}",Sha256::digest(body.as_bytes())),"body_truncated":truncated,"marker_present":marker_present}));
+            rows.push(json!({"role":role,"session":actor,"url":url,"status":status,"sample_bytes":body.len(),"sample_sha256":hex::encode(Sha256::digest(body.as_bytes())),"body_truncated":truncated,"marker_present":marker_present}));
             if status == 429 {
                 rate_limited = true;
                 break;

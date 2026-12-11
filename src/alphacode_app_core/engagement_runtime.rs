@@ -315,7 +315,10 @@ pub struct EngagementRuntime {
 pub fn path(session: &str) -> Result<PathBuf> {
     Ok(crate::storage::alphacode_dir()?
         .join("engagements")
-        .join(format!("{:x}.json", Sha256::digest(session.as_bytes()))))
+        .join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(session.as_bytes()))
+        )))
 }
 
 pub fn read(session: &str) -> Result<Option<EngagementRuntime>> {
@@ -865,7 +868,7 @@ pub fn publish_hunt_phase(
                 "exclusions":policy.out_of_scope.iter().map(serde_json::to_string).collect::<std::result::Result<Vec<_>, _>>()?,
                 "methods":["tool-specific authorization gates"],
                 "limits":{"requests_per_second":policy.max_rate_rps,"concurrency":policy.max_concurrent},
-                "policy_hash":format!("{:x}", Sha256::digest(serde_json::to_vec(policy)?)), "policy":policy
+                "policy_hash":hex::encode(Sha256::digest(serde_json::to_vec(policy)?)), "policy":policy
             }))?)?;
         }
         HuntPhase::Rank => {
@@ -1025,7 +1028,7 @@ pub fn publish_hunt_phase(
                         assessment.evidence_needed_for_higher.join("; ")
                     ));
                 }
-                let id = format!("{:x}", Sha256::digest(finding.id.as_bytes()));
+                let id = hex::encode(Sha256::digest(finding.id.as_bytes()));
                 let evidence_and_logs = state
                     .proofs
                     .get(&finding.id)
@@ -1104,18 +1107,15 @@ pub fn reserve_setup(session: &str, call: &str, input: &Value) -> Result<()> {
     }
     url.set_query(None);
     url.set_fragment(None);
-    let key = format!(
-        "{:x}",
-        Sha256::digest(format!(
-            "{}:{}:{}",
-            input["session"],
-            input["method"]
-                .as_str()
-                .unwrap_or("GET")
-                .to_ascii_uppercase(),
-            url
-        ))
-    );
+    let key = hex::encode(Sha256::digest(format!(
+        "{}:{}:{}",
+        input["session"],
+        input["method"]
+            .as_str()
+            .unwrap_or("GET")
+            .to_ascii_uppercase(),
+        url
+    )));
     update(session, |state| {
         ensure!(
             !state.setup_intents.contains_key(&key),
@@ -1236,14 +1236,15 @@ pub fn observe(
         receipt.failed = failed;
         receipt.elapsed_ms = elapsed_ms;
         receipt.completed_at = Some(chrono::Utc::now().to_rfc3339());
-        receipt.sha256 = Some(format!("{:x}", Sha256::digest(output.as_bytes())));
+        receipt.sha256 = Some(hex::encode(Sha256::digest(output.as_bytes())));
         if state.setup_intents.values().any(|id| id == call) && !failed {
             let captured = HttpExchange::parse_http_transcript(tool, input, output)
                 .and_then(|exchange| exchange.response_body)
                 .unwrap_or_else(|| output.into());
-            let secret_path = hunt_directory(session)?
-                .join("secrets")
-                .join(format!("{:x}.json", Sha256::digest(call.as_bytes())));
+            let secret_path = hunt_directory(session)?.join("secrets").join(format!(
+                "{}.json",
+                hex::encode(Sha256::digest(call.as_bytes()))
+            ));
             crate::alphacode_security_core::research_session::write_private_atomic(
                 &secret_path,
                 &serde_json::to_vec(&json!({"call_id":call,"response":captured}))?,

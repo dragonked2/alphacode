@@ -292,7 +292,7 @@ impl MainBrain {
                     "criteria": &spec.acceptance_criteria, "model": &spec.model,
                     "max_depth": spec.max_depth,
                 });
-                let digest = format!("{:x}", Sha256::digest(definition.to_string().as_bytes()));
+                let digest = hex::encode(Sha256::digest(definition.to_string().as_bytes()));
                 spec.id = format!("worker-{}-{}-{}", state.run_id, phase.id, &digest[..16]);
                 (!state.agent_specs.contains_key(&spec.id)
                     && !state.active_agents.contains(&spec.id)

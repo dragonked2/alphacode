@@ -329,11 +329,23 @@ pub(super) fn is_syncable_session_stem(stem: &str) -> bool {
 
 pub(super) fn sha256_file(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
+    use std::io::Read as _;
     let mut file = std::fs::File::open(path)
         .map_err(|err| anyhow::anyhow!("failed to open {}: {err}", path.display()))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
-        .map_err(|err| anyhow::anyhow!("failed to hash {}: {err}", path.display()))?;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => {
+                result.map_err(|err| anyhow::anyhow!("failed to hash {}: {err}", path.display()))?
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -1160,4 +1172,28 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
 #[cfg(not(unix))]
 pub(super) fn is_executable_file(path: &Path) -> bool {
     path.is_file()
+}
+
+#[cfg(test)]
+mod hash_tests {
+    #[test]
+    fn streaming_file_hash_matches_known_digests_across_buffer_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.json");
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(
+            super::sha256_file(&path).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(
+            super::sha256_file(&path).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        std::fs::write(&path, vec![b'a'; 131_073]).unwrap();
+        assert_eq!(
+            super::sha256_file(&path).unwrap(),
+            "7e009ea4ef882e385b3c0bcbbfa8d009bb0a633bdd764415c09182ee0e75da73"
+        );
+    }
 }

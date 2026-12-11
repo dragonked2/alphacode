@@ -263,7 +263,7 @@ fn test_parse_sha256sums_accepts_standard_and_binary_lines() {
 #[test]
 fn test_verify_asset_checksum_text_accepts_matching_digest() {
     let bytes = b"hello update";
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = hex::encode(Sha256::digest(bytes));
     let contents = format!("{}  alphacode-linux-x86_64.tar.gz\n", digest);
     verify_asset_checksum_text(&contents, "alphacode-linux-x86_64.tar.gz", bytes).unwrap();
 }

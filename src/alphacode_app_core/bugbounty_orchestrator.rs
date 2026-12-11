@@ -2049,7 +2049,7 @@ impl BugBountyOrchestrator {
                         use sha2::{Digest, Sha256};
                         // Content identity is stable across retries and parallel
                         // completions; a collection length is neither.
-                        let digest = format!("{:x}", Sha256::digest(line.as_bytes()));
+                        let digest = hex::encode(Sha256::digest(line.as_bytes()));
                         // Scanner signals become discovered leads, never validated findings.
                         if let Some(target) = line.split_whitespace().find(|part| {
                             part.starts_with("https://") || part.starts_with("http://")

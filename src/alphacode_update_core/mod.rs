@@ -510,7 +510,7 @@ pub fn parse_sha256sums(contents: &str) -> Result<HashMap<String, String>> {
 
 pub fn verify_asset_checksum_text(contents: &str, asset_name: &str, bytes: &[u8]) -> Result<()> {
     let checksums = parse_sha256sums(contents)?;
-    let actual = format!("{:x}", Sha256::digest(bytes));
+    let actual = hex::encode(Sha256::digest(bytes));
 
     // Try exact match first.
     if let Some(expected) = checksums.get(asset_name) {
@@ -924,7 +924,7 @@ mod tests {
     #[test]
     fn checksum_verification_accepts_matching_digest() {
         let bytes = b"hello world";
-        let digest = format!("{:x}", Sha256::digest(bytes));
+        let digest = hex::encode(Sha256::digest(bytes));
         let sums = format!("{}  alphacode-linux-x86_64\n", digest);
         verify_asset_checksum_text(&sums, "alphacode-linux-x86_64", bytes).unwrap();
     }
