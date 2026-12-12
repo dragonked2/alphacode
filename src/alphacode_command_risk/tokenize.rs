@@ -4,6 +4,13 @@
 //! to answer "which words are targets of a destructive command", and it is
 //! written to **fail loud rather than quiet**: when it cannot understand
 //! something it marks the segment as opaque so the caller escalates.
+//!
+//! Command substitution is the one piece of shell structure it does
+//! track: inside `$(...)` or backticks, spaces and operator characters
+//! are word content, not syntax. Without that, a word like
+//! `out_$(date +%s).html` split at the space inside the substitution,
+//! and the truncated fragment — not the path the command actually
+//! writes — was graded as the destructive target.
 
 /// One shell word plus the classification bits the assessor needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +182,13 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     let mut quoted = false;
     let mut chars = command.chars().peekable();
     let mut pending_redirect = false;
+    // Depth of `$(` nesting and whether the cursor is inside backticks.
+    // While either is active, whitespace and operator characters belong
+    // to the word being accumulated. An unbalanced `$(` simply leaves
+    // the rest of the line as one opaque word, which the path layer
+    // grades as a runtime-computed target — fail loud, as designed.
+    let mut substitution_depth: usize = 0;
+    let mut in_backticks = false;
 
     macro_rules! flush {
         () => {
@@ -248,23 +262,70 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     }
                 }
             }
-            ' ' | '\t' => flush!(),
+            ' ' | '\t' => {
+                if substitution_depth > 0 || in_backticks {
+                    has_content = true;
+                    current.push(c);
+                } else {
+                    flush!()
+                }
+            }
             '\n' | ';' => {
-                flush!();
-                let mut op = Token::word(c.to_string());
-                op.is_operator = true;
-                tokens.push(op);
+                if substitution_depth > 0 || in_backticks {
+                    has_content = true;
+                    current.push(c);
+                } else {
+                    flush!();
+                    let mut op = Token::word(c.to_string());
+                    op.is_operator = true;
+                    tokens.push(op);
+                }
             }
             '&' | '|' => {
-                flush!();
-                let mut text = c.to_string();
-                if chars.peek() == Some(&c) {
-                    text.push(c);
-                    chars.next();
+                if substitution_depth > 0 || in_backticks {
+                    has_content = true;
+                    current.push(c);
+                } else {
+                    flush!();
+                    let mut text = c.to_string();
+                    if chars.peek() == Some(&c) {
+                        text.push(c);
+                        chars.next();
+                    }
+                    let mut op = Token::word(text);
+                    op.is_operator = true;
+                    tokens.push(op);
                 }
-                let mut op = Token::word(text);
-                op.is_operator = true;
-                tokens.push(op);
+            }
+            '$' => {
+                has_content = true;
+                current.push('$');
+                if chars.peek() == Some(&'(') {
+                    chars.next();
+                    current.push('(');
+                    substitution_depth += 1;
+                }
+            }
+            '`' => {
+                has_content = true;
+                in_backticks = !in_backticks;
+                current.push('`');
+            }
+            '(' => {
+                has_content = true;
+                if substitution_depth > 0 {
+                    substitution_depth += 1;
+                }
+                current.push('(');
+            }
+            ')' => {
+                has_content = true;
+                substitution_depth = substitution_depth.saturating_sub(1);
+                current.push(')');
+            }
+            '>' if substitution_depth > 0 || in_backticks => {
+                has_content = true;
+                current.push('>');
             }
             '>' => {
                 // An all-digits word immediately before `>` is the redirect's
@@ -312,7 +373,14 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                     pending_redirect = true;
                 }
             }
-            '<' => flush!(),
+            '<' => {
+                if substitution_depth > 0 || in_backticks {
+                    has_content = true;
+                    current.push('<');
+                } else {
+                    flush!()
+                }
+            }
             // `#` at the start of a word opens a comment running to the end of
             // the line; nothing inside it is a token. `foo#bar` keeps its `#`
             // because `has_content` is already set, matching POSIX.
@@ -331,7 +399,12 @@ pub fn tokenize(command: &str) -> Vec<Token> {
             // A dangling redirect flag is left alone rather than consumed:
             // `cmd > #f` is malformed shell, and treating `#f` as the write
             // target keeps it graded instead of dropping it.
-            '#' if !has_content && current.is_empty() && !pending_redirect => {
+            '#' if !has_content
+                && current.is_empty()
+                && !pending_redirect
+                && substitution_depth == 0
+                && !in_backticks =>
+            {
                 while let Some(&next) = chars.peek() {
                     if next == '\n' {
                         break;

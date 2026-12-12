@@ -231,6 +231,119 @@ pub fn has_unresolved_substitution(raw: &str) -> bool {
     remainder.contains(['$', '`', '%'])
 }
 
+/// The literal directory a runtime-computed target still names, when
+/// every substitution in `expanded` is confined to its final component.
+///
+/// `headers_$(date +%s)` writes one file into a fully literal
+/// directory: only the file's *name* is computed, not where it lives.
+/// The substitution branch of [`classify_target`] used to escalate
+/// such a target with a concrete target — and so hold it — purely
+/// because a `$` appeared somewhere in the string, even when the
+/// resolved path had already proved the directory. Returns the
+/// directory when the confinement holds; `None` when a substitution
+/// sits in a directory component (`$(pwd)/loot`, `$UNKNOWN_DIR/loot`)
+/// or there is no literal directory at all, in which case the existing
+/// runtime-computed escalation applies unchanged.
+pub fn literal_directory_before_substitution(expanded: &Path) -> Option<PathBuf> {
+    let text = expanded.to_string_lossy();
+    let first = text.find(['$', '`', '%'])?;
+    let prefix = &text[..first];
+    let separator = prefix.rfind(['/', '\\'])?;
+    // Strip every substitution span from the remainder: if a literal
+    // separator survives outside one, a later component is also named
+    // by the string, so the substitution is not confined to the tail.
+    let remainder = strip_substitution_spans(&text[first..]);
+    if remainder.contains(['/', '\\']) {
+        return None;
+    }
+    if separator == 0 {
+        return Some(PathBuf::from("/"));
+    }
+    Some(PathBuf::from(&prefix[..separator]))
+}
+
+/// Remove `$(...)`, `` `...` ``, `${...}`, `$VAR`, and `%VAR%` spans
+/// from `text`, leaving only the literal characters between them, so a
+/// caller can ask what a string still names once the computed parts
+/// are gone — without evaluating any substitution. Unbalanced spans
+/// consume the rest of the string, matching the tokenizer's fail-loud
+/// treatment of an unbalanced `$(`.
+fn strip_substitution_spans(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => {
+                for q in chars.by_ref() {
+                    if q == '`' {
+                        break;
+                    }
+                }
+            }
+            '$' => match chars.peek() {
+                Some('(') => {
+                    chars.next();
+                    let mut depth = 1usize;
+                    for q in chars.by_ref() {
+                        match q {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Some('{') => {
+                    chars.next();
+                    for q in chars.by_ref() {
+                        if q == '}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    while let Some(&q) = chars.peek() {
+                        if q.is_ascii_alphanumeric() || q == '_' {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            },
+            '%' => {
+                // A `%VAR%` span. A lone `%` (a format string, a
+                // modulo) is literal text and stays.
+                let mut name = String::new();
+                let mut closed = false;
+                while let Some(&q) = chars.peek() {
+                    if q == '%' {
+                        chars.next();
+                        closed = true;
+                        break;
+                    }
+                    if q.is_ascii_alphanumeric() || q == '_' {
+                        name.push(q);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                if !closed {
+                    out.push('%');
+                    out.push_str(&name);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Resolve `~`, `$HOME`, and relative paths into something comparable.
 ///
 /// This is lexical only: it never touches the filesystem, so it is safe to call
@@ -641,6 +754,36 @@ pub fn classify_target(
     // resolves (home family, `$TMPDIR`, `$ALPHACODE_SCRATCH_DIR`) have a
     // known value and were graded on their merits above.
     if has_unresolved_substitution(raw) {
+        // A substitution confined to the final component leaves the
+        // directory fully literal, and the directory was already
+        // graded on its merits: the catastrophic check on the resolved
+        // path runs before this branch, so a protected directory still
+        // denies outright. When the literal directory is inside the
+        // working directory or a disposable directory, the blast
+        // radius is one file in a known place — the same bounded shape
+        // as the in-tree glob above — so the finding stays at Confirm
+        // tier *without* a concrete target, which stage 2 surfaces
+        // without holding. (Held non-interactively, the concrete-target
+        // form cost a real hunt its recon writes: a `curl -D` into the
+        // session's own `.alphacode/recon/` was held as destruction
+        // because a `$(date +%s)` in the file name made the whole path
+        // "computed at runtime".) A substitution in a directory
+        // component, or a literal directory anywhere else, keeps the
+        // concrete target and the hold, unchanged.
+        if let Some(directory) = literal_directory_before_substitution(expanded)
+            && !is_catastrophic_target(&directory, ctx)
+            && (is_inside_working_dir(&directory, ctx) || is_disposable_path(&directory))
+        {
+            return Some(RiskFinding {
+                level: RiskLevel::Confirm,
+                reason: "only the final component of the target is computed at \
+                         runtime; its directory is inside the working directory \
+                         or a disposable directory, so the blast radius is \
+                         bounded"
+                    .to_string(),
+                target: None,
+            });
+        }
         return Some(RiskFinding {
             level: RiskLevel::Confirm,
             reason: "target is computed at runtime (variable or command \

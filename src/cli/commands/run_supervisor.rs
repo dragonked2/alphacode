@@ -89,7 +89,7 @@ pub struct ProgressSample {
     pub last_activity_age_secs: Option<u64>,
 }
 
-fn sample_session(session_id: &str) -> ProgressSample {
+pub(crate) fn sample_session(session_id: &str) -> ProgressSample {
     match crate::session_metrics::snapshot(session_id, Duration::from_secs(3600)) {
         Some(snapshot) => ProgressSample {
             cumulative_tokens: snapshot.cumulative_total_tokens,
@@ -246,13 +246,28 @@ impl std::error::Error for StallError {}
 /// burn the budget the resume was meant to save.
 pub const AUTO_RESUME_CONTINUATION_MESSAGE: &str = "The previous turn stalled at the transport layer — no response arrived — and the run supervisor aborted it. Your session state is intact: todos, findings ledger, coverage ledger and all recorded evidence are preserved. Continue the task from where you left off. Do not restart from scratch, and do not repeat probes whose results are already recorded.";
 
-/// Default bound on stall auto-resumes per `alphacode run` invocation.
+/// Default bound on *consecutive no-progress* stall auto-resumes per
+/// `alphacode run` invocation.
 pub const DEFAULT_MAX_AUTO_RESUMES: u32 = 3;
 
 /// Env override for the auto-resume bound (`ALPHACODE_RUN_AUTO_RESUME`).
-/// `0` disables auto-resume; an unparseable value falls back to the
-/// default rather than disabling a safety behaviour by typo.
+/// The value is the number of consecutive stalls with no intervening
+/// progress the run tolerates before giving up; a resume that yields
+/// new progress re-arms it. `0` disables auto-resume; an unparseable
+/// value falls back to the default rather than disabling a safety
+/// behaviour by typo.
 pub const AUTO_RESUME_ENV: &str = "ALPHACODE_RUN_AUTO_RESUME";
+
+/// Default hard cap on total auto-resumes in one invocation, however
+/// productive the session is between stalls.
+pub const DEFAULT_MAX_TOTAL_AUTO_RESUMES: u32 = 60;
+
+/// Env override for the total auto-resume cap
+/// (`ALPHACODE_RUN_AUTO_RESUME_MAX_TOTAL`). Each resume still costs a
+/// full stall window of wall clock, so without a total cap a provider
+/// that hangs on nearly every turn would keep one invocation waiting
+/// out the outage indefinitely.
+pub const AUTO_RESUME_MAX_TOTAL_ENV: &str = "ALPHACODE_RUN_AUTO_RESUME_MAX_TOTAL";
 
 /// Whether a stalled run may auto-resume, and how many times.
 ///
@@ -265,30 +280,111 @@ pub const AUTO_RESUME_ENV: &str = "ALPHACODE_RUN_AUTO_RESUME";
 /// (no progress at all, or progress then silence) are the shape a
 /// fresh turn can actually recover from, as the AlphaBench run
 /// showed: two transport stalls, then a manual resume completed.
+///
+/// The budget is progress-keyed rather than a flat count. A flat count
+/// is the wrong shape for a provider that hangs about once per turn:
+/// every attempt makes a few productive turns and then stalls, so a
+/// flat budget of 3 is exhausted within minutes even though the
+/// session is demonstrably alive — one unattended hunt burned a flat
+/// budget at zero findings while every resume recovered cleanly and no
+/// work was lost. Only a streak of stalls with no progress between
+/// them counts toward exhaustion; the total cap still terminates a
+/// session that trickles forever.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AutoResumePolicy {
-    pub max_resumes: u32,
+    /// Consecutive stalls with no progress between them that exhaust
+    /// the budget. `0` disables auto-resume entirely.
+    pub max_consecutive_no_progress: u32,
+    /// Total resumes allowed in one invocation regardless of progress.
+    pub max_total_resumes: u32,
 }
 
 impl AutoResumePolicy {
     pub fn from_env() -> Self {
-        Self::from_value(std::env::var(AUTO_RESUME_ENV).ok().as_deref())
+        Self::from_values(
+            std::env::var(AUTO_RESUME_ENV).ok().as_deref(),
+            std::env::var(AUTO_RESUME_MAX_TOTAL_ENV).ok().as_deref(),
+        )
     }
 
-    fn from_value(raw: Option<&str>) -> Self {
-        let max_resumes = raw
+    fn from_values(raw: Option<&str>, raw_total: Option<&str>) -> Self {
+        let max_consecutive_no_progress = raw
             .and_then(|value| value.trim().parse::<u32>().ok())
             .unwrap_or(DEFAULT_MAX_AUTO_RESUMES);
-        Self { max_resumes }
+        let max_total_resumes = raw_total
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_MAX_TOTAL_AUTO_RESUMES);
+        Self {
+            max_consecutive_no_progress,
+            max_total_resumes,
+        }
+    }
+}
+
+/// Stateful resume budget for one `run` invocation. The run loop feeds
+/// it each stall's session-cumulative progress counters (the same
+/// snapshot the supervisor records on the stall report) and the budget
+/// decides whether the loop may resume. Pure state machine — no clock,
+/// no I/O — so the exhaustion rules are unit-testable without a
+/// session.
+#[derive(Clone, Debug)]
+pub struct ResumeBudget {
+    policy: AutoResumePolicy,
+    last_turns: u64,
+    last_tokens: u64,
+    consecutive_no_progress: u32,
+    total_resumes: u32,
+}
+
+impl ResumeBudget {
+    /// `baseline` is the session's cumulative progress when the
+    /// invocation started (zeroes for a fresh session), so a stall is
+    /// judged against progress made since the previous stall, never
+    /// against progress that predates this invocation.
+    pub fn new(policy: AutoResumePolicy, baseline: &ProgressSample) -> Self {
+        Self {
+            policy,
+            last_turns: baseline.turns,
+            last_tokens: baseline.cumulative_tokens,
+            consecutive_no_progress: 0,
+            total_resumes: 0,
+        }
     }
 
-    /// Whether one more resume is allowed after `resumes_used` so far.
-    pub fn allows(&self, kind: StallKind, resumes_used: u32) -> bool {
-        resumes_used < self.max_resumes
-            && matches!(
-                kind,
-                StallKind::NoProgress | StallKind::StalledAfterProgress
-            )
+    /// Record a stall and decide whether the run may auto-resume.
+    /// Progress — either counter strictly advancing since the previous
+    /// stall — re-arms the consecutive budget; a stall with no progress
+    /// spends one unit of it.
+    pub fn record_stall(&mut self, kind: StallKind, sample: &ProgressSample) -> bool {
+        if self.policy.max_consecutive_no_progress == 0
+            || matches!(kind, StallKind::DeadlineExceeded)
+        {
+            return false;
+        }
+        let progressed =
+            sample.turns > self.last_turns || sample.cumulative_tokens > self.last_tokens;
+        if progressed {
+            self.consecutive_no_progress = 0;
+        } else {
+            self.consecutive_no_progress = self.consecutive_no_progress.saturating_add(1);
+        }
+        self.last_turns = self.last_turns.max(sample.turns);
+        self.last_tokens = self.last_tokens.max(sample.cumulative_tokens);
+        if self.consecutive_no_progress > self.policy.max_consecutive_no_progress
+            || self.total_resumes >= self.policy.max_total_resumes
+        {
+            return false;
+        }
+        self.total_resumes = self.total_resumes.saturating_add(1);
+        true
+    }
+
+    pub fn total_resumes(&self) -> u32 {
+        self.total_resumes
+    }
+
+    pub fn consecutive_no_progress(&self) -> u32 {
+        self.consecutive_no_progress
     }
 }
 
@@ -701,26 +797,96 @@ mod tests {
         assert_eq!(typed.kind(), StallKind::NoProgress);
     }
 
+    fn progress_sample(turns: u64, tokens: u64) -> ProgressSample {
+        ProgressSample {
+            cumulative_tokens: tokens,
+            turns,
+            last_activity_age_secs: Some(0),
+        }
+    }
+
     #[test]
-    fn auto_resume_policy_bounds_transport_stalls_only() {
-        let policy = AutoResumePolicy::from_value(None);
-        assert_eq!(policy.max_resumes, DEFAULT_MAX_AUTO_RESUMES);
-        // Transport stalls resume, up to the bound.
-        assert!(policy.allows(StallKind::NoProgress, 0));
-        assert!(policy.allows(
-            StallKind::StalledAfterProgress,
-            DEFAULT_MAX_AUTO_RESUMES - 1
-        ));
-        assert!(!policy.allows(StallKind::NoProgress, DEFAULT_MAX_AUTO_RESUMES));
-        // A deadline abort never auto-resumes.
-        assert!(!policy.allows(StallKind::DeadlineExceeded, 0));
-        // Explicit 0 disables; junk falls back to the default.
-        let disabled = AutoResumePolicy::from_value(Some("0"));
-        assert!(!disabled.allows(StallKind::NoProgress, 0));
+    fn auto_resume_policy_parses_bounds() {
+        let policy = AutoResumePolicy::from_values(None, None);
+        assert_eq!(policy.max_consecutive_no_progress, DEFAULT_MAX_AUTO_RESUMES);
+        assert_eq!(policy.max_total_resumes, DEFAULT_MAX_TOTAL_AUTO_RESUMES);
+        // Explicit values parse (with whitespace); junk falls back.
         assert_eq!(
-            AutoResumePolicy::from_value(Some("soon")).max_resumes,
+            AutoResumePolicy::from_values(Some(" 5 "), None).max_consecutive_no_progress,
+            5
+        );
+        assert_eq!(
+            AutoResumePolicy::from_values(Some("soon"), None).max_consecutive_no_progress,
             DEFAULT_MAX_AUTO_RESUMES
         );
-        assert_eq!(AutoResumePolicy::from_value(Some(" 5 ")).max_resumes, 5);
+        let both = AutoResumePolicy::from_values(Some("2"), Some("9"));
+        assert_eq!(both.max_consecutive_no_progress, 2);
+        assert_eq!(both.max_total_resumes, 9);
+        assert_eq!(
+            AutoResumePolicy::from_values(None, Some("junk")).max_total_resumes,
+            DEFAULT_MAX_TOTAL_AUTO_RESUMES
+        );
+    }
+
+    #[test]
+    fn resume_budget_rearms_on_progress() {
+        // The hunt shape: a few productive turns, then a stall, over
+        // and over. Every stall follows progress, so the budget never
+        // exhausts — the flat pre-fix budget died after 3 of these.
+        let policy = AutoResumePolicy::from_values(Some("3"), Some("60"));
+        let mut budget = ResumeBudget::new(policy, &progress_sample(0, 0));
+        for round in 1..=10u64 {
+            assert!(
+                budget.record_stall(
+                    StallKind::StalledAfterProgress,
+                    &progress_sample(round * 4, round * 1_000),
+                ),
+                "stall {round} after progress must resume"
+            );
+            assert_eq!(budget.consecutive_no_progress(), 0);
+        }
+        assert_eq!(budget.total_resumes(), 10);
+    }
+
+    #[test]
+    fn resume_budget_exhausts_on_consecutive_no_progress() {
+        // A genuinely dead session: counters never move. Exactly the
+        // configured number of resumes is granted, then it stops.
+        let policy = AutoResumePolicy::from_values(Some("3"), Some("60"));
+        let mut budget = ResumeBudget::new(policy, &progress_sample(2, 500));
+        let frozen = progress_sample(2, 500);
+        assert!(budget.record_stall(StallKind::NoProgress, &frozen));
+        assert!(budget.record_stall(StallKind::NoProgress, &frozen));
+        assert!(budget.record_stall(StallKind::NoProgress, &frozen));
+        assert!(!budget.record_stall(StallKind::NoProgress, &frozen));
+        assert_eq!(budget.total_resumes(), 3);
+        // Progress after exhaustion does not resurrect the invocation:
+        // the run has already been handed back as failed by then, and
+        // the budget is per-invocation state.
+        let mut budget = ResumeBudget::new(policy, &progress_sample(0, 0));
+        assert!(budget.record_stall(StallKind::NoProgress, &progress_sample(0, 0)));
+        assert!(budget.record_stall(StallKind::NoProgress, &progress_sample(3, 10)));
+        assert_eq!(budget.consecutive_no_progress(), 0);
+    }
+
+    #[test]
+    fn resume_budget_total_cap_bounds_a_trickling_session() {
+        // Progress every time, but the total cap still terminates the
+        // invocation: each resume costs a full stall window.
+        let policy = AutoResumePolicy::from_values(Some("3"), Some("2"));
+        let mut budget = ResumeBudget::new(policy, &progress_sample(0, 0));
+        assert!(budget.record_stall(StallKind::NoProgress, &progress_sample(1, 10)));
+        assert!(budget.record_stall(StallKind::NoProgress, &progress_sample(2, 20)));
+        assert!(!budget.record_stall(StallKind::NoProgress, &progress_sample(3, 30)));
+    }
+
+    #[test]
+    fn resume_budget_never_resumes_deadlines_or_when_disabled() {
+        let policy = AutoResumePolicy::from_values(None, None);
+        let mut budget = ResumeBudget::new(policy, &progress_sample(0, 0));
+        assert!(!budget.record_stall(StallKind::DeadlineExceeded, &progress_sample(9, 9)));
+        let disabled = AutoResumePolicy::from_values(Some("0"), Some("60"));
+        let mut budget = ResumeBudget::new(disabled, &progress_sample(0, 0));
+        assert!(!budget.record_stall(StallKind::NoProgress, &progress_sample(9, 9)));
     }
 }

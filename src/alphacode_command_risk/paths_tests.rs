@@ -14,6 +14,7 @@
 
 use super::{
     ProtectedPaths, RiskContext, RiskLevel, classify_target, expand, is_catastrophic_target,
+    literal_directory_before_substitution,
 };
 use std::path::{Path, PathBuf};
 
@@ -353,4 +354,48 @@ fn a_protected_directory_named_temp_is_not_exempt() {
             "`{path}` is a protected system path, not a disposable temp root"
         );
     }
+}
+
+/// The bounded substitution rule keys on the literal directory, and
+/// only when the substitution is confined to the final component.
+#[test]
+fn literal_directory_requires_a_tail_confined_substitution() {
+    // Tail-confined: the directory is fully literal.
+    assert_eq!(
+        literal_directory_before_substitution(Path::new(
+            "/home/hunter/project/.alphacode/recon/headers_$(date +%s)"
+        )),
+        Some(PathBuf::from("/home/hunter/project/.alphacode/recon"))
+    );
+    assert_eq!(
+        literal_directory_before_substitution(Path::new("/tmp/out_`date`.log")),
+        Some(PathBuf::from("/tmp"))
+    );
+    assert_eq!(
+        literal_directory_before_substitution(Path::new("/srv/data/report_$YEAR.pdf")),
+        Some(PathBuf::from("/srv/data"))
+    );
+    // A substitution in a directory component computes the directory
+    // itself: no literal directory is named.
+    assert_eq!(
+        literal_directory_before_substitution(Path::new("/home/hunter/project/$(pwd)/loot")),
+        None
+    );
+    assert_eq!(
+        literal_directory_before_substitution(Path::new("/home/hunter/$UNKNOWN_DIR/loot")),
+        None
+    );
+    assert_eq!(
+        literal_directory_before_substitution(Path::new("/home/hunter/recon_$(date)/loot")),
+        None
+    );
+    // No substitution at all, and no directory at all.
+    assert_eq!(
+        literal_directory_before_substitution(Path::new("/tmp/plain.txt")),
+        None
+    );
+    assert_eq!(
+        literal_directory_before_substitution(Path::new("loot_$(date)")),
+        None
+    );
 }
