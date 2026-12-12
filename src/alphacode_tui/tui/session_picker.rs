@@ -1335,7 +1335,9 @@ impl SessionPicker {
         let _ = self.poll_preview_load();
         self.ensure_selected_preview_loading();
 
-        let Some(session) = self.selected_session().cloned() else {
+        // Borrow the selected transcript: cloning SessionInfo copies every
+        // preview message and its search index even when the render cache hits.
+        let Some(session) = self.selected_session() else {
             let paragraph = Paragraph::new("No session selected")
                 .block(block.title_bottom(" Tab sessions "))
                 .style(Style::default().fg(role_color(Role::MutedText)));
@@ -1365,12 +1367,18 @@ impl SessionPicker {
             return;
         }
 
+        let preview_still_loading = session.messages_preview.is_empty()
+            && self
+                .pending_preview_load
+                .as_ref()
+                .is_some_and(|pending| pending.session_id == session.id);
+
         // Build (or reuse) the fully-wrapped preview content. The expensive
         // markdown render + wrap only runs on a cache miss; scrolling, focus
         // changes, and idle redraws reuse the cached wrapped lines. This mirrors
         // the main chat viewport, whose prepared frame is cached the same way.
         let key = PreviewCacheKey {
-            content_hash: self.preview_content_hash(&session, centered, diff_mode),
+            content_hash: self.preview_content_hash(session, centered, diff_mode),
             inner_width: inner.width,
             inner_height: inner.height,
             centered,
@@ -1383,7 +1391,7 @@ impl SessionPicker {
             .as_ref()
             .is_some_and(|cache| cache.key == key);
         if !cache_valid {
-            let rebuilt = self.build_preview_cache(&session, area, inner, key, align, diff_mode);
+            let rebuilt = self.build_preview_cache(session, area, inner, key, align, diff_mode);
             self.preview_cache = Some(rebuilt);
         }
         // Read cache geometry through a short-lived borrow so the scroll-offset
@@ -1413,11 +1421,6 @@ impl SessionPicker {
         // frame and the populated transcript stays pinned at the top, hiding the
         // sticky "previous prompt" header that should appear once we snap to the
         // bottom.
-        let preview_still_loading = session.messages_preview.is_empty()
-            && self
-                .pending_preview_load
-                .as_ref()
-                .is_some_and(|pending| pending.session_id == session.id);
         if self.auto_scroll_preview {
             // When a search is active and the selected session has a match in the
             // preview body, scroll the first hit into view (a few lines of lead-in

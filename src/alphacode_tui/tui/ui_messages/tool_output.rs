@@ -534,6 +534,22 @@ pub(crate) fn render_tool_message(
         }
     }
 
+    // Recovery guidance must survive collapsed output: the summary often
+    // consumes its entire budget on the bridge's wrapper error.
+    if is_error
+        && tool_key == "browser"
+        && row_width > 4
+        && let Some((_, hint)) = msg.content.split_once("Hint:")
+    {
+        let hint = crate::alphacode_tui_render::single_line_text(hint.trim());
+        for part in split_by_display_width(&format!("Next: {hint}"), row_width - 4) {
+            lines.push(Line::from(vec![
+                Span::raw("    "),
+                Span::styled(part, Style::default().fg(dim_color())),
+            ]));
+        }
+    }
+
     if is_error
         && tool_key == "bash"
         && (details_visible

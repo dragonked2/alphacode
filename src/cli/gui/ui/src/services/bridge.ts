@@ -6,7 +6,7 @@ import { loadPreferredModel, savePreferredModel, needsPreferredModel, type Prefe
 import type { TodoDisplayStatus } from '../utils/workflowState';
 import type { TurnOutcome, TurnTiming } from '../utils/turnTiming';
 import { reconcileSteers, type SteerEntry } from '../utils/steerQueue';
-import { imageListKey } from '../utils/imageSource';
+import { sameImageSources } from '../utils/imageSource';
 
 export type PromptImage = [mime: string, data: string];
 
@@ -38,6 +38,21 @@ export interface ToolCall {
   result?: string;
   status: 'pending' | 'running' | 'done' | 'error';
   durationMs?: number;
+}
+
+/** Retain unchanged tool output without serializing potentially megabytes of logs. */
+function reconcileToolCalls(previous: ToolCall[] | undefined, incoming: ToolCall[] | undefined): ToolCall[] | undefined {
+  if (!previous || !incoming) return incoming;
+  let unchanged = previous.length === incoming.length;
+  const tools = incoming.map((tool, index) => {
+    const old = previous[index];
+    if (old && old.id === tool.id && old.name === tool.name && old.status === tool.status
+      && old.result === tool.result && old.durationMs === tool.durationMs
+      && (old.args === tool.args || JSON.stringify(old.args) === JSON.stringify(tool.args))) return old;
+    unchanged = false;
+    return tool;
+  });
+  return unchanged ? previous : tools;
 }
 
 export interface AgentStatus {
@@ -621,6 +636,8 @@ class BridgeService {
   // Persistent assistant message tracking across polls
   private activeAssistantMsgId: string | null = null;
   private lastAssistantSignature = '';
+  private lastAssistantTools: ToolCall[] | undefined;
+  private lastAssistantImages: string[] | undefined;
   private lastAssistantText = '';
   private lastAssistantThinking: string | undefined;
   private lastAssistantStreaming: boolean | null = null;
@@ -952,6 +969,8 @@ class BridgeService {
       this.resetWorkflow();
       this.activeAssistantMsgId = null;
       this.lastAssistantSignature = '';
+      this.lastAssistantTools = undefined;
+      this.lastAssistantImages = undefined;
       this.lastAssistantStreaming = false;
       this.modelInfo = {
         model: '',
@@ -1006,14 +1025,21 @@ class BridgeService {
     }
     const statusReqId = `status-${++this.statusSeq}`;
     this.activeStatusRequest = { id: statusReqId, deadline: now + 10000 };
-    this.ws.send(
-      JSON.stringify({
-        action: 'status',
-        request_id: statusReqId,
-        session_id: this.activeSessionId,
-        include_workflow: this.workflowRequested,
-      }),
-    );
+    try {
+      this.ws.send(
+        JSON.stringify({
+          action: 'status',
+          request_id: statusReqId,
+          session_id: this.activeSessionId,
+          include_workflow: this.workflowRequested,
+        }),
+      );
+    } catch (error) {
+      // A socket can fail between the ready-state check and send. Do not
+      // leave a phantom in-flight request or abort the polling timer loop.
+      this.activeStatusRequest = undefined;
+      console.warn('Failed to send status request:', error);
+    }
   }
 
   private scheduleNextPoll(delayMs?: number) {
@@ -1620,7 +1646,7 @@ class BridgeService {
     // Parse structured live_tools
     const rawTools =
       isOwnedActive && Array.isArray(data.live_tools) ? (data.live_tools as Array<Record<string, unknown>>) : [];
-    const toolCalls: ToolCall[] | undefined =
+    const toolCalls = reconcileToolCalls(this.lastAssistantTools,
       rawTools.length > 0
         ? rawTools.map((t, idx) => {
             const outputStr = t.output ? String(t.output) : '';
@@ -1644,7 +1670,7 @@ class BridgeService {
               status: (t.status as ToolCall['status']) || 'running',
             };
           })
-        : undefined;
+        : undefined);
 
     // Extract images if present. Prefer the pixel-bearing `side_pane_images`
     // (base64) so the image renders inline even though the generated-image path
@@ -1717,10 +1743,6 @@ class BridgeService {
 
     const signature = JSON.stringify({
       thinkingActive,
-      toolCalls,
-      // Cheap identity: the images are base64 data URLs, so stringifying the
-      // whole list here would re-serialize megabytes on every poll.
-      imageKey: imageListKey(images),
       effectiveBusy,
       completed,
       workDurationMs: !effectiveBusy ? this.turnTiming.durationMs : null,
@@ -1731,6 +1753,8 @@ class BridgeService {
       this.activeAssistantMsgId &&
       this.lastAssistantText === displayContent &&
       this.lastAssistantThinking === thinkingText &&
+      this.lastAssistantTools === toolCalls &&
+      sameImageSources(this.lastAssistantImages, images) &&
       this.lastAssistantSignature === signature &&
       this.lastAssistantStreaming === effectiveBusy
     ) {
@@ -1747,6 +1771,8 @@ class BridgeService {
     }
 
     this.lastAssistantSignature = signature;
+    this.lastAssistantTools = toolCalls;
+    this.lastAssistantImages = images;
     this.lastAssistantText = displayContent;
     this.lastAssistantThinking = thinkingText;
     this.lastAssistantStreaming = effectiveBusy;
@@ -1801,6 +1827,8 @@ class BridgeService {
 
     this.activeAssistantMsgId = crypto.randomUUID();
     this.lastAssistantSignature = '';
+    this.lastAssistantTools = undefined;
+    this.lastAssistantImages = undefined;
     this.lastAssistantStreaming = true;
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = true;
@@ -1823,11 +1851,17 @@ class BridgeService {
       this.submittedPromptId = id;
       const chosenEffort = effort.toLowerCase();
       const currentEffort = this.modelInfo.effort.toLowerCase();
-      this.ws.send(JSON.stringify({
-        action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content, images,
-        model: model && model !== this.modelInfo.model ? model : undefined,
-        effort: chosenEffort && chosenEffort !== 'auto' && chosenEffort !== currentEffort ? chosenEffort : undefined,
-      }));
+      try {
+        this.ws.send(JSON.stringify({
+          action: 'prompt', request_id: id, session_id: targetSessionId, prompt: content, images,
+          model: model && model !== this.modelInfo.model ? model : undefined,
+          effort: chosenEffort && chosenEffort !== 'auto' && chosenEffort !== currentEffort ? chosenEffort : undefined,
+        }));
+      } catch {
+        this.submittedPromptId = undefined;
+        this.failStreamingTurn('The prompt could not be sent. Check the chat before retrying.');
+        return userMsg;
+      }
       if (!this.liveUpdatesSupported) this.scheduleNextPoll(60);
     } else {
       this.failStreamingTurn('AlphaCode is disconnected. Wait for it to reconnect before retrying.');

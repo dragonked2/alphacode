@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 
@@ -24,6 +25,47 @@ type SessionAgents = Arc<RwLock<HashMap<String, Arc<Mutex<Agent>>>>>;
 type ChannelSubscriptions = Arc<RwLock<HashMap<String, HashMap<String, HashSet<String>>>>>;
 
 const INPUT_SHELL_MAX_OUTPUT_LEN: usize = 30_000;
+
+/// Keep a bounded prefix, but drain through EOF so a full pipe cannot block
+/// the child. The extra byte preserves the existing truncation indicator.
+async fn drain_input_shell_stream(mut reader: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let cap = INPUT_SHELL_MAX_OUTPUT_LEN + 1;
+    let mut captured = Vec::with_capacity(cap);
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(captured);
+        }
+        let keep = read.min(cap.saturating_sub(captured.len()));
+        captured.extend_from_slice(&chunk[..keep]);
+    }
+}
+
+async fn bounded_input_shell_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    cmd.kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("Input shell stdout was not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("Input shell stderr was not piped"))?;
+    // Read both pipes while waiting: draining one after the other deadlocks
+    // commands that fill stderr while the parent is waiting for stdout EOF.
+    let (stdout, stderr, status) = tokio::try_join!(
+        drain_input_shell_stream(stdout),
+        drain_input_shell_stream(stderr),
+        child.wait(),
+    )?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// Strip every control character from a client-supplied session title.
 ///
@@ -220,7 +262,7 @@ pub(super) fn handle_input_shell(
             cmd.current_dir(dir);
         }
 
-        let result = match cmd.output().await {
+        let result = match bounded_input_shell_output(&mut cmd).await {
             Ok(output) => {
                 let (combined_output, truncated) =
                     combine_input_shell_output(&output.stdout, &output.stderr);
@@ -1195,6 +1237,70 @@ pub(super) async fn handle_agent_task(
                 retry_after_secs,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod input_shell_capture_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn noisy_input_shell_stream_is_bounded_and_drained_through_eof() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (captured, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(drain_input_shell_stream(reader), async move {
+                for _ in 0..1024 {
+                    writer.write_all(&[b'x'; 1024]).await.unwrap();
+                }
+            })
+        })
+        .await
+        .expect("draining beyond the cap must not block the writer");
+        let captured = captured.unwrap();
+        assert_eq!(captured.len(), INPUT_SHELL_MAX_OUTPUT_LEN + 1);
+        let (text, truncated) = combine_input_shell_output(&captured, b"");
+        assert!(truncated);
+        assert!(text.ends_with("… output truncated"));
+    }
+
+    #[tokio::test]
+    async fn input_shell_drains_simultaneous_stdout_and_stderr_floods() {
+        #[cfg(windows)]
+        let command = "for /L %i in (1,1,10000) do @(echo stdout & echo stderr 1>&2)";
+        #[cfg(not(windows))]
+        let command =
+            "for ((i=0;i<10000;i++)); do printf 'stdout\\n'; printf 'stderr\\n' >&2; done";
+        let mut cmd = build_input_shell_command(command);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            bounded_input_shell_output(&mut cmd),
+        )
+        .await
+        .expect("both pipes must drain without deadlocking")
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), INPUT_SHELL_MAX_OUTPUT_LEN + 1);
+        assert_eq!(output.stderr.len(), INPUT_SHELL_MAX_OUTPUT_LEN + 1);
+    }
+
+    #[tokio::test]
+    async fn input_shell_preserves_both_streams_and_exit_status() {
+        #[cfg(windows)]
+        let command = "echo hello & echo warning 1>&2 & exit /b 7";
+        #[cfg(not(windows))]
+        let command = "printf hello; printf warning >&2; exit 7";
+        let mut cmd = build_input_shell_command(command);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = bounded_input_shell_output(&mut cmd).await.unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("hello"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("warning"));
     }
 }
 
