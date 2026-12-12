@@ -38,7 +38,7 @@
 
 ## Candidate measurements
 
-- Same local `alphax@q4_k_m:2` / LM Studio setup and `hello` reproduction:
+- Same local `kingorouter@q4_k_m:2` / LM Studio setup and `hello` reproduction:
   prior failed-run estimate was about 30,465 prefix tokens; candidate estimate
   was 147 prefix tokens, with zero tool schemas. Candidate provider usage was
   355 input and 158 output tokens.

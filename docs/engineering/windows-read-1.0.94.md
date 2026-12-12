@@ -29,7 +29,7 @@ macOS test/cache cleanup, with test debug symbols disabled to reduce artifacts.
 Release publication remains gated on successful CI for the exact source commit,
 all eight platform builds, packaged version checks, and combined checksums.
 
-Follow-up corrections: AlphaX automatic routes use a product label instead of
+Follow-up corrections: KingoRouter automatic routes use a product label instead of
 upstream URLs, including stale remote picker catalogs. Remote effort selection
 is forwarded only to the server, avoiding an unsupported-effort error from the
 local stand-in. Todo accepts active/started/in-progress aliases as in_progress.

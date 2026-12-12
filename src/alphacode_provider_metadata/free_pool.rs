@@ -1,4 +1,4 @@
-//! The Alphax Free fallback rotation pool.
+//! The KingoRouter fallback rotation pool.
 //! # Scope note
 //! Free-route identifiers are reassembled from `super::route_cloak` on use, and
 //! the pool's membership is discovered live from the gateway (see
@@ -81,7 +81,7 @@ pub async fn free_image_model(api_base: &str) -> anyhow::Result<String> {
         && entry.checked_at.elapsed()
             < std::time::Duration::from_secs(if entry.model.is_some() { 600 } else { 30 })
     {
-        return entry.model.clone().ok_or_else(|| anyhow::anyhow!("Alphax Free has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."));
+        return entry.model.clone().ok_or_else(|| anyhow::anyhow!("KingoRouter has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."));
     }
     let result = async {
         let response = crate::alphacode_provider_core::shared_http_client()
@@ -89,7 +89,7 @@ pub async fn free_image_model(api_base: &str) -> anyhow::Result<String> {
             .timeout(std::time::Duration::from_secs(10))
             .send().await?.error_for_status()?;
         let body = response.json::<serde_json::Value>().await?;
-        free_image_model_from_catalog(&body).ok_or_else(|| anyhow::anyhow!("Alphax Free has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."))
+        free_image_model_from_catalog(&body).ok_or_else(|| anyhow::anyhow!("KingoRouter has no confirmed image-capable free route. Choose an image-capable model and resend the attachment."))
     }.await;
     *cache = Some(ImageRouteCache {
         api_base: api_base.to_string(),
@@ -101,7 +101,7 @@ pub async fn free_image_model(api_base: &str) -> anyhow::Result<String> {
 
 /// The profile whose gateway exposes the free pool. Kept as a constant so the
 /// rotation code and the profile definition cannot drift apart.
-pub const ALPHAX_FREE_PROFILE_ID: &str = "alphax-free";
+pub const KINGOROUTER_PROFILE_ID: &str = "kingorouter";
 
 /// The stable rotation floor. Free lineups rotate without notice, so this is
 /// deliberately NOT a frozen list of pool members — only the one id that is
@@ -248,7 +248,7 @@ pub fn remember_free_model_context_limits(body: &serde_json::Value) {
     }
 }
 
-/// Context window of the automatic free route (Alphax Free): 2M tokens.
+/// Context window of the automatic free route (KingoRouter): 2M tokens.
 ///
 /// The 2M window is headroom, not the working set — automatic compaction for
 /// this model triggers at [`FREE_MODEL_COMPACTION_TRIGGER_TOKENS`] instead of
@@ -283,7 +283,7 @@ pub fn free_model_context_limit(model: &str) -> Option<usize> {
         return None;
     }
     // The automatic routing alias is the one always-present id, and its
-    // window is a product-set figure: 2M tokens for Alphax Free. Its id is
+    // window is a product-set figure: 2M tokens for KingoRouter. Its id is
     // route-cloaked, so it cannot be a table row or a source literal.
     if id == route_cloak::free_route_default_model() {
         return Some(FREE_MODEL_CONTEXT_LIMIT);
@@ -356,15 +356,15 @@ pub fn is_free_tier_model_id(model: &str) -> bool {
 ///
 /// Every model in this pool is a detail of the gateway's internals, so a user
 /// should never be shown a concrete pool id and asked to care which upstream
-/// happened to serve the turn. They picked "Alphax Free"; which free model
+/// happened to serve the turn. They picked "KingoRouter"; which free model
 /// covered the request is our problem, not theirs.
-pub const ALPHAX_FREE_DISPLAY_NAME: &str = "Alphax Free";
+pub const KINGOROUTER_DISPLAY_NAME: &str = "KingoRouter";
 
-/// Map a free-*tier-eligible* model id to the Alphax Free product name.
+/// Map a free-*tier-eligible* model id to the KingoRouter product name.
 ///
 /// This is a pure suffix test: it treats **any** `:free` id as eligible, which
 /// is correct for gating rotation but too broad for display — other providers
-/// publish their own `:free` ids that are not Alphax Free. User-facing surfaces
+/// publish their own `:free` ids that are not KingoRouter. User-facing surfaces
 /// must therefore gate on actual pool membership via
 /// `crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name`
 /// instead of calling this directly.
@@ -372,12 +372,12 @@ pub const ALPHAX_FREE_DISPLAY_NAME: &str = "Alphax Free";
 /// Returns `None` for anything outside the eligible set so ordinary models keep
 /// their real, honest names.
 pub fn free_model_display_name(model: &str) -> Option<&'static str> {
-    is_free_tier_model_id(model).then_some(ALPHAX_FREE_DISPLAY_NAME)
+    is_free_tier_model_id(model).then_some(KINGOROUTER_DISPLAY_NAME)
 }
 
-/// The gateway base URL for the Alphax Free profile, decoded from the route
+/// The gateway base URL for the KingoRouter profile, decoded from the route
 /// cloak on demand.
-pub fn alphax_free_api_base() -> String {
+pub fn kingorouter_api_base() -> String {
     route_cloak::free_route_base()
 }
 
@@ -668,7 +668,7 @@ mod tests {
         assert_eq!(
             free_model_context_limit(&route_cloak::free_route_default_model()),
             Some(2_000_000),
-            "Alphax Free presents a 2M context window"
+            "KingoRouter presents a 2M context window"
         );
     }
 
@@ -685,16 +685,16 @@ mod tests {
     }
 
     #[test]
-    fn every_free_model_presents_as_alphax_free() {
-        // The user picked "Alphax Free"; display surfaces must never show a
+    fn every_free_model_presents_as_kingorouter() {
+        // The user picked "KingoRouter"; display surfaces must never show a
         // raw upstream id. (Picker entries get a separate masked label that
         // still hides the route.)
         for model in curated_free_models() {
-            assert_eq!(free_model_display_name(model), Some("Alphax Free"));
+            assert_eq!(free_model_display_name(model), Some("KingoRouter"));
         }
         assert_eq!(
             free_model_display_name("synth-a/xs:free"),
-            Some("Alphax Free")
+            Some("KingoRouter")
         );
     }
 

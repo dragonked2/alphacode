@@ -41,9 +41,11 @@ pub(super) struct ProviderConnections {
 }
 
 fn provider_for_id(id: &str) -> Option<LoginProviderDescriptor> {
-    crate::provider_catalog::cli_login_providers()
-        .into_iter()
-        .find(|provider| provider.id == id && provider.target != LoginProviderTarget::AutoImport)
+    // Resolve by id/alias rather than from the visible list: an opt-in provider
+    // (the free gateway) is hidden from `cli_login_providers()` until revealed,
+    // but must still resolve for direct lookups such as this one.
+    crate::provider_catalog::resolve_login_provider(id)
+        .filter(|provider| provider.target != LoginProviderTarget::AutoImport)
 }
 
 fn supports_key(provider: LoginProviderDescriptor) -> bool {
@@ -545,7 +547,7 @@ mod tests {
         // The free provider's profile declares that no API key is required,
         // so an empty key field must proceed (the CLI treats it as an
         // optional prompt), never fail with "Enter an API key".
-        let free = provider_for_id("alphax-free").expect("free provider exists");
+        let free = provider_for_id("kingorouter").expect("free provider exists");
         assert!(!provider_requires_api_key(&free, "api_key"));
         assert_eq!(
             connect_gate(&free, "api_key", "", false),

@@ -68,7 +68,7 @@ is outside OneDrive at `C:\Users\or0to\AppData\Local\Temp\alphacode-target`.
   passed. Evaluation runner: 14 passed.
 - Live smoke evaluation: 2/2 tasks passed independent verification and completion
   receipts using `1.1.4-dev (20c9c833, dirty)`, a debug build, an isolated app home,
-  and the Alphax Free automatic route. Agent times were 49.55 and 42.89 seconds;
+  and the KingoRouter automatic route. Agent times were 49.55 and 42.89 seconds;
   each verifier took about 0.15 seconds. Per-task timeout was 180 seconds. This
   is a two-task smoke result, not a general or comparative coding benchmark.
 - Ignored tests and live terminal latency scenarios are not established by these

@@ -129,59 +129,69 @@ impl SessionPicker {
             return vec![Span::styled(text.to_string(), base)];
         }
 
-        let chars: Vec<char> = text.chars().collect();
-        let lower: String = text.to_lowercase();
-        // Map lowercased byte offsets back to char indices so multi-byte and
-        // case-folding-width changes can't desync the mask.
-        let lower_chars: Vec<char> = lower.chars().collect();
+        use unicode_segmentation::UnicodeSegmentation;
 
-        let mut mask = vec![false; lower_chars.len()];
+        let lower = text.to_lowercase();
+        let mut mask = vec![false; lower.len()];
         let mut any = false;
         for token in tokens {
-            if token.is_empty() || token.chars().count() > lower_chars.len() {
+            if token.is_empty() {
                 continue;
             }
-            let needle: Vec<char> = token.chars().collect();
-            let needle_len = needle.len();
-            let mut i = 0;
-            while i + needle_len <= lower_chars.len() {
-                if lower_chars[i..i + needle_len] == needle[..] {
-                    for slot in mask.iter_mut().skip(i).take(needle_len) {
-                        *slot = true;
-                    }
-                    any = true;
-                    i += needle_len;
-                } else {
-                    i += 1;
-                }
+            // Advance one scalar after each hit so overlapping matches survive.
+            let mut offset = 0;
+            while let Some(found) = lower[offset..].find(token.as_str()) {
+                let start = offset + found;
+                mask[start..start + token.len()].fill(true);
+                any = true;
+                let Some(character) = lower[start..].chars().next() else {
+                    break;
+                };
+                offset = start + character.len_utf8();
             }
         }
-
         if !any {
-            return vec![Span::styled(text.to_string(), base)];
-        }
-
-        // The lowercase char count can differ from the original char count when
-        // case folding changes length (rare); fall back to no highlight rather
-        // than risk a slice mismatch.
-        if mask.len() != chars.len() {
             return vec![Span::styled(text.to_string(), base)];
         }
 
         let highlight = base
             .fg(role_color(Role::Accent))
             .add_modifier(Modifier::BOLD);
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        let mut idx = 0;
-        while idx < chars.len() {
-            let hot = mask[idx];
-            let start = idx;
-            while idx < chars.len() && mask[idx] == hot {
-                idx += 1;
+        let mut spans = Vec::new();
+        let mut lower_offset = 0;
+        let mut segment_start = 0;
+        let mut previous_hot = None;
+        // Project lowercase byte offsets onto whole original graphemes, even
+        // when a scalar expands on lowercasing. Never split a joined glyph.
+        for (offset, grapheme) in text.grapheme_indices(true) {
+            let lower_len: usize = grapheme
+                .chars()
+                .flat_map(char::to_lowercase)
+                .map(char::len_utf8)
+                .sum();
+            let hot = mask[lower_offset..lower_offset + lower_len]
+                .iter()
+                .any(|hot| *hot);
+            if let Some(previous) = previous_hot
+                && previous != hot
+            {
+                spans.push(Span::styled(
+                    text[segment_start..offset].to_string(),
+                    if previous { highlight } else { base },
+                ));
+                segment_start = offset;
             }
-            let segment: String = chars[start..idx].iter().collect();
-            spans.push(Span::styled(segment, if hot { highlight } else { base }));
+            previous_hot = Some(hot);
+            lower_offset += lower_len;
         }
+        spans.push(Span::styled(
+            text[segment_start..].to_string(),
+            if previous_hot == Some(true) {
+                highlight
+            } else {
+                base
+            },
+        ));
         spans
     }
 

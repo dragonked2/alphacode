@@ -174,12 +174,12 @@ fn right_fact_stack_shows_the_free_route_name_once() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
     // The free route's provider label restates its tier: provider
-    // "Alphax Free", model "Free". The stack used to show both, stacked —
+    // "KingoRouter", model "Free". The stack used to show both, stacked —
     // one fact wearing two rows.
     let mut state = fact_test_state(String::new(), false);
-    state.provider_name = Some("Alphax Free".to_string());
+    state.provider_name = Some("KingoRouter".to_string());
     state.provider_model = Some("free".to_string());
-    state.info_widget_data.provider_name = Some("Alphax Free".to_string());
+    state.info_widget_data.provider_name = Some("KingoRouter".to_string());
     state.info_widget_data.model = Some("free".to_string());
     state.info_widget_data.auth_method = info_widget::AuthMethod::Unknown;
     state.info_widget_data.reasoning_effort = None;
@@ -194,7 +194,7 @@ fn right_fact_stack_shows_the_free_route_name_once() {
     let rows = buffer_rows(&terminal);
     // The claim is about the fact stack, so count only rows at or below the
     // transcript: the header's identity line legitimately names the model
-    // and provider as well ("◆ AlphaCode · Free · Alphax Free"), and it is
+    // and provider as well ("◆ AlphaCode · Free · KingoRouter"), and it is
     // not a fact-stack row.
     let layout = crate::alphacode_tui::tui::ui::last_layout_snapshot().expect("layout snapshot");
     let below_header = &rows[layout.messages_area.y as usize..];
@@ -209,7 +209,7 @@ fn right_fact_stack_shows_the_free_route_name_once() {
         rows.join("\n")
     );
     assert!(
-        free_rows[0].contains("Alphax Free"),
+        free_rows[0].contains("KingoRouter"),
         "the surviving row keeps the informative label:\n{}",
         rows.join("\n")
     );

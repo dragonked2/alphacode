@@ -11,7 +11,7 @@ that support it. It intentionally separates measured results from targets.
   delivery, cancellation recovery, and bounded previews for long tool output.
 - Provider selection has cached catalogs, explicit fallback routes, retry and
   failover classification, capability checks, and safe model display names.
-- The Alphax Free route exposes one automatic selection while keeping internal
+- The KingoRouter route exposes one automatic selection while keeping internal
   rotation private to the routing layer.
 - The agent runtime has bounded phase budgets, parallel read-only tool plans,
   verification gates, resumable background work, and transcript recovery.

@@ -1198,14 +1198,14 @@ fn post_auth_model_selection_picks_flagship_for_every_ranked_provider() {
             &["zai-org/glm-5.3-flash"],
             "zai-org/glm-5.3-flash",
         ),
-        // Alphax Free now serves the whole free pool. the automatic routing
+        // KingoRouter now serves the whole free pool. the automatic routing
         // alias must still win when a paid row sorts ahead of it, and the
         // rest of the pool must never outrank it either: the default is the
         // user's first choice and rotation handles the rest on demand.
         (
-            "alphax-free",
-            "openai-compatible:alphax-free",
-            "Alphax Free",
+            "kingorouter",
+            "openai-compatible:kingorouter",
+            "KingoRouter",
             &[
                 "deepseek-v4-flash",
                 "openai/gpt-5.4",

@@ -1,14 +1,9 @@
-use super::loading::session_matches_picker_query;
+use super::loading::session_matches_picker_tokens;
 use super::*;
 
 impl SessionPicker {
     fn normalized_search_query(query: &str) -> String {
         query.trim().to_lowercase()
-    }
-
-    /// Check if a session matches the current search query.
-    fn session_matches_search(session: &SessionInfo, query: &str) -> bool {
-        session_matches_picker_query(session, query)
     }
 
     fn all_session_refs(&self) -> Vec<SessionRef> {
@@ -48,11 +43,12 @@ impl SessionPicker {
             self.all_session_refs()
         };
 
+        let tokens: Vec<_> = normalized.split_whitespace().collect();
         let matches = candidates
             .into_iter()
             .filter(|session_ref| {
                 self.session_by_ref(*session_ref)
-                    .is_some_and(|session| Self::session_matches_search(session, &normalized))
+                    .is_some_and(|session| session_matches_picker_tokens(session, &tokens))
             })
             .collect::<Vec<_>>();
 

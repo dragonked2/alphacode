@@ -24,14 +24,14 @@ pub async fn run_single_message_command(
     // The resolved provider can reveal the free route under a key the
     // pre-init route key did not name (a profile chosen outside the CLI
     // flags); hold that route's slot too in that case.
-    if provider.name() == crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID
+    if provider.name() == crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID
         && route_guards.iter().all(|guard| {
-            guard.route() != crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID
+            guard.route() != crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID
         })
     {
         route_guards.push(
             super::route_guard::RouteGuard::acquire(
-                crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID,
+                crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID,
             )
             .await?,
         );

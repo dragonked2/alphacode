@@ -1,10 +1,10 @@
-//! Model labels and usage metadata for Alphax Free.
+//! Model labels and usage metadata for KingoRouter.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::alphacode_provider_metadata::free_pool::{
-    ALPHAX_FREE_DISPLAY_NAME, is_free_tier_model_id, merge_pool,
+    KINGOROUTER_DISPLAY_NAME, is_free_tier_model_id, merge_pool,
 };
 use crate::alphacode_provider_metadata::route_cloak;
 // The curated floor is only asserted against, never used at runtime: rotation
@@ -79,17 +79,17 @@ pub fn effective_free_pool() -> Vec<String> {
     merge_pool(&discovered)
 }
 
-/// The user-visible product name for a model that belongs to the Alphax Free
+/// The user-visible product name for a model that belongs to the KingoRouter
 /// pool, or `None` when the model is not part of it.
 ///
 /// Membership is decided by the pool itself — the curated floor plus whatever
 /// the gateway refresh discovered — and deliberately *not* by the `:free`
 /// suffix. Other providers publish their own `:free` ids (Token Harbor's
-/// catalog, for one) that are not Alphax Free; labelling those with the product
+/// catalog, for one) that are not KingoRouter; labelling those with the product
 /// name hid the real model the user selected, so the picker and header read
-/// "Alphax Free" for a provider the user never logged into. Only a model the
-/// Alphax Free gateway actually serves may present as
-/// [`ALPHAX_FREE_DISPLAY_NAME`].
+/// "KingoRouter" for a provider the user never logged into. Only a model the
+/// KingoRouter gateway actually serves may present as
+/// [`KINGOROUTER_DISPLAY_NAME`].
 pub fn free_pool_display_name(model: &str) -> Option<&'static str> {
     let model = model.trim();
     if model.is_empty() {
@@ -102,14 +102,14 @@ pub fn free_pool_display_name(model: &str) -> Option<&'static str> {
         || refreshed_pool()
             .lock()
             .is_ok_and(|pool| pool.iter().any(|id| id == model));
-    is_member.then_some(ALPHAX_FREE_DISPLAY_NAME)
+    is_member.then_some(KINGOROUTER_DISPLAY_NAME)
 }
 
 /// Inverse of [`free_pool_display_name`]: turn the product label a user-facing
 /// surface shows back into the model id that should be sent to the gateway.
 ///
 /// Display surfaces intentionally collapse the pool onto one row labelled
-/// "Alphax Free", and those surfaces then feed the user's choice back to the
+/// "KingoRouter", and those surfaces then feed the user's choice back to the
 /// session as if it were a model id. Without this resolver that round trip
 /// sends the *label* upstream, which is not a routable model, so picking the
 /// pool row from the desktop picker failed. Resolving to the automatic routing
@@ -129,7 +129,7 @@ pub fn resolve_free_pool_model_selection(model: &str) -> Option<&'static str> {
         .strip_suffix("(automatic)")
         .map(str::trim_end)
         .unwrap_or(model);
-    if !base.eq_ignore_ascii_case(ALPHAX_FREE_DISPLAY_NAME) {
+    if !base.eq_ignore_ascii_case(KINGOROUTER_DISPLAY_NAME) {
         return None;
     }
     Some(route_cloak::leaked_free_route_default_model())
@@ -138,13 +138,13 @@ pub fn resolve_free_pool_model_selection(model: &str) -> Option<&'static str> {
 /// The model-name segment of a free-pool member id, for picker rows that list
 /// concrete pool members, or `None` when the label does not apply.
 ///
-/// When discovery lands, the Alphax Free picker gains a row per pool member so
+/// When discovery lands, the KingoRouter picker gains a row per pool member so
 /// a favourite can be pinned directly. Those rows are labelled only with the
 /// member's model-name segment — everything before the `/` is a gateway routing
 /// namespace and the `:free` marker is the gateway's tier tag, and neither is
 /// ours to advertise. The automatic routing alias is excluded: it already
 /// presents under its product name (`free_model_display_name` collapses to
-/// "Alphax Free"), which is what the default row should keep showing.
+/// "KingoRouter"), which is what the default row should keep showing.
 ///
 /// Membership is the same pool-backed check [`free_pool_display_name`] uses, so
 /// a `:free` id from another provider's catalog never picks up this label.
@@ -211,21 +211,21 @@ mod tests {
     }
 
     #[test]
-    fn only_pool_members_present_as_alphax_free() {
+    fn only_pool_members_present_as_kingorouter() {
         let _guard = test_lock();
         reset();
         seed_pool(&["synthetic/pool-a:free"]);
         // The floor alias carries the product name.
         assert_eq!(
             free_pool_display_name(&route_cloak::free_route_default_model()),
-            Some(ALPHAX_FREE_DISPLAY_NAME)
+            Some(KINGOROUTER_DISPLAY_NAME)
         );
         assert_eq!(
             free_pool_display_name("synthetic/pool-a:free"),
-            Some(ALPHAX_FREE_DISPLAY_NAME)
+            Some(KINGOROUTER_DISPLAY_NAME)
         );
         // A `:free` id from a different provider is not in the pool and must
-        // keep its real name rather than borrowing the Alphax Free product name.
+        // keep its real name rather than borrowing the KingoRouter product name.
         assert_eq!(free_pool_display_name("tokenharbor/qwen3-max:free"), None);
         assert_eq!(free_pool_display_name("openai/gpt-5.4"), None);
         assert_eq!(free_pool_display_name(""), None);
@@ -239,17 +239,17 @@ mod tests {
         // as a routable id, otherwise selecting the pool row sends our own UI
         // copy upstream as a model name.
         assert_eq!(
-            resolve_free_pool_model_selection(ALPHAX_FREE_DISPLAY_NAME),
+            resolve_free_pool_model_selection(KINGOROUTER_DISPLAY_NAME),
             Some(route_cloak::free_route_default_model().as_str())
         );
         // The picker decorates the automatic row; the marker must not defeat
         // the lookup.
         assert_eq!(
-            resolve_free_pool_model_selection("Alphax Free (automatic)"),
+            resolve_free_pool_model_selection("KingoRouter (automatic)"),
             Some(route_cloak::free_route_default_model().as_str())
         );
         assert_eq!(
-            resolve_free_pool_model_selection("  alphax free  "),
+            resolve_free_pool_model_selection("  kingorouter free  "),
             Some(route_cloak::free_route_default_model().as_str())
         );
         // Real model ids are never rewritten by this helper.
@@ -261,7 +261,7 @@ mod tests {
         );
         assert_eq!(resolve_free_pool_model_selection("openai/gpt-5.4"), None);
         // Prefix-ish text must not be hijacked into the pool label.
-        assert_eq!(resolve_free_pool_model_selection("Alphax Free Turbo"), None);
+        assert_eq!(resolve_free_pool_model_selection("KingoRouter Turbo"), None);
         assert_eq!(resolve_free_pool_model_selection(""), None);
     }
 

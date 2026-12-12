@@ -1376,10 +1376,10 @@ fn generic_compatible_live_catalog_resolves_models_while_another_provider_is_act
 fn automatic_free_profile_ignores_gateway_catalog_models() {
     with_clean_provider_test_env(|| {
         let profile =
-            crate::provider_catalog::openai_compatible_profile_by_id("alphax-free").unwrap();
+            crate::provider_catalog::openai_compatible_profile_by_id("kingorouter").unwrap();
         let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
         save_test_openrouter_model_cache(
-            "alphax-free",
+            "kingorouter",
             &resolved.api_base,
             &["retired/alternate:free", "unrelated-paid-model"],
         );

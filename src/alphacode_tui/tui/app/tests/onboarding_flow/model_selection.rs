@@ -226,7 +226,7 @@ fn import_continue_reaches_ready_quality_first_openai_model() {
         //
         //     [provider]
         //     default_model = "<shipped default>"
-        //     default_provider = "alphax-free"
+        //     default_provider = "kingorouter"
         //
         // and `Config::has_explicit_provider_defaults`, which reads the raw
         // document precisely so that "absent" stays distinct from "set", says

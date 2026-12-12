@@ -338,8 +338,8 @@ fn provider_preferred_model_orders(
         Some("azure-openai") => &[crate::provider::ALL_OPENAI_MODELS],
         // Gemini (Code Assist OAuth) and Antigravity both serve Gemini models.
         Some("gemini") | Some("antigravity") => &[ALL_GEMINI_MODELS],
-        // Alphax Free (bundled free gateway): rank curated free models first.
-        Some("alphax-free") => crate::alphacode_provider_metadata::alphax_free_preferred_orders(),
+        // KingoRouter (bundled free gateway): rank curated free models first.
+        Some("kingorouter") => crate::alphacode_provider_metadata::kingorouter_preferred_orders(),
         // Experiential Labs + TheHive AI free-gift catalogs: flagship first.
         Some("explabs") => &[ALL_EXPLABS_MODELS],
         Some("hive") => &[ALL_HIVE_MODELS],

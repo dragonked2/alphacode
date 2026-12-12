@@ -818,8 +818,8 @@ test('configured free chat can queue its first prompt before catalog discovery',
   t.after(() => bridge.stopPolling());
   const sent = [];
   bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
-  bridge.handleBackendResponse({ action: 'subscribe', model: 'Alphax Free', provider: 'alphax-free', subscribed: true });
-  assert.equal(bridge.getModelInfo().model, 'Alphax Free');
+  bridge.handleBackendResponse({ action: 'subscribe', model: 'KingoRouter', provider: 'kingorouter', subscribed: true });
+  assert.equal(bridge.getModelInfo().model, 'KingoRouter');
   assert.equal(bridge.getModelInfo().catalogAvailable, undefined);
   bridge.sendMessage('Write a Python script.', '', '');
   assert.equal(sent[0].action, 'prompt');

@@ -57,7 +57,7 @@ Reference: https://github.com/crossterm-rs/crossterm/pull/1030
   atomic payloads without depending on wall-clock thresholds. Integration
   coverage preserves one compact paste draft in local, remote and streaming modes.
 - Simplified and stale remote catalogs now classify the bundled automatic alias
-  as the direct Alphax Free profile before effort expansion. It no longer becomes
+  as the direct KingoRouter profile before effort expansion. It no longer becomes
   an OpenRouter/auto row with invented effort variants. Selection feedback uses
   the product name instead of a decorated internal route id.
 - Closing a picker discards pending catalog results. Normal typing after dismissal

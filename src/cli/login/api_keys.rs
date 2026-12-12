@@ -478,7 +478,7 @@ pub(super) fn login_openai_compatible_flow(
             .display()
     );
     if let Some(default_model) = resolved.default_model
-        && resolved.id != crate::provider_catalog::ALPHAX_FREE_PROFILE_ID
+        && resolved.id != crate::provider_catalog::KINGOROUTER_PROFILE_ID
     {
         // The free provider's default is its virtual routing alias, which is
         // never shown raw; users got here through the product name anyway.

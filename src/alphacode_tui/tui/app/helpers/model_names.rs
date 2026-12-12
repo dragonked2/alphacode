@@ -37,8 +37,8 @@ pub(crate) fn pretty_model_display_name(model: &str) -> String {
     if let Some(name) = crate::alphacode_provider_metadata::internal_model_display_name(model) {
         return name.to_string();
     }
-    // Models that belong to the Alphax Free rotation pool are a gateway routing
-    // detail: the user chose "Alphax Free", so which free model served a turn is
+    // Models that belong to the KingoRouter rotation pool are a gateway routing
+    // detail: the user chose "KingoRouter", so which free model served a turn is
     // ours to manage, not theirs. This is gated on *pool membership*, not the
     // `:free` suffix — other providers publish their own `:free` ids (Token
     // Harbor, for one) and those must keep their real names. Checked after the
@@ -318,7 +318,7 @@ pub(crate) fn pretty_known_model_family(model: &str) -> Option<String> {
         }
         return Some(display);
     }
-    // Alphax Free pool members hide their gateway routing details and show the
+    // KingoRouter pool members hide their gateway routing details and show the
     // model-name segment instead (`synthetic/laguna-x:free` renders as `Laguna
     // X`), which is the part users tell favourites apart by. Gated on pool
     // membership (not the `:free` suffix) so another provider's free ids keep
@@ -636,12 +636,12 @@ mod tests {
     fn pretty_names_hide_internal_virtual_model_ids() {
         // The free gateway's automatic routing alias must never be shown raw.
         let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
-        assert_eq!(pretty_model_display_name(&alias), "Alphax Free");
+        assert_eq!(pretty_model_display_name(&alias), "KingoRouter");
         // In the picker it is the automatic rotation row, so it is distinguishable
         // from the pinned pool members listed under the same provider.
         assert_eq!(
             pretty_known_model_family(&alias).as_deref(),
-            Some("Alphax Free (automatic)")
+            Some("KingoRouter (automatic)")
         );
     }
 
@@ -660,10 +660,10 @@ mod tests {
             Some("Dolphin Plus")
         );
         // Prose surfaces (pretty_model_display_name) keep the product collapse:
-        // whichever member served a turn, the user picked "Alphax Free".
+        // whichever member served a turn, the user picked "KingoRouter".
         assert_eq!(
             pretty_model_display_name("synthetic/dolphin-plus:free"),
-            "Alphax Free"
+            "KingoRouter"
         );
         // The seeded member is gone from the pool again the moment the guard
         // drops; no leak into other tests.
@@ -674,18 +674,18 @@ mod tests {
     #[test]
     fn pretty_names_hide_every_free_pool_model() {
         // The picker pool check runs against the live pool, which is empty of
-        // non-members here, so a `:free` id that is *not* part of the Alphax
+        // non-members here, so a `:free` id that is *not* part of the KingoRouter
         // Free pool — the shape of another provider's free models (e.g. Token
         // Harbor's catalog) — keeps its real name.
         assert_eq!(
             pretty_known_model_family("some-vendor/brand-new:free").as_deref(),
             None,
-            "a non-pool `:free` id must not borrow the Alphax Free name"
+            "a non-pool `:free` id must not borrow the KingoRouter name"
         );
         assert_ne!(
             pretty_model_display_name("some-vendor/brand-new:free"),
-            "Alphax Free",
-            "a non-pool `:free` id must not borrow the Alphax Free name"
+            "KingoRouter",
+            "a non-pool `:free` id must not borrow the KingoRouter name"
         );
     }
 
@@ -720,12 +720,12 @@ mod tests {
         // The pool mapping must not swallow names users legitimately need.
         // These ids are namespaced, so the existing formatter title-cases the
         // segments; the point of the assertion is that the raw id is still
-        // recognizable and was NOT replaced with the "Alphax Free" product name.
+        // recognizable and was NOT replaced with the "KingoRouter" product name.
         let small = crate::alphacode_provider_metadata::route_cloak::free_route_small_alias();
         for raw in ["openai/gpt-5.4", "claude-opus-5", small.as_str()] {
             let pretty = pretty_model_display_name(raw);
             assert_ne!(
-                pretty, "Alphax Free",
+                pretty, "KingoRouter",
                 "paid model `{raw}` was mislabelled as the free product"
             );
             // The family word from the id must survive, so the row stays

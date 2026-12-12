@@ -1248,7 +1248,13 @@ mod input_shell_capture_tests {
     async fn noisy_input_shell_stream_is_bounded_and_drained_through_eof() {
         use tokio::io::AsyncWriteExt;
         let (mut writer, reader) = tokio::io::duplex(64);
-        let (captured, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // A blocked writer (drain stopped reading) hangs indefinitely, so any
+        // sufficiently large bound still detects the defect this guards. The
+        // bound only has to clear cold, contended CI runners — macOS-15-intel
+        // runs these suite-wide at --test-threads=4 and 5s was observed to
+        // elapse under load (twice), which is scheduler slowness, not a logic
+        // failure. 60s is pure headroom: the copy itself is sub-millisecond.
+        let (captured, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             tokio::join!(drain_input_shell_stream(reader), async move {
                 for _ in 0..1024 {
                     writer.write_all(&[b'x'; 1024]).await.unwrap();

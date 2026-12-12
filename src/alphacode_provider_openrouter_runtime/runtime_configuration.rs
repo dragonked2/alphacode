@@ -153,7 +153,7 @@ pub(crate) fn initial_model_for_runtime(
     api_base: &str,
     profile_id: Option<&str>,
 ) -> Result<String> {
-    if profile_id == Some(crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID) {
+    if profile_id == Some(crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID) {
         return Ok(crate::alphacode_provider_metadata::route_cloak::free_route_default_model());
     }
     if let Some(model) = env_model
@@ -1197,7 +1197,7 @@ impl OpenRouterProvider {
                 openai_compatible_profile_id_for_api_base(&api_base).map(ToString::to_string)
             });
         let fixed_model = profile_id.as_deref()
-            == Some(crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID);
+            == Some(crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID);
         let supports_provider_features = !fixed_model && provider_features_enabled(&api_base);
         let supports_model_catalog = !fixed_model && model_catalog_enabled();
         let send_openrouter_headers = supports_provider_features;
@@ -1390,13 +1390,13 @@ impl OpenRouterProvider {
             })
         };
 
-        // Profiles like alphax-free use a virtual model ID (their automatic
+        // Profiles like kingorouter use a virtual model ID (their automatic
         // routing alias) that only exists on their gateway. Fetching /v1/models
         // returns unrelated paid models that break the static catalog. Disable
         // live model catalog for profiles whose static model list contains
         // virtual/gateway-only IDs.
         let disable_model_catalog =
-            profile.id == crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID;
+            profile.id == crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID;
 
         Ok(Self {
             client: crate::alphacode_provider_core::shared_http_client(),

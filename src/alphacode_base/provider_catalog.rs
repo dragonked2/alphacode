@@ -51,7 +51,7 @@ pub fn resolve_openai_compatible_profile_with_api_key_hint(
     apply_profile_key_based_endpoint_overrides(profile, &mut resolved, api_key_hint);
 
     if profile.id != OPENAI_COMPAT_PROFILE.id {
-        // Respect a hardcoded default_model: profiles like alphax-free set an
+        // Respect a hardcoded default_model: profiles like kingorouter set an
         // explicit default (their virtual routing alias) that should not be
         // overridden by the heuristic cache-based model selection. Only
         // override if the profile has no hardcoded default or the default
@@ -769,7 +769,7 @@ pub fn openai_compatible_profile_static_models(profile: OpenAiCompatibleProfile)
                 push(model);
             }
         }
-        "alphax-free" => {
+        "kingorouter" => {
             push(route_cloak::leaked_free_route_default_model());
         }
         _ => {}
@@ -942,8 +942,8 @@ pub fn openai_compatible_profile_context_limit(profile_id: &str, model: &str) ->
     let profile_id = profile_id.trim().to_ascii_lowercase();
     let model = model.trim().to_ascii_lowercase();
 
-    // Use the known context window for Alphax Free before the generic classifier.
-    if profile_id == crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID
+    // Use the known context window for KingoRouter before the generic classifier.
+    if profile_id == crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID
         && let Some(limit) = crate::alphacode_provider_metadata::free_model_context_limit(&model)
     {
         return Some(limit);
@@ -1031,12 +1031,12 @@ fn apply_openai_compatible_profile_env_impl(
         crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_ENV_FILE", &resolved.env_file);
         crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_CACHE_NAMESPACE", &resolved.id);
         crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_PROVIDER_FEATURES", "0");
-        // Profiles like alphax-free use a virtual model ID (their routing
+        // Profiles like kingorouter use a virtual model ID (their routing
         // alias) that only exists on their gateway. Their /v1/models returns
-        // unrelated models. Alphax Free serves its fixed model from the static
+        // unrelated models. KingoRouter serves its fixed model from the static
         // list.
         let disable_model_catalog =
-            profile.id == crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID;
+            profile.id == crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID;
         crate::alphacode_core::env::set_var(
             "ALPHACODE_OPENROUTER_MODEL_CATALOG",
             if disable_model_catalog { "0" } else { "1" },
@@ -1321,6 +1321,15 @@ fn parse_bool_like(value: &str) -> bool {
 }
 
 pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile) -> bool {
+    // The free gateway is opt-in and retired as a default: it is "configured"
+    // (i.e. available to select and safe to auto-activate) only once the reveal
+    // token has been typed. Otherwise a fresh start, which has no other
+    // credentials, would silently activate the free tier again.
+    if profile.id == crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID
+        && !crate::alphacode_provider_metadata::kingorouter_revealed()
+    {
+        return false;
+    }
     // When a named config profile (`[providers.<name>]`, selected via
     // `--provider-profile`) is active, its credentials live under the runtime
     // env vars set by `apply_named_provider_profile_env`, not the built-in

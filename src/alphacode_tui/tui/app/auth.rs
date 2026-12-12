@@ -15,8 +15,8 @@ use super::*;
 use crossterm::event::{KeyCode, KeyModifiers};
 use std::sync::Arc;
 
-const ALPHAX_FREE_PRIVACY_NOTICE: &str = "\n\n⚠️ **Privacy note — Alphax Free**\n\n\
-Alphax Free is a remote model service, not an on-device model. Alphacode sends your prompt and relevant conversation context to it; content from files you ask Alphacode to inspect may be included too.\n\n\
+const KINGOROUTER_PRIVACY_NOTICE: &str = "\n\n⚠️ **Privacy note — KingoRouter**\n\n\
+KingoRouter is a remote model service, not an on-device model. Alphacode sends your prompt and relevant conversation context to it; content from files you ask Alphacode to inspect may be included too.\n\n\
 Because this is a free service, requests may be logged or retained, and its policies may allow them to be used to improve or train models. Alphacode cannot guarantee the service's data-handling practices.\n\n\
 Please avoid sharing passwords, API keys, personal information, or confidential work. For sensitive data, switch to a local model or a provider whose privacy terms you trust.";
 

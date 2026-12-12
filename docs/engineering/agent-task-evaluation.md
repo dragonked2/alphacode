@@ -26,15 +26,15 @@ python -m unittest discover -s scripts/tests -p test_agent_eval.py
 The runner accepts an agent command as a JSON argument array. Build the array
 with PowerShell and pass it through Python's subprocess API so that Windows
 shell argument processing preserves its quotes. This example selects the
-Alphax Free route for a connectivity and coding smoke run.
+KingoRouter route for a connectivity and coding smoke run.
 
 ```powershell
 $alphaBinary = (Get-Command alphacode -ErrorAction Stop).Source
 & $alphaBinary --version
 $env:ALPHACODE_EVAL_ARGV = ConvertTo-Json -Compress -InputObject @(
-  $alphaBinary, 'run', '--provider', 'alphax-free', '--no-update', '--ndjson', '{prompt}'
+  $alphaBinary, 'run', '--provider', 'kingorouter', '--no-update', '--ndjson', '{prompt}'
 )
-python -c 'import os, subprocess, sys; raise SystemExit(subprocess.call([sys.executable, "scripts/agent_eval.py", "--manifest", "tests/agent_eval/tasks.json", "--agent-command", os.environ["ALPHACODE_EVAL_ARGV"], "--label", "AlphaCode Alphax Free smoke", "--output", "alphacode-smoke.json", "--timeout", "120", "--provider-audit"]))'
+python -c 'import os, subprocess, sys; raise SystemExit(subprocess.call([sys.executable, "scripts/agent_eval.py", "--manifest", "tests/agent_eval/tasks.json", "--agent-command", os.environ["ALPHACODE_EVAL_ARGV"], "--label", "AlphaCode KingoRouter smoke", "--output", "alphacode-smoke.json", "--timeout", "120", "--provider-audit"]))'
 ```
 
 For comparison runs, use fresh workspaces, the same task fingerprints and
@@ -47,7 +47,7 @@ deduplication, and a multi-file change. They serve as a smoke suite.
 ## AlphaCode 1.1.22 smoke run, 2026-11-28
 
 The installed Windows release `1.1.22` (`71f4d0e`) completed all three tasks
-through Alphax Free, with one repetition and a 120-second agent timeout.
+through KingoRouter, with one repetition and a 120-second agent timeout.
 Every task exited successfully and passed its independent verifier with a
 valid receipt. The historical runner's own suite passed all 16 tests.
 
@@ -73,7 +73,7 @@ quality. Claude Code has no result in this baseline.
 ## AlphaCode 1.1.13 historical results
 
 Both runs used the bundled three-task manifest, a 75-second budget per task,
-one repetition, and the Alphax Free route. Windows DNS resolution for that
+one repetition, and the KingoRouter route. Windows DNS resolution for that
 route failed. A temporary process-local tunnel using a public DNS answer
 restored connectivity without changing system DNS. The route can select
 different upstream models, so these runs establish a smoke baseline and do

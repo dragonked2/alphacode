@@ -41,7 +41,7 @@ that the first request is intact, the second removes exactly the first setting,
 and the second rejection ends the repair path. Pure tests cover required fields,
 invalid values, missing diagnostics and non-400 statuses.
 
-The supplied Alphax Free message contains a redacted status, not the original
+The supplied KingoRouter message contains a redacted status, not the original
 upstream diagnostic. This change fixes the explicit unsupported-optional-setting
 failure class; it does not establish the cause of that particular incident or
 claim the deployed gateway was tested. Existing fallback behavior is preserved.
@@ -60,7 +60,7 @@ snapshot. Aggregate observations are saved separately as JSON.
 
 Source inspection found the shared rolling budget configurable through
 `ALPHACODE_PROVIDER_REQUESTS_PER_MINUTE` and
-`ALPHACODE_PROVIDER_REQUESTS_PER_HOUR`. Alphax has no default rolling RPM cap;
+`ALPHACODE_PROVIDER_REQUESTS_PER_HOUR`. KingoRouter has no default rolling RPM cap;
 TokenHarbor defaults to 50/minute and 1500/hour. The concurrency gate defaults to
 two requests awaiting headers and 150 ms spacing under contention. Neither is
 a fixed requests-per-minute rate. No rate settings were changed by this pass.
@@ -92,7 +92,7 @@ catalog and active model endpoint metadata. It sends no model generation calls.
 Remaining behavior: the configured-profile sweeper wakes every ten minutes,
 after a one-minute initial delay, and refreshes missing/stale catalogs with
 per-process single-flight and failure backoff. It includes configured inactive
-profiles; failed local-server checks therefore remain possible. Alphax is excluded
+profiles; failed local-server checks therefore remain possible. KingoRouter is excluded
 from that sweep in current source, but its constructor separately schedules a
 free-pool discovery request at most hourly per process. Catalog/free-pool GETs
 use direct HTTP sends rather than the shared generation-transport RPM limiter.

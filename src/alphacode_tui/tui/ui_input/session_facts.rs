@@ -509,7 +509,7 @@ pub(super) fn right_fact_lines(app: &dyn TuiState) -> Vec<RightFactLine> {
     if !model.is_empty() && !overscroll_is_placeholder(&model) {
         let model_label = session_facts::pretty_model(&model);
         // A route whose name restates the tier repeats one fact on two
-        // rows: the free route's provider reads "Alphax Free" while its
+        // rows: the free route's provider reads "KingoRouter" while its
         // model reads "Free", and the stack showed both, stacked. When one
         // label wholly contains the other and the access row carries no
         // auth chip of its own, keep only the more informative label.

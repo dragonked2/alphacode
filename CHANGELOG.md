@@ -310,8 +310,8 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - **Connectors hub.** MCP servers get a status store, a probe-before-save flow,
   and a Settings → Connectors surface.
 - **One bidi pipeline for every TUI surface.** Arabic/RTL shaping is applied by a
-  single pipeline across the transcript, composer, and dialogs, with the Alphax
-  Free context window raised to 2M and auto-compaction at 256k.
+  single pipeline across the transcript, composer, and dialogs, with the
+  KingoRouter context window raised to 2M and auto-compaction at 256k.
 - **Sidebar focuses the current folder.** The desktop sidebar now centres on the
   folder you are working in — a header with the folder name/path and an actions
   menu, chats split into Pinned / Today / Yesterday / Previous 7 days / Older,
@@ -582,7 +582,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - GUI chat readiness no longer waits behind full model-catalog discovery;
   late catalog responses are accepted without blocking prompt delivery.
-- Alphax Free image messages choose a catalog-confirmed, zero-priced route
+- KingoRouter image messages choose a catalog-confirmed, zero-priced route
   with image and tool support instead of a text-only automatic route.
 - Workflow displays observed live tool activity even when no explicit plan or
   checklist was created; newly opened views receive the current workflow state.
@@ -752,7 +752,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   one-cell margin off the corner with a matching hit-test rect; the stray
   right-edge bar on user prompt rows is gone; the composer footer label pads
   like the top title; the right fact stack drops the redundant
-  "Alphax Free"/"Free" pair; diff-pane shortcuts stay visible at exact title
+  "KingoRouter"/"Free" pair; diff-pane shortcuts stay visible at exact title
   width; and file previews bound how much working-file text they read.
 - **Terminal permission prompts keep the request visible** when saving a
   decision fails, and report the save error instead of silently dropping it.
@@ -1906,7 +1906,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - Headless runs use the same noninteractive provider setup for text, JSON, and
   NDJSON output. Providers that require credentials must be configured before
   the run starts.
-- Alphax Free preserves provider cooldown deadlines when masking upstream
+- KingoRouter preserves provider cooldown deadlines when masking upstream
   connection details.
 
 ### Performance
@@ -2197,7 +2197,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   lock wait was raised from 2s to 10s so concurrent updates finish on slower
   Windows runners; `test_tui_login_providers_have_real_tui_handlers` now holds
   `Bus::test_bus_lock()` (after settling the scratch home, preserving the
-  env-then-bus order) so Alphax Free's bundled-key `LoginCompleted` cannot leak
+  env-then-bus order) so KingoRouter's bundled-key `LoginCompleted` cannot leak
   into a concurrently running subscriber; and the structured-research
   reassessment test now installs a session scope so `in_scope` has an
   authorized policy to record against.
@@ -2290,7 +2290,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 - `models_are_equivalent` normalized on the *last* colon, so every `:free` id
   collapsed to the literal `free` and two different free models compared equal.
   That disabled the wrong-model guard for exactly the ids that need it most
-  (Token Harbor's several `:free` models, and any Alphax Free rotation between
+  (Token Harbor's several `:free` models, and any KingoRouter rotation between
   them): a worker silently running a different model than the caller pinned would
   have passed. Normalization now strips only a genuine routing prefix.
 - The DeepSeek V4 context table claimed 2M tokens while the line ships a 1M
@@ -2412,7 +2412,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
   `server`/`cf-ray` headers alone no longer trigger a false positive, and the
   error message describes the surface as blocked rather than recommending a
   CAPTCHA bypass.
-- `ALPHAX_FREE_PROFILE_ID` skips the live-model cache lookup, so the free
+- `KINGOROUTER_PROFILE_ID` skips the live-model cache lookup, so the free
   route never blocks on a catalog refresh that cannot serve it.
 - Browser Agent extension ships 1.7.1; the 1.6.4 artifact is removed from the
   working tree and the `.crate` exclude list.
@@ -2445,7 +2445,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Fixed
 
-- Keep the selected **Alphax Free (automatic)** route pinned after provider
+- Keep the selected **KingoRouter (automatic)** route pinned after provider
   rate limits instead of silently switching the session to concrete free models.
 - Show the active session title in the Session widget, wrap long titles, and
   suppress flow widgets when their margin would cover transcript content.
@@ -3419,7 +3419,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 ### Fixed
 
-- Alphax Free login now activates through the active session, including remote
+- KingoRouter login now activates through the active session, including remote
   sessions, without unsupported client-side model switching or unnecessary
   catalog discovery. User-facing status and errors omit internal route details.
 - Improved provider route and catalog activation so login and model selection
@@ -3578,7 +3578,7 @@ httpflow-first differential testing, and a GUI-wide visual pass.
 
 - **A cleared default model/provider could never be cleared.** `ProviderConfig::default`
   ships a default model (the free provider's automatic routing alias) and
-  `default_provider = "alphax-free"`,
+  `default_provider = "kingorouter"`,
   `#[serde(default)]` on the struct re-injects both for every key `config.toml`
   omits, and `save` drops a `None` field entirely because TOML has no null. So
   setting the default to nothing round-tripped straight back to the shipped value:

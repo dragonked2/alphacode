@@ -811,7 +811,7 @@ kbd {
   container-type: inline-size;
 }
 
-.ac-transcript > .ac-message-slot {
+.ac-transcript-content > .ac-message-slot {
   max-inline-size: 54rem;
   margin-inline: auto;
   content-visibility: auto;

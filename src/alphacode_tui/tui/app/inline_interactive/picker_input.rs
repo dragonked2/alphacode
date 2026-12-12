@@ -656,12 +656,12 @@ impl App {
                         };
                         let route_selection = picker_route_selection(&entry, route);
 
-                        let is_alphax = route.api_method
+                        let is_kingorouter = route.api_method
                             == format!(
                                 "openai-compatible:{}",
-                                crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID
+                                crate::alphacode_provider_metadata::KINGOROUTER_PROFILE_ID
                             );
-                        let effort = if is_alphax {
+                        let effort = if is_kingorouter {
                             None
                         } else {
                             entry.effort.clone()
@@ -678,8 +678,8 @@ impl App {
                         // confirmation. Show just the model in that case.
                         let placeholder_route =
                             placeholder_routes::is_placeholder_route_method(&route.api_method);
-                        let pretty_entry_name = if is_alphax {
-                            crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE
+                        let pretty_entry_name = if is_kingorouter {
+                            crate::alphacode_provider_metadata::KINGOROUTER_PROFILE
                                 .display_name
                                 .to_string()
                         } else {
@@ -689,7 +689,7 @@ impl App {
                             .unwrap_or(&entry.name)
                             .to_string()
                         };
-                        let notice = if placeholder_route || is_alphax {
+                        let notice = if placeholder_route || is_kingorouter {
                             format!("Model → {}", pretty_entry_name)
                         } else {
                             format!(
@@ -697,7 +697,7 @@ impl App {
                                 pretty_entry_name, route.provider, method_label
                             )
                         };
-                        let route_detail = if placeholder_route || is_alphax {
+                        let route_detail = if placeholder_route || is_kingorouter {
                             String::new()
                         } else {
                             route.detail.trim().to_string()

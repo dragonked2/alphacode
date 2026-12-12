@@ -363,14 +363,14 @@ pub(super) fn apply(
                 app.handle_provider_failover_prompt(prompt);
                 return true;
             }
-            if crate::alphacode_provider_core::error_classification::is_alphax_free_bad_request(
+            if crate::alphacode_provider_core::error_classification::is_kingorouter_bad_request(
                 &message,
             ) {
                 crate::alphacode_tui::tui::app::commands::stop_auto_poke_for_non_retryable_error(
                     app, &message,
                 );
                 app.stop_overnight_auto_poke_for_non_retryable_error(&message);
-                app.set_status_notice("Alphax Free rejected the request");
+                app.set_status_notice("KingoRouter rejected the request");
                 app.offer_fallback_after_error_with_payload(&message, failed_fallback_payload);
                 return true;
             }

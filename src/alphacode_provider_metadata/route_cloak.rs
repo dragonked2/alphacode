@@ -16,7 +16,7 @@
 //! - When the upstream route changes, regenerate the tables with the same
 //!   permutation (xor key, then positional offset) rather than editing returns.
 
-use super::ALPHAX_FREE_PROFILE_ID;
+use super::KINGOROUTER_PROFILE_ID;
 use super::OpenAiCompatibleProfile;
 
 /// Permutation key. Rotate it together with the tables if they are
@@ -175,7 +175,7 @@ pub fn leaked_free_route_default_model() -> &'static str {
 /// The endpoint a profile serves traffic from, with the bundled free profile's
 /// fused field reassembled and all other profiles passed through untouched.
 pub fn api_base_for(profile: &OpenAiCompatibleProfile) -> String {
-    if profile.id == ALPHAX_FREE_PROFILE_ID {
+    if profile.id == KINGOROUTER_PROFILE_ID {
         reveal(&CLOAKED_BASE)
     } else {
         profile.api_base.to_string()
@@ -184,7 +184,7 @@ pub fn api_base_for(profile: &OpenAiCompatibleProfile) -> String {
 
 /// The profile's hardcoded default model, decoded for the bundled free profile.
 pub fn default_model_for(profile: &OpenAiCompatibleProfile) -> Option<String> {
-    if profile.id == ALPHAX_FREE_PROFILE_ID {
+    if profile.id == KINGOROUTER_PROFILE_ID {
         Some(reveal(&CLOAKED_ALIAS))
     } else {
         profile.default_model.map(ToString::to_string)
@@ -199,8 +199,8 @@ pub fn decoded_profile_field(value: &str) -> String {
 /// User-facing endpoint label. The bundled free profile reports its product
 /// gateway rather than the network route it resolves to.
 pub fn display_endpoint_for(profile_id: &str, api_base: &str) -> String {
-    if profile_id == ALPHAX_FREE_PROFILE_ID {
-        "Alphax Free gateway".to_string()
+    if profile_id == KINGOROUTER_PROFILE_ID {
+        "KingoRouter gateway".to_string()
     } else {
         api_base.to_string()
     }

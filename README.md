@@ -8,11 +8,11 @@
 
 <br>
 
-# AlphaCode: Free Open-Source AI Coding Agent for Your Terminal
+# AlphaCode: Open-Source AI Coding Agent for Your Terminal
 
 **Built in Rust. Understands your codebase, edits files, runs commands and tests, drives a real Firefox session, controls desktop apps, and verifies its own work.**
 
-**No API key needed to start.** Or bring Claude, GPT, Gemini, DeepSeek, GitHub Copilot, OpenRouter, Ollama, LM Studio, or any OpenAI-compatible endpoint.
+**Connect any of 54+ providers — or run a local model.** Claude, GPT, Gemini, DeepSeek, GitHub Copilot, OpenRouter, Ollama, LM Studio, or any OpenAI-compatible endpoint.
 
 <br>
 
@@ -22,7 +22,7 @@
 
 [![Built with Rust](https://img.shields.io/badge/Rust-native_binary-DEA584?style=flat-square&logo=rust&logoColor=white&labelColor=1a1a2e)](#installation-options)
 [![40+ agent tools](https://img.shields.io/badge/Agent_tools-40%2B-D7A93F?style=flat-square&labelColor=1a1a2e)](#built-in-tools-skills-and-mcp)
-[![No API key required](https://img.shields.io/badge/Free_to_start-no_API_key-2CBB5D?style=flat-square&labelColor=1a1a2e)](#quick-start)
+[![54+ providers](https://img.shields.io/badge/Providers-54%2B-2CBB5D?style=flat-square&labelColor=1a1a2e)](#models-and-providers)
 [![Windows, macOS, Linux](https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux-4A90D9?style=flat-square&labelColor=1a1a2e)](#install-in-30-seconds)
 [![Last commit](https://img.shields.io/github/last-commit/dragonked2/alphacode?style=flat-square&label=Last_commit&labelColor=1a1a2e&color=8E7CC3)](https://github.com/dragonked2/alphacode/commits/main)
 [![SignPath Foundation](https://img.shields.io/badge/Code_signing-SignPath_Foundation-6E4AFF?style=flat-square&labelColor=1a1a2e)](https://signpath.org/)
@@ -34,7 +34,7 @@
   <tr>
     <td align="center" width="180"><h3>~28 MB</h3><sub>RAM for one session<br>(<a href="#benchmarks">see benchmarks</a>)</sub></td>
     <td align="center" width="180"><h3>40+</h3><sub>built-in agent tools<br>files, shell, web, UI</sub></td>
-    <td align="center" width="180"><h3>No key</h3><sub>needed to start<br>built-in free AI</sub></td>
+    <td align="center" width="180"><h3>54+</h3><sub>providers, or a<br>local model</sub></td>
     <td align="center" width="180"><h3>3 OSes</h3><sub>Windows, macOS,<br>and Linux</sub></td>
   </tr>
 </table>
@@ -94,7 +94,7 @@ From install to a first completed task. Click the image to open it at full size,
 
 <table>
   <tr>
-    <td width="33%" valign="top"><h3>🆓 Free to start</h3>A built-in free AI works with no API key and no sign-up.</td>
+    <td width="33%" valign="top"><h3>🔌 Connect anything</h3>Bring your own model: 54+ cloud providers or a local model. The bundled free AI tier has been retired.</td>
     <td width="33%" valign="top"><h3>🧠 Use any model</h3>Claude, GPT, Gemini, Copilot, DeepSeek, Ollama, LM Studio, and any OpenAI-compatible endpoint.</td>
     <td width="33%" valign="top"><h3>🌐 Beyond the editor</h3>Drives a real Firefox session and native desktop apps, not only files and shells.</td>
   </tr>
@@ -218,7 +218,7 @@ AlphaCode runs in a terminal, so it works alongside any editor. Open a terminal 
 flowchart TD
     YOU(["1. You describe a goal"]) --> CTX["2. Gather context<br/>project files, saved session, memory"]
     CTX --> PLAN["3. Plan<br/>break the goal into small steps"]
-    PLAN --> MODEL["4. Model reasons<br/>built-in free AI or your own provider"]
+    PLAN --> MODEL["4. Model reasons<br/>your provider or a local model"]
     MODEL --> TOOLS
 
     subgraph TOOLS["Choose the right tool"]
@@ -254,7 +254,7 @@ The same flow in words:
 | 1 | **Goal.** You describe what you want in plain English. |
 | 2 | **Gather context.** AlphaCode looks at your project, the saved session, and project memory. |
 | 3 | **Plan.** It breaks your goal into small, checkable steps. |
-| 4 | **Reason.** The model you chose (the built-in free AI or your own provider) decides the next action, including which tool to use: files and search, terminal, web, Firefox and desktop, swarm agents, or skills and MCP. |
+| 4 | **Reason.** The model you chose (your provider or a local model) decides the next action, including which tool to use: files and search, terminal, web, Firefox and desktop, swarm agents, or skills and MCP. |
 | 5 | **Safety check.** Risky actions pause and ask you first. If you deny one, the model re-plans. |
 | 6 | **Act.** The tool runs. |
 | 7 | **Observe.** AlphaCode reads the output, errors, or page state. |
@@ -301,7 +301,7 @@ alphacode doctor
 alphacode
 ```
 
-`alphacode doctor` checks your environment and reports common setup issues. The built-in free AI lets you start without configuring an API key. Connected providers may require their own credentials and may incur charges.
+`alphacode doctor` checks your environment and reports common setup issues. Connect a provider (54+ supported) or run a local model — the bundled free AI tier has been retired. Providers may require their own credentials and may incur charges.
 
 The first launch includes a short onboarding flow for preferences such as telemetry, model defaults, and key bindings. Press <kbd>Esc</kbd> to skip any step.
 
@@ -418,7 +418,7 @@ AlphaCode belongs to the same family as Claude Code, Codex CLI, Aider, OpenCode,
     <td valign="top">
       <ul>
         <li>an <b>MIT-licensed</b> agent with no vendor lock-in</li>
-        <li>to <b>start for free</b> with no API key, then connect any provider later</li>
+        <li>to connect <b>54+ providers</b> or run a <b>local model</b>, with no vendor lock-in</li>
         <li>to run against <b>local models</b> (Ollama, LM Studio) so model traffic stays on your machine</li>
         <li>a <b>real browser</b> (Firefox) and <b>native desktop apps</b> in the same agent that edits your code</li>
         <li><b>low memory use</b>, especially with many concurrent sessions (see the <a href="#benchmarks">benchmarks</a>)</li>
@@ -547,7 +547,7 @@ AlphaCode is model-agnostic. Pick the path that fits you:
 
 | Your situation                                               | Best path                            | How to start                                                      |
 |--------------------------------------------------------------|--------------------------------------|-------------------------------------------------------------------|
-| **"I just want to try it."**                                 | Built-in free AI                     | Run `alphacode`. No key needed.                                   |
+| **"I just want to try it."**                                 | A local model                         | Run Ollama or LM Studio, then `alphacode`.                        |
 | **"I already pay for Claude, ChatGPT, Gemini, or Copilot."** | Sign in with your account            | Run `alphacode login`                                             |
 | **"I have an API key."**                                     | Provider API key                     | Set the key (for example `ANTHROPIC_API_KEY`) and run `alphacode` |
 | **"I want to keep model traffic on my machine."**            | Local model with Ollama or LM Studio | See [Local models](#local-models-ollama-lm-studio-and-other-servers) |
@@ -557,7 +557,6 @@ AlphaCode is model-agnostic. Pick the path that fits you:
 
 | Provider                   | Authentication or requirement                | Notes                                                                       |
 |----------------------------|----------------------------------------------|-----------------------------------------------------------------------------|
-| Built-in free AI           | None                                         | Designed to work without an API key                                         |
 | Anthropic (Claude)         | OAuth or API key                             | Built-in provider support                                                   |
 | OpenAI (GPT and o-series)  | OAuth, API key, or supported sign-in flow    | Reasoning, vision, and tools depend on the selected model and flow          |
 | Google Gemini              | OAuth or API key                             |                                                                             |
@@ -794,7 +793,7 @@ python scripts/coding_task_benchmark.py --provider ollama --model YOUR_LOCAL_MOD
 Use `--binary` to compare builds. The JSON report records completion, behavior
 checks, wall-clock time, and usage when the provider reports it. Trials disable
 automatic follow-up turns. Omit `--model` to measure a provider's default route,
-for example `--provider alphax-free`. Use the same pinned provider and model,
+for example `--provider openrouter`. Use the same pinned provider and model,
 machine, and trial count for comparisons. This single fixture measures a
 specific repair workflow.
 
@@ -1200,7 +1199,7 @@ If the shell still finds the command, open a new terminal or refresh the shell's
 
 <br>
 
-Yes. AlphaCode is open source under the MIT License and includes a built-in free AI model for getting started without an API key. Third-party model providers may impose their own usage limits, terms, or charges.
+Yes. AlphaCode is open source under the MIT License and works with 54+ model providers or a local model. There is no longer a built-in free AI tier; third-party model providers may impose their own usage limits, terms, or charges.
 
 </details>
 
@@ -1209,7 +1208,7 @@ Yes. AlphaCode is open source under the MIT License and includes a built-in free
 
 <br>
 
-Not to get started with the built-in free AI. Other providers may require sign-in, API keys, or additional configuration.
+Not with the built-in path — AlphaCode no longer ships a free AI tier. Providers may require sign-in, API keys, or additional configuration; you can also run a local model with no key at all.
 
 </details>
 

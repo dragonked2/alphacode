@@ -384,7 +384,7 @@ mod tests {
             "the raw pool id `{alias}` reached the desktop sidebar: {detail}"
         );
         assert!(
-            detail.contains("Alphax Free"),
+            detail.contains("KingoRouter"),
             "the product label should appear instead: {detail}"
         );
     }

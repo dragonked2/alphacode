@@ -191,7 +191,7 @@ one-shots, 429-not-provider-retried (Anthropic/OpenAI/OpenRouter/Copilot/ZCode/
 Gemini), `saw_output`, fresh client, `stream_retry_limit_reached`, ClaudeCLI=5,
 Antigravity 3×3(+2), Gemini 3, `RetryRollback`, `guard_stream`, idle timeouts,
 `track_attempt_output`; **app-level** `MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS=2`,
-`stream_rate_limit_retry_budget`(1/**20 Alphax Free**), `MAX_CONTEXT_LIMIT_RETRIES=5`,
+`stream_rate_limit_retry_budget`(1/**20 KingoRouter**), `MAX_CONTEXT_LIMIT_RETRIES=5`,
 `MAX_INCOMPLETE=3`,`MAX_EMPTY=1`, context-limit & partial-commit, `retry_delay_for_error`
 (cap180), `is_transient_provider_error`; **`is_provider_busy_error`**;
 **failover** `RetryNextProvider`/`RetryAndMarkUnavailable`, `ProviderFailoverPrompt`,
@@ -280,7 +280,7 @@ VERIFIED alphacode already emits rich events (`ConnectionPhase`, `Retrying`,
 `StatusDetail`, `ServerEvent`, `BatchProgress`, `RetryRollback`, `TokenUsage`,
 `Compaction`, `ModelChanged`, `ProviderFailoverPrompt`, `offer_fallback`,
 `offer_guardrail_reroute`, `network_retry`, `PROVIDER_GUARDRAIL` vs
-`PROVIDER_EMPTY_RESPONSE`, `RetryExhausted`, `is_alphax_free_bad_request`,
+`PROVIDER_EMPTY_RESPONSE`, `RetryExhausted`, `is_kingorouter_bad_request`,
 `explain_hard_provider_error`, `explain_unauthorized`, `push_bad_request_toast`,
 `annotate_final_turn_error`, rate-limit toast `policy_with_tui_toast`).
 **Candidate additive improvements (not applied; preserve retry behavior):**

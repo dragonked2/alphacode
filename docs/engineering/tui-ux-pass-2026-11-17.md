@@ -36,10 +36,10 @@ green. That commit contains every fix in this document. Release run
 ## 2. Cross-test leak that made the Cerebras test flaky
 
 `test_tui_login_providers_have_real_tui_handlers` iterates every TUI login
-provider. Alphax Free skips the interactive prompt (bundled key), so
+provider. KingoRouter skips the interactive prompt (bundled key), so
 `start_login_provider` reaches `start_openai_compatible_post_login_activation`
 and, when `provider.set_model` fails against the test double, publishes
-`LoginCompleted { provider: "Alphax Free", success: false }` on the
+`LoginCompleted { provider: "KingoRouter", success: false }` on the
 **process-global** bus (`auth.rs`). The test did not hold
 `Bus::test_bus_lock()`, so under `--test-threads=4` that event was delivered
 to any concurrently running subscriber — in practice the Cerebras paste-key

@@ -85,10 +85,10 @@ fn test_openai_compatible_login_preserves_profile_for_runtime_activation() {
 #[test]
 fn test_tui_login_providers_have_real_tui_handlers() {
     // `start_login_provider` crosses the process-global bus for providers that
-    // skip the interactive prompt (Alphax Free auto-saves its bundled key and
+    // skip the interactive prompt (KingoRouter auto-saves its bundled key and
     // then publishes a `LoginCompleted`). Without this guard the loop leaks
     // that event into whatever other test is subscribed to the global bus,
-    // which is exactly how an unrelated `LoginCompleted { provider: "Alphax
+    // which is exactly how an unrelated `LoginCompleted { provider: "KingoRouter
     // Free", success: false }` used to fail the Cerebras paste-key lifecycle
     // test under `--test-threads=4`. Hold the lock for the whole body, and
     // settle the scratch home first so nothing takes the env lock while the
