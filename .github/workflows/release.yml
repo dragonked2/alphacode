@@ -146,9 +146,7 @@ jobs:
       # ubuntu-22.04-arm), so one `runner.os` check covers both.
       - name: Install Linux system deps
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+        run: python3 scripts/install-linux-ci-deps.py
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

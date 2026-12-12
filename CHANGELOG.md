@@ -26,6 +26,8 @@ adheres to [Semantic Versioning](https://semver.org/).
   streaming placeholder without automatically replaying the prompt.
 - Detect changed desktop images with equal lengths and suffixes using exact value
   comparisons, without serializing their Base64 contents.
+- Install Linux CI and release dependencies from signed Ubuntu sources so an
+  unrelated vendor feed's expired signing key cannot block verification.
 
 ### Release preparation
 
