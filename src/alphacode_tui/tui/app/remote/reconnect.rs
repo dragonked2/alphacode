@@ -71,6 +71,12 @@ fn connect_error_is_terminal(error: &anyhow::Error) -> bool {
         || message.contains("returned history for unexpected session")
 }
 
+fn connect_error_is_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
 /// Whether a first connect attempt should be reported as fatal.
 ///
 /// The first attempt is normally fatal so a user who never started a server
@@ -83,15 +89,16 @@ fn connect_error_is_terminal(error: &anyhow::Error) -> bool {
 /// disconnected during protocol bootstrap: PeerClosed" printed over the
 /// "reload in progress" status — the reported crash after an auto-update.
 ///
-/// So the first-attempt failure is fatal only when no reload is underway. When
-/// one is, the failure falls through to the bounded retry path, which already
-/// knows how to wait for the handoff and to start a replacement server.
+/// A busy listener also proves the server exists and must be allowed to finish
+/// accepting earlier clients. These failures fall through to the bounded retry
+/// path, which knows how to wait for the handoff and start a replacement server.
 fn first_attempt_failure_is_fatal(
     reconnect_attempts: u32,
     server_spawning: bool,
     reload_in_progress: bool,
+    server_busy: bool,
 ) -> bool {
-    reconnect_attempts == 0 && !server_spawning && !reload_in_progress
+    reconnect_attempts == 0 && !server_spawning && !reload_in_progress && !server_busy
 }
 
 /// Whether any reload signal indicates a handoff may still complete.
@@ -549,6 +556,7 @@ pub(in crate::alphacode_tui::tui::app) async fn connect_with_retry(
                 state.reconnect_attempts,
                 app.server_spawning,
                 reload_in_progress,
+                connect_error_is_busy(&e),
             ) {
                 return Err(anyhow::anyhow!(
                     "Failed to connect to server. Is `alphacode serve` running? Error: {}",
@@ -1109,7 +1117,8 @@ pub(in crate::alphacode_tui::tui::app) fn finalize_reload_reconnect(
 #[cfg(test)]
 mod tests {
     use super::{
-        connect_error_is_terminal, first_attempt_failure_is_fatal, reload_handoff_signalled,
+        connect_error_is_busy, connect_error_is_terminal, first_attempt_failure_is_fatal,
+        reload_handoff_signalled,
     };
 
     /// Regression for the reported auto-update crash.
@@ -1122,7 +1131,7 @@ mod tests {
     #[test]
     fn reload_handoff_first_attempt_is_not_fatal() {
         assert!(
-            !first_attempt_failure_is_fatal(0, false, true),
+            !first_attempt_failure_is_fatal(0, false, true, false),
             "a failed first attempt during a reload handoff must retry, not abort"
         );
         assert!(
@@ -1141,18 +1150,42 @@ mod tests {
     #[test]
     fn first_attempt_stays_fatal_without_a_reload() {
         assert!(
-            first_attempt_failure_is_fatal(0, false, false),
+            first_attempt_failure_is_fatal(0, false, false, false),
             "a first failure with no reload underway must stay fatal"
         );
         assert!(
-            !first_attempt_failure_is_fatal(0, true, false),
+            !first_attempt_failure_is_fatal(0, true, false, false),
             "a spawning server explains the first failure; keep waiting"
         );
         assert!(
-            !first_attempt_failure_is_fatal(1, false, false),
+            !first_attempt_failure_is_fatal(1, false, false, false),
             "later attempts always go through the bounded retry path"
         );
         assert!(!reload_handoff_signalled(false, false));
+    }
+
+    #[test]
+    fn busy_listener_first_attempt_uses_bounded_reconnects() {
+        let busy = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "named pipe stayed busy",
+        ))
+        .context("connect transport");
+        assert!(connect_error_is_busy(&busy));
+        assert!(!first_attempt_failure_is_fatal(
+            0,
+            false,
+            false,
+            connect_error_is_busy(&busy)
+        ));
+        let missing = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(!connect_error_is_busy(&missing));
+        assert!(first_attempt_failure_is_fatal(
+            0,
+            false,
+            false,
+            connect_error_is_busy(&missing)
+        ));
     }
 
     #[test]

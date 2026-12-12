@@ -120,8 +120,8 @@ pub enum ProviderChoice {
     #[value(alias = "dragon", alias = "dragon-meta", alias = "dmeta")]
     Dragonmeta,
     Chutes,
-    #[value(alias = "alphax", alias = "free")]
-    AlphaxFree,
+    #[value(alias = "graphrouter", alias = "free")]
+    GraphRouter,
     #[value(alias = "cerebrascode", alias = "cerberascode")]
     Cerebras,
     #[value(
@@ -212,7 +212,7 @@ impl ProviderChoice {
             Self::Ollama => "ollama",
             Self::Dragonmeta => "dragonmeta",
             Self::Chutes => "chutes",
-            Self::AlphaxFree => "alphax-free",
+            Self::GraphRouter => "graphrouter",
             Self::Cerebras => "cerebras",
             Self::AlibabaCodingPlan => "alibaba-coding-plan",
             Self::Tokenrouter => "tokenrouter",
@@ -415,8 +415,8 @@ const PROVIDER_CHOICE_LOGIN_PROVIDERS: &[(ProviderChoice, LoginProviderDescripto
         crate::provider_catalog::CHUTES_LOGIN_PROVIDER,
     ),
     (
-        ProviderChoice::AlphaxFree,
-        crate::provider_catalog::ALPHAX_FREE_LOGIN_PROVIDER,
+        ProviderChoice::GraphRouter,
+        crate::provider_catalog::GRAPHROUTER_LOGIN_PROVIDER,
     ),
     (
         ProviderChoice::Cerebras,
@@ -486,7 +486,7 @@ struct AutoProviderAvailability {
     has_cursor: bool,
     has_openrouter: bool,
     has_tokenrouter: bool,
-    has_alphax_free: bool,
+    has_graphrouter: bool,
 }
 
 impl AutoProviderAvailability {
@@ -499,7 +499,7 @@ impl AutoProviderAvailability {
             || self.has_cursor
             || self.has_openrouter
             || self.has_tokenrouter
-            || self.has_alphax_free
+            || self.has_graphrouter
             || self.auth_status.muse == auth::AuthState::Available
     }
 }
@@ -539,8 +539,8 @@ async fn detect_auto_provider_flags() -> AutoProviderAvailability {
     let has_tokenrouter = crate::provider_catalog::openai_compatible_profile_is_configured(
         crate::provider_catalog::TOKENROUTER_PROFILE,
     );
-    let has_alphax_free = crate::provider_catalog::openai_compatible_profile_is_configured(
-        crate::provider_catalog::ALPHAX_FREE_PROFILE,
+    let has_graphrouter = crate::provider_catalog::openai_compatible_profile_is_configured(
+        crate::provider_catalog::GRAPHROUTER_PROFILE,
     );
     AutoProviderAvailability {
         has_claude: auth_status.anthropic.has_oauth || auth_status.anthropic.has_api_key,
@@ -551,7 +551,7 @@ async fn detect_auto_provider_flags() -> AutoProviderAvailability {
         has_cursor: auth_status.cursor == auth::AuthState::Available,
         has_openrouter: auth_status.openrouter == auth::AuthState::Available,
         has_tokenrouter,
-        has_alphax_free,
+        has_graphrouter,
         auth_status,
     }
 }
@@ -971,7 +971,7 @@ async fn init_provider_with_options(
         | ProviderChoice::Ollama
         | ProviderChoice::Dragonmeta
         | ProviderChoice::Chutes
-        | ProviderChoice::AlphaxFree
+        | ProviderChoice::GraphRouter
         | ProviderChoice::Cerebras
         | ProviderChoice::Musecode
         | ProviderChoice::AlibabaCodingPlan
@@ -1101,7 +1101,7 @@ async fn init_provider_with_options(
                 let mut has_cursor = availability.has_cursor;
                 let mut has_openrouter = availability.has_openrouter;
                 let has_tokenrouter = availability.has_tokenrouter;
-                let has_alphax_free = availability.has_alphax_free;
+                let has_graphrouter = availability.has_graphrouter;
                 let mut has_other_provider = has_claude
                     || has_copilot
                     || has_antigravity
@@ -1109,7 +1109,7 @@ async fn init_provider_with_options(
                     || has_cursor
                     || has_openrouter
                     || has_tokenrouter
-                    || has_alphax_free;
+                    || has_graphrouter;
 
                 if !has_openai {
                     has_openai = maybe_enable_legacy_codex_auth_for_auto(has_other_provider)?;
@@ -1122,7 +1122,7 @@ async fn init_provider_with_options(
                     || has_cursor
                     || has_openrouter
                     || has_tokenrouter
-                    || has_alphax_free;
+                    || has_graphrouter;
 
                 if !has_claude {
                     has_claude =
@@ -1136,7 +1136,7 @@ async fn init_provider_with_options(
                     || has_cursor
                     || has_openrouter
                     || has_tokenrouter
-                    || has_alphax_free;
+                    || has_graphrouter;
 
                 if !has_copilot {
                     has_copilot =
@@ -1150,7 +1150,7 @@ async fn init_provider_with_options(
                     || has_cursor
                     || has_openrouter
                     || has_tokenrouter
-                    || has_alphax_free;
+                    || has_graphrouter;
 
                 if !has_gemini {
                     has_gemini =
@@ -1164,7 +1164,7 @@ async fn init_provider_with_options(
                     || has_cursor
                     || has_openrouter
                     || has_tokenrouter
-                    || has_alphax_free;
+                    || has_graphrouter;
 
                 if !has_cursor {
                     has_cursor =
@@ -1183,7 +1183,7 @@ async fn init_provider_with_options(
                     || has_cursor
                     || has_openrouter
                     || has_tokenrouter
-                    || has_alphax_free;
+                    || has_graphrouter;
 
                 if !has_openrouter {
                     has_openrouter = maybe_enable_external_api_key_auth_for_auto(
@@ -1201,7 +1201,7 @@ async fn init_provider_with_options(
                     has_cursor,
                     has_openrouter,
                     has_tokenrouter,
-                    has_alphax_free,
+                    has_graphrouter,
                 };
                 crate::logging::info(&format!(
                     "[TIMING] auto_provider_bootstrap: detect={}ms, external_import={}, supplemental={}ms, final_has_any={}",

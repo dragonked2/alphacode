@@ -30,10 +30,10 @@ fn error_evidence(error: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Recognize the redacted Alphax Free HTTP envelope even when a caller has
+/// Recognize the redacted GraphRouter HTTP envelope even when a caller has
 /// wrapped it in a user-facing explanation.
-pub fn is_alphax_free_bad_request(error: &str) -> bool {
-    const ENVELOPE: &str = "Alphax Free request failed (status: 400 Bad Request).";
+pub fn is_graphrouter_bad_request(error: &str) -> bool {
+    const ENVELOPE: &str = "GraphRouter request failed (status: 400 Bad Request).";
     error
         .lines()
         .map(str::trim)
@@ -138,10 +138,10 @@ mod tests {
 
     #[test]
     fn generated_bad_request_guidance_does_not_establish_model_mismatch() {
-        let old_error = "HTTP 400 (bad request): the provider rejected the request payload.\nCommon causes: unsupported model/parameter for this endpoint.\n\nUpstream says: Alphax Free request failed (status: 400 Bad Request).";
-        assert!(is_alphax_free_bad_request(old_error));
+        let old_error = "HTTP 400 (bad request): the provider rejected the request payload.\nCommon causes: unsupported model/parameter for this endpoint.\n\nUpstream says: GraphRouter request failed (status: 400 Bad Request).";
+        assert!(is_graphrouter_bad_request(old_error));
         assert!(!is_model_endpoint_rejection(old_error));
-        assert!(!is_alphax_free_bad_request("status: 400 Bad Request"));
+        assert!(!is_graphrouter_bad_request("status: 400 Bad Request"));
         assert!(is_model_endpoint_rejection(
             r#"response: {"error":{"code":"UnsupportedModel"}}"#
         ));

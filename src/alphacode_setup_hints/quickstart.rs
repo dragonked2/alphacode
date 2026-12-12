@@ -76,6 +76,36 @@ pub fn render_quickstart() -> String {
     out
 }
 
+/// Title for the retired-free-AI announcement card.
+pub const FREE_AI_DISABLED_TITLE: &str = "Free AI update";
+
+/// Body of the retired-free-AI announcement.
+pub fn free_ai_disabled_notice() -> String {
+    String::from(
+        "Due to some users misusing the free AI usage, we have decided to disable it \
+         for everyone. Enjoy connecting with 54+ providers — or run a local model.",
+    )
+}
+
+/// The one-time startup announcement that the bundled free AI tier has been
+/// retired.
+///
+/// Shown once per install (ahead of the periodic nudges, after the first-run
+/// quickstart pointer) so every user learns why the free AI is gone and what to
+/// do instead, without the notice repeating on every launch.
+pub fn free_ai_disabled_hint() -> StartupHints {
+    StartupHints {
+        auto_send_message: None,
+        status_notice: Some(
+            "Free AI disabled — connect a provider or run a local model".to_string(),
+        ),
+        display_message: Some((
+            FREE_AI_DISABLED_TITLE.to_string(),
+            free_ai_disabled_notice(),
+        )),
+    }
+}
+
 /// The first-launch TUI hint: title + body for the startup display
 /// message, shown once on the very first launch.
 pub fn first_run_hint() -> StartupHints {
@@ -88,6 +118,8 @@ pub fn first_run_hint() -> StartupHints {
     body.push_str(
         "Commands: /model to switch models, /help for everything, `alphacode update` to update.",
     );
+    body.push_str("\n\n");
+    body.push_str(&free_ai_disabled_notice());
     StartupHints {
         auto_send_message: None,
         status_notice: Some("Welcome to AlphaCode — try `alphacode quickstart`".to_string()),

@@ -568,7 +568,7 @@ fn test_subagent_model_command_sets_and_resets_session_preference() {
 }
 
 #[test]
-fn connected_provider_rows_follow_automatic_free_even_when_another_model_is_current() {
+fn hidden_free_gateway_is_excluded_from_connected_provider_rows() {
     let mut app = create_test_app();
     app.is_remote = true;
     app.remote_provider_model = Some("gpt-5.5".to_string());
@@ -586,14 +586,21 @@ fn connected_provider_rows_follow_automatic_free_even_when_another_model_is_curr
             detail: String::new(), cheapness: None,
         },
         crate::provider::ModelRoute {
-            model: free.clone(), provider: "Alphax Free".into(), api_method: "openai-compatible:alphax-free".into(),
+            model: free.clone(), provider: "GraphRouter".into(), api_method: "openai-compatible:graphrouter".into(),
             available: true, detail: String::new(), cheapness: None,
         },
     ];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().unwrap();
-    assert_eq!(picker.entries[0].name, free);
-    assert_eq!(picker.entries[1].name, "qwen3.8-9b-heretic-uncensored");
+    // The free gateway is hidden until `/graph`, so its route never reaches the
+    // picker even when the catalog still carries it.
+    assert!(
+        !picker
+            .entries
+            .iter()
+            .any(|entry| entry.options.iter().any(|option| option.provider == "GraphRouter")),
+        "the hidden free gateway must not appear as a picker row"
+    );
     picker.filter = "lm stu".into();
     App::apply_inline_interactive_filter(picker);
     assert!(picker.filtered.iter().any(|&index| picker.entries[index].options[0].provider == "LM Studio"));

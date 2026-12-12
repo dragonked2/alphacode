@@ -207,17 +207,23 @@ pub const CHUTES_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescript
     order: LoginProviderSurfaceOrder::new(Some(8), Some(7), Some(8), Some(7), Some(7)),
 };
 
-pub const ALPHAX_FREE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
-    id: "alphax-free",
-    display_name: "Alphax Free",
+pub const GRAPHROUTER_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
+    id: "graphrouter",
+    display_name: "GraphRouter",
     auth_kind: LoginProviderAuthKind::ApiKey,
     auth_state_key: LoginProviderAuthStateKey::OpenRouterLike,
     auth_status_method: "no auth required",
-    aliases: &["alphax", "free"],
-    menu_detail: "Free models (no API key needed)",
-    recommended: true,
-    target: LoginProviderTarget::OpenAiCompatible(ALPHAX_FREE_PROFILE),
-    order: LoginProviderSurfaceOrder::new(Some(0), Some(0), Some(0), Some(0), Some(0)),
+    // `graphrouter` is the id itself, so it is not repeated as an alias (the
+    // uniqueness test treats ids and aliases as one namespace). `free` keeps
+    // the legacy short form working; `graph` is the reveal token.
+    aliases: &["free", "graph"],
+    menu_detail: "opt-in free gateway (type /graph to reveal)",
+    // Not a default starting point: the free tier is hidden from provider and
+    // model lists until the `/graph` reveal token is typed. Should it be
+    // revealed, it sorts to the tail rather than the head of the list.
+    recommended: false,
+    target: LoginProviderTarget::OpenAiCompatible(GRAPHROUTER_PROFILE),
+    order: LoginProviderSurfaceOrder::new(Some(90), Some(90), Some(90), Some(90), Some(90)),
 };
 
 pub const ZEROG_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescriptor {
@@ -862,7 +868,7 @@ pub const MUSECODE_LOGIN_PROVIDER: LoginProviderDescriptor = LoginProviderDescri
 pub(crate) const LOGIN_PROVIDERS: [LoginProviderDescriptor; 64] = [
     AUTO_IMPORT_LOGIN_PROVIDER,
     CLAUDE_LOGIN_PROVIDER,
-    ALPHAX_FREE_LOGIN_PROVIDER,
+    GRAPHROUTER_LOGIN_PROVIDER,
     ANTHROPIC_API_LOGIN_PROVIDER,
     OPENAI_LOGIN_PROVIDER,
     OPENAI_API_LOGIN_PROVIDER,

@@ -608,7 +608,7 @@ fn test_login_preview_enter_after_navigation_starts_selected_login() {
 }
 
 #[test]
-fn alphax_free_remote_login_delegates_activation_to_server() {
+fn graphrouter_remote_login_delegates_activation_to_server() {
     with_temp_alphacode_home(|| {
         // This test publishes a `LoginCompleted` to the process-global bus, so
         // it has to be serialized against the tests that read that bus.
@@ -619,21 +619,21 @@ fn alphax_free_remote_login_delegates_activation_to_server() {
         while bus_rx.try_recv().is_ok() {}
 
         app.start_openai_compatible_post_login_activation(
-            "alphax-free".to_string(),
-            "Alphax Free".to_string(),
+            "graphrouter".to_string(),
+            "GraphRouter".to_string(),
         );
 
         assert!(app.post_login_profile_activation_pending);
         assert_eq!(
             app.status_notice(),
-            Some("Alphax Free: activating automatic route...".to_string())
+            Some("GraphRouter: activating automatic route...".to_string())
         );
 
         let mut login_completed = None;
         while let Ok(event) = bus_rx.try_recv() {
             match event {
                 crate::bus::BusEvent::LoginCompleted(login)
-                    if login.provider == "Alphax Free"
+                    if login.provider == "GraphRouter"
                         && login.message.contains("activating for this session") =>
                 {
                     login_completed = Some(login);
@@ -654,6 +654,6 @@ fn alphax_free_remote_login_delegates_activation_to_server() {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 35))
             .expect("test terminal");
         let rendered = render_and_snap(&app, &mut terminal);
-        assert!(rendered.contains("Credentials are saved. Alphax Free is activating for this session."));
+        assert!(rendered.contains("Credentials are saved. GraphRouter is activating for this session."));
     });
 }

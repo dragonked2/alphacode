@@ -481,12 +481,11 @@ fn raw_value_display_text(raw: &RawValue) -> Option<String> {
 /// This intentionally avoids transcript file I/O. Transcript-backed content can
 /// still become searchable after preview load because the picker refreshes the
 /// session's cached `search_index` from the loaded preview.
-pub(super) fn session_matches_picker_query(session: &SessionInfo, query: &str) -> bool {
-    let tokens = search_query_tokens(query);
+pub(super) fn session_matches_picker_tokens(session: &SessionInfo, tokens: &[&str]) -> bool {
     tokens.is_empty()
         || tokens
             .iter()
-            .all(|token| session.search_index.contains(token))
+            .all(|token| session.search_index.contains(*token))
 }
 
 /// Split a raw query into normalized (lowercased, whitespace-trimmed) search

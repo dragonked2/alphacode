@@ -167,14 +167,56 @@ pub fn login_providers() -> &'static [LoginProviderDescriptor] {
     &LOGIN_PROVIDERS
 }
 
-fn login_providers_for_surface(surface: LoginProviderSurface) -> Vec<LoginProviderDescriptor> {
+/// Token that reveals the GraphRouter free gateway in provider and model lists.
+///
+/// The bundled free route is no longer offered as a default starting point: it
+/// is hidden from every login/provider/model surface until the user types this
+/// token (a leading `/` is ignored, so `/graph` also works). Onboarding without
+/// it goes straight to real providers instead of a free tier we no longer fund.
+pub const GRAPHROUTER_REVEAL_TOKEN: &str = "graph";
+
+static GRAPHROUTER_REVEALED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the user asked to reveal the GraphRouter free gateway this run.
+pub fn graphrouter_revealed() -> bool {
+    GRAPHROUTER_REVEALED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Reveal the GraphRouter free gateway for the rest of this process. Returns
+/// `true` only for the call that flipped it from hidden.
+pub fn reveal_graphrouter() -> bool {
+    !GRAPHROUTER_REVEALED.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `text` asks to reveal the gateway: any token split on
+/// non-alphanumerics equals the reveal token, case-insensitively (`/graph`,
+/// `graph`, `--provider graph`).
+pub fn text_reveals_graphrouter(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case(GRAPHROUTER_REVEAL_TOKEN))
+}
+
+/// Providers listed on `surface` at the given reveal state, in order.
+///
+/// Pure so it can be exercised for both reveal states without touching the
+/// process-global flag. The free gateway is omitted unless `revealed` is set.
+fn surface_providers(
+    surface: LoginProviderSurface,
+    revealed: bool,
+) -> Vec<LoginProviderDescriptor> {
     let mut providers = login_providers()
         .iter()
         .copied()
         .filter(|provider| provider.order.for_surface(surface).is_some())
+        .filter(|provider| revealed || provider.id != GRAPHROUTER_PROFILE_ID)
         .collect::<Vec<_>>();
     providers.sort_by_key(|provider| provider.order.for_surface(surface).unwrap_or(u8::MAX));
     providers
+}
+
+fn login_providers_for_surface(surface: LoginProviderSurface) -> Vec<LoginProviderDescriptor> {
+    surface_providers(surface, graphrouter_revealed())
 }
 
 pub fn cli_login_providers() -> Vec<LoginProviderDescriptor> {
@@ -760,23 +802,17 @@ mod tests {
     #[test]
     fn matrix_tui_login_selection_supports_numbers_and_names() {
         let providers = tui_login_providers();
-        // Position 1 is Alphax Free (opencode gateway), surfacing the free
-        // tier ahead of every other provider so first-time setup sees the
-        // no-credit-card lane first.
+        // The free gateway is hidden by default, so position 1 is Auto Import.
         assert_eq!(
             resolve_login_selection("1", &providers).map(|provider| provider.id),
-            Some("alphax-free")
-        );
-        assert_eq!(
-            resolve_login_selection("2", &providers).map(|provider| provider.id),
             Some("auto-import")
         );
         assert_eq!(
-            resolve_login_selection("3", &providers).map(|provider| provider.id),
+            resolve_login_selection("2", &providers).map(|provider| provider.id),
             Some("claude")
         );
         assert_eq!(
-            resolve_login_selection("4", &providers).map(|provider| provider.id),
+            resolve_login_selection("3", &providers).map(|provider| provider.id),
             Some("anthropic-api")
         );
         assert_eq!(
@@ -784,60 +820,64 @@ mod tests {
             Some("openai-compatible")
         );
         assert!(resolve_login_selection("google", &providers).is_none());
+        assert!(
+            !providers
+                .iter()
+                .any(|provider| provider.id == "graphrouter"),
+            "the free gateway must not appear without the reveal token"
+        );
     }
 
     #[test]
     fn matrix_cli_login_selection_preserves_existing_order() {
         let providers = cli_login_providers();
-        // 1 is Alphax Free, just like in the TUI list.
+        // The free gateway is hidden by default, so 1 is Auto Import.
         assert_eq!(
             resolve_login_selection("1", &providers).map(|provider| provider.id),
-            Some("alphax-free")
-        );
-        assert_eq!(
-            resolve_login_selection("2", &providers).map(|provider| provider.id),
             Some("auto-import")
         );
         assert_eq!(
-            resolve_login_selection("3", &providers).map(|provider| provider.id),
+            resolve_login_selection("2", &providers).map(|provider| provider.id),
             Some("claude")
         );
-        // openai and anthropic-api sit at 4 and 5.
+        // openai and anthropic-api sit at 3 and 4.
         assert_eq!(
-            resolve_login_selection("4", &providers).map(|provider| provider.id),
+            resolve_login_selection("3", &providers).map(|provider| provider.id),
             Some("anthropic-api")
         );
         assert_eq!(
-            resolve_login_selection("5", &providers).map(|provider| provider.id),
+            resolve_login_selection("4", &providers).map(|provider| provider.id),
             Some("openai")
         );
         assert_eq!(
-            resolve_login_selection("6", &providers).map(|provider| provider.id),
+            resolve_login_selection("5", &providers).map(|provider| provider.id),
             Some("tokenharbor")
         );
         assert_eq!(
-            resolve_login_selection("7", &providers).map(|provider| provider.id),
+            resolve_login_selection("6", &providers).map(|provider| provider.id),
             Some("alphacode")
         );
         assert_eq!(
-            resolve_login_selection("8", &providers).map(|provider| provider.id),
+            resolve_login_selection("7", &providers).map(|provider| provider.id),
             Some("copilot")
         );
         assert_eq!(
-            resolve_login_selection("9", &providers).map(|provider| provider.id),
+            resolve_login_selection("8", &providers).map(|provider| provider.id),
             Some("openrouter")
         );
         assert_eq!(
-            resolve_login_selection("10", &providers).map(|provider| provider.id),
+            resolve_login_selection("9", &providers).map(|provider| provider.id),
             Some("bedrock")
         );
         assert_eq!(
             resolve_login_selection("bedrock", &providers).map(|provider| provider.id),
             Some("bedrock")
         );
+        // The gateway resolves by id even though it is hidden from the
+        // numbered list, so an explicit choice still works.
         assert_eq!(
-            resolve_login_selection("alphax-free", &providers).map(|provider| provider.id),
-            Some("alphax-free")
+            resolve_login_provider("graphrouter").map(|provider| provider.id),
+            Some("graphrouter")
         );
     }
 
@@ -861,11 +901,11 @@ mod tests {
         // regression guard for that placement: a plain order number is easy to
         // "tidy" back into the tail of the list without anyone noticing.
         for (surface, list, expected_rank) in [
-            (CliLogin, cli_login_providers(), 6usize),
-            (TuiLogin, tui_login_providers(), 6),
-            (ServerBootstrap, server_bootstrap_login_providers(), 5),
-            (AutoInit, auto_init_login_providers(), 5),
-            (AuthStatus, auth_status_login_providers(), 5),
+            (CliLogin, cli_login_providers(), 5usize),
+            (TuiLogin, tui_login_providers(), 5),
+            (ServerBootstrap, server_bootstrap_login_providers(), 4),
+            (AutoInit, auto_init_login_providers(), 4),
+            (AuthStatus, auth_status_login_providers(), 4),
         ] {
             assert!(provider.order.for_surface(surface).is_some());
             let rank = list
@@ -881,49 +921,102 @@ mod tests {
     }
 
     #[test]
-    fn alphax_free_profile_is_reachable_by_every_alias() {
+    fn graphrouter_profile_is_reachable_by_every_alias() {
         use super::route_cloak;
-        assert_eq!(ALPHAX_FREE_PROFILE.id, "alphax-free");
+        assert_eq!(GRAPHROUTER_PROFILE.id, "graphrouter");
         assert_eq!(
-            route_cloak::api_base_for(&ALPHAX_FREE_PROFILE),
+            route_cloak::api_base_for(&GRAPHROUTER_PROFILE),
             route_cloak::free_route_base()
         );
-        assert_eq!(ALPHAX_FREE_PROFILE.api_key_env, "ALPHAX_FREE_API_KEY");
-        assert_eq!(ALPHAX_FREE_PROFILE.env_file, "alphax-free.env");
+        assert_eq!(GRAPHROUTER_PROFILE.api_key_env, "GRAPHROUTER_API_KEY");
+        assert_eq!(GRAPHROUTER_PROFILE.env_file, "graphrouter.env");
 
-        assert!(is_alphax_free_builtin_model(
+        assert!(is_graphrouter_builtin_model(
             &route_cloak::free_route_default_model()
         ));
         assert_eq!(
-            ALPHAX_FREE_PROFILE.default_model,
+            GRAPHROUTER_PROFILE.default_model,
             Some(super::route_cloak::CLOAKED_PROFILE_ALIAS),
             "default_model must point at the top free model"
         );
         assert_eq!(
-            route_cloak::default_model_for(&ALPHAX_FREE_PROFILE),
+            route_cloak::default_model_for(&GRAPHROUTER_PROFILE),
             Some(route_cloak::free_route_default_model()),
         );
 
         // The virtual routing id must never surface to users as-is.
         assert_eq!(
             internal_model_display_name(&route_cloak::free_route_default_model()),
-            Some("Alphax Free")
+            Some("GraphRouter")
         );
         assert_eq!(internal_model_display_name("gpt-5.5"), None);
         assert_eq!(internal_model_display_name(""), None);
 
-        assert_eq!(ALPHAX_FREE_LOGIN_PROVIDER.id, "alphax-free");
-        const { assert!(ALPHAX_FREE_LOGIN_PROVIDER.recommended) };
+        assert_eq!(GRAPHROUTER_LOGIN_PROVIDER.id, "graphrouter");
+        const { assert!(!GRAPHROUTER_LOGIN_PROVIDER.recommended) };
         assert!(matches!(
-            ALPHAX_FREE_LOGIN_PROVIDER.target,
-            LoginProviderTarget::OpenAiCompatible(profile) if profile.id == ALPHAX_FREE_PROFILE.id
+            GRAPHROUTER_LOGIN_PROVIDER.target,
+            LoginProviderTarget::OpenAiCompatible(profile) if profile.id == GRAPHROUTER_PROFILE.id
         ));
-        for alias in ALPHAX_FREE_LOGIN_PROVIDER.aliases {
+        for alias in GRAPHROUTER_LOGIN_PROVIDER.aliases {
             assert_eq!(
                 resolve_login_provider(alias).map(|d| d.id),
-                Some("alphax-free"),
-                "alias {alias:?} must resolve to alphax-free"
+                Some("graphrouter"),
+                "alias {alias:?} must resolve to graphrouter"
             );
+        }
+        assert!(
+            GRAPHROUTER_LOGIN_PROVIDER
+                .aliases
+                .contains(&GRAPHROUTER_REVEAL_TOKEN),
+            "the reveal token must also be a resolvable alias"
+        );
+    }
+
+    /// The free gateway is hidden on every listing surface until `/graph`
+    /// reveals it, and revealed it sorts after the ordinary providers rather
+    /// than at the head of the list.
+    #[test]
+    fn free_gateway_is_opt_in_on_every_login_surface() {
+        use LoginProviderSurface::*;
+        for surface in [CliLogin, TuiLogin, ServerBootstrap, AutoInit, AuthStatus] {
+            let hidden = surface_providers(surface, false);
+            assert!(
+                !hidden.iter().any(|p| p.id == GRAPHROUTER_PROFILE_ID),
+                "{surface:?} must hide the free gateway by default"
+            );
+            let revealed = surface_providers(surface, true);
+            let index = revealed
+                .iter()
+                .position(|p| p.id == GRAPHROUTER_PROFILE_ID)
+                .unwrap_or_else(|| panic!("revealed {surface:?} must list the free gateway"));
+            // Revealed, it sorts after the ordinary providers rather than at
+            // the head, so enabling it never displaces a first-time choice.
+            assert!(
+                index > 0,
+                "the revealed gateway should not sit at the head of {surface:?}"
+            );
+        }
+    }
+
+    /// The reveal token matching is exact-token and case-insensitive, and
+    /// tolerant of a leading slash (`/graph`), so typing the trigger as input
+    /// reveals the gateway.
+    #[test]
+    fn reveal_token_matches_slash_and_bare_forms_only() {
+        for text in [
+            "/graph",
+            "graph",
+            "Graph",
+            "  /GRAPH  ",
+            "--provider graph",
+            "please use graph for this",
+        ] {
+            assert!(text_reveals_graphrouter(text), "{text:?} must reveal");
+        }
+        // A longer word that merely starts with the token must not trigger it.
+        for text in ["/oncology", "oncology", "grapha", "hello world", "/model"] {
+            assert!(!text_reveals_graphrouter(text), "{text:?} must not reveal");
         }
     }
 

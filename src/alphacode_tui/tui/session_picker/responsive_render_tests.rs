@@ -233,3 +233,53 @@ fn future_session_timestamp_does_not_show_negative_age() {
     let future = chrono::Utc::now() + chrono::Duration::minutes(5);
     assert_eq!(format_time_ago(future), "0s ago");
 }
+
+#[test]
+fn search_highlights_expanding_case_folds_and_whole_graphemes() {
+    let base = Style::default();
+    for (text, query, expected) in [
+        ("İstanbul next", "i", "İ"),
+        ("e\u{301} xyz", "e", "e\u{301}"),
+        ("👩\u{200d}💻 next", "💻", "👩\u{200d}💻"),
+        ("ababa next", "aba", "ababa"),
+        ("ΟΣ next", "ος", "ΟΣ"),
+    ] {
+        let spans = SessionPicker::highlight_spans(text, &[query.to_string()], base);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            text
+        );
+        let highlighted: String = spans
+            .iter()
+            .filter(|span| span.style.add_modifier.contains(Modifier::BOLD))
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(highlighted, expected, "query {query:?} in {text:?}");
+    }
+}
+
+#[test]
+fn session_search_narrows_and_expands_with_multiple_unicode_tokens() {
+    let mut picker = sample_sessions();
+    picker.all_sessions[0].search_index = "deploy api مرحبا".into();
+    picker.all_sessions[1].search_index = "api debug".into();
+    picker.search_query = " API ".into();
+    picker.rebuild_items();
+    assert_eq!(picker.visible_sessions.len(), 2);
+    picker.search_query = "api مرحبا".into();
+    picker.rebuild_items();
+    assert_eq!(picker.visible_sessions.len(), 1);
+    assert_eq!(picker.selected_session().unwrap().id, "session-0");
+    picker.search_query = "api".into();
+    picker.rebuild_items();
+    assert_eq!(picker.visible_sessions.len(), 2);
+    picker.search_query = "مرحبا deploy".into();
+    picker.rebuild_items();
+    assert_eq!(picker.visible_sessions.len(), 1);
+    picker.search_query.clear();
+    picker.rebuild_items();
+    assert_eq!(picker.visible_sessions.len(), 8);
+}

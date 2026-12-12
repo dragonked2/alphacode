@@ -162,6 +162,21 @@ export function HeaderBar({
       {/* View Switcher Tabs */}
       <nav
         aria-label={isAr ? 'أدوات مساحة العمل' : 'Workspace views'}
+        onKeyDown={event => {
+          if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+          const buttons = Array.from(event.currentTarget.querySelectorAll('button'));
+          const index = buttons.indexOf(event.target as HTMLButtonElement);
+          if (index < 0) return;
+          let next: number;
+          if (event.key === 'Home') next = 0;
+          else if (event.key === 'End') next = buttons.length - 1;
+          else if (event.key === 'ArrowRight') next = (index + (isAr ? -1 : 1) + buttons.length) % buttons.length;
+          else if (event.key === 'ArrowLeft') next = (index + (isAr ? 1 : -1) + buttons.length) % buttons.length;
+          else return;
+          event.preventDefault();
+          buttons[next].focus({ preventScroll: true });
+          buttons[next].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }}
         className="ac-header-nav flex items-center gap-1 min-w-0"
         style={{
           ...noDrag,

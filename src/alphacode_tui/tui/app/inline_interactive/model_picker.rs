@@ -346,6 +346,24 @@ impl App {
 }
 
 impl App {
+    /// Whether the opt-in GraphRouter free gateway may appear in the picker.
+    ///
+    /// Production reads the process-wide `/graph` reveal flag. Tests that assert
+    /// on the gateway's route hygiene call [`Self::reveal_free_gateway_for_tests`]
+    /// instead, which keeps the hidden-by-default behavior intact everywhere
+    /// else rather than leaking a global reveal into sibling tests.
+    fn graphrouter_route_visible(&self) -> bool {
+        crate::alphacode_provider_metadata::graphrouter_revealed() || self.free_gateway_revealed
+    }
+
+    /// Reveal the free gateway for this app instance only.
+    #[cfg(test)]
+    pub(in crate::alphacode_tui::tui::app) fn reveal_free_gateway_for_tests(&mut self) {
+        self.free_gateway_revealed = true;
+    }
+}
+
+impl App {
     pub(super) fn open_model_picker_preserving_input(&mut self) {
         self.open_model_picker_inner(true);
     }
@@ -797,24 +815,34 @@ impl App {
         // Old server/catalog snapshots may contain an upstream URL. Sanitize
         // at the picker boundary as well as when generating fresh routes.
         let mut routes = routes;
-        let alphax_method = format!(
+        let graphrouter_method = format!(
             "openai-compatible:{}",
-            crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID
+            crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
         );
         for route in &mut routes {
-            if crate::alphacode_provider_metadata::is_alphax_free_builtin_model(&route.model) {
+            if crate::alphacode_provider_metadata::is_graphrouter_builtin_model(&route.model) {
                 // Names-only/old catalogs classify every namespaced id as
                 // OpenRouter. This virtual alias belongs to the direct profile.
-                route.provider = crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE
+                route.provider = crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE
                     .display_name
                     .to_string();
-                route.api_method.clone_from(&alphax_method);
+                route.api_method.clone_from(&graphrouter_method);
                 route.available = true; // anonymous bundled profile
                 route.cheapness = None;
             }
-            if route.api_method == alphax_method {
-                route.detail = "Alphax Free gateway".to_string();
+            if route.api_method == graphrouter_method {
+                route.detail = "GraphRouter gateway".to_string();
             }
+        }
+        // The free gateway is opt-in: unless `/graph` was typed this run, its
+        // route stays out of the picker so it is not a default selectable model.
+        if !self.graphrouter_route_visible() {
+            routes.retain(|route| {
+                route.api_method != graphrouter_method
+                    && !crate::alphacode_provider_metadata::is_graphrouter_builtin_model(
+                        &route.model,
+                    )
+            });
         }
         let routes = crate::provider::dedupe_model_routes(routes);
         let routes = filter_available_model_routes(routes);
@@ -1130,8 +1158,8 @@ impl App {
                 entry
                     .options
                     .iter()
-                    .any(|option| option.api_method == alphax_method)
-                    && crate::alphacode_provider_metadata::is_alphax_free_builtin_model(&entry.name)
+                    .any(|option| option.api_method == graphrouter_method)
+                    && crate::alphacode_provider_metadata::is_graphrouter_builtin_model(&entry.name)
             };
             is_automatic_free(b)
                 .cmp(&is_automatic_free(a))

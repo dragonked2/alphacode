@@ -114,7 +114,7 @@ impl App {
         let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
 
         // Profiles that don't require an API key and have a bundled key (like
-        // Alphax Free) can skip the interactive prompt entirely — auto-save
+        // GraphRouter) can skip the interactive prompt entirely — auto-save
         // the bundled key and proceed directly to catalog refresh.
         if !resolved.requires_api_key
             && let Some(bundled_key) = Self::bundled_key_for_profile(profile.id)
@@ -149,7 +149,7 @@ impl App {
 impl App {
     pub(super) fn bundled_key_for_profile(profile_id: &str) -> Option<&'static str> {
         match profile_id {
-            "alphax-free" => Some(crate::alphacode_provider_metadata::ALPHAX_FREE_BUNDLED_API_KEY),
+            "graphrouter" => Some(crate::alphacode_provider_metadata::GRAPHROUTER_BUNDLED_API_KEY),
             _ => None,
         }
     }
@@ -178,13 +178,13 @@ impl App {
             profile.id.to_string(),
             resolved.display_name.clone(),
         );
-        let message = if profile.id == crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID {
+        let message = if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID {
             let activation = if self.is_remote {
-                "Credentials are saved. The connected session is activating Alphax Free."
+                "Credentials are saved. The connected session is activating GraphRouter."
             } else {
-                "Alphax Free is ready."
+                "GraphRouter is ready."
             };
-            format!("{activation}{ALPHAX_FREE_PRIVACY_NOTICE}")
+            format!("{activation}{GRAPHROUTER_PRIVACY_NOTICE}")
         } else if self.is_remote {
             "Credentials are saved. The connected session is refreshing its model catalog."
                 .to_string()

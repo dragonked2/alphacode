@@ -173,13 +173,15 @@ fn right_fact_stack_uses_transcript_status_notification_and_input_rows_in_order(
 fn right_fact_stack_shows_the_free_route_name_once() {
     let _lock = viewport_snapshot_test_lock();
     clear_flicker_frame_history_for_tests();
-    // The free route's provider label restates its tier: provider
-    // "Alphax Free", model "Free". The stack used to show both, stacked —
-    // one fact wearing two rows.
+    // The free route reports a provider ("GraphRouter") and a tier ("Free").
+    // Those are two different facts, so each must appear on exactly one row:
+    // what the stack must never do is repeat a single label across two rows,
+    // which is what the old "Alphax Free" provider plus "Free" model did and
+    // what the collapse existed to hide.
     let mut state = fact_test_state(String::new(), false);
-    state.provider_name = Some("Alphax Free".to_string());
+    state.provider_name = Some("GraphRouter".to_string());
     state.provider_model = Some("free".to_string());
-    state.info_widget_data.provider_name = Some("Alphax Free".to_string());
+    state.info_widget_data.provider_name = Some("GraphRouter".to_string());
     state.info_widget_data.model = Some("free".to_string());
     state.info_widget_data.auth_method = info_widget::AuthMethod::Unknown;
     state.info_widget_data.reasoning_effort = None;
@@ -194,23 +196,38 @@ fn right_fact_stack_shows_the_free_route_name_once() {
     let rows = buffer_rows(&terminal);
     // The claim is about the fact stack, so count only rows at or below the
     // transcript: the header's identity line legitimately names the model
-    // and provider as well ("◆ AlphaCode · Free · Alphax Free"), and it is
+    // and provider as well ("◆ AlphaCode · Free · GraphRouter"), and it is
     // not a fact-stack row.
     let layout = crate::alphacode_tui::tui::ui::last_layout_snapshot().expect("layout snapshot");
     let below_header = &rows[layout.messages_area.y as usize..];
-    let free_rows: Vec<&String> = below_header
-        .iter()
-        .filter(|row| row.contains("Free"))
-        .collect();
+    let rows_with = |needle: &str| -> Vec<&String> {
+        below_header
+            .iter()
+            .filter(|row| row.contains(needle))
+            .collect()
+    };
+    let provider_rows = rows_with("GraphRouter");
     assert_eq!(
-        free_rows.len(),
+        provider_rows.len(),
         1,
-        "the free-route fact must render exactly once below the header:\n{}",
+        "the provider fact must render exactly once below the header:\n{}",
+        rows.join("\n")
+    );
+    let tier_rows = rows_with("Free");
+    assert_eq!(
+        tier_rows.len(),
+        1,
+        "the tier fact must render exactly once below the header:\n{}",
         rows.join("\n")
     );
     assert!(
-        free_rows[0].contains("Alphax Free"),
-        "the surviving row keeps the informative label:\n{}",
+        !provider_rows[0].contains("Free"),
+        "the provider row must not restate the tier:\n{}",
+        rows.join("\n")
+    );
+    assert!(
+        !tier_rows[0].contains("GraphRouter"),
+        "the tier row must not restate the provider:\n{}",
         rows.join("\n")
     );
 }

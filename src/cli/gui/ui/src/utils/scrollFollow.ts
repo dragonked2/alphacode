@@ -47,6 +47,13 @@ export class ScrollFollower {
     this.following = true;
   }
 
+  /** An explicit upward wheel/keyboard action takes priority over a settling
+   * programmatic jump. A delayed scroll event must never swallow user intent. */
+  pause(): void {
+    this.following = false;
+    this.programmaticHeight = null;
+  }
+
   /** Record that a programmatic scroll to the bottom is settling, so the
    *  scroll events it triggers are judged against this content height. */
   noteProgrammaticScroll(scrollHeight: number): void {
@@ -62,7 +69,7 @@ export class ScrollFollower {
         // through and judge it on the real metrics.
         this.programmaticHeight = null;
       } else {
-        const expectedTop = this.programmaticHeight - metrics.clientHeight;
+        const expectedTop = Math.max(0, this.programmaticHeight - metrics.clientHeight);
         if (Math.abs(metrics.scrollTop - expectedTop) <= 2) {
           // The event is our own follow scroll landing: still following,
           // and the settling window is over once we reach the target.

@@ -193,12 +193,12 @@ impl crate::alphacode_app_core::provider::Provider for RejectedFreeProvider {
         _resume_session_id: Option<&str>,
     ) -> anyhow::Result<crate::alphacode_app_core::provider::EventStream> {
         anyhow::bail!(
-            "Alphax Free request failed (status: 429 Too Many Requests).\nAlphax Free is rate limited."
+            "GraphRouter request failed (status: 429 Too Many Requests).\nGraphRouter is rate limited."
         );
     }
 
     fn name(&self) -> &str {
-        "Alphax Free"
+        "GraphRouter"
     }
 
     fn model(&self) -> String {
@@ -207,7 +207,7 @@ impl crate::alphacode_app_core::provider::Provider for RejectedFreeProvider {
 
     fn set_model(&self, model: &str) -> anyhow::Result<()> {
         let bare = model
-            .strip_prefix("alphax-free:")
+            .strip_prefix("graphrouter:")
             .ok_or_else(|| anyhow::anyhow!("recovery left the free profile"))?;
         *self.model.lock().unwrap() = bare.to_string();
         Ok(())
@@ -219,13 +219,13 @@ impl crate::alphacode_app_core::provider::Provider for RejectedFreeProvider {
 }
 
 #[test]
-fn alphax_free_rate_limit_retries_within_budget_then_stops() {
+fn graphrouter_rate_limit_retries_within_budget_then_stops() {
     let provider = Arc::new(RejectedFreeProvider {
         model: Arc::new(std::sync::Mutex::new("synthetic/free".to_string())),
     });
     let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
     let error =
-        "Alphax Free request failed (status: 429 Too Many Requests).\nAlphax Free is rate limited.";
+        "GraphRouter request failed (status: 429 Too Many Requests).\nGraphRouter is rate limited.";
     let mut attempts = 0;
     let short_wait = format!("{error}\n\"retry_after_seconds\":22");
     for retry in 1..=20 {

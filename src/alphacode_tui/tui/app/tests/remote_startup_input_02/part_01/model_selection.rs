@@ -550,9 +550,22 @@ fn test_remote_hydrated_catalog_adds_entitled_alphacode_subscription_routes() {
 
 #[test]
 fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
+    // `remote_model_routes_fallback` rebuilds missing routes from
+    // `AuthStatus::check_fast()`, which reads real credentials and the ambient
+    // OpenRouter runtime overrides. Without isolation the fallback observes
+    // whatever endpoint a concurrently running test (or the developer machine)
+    // left configured, the OpenRouter slot reports not-configured, and the
+    // repaired DeepSeek row is dropped instead of surfacing on the auto route
+    // this test asserts on. Pin the slot available for the duration of the test
+    // and restore the previous value; `with_temp_alphacode_home` already holds
+    // the process-wide env lock, so this cannot race another test.
     with_temp_alphacode_home(|| {
         let previous_tier = std::env::var_os(crate::subscription_catalog::ALPHACODE_TIER_ENV);
         crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, "plus");
+        let previous_allow_no_auth =
+            std::env::var_os("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH");
+        crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH", "1");
+        crate::alphacode_base::auth::AuthStatus::invalidate_cache();
 
         let mut app = create_test_app();
         app.is_remote = true;
@@ -578,11 +591,6 @@ fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
             .collect();
 
         app.open_model_picker();
-
-        match previous_tier {
-            Some(value) => crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, value),
-            None => crate::alphacode_core::env::remove_var(crate::subscription_catalog::ALPHACODE_TIER_ENV),
-        }
 
         let alphacode_routes = app
             .remote_model_options
@@ -615,6 +623,19 @@ fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
                     "claude-opus-4-8" | "gpt-5.5" | "gpt-5.6-sol"
                 )
         }));
+
+        match previous_tier {
+            Some(value) => crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, value),
+            None => crate::alphacode_core::env::remove_var(crate::subscription_catalog::ALPHACODE_TIER_ENV),
+        }
+        match previous_allow_no_auth {
+            Some(value) => crate::alphacode_core::env::set_var(
+                "ALPHACODE_OPENROUTER_ALLOW_NO_AUTH",
+                value,
+            ),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH"),
+        }
+        crate::alphacode_base::auth::AuthStatus::invalidate_cache();
     });
 }
 
@@ -942,18 +963,19 @@ fn test_catalog_update_rebuilds_open_model_picker_with_real_routes() {
 }
 
 #[test]
-fn alphax_automatic_picker_and_selection_hide_cached_router_endpoints() {
+fn graphrouter_automatic_picker_and_selection_hide_cached_router_endpoints() {
     let mut app = create_test_app();
     let model = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     let endpoint = "https://router.example.test/v1";
     app.is_remote = true;
     app.remote_provider_model = Some(model.clone());
-    app.remote_provider_name = Some("Alphax Free".to_string());
+    app.remote_provider_name = Some("GraphRouter".to_string());
     app.remote_available_entries = vec![model.clone()];
+    app.reveal_free_gateway_for_tests();
     app.remote_model_options = vec![crate::provider::ModelRoute {
         model,
-        provider: "Alphax Free".to_string(),
-        api_method: "openai-compatible:alphax-free".to_string(),
+        provider: "GraphRouter".to_string(),
+        api_method: "openai-compatible:graphrouter".to_string(),
         available: true,
         detail: endpoint.to_string(),
         cheapness: None,
@@ -970,12 +992,13 @@ fn alphax_automatic_picker_and_selection_hide_cached_router_endpoints() {
 }
 
 #[test]
-fn alphax_automatic_old_openrouter_route_is_repaired_before_effort_expansion() {
+fn graphrouter_automatic_old_openrouter_route_is_repaired_before_effort_expansion() {
     let mut app = create_test_app();
     let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     app.is_remote = true;
     app.remote_provider_name = Some("OpenRouter".to_string());
     app.remote_available_entries = vec![alias.clone()];
+    app.reveal_free_gateway_for_tests();
     app.remote_model_options = vec![crate::provider::ModelRoute {
         model: alias.clone(), provider: "auto".to_string(),
         api_method: "openrouter".to_string(), available: true,
@@ -983,19 +1006,19 @@ fn alphax_automatic_old_openrouter_route_is_repaired_before_effort_expansion() {
     }];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().expect("picker");
-    let index = picker.entries.iter().position(|entry| entry.name == alias).expect("plain Alphax row");
+    let index = picker.entries.iter().position(|entry| entry.name == alias).expect("plain GraphRouter row");
     let entry = &picker.entries[index];
     assert!(entry.effort.is_none());
-    assert!(entry.options.iter().all(|route| route.provider == "Alphax Free"
-        && route.api_method == "openai-compatible:alphax-free"));
+    assert!(entry.options.iter().all(|route| route.provider == "GraphRouter"
+        && route.api_method == "openai-compatible:graphrouter"));
     assert!(!picker.entries.iter().any(|entry| entry.name.starts_with(&format!("{alias} ("))));
     picker.selected = picker.filtered.iter().position(|&i| i == index).unwrap();
     app.handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::empty()).unwrap();
     let selection = app.pending_route_selection.as_ref().expect("route selection");
-    assert_eq!(selection.api_method, "openai-compatible:alphax-free");
+    assert_eq!(selection.api_method, "openai-compatible:graphrouter");
     assert_eq!(selection.model, alias);
     assert!(app.pending_reasoning_effort.is_none());
-    assert_eq!(app.status_notice.as_ref().unwrap().0, "Model → Alphax Free");
+    assert_eq!(app.status_notice.as_ref().unwrap().0, "Model → GraphRouter");
 }
 
 #[test]

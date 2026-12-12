@@ -305,7 +305,7 @@ fn models_are_equivalent(resolved: &str, requested: &str) -> bool {
         // `free` and two different free models compared equal. That silently
         // defeated this guard for exactly the ids that need it most: Token
         // Harbor ships several `:free` models (`deepseek-v4.1-flash:free`,
-        // `mimo-v2.5:free`, ...) and the Alphax Free pool rotates between
+        // `mimo-v2.5:free`, ...) and the GraphRouter pool rotates between
         // them, so a worker pinned to one of them must not be reported as
         // running another.
         let model = match model.split_once(':') {
@@ -385,7 +385,7 @@ mod tests {
     ///
     /// Normalization split on the *last* colon, so `deepseek-v4.1-flash:free`
     /// became the literal `free`. Two different Token Harbor free models then
-    /// compared equal, which also covered every Alphax Free rotation between
+    /// compared equal, which also covered every GraphRouter rotation between
     /// `:free` members: a worker silently running a different model than the
     /// caller pinned would have passed this guard.
     #[test]

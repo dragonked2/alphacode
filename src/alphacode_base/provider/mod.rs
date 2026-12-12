@@ -156,7 +156,7 @@ fn openai_compatible_profile_catalog_cache_is_stale(cached_at: u64, now: u64) ->
 pub(crate) fn cached_live_models_for_openai_compatible_profile(
     resolved: &crate::provider_catalog::ResolvedOpenAiCompatibleProfile,
 ) -> Option<(Vec<String>, bool)> {
-    if resolved.id == crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID {
+    if resolved.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID {
         return None;
     }
     let cache = crate::provider_catalog::cached_catalog_for_resolved_compatible_profile(resolved)?;

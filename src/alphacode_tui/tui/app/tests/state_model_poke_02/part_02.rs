@@ -145,6 +145,20 @@ fn test_model_command_provider_suggestions_include_auto_for_normalized_bare_open
 #[test]
 fn test_remote_fallback_provider_suggestions_normalize_bare_openai_openrouter_routes() {
     with_temp_alphacode_home(|| {
+        // Another test can leave an OpenAI-compatible runtime override behind
+        // (for example ALPHACODE_OPENROUTER_API_KEY_NAME pointing at a different
+        // provider's key variable). probe_openrouter_status then fails to read
+        // OPENROUTER_API_KEY, the OpenRouter slot reports NotConfigured, and the
+        // bare-OpenAI fallback route this test asserts on is never built. The
+        // guard clears those overrides under the env lock so the slot resolves
+        // from the API key set below, independent of run order.
+        let _runtime_env = AzureLoginEnvGuard::save(&[
+            "ALPHACODE_OPENROUTER_API_BASE",
+            "ALPHACODE_OPENROUTER_API_KEY_NAME",
+            "ALPHACODE_OPENROUTER_ENV_FILE",
+            "ALPHACODE_OPENROUTER_CACHE_NAMESPACE",
+            "ALPHACODE_OPENROUTER_DYNAMIC_BEARER_PROVIDER",
+        ]);
         let prev_api_key = std::env::var_os("OPENROUTER_API_KEY");
         let prev_openai_key = std::env::var_os("OPENAI_API_KEY");
         crate::alphacode_core::env::set_var("OPENROUTER_API_KEY", "test-openrouter-key");

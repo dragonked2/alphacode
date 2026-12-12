@@ -1343,10 +1343,12 @@ pub struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            default_model: Some(
-                crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
-            ),
-            default_provider: Some("alphax-free".to_string()),
+            // No shipped default model or provider: a fresh install starts with
+            // nothing loaded, and the user's first login or `/model` pick decides
+            // what runs. `None` here also keeps `config.toml` from carrying an
+            // implicit selection that would read as a deliberate choice.
+            default_model: None,
+            default_provider: None,
             openai_reasoning_effort: Some("medium".to_string()),
             anthropic_reasoning_effort: None,
             openai_transport: None,
@@ -1367,24 +1369,23 @@ impl Default for ProviderConfig {
 
 /// Whether `value` says nothing, or merely repeats the shipped default.
 ///
-/// `ProviderConfig::default` *ships* a `default_model` and `default_provider`,
-/// and `#[serde(default)]` puts them back for every key the file omits. So a
-/// config where the user never chose anything parses to exactly the same values
-/// as one where they deliberately chose the shipped default — and once any
-/// `save()` writes them out, the file can no longer tell the two apart. That
-/// matters: `Config::has_explicit_provider_defaults` reads the raw document
-/// precisely so that "absent" stays distinct from "set", and onboarding uses it
-/// to decide whether a first-run user has pinned a model.
+/// `ProviderConfig` has no shipped `default_model` or `default_provider`: a
+/// fresh install starts with nothing loaded, so `None` is the only implicit
+/// value and any non-empty value is a real choice. `#[serde(default)]` still
+/// re-injects these defaults for every key the file omits, which is why the
+/// `None` case emits nothing at all instead of writing an empty key.
 ///
-/// Observed effect: the first-run import marks the imported login as a trusted
-/// external source and saves the config, which wrote the shipped fallback out in
-/// full. From then on the file looked like a deliberate choice, and the
-/// strongest-model pick never happened for any user who imported a login on a
-/// fresh install.
+/// The distinction still matters elsewhere: `Config::has_explicit_provider_defaults`
+/// reads the raw document precisely so that "absent" stays distinct from "set",
+/// and onboarding uses it to decide whether a first-run user has pinned a model.
+/// A first-run import marks the imported login as a trusted external source and
+/// saves the config; if that save wrote a fallback selection out in full, the
+/// file would look like a deliberate choice and the strongest-model pick would
+/// never happen for anyone who imported a login on a fresh install.
 ///
-/// A value the user *did* pick, including one that happens to equal the shipped
-/// default, is still written — the comparison below is against the current
-/// default, so changing the shipped default re-anchors it rather than pinning it.
+/// If a shipped default is ever reintroduced, a value equal to it is still
+/// written — the comparison below is against the current default, so changing
+/// it re-anchors rather than pins.
 fn is_unset_or_shipped_default_model(value: &Option<String>) -> bool {
     matches_shipped_default(value, &ProviderConfig::default().default_model)
 }

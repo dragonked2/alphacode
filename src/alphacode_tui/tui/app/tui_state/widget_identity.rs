@@ -404,7 +404,7 @@ impl App {
             )
             .is_some()
             {
-                let (pool_tokens, pool_cost) = crate::usage_ledger::alphax_pool_totals();
+                let (pool_tokens, pool_cost) = crate::usage_ledger::graphrouter_pool_totals();
                 if pool_tokens > 0 && pool_cost > 0.0 {
                     let mut pool_usage = cost_based_usage();
                     pool_usage.total_cost = pool_cost as f32;

@@ -72,11 +72,8 @@ pub async fn connect_socket(path: &std::path::Path) -> Result<Stream> {
 pub(super) async fn socket_has_live_listener(path: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
-        // `is_socket_path` performs one non-blocking named-pipe open and treats
-        // ERROR_PIPE_BUSY as live. Do not follow it with a second connect: the
-        // first probe can temporarily occupy the only published pipe instance
-        // before the accept loop replaces it, making that second connect wait
-        // forever inside the Windows ERROR_PIPE_BUSY retry loop.
+        // Use a passive pipe-availability check. A liveness probe must not open
+        // a connection and occupy the instance needed by the actual client.
         crate::transport::is_socket_path(path)
     }
 
