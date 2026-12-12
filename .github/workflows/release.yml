@@ -707,7 +707,7 @@ jobs:
           ARCHIVE="$(find package -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print -quit)"
           test -n "$ARCHIVE"
           if [[ "$ARCHIVE" == *.zip ]]; then
-            unzip -q "$ARCHIVE" -d extracted
+            python -m zipfile -e "$ARCHIVE" extracted
           else
             tar -xzf "$ARCHIVE" -C extracted
           fi
