@@ -165,11 +165,12 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
                 )
         })
         .collect();
-    // Any-term matching: a multi-tool query ("investigation httpflow")
-    // names several capabilities; requiring every term inside one
-    // tool's haystack matched nothing and hid the whole hunt set.
-    // Filler-only queries still match nothing (terms empty above).
-    !terms.is_empty() && terms.iter().any(|word| haystack.contains(word))
+    // A multi-tool query can name each tool directly. Semantic searches still
+    // require every term: matching "browser" in a shared family label must
+    // not suggest websearch for "browser automation".
+    !terms.is_empty()
+        && (terms.iter().any(|word| name.eq_ignore_ascii_case(word))
+            || terms.iter().all(|word| haystack.contains(word)))
 }
 
 pub(crate) fn eligible_names(
@@ -323,6 +324,8 @@ mod tests {
             "browser automation"
         ));
         assert!(matches_query("browser", "", "browser automation"));
+        assert!(matches_query("websearch", "", "online sources"));
+        assert!(!matches_query("httpflow", "", "request deployment"));
     }
 
     #[test]

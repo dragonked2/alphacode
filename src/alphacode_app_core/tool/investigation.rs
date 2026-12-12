@@ -384,7 +384,7 @@ impl Tool for InvestigationTool {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
             "action":{"type":"string","enum":["start","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","export"]},
-            "finding":{"type":"object","description":"finalize_finding: complete Finding tied to a proof-checked lead; all seven existing validation gates must pass, plus the class-proof gate (declare presented proof artifacts with tags like proof_artifact:cross_actor_object; a finding missing its class's required artifact downgrades to an observation). With an operator scope installed, an out-of-scope endpoint is refused; with none installed, the finding records scope-unverified."},
+            "finding":{"type":"object","description":"finalize_finding: complete Finding tied to a proof-checked lead. Seven validation gates and class-proof apply. Tag proof artifacts (e.g. proof_artifact:cross_actor_object); missing required proof downgrades to an observation. Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified."},
             "edge":{"type":"object","description":"chain: VerifiedTransition with distinct validated endpoints, independent proof and evidence receipts"},
             "artifact_name":{"type":"string","description":"hunt_artifact: declared exit artifact for the current phase"},
             "artifact":{"description":"JSON value or Markdown text for hunt_artifact"},

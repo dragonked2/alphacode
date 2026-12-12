@@ -409,7 +409,7 @@ impl Tool for HttpFlowTool {
                 "action": {
                     "type": "string",
                     "enum": ["request", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
-                    "description": "request sends HTTP; race fires race_count identical concurrent requests (2..=32) for race-condition/double-spend probes, returning per-response status/body/timing; compare_actors compares two cookie sessions with a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential for same-origin requests; import_cookies seeds a session from externally captured cookies."
+                    "description": "request sends HTTP; race sends 2..=32 identical concurrent requests and returns each status/body/timing. compare_actors compares cookie sessions with a missing-object control; compare_preview compares captures offline. get_csrf extracts tokens; clear_session/show_cookies manage sessions; set_auth stores same-origin bearer auth; import_cookies seeds cookies."
                 },
                 "import_cookies": {
                     "type": "array",

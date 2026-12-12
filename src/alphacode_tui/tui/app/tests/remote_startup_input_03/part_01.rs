@@ -1269,7 +1269,9 @@ fn ordinary_security_request_routes_skills_without_a_slash_command() {
     );
     let prompt = app.build_system_prompt_split(None).dynamic_part;
     assert!(prompt.contains("Next.js and Node.js security review"));
-    assert!(prompt.contains("EVIDENCE OVER IMPACT CHASING"));
+    assert!(prompt.contains("skill: bugbounty activated"));
+    assert!(prompt.contains("A dead-end is never a finding."));
+    assert!(prompt.contains("demonstrated impact only"));
     assert!(app.active_skill.is_none());
 
     app.session.add_message(
