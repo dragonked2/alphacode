@@ -209,19 +209,13 @@ impl BrowserRow {
         {
             return false;
         }
-        if !facets.text.is_empty() {
-            let needle = facets.text.to_ascii_lowercase();
-            let hay = self.model.to_ascii_lowercase();
-            if !hay.contains(&needle) {
-                // Subsequence fallback for typos (haik -> haiku).
-                let mut chars = hay.chars();
-                let ok = needle.chars().all(|nc| chars.by_ref().any(|c| c == nc));
-                if !ok {
-                    return false;
-                }
-            }
-        }
-        true
+        // A contiguous match is also a subsequence. Compare in place to avoid
+        // allocating two lowercase strings for every row on every keystroke.
+        let mut chars = self.model.chars();
+        facets
+            .text
+            .chars()
+            .all(|needle| chars.by_ref().any(|c| c.eq_ignore_ascii_case(&needle)))
     }
 
     /// Pretty display name — pulls from `PickerEntry::name` when available.
@@ -249,7 +243,7 @@ pub enum RowDelta {
 /// Browser state — one instance lives on the `App` while a browser is open.
 #[derive(Debug, Clone)]
 pub struct ModelBrowserState {
-    /// The full row list, pre-sorted by the active `sort`.
+    /// Source order stays stable for incoming row deltas.
     pub rows: Vec<BrowserRow>,
     /// Cached filter — indices into `rows` that match the current facets.
     pub filtered: Vec<usize>,
@@ -316,6 +310,7 @@ impl ModelBrowserState {
         match delta {
             RowDelta::Replaced(rows) => {
                 self.rows = rows;
+                self.stale = false;
                 self.recompute_filtered();
                 self.loading = None;
             }
@@ -338,9 +333,7 @@ impl ModelBrowserState {
             }
             RowDelta::Complete { total, elapsed_ms } => {
                 self.loading = None;
-                if total > self.rows.len() {
-                    self.stale = true;
-                }
+                self.stale = total > self.rows.len();
                 crate::alphacode_logging::debug(&format!(
                     "model_browser: build complete: {} rows in {} ms",
                     total, elapsed_ms,
@@ -350,33 +343,45 @@ impl ModelBrowserState {
         false
     }
 
-    /// Recompute `filtered` from `facets`. Cheap O(n) when facets haven't
-    /// changed (cache hit via `facets.version`).
+    /// Reuse the index buffer while narrowing or broadening a search.
     pub fn recompute_filtered(&mut self) {
-        let prev_selected = self.selected;
-        self.filtered = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| {
-                if row.matches(&self.facets) {
-                    Some(i)
-                } else {
-                    None
+        self.filtered.clear();
+        self.filtered.extend(
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| row.matches(&self.facets).then_some(i)),
+        );
+        // Sort indices only. Background updates still address the original rows.
+        let rows = &self.rows;
+        let sort = self.sort;
+        if sort != SortMode::ForYou {
+            self.filtered.sort_unstable_by(|&a, &b| {
+                let left = &rows[a];
+                let right = &rows[b];
+                match sort {
+                    SortMode::Newest => right.score_newest.total_cmp(&left.score_newest),
+                    SortMode::Cheapest => right.score_cheapest.total_cmp(&left.score_cheapest),
+                    SortMode::Fastest => right.score_fastest.total_cmp(&left.score_fastest),
+                    SortMode::Alpha => left.pretty_name().cmp(right.pretty_name()),
+                    SortMode::ForYou => std::cmp::Ordering::Equal,
                 }
-            })
-            .collect();
-        if self.filtered.is_empty() {
-            self.selected = 0;
-        } else if prev_selected >= self.filtered.len() {
-            self.selected = self.filtered.len() - 1;
+                .then_with(|| a.cmp(&b))
+            });
         }
+        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
     }
 
-    /// Cycle to the next sort mode. Pre-computed scores mean this is O(1).
+    /// Cycle to the next sort mode.
     pub fn cycle_sort(&mut self) {
+        let selected = self.filtered.get(self.selected).copied();
         self.sort = self.sort.cycle();
         self.recompute_filtered();
+        if let Some(index) = selected
+            && let Some(position) = self.filtered.iter().position(|&item| item == index)
+        {
+            self.selected = position;
+        }
     }
 
     /// Currently-selected row.
@@ -384,14 +389,14 @@ impl ModelBrowserState {
         self.filtered.get(self.selected).map(|&i| &self.rows[i])
     }
 
-    /// Move cursor by `delta`, clamped.
+    /// Move the cursor by `delta`, wrapping at either end.
     pub fn move_by(&mut self, delta: i64) {
         if self.filtered.is_empty() {
             self.selected = 0;
             return;
         }
         let len = self.filtered.len() as i64;
-        let new = (self.selected as i64 + delta).rem_euclid(len);
+        let new = (self.selected as i64 + delta % len).rem_euclid(len);
         self.selected = new as usize;
     }
 
@@ -554,7 +559,11 @@ fn score_row(mut row: BrowserRow) -> BrowserRow {
     row.score_cheapest = -(row.cost_in_micros.unwrap_or(u64::MAX) as f64);
 
     // Fastest: lower avg_response_ms ranks higher (we negate).
-    row.score_fastest = -(row.avg_response_ms as f64);
+    row.score_fastest = if row.avg_response_ms == 0 {
+        f64::NEG_INFINITY
+    } else {
+        -(row.avg_response_ms as f64)
+    };
 
     row
 }
@@ -562,11 +571,8 @@ fn score_row(mut row: BrowserRow) -> BrowserRow {
 /// Parse a "Mon YYYY" string into a sortable epoch-second estimate. We do not
 /// need full chrono here — the relative ordering is what matters.
 fn parse_short_date(s: &str) -> Option<u64> {
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if parts.len() != 2 {
-        return None;
-    }
-    let month = match parts[0] {
+    let mut parts = s.split_whitespace();
+    let month = match parts.next()? {
         "Jan" => 1,
         "Feb" => 2,
         "Mar" => 3,
@@ -581,7 +587,10 @@ fn parse_short_date(s: &str) -> Option<u64> {
         "Dec" => 12,
         _ => return None,
     };
-    let year: u32 = parts[1].parse().ok()?;
+    let year: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     // Approximate: 30 days per month + year * 365.
     Some(year as u64 * 365 * 24 * 3600 + month as u64 * 30 * 24 * 3600)
 }

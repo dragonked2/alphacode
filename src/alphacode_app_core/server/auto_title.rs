@@ -89,11 +89,31 @@ pub(crate) fn is_greeting_or_command_for_auto_title(raw: &str) -> bool {
 }
 
 fn truncate_snippet(raw: &str, max_chars: usize) -> String {
-    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.chars().count() <= max_chars {
-        return compact;
+    // Only inspect enough normalized text to decide whether the snippet fits.
+    let mut prefix = String::with_capacity(raw.len().min(max_chars));
+    let mut remaining = max_chars;
+    let mut space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            space = !prefix.is_empty();
+            continue;
+        }
+        if space && remaining > 0 {
+            prefix.push(' ');
+            remaining -= 1;
+        }
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        space = false;
+        prefix.push(ch);
+        remaining -= 1;
     }
-    let prefix: String = compact.chars().take(max_chars).collect();
+    if !truncated {
+        return prefix;
+    }
     if let Some((head, _)) = prefix.rsplit_once(' ')
         && head.chars().count() >= max_chars / 2
     {
@@ -102,22 +122,30 @@ fn truncate_snippet(raw: &str, max_chars: usize) -> String {
     format!("{prefix}…")
 }
 
-fn strip_tag_block(mut text: String, open_tag: &str, close_tag: &str) -> String {
-    loop {
-        let lower = text.to_ascii_lowercase();
-        let Some(start) = lower.find(open_tag) else {
-            break;
-        };
-        let after_open = start + open_tag.len();
-        if let Some(rel_end) = lower[after_open..].find(close_tag) {
-            let end = after_open + rel_end + close_tag.len();
-            text.replace_range(start..end, " ");
-        } else {
-            text.truncate(start);
-            break;
-        }
+fn strip_tag_block(text: String, open_tag: &str, close_tag: &str) -> String {
+    if !text.contains('<') {
+        return text;
     }
-    text
+    let lower = text.to_ascii_lowercase();
+    let Some(mut start) = lower.find(open_tag) else {
+        return text;
+    };
+    let mut output = String::with_capacity(text.len());
+    let mut offset = 0;
+    loop {
+        output.push_str(&text[offset..start]);
+        let after_open = start + open_tag.len();
+        let Some(end) = lower[after_open..].find(close_tag) else {
+            return output;
+        };
+        output.push(' ');
+        offset = after_open + end + close_tag.len();
+        let Some(next) = lower[offset..].find(open_tag) else {
+            output.push_str(&text[offset..]);
+            return output;
+        };
+        start = offset + next;
+    }
 }
 
 fn strip_thinking_blocks(raw: &str) -> String {
@@ -446,6 +474,16 @@ pub(crate) fn spawn_background_auto_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_keep_exact_fit_and_unicode_word_boundaries() {
+        assert_eq!(super::truncate_snippet("  ab\tcd  ", 5), "ab cd");
+        assert_eq!(super::truncate_snippet("ab cd ef", 5), "ab\u{2026}");
+        assert_eq!(
+            super::truncate_snippet("\u{754c}x y", 2),
+            "\u{754c}x\u{2026}"
+        );
+    }
 
     #[test]
     fn greeting_filter_skips_greetings_and_commands_but_keeps_real_prompts() {

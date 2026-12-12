@@ -1,3 +1,4 @@
+import { searchCommands } from '../../utils/commandSearch';
 import React, { useState, useEffect, useCallback, useMemo, useRef, useId } from 'react';
 import {
   Search,
@@ -92,6 +93,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
 
   const [query, setQuery] = useState('');
   const [copyError, setCopyError] = useState('');
+  const searchRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const resultsId = useId();
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -669,32 +671,10 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
     ],
   );
 
-  const filtered = useMemo(() => {
-    let list = allCommands;
-    if (activeCategory !== 'All') {
-      list = list.filter(c => c.category === activeCategory);
-    }
-
-    const trimmed = query.trim().toLowerCase();
-    if (!trimmed) return list;
-
-    const isSlashTyped = trimmed.startsWith('/');
-    const slashCommand = trimmed.split(/\s+/)[0];
-
-    return list.filter(cmd => {
-      const matchSlash = cmd.slash && cmd.slash.toLowerCase().includes(slashCommand);
-      const matchNameEn = cmd.nameEn.toLowerCase().includes(trimmed);
-      const matchNameAr = cmd.nameAr.toLowerCase().includes(trimmed);
-      const matchDescEn = cmd.descEn.toLowerCase().includes(trimmed);
-      const matchDescAr = cmd.descAr.toLowerCase().includes(trimmed);
-      const matchShortcut = cmd.shortcut && cmd.shortcut.toLowerCase().includes(trimmed);
-
-      if (isSlashTyped) {
-        return matchSlash || matchNameEn || matchNameAr;
-      }
-      return matchNameEn || matchNameAr || matchDescEn || matchDescAr || matchShortcut || matchSlash;
-    });
-  }, [allCommands, activeCategory, query]);
+  const filtered = useMemo(
+    () => searchCommands(allCommands, activeCategory, query),
+    [allCommands, activeCategory, query],
+  );
 
   useEffect(() => {
     setSelectedIdx(0);
@@ -705,29 +685,13 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
   }, [selectedIdx, filtered]);
 
   const handleExecuteSelected = useCallback(() => {
-    const trimmed = query.trim();
-    if (trimmed.startsWith('/')) {
-      const parts = trimmed.split(/\s+/);
-      const enteredCmd = parts[0];
-      const enteredArgs = parts.slice(1).join(' ');
-
-      const matchedCmd = allCommands.find(
-        c => c.slash && c.slash.toLowerCase() === enteredCmd.toLowerCase(),
-      );
-
-      if (matchedCmd) {
-        matchedCmd.action(enteredArgs);
-        return;
-      }
-    }
-
     const selected = filtered[selectedIdx];
     if (selected) {
       const parts = query.trim().split(/\s+/);
       const arg = parts.length > 1 ? parts.slice(1).join(' ') : undefined;
       selected.action(arg);
     }
-  }, [query, allCommands, filtered, selectedIdx]);
+  }, [query, filtered, selectedIdx]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -764,6 +728,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
           <Search size={16} aria-hidden="true" className="shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
           <input
             type="text"
+            ref={searchRef}
             role="combobox"
             aria-expanded="true"
             aria-controls={resultsId}
@@ -782,7 +747,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             style={{ color: 'var(--ac-text)' }}
           />
           {query ? (
-            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => setQuery('')} className="ac-mbtn">
+            <button aria-label={isAr ? 'مسح البحث' : 'Clear search'} onClick={() => { setQuery(''); searchRef.current?.focus(); }} className="ac-mbtn">
               {isAr ? 'مسح' : 'Clear'}
             </button>
           ) : (
@@ -795,7 +760,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
             <button
               key={cat}
               aria-pressed={activeCategory === cat}
-              onClick={() => setActiveCategory(cat)}
+              onClick={() => { setActiveCategory(cat); searchRef.current?.focus(); }}
               className="ac-palette-tab"
             >
               {cat === 'All'
@@ -812,6 +777,14 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
         </div>
 
         {copyError && <p role="alert" className="px-4 py-2 text-sm shrink-0" style={{ color: 'var(--ac-danger)' }}>{copyError}</p>}
+        <div className="ac-palette-summary">
+          <span role="status" aria-atomic="true">{isAr ? 'النتائج' : 'Results'} · {filtered.length}</span>
+          {activeCategory !== 'All' && (
+            <button className="ac-mbtn" onClick={() => { setActiveCategory('All'); searchRef.current?.focus(); }}>
+              {isAr ? 'كل الفئات' : 'All categories'}
+            </button>
+          )}
+        </div>
         <div ref={resultsRef} id={resultsId} role="listbox" aria-label={isAr ? 'الأوامر' : 'Commands'} className="min-h-0 max-h-80 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="ac-empty-state ac-empty-state--compact">
@@ -833,7 +806,7 @@ export function CommandPalette({ onClose, onNewChat, onExecuteCommand, onQuickOp
                     const arg = parts.length > 1 ? parts.slice(1).join(' ') : undefined;
                     cmd.action(arg);
                   }}
-                  onMouseEnter={() => setSelectedIdx(i)}
+                  onMouseMove={() => { if (!isSelected) setSelectedIdx(i); }}
                   className="ac-palette-row w-full flex items-center gap-3 px-3 text-start cursor-pointer"
                 >
                   <div className="ac-palette-icon flex items-center justify-center shrink-0">

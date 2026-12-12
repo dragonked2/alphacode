@@ -21,6 +21,9 @@ pub(super) const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 48 * 1024;
 /// notice in the middle. This is much more useful than naive head-only
 /// truncation which loses the actual result of long commands.
 pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
+    if output.output.len() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+        return output;
+    }
     let char_count = output.output.chars().count();
     if char_count <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
         return output;

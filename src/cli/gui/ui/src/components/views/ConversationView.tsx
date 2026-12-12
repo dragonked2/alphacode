@@ -44,7 +44,9 @@ import { splitUserMessage, isLongMessage, type SentAttachment } from '../../util
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
-import { ConversationSearch } from '../../utils/conversationSearch';
+import { OutputView } from '../tools/OutputView';
+import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
+import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage } from '../../utils/conversationSearch';
 import { ScrollFollower } from '../../utils/scrollFollow';
 import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
 import { ToolCallsCard } from '../tools';
@@ -191,15 +193,6 @@ export function ConversationView({
   const openProviderSettings = useCallback(() => {
     openSettingsSection('providers');
   }, [openSettingsSection]);
-  const previousPrompts = useMemo(() => {
-    let previous: ChatMessage | undefined;
-    return messages.map(message => {
-      const prompt = previous;
-      if (message.role === 'user' && (message.content.trim() || message.images?.length)) previous = message;
-      return prompt;
-    });
-  }, [messages]);
-
   const handleCopyMarkdown = useCallback(async () => {
     setCopiedSession(false);
     setCopySessionError('');
@@ -226,12 +219,50 @@ export function ConversationView({
   // message fading in on its own. Now the transcript stays invisible while it settles (scroll set before
   // paint, then two frames for layout), and fades in once. Only messages that arrive after that animate.
   const settleKey = `${viewKey ?? chatId ?? ''}${isLoadingChat ? ':loading' : ''}`;
+  const [range, setRange] = useState(() => historyRange(messages.length));
   const [settledKey, setSettledKey] = useState(settleKey);
   const switching = settledKey !== settleKey;
+  const rangeKey = useRef(settleKey);
+  const page = rangeKey.current !== settleKey || range.start >= messages.length
+    ? historyRange(messages.length) : range;
+  const pageEnd = Math.min(messages.length, page.end ?? messages.length);
+  const hasLater = pageEnd < messages.length;
+  const previousPrompts = useMemo(
+    () => promptsForPage(messages, page.start, pageEnd),
+    [messages, page.start, pageEnd],
+  );
+  const anchor = useRef<{ node: Element; top: number } | null>(null);
+  const expandHistory = (earlier: boolean) => {
+    follower.current.pause();
+    setShowLatest(true);
+    const first = transcriptContentRef.current?.querySelector('[id^="msg-"]');
+    if (earlier && first) anchor.current = { node: first, top: first.getBoundingClientRect().top };
+    setRange(earlier
+      ? { ...page, start: Math.max(0, page.start - HISTORY_PAGE) }
+      : { ...page, end: pageEnd + HISTORY_PAGE >= messages.length ? null : pageEnd + HISTORY_PAGE });
+  };
+  useLayoutEffect(() => {
+    const saved = anchor.current;
+    anchor.current = null;
+    if (saved?.node.isConnected && transcriptRef.current) {
+      transcriptRef.current.scrollTop += saved.node.getBoundingClientRect().top - saved.top;
+    }
+  }, [range]);
+  const jumpToLive = () => {
+    setRange(historyRange(messages.length));
+    scrollToLatest();
+    window.requestAnimationFrame(() => {
+      if (follower.current.isFollowing) scrollToLatest();
+    });
+  };
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
-  const knownMessageIds = useRef<Set<string>>(new Set(messages.map(message => message.id)));
+  const knownMessageIds = useRef<Set<string> | null>(null);
+  if (!knownMessageIds.current) knownMessageIds.current = new Set(messages.map(message => message.id));
+  const settledIds = knownMessageIds.current;
   useLayoutEffect(() => {
+    rangeKey.current = settleKey;
+    setRange(historyRange(messagesRef.current.length));
     scrollToLatest();
     let second = 0;
     const first = window.requestAnimationFrame(() => {
@@ -248,6 +279,7 @@ export function ConversationView({
     };
   }, [settleKey, scrollToLatest]);
   // A load that finishes quickly never shows the skeleton at all.
+  const lastPromptId = useRef<string | undefined>(undefined);
   const showLoadingSkeleton = useDelayedFlag(isLoadingChat && messages.length === 0, 160);
 
   useEffect(() => {
@@ -255,13 +287,20 @@ export function ConversationView({
     // A prompt the user just sent always re-pins the view to the bottom,
     // even if they had scrolled up to read history before sending.
     const last = messages[messages.length - 1];
-    if (last?.role === 'user') follower.current.followLatest();
-    if (!follower.current.isFollowing) return;
+    if (last?.role === 'user' && last.id !== lastPromptId.current) {
+      lastPromptId.current = last.id;
+      follower.current.followLatest();
+      setRange(historyRange(messages.length));
+    }
+    if (hasLater || !follower.current.isFollowing) return;
+    if (messages.length - page.start > 2 * HISTORY_PAGE) {
+      setRange(historyRange(messages.length));
+    }
     const frame = window.requestAnimationFrame(() => {
       if (follower.current.isFollowing) scrollToLatest();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [activeTab, messages, searchOpen, scrollToLatest]);
+  }, [activeTab, messages, searchOpen, scrollToLatest, hasLater, page.start]);
 
   // Observe actual layout instead of guessing when markdown, media, tool cards,
   // and composer resizes have settled. Coalesce resize notifications per frame.
@@ -304,16 +343,28 @@ export function ConversationView({
     }
   }, [matchingMsgIds]);
 
-  // Scroll to active matching message
-  useEffect(() => {
-    if (activeTab === 'chat' && searchOpen && activeMatchId) {
-      const elem = document.getElementById(`msg-${activeMatchId}`);
-      if (elem) {
-        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        elem.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
-      }
-    }
+  // Search indexes all messages. Mount a bounded page around distant hits
+  // before measuring them, and keep that page when the search bar closes.
+  const pendingMatch = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    pendingMatch.current = activeTab === 'chat' && searchOpen && activeMatchId ? activeMatchId : null;
   }, [activeTab, searchOpen, activeMatchId]);
+  useLayoutEffect(() => {
+    const id = pendingMatch.current;
+    if (!id) return;
+    follower.current.pause();
+    setShowLatest(true);
+    const index = messages.findIndex(message => message.id === id);
+    if (index < 0) return;
+    if (index < page.start || index >= pageEnd) {
+      setRange(historyRange(messages.length, index));
+      return;
+    }
+    pendingMatch.current = null;
+    const elem = document.getElementById('msg-' + id);
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    elem?.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
+  }, [activeMatchId, activeTab, searchOpen, messages, page.start, pageEnd]);
 
   // Global Ctrl+F keyboard shortcut for search
   useEffect(() => {
@@ -695,7 +746,7 @@ export function ConversationView({
           }
         }}
         onScroll={event => {
-          if (activeTab !== 'chat') return;
+          if (activeTab !== 'chat' || hasLater) return;
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
           const following = follower.current.handleScroll({ scrollHeight, scrollTop, clientHeight });
           setShowLatest(!following);
@@ -775,7 +826,7 @@ export function ConversationView({
                     disabled={pickingFolder || connection !== 'connected'}
                     onClick={handleOpenProjectFolder}
                     title={effectiveWorkingDir}
-                    className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
+                    className="min-w-0 max-w-full flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
                     style={{
                       background: 'var(--ac-bg-surface)',
                       borderColor: 'var(--ac-border)',
@@ -784,7 +835,7 @@ export function ConversationView({
                     }}
                   >
                     <FolderGit2 size={14} style={{ color: 'var(--ac-gold)' }} />
-                    <span className="font-semibold">{workspaceName}</span>
+                    <span className="min-w-0 truncate font-semibold" dir="auto">{workspaceName}</span>
                     <span
                       className="hidden sm:inline max-w-[200px] truncate font-mono text-[11px]"
                       style={{ color: 'var(--ac-text-dim)' }}
@@ -824,7 +875,7 @@ export function ConversationView({
                 <button
                   type="button"
                   onClick={needsProvider ? () => openSettingsSection('providers') : dispatchOpenModelPicker}
-                  className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
+                  className="min-w-0 max-w-full flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-medium border transition-all cursor-pointer hover:brightness-110"
                   style={{
                     background: 'var(--ac-bg-surface)',
                     borderColor: 'var(--ac-border)',
@@ -834,7 +885,7 @@ export function ConversationView({
                   title={isAr ? 'انقر لتغيير النموذج' : 'Click to switch model'}
                 >
                   <Cpu size={14} style={{ color: 'var(--ac-gold)' }} />
-                  <span className="font-semibold">{needsProvider ? (isAr ? 'ربط مزوّد' : 'Connect a provider') : displayModel}</span>
+                  <span className="min-w-0 truncate font-semibold" dir="auto">{needsProvider ? (isAr ? 'ربط مزوّد' : 'Connect a provider') : displayModel}</span>
                   {displayProvider && (
                     <span
                       className="px-1.5 py-0.5 rounded text-[10px] font-medium"
@@ -848,7 +899,7 @@ export function ConversationView({
               </div>
 
               {effectiveHasWorkspace && (
-              <div className="grid w-full grid-cols-1 gap-2 pt-2 sm:grid-cols-2">
+              <div className="ac-starter-grid grid w-full gap-2 pt-2">
                 {starterActions.map(({ icon: Icon, title, onClick }) => (
                   <button
                     key={title}
@@ -858,7 +909,7 @@ export function ConversationView({
                   >
                     <Icon size={16} className="shrink-0 text-[var(--ac-gold)]" aria-hidden="true" />
                     <span className="min-w-0 flex-1" dir="auto">{title}</span>
-                    <ArrowUpRight size={13} className="shrink-0 opacity-0 transition-opacity group-hover/starter:opacity-60 rtl:-scale-x-100" aria-hidden="true" />
+                    <ArrowUpRight size={13} className="shrink-0 opacity-0 transition-opacity group-hover/starter:opacity-60 group-focus-visible/starter:opacity-100 rtl:-scale-x-100" aria-hidden="true" />
                   </button>
                 ))}
               </div>
@@ -867,7 +918,12 @@ export function ConversationView({
           </div>
         )}
 
-        {messages.map((msg, idx) => {
+        {page.start > 0 && (
+          <button type="button" className="ac-history-page" onClick={() => expandHistory(true)}>
+            {isAr ? 'عرض رسائل أقدم' : 'Show earlier messages'} ({page.start})
+          </button>
+        )}
+        {messages.slice(page.start, pageEnd).map((msg, idx) => {
           return (
             <MessageBubble
               key={msg.id}
@@ -881,18 +937,23 @@ export function ConversationView({
                 matchingMsgIds.length > 0 &&
                 matchingMsgIds[currentMatchIndex] === msg.id
               }
-              entering={!switching && !knownMessageIds.current.has(msg.id)}
+              entering={!switching && !settledIds.has(msg.id)}
               onContextMenu={showMessageMenu}
             />
           );
         })}
+        {hasLater && (
+          <button type="button" className="ac-history-page" onClick={() => expandHistory(false)}>
+            {isAr ? 'عرض رسائل أحدث' : 'Show later messages'} ({messages.length - pageEnd})
+          </button>
+        )}
         </div>
       </div>
-      {showLatest && !searchOpen && messages.length > 0 && (
+      {(showLatest || hasLater) && !searchOpen && messages.length > 0 && (
         <div className="absolute inset-x-0 bottom-3 flex justify-center pointer-events-none">
           <button
             type="button"
-            onClick={scrollToLatest}
+            onClick={jumpToLive}
             className="pointer-events-auto flex items-center gap-1.5 rounded-md border border-[var(--ac-border-glow)] bg-[var(--ac-bg-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--ac-gold)] shadow-md hover:bg-[var(--ac-bg-surface)]"
           >
             <ChevronDown size={14} aria-hidden="true" />
@@ -986,9 +1047,16 @@ function ThinkingProcessCard({
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const scrollRef = useRef<HTMLDivElement>(null);
-  const thoughtLines = useMemo(() => thinking.split('\n').map(line => line.trim()).filter(Boolean), [thinking]);
-  // While reasoning, the collapsed row shows the newest thought; afterwards, the first one.
-  const preview = (isThinking ? thoughtLines[thoughtLines.length - 1] : thoughtLines[0]) ?? '';
+  // Inspect just the visible edge instead of splitting the entire growing trace.
+  const preview = useMemo(() => {
+    if (isThinking) {
+      const text = thinking.trimEnd();
+      return text.slice(text.lastIndexOf('\n') + 1).trimStart();
+    }
+    const text = thinking.trimStart();
+    const end = text.indexOf('\n');
+    return (end < 0 ? text : text.slice(0, end)).trimEnd();
+  }, [thinking, isThinking]);
 
   useEffect(() => {
     if (isThinking && !collapsed && scrollRef.current) {
@@ -1060,12 +1128,15 @@ function ErrorAlertCard({
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const [copiedError, setCopiedError] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const providerIssue = /provider|api[ _-]?key|model (?:is |was )?(?:unavailable|not found)|rate limit|quota|billing|unauthorized|\b(?:401|429)\b/i.test(rawContent);
 
   const cleanedMessage = rawContent.replace(/^⚠️\s*/, '').trim() || (isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.');
 
   return (
     <div
-      className="w-full rounded-2xl border overflow-hidden shadow-md"
+      role="alert"
+      className="w-full min-w-0 rounded-2xl border overflow-hidden shadow-md"
       style={{
         background: 'var(--ac-danger-bg)',
         borderColor: 'var(--ac-danger-border)',
@@ -1089,7 +1160,9 @@ function ErrorAlertCard({
         <button
           type="button"
           onClick={async () => {
-            if (await copyTextToClipboard(cleanedMessage)) {
+            const copied = await copyTextToClipboard(cleanedMessage).catch(() => false);
+            setCopyFailed(!copied);
+            if (copied) {
               setCopiedError(true);
               window.setTimeout(() => setCopiedError(false), 1600);
             }
@@ -1105,7 +1178,8 @@ function ErrorAlertCard({
 
       <div
         dir="auto"
-        className="px-3.5 py-3 text-sm leading-relaxed select-text cursor-text whitespace-pre-wrap break-words"
+        className="px-3.5 py-3 text-sm leading-relaxed select-text cursor-text whitespace-pre-wrap [overflow-wrap:anywhere] max-h-72 overflow-y-auto"
+        tabIndex={0}
         style={{ color: 'var(--ac-text)' }}
       >
         {cleanedMessage}
@@ -1118,6 +1192,11 @@ function ErrorAlertCard({
           background: 'var(--ac-bg-surface)',
         }}
       >
+        {copyFailed && (
+          <span role="status" className="w-full text-xs">
+            {isAr ? 'تعذر النسخ. حدد النص وانسخه يدويًا.' : 'Clipboard unavailable. Select the message to copy it manually.'}
+          </span>
+        )}
         {retryPrompt && (
           <button
             type="button"
@@ -1133,6 +1212,7 @@ function ErrorAlertCard({
           </button>
         )}
 
+        {providerIssue && <>
         <button
           type="button"
           onClick={dispatchOpenModelPicker}
@@ -1160,6 +1240,7 @@ function ErrorAlertCard({
           <SlidersHorizontal size={12} />
           <span>{isAr ? 'إعدادات المزود' : 'Provider Settings'}</span>
         </button>
+        </>}
       </div>
     </div>
   );
@@ -1193,12 +1274,19 @@ const MessageBubble = React.memo(function MessageBubble({
     ? { thinking: null, cleanContent: message.content, active: false }
     : extractThinking(message.content, message.isStreaming);
   const structuredThinking = !isUser && message.thinking ? message.thinking : extracted.thinking;
-  const cleanContent = extracted.cleanContent;
+  // Only split a failure supplied by the bridge. A warning in ordinary
+  // Markdown can be part of an answer.
+  const detail = !isUser && message.failureDetail;
+  const suffix = detail ? '\n\n⚠️ ' + detail : '';
+  const partialFailure = suffix && extracted.cleanContent.endsWith(suffix) ? detail : null;
+  const cleanContent = partialFailure
+    ? extracted.cleanContent.slice(0, -suffix.length)
+    : extracted.cleanContent;
   const userParts = useMemo(() => (isUser ? splitUserMessage(cleanContent) : null), [isUser, cleanContent]);
   // What goes in the bubble: your words; files you attached are shown as chips instead of dumped inline.
   const bubbleText = userParts ? userParts.prose : cleanContent;
   const images = message.images ?? [];
-  const isErrorBanner = !isUser && cleanContent.trim().startsWith('⚠️');
+  const isErrorBanner = !isUser && !partialFailure && cleanContent.trim().startsWith('⚠️');
 
   if (
     !isUser &&
@@ -1355,6 +1443,14 @@ const MessageBubble = React.memo(function MessageBubble({
           </div>
         )}
 
+        {partialFailure && (
+          <ErrorAlertCard
+            rawContent={partialFailure}
+            retryPrompt={retryPrompt}
+            onOpenProviderSettings={onOpenProviderSettings}
+          />
+        )}
+
         {/* Structured Tool calls */}
         {message.toolCalls && message.toolCalls.length > 0 && (
           <ToolCallsCard toolCalls={message.toolCalls} />
@@ -1488,14 +1584,14 @@ function SentAttachments({ files, isAr }: { files: SentAttachment[]; isAr: boole
   );
 }
 
-function MarkdownContent({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
+const MarkdownContent = React.memo(function MarkdownContent({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
   const parts = useMemo(() => parseMarkdownParts(content), [content]);
   return (
     <div className="ac-markdown min-w-0 w-full">
       <MarkdownParts parts={parts} highlightQuery={highlightQuery} />
     </div>
   );
-}
+});
 
 function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highlightQuery?: string }) {
   return <>{parts.map((part, index) => {
@@ -1515,7 +1611,7 @@ function MarkdownParts({ parts, highlightQuery }: { parts: MarkdownPart[]; highl
   })}</>;
 }
 
-function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
+const MarkdownHtml = React.memo(function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?: string }) {
   const safe = useMemo(() => sanitizeMarkdown(html, highlightQuery), [html, highlightQuery]);
   return (
     <div
@@ -1534,12 +1630,14 @@ function MarkdownHtml({ html, highlightQuery }: { html: string; highlightQuery?:
       dangerouslySetInnerHTML={{ __html: safe }}
     />
   );
-}
+});
 
 const CODE_COLLAPSE_LINES = 24;
 const CODE_COLLAPSED_PREVIEW_LINES = 12;
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+const CodeBlock = React.memo(CodeBlockView);
+
+function CodeBlockView({ lang, code }: { lang: string; code: string }) {
   const { t, lang: appLang } = useTranslation();
   const isAr = appLang === 'ar';
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -1560,14 +1658,25 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
     }
   }, [code]);
 
-  // The trailing newline of a fenced block isn't a line of its own.
-  const body = code.replace(/\n+$/, '');
-  const lineCount = body === '' ? 0 : body.split('\n').length;
+  const paged = code.length > OUTPUT_PAGE_SIZE;
+  const { body, lineCount, previewEnd } = useMemo(() => {
+    if (paged) return { body: '', lineCount: 0, previewEnd: 0 };
+    let end = code.length;
+    while (end && code.charCodeAt(end - 1) === 10) end--;
+    const body = code.slice(0, end);
+    let lineCount = end ? 1 : 0;
+    let previewEnd = end;
+    for (let pos = body.indexOf('\n'); pos !== -1; pos = body.indexOf('\n', pos + 1)) {
+      if (lineCount === CODE_COLLAPSED_PREVIEW_LINES) previewEnd = pos;
+      lineCount++;
+    }
+    return { body, lineCount, previewEnd };
+  }, [code, paged]);
   const [showHtml, setShowHtml] = useState(false);
   const canPreviewHtml = /^(html|htm)$/i.test(lang);
   const collapsible = lineCount > CODE_COLLAPSE_LINES;
   const [expanded, setExpanded] = useState(false);
-  const shown = collapsible && !expanded ? body.split('\n').slice(0, CODE_COLLAPSED_PREVIEW_LINES).join('\n') : body;
+  const shown = collapsible && !expanded ? body.slice(0, previewEnd) : body;
 
   const headerButton = 'flex items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors cursor-pointer text-[var(--ac-text-muted)] hover:bg-[var(--ac-control-hover)] hover:text-[var(--ac-text)] disabled:cursor-default disabled:opacity-60';
 
@@ -1610,7 +1719,9 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         </div>
       </div>
       {copyFailed && <p role="status" className="px-3 py-2 text-xs text-[var(--ac-danger)]">{isAr ? 'تعذر النسخ. حدد الشيفرة وانسخها يدويًا.' : 'Could not copy. Select the code and copy it manually.'}</p>}
-      {canPreviewHtml && showHtml ? <HtmlPreview source={code} title={isAr ? 'معاينة HTML' : 'HTML preview'} /> : (
+      {canPreviewHtml && showHtml ? <HtmlPreview source={code} title={isAr ? 'معاينة HTML' : 'HTML preview'} /> : paged ? (
+        <OutputView text={code} isAr={isAr} source />
+      ) : (
         <>
           <pre
             dir="ltr"

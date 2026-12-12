@@ -490,3 +490,26 @@ fn test_incremental_renderer_matches_full_render_for_prefixes() {
         );
     }
 }
+
+#[test]
+fn streaming_single_newline_keeps_the_paragraph_editable() {
+    let mut renderer = IncrementalMarkdownRenderer::new(Some(70));
+    assert_eq!(renderer.find_last_complete_block("first\n"), None);
+    assert_eq!(renderer.find_last_complete_block("first\n  "), None);
+    assert_eq!(renderer.find_last_complete_block("first\n\n"), Some(7));
+    renderer.update("first\n");
+    let joined = "first\nsecond";
+    assert_eq!(renderer.update(joined), render_markdown_with_width(joined, Some(70)));
+}
+
+#[test]
+fn resize_matches_a_fresh_render_after_streaming_unicode() {
+    let mut renderer = IncrementalMarkdownRenderer::new(Some(90));
+    let text = "## Notes\n\nA paragraph with \u{754c} and **bold** words.\n\nTail";
+    renderer.update(text);
+    renderer.set_width(Some(19));
+    let mut fresh = IncrementalMarkdownRenderer::new(Some(19));
+    assert_eq!(renderer.update(text), fresh.update(text));
+    let rewrite = text.replace("Notes", "New section");
+    assert_eq!(renderer.update(&rewrite), render_markdown_with_width(&rewrite, Some(19)));
+}

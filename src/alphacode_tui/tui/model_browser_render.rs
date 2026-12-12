@@ -206,12 +206,24 @@ pub fn render_facets(
     area: Rect,
     buf: &mut Buffer,
 ) {
-    let items: Vec<ListItem> = providers
+    let counts = provider_counts(state);
+    let lookup: std::collections::HashMap<_, _> = counts.into_iter().collect();
+    let rows = providers
         .iter()
+        .map(|p| (p.as_str(), lookup.get(p.as_str()).copied().unwrap_or(0)));
+    paint_facets(state, rows, area, buf);
+}
+
+fn paint_facets<'a>(
+    state: &ModelBrowserState,
+    providers: impl Iterator<Item = (&'a str, usize)>,
+    area: Rect,
+    buf: &mut Buffer,
+) {
+    let items: Vec<ListItem> = providers
         .take(area.height as usize)
         .enumerate()
-        .map(|(idx, p)| {
-            let count = state.rows.iter().filter(|r| r.provider == *p).count();
+        .map(|(idx, (p, count))| {
             let active = state.facets.providers.contains(p);
             let marker = if active { "\u{25cf}" } else { "\u{25cb}" };
             let color = if active {
@@ -228,7 +240,7 @@ pub fn render_facets(
                     format!("{:>2}. ", idx + 1),
                     Style::default().fg(role_color(Role::MutedText)),
                 ),
-                Span::styled(p.clone(), Style::default().fg(role_color(Role::AiText))),
+                Span::styled(p, Style::default().fg(role_color(Role::AiText))),
                 Span::styled(
                     format!("  ({count})"),
                     Style::default().fg(role_color(Role::MutedText)),
@@ -255,7 +267,15 @@ pub fn render_models(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
             .borders(Borders::RIGHT)
             .border_style(Style::default().fg(role_color(Role::MutedText)))
             .title(Span::styled(
-                format!(" MODELS ({}) ", state.filtered.len()),
+                if state.filtered.len() < state.rows.len() && area.width >= 28 {
+                    format!(
+                        " MODELS ({} of {}) ",
+                        state.filtered.len(),
+                        state.rows.len()
+                    )
+                } else {
+                    format!(" MODELS ({}) ", state.filtered.len())
+                },
                 Style::default().fg(role_color(Role::Accent)),
             ))
     };
@@ -263,6 +283,15 @@ pub fn render_models(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
     // A picker that goes silently blank when a query stops matching reads as
     // "broken"; say what happened and how to get back instead.
     if state.filtered.is_empty() {
+        if !state.rows.is_empty() && (area.height < 3 || area.width < 25) {
+            Paragraph::new(Line::from(vec![
+                Span::styled("Esc", Style::default().fg(role_color(Role::Accent)).bold()),
+                Span::raw(" reset"),
+                Span::raw(" · No matches"),
+            ]))
+            .render(area, buf);
+            return;
+        }
         Paragraph::new(empty_state_lines(state))
             .block(models_block())
             .wrap(Wrap { trim: false })
@@ -497,29 +526,25 @@ fn empty_state_lines(state: &ModelBrowserState) -> Vec<Line<'static>> {
                 Style::default().fg(role_color(Role::MutedText)),
             )),
             Line::from(Span::styled(
-                "Esc clears the provider, tier and capability filters.",
+                "Esc resets filters.",
                 Style::default().fg(role_color(Role::MutedText)),
             )),
         ];
     }
 
     vec![
-        Line::from(vec![
-            Span::styled(
-                "No models match ",
-                Style::default().fg(role_color(Role::MutedText)),
-            ),
-            Span::styled(
-                query.to_string(),
-                Style::default()
-                    .fg(role_color(Role::AiText))
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(Span::styled(
-            "Try fewer characters, or Esc to clear the search and filters.",
+        Line::styled(
+            "No models match",
             Style::default().fg(role_color(Role::MutedText)),
-        )),
+        ),
+        Line::from(vec![
+            Span::styled("Esc", Style::default().fg(role_color(Role::Accent)).bold()),
+            Span::raw(" resets filters"),
+        ]),
+        Line::styled(
+            query.to_string(),
+            Style::default().fg(role_color(Role::AiText)),
+        ),
     ]
 }
 
@@ -534,16 +559,26 @@ fn tier_color(tier: ModelTier) -> Color {
 
 /// Compute the visible provider list, sorted by count descending.
 pub fn visible_providers(state: &ModelBrowserState) -> Vec<String> {
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for r in &state.rows {
-        let entry = counts.iter_mut().find(|(p, _)| p == &r.provider);
-        match entry {
-            Some((_, c)) => *c += 1,
-            None => counts.push((r.provider.clone(), 1)),
-        }
+    provider_counts(state)
+        .into_iter()
+        .map(|(p, _)| p.to_owned())
+        .collect()
+}
+
+fn provider_counts(state: &ModelBrowserState) -> Vec<(&str, usize)> {
+    // Preserve first-seen order for ties so provider shortcuts remain stable.
+    let mut positions = std::collections::HashMap::new();
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for row in &state.rows {
+        let provider = row.provider.as_str();
+        let index = *positions.entry(provider).or_insert_with(|| {
+            counts.push((provider, 0));
+            counts.len() - 1
+        });
+        counts[index].1 += 1;
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    counts.into_iter().map(|(p, _)| p).collect()
+    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    counts
 }
 
 /// Render the entire browser into a single area. Caller is responsible for
@@ -553,11 +588,11 @@ pub fn render_browser(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
         return;
     }
     // Keep model selection usable when three columns would crowd out the list.
-    if area.width < 72 || area.height < 5 {
+    if state.filtered.is_empty() || area.width < 72 || area.height < 5 {
         render_models(state, area, buf);
         return;
     }
-    let providers = visible_providers(state);
+    let providers = provider_counts(state);
     let facets_w = (area.width / 4).clamp(14, 22);
     let detail_w = (area.width / 3).clamp(20, 36);
     let models_w = area.width.saturating_sub(facets_w + detail_w);
@@ -571,7 +606,7 @@ pub fn render_browser(state: &ModelBrowserState, area: Rect, buf: &mut Buffer) {
         ])
         .split(area);
 
-    render_facets(state, &providers, chunks[0], buf);
+    paint_facets(state, providers.into_iter(), chunks[0], buf);
     render_models(state, chunks[1], buf);
     render_detail(state, chunks[2], buf);
 }
@@ -655,6 +690,23 @@ mod tests {
         let line = bottom_hint_line(&state);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("filter"));
+    }
+
+    #[test]
+    fn sorting_preserves_selection_and_source_indices() {
+        let mut first = row_with("zeta", "B", ModelTier::Fast);
+        let mut second = row_with("alpha", "A", ModelTier::Standard);
+        first.score_newest = 1.0;
+        second.score_newest = 2.0;
+        let mut state = ModelBrowserState::new(vec![first, second]);
+        state.cycle_sort();
+        assert_eq!(state.filtered, [1, 0]);
+        assert_eq!(state.selected_row().unwrap().model, "zeta");
+        assert_eq!(state.rows[0].model, "zeta");
+        state.facets.text = "A".into();
+        state.recompute_filtered();
+        assert_eq!(state.filtered, [1, 0]);
+        assert_eq!(visible_providers(&state), ["B", "A"]);
     }
 
     #[test]
@@ -869,6 +921,16 @@ mod tests {
             text.contains("gpt"),
             "empty state must name the query: {text:?}"
         );
+    }
+
+    #[test]
+    fn long_queries_keep_recovery_visible_after_resize() {
+        let mut state = ModelBrowserState::new(vec![row_with("alpha", "X", ModelTier::Fast)]);
+        state.facets.text = "missing".repeat(80);
+        state.recompute_filtered();
+        for (width, height) in [(12, 1), (24, 2), (32, 3), (80, 8)] {
+            assert!(render_to_text(&state, width, height).contains("Esc"));
+        }
     }
 
     #[test]

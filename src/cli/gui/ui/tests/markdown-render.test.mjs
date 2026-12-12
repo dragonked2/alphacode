@@ -7,7 +7,7 @@ import ts from 'typescript';
 
 const source = await readFile(new URL('../src/components/views/ConversationView.tsx', import.meta.url), 'utf8');
 const start = source.indexOf('function MarkdownParts(');
-const end = source.indexOf('\nfunction MarkdownHtml(', start);
+const end = source.indexOf('\nconst MarkdownHtml = ', start);
 assert.ok(start >= 0 && end > start);
 const code = ts.transpileModule(`
   import React from 'react';

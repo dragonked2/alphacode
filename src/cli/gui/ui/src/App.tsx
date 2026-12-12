@@ -14,7 +14,7 @@ import { RewindModal } from './components/modals/RewindModal';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { WifiOff } from 'lucide-react';
-import { bridge } from './services/bridge';
+import { bridge, reconcileToolCalls } from './services/bridge';
 import { handleDesktopClose } from './utils/windowLifecycle';
 import { shouldAutoOpenWorkflow } from './utils/workflowState';
 import { mergeTranscriptMessages } from './utils/transcriptMerge';
@@ -126,14 +126,15 @@ function smartTitleFromPrompt(raw: string): string | undefined {
 }
 
 function extractTitleFromMessages(messages: ChatMessage[]): string | undefined {
-  const candidates: string[] = [];
+  let greeting: string | undefined;
   for (const m of messages) {
     if (m.role !== 'user') continue;
     const title = smartTitleFromPrompt(m.content || '');
-    if (title) candidates.push(title);
+    if (!title) continue;
+    if (!GREETING_ONLY_RE.test(title)) return title;
+    greeting ??= title;
   }
-  const substantive = candidates.find(c => !GREETING_ONLY_RE.test(c));
-  return substantive || candidates[0];
+  return greeting;
 }
 
 function fallbackShortChatTitle(id: string, workingDir?: string): string {
@@ -473,127 +474,120 @@ export default function App() {
       setChats(prev => {
         const msgSessionId = msg.sessionId;
         const ownedId = ownedSessionIdRef.current;
-        const hasCompanionDraft = prev.some(c => c.id === '__companion__');
-        const hasOwnedChat = Boolean(ownedId && prev.some(c => c.id === ownedId));
-
-        let targetId: string | undefined;
-        if (!msgSessionId) {
-          targetId = activeChatIdRef.current || undefined;
-        } else if (msgSessionId === '__companion__') {
-          if (hasCompanionDraft) {
-            targetId = '__companion__';
-          } else if (hasOwnedChat) {
-            targetId = ownedId;
-          }
-        } else {
-          if (prev.some(c => c.id === msgSessionId)) {
-            targetId = msgSessionId;
-          } else if (ownedId && msgSessionId === ownedId && hasCompanionDraft) {
-            targetId = '__companion__';
+        // Prefer the exact session. During draft promotion either ID may arrive first.
+        const requestedId = msgSessionId || activeChatIdRef.current;
+        if (!requestedId) return prev;
+        let targetIndex = prev.findIndex(c => c.id === requestedId);
+        if (targetIndex < 0 && msgSessionId && ownedId) {
+          if (msgSessionId === '__companion__') {
+            targetIndex = prev.findIndex(c => c.id === ownedId);
+          } else if (msgSessionId === ownedId) {
+            targetIndex = prev.findIndex(c => c.id === '__companion__');
           }
         }
-
-        if (!targetId) {
-          return prev;
-        }
-
+        if (targetIndex < 0) return prev;
+        const chat = prev[targetIndex];
         const isActiveTarget =
-          targetId === activeChatIdRef.current ||
-          (activeChatIdRef.current === '__companion__' && ownedId && targetId === ownedId);
+          chat.id === activeChatIdRef.current ||
+          (activeChatIdRef.current === '__companion__' && chat.id === ownedId);
 
-        return prev.map(chat => {
-          if (chat.id !== targetId) return chat;
+        const isAssistant = msg.role === 'assistant';
+        const isEmptyDoneAssistant =
+          isAssistant &&
+          !msg.isStreaming &&
+          !msg.content.trim() &&
+          !msg.thinking &&
+          !(msg.toolCalls && msg.toolCalls.length > 0) &&
+          !(msg.images && msg.images.length > 0);
+        const tail = chat.messages.length - 1;
+        const existingIdx = chat.messages[tail]?.id === msg.id
+          ? tail
+          : chat.messages.findIndex(m => m.id === msg.id);
 
-          const isAssistant = msg.role === 'assistant';
-          const isEmptyDoneAssistant =
-            isAssistant &&
-            !msg.isStreaming &&
-            !msg.content.trim() &&
-            !msg.thinking &&
-            !(msg.toolCalls && msg.toolCalls.length > 0) &&
-            !(msg.images && msg.images.length > 0);
-          const existingIdx = chat.messages.findIndex(m => m.id === msg.id);
-
-          let newMessages: ChatMessage[];
-          if (isEmptyDoneAssistant) {
-            if (existingIdx < 0) {
-              if (isActiveTarget) {
-                setIsStreaming(false);
-                streamingMsgIdRef.current = null;
-              }
-              return chat;
-            }
-            newMessages = chat.messages.filter(m => m.id !== msg.id);
-          } else if (existingIdx >= 0) {
-            const existing = chat.messages[existingIdx];
-            const sameTools =
-              existing.toolCalls === msg.toolCalls ||
-              JSON.stringify(existing.toolCalls ?? []) === JSON.stringify(msg.toolCalls ?? []);
-            const sameImages = sameImageSources(existing.images, msg.images);
-            if (
-              existing.content === msg.content &&
-              existing.isStreaming === msg.isStreaming &&
-              existing.completed === msg.completed &&
-              existing.workDurationMs === msg.workDurationMs &&
-              existing.workOutcome === msg.workOutcome &&
-              existing.delivery === msg.delivery &&
-              (msg.thinking ?? existing.thinking) === existing.thinking &&
-              msg.thinkingActive === existing.thinkingActive &&
-              sameTools &&
-              sameImages
-            ) {
-              return chat;
-            }
-            newMessages = [...chat.messages];
-            newMessages[existingIdx] = {
-              ...msg,
-              workDurationMs: msg.workDurationMs ?? existing.workDurationMs,
-              workOutcome: msg.workOutcome ?? existing.workOutcome,
-              thinking: msg.thinking || existing.thinking,
-            };
-          } else {
-            const lastMsg = chat.messages[chat.messages.length - 1];
-            if (isAssistant && lastMsg?.role === 'assistant' && lastMsg.content === msg.content && !msg.isStreaming) {
-              newMessages = [...chat.messages];
-              newMessages[newMessages.length - 1] = msg;
-            } else if (isAssistant) {
-              // A reconnect or rekey can give the same turn a new stream ID.
-              // Retire only the superseded assistant bubble after the last prompt.
-              let lastPrompt = chat.messages.length - 1;
-              while (lastPrompt >= 0 && chat.messages[lastPrompt].role !== 'user') lastPrompt--;
-              const turn = chat.messages.slice(lastPrompt + 1);
-              newMessages = [...chat.messages.slice(0, lastPrompt + 1), ...turn.filter(message => !message.isStreaming), msg];
-            } else {
-              newMessages = [...chat.messages, msg];
-            }
-            if (isAssistant && isActiveTarget) {
-              streamingMsgIdRef.current = msg.id;
-            }
-          }
-
-          if (isActiveTarget) {
-            if (isAssistant && !msg.isStreaming) {
+        let newMessages: ChatMessage[];
+        if (isEmptyDoneAssistant) {
+          if (existingIdx < 0) {
+            if (isActiveTarget) {
               setIsStreaming(false);
               streamingMsgIdRef.current = null;
-            } else if (isAssistant && msg.isStreaming) {
-              setIsStreaming(true);
-              streamingMsgIdRef.current = msg.id;
             }
+            return prev;
           }
-
-          const lastMsg = newMessages[newMessages.length - 1];
-          return {
-            ...chat,
-            messages: newMessages,
-            preview: lastMsg?.content.slice(0, 60) ?? chat.preview,
-            title: resolveReadableChatTitle({
-              existingTitle: chat.title,
-              messages: newMessages,
-              id: chat.id,
-              workingDir: chat.workingDir,
-            }),
+          newMessages = chat.messages.slice();
+          newMessages.splice(existingIdx, 1);
+        } else if (existingIdx >= 0) {
+          const existing = chat.messages[existingIdx];
+          const toolCalls = reconcileToolCalls(existing.toolCalls, msg.toolCalls);
+          if (
+            existing.content === msg.content &&
+            existing.isStreaming === msg.isStreaming &&
+            existing.completed === msg.completed &&
+            existing.workDurationMs === msg.workDurationMs &&
+            existing.workOutcome === msg.workOutcome &&
+            existing.delivery === msg.delivery &&
+            (msg.thinking ?? existing.thinking) === existing.thinking &&
+            msg.thinkingActive === existing.thinkingActive &&
+            (toolCalls === existing.toolCalls || (!toolCalls?.length && !existing.toolCalls?.length)) &&
+            sameImageSources(existing.images, msg.images)
+          ) {
+            return prev;
+          }
+          newMessages = [...chat.messages];
+          newMessages[existingIdx] = {
+            ...msg,
+            toolCalls,
+            workDurationMs: msg.workDurationMs ?? existing.workDurationMs,
+            workOutcome: msg.workOutcome ?? existing.workOutcome,
+            thinking: msg.thinking || existing.thinking,
           };
-        });
+        } else {
+          const lastMsg = chat.messages[chat.messages.length - 1];
+          if (isAssistant && lastMsg?.role === 'assistant' && lastMsg.content === msg.content && !msg.isStreaming) {
+            newMessages = [...chat.messages];
+            newMessages[newMessages.length - 1] = msg;
+          } else if (isAssistant) {
+            // A reconnect or rekey can give the same turn a new stream ID.
+            // Retire only the superseded assistant bubble after the last prompt.
+            let lastPrompt = chat.messages.length - 1;
+            while (lastPrompt >= 0 && chat.messages[lastPrompt].role !== 'user') lastPrompt--;
+            newMessages = chat.messages.slice(0, lastPrompt + 1);
+            for (let i = lastPrompt + 1; i < chat.messages.length; i++) {
+              const previous = chat.messages[i];
+              if (previous.role !== 'assistant' || !previous.isStreaming) newMessages.push(previous);
+            }
+            newMessages.push(msg);
+          } else {
+            newMessages = [...chat.messages, msg];
+          }
+          if (isAssistant && isActiveTarget) {
+            streamingMsgIdRef.current = msg.id;
+          }
+        }
+
+        if (isActiveTarget) {
+          if (isAssistant && !msg.isStreaming) {
+            setIsStreaming(false);
+            streamingMsgIdRef.current = null;
+          } else if (isAssistant && msg.isStreaming) {
+            setIsStreaming(true);
+            streamingMsgIdRef.current = msg.id;
+          }
+        }
+
+        const lastMsg = newMessages[newMessages.length - 1];
+        const next = prev.slice();
+        next[targetIndex] = {
+          ...chat,
+          messages: newMessages,
+          preview: lastMsg?.content.slice(0, 60) ?? '',
+          title: resolveReadableChatTitle({
+            existingTitle: chat.title,
+            messages: newMessages,
+            id: chat.id,
+            workingDir: chat.workingDir,
+          }),
+        };
+        return next;
       });
     });
 
@@ -633,36 +627,48 @@ export default function App() {
     const offSessions = bridge.onSessions((backendSessions: BackendSession[]) => {
       setChats(prev => {
         const ownedId = ownedSessionIdRef.current;
-        const liveIds = new Set(backendSessions.filter(session => session.state !== 'offline').map(session =>
-          session.id === '__companion__' && ownedId ? ownedId : session.id,
-        ));
-        const updated = prev.map(chat =>
-          chat.isLive && !liveIds.has(chat.id) ? { ...chat, isLive: false } : chat,
-        );
-        const indices = new Map(updated.map((chat, index) => [chat.id, index]));
+        const liveIds = new Set<string>();
+        for (const session of backendSessions) {
+          if (session.state !== 'offline') {
+            liveIds.add(session.id === '__companion__' && ownedId ? ownedId : session.id);
+          }
+        }
+        // Idle status polls should preserve both the list and each unchanged row.
+        const indices = new Map<string, number>();
+        let updated = prev;
+        for (let i = 0; i < prev.length; i++) {
+          const chat = prev[i];
+          indices.set(chat.id, i);
+          if (chat.isLive && !liveIds.has(chat.id)) {
+            if (updated === prev) updated = prev.slice();
+            updated[i] = { ...chat, isLive: false, activity: undefined };
+          }
+        }
         for (const s of backendSessions) {
           const targetId =
             s.id === '__companion__' && ownedSessionIdRef.current ? ownedSessionIdRef.current : s.id;
           if (deletedChatIds.current.has(targetId)) continue;
           const idx = indices.get(targetId);
           if (idx !== undefined) {
-            const nextDir = s.working_dir || updated[idx].workingDir;
-            updated[idx] = {
-              ...updated[idx],
-              title: resolveReadableChatTitle({
-                backendTitle: s.title,
-                existingTitle: updated[idx].title,
-                messages: updated[idx].messages,
-                id: targetId,
-                workingDir: nextDir,
-              }),
-              preview: s.detail || updated[idx].preview,
-              activity: s.state === 'working' ? 'working' : s.state === 'attention' ? 'attention' : undefined,
-              isLive: liveIds.has(targetId),
-              saved: Boolean(s.saved),
-              workingDir: nextDir,
-            };
+            const chat = updated[idx];
+            const workingDir = s.working_dir || chat.workingDir;
+            const title = resolveReadableChatTitle({
+              backendTitle: s.title,
+              existingTitle: chat.title,
+              messages: chat.messages,
+              id: targetId,
+              workingDir,
+            });
+            const preview = s.detail || chat.preview;
+            const activity = s.state === 'working' ? 'working' : s.state === 'attention' ? 'attention' : undefined;
+            const isLive = liveIds.has(targetId);
+            const saved = Boolean(s.saved);
+            if (chat.title === title && chat.preview === preview && chat.activity === activity &&
+                chat.isLive === isLive && chat.saved === saved && chat.workingDir === workingDir) continue;
+            if (updated === prev) updated = prev.slice();
+            updated[idx] = { ...chat, title, preview, activity, isLive, saved, workingDir };
           } else if (s.id !== '__companion__' && storedIdsRef.current.has(s.id)) {
+            if (updated === prev) updated = prev.slice();
             indices.set(s.id, updated.length);
             updated.push({
               id: s.id,
@@ -983,11 +989,16 @@ export default function App() {
     [createChat, workingDir, handleSelectWorkspace, setActiveTab, setSidebarOpen],
   );
 
+  // A -> B -> A can leave two requests for A in flight. Only the latest
+  // selection may clear its spinner or restore a previous session on failure.
+  const selectionVersion = useRef(0);
   const handleSelectChat = useCallback(
     async (id: string) => {
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       if (id === activeChatIdRef.current && chatError?.id !== id) return;
+      const version = ++selectionVersion.current;
+      loadingChatIdRef.current = null;
       const previousChatId = activeChatIdRef.current;
       userInteractedRef.current = true;
       setIsStreaming(false);
@@ -998,7 +1009,7 @@ export default function App() {
 
       if (id === '__companion__') {
         setLoadingChatId(null);
-        const companionChat = chats.find(c => c.id === '__companion__');
+        const companionChat = chatsRef.current.find(c => c.id === '__companion__');
         if (companionChat && companionChat.messages.length === 0) {
           bridge.newChat(companionChat.workingDir || workingDir || undefined).catch(() => {});
         } else {
@@ -1009,7 +1020,7 @@ export default function App() {
 
       bridge.saveGuiState({ last_session_id: id }).catch(() => {});
 
-      const targetChat = chats.find(c => c.id === id);
+      const targetChat = chatsRef.current.find(c => c.id === id);
       if (!targetChat) {
         setLoadingChatId(null);
         bridge.setActiveSessionId(id);
@@ -1027,7 +1038,7 @@ export default function App() {
           // The resume response includes the transcript. A separate history
           // request would read and send the same data twice.
           await bridge.resumeChat(id);
-          if (activeChatIdRef.current === id) {
+          if (selectionVersion.current === version && activeChatIdRef.current === id) {
             setChats(prev => prev.map(c => (c.id === id ? { ...c, isLive: true } : c)));
           }
         } else {
@@ -1036,8 +1047,8 @@ export default function App() {
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (activeChatIdRef.current === id) {
-          if (!targetChat.isLive && previousChatId && previousChatId !== id && chats.some(c => c.id === previousChatId)) {
+        if (selectionVersion.current === version && activeChatIdRef.current === id) {
+          if (!targetChat.isLive && previousChatId && previousChatId !== id && chatsRef.current.some(c => c.id === previousChatId)) {
             // The backend is still attached to the chat we came from. Showing the chat that failed to open while
             // it stays attached sends every message to the wrong conversation, so go back to the one it has.
             setActiveChatId(previousChatId);
@@ -1054,13 +1065,13 @@ export default function App() {
           }
         }
       } finally {
-        if (loadingChatIdRef.current === id) {
+        if (selectionVersion.current === version && loadingChatIdRef.current === id) {
           loadingChatIdRef.current = null;
           setLoadingChatId(null);
         }
       }
     },
-    [chatError?.id, chats, workingDir, isAr, setActiveTab, setSidebarOpen],
+    [chatError?.id, workingDir, isAr, setActiveTab, setSidebarOpen],
   );
 
   // Opens the chat chosen at startup once it is in the list (the list update and this render are separate).

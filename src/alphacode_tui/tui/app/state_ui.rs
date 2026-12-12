@@ -776,7 +776,7 @@ pub(super) fn handle_info_command(app: &mut App, trimmed: &str) -> bool {
         info.push_str(&format!(
             "Session: {} ({})\n",
             app.session.short_name.as_deref().unwrap_or("unnamed"),
-            &app.session.id[..8]
+            app.session.id.chars().take(8).collect::<String>()
         ));
         info.push_str(&format!(
             "Duration: {} ({} turns)\n",

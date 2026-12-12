@@ -214,6 +214,30 @@ impl Agent {
     /// Turn-level recovery budget for errors that the provider did not retry.
     pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 = 2;
 
+    /// A clean, empty first reply can be a transient upstream failure.
+    /// Repeat the unmodified prompt once, without writing a synthetic user
+    /// message or retrying providers that may have run tools on their own.
+    pub(super) fn retry_empty_user_reply(
+        fresh_user_turn: bool,
+        provider_manages_tools: bool,
+        stop_reason: Option<&str>,
+        retried: &mut bool,
+    ) -> bool {
+        if *retried || !fresh_user_turn || provider_manages_tools {
+            return false;
+        }
+        let reason = stop_reason.unwrap_or_default().trim();
+        if !reason.is_empty()
+            && !reason.eq_ignore_ascii_case("stop")
+            && !reason.eq_ignore_ascii_case("end_turn")
+        {
+            return false;
+        }
+        *retried = true;
+        logging::warn("Empty provider response to a fresh user prompt. Retrying once.");
+        true
+    }
+
     pub(crate) fn maybe_continue_empty_post_tool_response(
         &mut self,
         visible_text_empty: bool,
@@ -221,7 +245,7 @@ impl Agent {
         stop_reason: Option<&str>,
         attempts: &mut u32,
     ) -> Result<bool> {
-        if !visible_text_empty || !prompt_has_recent_tool_result {
+        if self.is_graceful_shutdown() || !visible_text_empty || !prompt_has_recent_tool_result {
             return Ok(false);
         }
         // A model-side refusal is deliberate; retrying it just burns tokens.
@@ -519,7 +543,7 @@ impl Agent {
 
     fn continuation_prompt_for_stop_reason(stop_reason: &str) -> String {
         format!(
-            "[System reminder: your previous response ended before completion (stop_reason: {}). Continue exactly where you left off, do not repeat completed content, and if the next step is a tool call, emit the tool call now.]",
+            "<system-reminder>your previous response ended before completion (stop_reason: {}). Continue exactly where you left off, do not repeat completed content, and if the next step is a tool call, emit the tool call now.</system-reminder>",
             stop_reason
         )
     }
@@ -536,7 +560,10 @@ impl Agent {
             return Ok(false);
         };
 
-        if !Self::should_continue_after_stop_reason(stop_reason) {
+        if self.is_graceful_shutdown()
+            || Self::is_guardrail_stop_reason(Some(stop_reason))
+            || !Self::should_continue_after_stop_reason(stop_reason)
+        {
             return Ok(false);
         }
 
@@ -556,12 +583,13 @@ impl Agent {
             Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
         ));
 
-        self.add_message(
+        self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
                 text: Self::continuation_prompt_for_stop_reason(stop_reason),
                 cache_control: None,
             }],
+            Some(StoredDisplayRole::System),
         );
         self.session.save()?;
         Ok(true)
@@ -614,6 +642,16 @@ impl Agent {
             return None;
         }
         let context = self.hunt_continuation_context()?;
+        // A coverage-exhausted claim is accounted for by the durable audit
+        // artifact as well as by the reply itself. Requiring the accounting
+        // in the chat message pushed the blocked/dead-end inventory into
+        // every user-facing summary; the ledger is where it belongs.
+        if self.ledger_has_coverage_accounting()
+            && !crate::todo::text_announces_continuation(visible_text)
+            && !crate::todo::text_ends_with_question(visible_text)
+        {
+            return None;
+        }
         let reason = crate::todo::hunt_turn_needs_continuation(visible_text, &context)?;
         Some((reason, context))
     }
@@ -627,6 +665,12 @@ impl Agent {
         visible_text: &str,
         attempts: &mut u32,
     ) -> Result<bool> {
+        // Ordinary tasks use the progress-aware deferred-work handler in
+        // both turn loops. Running both gates would spend two independent
+        // retry budgets on the same signal and delay changing approach.
+        if self.is_graceful_shutdown() || self.hunt_continuation_context().is_none() {
+            return Ok(false);
+        }
         // Hunt persistence first: an announced continuation ("I'm
         // continuing the hunt — no more stopping") or a permission
         // question over open leads is non-terminal even though the
@@ -717,6 +761,9 @@ impl Agent {
         {
             return Ok(false);
         }
+        if hunt_stop.is_none() && self.hunt_continuation_context().is_none() {
+            self.budget_enforcer.checkpoint.credit_progress(attempts);
+        }
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
             logging::warn(
                 "Response reported deferred work but the continuation budget is exhausted; ending turn",
@@ -733,15 +780,25 @@ impl Agent {
             Some((reason, context)) => {
                 crate::todo::build_hunt_continuation_message(reason, &context)
             }
-            None => "[System reminder: your last message deferred work or promised continued monitoring, but the turn ended without a tool call. Continue authorized work now. If the user asked you to watch an existing job to a result, wait or poll that job in this turn, using its existing ID or source. For an explicit unattended monitoring request, register a supported wake if one does not already exist and report the actual ID, target, and next wake. Do not duplicate an existing job or claim a wake has fired before verifying it. Report the verified outcome or the specific blocker.]"
+            None if crate::todo::text_ends_with_question(visible_text) => {
+                // A question is not a checkpoint. Naming the shape is what
+                // stopped the model from re-asking after a generic nudge.
+                "<system-reminder>your last message ended with a question and the turn stopped without a tool call, while open todo items still need work. Do not ask permission, offer options, or request a choice: the decision is either already delegated to you or recordable as a blocked item. Pick the reasonable low-risk default, do the work with a tool call now, and if a genuine operator decision is required, record it as a blocked todo naming the one specific question, then continue the remaining independent items.</system-reminder>".to_string()
+            }
+            None if *attempts > 1 => "<system-reminder>the last approach did not finish the task. Identify the exact obstacle, try a different authorized approach or advance an independent open item. Do not restart existing jobs. Ask only for a missing decision, required permission or unavailable input. If blocked, state what is needed and what remains.</system-reminder>".to_string(),
+            None => "<system-reminder>your last message deferred work or promised continued monitoring, but the turn ended without a tool call. Continue authorized work now. If the user asked you to watch an existing job to a result, wait or poll that job in this turn, using its existing ID or source. For an explicit unattended monitoring request, register a supported wake if one does not already exist and report the actual ID, target, and next wake. Do not duplicate an existing job or claim a wake has fired before verifying it. Report the verified outcome or the specific blocker.</system-reminder>"
                 .to_string(),
         };
-        self.add_message(
+        let display_role = text
+            .starts_with("<system-reminder>")
+            .then_some(StoredDisplayRole::System);
+        self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
                 text,
                 cache_control: None,
             }],
+            display_role,
         );
         self.session.save()?;
         Ok(true)
@@ -750,7 +807,7 @@ impl Agent {
     /// User-facing notice for a turn that is ending even though the reply
     /// itself describes unfinished work (an announced next step or a
     /// deferral summary) — reached only after every continuation helper has
-    /// declined, which in practice means the continuation budget ran out.
+    /// declined. This alone does not establish why continuation stopped.
     /// Returns `None` for ordinary completed replies so a normal turn end
     /// stays silent.
     pub(crate) fn work_remaining_notice(
@@ -759,7 +816,7 @@ impl Agent {
     ) -> Option<String> {
         if crate::todo::turn_needs_continuation(visible_text, work_remaining) {
             Some(
-                "The agent stopped before completing the work it described, and automatic continuation is exhausted. This turn is idle. Send Continue to resume from this checkpoint."
+                "Work remains unfinished. This turn is idle. Send Continue to resume from this checkpoint."
                     .to_string(),
             )
         } else {
@@ -779,7 +836,7 @@ impl Agent {
         stop_reason: Option<&str>,
         attempts: &mut u32,
     ) -> Result<bool> {
-        if !Self::is_stranded_tool_use_stop(stop_reason) {
+        if self.is_graceful_shutdown() || !Self::is_stranded_tool_use_stop(stop_reason) {
             return Ok(false);
         }
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
@@ -795,13 +852,14 @@ impl Agent {
             attempts,
             Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
         ));
-        self.add_message(
+        self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
-                text: "[System reminder: your previous response ended with stop_reason \"tool_use\" but no tool call arrived. Nothing was executed. Re-issue the tool call you intended, do not repeat completed work, and continue the task.]"
+                text: "<system-reminder>your previous response ended with stop_reason \"tool_use\" but no tool call arrived. Nothing was executed. Re-issue the tool call you intended, do not repeat completed work, and continue the task.</system-reminder>"
                     .to_string(),
                 cache_control: None,
             }],
+            Some(StoredDisplayRole::System),
         );
         self.session.save()?;
         Ok(true)
@@ -1464,6 +1522,51 @@ mod provider_error_tests {
     }
 
     #[test]
+    fn empty_user_reply_retries_once_only_for_a_clean_stop() {
+        let mut retried = false;
+        for reason in [
+            "refusal",
+            "safety",
+            "policy_violation",
+            "cancelled",
+            "length",
+            "tool_use",
+            "unknown",
+        ] {
+            assert!(!Agent::retry_empty_user_reply(
+                true,
+                false,
+                Some(reason),
+                &mut retried
+            ));
+        }
+        assert!(!Agent::retry_empty_user_reply(
+            false,
+            false,
+            None,
+            &mut retried
+        ));
+        assert!(!Agent::retry_empty_user_reply(
+            true,
+            true,
+            None,
+            &mut retried
+        ));
+        assert!(Agent::retry_empty_user_reply(
+            true,
+            false,
+            Some("END_TURN"),
+            &mut retried
+        ));
+        assert!(!Agent::retry_empty_user_reply(
+            true,
+            false,
+            Some("stop"),
+            &mut retried
+        ));
+    }
+
+    #[test]
     fn unfinished_task_state_recovers_monitoring_in_every_language() {
         for text in [
             "سأواصل مراقبة المهمة حتى تنتهي.",
@@ -1501,14 +1604,23 @@ mod provider_error_tests {
                 "{text}"
             );
         }
-        for question in [
-            "هل تريد المتابعة؟",
-            "是否继续？",
-            "¿Quieres continuar?",
-            "Continue?",
-        ] {
+        for offer in ["هل أتابع؟", "是否继续？", "Should I continue?"] {
+            assert!(Agent::visible_text_announces_missing_tool_call(offer, true));
             assert!(!Agent::visible_text_announces_missing_tool_call(
+                offer, false
+            ));
+        }
+        // Structural rule (todo::turn_needs_continuation): while actionable
+        // work remains, no trailing question ends the turn, whatever its
+        // shape — the model records a blocked todo and continues the
+        // remaining independent work. With no work remaining, questions
+        // stop normally.
+        for question in ["Which branch?", "Continue with deployment?", "Continue?"] {
+            assert!(Agent::visible_text_announces_missing_tool_call(
                 question, true
+            ));
+            assert!(!Agent::visible_text_announces_missing_tool_call(
+                question, false
             ));
         }
     }

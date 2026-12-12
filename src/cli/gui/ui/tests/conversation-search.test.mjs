@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/utils/conversationSearch.ts', impo
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { ConversationSearch } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+const { ConversationSearch, historyRange, promptsForPage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
 test('streaming preserves match identity until membership changes', () => {
   const search = new ConversationSearch();
@@ -43,4 +43,30 @@ test('unchanged history is normalized once across streamed updates and queries',
     search.find([history, { id: 'live', content: `reply ${i}` }], i % 2 ? 'reply' : 'large');
     assert.equal(search.cache.get('old'), cached);
   }
+});
+
+test('long histories open at the tail and distant hits use a bounded page', () => {
+  assert.deepEqual(historyRange(0), { start: 0, end: null });
+  assert.deepEqual(historyRange(75), { start: 0, end: null });
+  assert.deepEqual(historyRange(10000), { start: 9900, end: null });
+  assert.deepEqual(historyRange(10000, 7), { start: 0, end: 100 });
+  assert.deepEqual(historyRange(10000, 5000), { start: 4950, end: 5050 });
+  assert.deepEqual(historyRange(10000, 9999), { start: 9900, end: null });
+});
+
+test('retry uses the prompt from before the page including images', () => {
+  const prompt = { role: 'user', content: '', images: ['image'] };
+  const reply = { role: 'assistant', content: 'partial' };
+  const next = { role: 'user', content: 'continue' };
+  const history = [prompt, reply, reply, next, reply];
+  assert.deepEqual(promptsForPage(history, 2, 5), [prompt, prompt, next]);
+  assert.deepEqual(promptsForPage(history, 0, 1), [undefined]);
+});
+
+test('large results remain searchable without retaining a second full copy', () => {
+  const search = new ConversationSearch();
+  const messages = [{ id: 'file', content: 'A'.repeat(4 * 1024 * 1024) + 'tail' }];
+  assert.deepEqual(search.find(messages, 'TAIL'), ['file']);
+  assert.equal(search.cache.get('file').lower, undefined);
+  assert.deepEqual(search.find(messages, 'missing'), []);
 });

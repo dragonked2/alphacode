@@ -539,6 +539,13 @@ fn redirect_downgrades_to_get(status: reqwest::StatusCode, method: &str) -> bool
 /// A genuine denial/captcha page is still caught by the minimal-content
 /// heuristic, which requires both a small body and very little visible text —
 /// the profile of an interstitial and not of an article.
+///
+/// The denial/captcha branch additionally requires the payload to be **HTML**.
+/// It used to key on the string `"access denied"` in any short body, which a
+/// target's own API response trips: `{"code":"access_denied"}` is a nine-word
+/// JSON document from a working endpoint, and matching it sent the fetch into
+/// the fallback-User-Agent ladder and stamped the result "retrieved after
+/// anti-bot challenge". A challenge page is markup; a JSON body is not.
 fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
     let head = match body.get(..ANTIBOT_SCAN_BYTES) {
         Some(head) if body.len() > ANTIBOT_SCAN_BYTES => head,
@@ -560,8 +567,16 @@ fn detect_anti_bot_page(body: &str) -> Option<&'static str> {
     }
 
     // Generic "access denied" or captcha pages with minimal real content.
+    // Markup only: a JSON/plain-text body cannot be an interstitial, so a
+    // short API error must not be read as one.
     let low = head.to_ascii_lowercase();
-    if (low.contains("access denied") || low.contains("captcha"))
+    let markup = low.contains("<html")
+        || low.contains("<!doctype")
+        || low.contains("<head")
+        || low.contains("<body")
+        || low.contains("<title");
+    if markup
+        && (low.contains("access denied") || low.contains("captcha"))
         && body.len() < 50_000
         && body.split_whitespace().count() < 200
     {
@@ -2174,6 +2189,32 @@ mod tests {
                 "false positive on ordinary prose: {prose}"
             );
         }
+    }
+
+    #[test]
+    fn anti_bot_detection_ignores_a_targets_own_json_error() {
+        // A short API error is not an interstitial. The old rule keyed on the
+        // string "access denied" in any short body, so a working endpoint's
+        // `{"code":"access_denied"}` was reported as a captcha page and the
+        // result was mislabelled "retrieved after anti-bot challenge".
+        for api_error in [
+            "{\"code\":\"access_denied\",\"message\":\"missing scope\"}",
+            "{\"error\":\"access denied\",\"status\":403}",
+            "access denied",
+        ] {
+            assert_eq!(
+                detect_anti_bot_page(api_error),
+                None,
+                "JSON/plain error misread as a challenge page: {api_error}"
+            );
+        }
+        // The genuine HTML interstitial for the same words is still caught.
+        assert!(
+            detect_anti_bot_page(
+                "<html><head><title>Access denied</title></head><body>Access denied</body></html>"
+            )
+            .is_some()
+        );
     }
 
     #[test]

@@ -141,6 +141,10 @@ fn refresh_todo_card_updates_content_when_todos_change() {
     assert!(!app.refresh_todo_card_if_needed());
 
     crate::todo::save_todos(&session_id, &[todo("write the card", "completed")]).unwrap();
+    // An external write is picked up on the next background probe.
+    app.todo_card_probed_at = Some(std::time::Instant::now());
+    assert!(!app.refresh_todo_card_if_needed());
+    app.todo_card_probed_at = None;
     assert!(app.refresh_todo_card_if_needed());
     let card = app
         .display_messages

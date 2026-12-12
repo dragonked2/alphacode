@@ -48,6 +48,37 @@ pub(super) struct SessionJournalEntry {
     pub(super) append_replay_events: Vec<StoredReplayEvent>,
 }
 
+/// Serialize directly from the session vectors. Keep field order and
+/// omission rules identical to SessionJournalEntry, including meta first
+/// because torn-line recovery uses it as the record boundary.
+#[derive(Serialize)]
+pub(super) struct JournalAppend<'a> {
+    pub(super) meta: &'a SessionJournalMeta,
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    pub(super) append_messages: &'a [StoredMessage],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    pub(super) append_env_snapshots: &'a [EnvSnapshot],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    pub(super) append_memory_injections: &'a [StoredMemoryInjection],
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    pub(super) append_replay_events: &'a [StoredReplayEvent],
+}
+
+fn slice_is_empty<T>(values: &[T]) -> bool {
+    values.is_empty()
+}
+
+/// Remote startup only consumes the transcript and replay events. Let
+/// serde skip the contents of environment and memory records in place.
+#[derive(Deserialize)]
+pub(super) struct StartupJournalEntry {
+    pub(super) meta: SessionJournalMeta,
+    #[serde(default)]
+    pub(super) append_messages: Vec<StoredMessage>,
+    #[serde(default)]
+    pub(super) append_replay_events: Vec<StoredReplayEvent>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum PersistVectorMode {
     #[default]
@@ -125,4 +156,36 @@ pub(super) fn metadata_requires_snapshot(
         || prev.is_debug != current.is_debug
         || prev.saved != current.saved
         || prev.save_label != current.save_label
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::session::Session;
+
+    #[test]
+    fn borrowed_append_preserves_journal_bytes_and_empty_field_omission() {
+        let session = Session::create_with_id("journal-format".into(), None, None);
+        let owned = SessionJournalEntry {
+            meta: session.journal_meta(),
+            append_messages: Vec::new(),
+            append_env_snapshots: Vec::new(),
+            append_memory_injections: Vec::new(),
+            append_replay_events: Vec::new(),
+        };
+        let borrowed = JournalAppend {
+            meta: &owned.meta,
+            append_messages: &owned.append_messages,
+            append_env_snapshots: &owned.append_env_snapshots,
+            append_memory_injections: &owned.append_memory_injections,
+            append_replay_events: &owned.append_replay_events,
+        };
+        let bytes = serde_json::to_vec(&borrowed).unwrap();
+        assert!(bytes.starts_with(b"{\"meta\":"));
+        assert_eq!(bytes, serde_json::to_vec(&owned).unwrap());
+        let startup: StartupJournalEntry = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(startup.meta, owned.meta);
+        assert!(startup.append_messages.is_empty());
+        assert!(startup.append_replay_events.is_empty());
+    }
 }

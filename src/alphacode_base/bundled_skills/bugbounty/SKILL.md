@@ -1143,18 +1143,39 @@ edge may be tested; do not ask again for actions already authorized. A new actio
 outside that boundary requires clarification. Use only owned fixtures, avoid
 unrelated data, and verify cleanup. Untested chain edges remain hypotheses.
 
+## THE REPORT CONTRACT — what reaches the user and what does not
+
+The operator asked what you found. Answer that, and only that:
+
+1. **Confirmed findings** — proof-backed, one block each: asset, class, the
+   request/response evidence, impact, reproduction. Nothing goes here without
+   passing the 7 gates.
+2. **Strong leads** — a live candidate that needs exactly one more
+   check. Name the asset, the invariant, the single remaining step, and why
+   you believe it is real. Never dress a dead end as a lead.
+
+Everything else belongs in the engagement ledger, not the reply: blocked
+classes, ruled-out hypotheses, tool failures, failed payloads, unsupported
+content types, "could not test X". `gaps.md` / `export` is the durable record
+and it is already written. Do not paste a status roll-call of dead ends into
+the conversation — it reads as "nothing found" even when findings exist, and
+it buries the two sections that matter. Mention a blocker in one line only
+when it actually blocks the goal.
+
 ## WHEN YOU FIND NOTHING
 
-This is a normal, good outcome. Report it as such:
+This is a normal, good outcome. Say it plainly and once:
 
 ```
 ## No Issue Observed Under Tested Conditions
 - <area> — <what you tested> — <what happened> — why that is correct behavior
-## Blockers
-- <what limited coverage and what access would unblock it>
-## Not Tested
-- <areas out of scope or not reached>
 ```
+
+Then name the not-tested classes in one compact line (e.g. "Not tested:
+kMeet, storage/S3, race conditions."). That is the whole message. The full
+per-class breakdown, the blocked reasons and the evidence trail stay in
+`gaps.md`; do not expand the short negative into an inventory of everything
+you did not do.
 
 State coverage honestly. Report only the tested conditions and limits; do not
 call the entire target clean from a finite set of negative tests.

@@ -138,42 +138,51 @@ struct SessionListCacheEntry {
     loaded_at: Instant,
     sessions_dir: PathBuf,
     scan_limit: usize,
-    /// Part of the cache key: toggling `display.external_sessions` must not
-    /// serve a stale list that still contains (or still omits) other CLIs'
-    /// transcripts.
-    external_sessions: bool,
-    sessions: Vec<SessionInfo>,
+    /// Include saved sessions outside the recent window when requested.
+    include_old_saved_sessions: bool,
+    sessions: std::sync::Arc<Vec<SessionInfo>>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct GroupedSessionListDiskCache {
+struct GroupedSessionListDiskCache<G = Vec<ServerGroup>, O = Vec<SessionInfo>> {
     version: u32,
     generated_at: chrono::DateTime<chrono::Utc>,
     sessions_dir: PathBuf,
     scan_limit: usize,
     include_old_saved_sessions: bool,
     /// Part of the cache key for the same reason as
-    /// `SessionListCacheEntry::external_sessions`. Defaulted so an older cache
+    /// `SessionListCache::slots`. Defaulted so an older cache
     /// file stays readable (it was written with externals on).
     #[serde(default = "crate::alphacode_tui::tui::session_picker::loading::default_true")]
     external_sessions: bool,
-    server_groups: Vec<ServerGroup>,
-    orphan_sessions: Vec<SessionInfo>,
+    server_groups: G,
+    orphan_sessions: O,
 }
 
 pub(crate) fn default_true() -> bool {
     true
 }
 
-fn session_list_cache() -> &'static Mutex<Option<SessionListCacheEntry>> {
-    static CACHE: OnceLock<Mutex<Option<SessionListCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct SessionListCache {
+    // Native-only desktop refreshes should not displace the terminal's combined list.
+    slots: [Option<SessionListCacheEntry>; 2],
+    generation: u64,
+}
+
+fn session_list_cache() -> &'static Mutex<SessionListCache> {
+    static CACHE: OnceLock<Mutex<SessionListCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SessionListCache::default()))
 }
 
 pub fn invalidate_session_list_cache() {
-    if let Ok(mut cache) = session_list_cache().lock() {
-        *cache = None;
-    }
+    let mut cache = session_list_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.generation = cache.generation.wrapping_add(1);
+    let old = std::mem::take(&mut cache.slots);
+    drop(cache);
+    drop(old);
 }
 
 fn session_list_disk_cache_path() -> Result<PathBuf> {
@@ -191,10 +200,11 @@ fn session_list_disk_cache_is_usable(
         && cache.scan_limit == scan_limit
         && cache.include_old_saved_sessions == include_old_saved_sessions_on_initial_load()
         && cache.external_sessions == want_external
-        && chrono::Utc::now()
-            .signed_duration_since(cache.generated_at)
-            .num_seconds()
-            <= SESSION_LIST_DISK_CACHE_MAX_AGE_SECONDS
+        && (0..=SESSION_LIST_DISK_CACHE_MAX_AGE_SECONDS).contains(
+            &chrono::Utc::now()
+                .signed_duration_since(cache.generated_at)
+                .num_seconds(),
+        )
 }
 
 fn write_grouped_session_list_disk_cache(
@@ -213,8 +223,8 @@ fn write_grouped_session_list_disk_cache(
         scan_limit,
         include_old_saved_sessions: include_old_saved_sessions_on_initial_load(),
         external_sessions: include_external_sessions(),
-        server_groups: server_groups.to_vec(),
-        orphan_sessions: orphan_sessions.to_vec(),
+        server_groups,
+        orphan_sessions,
     };
     if let Err(err) = storage::write_json_fast(&path, &cache) {
         crate::logging::debug(&format!(
@@ -1623,15 +1633,24 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
     let sessions_dir = storage::alphacode_dir()?.join("sessions");
     let scan_limit = session_scan_limit();
 
-    if let Ok(cache) = session_list_cache().lock()
-        && let Some(entry) = cache.as_ref()
-        && entry.sessions_dir == sessions_dir
-        && entry.scan_limit == scan_limit
-        && entry.external_sessions == want_external
-        && entry.loaded_at.elapsed() <= SESSION_LIST_CACHE_TTL
-    {
-        return Ok(entry.sessions.clone());
-    }
+    let include_old_saved_sessions = include_old_saved_sessions_on_initial_load();
+    let slot = usize::from(want_external);
+    let generation = {
+        let cache = session_list_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = &cache.slots[slot]
+            && entry.sessions_dir == sessions_dir
+            && entry.scan_limit == scan_limit
+            && entry.include_old_saved_sessions == include_old_saved_sessions
+            && entry.loaded_at.elapsed() <= SESSION_LIST_CACHE_TTL
+        {
+            let sessions = std::sync::Arc::clone(&entry.sessions);
+            drop(cache);
+            return Ok(sessions.as_ref().clone());
+        }
+        cache.generation
+    };
 
     let candidates = if sessions_dir.exists() {
         // Keep startup responsive by avoiding `session_has_history` here. That helper parses
@@ -1640,7 +1659,7 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
         // single summary pass filter empty sessions while filling up to `scan_limit` entries.
         let mut candidates =
             collect_recent_session_candidates(&sessions_dir, session_candidate_window(scan_limit))?;
-        if include_old_saved_sessions_on_initial_load() {
+        if include_old_saved_sessions {
             let mut seen: HashSet<String> = candidates.iter().cloned().collect();
             for stem in collect_saved_session_candidates(&sessions_dir)? {
                 if seen.insert(stem.clone()) {
@@ -1742,14 +1761,21 @@ fn load_sessions_with(want_external: bool) -> Result<Vec<SessionInfo>> {
 
     sessions.sort_by(|a, b| b.last_message_time.cmp(&a.last_message_time));
 
-    if let Ok(mut cache) = session_list_cache().lock() {
-        *cache = Some(SessionListCacheEntry {
-            loaded_at: Instant::now(),
-            sessions_dir,
-            scan_limit,
-            external_sessions: want_external,
-            sessions: sessions.clone(),
-        });
+    let entry = SessionListCacheEntry {
+        loaded_at: Instant::now(),
+        sessions_dir,
+        scan_limit,
+        include_old_saved_sessions,
+        sessions: std::sync::Arc::new(sessions.clone()),
+    };
+    let mut cache = session_list_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // A rename or deletion during the scan invalidates its result.
+    if cache.generation == generation {
+        let old = cache.slots[slot].replace(entry);
+        drop(cache);
+        drop(old);
     }
 
     Ok(sessions)

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,7 @@ pub struct ModelPerformanceCache {
 #[derive(Clone, Debug)]
 struct CachedModelData {
     /// Cached model routes
-    routes: Vec<CachedModelRoute>,
+    routes: Arc<Vec<CachedModelRoute>>,
     /// When this data was cached
     cached_at: Instant,
 }
@@ -51,15 +51,16 @@ impl ModelPerformanceCache {
 
     /// Get cached model routes if valid
     pub fn get(&self, key: &str) -> Option<Vec<CachedModelRoute>> {
-        let cache = self.cache.lock().ok()?;
-        let entry = cache.get(key)?;
-
-        // Check if cache entry is still valid
-        if entry.cached_at.elapsed() < self.ttl {
-            Some(entry.routes.clone())
-        } else {
-            None // Cache expired
-        }
+        let routes = {
+            let cache = self.cache.lock().ok()?;
+            let entry = cache.get(key)?;
+            if entry.cached_at.elapsed() >= self.ttl {
+                return None;
+            }
+            Arc::clone(&entry.routes)
+        };
+        // Copy the public result outside the critical section.
+        Some(routes.as_ref().clone())
     }
 
     /// Store model routes in cache
@@ -69,15 +70,17 @@ impl ModelPerformanceCache {
             Err(_) => return,
         };
 
-        // Evict old entries if at capacity
-        if cache.len() >= self.max_size {
+        if self.max_size == 0 {
+            return;
+        }
+        if cache.len() >= self.max_size && !cache.contains_key(key) {
             self.evict_oldest(&mut cache);
         }
 
         cache.insert(
             key.to_string(),
             CachedModelData {
-                routes,
+                routes: Arc::new(routes),
                 cached_at: Instant::now(),
             },
         );
@@ -125,18 +128,25 @@ impl ModelPerformanceCache {
 
     /// Evict oldest cache entries
     fn evict_oldest(&self, cache: &mut HashMap<String, CachedModelData>) {
-        let now = Instant::now();
-        let mut entries: Vec<(String, Duration)> = cache
+        cache.retain(|_, entry| entry.cached_at.elapsed() < self.ttl);
+        if cache.len() >= self.max_size {
+            let count = (cache.len() / 10).max(1);
+            Self::remove_oldest(cache, count);
+        }
+    }
+
+    fn remove_oldest(cache: &mut HashMap<String, CachedModelData>, count: usize) {
+        if count >= cache.len() {
+            cache.clear();
+            return;
+        }
+        let mut entries: Vec<_> = cache.iter().collect();
+        entries.select_nth_unstable_by_key(count, |(_, data)| data.cached_at);
+        let keys: Vec<_> = entries[..count]
             .iter()
-            .map(|(key, data)| (key.clone(), now.duration_since(data.cached_at)))
+            .map(|(key, _)| (*key).clone())
             .collect();
-
-        // Sort by age (oldest first)
-        entries.sort_by(|a, b| b.1.cmp(&a.1));
-
-        // Remove oldest 10% of entries
-        let to_remove = (entries.len() / 10).max(1);
-        for (key, _) in entries.into_iter().take(to_remove) {
+        for key in keys {
             cache.remove(&key);
         }
     }
@@ -149,6 +159,12 @@ impl ModelPerformanceCache {
     /// Update max cache size
     pub fn set_max_size(&mut self, max_size: usize) {
         self.max_size = max_size;
+        if let Ok(mut cache) = self.cache.lock()
+            && cache.len() > max_size
+        {
+            let excess = cache.len() - max_size;
+            Self::remove_oldest(&mut cache, excess);
+        }
     }
 }
 
@@ -190,7 +206,7 @@ impl LazyModelLoader {
         };
 
         // Don't schedule if already loaded or pending
-        if self.is_loaded(model) || pending.contains(&model.to_string()) {
+        if self.is_loaded(model) || pending.iter().any(|item| item == model) {
             return;
         }
 
@@ -208,7 +224,11 @@ impl LazyModelLoader {
 
     /// Mark model as loaded
     pub fn mark_loaded(&self, model: &str) {
+        let Ok(mut pending) = self.pending_models.lock() else {
+            return;
+        };
         if let Ok(mut loaded) = self.loaded_models.lock() {
+            pending.retain(|item| item != model);
             loaded.insert(model.to_string(), true);
         }
     }
@@ -245,7 +265,7 @@ pub struct ModelPerformanceMetrics {
     /// Track model load times
     load_times: Arc<Mutex<HashMap<String, Duration>>>,
     /// Track model switch times
-    switch_times: Arc<Mutex<Vec<Duration>>>,
+    switch_times: Arc<Mutex<VecDeque<Duration>>>,
     /// Track cache hit/miss rates
     cache_hits: Arc<Mutex<u64>>,
     cache_misses: Arc<Mutex<u64>>,
@@ -255,7 +275,7 @@ impl ModelPerformanceMetrics {
     pub fn new() -> Self {
         Self {
             load_times: Arc::new(Mutex::new(HashMap::new())),
-            switch_times: Arc::new(Mutex::new(Vec::new())),
+            switch_times: Arc::new(Mutex::new(VecDeque::with_capacity(100))),
             cache_hits: Arc::new(Mutex::new(0)),
             cache_misses: Arc::new(Mutex::new(0)),
         }
@@ -271,11 +291,10 @@ impl ModelPerformanceMetrics {
     /// Record model switch time
     pub fn record_switch_time(&self, duration: Duration) {
         if let Ok(mut times) = self.switch_times.lock() {
-            times.push(duration);
-            // Keep only last 100 measurements
-            if times.len() > 100 {
-                times.remove(0);
+            if times.len() == 100 {
+                times.pop_front();
             }
+            times.push_back(duration);
         }
     }
 
@@ -403,6 +422,31 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.total_entries, 0);
         assert_eq!(stats.valid_entries, 0);
+    }
+
+    #[test]
+    fn refreshing_a_full_cache_does_not_evict_other_routes() {
+        let mut cache = ModelPerformanceCache::new();
+        cache.set_max_size(2);
+        cache.set("a", vec![]);
+        cache.set("b", vec![]);
+        cache.set("b", vec![]);
+        assert!(cache.get("a").is_some());
+        cache.set_max_size(1);
+        assert_eq!(cache.stats().total_entries, 1);
+        cache.set_max_size(0);
+        cache.set("c", vec![]);
+        assert_eq!(cache.stats().total_entries, 0);
+    }
+
+    #[test]
+    fn completed_models_leave_the_pending_queue() {
+        let loader = LazyModelLoader::new();
+        loader.schedule_load("one");
+        loader.mark_loaded("one");
+        loader.schedule_load("one");
+        assert_eq!(loader.pending_count(), 0);
+        assert_eq!(loader.loaded_count(), 1);
     }
 
     #[test]

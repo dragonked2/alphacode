@@ -32,6 +32,8 @@ import {
 } from 'lucide-react';
 import type { ToolCall } from '../../services/bridge';
 import { getToolById } from '../../data/toolsRegistry';
+import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
+import { OutputView } from './OutputView';
 import { ToolIcon } from './ToolIcon';
 import { useTranslation } from '../../i18n/useTranslation';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
@@ -64,7 +66,8 @@ export const ToolCard = React.memo(function ToolCard({
   const savedPaths = useMemo(() => toolCall.status === 'done' ? savedItemPaths(toolCall.result) : [], [toolCall.status, toolCall.result]);
 
   const copyResult = useCallback(async () => {
-    const textToCopy = toolCall.result || JSON.stringify(toolCall.args, null, 2);
+    const textToCopy = toolCall.name.toLowerCase() === 'write' && typeof toolCall.args.content === 'string'
+      ? toolCall.args.content : toolCall.result || JSON.stringify(toolCall.args, null, 2);
     const success = await copyTextToClipboard(textToCopy);
     setCopied(success);
     setCopyFailed(!success);
@@ -171,7 +174,7 @@ export const ToolCard = React.memo(function ToolCard({
       )}
       {isExpanded && (
         <div id={bodyId} className="border-t px-3 pb-3 pt-2.5" style={{ borderColor: 'var(--ac-border)' }}>
-          {isBash && <BashRenderer toolCall={toolCall} isAr={isAr} onCopy={copyResult} copied={copied} />}
+          {isBash && <BashRenderer toolCall={toolCall} isAr={isAr} />}
           {isCode && <CodeRenderer toolCall={toolCall} onCopy={copyResult} copied={copied} />}
           {isGrepOrList && <GrepListRenderer toolCall={toolCall} isAr={isAr} />}
           {isRecon && <ReconRenderer toolCall={toolCall} isAr={isAr} />}
@@ -192,23 +195,13 @@ export const ToolCard = React.memo(function ToolCard({
 // ----------------------------------------------------
 // 1. Bash / Shell Terminal Renderer
 // ----------------------------------------------------
-function BashRenderer({
-  toolCall,
-  isAr,
-  onCopy,
-  copied,
-}: {
-  toolCall: ToolCall;
-  isAr: boolean;
-  onCopy: () => void;
-  copied: boolean;
-}) {
-  const [activeTab, setActiveTab] = useState<'stdout' | 'stderr' | 'all'>('stdout');
-
-  const command = (toolCall.args.command as string) || (toolCall.args.cmd as string) || '';
+function BashRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }) {
+  const command = String(toolCall.args.command || toolCall.args.cmd || '');
   const result = toolCall.result || '';
-  const isError = toolCall.status === 'error';
-  const exitCode = isError ? 1 : 0;
+  const status = toolCall.status;
+  const labels = isAr
+    ? { pending: 'في الانتظار', running: 'جارٍ', done: 'اكتمل', error: 'فشل' }
+    : { pending: 'Pending', running: 'Running', done: 'Completed', error: 'Failed' };
 
   return (
     <div
@@ -220,7 +213,7 @@ function BashRenderer({
     >
       {/* Terminal Bar Chrome */}
       <div
-        className="flex items-center justify-between px-3 py-1.5 border-b"
+        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b"
         style={{
           background: 'var(--ac-term-bar)',
           borderColor: 'var(--ac-term-border)',
@@ -239,42 +232,13 @@ function BashRenderer({
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Tabs */}
-          <div className="flex items-center bg-[var(--ac-term-track)] p-0.5 rounded">
-            <button
-              onClick={() => setActiveTab('stdout')}
-              className={cn(
-                'px-2 py-0.5 text-[10px] rounded transition-colors',
-                activeTab === 'stdout' ? 'bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
-              )}
-            >
-              stdout
-            </button>
-            <button
-              onClick={() => setActiveTab('stderr')}
-              className={cn(
-                'px-2 py-0.5 text-[10px] rounded transition-colors',
-                activeTab === 'stderr' ? 'bg-[var(--ac-warning-bg)] text-[var(--ac-warning)] font-bold' : 'text-[var(--ac-text-muted)]'
-              )}
-            >
-              stderr
-            </button>
-          </div>
-
-          {/* Exit code pill */}
-          <span
-            className={cn(
-              'px-1.5 py-0.5 rounded text-[10px] font-mono font-bold',
-              exitCode === 0 ? 'bg-[var(--ac-success-bg)] text-[var(--ac-success)]' : 'bg-[var(--ac-danger-bg)] text-[var(--ac-danger)]'
-            )}
-          >
-            exit: {exitCode}
+          <span className="rounded px-2 py-0.5 text-xs font-medium"
+            style={{ color: status === 'error' ? 'var(--ac-danger)' : status === 'done' ? 'var(--ac-success)' : 'var(--ac-warning)' }}>
+            {labels[status]}
           </span>
-
-          {/* Exec time */}
-          {typeof (toolCall as { durationMs?: number }).durationMs === 'number' && (
-            <span className="text-[10px] text-[var(--ac-text-dim)] font-mono">
-              {(toolCall as { durationMs?: number }).durationMs}ms
+          {typeof toolCall.durationMs === 'number' && (
+            <span className="text-xs tabular-nums text-[var(--ac-text-muted)]" dir="ltr">
+              {toolCall.durationMs < 1000 ? toolCall.durationMs + ' ms' : (toolCall.durationMs / 1000).toFixed(1) + ' s'}
             </span>
           )}
         </div>
@@ -285,16 +249,17 @@ function BashRenderer({
         {command && (
           <div className="flex items-center gap-2 text-[var(--ac-warning)] font-semibold">
             <span className="text-[var(--ac-success)] select-none">$</span>
-            <span>{command}</span>
+            <span dir="ltr" className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{command}</span>
           </div>
         )}
 
-        <pre
-          className="text-[var(--ac-text)] whitespace-pre-wrap selection:bg-[var(--ac-warning-bg)]"
-          style={{ fontFamily: 'var(--ac-font-code)' }}
-        >
-          {result || (toolCall.status === 'running' ? 'Executing shell command...' : 'No output returned.')}
-        </pre>
+        {result ? <OutputView text={result} isAr={isAr} tail={status === 'error'} /> : (
+          <p className="text-[var(--ac-text-muted)]">
+            {status === 'running' || status === 'pending'
+              ? (isAr ? 'بانتظار المخرجات' : 'Waiting for output')
+              : (isAr ? 'لا توجد مخرجات' : 'No output returned')}
+          </p>
+        )}
       </div>
     </div>
   );
@@ -317,12 +282,15 @@ function CodeRenderer({
   const [expanded, setExpanded] = useState(false);
   const action = codeAction(toolCall.name);
   const file = fileLabel(toolCall.args);
-  const diff = action === 'edit' ? editView(toolCall.args) : null;
+  const diff = useMemo(() => action === 'edit' ? editView(toolCall.args) : null, [action, toolCall.args]);
   const content =
     action === 'write'
       ? String(toolCall.args.content ?? toolCall.result ?? '')
       : String(toolCall.result || toolCall.args.content || toolCall.args.patch_content || '');
-  const bodyLines = content === '' ? [] : content.replace(/\r\n/g, '\n').split('\n');
+  const byteOffset = action === 'read' ? toolCall.args.byte_offset : undefined;
+  const paged = !diff && (content.length > OUTPUT_PAGE_SIZE || byteOffset != null);
+  const bodyLines = useMemo(() => paged || diff || !content
+    ? [] : content.replace(/\r\n/g, '\n').split('\n'), [content, paged, diff]);
   const startLine = action === 'read' && typeof toolCall.args.offset === 'number' ? Number(toolCall.args.offset) + 1 : 1;
   const rowCount = diff ? diff.rows.length : bodyLines.length;
   const COLLAPSED_ROWS = 14;
@@ -371,7 +339,16 @@ function CodeRenderer({
 
       {/* Body */}
       <div className="overflow-x-auto py-2 font-mono text-xs leading-relaxed" style={{ fontFamily: 'var(--ac-font-code)' }} dir="ltr">
-        {rowCount === 0 ? (
+        {paged ? (
+          <>
+            {byteOffset != null && (
+              <div className="px-3 text-xs text-[var(--ac-text-muted)]">
+                {isAr ? 'بداية البايت' : 'Starting byte'} {String(byteOffset)}
+              </div>
+            )}
+            <OutputView text={content} isAr={isAr} source />
+          </>
+        ) : rowCount === 0 ? (
           <p className="px-3 py-1 font-sans" style={{ color: 'var(--ac-text-dim)' }}>
             {action === 'write' ? (isAr ? 'ملف فارغ' : 'Empty file') : (isAr ? 'لا توجد مخرجات' : 'No output')}
           </p>
@@ -808,20 +785,7 @@ function GenericToolRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boo
           <span className="text-[10px] uppercase font-bold text-[var(--ac-text-muted)]">
             {isAr ? 'المخرجات (Result)' : 'Output'}
           </span>
-          <pre
-            tabIndex={0}
-            role="region"
-            aria-label={isAr ? 'مخرجات الأداة' : 'Tool output'}
-            dir="ltr"
-            className="p-2.5 rounded-lg font-mono text-xs overflow-auto border max-h-80 leading-relaxed whitespace-pre-wrap break-words"
-            style={{
-              background: 'var(--ac-bg-code)',
-              borderColor: 'var(--ac-border)',
-              color: 'var(--ac-text)',
-            }}
-          >
-            <code>{toolCall.result}</code>
-          </pre>
+          <OutputView text={toolCall.result} isAr={isAr} tail={toolCall.status === 'error'} />
         </div>
       )}
     </div>

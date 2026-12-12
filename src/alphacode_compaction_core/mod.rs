@@ -709,7 +709,22 @@ pub fn build_compaction_prompt_with_context(
         SUMMARY_PROMPT
     };
 
-    let mut conversation_text = build_compaction_conversation_text(messages, existing_summary);
+    // The budget includes instructions, separators and the omission marker.
+    // Keep both the original objective and the latest corrections/results.
+    const SEPARATOR: &str = "\n\n---\n\n";
+    const OMITTED: &str = "\n\n[Middle of conversation omitted to fit context]\n\n";
+    let overhead = prompt_template.len() + SEPARATOR.len();
+    if max_prompt_chars < overhead {
+        // Tiny budgets still have a strict byte ceiling; never return an
+        // unbounded template merely because no transcript space remains.
+        return truncate_str_boundary(prompt_template, max_prompt_chars).to_owned();
+    }
+    let budget = max_prompt_chars - overhead;
+    if budget == 0 {
+        return format!("{SEPARATOR}{prompt_template}");
+    }
+    let mut conversation_text = TranscriptWindow::new(budget);
+    write_conversation(messages, existing_summary, &mut conversation_text);
 
     // Add topic markers if topic-aware summarization is enabled
     if let Some(shifts) = topic_shifts
@@ -738,28 +753,135 @@ pub fn build_compaction_prompt_with_context(
         ));
     }
 
-    // The budget includes instructions, separators and the omission marker.
-    // Keep both the original objective and the latest corrections/results.
-    const SEPARATOR: &str = "\n\n---\n\n";
-    const OMITTED: &str = "\n\n[Middle of conversation omitted to fit context]\n\n";
-    let overhead = prompt_template.len() + SEPARATOR.len();
-    if max_prompt_chars < overhead {
-        // Tiny budgets still have a strict byte ceiling; never return an
-        // unbounded template merely because no transcript space remains.
-        return truncate_str_boundary(prompt_template, max_prompt_chars).to_owned();
-    }
-    let budget = max_prompt_chars - overhead;
-    if conversation_text.len() > budget {
-        conversation_text = if budget >= OMITTED.len() {
-            let available = budget - OMITTED.len();
-            let head = truncate_str_boundary(&conversation_text, available / 3);
-            let tail = tail_str_boundary(&conversation_text, available - head.len());
-            format!("{head}{OMITTED}{tail}")
-        } else {
-            tail_str_boundary(&conversation_text, budget).to_owned()
-        };
-    }
+    let marker = conversation_text.direction_marker(messages, OMITTED);
+    let conversation_text = conversation_text.finish(marker.as_deref().unwrap_or(OMITTED));
     format!("{conversation_text}{SEPARATOR}{prompt_template}")
+}
+
+fn user_excerpt_text(block: &ContentBlock) -> Option<&str> {
+    let ContentBlock::Text { text, .. } = block else {
+        return None;
+    };
+    let text = text.trim();
+    if text.is_empty()
+        || text.starts_with("[automated ")
+        || text.starts_with("[System reminder:")
+        || text.starts_with("<system-reminder>")
+    {
+        return None;
+    }
+    Some(text)
+}
+
+/// Keep the opening and a rolling suffix. Batch trims so short writes don't
+/// move the whole suffix for every message. A single huge block is sliced
+/// before copying, even when the rest of the conversation is small.
+struct TranscriptWindow {
+    text: String,
+    budget: usize,
+    omitted: bool,
+}
+
+impl TranscriptWindow {
+    fn new(budget: usize) -> Self {
+        Self {
+            text: String::new(),
+            budget,
+            omitted: false,
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        self.push_str(ch.encode_utf8(&mut [0; 4]));
+    }
+
+    fn push_str(&mut self, chunk: &str) {
+        let budget = self.budget;
+        if self.text.len().saturating_add(chunk.len()) <= budget.saturating_mul(3) {
+            self.text.push_str(chunk);
+            return;
+        }
+        self.omitted = true;
+        let head = truncate_str_boundary(&self.text, budget).len();
+        if chunk.len() >= budget {
+            let needs_prefix = self.text.len() < budget;
+            self.text.truncate(head);
+            if needs_prefix {
+                self.text
+                    .push_str(truncate_str_boundary(chunk, budget - head));
+            }
+            self.text.push_str(tail_str_boundary(chunk, budget));
+        } else {
+            let start = self.text.len() - tail_str_boundary(&self.text, budget).len();
+            self.text.replace_range(head..start, "");
+            self.text.push_str(chunk);
+        }
+    }
+
+    /// Tool output may fill the entire suffix after the last user correction.
+    /// Spend at most a quarter of the transcript allowance on a missing excerpt.
+    fn direction_marker(&self, messages: &[Message], marker: &str) -> Option<String> {
+        if self.budget < 512 || (!self.omitted && self.text.len() <= self.budget) {
+            return None;
+        }
+        let direction = messages
+            .iter()
+            .rev()
+            .filter(|msg| msg.role == Role::User)
+            .flat_map(|msg| msg.content.iter().rev())
+            .find_map(user_excerpt_text)?;
+        let available = self.budget - marker.len();
+        let head = truncate_str_boundary(&self.text, available / 3);
+        let tail = tail_str_boundary(&self.text, available - head.len());
+        if head.contains(direction) || tail.contains(direction) {
+            return None;
+        }
+        const LABEL: &str = "User excerpt from omitted context (historical):\n";
+        let mut excerpt = Self::new((self.budget / 4).min(1024) - LABEL.len() - 2);
+        excerpt.push_str(direction);
+        let text = excerpt.finish(" ... ");
+        Some(format!("{marker}{LABEL}{text}\n\n"))
+    }
+
+    fn finish(self, marker: &str) -> String {
+        if !self.omitted && self.text.len() <= self.budget {
+            return self.text;
+        }
+        let Some(available) = self.budget.checked_sub(marker.len()) else {
+            return tail_str_boundary(&self.text, self.budget).to_owned();
+        };
+        let head = truncate_str_boundary(&self.text, available / 3);
+        let tail = tail_str_boundary(&self.text, available - head.len());
+        format!("{head}{marker}{tail}")
+    }
+}
+
+#[derive(Default)]
+struct JsonPreview<const LIMIT: usize> {
+    bytes: Vec<u8>,
+    total: usize,
+}
+impl<const LIMIT: usize> std::io::Write for JsonPreview<LIMIT> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let take = buf.len().min(LIMIT - self.bytes.len());
+        self.bytes.extend_from_slice(&buf[..take]);
+        self.total = self.total.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Match the compact JSON wire length without allocating a serialized body.
+/// A zero-sized preview retains no bytes, even for a multi-megabyte patch.
+pub fn tool_input_bytes(input: &serde_json::Value) -> usize {
+    let mut counter = JsonPreview::<0>::default();
+    if serde_json::to_writer(&mut counter, input).is_err() {
+        return counter.total.max(1);
+    }
+    counter.total
 }
 
 /// Render a tool-call input for the summarization prompt, bounded.
@@ -772,24 +894,35 @@ pub fn build_compaction_prompt_with_context(
 /// bytes: keep a generous head so the intent is readable and drop the rest with
 /// an explicit marker.
 pub fn bounded_tool_input(input: &serde_json::Value) -> String {
-    /// Enough to recognize the call's shape without carrying a file body.
-    const MAX_INPUT_CHARS: usize = 400;
-    let rendered = input.to_string();
-    if rendered.len() <= MAX_INPUT_CHARS {
-        return rendered;
+    const LIMIT: usize = 400;
+    let mut preview = JsonPreview::<LIMIT>::default();
+    if serde_json::to_writer(&mut preview, input).is_err() {
+        return "[input unavailable]".to_owned();
     }
-    format!(
-        "{}... (truncated from {} chars)",
-        crate::alphacode_compaction_core::truncate_str_boundary(&rendered, MAX_INPUT_CHARS),
-        rendered.len()
-    )
+    if let Err(err) = std::str::from_utf8(&preview.bytes) {
+        preview.bytes.truncate(err.valid_up_to());
+    }
+    let prefix = String::from_utf8(preview.bytes).unwrap_or_default();
+    if preview.total <= LIMIT {
+        return prefix;
+    }
+    format!("{prefix}... (truncated from {} bytes)", preview.total)
 }
 
 pub fn build_compaction_conversation_text(
     messages: &[Message],
     existing_summary: Option<&Summary>,
 ) -> String {
-    let mut conversation_text = String::new();
+    let mut window = TranscriptWindow::new(usize::MAX);
+    write_conversation(messages, existing_summary, &mut window);
+    window.text
+}
+
+fn write_conversation(
+    messages: &[Message],
+    existing_summary: Option<&Summary>,
+    conversation_text: &mut TranscriptWindow,
+) {
     if let Some(summary) = existing_summary {
         conversation_text.push_str("## Previous Summary\n\n");
         conversation_text.push_str(&summary.text);
@@ -801,7 +934,9 @@ pub fn build_compaction_conversation_text(
             Role::User => "User",
             Role::Assistant => "Assistant",
         };
-        conversation_text.push_str(&format!("**{}:**\n", role_str));
+        conversation_text.push_str("**");
+        conversation_text.push_str(role_str);
+        conversation_text.push_str(":**\n");
         for block in &msg.content {
             match block {
                 ContentBlock::Text { text, .. } => {
@@ -824,7 +959,7 @@ pub fn build_compaction_conversation_text(
                             &["file_path"]
                         };
                         if let Some(path) = keys.iter().find_map(|key| input.get(*key)?.as_str()) {
-                            format!("[Tool: {} -> {}]", name, path)
+                            format!("[Tool: {} -> {}]", name, truncate_str_boundary(path, 1024))
                         } else {
                             format!("[Tool: {} - {}]", name, bounded_tool_input(input))
                         }
@@ -859,7 +994,6 @@ pub fn build_compaction_conversation_text(
         }
         conversation_text.push('\n');
     }
-    conversation_text
 }
 
 pub fn truncate_str_boundary(value: &str, max_bytes: usize) -> &str {
@@ -978,7 +1112,7 @@ pub fn content_char_count(content: &[ContentBlock]) -> usize {
                     + encrypted_content.as_ref().map(String::len).unwrap_or(0)
                     + status.as_ref().map(String::len).unwrap_or(0)
             }
-            ContentBlock::ToolUse { input, .. } => input.to_string().len() + 50,
+            ContentBlock::ToolUse { input, .. } => tool_input_bytes(input).saturating_add(50),
             ContentBlock::ToolResult { content, .. } => content.len() + 20,
             // Charge a flat token cost for images instead of the raw base64
             // payload length. See IMAGE_TOKEN_COST: counting base64 length here
@@ -1123,16 +1257,18 @@ pub fn build_emergency_summary_text(
     token_budget: usize,
     dropped_messages: &[Message],
 ) -> String {
-    let mut summary_parts: Vec<String> = Vec::new();
-
-    if let Some(existing) = existing_summary
-        && !existing.is_empty()
-    {
-        summary_parts.push(existing.to_string());
+    // Emergency summaries feed the next emergency summary. Reserve space
+    // for new evidence instead of growing by another generation each time.
+    let limit = token_budget.clamp(1024, 16 * 1024);
+    let mut summary_parts = Vec::new();
+    let mut history = TranscriptWindow::new(limit / 2);
+    if let Some(existing) = existing_summary {
+        history.push_str(existing);
     }
+    let previous = history.finish("\n[Older detail omitted]\n");
 
     summary_parts.push(format!(
-        "**[Emergency compaction]** {} messages were dropped (~{}k -> {}k tokens). Recent work above.\nDropped artifacts:",
+        "**[Emergency compaction]** {} messages were dropped (~{}k -> {}k tokens). Historical excerpts follow. They do not establish completion.",
         dropped_count,
         pre_tokens / 1000,
         token_budget / 1000,
@@ -1157,21 +1293,24 @@ pub fn build_emergency_summary_text(
         collect_lessons_learned(msg, &mut lessons_learned);
     }
 
+    let separator = if previous.is_empty() { "" } else { "\n" };
+    let available = limit - previous.len() - separator.len();
+    let mut directions = TranscriptWindow::new(available / 2);
     if !user_goals.is_empty() {
-        user_goals.truncate(5);
+        directions.push_str("Earlier user messages: ");
+        directions.push_str(&user_goals.join("; "));
+        directions.push('\n');
+    }
+    let directions = directions.finish(" ... ");
+
+    if !key_decisions.is_empty() {
         summary_parts.push(format!(
-            "User goals in dropped context: {}",
-            user_goals.join("; ")
+            "Recent edit attempts: {}",
+            key_decisions.join("; ")
         ));
     }
 
-    if !key_decisions.is_empty() {
-        key_decisions.truncate(5);
-        summary_parts.push(format!("Key decisions made: {}", key_decisions.join("; ")));
-    }
-
     if !lessons_learned.is_empty() {
-        lessons_learned.truncate(3);
         summary_parts.push(format!("Lessons learned: {}", lessons_learned.join("; ")));
     }
 
@@ -1201,13 +1340,20 @@ pub fn build_emergency_summary_text(
     }
 
     if !file_mentions_order.is_empty() {
-        file_mentions_order.truncate(30);
         // Compact file list: group by directory to save tokens
         let compact = compact_file_list(&file_mentions_order);
         summary_parts.push(format!("Files: {}", compact));
     }
 
-    summary_parts.join("\n")
+    let mut current = TranscriptWindow::new(available - directions.len());
+    for part in &summary_parts {
+        if !current.text.is_empty() {
+            current.push('\n');
+        }
+        current.push_str(part);
+    }
+    let current = current.finish("\n[Some details omitted]\n");
+    format!("{previous}{separator}{directions}{current}")
 }
 
 fn collect_emergency_summary_hints(
@@ -1219,7 +1365,9 @@ fn collect_emergency_summary_hints(
     for block in &msg.content {
         match block {
             ContentBlock::ToolUse { name, input, .. } => {
-                tool_names.insert(name.clone());
+                if tool_names.len() < 32 && name.len() <= 96 && !tool_names.contains(name) {
+                    tool_names.insert(name.clone());
+                }
                 // Extract file paths from tool inputs for better context
                 let keys: &[&str] = if name == "edit" {
                     &[
@@ -1234,7 +1382,11 @@ fn collect_emergency_summary_hints(
                     &["file_path", "path"]
                 };
                 for path in keys.iter().filter_map(|key| input.get(*key)?.as_str()) {
-                    if file_mentions_set.insert(path.to_string()) {
+                    if file_mentions_order.len() < 30
+                        && path.len() <= 512
+                        && !file_mentions_set.contains(path)
+                        && file_mentions_set.insert(path.to_owned())
+                    {
                         file_mentions_order.push(path.to_string());
                     }
                 }
@@ -1250,95 +1402,86 @@ fn collect_emergency_summary_hints(
     }
 }
 
-/// Extract user goals from user messages in dropped context.
+/// Keep one opening request and a rolling sample of subsequent directions.
+/// A short correction ("No tests") can matter more than a long first sentence.
 fn collect_user_goals(msg: &Message, goals: &mut Vec<String>) {
     if msg.role != Role::User {
         return;
     }
     for block in &msg.content {
-        if let ContentBlock::Text { text, .. } = block {
-            let trimmed = text.trim();
-            // Extract the first sentence or first 200 chars as a goal summary
-            if trimmed.len() > 10 {
-                let goal = trimmed.split(['.', '\n']).next().unwrap_or(trimmed).trim();
-                if goal.len() > 10 && goal.len() < 200 {
-                    goals.push(goal.to_string());
-                }
-            }
+        let Some(text) = user_excerpt_text(block) else {
+            continue;
+        };
+        let mut window = TranscriptWindow::new(320);
+        window.push_str(text);
+        let excerpt = window.finish(" ... ");
+        let goal = excerpt
+            .split_whitespace()
+            .filter(|word| !word.contains("://"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if goal.is_empty() || goals.last() == Some(&goal) {
+            continue;
         }
+        if goals.len() == 5 {
+            goals.remove(1);
+        }
+        goals.push(goal);
     }
 }
 
-/// Extract key decisions from assistant messages (edit/write tool calls).
+fn remember_recent(items: &mut Vec<String>, value: &str, limit: usize) {
+    if let Some(index) = items.iter().position(|item| item == value) {
+        let existing = items.remove(index);
+        items.push(existing);
+    } else {
+        if items.len() == limit {
+            items.remove(0);
+        }
+        items.push(value.to_owned());
+    }
+}
+
+/// Tool requests are evidence of attempts, not proof of a completed change.
 fn collect_key_decisions(msg: &Message, decisions: &mut Vec<String>) {
     if msg.role != Role::Assistant {
         return;
     }
     for block in &msg.content {
-        match block {
-            ContentBlock::ToolUse { name, input, .. } => {
-                let tool_name = name.as_str();
-                if (tool_name == "write" || tool_name == "edit" || tool_name == "multiedit")
-                    && let Some(path) = input.get("file_path").and_then(|v| v.as_str())
-                {
-                    decisions.push(format!("{} {}", tool_name, path));
-                }
-            }
-            ContentBlock::Text { text, .. } => {
-                // Look for decision markers in assistant text
-                let lower = text.to_lowercase();
-                if lower.contains("i'll ")
-                    || lower.contains("let me ")
-                    || lower.contains("going to ")
-                {
-                    let snippet = text
-                        .split('\n')
-                        .find(|line| {
-                            let l = line.to_lowercase();
-                            l.contains("i'll ") || l.contains("let me ") || l.contains("going to ")
-                        })
-                        .unwrap_or(text)
-                        .trim();
-                    if snippet.len() > 10 && snippet.len() < 150 {
-                        decisions.push(snippet.to_string());
-                    }
-                }
-            }
-            _ => {}
+        if let ContentBlock::ToolUse { name, input, .. } = block
+            && matches!(name.as_str(), "write" | "edit" | "multiedit")
+            && let Some(path) = ["file_path", "path", "filePath"]
+                .iter()
+                .find_map(|key| input.get(*key)?.as_str())
+            && path.len() <= 512
+        {
+            remember_recent(decisions, &format!("{name} {path}"), 5);
         }
     }
 }
 
-/// Collect lessons learned from messages (workarounds, insights, gotchas)
 fn collect_lessons_learned(msg: &Message, lessons: &mut Vec<String>) {
     for block in &msg.content {
-        if let ContentBlock::Text { text, .. } = block {
-            let lower = text.to_lowercase();
-
-            // Look for workarounds and insights
-            if lower.contains("workaround")
-                || lower.contains("lesson learned")
-                || lower.contains("gotcha")
-                || lower.contains("note: ")
-                || lower.contains("important: ")
-                || lower.contains("warning: ")
+        let ContentBlock::Text { text, .. } = block else {
+            continue;
+        };
+        for line in text.lines().map(str::trim) {
+            if !(11..200).contains(&line.len()) {
+                continue;
+            }
+            let lower = line.to_ascii_lowercase();
+            if [
+                "workaround",
+                "lesson learned",
+                "gotcha",
+                "note:",
+                "important:",
+                "warning:",
+            ]
+            .iter()
+            .any(|marker| lower.contains(*marker))
             {
-                // Extract the relevant sentence
-                for line in text.lines() {
-                    let l = line.to_lowercase();
-                    if l.contains("workaround")
-                        || l.contains("lesson")
-                        || l.contains("gotcha")
-                        || l.contains("note:")
-                        || l.contains("important:")
-                        || l.contains("warning:")
-                    {
-                        let trimmed = line.trim().to_string();
-                        if trimmed.len() > 10 && trimmed.len() < 200 {
-                            lessons.push(trimmed);
-                        }
-                    }
-                }
+                remember_recent(lessons, line, 3);
             }
         }
     }
@@ -1397,7 +1540,13 @@ pub fn extract_file_mentions(text: &str, file_mentions: &mut Vec<String>) {
 
 /// Like `extract_file_mentions` but uses a HashSet for O(1) deduplication.
 fn extract_file_mentions_dedup(text: &str, seen: &mut HashSet<String>, order: &mut Vec<String>) {
+    if order.len() >= 30 {
+        return;
+    }
     for word in text.split_whitespace() {
+        if order.len() >= 30 {
+            break;
+        }
         if looks_like_file_reference(word) {
             let cleaned = clean_file_reference(word);
             if !cleaned.is_empty() && seen.insert(cleaned.to_string()) {

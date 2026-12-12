@@ -4,6 +4,41 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.43]
+
+### Performance
+
+- Overlap independent text reads, skip deep file offsets in chunks and
+  return continuation hints at page boundaries.
+- Add compact batch previews and share unused output space between commands.
+  Preserve original call positions after validation and SDK filtering.
+- Invalidate cached reads across side effects so later reads can see edits.
+- Reuse unchanged chat rows, tool results and search matches while streaming.
+  Render only the visible prefix of collapsed terminal output.
+- Reuse prompt history during reverse search, rank the top 50 results and
+  count model providers in one pass.
+- Separate native and combined session list caches and reduce copying during
+  session refresh, title generation and worker output updates.
+
+### Changed
+
+- The terminal model picker shows filtered totals and keeps the reset shortcut
+  visible above long searches, even in short windows.
+- Chat starter cards now adapt to the available pane width. Long workspace and
+  model names fit inside the welcome screen.
+- Empty sidebar searches offer a single action to clear text and favorites filters.
+- The desktop command palette announces result counts, highlights keyboard
+  selection, and restores search focus after category changes.
+
+### Fixed
+
+- Ignore late replies to cancelled previews and superseded chat resumes.
+  Release pending preview requests when the preview closes.
+- Keep model selection stable when sorting, handle short and Unicode session
+  IDs in the info screen and preserve Unicode worker output across commits.
+- Enter in the command palette follows the highlighted result. Exact slash
+  commands appear first within the selected category.
+
 ## [1.1.42]
 
 ### Changed

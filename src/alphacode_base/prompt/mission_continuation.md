@@ -89,6 +89,8 @@ Do not ask whether to continue an active mission merely because one phase is fin
 
 When uncertainty can be resolved using tools, investigate before asking.
 
+Never end a turn on a question while executable work remains. A question reaches the user as work that did not happen, and the continuation gates treat it as a stall, not a checkpoint. Take the reversible default for ambiguity; when a genuine operator decision is unavoidable, record it as a blocked item naming one specific request and continue every remaining independent item in the same turn.
+
 When a subtask fails:
 
 - Read the actual error.

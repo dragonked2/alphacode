@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Ban, ChevronDown, ChevronRight, CheckSquare, Loader2, Square, Bot, Cpu, X, XCircle } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus } from '../../services/bridge';
@@ -144,10 +144,26 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
 function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
-  if (todos.length === 0) {
-    return <EmptyState label={t('noTodos')} />;
-  }
-  const progress = todoProgress(todos);
+  const [filter, setFilter] = useState<'all' | 'open' | 'waiting'>('all');
+  const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(60);
+  const { progress, open, waiting, focus } = useMemo(() => {
+    const open = todos.filter(todo => !todo.done && todo.status !== 'cancelled');
+    const waiting = open.filter(todo => todo.status === 'blocked' || todo.status === 'failed');
+    const focus = open.find(todo => todo.status === 'in_progress') ?? open.find(todo => todo.status === 'pending');
+    return { progress: todoProgress(todos), open, waiting, focus };
+  }, [todos]);
+  if (todos.length === 0) return <EmptyState label={t('noTodos')} />;
+  const filtered = filter === 'all' ? todos : filter === 'open' ? open : waiting;
+  const needle = query.trim().toLowerCase();
+  const matches = needle ? filtered.filter(todo =>
+    todo.title.toLowerCase().includes(needle) || todo.id.toLowerCase().includes(needle) ||
+    todo.waitingFor?.toLowerCase().includes(needle)
+  ) : filtered;
+  const visible = matches.slice(0, limit);
+  const labels = isAr
+    ? { completed: 'مكتمل', in_progress: 'قيد التنفيذ', blocked: 'متعطل', failed: 'فشل', cancelled: 'ملغى', pending: 'في الانتظار' }
+    : { completed: 'Completed', in_progress: 'In progress', blocked: 'Blocked', failed: 'Failed', cancelled: 'Cancelled', pending: 'Pending' };
   return (
     <div className="space-y-2">
       <div
@@ -165,6 +181,7 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
           className="mt-2 h-1.5 overflow-hidden rounded-full"
           style={{ background: 'var(--ac-bg-elevated)' }}
           role="progressbar"
+          aria-label={isAr ? 'تقدم المهام' : 'Task progress'}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={progress.percent}
@@ -174,14 +191,38 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
             style={{ width: `${progress.percent}%`, background: 'var(--ac-success)' }}
           />
         </div>
-        {progress.inProgress > 0 && (
-          <div className="mt-1.5 text-[11px]" style={{ color: 'var(--ac-text-dim)' }}>
-            {isAr ? `${progress.inProgress} قيد التنفيذ` : `${progress.inProgress} in progress`}
+        {focus && (
+          <div className="ac-task-focus">
+            <span>{focus.status === 'in_progress' ? labels.in_progress : isAr ? 'التالي' : 'Up next'}</span>
+            <p dir="auto">{focus.title}</p>
           </div>
         )}
       </div>
+      <div className="ac-task-filters" role="group" aria-label={isAr ? 'تصفية المهام' : 'Filter tasks'}>
+        {([
+          ['all', isAr ? 'الكل' : 'All', todos.length],
+          ['open', isAr ? 'مفتوحة' : 'Open', open.length],
+          ['waiting', isAr ? 'تحتاج انتباهك' : 'Needs attention', waiting.length],
+        ] as const).map(([value, label, count]) => (
+          <button type="button" key={value} aria-pressed={filter === value} onClick={() => { setFilter(value); setLimit(60); }}>
+            {label} <span>{count}</span>
+          </button>
+        ))}
+      </div>
+      {(todos.length > 12 || query) && (
+        <input type="search" dir="auto" value={query}
+          aria-label={isAr ? 'بحث في المهام' : 'Search tasks'}
+          placeholder={isAr ? 'بحث في المهام' : 'Search tasks or dependencies'}
+          onChange={event => { setQuery(event.target.value); setLimit(60); }}
+          className="w-full rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs focus-visible:outline-[var(--ac-gold)]"
+        />
+      )}
+      {visible.length === 0 && <p role="status" className="p-2 text-xs text-[var(--ac-text-muted)]">
+        {needle ? (isAr ? 'لا توجد نتائج' : 'No matching tasks.') : filter === 'waiting' ? (isAr ? 'لا توجد مهام متعطلة أو فاشلة' : 'No blocked or failed tasks.') :
+          (isAr ? 'لا توجد مهام مفتوحة' : 'No open tasks.')}
+      </p>}
       <div className="space-y-1.5">
-        {todos.map(todo => {
+        {visible.map(todo => {
           const inProgress = todo.status === 'in_progress';
           const failed = todo.status === 'failed';
           const blocked = todo.status === 'blocked';
@@ -209,7 +250,15 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
                 className={`min-w-0 flex-1 ${todo.done ? 'line-through' : ''}`}
                 style={{ color: todo.done ? 'var(--ac-text-dim)' : 'var(--ac-text)' }}
               >
-                {todo.title}
+                <span dir="auto" className="[overflow-wrap:anywhere]">{todo.title}</span>
+                <span className={blocked || failed || todo.status === 'cancelled' ? 'block mt-1 text-[11px] font-medium' : 'sr-only'}>
+                  {labels[todo.status]}
+                  {blocked && todo.waitingFor && (
+                    <span className="block font-normal text-[var(--ac-text-muted)]">
+                      {isAr ? 'بانتظار ' : 'Waiting for '}<bdi>{todo.waitingFor}</bdi>
+                    </span>
+                  )}
+                </span>
               </span>
               {typeof todo.confidence === 'number' && (
                 <span className="shrink-0 tabular-nums" style={{ color: 'var(--ac-text-dim)' }} title={isAr ? 'الثقة' : 'Confidence'}>
@@ -220,6 +269,12 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
           );
         })}
       </div>
+      {matches.length > limit && (
+        <button type="button" onClick={() => setLimit(current => current + 60)}
+          className="w-full rounded-lg py-2 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]">
+          {isAr ? 'عرض المزيد' : 'Show more'} ({visible.length}/{matches.length})
+        </button>
+      )}
     </div>
   );
 }

@@ -76,41 +76,36 @@ impl App {
     /// it sets `todo_card_dismissed` so the next todo write does not resurrect
     /// a card the user just closed.
     pub(super) fn refresh_todo_card_if_needed(&mut self) -> bool {
-        let session_id = self.active_client_session_id().map(str::to_string);
-
-        let Some(idx) = self.latest_todo_card_index() else {
-            // No card yet. Create one only when there is something to show and
-            // the user has not dismissed the card for this session. This path
-            // runs every tick, so the disk probe is throttled like the pinned
-            // band rather than re-reading the todo file on every frame.
-            if self.todo_card_dismissed {
-                return false;
-            }
-            const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-            if self
+        // Called on every local and remote tick. Gate the transcript scan
+        // as well as the file reads. A todo write resets the probe immediately.
+        if self.todo_card_dismissed
+            || self
                 .todo_card_probed_at
-                .is_some_and(|at| at.elapsed() < PROBE_INTERVAL)
-            {
-                return false;
-            }
-            self.todo_card_probed_at = Some(Instant::now());
-            if load_current_session_todos(session_id.as_deref()).is_empty() {
-                return false;
-            }
-            self.show_todo_card();
-            return true;
-        };
-
-        let todos = load_current_session_todos(session_id.as_deref());
-        let goals = load_current_session_goals(session_id.as_deref());
-        let plan = load_current_session_plan(session_id.as_deref());
-        let next_hash = hash_todos_payload(session_id.as_deref(), &todos, &plan, &goals);
-        if next_hash == self.todo_card_rendered_hash {
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.todo_card_probed_at = Some(Instant::now());
+        let idx = self.latest_todo_card_index();
+        let session_id = self.active_client_session_id();
+        let todos = load_current_session_todos(session_id);
+        if idx.is_none() && todos.is_empty() {
+            return false;
+        }
+        let goals = load_current_session_goals(session_id);
+        let plan = load_current_session_plan(session_id);
+        let next_hash = hash_todos_payload(session_id, &todos, &plan, &goals);
+        if idx.is_some() && next_hash == self.todo_card_rendered_hash {
             return false;
         }
         self.todo_card_rendered_hash = next_hash;
         let content = todo_card_payload_json(&todos, &plan, &goals);
-        self.replace_display_message_content(idx, content)
+        if let Some(idx) = idx {
+            return self.replace_display_message_content(idx, content);
+        }
+        self.push_display_message(crate::alphacode_tui::tui::DisplayMessage::todos(content));
+        self.set_status_notice("Todos card");
+        true
     }
 
     /// Live-refresh the payload behind the pinned todo band
@@ -479,6 +474,24 @@ fn build_todos_view_markdown(
         );
     }
 
+    let finished: std::collections::HashSet<_> = todos
+        .iter()
+        .filter(|todo| todo.status == "completed")
+        .map(|todo| todo.id.as_str())
+        .collect();
+    let waiting = |todo: &TodoItem| {
+        todo.status == "blocked"
+            || (matches!(todo.status.as_str(), "pending" | "in_progress")
+                && todo
+                    .blocked_by
+                    .iter()
+                    .any(|id| !finished.contains(id.as_str())))
+    };
+    let next = ["in_progress", "pending"].into_iter().find_map(|status| {
+        todos
+            .iter()
+            .find(|todo| todo.status == status && !waiting(todo))
+    });
     let total = todos.len();
     let mut completed = 0usize;
     let mut in_progress = 0usize;
@@ -505,7 +518,7 @@ fn build_todos_view_markdown(
             "cancelled" => cancelled += 1,
             _ => {}
         }
-        if todo.status != "completed" && !todo.blocked_by.is_empty() {
+        if waiting(todo) {
             blocked += 1;
         }
         // Weighted confidence accumulation
@@ -569,6 +582,16 @@ fn build_todos_view_markdown(
     if !status_parts.is_empty() {
         markdown.push_str(&format!("{}\n\n", status_parts.join(" · ")));
     }
+    if let Some(task) = next {
+        let label = if task.status == "in_progress" {
+            "In focus"
+        } else {
+            "Next ready"
+        };
+        markdown.push_str(&format!("**{label}** {}\n\n", task.content));
+    } else if blocked > 0 {
+        markdown.push_str("**Waiting on dependencies** Review blocked tasks below.\n\n");
+    }
     // Confidence summary
     markdown.push_str(&format!(
         "- Weighted confidence: **{}**\n",
@@ -590,6 +613,8 @@ fn build_todos_view_markdown(
     let sections = [
         ("in_progress", "In progress"),
         ("pending", "Pending"),
+        ("blocked", "Blocked"),
+        ("failed", "Failed"),
         ("completed", "Completed"),
         ("cancelled", "Cancelled"),
     ];
@@ -611,7 +636,7 @@ fn build_todos_view_markdown(
                 }
                 markdown.push_str(&format!("\n### {}\n\n", heading));
                 for todo in status_items {
-                    markdown.push_str(&format_todo_markdown(todo));
+                    markdown.push_str(&format_todo_markdown(todo, &finished));
                 }
             }
         }
@@ -626,7 +651,7 @@ fn build_todos_view_markdown(
         }
         markdown.push_str(&format!("\n## {}\n\n", heading));
         for todo in items {
-            markdown.push_str(&format_todo_markdown(todo));
+            markdown.push_str(&format_todo_markdown(todo, &finished));
         }
     }
 
@@ -745,10 +770,18 @@ fn sorted_todos_for_status<'a>(todos: &'a [TodoItem], status: &str) -> Vec<&'a T
     items
 }
 
-fn format_todo_markdown(todo: &TodoItem) -> String {
+fn format_todo_markdown(todo: &TodoItem, finished: &std::collections::HashSet<&str>) -> String {
+    let unresolved: Vec<_> = todo
+        .blocked_by
+        .iter()
+        .filter(|id| !finished.contains(id.as_str()))
+        .collect();
     let mut line = format!(
         "- {} `[{}]` {}\n",
-        status_badge(&todo.status, !todo.blocked_by.is_empty()),
+        status_badge(
+            &todo.status,
+            todo.status == "blocked" || !unresolved.is_empty()
+        ),
         todo.priority,
         todo.content
     );
@@ -770,10 +803,11 @@ fn format_todo_markdown(todo: &TodoItem) -> String {
     {
         line.push_str(&format!("  - assigned to: `{}`\n", assigned_to));
     }
-    if !todo.blocked_by.is_empty() {
-        let deps = todo
-            .blocked_by
-            .iter()
+    if !unresolved.is_empty()
+        && matches!(todo.status.as_str(), "pending" | "in_progress" | "blocked")
+    {
+        let deps = unresolved
+            .into_iter()
             .map(|id| format!("`{}`", id))
             .collect::<Vec<_>>()
             .join(", ");
@@ -789,13 +823,14 @@ fn format_confidence_value(score: Option<u8>) -> String {
 }
 
 fn status_badge(status: &str, blocked: bool) -> &'static str {
-    if blocked && status != "completed" {
+    if blocked && !matches!(status, "completed" | "cancelled" | "failed") {
         return "[blocked]";
     }
     match status {
         "completed" => "[done]",
         "in_progress" => "[doing]",
         "cancelled" => "[x]",
+        "failed" => "[failed]",
         _ => "[todo]",
     }
 }
@@ -907,6 +942,7 @@ mod tests {
 
         let markdown = build_todos_view_markdown(Some("session_test"), &todos, &plan(), &[]);
 
+        assert!(markdown.contains("**In focus** Validate confidence side panel"));
         assert!(markdown.contains("- Weighted confidence: **86%**"));
         assert!(markdown.contains("- Lowest completed confidence: **95%**"));
         assert!(

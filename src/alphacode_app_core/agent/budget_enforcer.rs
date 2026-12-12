@@ -7,6 +7,7 @@ use crate::alphacode_task_types::goal_contract::{ContractPhase, GoalContract};
 /// Tracks per-phase call counts and wall-clock time for checkpoint reminders.
 /// Also tracks consecutive failures per tool for the auxiliary-tool stop-loss.
 pub struct BudgetEnforcer {
+    pub(super) checkpoint: super::work_checkpoint::WorkCheckpoint,
     /// Start time of the current phase.
     phase_start: Instant,
     /// Call count in the current phase.
@@ -76,6 +77,7 @@ pub(crate) struct DegradedInfo {
 impl BudgetEnforcer {
     pub fn new() -> Self {
         Self {
+            checkpoint: Default::default(),
             phase_start: Instant::now(),
             phase_calls: 0,
             checkpoint_reported: false,
@@ -250,6 +252,16 @@ impl BudgetEnforcer {
         }
     }
 
+    /// A side-effecting call may change any earlier read, even if it fails
+    /// part-way through. Keep usage counters and repetition accounting intact.
+    pub(super) fn invalidate_completed_reads(&mut self) {
+        self.completed_calls.clear();
+    }
+
+    pub(super) fn has_completed_reads(&self) -> bool {
+        !self.completed_calls.is_empty()
+    }
+
     /// The recorded result for a substantially identical call, if one
     /// completed earlier this turn: the content as it entered history and
     /// the call number it completed at.
@@ -391,6 +403,7 @@ impl BudgetEnforcer {
         self.phase_start = Instant::now();
         self.recent_failures.clear();
         self.completed_calls.clear();
+        self.checkpoint = Default::default();
         self.todo_baseline_seen = false;
         self.todo_baseline_was_open = false;
         self.done_latched = false;

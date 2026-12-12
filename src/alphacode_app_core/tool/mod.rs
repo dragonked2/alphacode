@@ -130,7 +130,9 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
 
 fn cap_tool_output(mut output: ToolOutput) -> ToolOutput {
-    if output.output.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_none() {
+    if output.output.len() <= MAX_TOOL_OUTPUT_CHARS
+        || output.output.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_none()
+    {
         return output;
     }
 
@@ -1770,11 +1772,29 @@ impl Registry {
     /// Unknown and unclassified tools remain serialized by default.
     pub async fn execution_class(&self, name: &str, input: Value) -> ToolExecutionClass {
         let input = crate::alphacode_message_types::ToolCall::normalize_input_to_object(input);
+        self.classify_object(name, &input).await
+    }
+
+    /// Common calls already contain JSON objects. Borrow large edit payloads
+    /// during scheduling and only allocate for provider-specific encodings.
+    pub(crate) async fn execution_class_ref(
+        &self,
+        name: &str,
+        input: &Value,
+    ) -> ToolExecutionClass {
+        if input.is_object() {
+            self.classify_object(name, input).await
+        } else {
+            self.execution_class(name, input.clone()).await
+        }
+    }
+
+    async fn classify_object(&self, name: &str, input: &Value) -> ToolExecutionClass {
         let tools = self.tools.read().await;
         let resolved = Self::resolve_tool_call(name, &tools);
         tools
             .get(&resolved.name)
-            .map(|tool| tool.execution_class(&input))
+            .map(|tool| tool.execution_class(input))
             .unwrap_or(ToolExecutionClass::Mutating)
     }
 

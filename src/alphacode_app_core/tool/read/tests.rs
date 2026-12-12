@@ -614,3 +614,158 @@ async fn multi_path_read_returns_labeled_sections_and_inline_errors() {
         "sections must preserve path order"
     );
 }
+
+#[tokio::test]
+async fn byte_pages_resume_at_the_first_omitted_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = (1..=80)
+        .map(|i| format!("row-{i}:{}", "\u{754c}".repeat(400)))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    std::fs::write(dir.path().join("pages.txt"), text).unwrap();
+    let ctx = make_ctx(dir.path().to_path_buf());
+    let mut offset = 0;
+    let mut pages = 0;
+    let tool = ReadTool::new();
+    loop {
+        let out = tool
+            .execute(
+                json!({"file_path": "pages.txt", "offset": offset}),
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(out.output.len() <= TEXT_PAGE_BYTES + 96);
+        let meta = out.metadata.unwrap();
+        let end = meta["end_line"].as_u64().unwrap();
+        assert!(end > offset && end <= 80);
+        let rows: Vec<_> = out
+            .output
+            .lines()
+            .filter(|line| line.contains('\t'))
+            .collect();
+        assert_eq!(rows.len() as u64, end - offset);
+        for (i, line) in rows.into_iter().enumerate() {
+            let expected = offset + i as u64 + 1;
+            assert!(line.starts_with(&format!("{expected:>5}\trow-{expected}:")));
+        }
+        if meta["has_more"] == false {
+            assert_eq!(end, 80);
+            break;
+        }
+        offset = meta["next_offset"].as_u64().unwrap();
+        assert_eq!(offset, end);
+    }
+    assert!(pages > 1);
+}
+
+#[tokio::test]
+async fn deep_read_skips_partial_buffers_and_preserves_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path().to_path_buf());
+    let text = format!(
+        "{}\r\n{}final",
+        "x".repeat(140_000),
+        "short\n".repeat(40_000)
+    );
+    std::fs::write(dir.path().join("log.txt"), text).unwrap();
+    let out = ReadTool::new()
+        .execute(
+            json!({"file_path": "log.txt", "offset": 40001, "limit": 1}),
+            ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.output, "40002\tfinal\n");
+    assert_eq!(out.metadata.unwrap()["has_more"], false);
+}
+
+#[tokio::test]
+async fn multi_read_preserves_all_twenty_sections_with_long_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for i in 0..MAX_MULTI_READ_PATHS {
+        let name = format!("{i}.txt");
+        std::fs::write(
+            dir.path().join(&name),
+            format!("{}\n{}", "a".repeat(3000), "b".repeat(3000)),
+        )
+        .unwrap();
+        paths.push(name);
+    }
+    let out = ReadTool::new()
+        .execute(json!({"paths": paths}), make_ctx(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    assert!(out.output.len() <= super::super::MAX_TOOL_OUTPUT_CHARS);
+    let meta = out.metadata.unwrap();
+    for i in 0..MAX_MULTI_READ_PATHS {
+        assert!(out.output.contains(&format!("===== {i}.txt =====")));
+        assert_eq!(meta["pages"][i]["next_offset"], 1);
+    }
+}
+
+#[tokio::test]
+async fn clipped_utf8_line_continues_at_exact_file_byte_after_crlf() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path().to_path_buf());
+    let prefix = "x".repeat(MAX_LINE_LEN - 1);
+    let body = format!("one\r\n{prefix}\u{1f4bb}tail");
+    std::fs::write(dir.path().join("log.txt"), &body).unwrap();
+    let tool = ReadTool::new();
+    let page = tool
+        .execute(json!({"file_path":"log.txt", "offset":1}), ctx.clone())
+        .await
+        .unwrap();
+    let offset = page.metadata.unwrap()["first_clipped_byte"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(offset as usize, 5 + prefix.len());
+    assert!(page.output.contains(&format!("byte_offset={offset}")));
+    let middle = tool
+        .execute(
+            json!({
+                "file_path":"log.txt", "byte_offset":offset, "byte_limit":5
+            }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(middle.output.starts_with("\u{1f4bb}t"));
+    let next = middle.metadata.unwrap()["next_byte_offset"]
+        .as_u64()
+        .unwrap();
+    let last = tool
+        .execute(json!({"file_path":"log.txt", "byte_offset":next}), ctx)
+        .await
+        .unwrap();
+    assert_eq!(last.output, "ail");
+    assert_eq!(last.metadata.unwrap()["has_more"], false);
+}
+
+#[tokio::test]
+async fn byte_page_avoids_partial_characters_and_rejects_mixed_coordinates() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path().to_path_buf());
+    std::fs::write(dir.path().join("log.txt"), "abc\u{754c}end").unwrap();
+    let tool = ReadTool::new();
+    let first = tool
+        .execute(
+            json!({
+                "file_path":"log.txt", "byte_offset":0, "byte_limit":4
+            }),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.metadata.unwrap()["next_byte_offset"], 3);
+    for args in [
+        json!({"file_path":"log.txt", "byte_offset":4}),
+        json!({"file_path":"log.txt", "byte_offset":0, "limit":2}),
+        json!({"file_path":"log.txt", "byte_limit":8}),
+        json!({"paths":["log.txt"], "byte_offset":0}),
+    ] {
+        assert!(tool.execute(args, ctx.clone()).await.is_err());
+    }
+}

@@ -738,3 +738,92 @@ fn build_compaction_prompt_with_adaptive_thresholds() {
 
     assert!(prompt.contains("Task Complexity"));
 }
+
+#[test]
+fn rolling_window_matches_full_unicode_slicing() {
+    let large = "a\u{1f4bb}\u{03b1}".repeat(2048);
+    let chunks = ["original request", &large, "\n", &large, "latest result"];
+    let full = chunks.concat();
+    for budget in 0..150 {
+        let mut window = TranscriptWindow::new(budget);
+        for chunk in chunks {
+            window.push_str(chunk);
+            assert!(window.text.len() <= 3 * budget);
+        }
+        let expected = if budget < 3 {
+            tail_str_boundary(&full, budget).to_owned()
+        } else {
+            let head = truncate_str_boundary(&full, (budget - 3) / 3);
+            let tail = tail_str_boundary(&full, budget - 3 - head.len());
+            format!("{head}...{tail}")
+        };
+        assert_eq!(window.finish("..."), expected);
+    }
+}
+
+#[test]
+fn large_json_preview_drops_partial_unicode() {
+    let value = serde_json::json!("\u{1f4bb}".repeat(100_000));
+    let preview = bounded_tool_input(&value);
+    assert!(!preview.contains('\u{fffd}'));
+    assert!(preview.ends_with("(truncated from 400002 bytes)"));
+}
+
+#[test]
+fn repeated_emergency_compaction_preserves_scope_and_latest_correction() {
+    let mut summary = String::new();
+    for round in 0..40 {
+        let mut dropped = Vec::new();
+        if round == 0 {
+            dropped.push(Message::user(
+                "Keep the export compatible with older clients",
+            ));
+        }
+        for n in 0..20 {
+            dropped.push(Message::user(&format!(
+                "Review module {n} {}",
+                "x".repeat(800)
+            )));
+        }
+        dropped.push(Message::user(&format!("No UI {round}")));
+        dropped.push(Message::user("[automated reminder] continue"));
+        summary =
+            build_emergency_summary_text(Some(&summary), dropped.len(), 20_000, 2048, &dropped);
+        assert!(summary.len() <= 2048);
+        assert!(summary.contains("Keep the export compatible"));
+        assert!(summary.contains(&format!("No UI {round}")));
+        assert!(!summary.contains("[automated reminder]"));
+    }
+}
+
+#[test]
+fn compaction_rescues_user_direction_buried_between_results() {
+    let body = "x".repeat(10_000);
+    let messages = [
+        Message::user("ORIGINAL_SCOPE"),
+        Message::tool_result("a", &body, false),
+        Message::user("Keep public names unchanged."),
+        Message::user("[System reminder: retry the last step]"),
+        Message::tool_result("b", &format!("{body}FINAL_STATUS"), false),
+    ];
+    let budget = SUMMARY_PROMPT.len() + 800;
+    let prompt = build_compaction_prompt(&messages, None, budget);
+    assert!(prompt.len() <= budget);
+    assert!(prompt.contains("ORIGINAL_SCOPE"));
+    assert_eq!(prompt.matches("Keep public names unchanged.").count(), 1);
+    assert!(prompt.contains("FINAL_STATUS"));
+    assert!(!prompt.contains("retry the last step"));
+}
+
+#[test]
+fn tool_byte_accounting_matches_compact_json_for_large_escaped_inputs() {
+    let input = serde_json::json!({
+        "path": "src/example.rs",
+        "body": "line\n\"quoted\"\t\\\u{754c}".repeat(80_000),
+        "metadata": [null, true, 42]
+    });
+    let mut counter = JsonPreview::<0>::default();
+    serde_json::to_writer(&mut counter, &input).unwrap();
+    assert_eq!(counter.bytes.capacity(), 0);
+    assert_eq!(tool_input_bytes(&input), input.to_string().len());
+}

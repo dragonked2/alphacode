@@ -33,8 +33,11 @@ import { useApp } from '../../context/AppContext';
 import { cn } from '../../utils/helpers';
 import { SlashCommandsMenu, type SlashCommand, type CommandSuggestionSelection } from '../workbench/SlashCommandsMenu';
 import { bridge, type ModelInfo, type PromptImage } from '../../services/bridge';
-import { loadDrafts, saveDrafts, sessionDraftStorage, setDraft } from '../../utils/draftStore';
-import { insertFileMention } from '../../utils/composerText';
+import {
+  acknowledgeDraft, loadDrafts, recordPrompt, removeSubmittedFiles,
+  saveDrafts, sessionDraftStorage, setDraft, type PromptHistoryItem,
+} from '../../utils/draftStore';
+import { insertFileMention, mentionStart } from '../../utils/composerText';
 import { buildModelChoices } from '../../utils/modelChoices';
 import {
   CAD_BYTE_LIMIT,
@@ -166,16 +169,27 @@ export function Composer({
   const [drafts, setDrafts] = useState<Record<string, string>>(() =>
     loadDrafts(sessionDraftStorage()),
   );
-  const text = drafts[draftKey] || '';
+  const [history, setHistory] = useState<PromptHistoryItem[]>([]);
+  const promptHistory = useMemo(
+    () => history.filter(entry => entry.key === draftKey).map(entry => entry.text),
+    [history, draftKey],
+  );
+  const [preview, setPreview] = useState<{ key: string; index: number; text: string } | null>(null);
+  const historyIndex = preview?.key === draftKey ? preview.index : null;
+  const text = preview?.key === draftKey ? preview.text : drafts[draftKey] || '';
   const setText = useCallback((value: string) => {
+    setPreview(null);
     setDrafts(previous => setDraft(previous, draftKey, value));
   }, [draftKey]);
   // Keep storage serialization out of the input event and React updater.
   // Flush on lifecycle boundaries so debouncing never loses a pending draft.
+  const [saveFailed, setSaveFailed] = useState(false);
   const latestDrafts = useRef(drafts);
   latestDrafts.current = drafts;
   useEffect(() => {
-    const timer = window.setTimeout(() => saveDrafts(sessionDraftStorage(), drafts), 250);
+    const timer = window.setTimeout(() => {
+      setSaveFailed(!saveDrafts(sessionDraftStorage(), drafts));
+    }, 250);
     return () => window.clearTimeout(timer);
   }, [drafts]);
   useEffect(() => {
@@ -218,11 +232,6 @@ export function Composer({
   const fileListRef = useRef<HTMLDivElement>(null);
   const [cursorPosition, setCursorPosition] = useState(0);
 
-  // Prompt History state
-  const [promptHistory, setPromptHistory] = useState<string[]>([]);
-  const [historyIndex, setHistoryIndex] = useState<number | null>(null);
-
-  const draftBeforeHistory = useRef('');
   const modelToggleRef = useRef<HTMLButtonElement>(null);
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -255,8 +264,14 @@ export function Composer({
       return next;
     });
   }, [draftKey]);
+  const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const queuePending = pendingKeys.has(draftKey);
+  const [replacement, setReplacement] = useState<{
+    key: string; text: string; files: DraftAttachment[];
+  } | null>(null);
   useEffect(() => {
-    setHistoryIndex(null);
+    setReplacement(null);
+    setPreview(null);
     setComposerError('');
   }, [draftKey]);
 
@@ -294,9 +309,25 @@ export function Composer({
   );
   const hasUnsupportedImages = !canAttachImages && attachments.some(file => 'image' in file);
   const waitingForModel = hasWorkspace && connection === 'connected' && !model.trim();
-  const canSend = hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
+  const canSend = !queuePending && hasWorkspace && connection === 'connected' && !isLoadingChat && !modelPending
     && hasDraft && !isTooLarge && !readingFiles && !hasUnsupportedImages;
   const attachmentLabel = isAr ? 'إرفاق ملفات' : 'Attach files';
+
+  const composerState = useRef({ attachments, readingFiles, queuePending });
+  composerState.current = { attachments, readingFiles, queuePending };
+  const loadReplacement = useCallback((value: string, files: DraftAttachment[] | null, focus: boolean) => {
+    setReplacement(null);
+    setText(value);
+    if (files) setAttachments(() => files);
+    if (focus) {
+      window.requestAnimationFrame(() => {
+        if (activeDraftKey.current !== draftKey) return;
+        const ta = textareaRef.current;
+        ta?.focus();
+        ta?.setSelectionRange(value.length, value.length);
+      });
+    }
+  }, [draftKey, setText, setAttachments]);
 
   // Sync real models & capabilities from AlphaCode engine
   useEffect(() => {
@@ -312,7 +343,8 @@ export function Composer({
     const onPrefillPrompt = (event: Event) => {
       const detail = (event as CustomEvent<{ prompt?: string; focus?: boolean; append?: boolean; images?: string[] }>).detail;
       if (!detail || typeof detail.prompt !== 'string') return;
-      const draft = textareaRef.current?.value || '';
+      if (activeDraftKey.current !== draftKey) return;
+      const draft = latestDrafts.current[draftKey] || '';
       const next = detail.append && draft.trim() ? `${draft}
 
 ${detail.prompt}` : detail.prompt;
@@ -323,11 +355,9 @@ ${detail.prompt}` : detail.prompt;
         return;
       }
       setComposerError('');
-      setHistoryIndex(null);
-      setText(next);
+      const restored: DraftAttachment[] = [];
       if (Array.isArray(detail.images)) {
         let totalBytes = 0;
-        const restored: DraftAttachment[] = [];
         for (const url of detail.images.slice(0, ATTACHMENT_LIMIT)) {
           const match = /^data:(image\/(?:png|jpeg|webp));base64,/.exec(url);
           if (!match) continue;
@@ -343,17 +373,14 @@ ${detail.prompt}` : detail.prompt;
             restored: true,
           });
         }
-        setAttachments(() => restored);
       }
-      if (detail.focus !== false) {
-        window.setTimeout(() => {
-          const ta = textareaRef.current;
-          if (ta) {
-            ta.focus();
-            const len = ta.value.length;
-            ta.setSelectionRange(len, len);
-          }
-        }, 20);
+      const state = composerState.current;
+      if (detail.append) {
+        loadReplacement(next, null, detail.focus !== false);
+      } else if (draft || state.attachments.length || state.readingFiles || state.queuePending) {
+        setReplacement({ key: draftKey, text: next, files: restored });
+      } else {
+        loadReplacement(next, restored, detail.focus !== false);
       }
     };
     window.addEventListener('alphacode:open-model-picker', onOpenModelPicker);
@@ -365,7 +392,7 @@ ${detail.prompt}` : detail.prompt;
       window.removeEventListener('alphacode:open-model-picker', onOpenModelPicker);
       window.removeEventListener('alphacode:prefill-prompt', onPrefillPrompt);
     };
-  }, [isAr, setText, setAttachments]);
+  }, [isAr, draftKey, loadReplacement]);
 
   useEffect(() => {
     if (!modelOpen) return;
@@ -387,10 +414,9 @@ ${detail.prompt}` : detail.prompt;
   useEffect(() => {
     const ta = textareaRef.current;
     const cursorPos = ta ? ta.selectionStart : text.length;
-    const beforeCursor = text.slice(0, cursorPos);
 
     // 1. Detect slash command at the very start of input e.g. "/goal"
-    if (text.startsWith('/') && !text.includes(' ')) {
+    if (text.startsWith('/') && !/\s/.test(text)) {
       setSlashMenuOpen(true);
       setFileMenuOpen(false);
       return;
@@ -399,27 +425,27 @@ ${detail.prompt}` : detail.prompt;
     }
 
     // 2. Detect '@' file mention token before cursor e.g. "@src/mod"
-    const atMatch = beforeCursor.match(/@([^\s]*)$/);
-    if (atMatch) {
-      const q = atMatch[1];
+    const start = mentionStart(text, cursorPos);
+    if (start >= 0) {
+      const q = text.slice(start + 1, cursorPos);
       let current = true;
-      setMatchingFiles([]);
+      setMatchingFiles(previous => previous.length ? [] : previous);
       setFileLoadState('loading');
       setFileMenuOpen(true);
       setSelectedFileIdx(0);
 
       // Query bridge files
       const timer = window.setTimeout(() => {
-        void bridge.fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir())
+        void bridge.fetchFiles(q, activeWorkspacePath || bridge.getActiveWorkingDir(), 15)
         .then((files: string[]) => {
           if (current && Array.isArray(files)) {
-            setMatchingFiles(files.slice(0, 15));
+            setMatchingFiles(files);
             setFileLoadState('ready');
           }
         })
         .catch(() => {
           if (current) {
-            setMatchingFiles([]);
+            setMatchingFiles(previous => previous.length ? [] : previous);
             setFileLoadState('error');
           }
         });
@@ -427,9 +453,9 @@ ${detail.prompt}` : detail.prompt;
       return () => { current = false; window.clearTimeout(timer); };
     } else {
       setFileMenuOpen(false);
-      setMatchingFiles([]);
+      setMatchingFiles(previous => previous.length ? [] : previous);
     }
-  }, [text, activeWorkspacePath, cursorPosition]);
+  }, [text, activeWorkspacePath, cursorPosition, draftKey]);
 
   useEffect(() => {
     fileListRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -623,12 +649,12 @@ ${detail.prompt}` : detail.prompt;
     const trimmed = text.trim();
     if (!canSend || isStreaming) return;
 
-    // Record into prompt history
-    setPromptHistory(prev => {
-      const filtered = prev.filter(p => p !== trimmed);
-      return trimmed ? [...filtered, trimmed] : prev;
-    });
-    setHistoryIndex(null);
+    const acceptPrompt = () => {
+      setReplacement(null);
+      setHistory(previous => recordPrompt(previous, draftKey, trimmed));
+      if (historyIndex !== null) setPreview(null);
+      else setText('');
+    };
 
     const modelCmdMatch = trimmed.match(/^\/model(?:\s+(.+))?$/i);
     if (modelCmdMatch) {
@@ -636,7 +662,7 @@ ${detail.prompt}` : detail.prompt;
         setComposerError(isAr ? 'أزل المرفقات قبل استخدام أمر /model.' : 'Remove attachments before using /model.');
         return;
       }
-      setText('');
+      acceptPrompt();
       setSlashMenuOpen(false);
       setFileMenuOpen(false);
 
@@ -660,34 +686,40 @@ ${detail.prompt}` : detail.prompt;
     const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
     if (!onSend(buildPrompt(), '', '', images.length ? images : undefined)) return;
     setAttachments(() => []);
-    setText('');
+    acceptPrompt();
     setSlashMenuOpen(false);
     setFileMenuOpen(false);
-  }, [canSend, isStreaming, text, attachments, isAr, modelList, updateModelSettings, onSend, buildPrompt, setText, setAttachments]);
+  }, [canSend, isStreaming, text, draftKey, historyIndex, attachments, isAr, modelList, updateModelSettings, onSend, buildPrompt, setText, setAttachments]);
 
   // Steering: while a turn runs, Send becomes Queue — the message goes to
   // the server's soft-interrupt queue and the model receives it at the
   // turn's next safe point, exactly like a mid-turn send in the CLI.
-  const [queuePending, setQueuePending] = useState(false);
   const handleQueueSteer = useCallback(() => {
     if (!canSend || !isStreaming || queuePending) return;
     const content = buildPrompt();
     if (!content) return;
     const images = attachments.flatMap(file => 'image' in file ? [file.image] : []);
-    setQueuePending(true);
-    bridge
-      .queueSteer(content, images.length ? images : undefined)
+    setPendingKeys(previous => new Set(previous).add(draftKey));
+    bridge.queueSteer(content, images.length ? images : undefined)
       .then(() => {
-        setAttachments(() => []);
-        setText('');
-        setSlashMenuOpen(false);
-        setFileMenuOpen(false);
+        setAttachments(current => removeSubmittedFiles(current, attachments));
+        if (preview?.key === draftKey) {
+          setPreview(current => current === preview ? null : current);
+        } else {
+          setDrafts(current => acknowledgeDraft(current, draftKey, text));
+        }
       })
-      .catch(error =>
-        setComposerError(error instanceof Error ? error.message : String(error)),
-      )
-      .finally(() => setQueuePending(false));
-  }, [canSend, isStreaming, queuePending, buildPrompt, attachments, setAttachments, setText]);
+      .catch(error => {
+        if (activeDraftKey.current === draftKey) {
+          setComposerError(error instanceof Error ? error.message : String(error));
+        }
+      })
+      .finally(() => setPendingKeys(previous => {
+        const next = new Set(previous);
+        next.delete(draftKey);
+        return next;
+      }));
+  }, [canSend, isStreaming, queuePending, buildPrompt, attachments, setAttachments, draftKey, text, preview]);
 
   const [queuedSteers, setQueuedSteers] = useState<string[]>(() => bridge.getQueuedSteers());
   useEffect(() => bridge.onQueuedSteers(setQueuedSteers), []);
@@ -738,10 +770,6 @@ ${detail.prompt}` : detail.prompt;
           const target = matchingFiles[selectedFileIdx];
           if (target) handleSelectFile(target);
           return;
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          setFileMenuOpen(false);
-          return;
         }
       }
 
@@ -758,23 +786,23 @@ ${detail.prompt}` : detail.prompt;
       const ta = textareaRef.current;
       const isCursorAtStart = ta ? ta.selectionStart === 0 && ta.selectionEnd === 0 : !text;
 
-      if (e.key === 'ArrowUp' && isCursorAtStart && promptHistory.length > 0) {
+      const plain = !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+      if (historyIndex !== null && e.key === 'Escape') {
         e.preventDefault();
-        if (historyIndex === null) draftBeforeHistory.current = text;
-        const nextIdx = historyIndex === null ? promptHistory.length - 1 : Math.max(0, historyIndex - 1);
-        setHistoryIndex(nextIdx);
-        setText(promptHistory[nextIdx]);
+        setPreview(null);
         return;
-      } else if (e.key === 'ArrowDown' && historyIndex !== null) {
+      }
+      if (plain && e.key === 'ArrowUp' && !attachments.length && !readingFiles && isCursorAtStart && promptHistory.length > 0) {
         e.preventDefault();
-        const nextIdx = historyIndex + 1;
-        if (nextIdx >= promptHistory.length) {
-          setHistoryIndex(null);
-          setText(draftBeforeHistory.current);
-        } else {
-          setHistoryIndex(nextIdx);
-          setText(promptHistory[nextIdx]);
-        }
+        const index = historyIndex === null ? promptHistory.length - 1 : Math.max(0, historyIndex - 1);
+        setPreview({ key: draftKey, index, text: promptHistory[index] });
+        return;
+      }
+      if (plain && e.key === 'ArrowDown' && historyIndex !== null &&
+          ta && ta.selectionStart === ta.selectionEnd && ta.selectionEnd === text.length) {
+        e.preventDefault();
+        const index = historyIndex + 1;
+        setPreview(index < promptHistory.length ? { key: draftKey, index, text: promptHistory[index] } : null);
         return;
       }
 
@@ -794,6 +822,9 @@ ${detail.prompt}` : detail.prompt;
       slashMenuOpen,
       text,
       promptHistory,
+      attachments.length,
+      readingFiles,
+      draftKey,
       historyIndex,
       handleSend,
       handleQueueSteer,
@@ -855,6 +886,39 @@ ${detail.prompt}` : detail.prompt;
           </div>
         </div>,
         document.body,
+      )}
+      {saveFailed && drafts[draftKey] && (
+        <p className="mb-2 text-xs text-[var(--ac-warning)]" role="status">
+          {isAr ? 'تعذر حفظ المسودة. انسخ النص قبل إعادة التحميل.' : 'Draft save failed. Copy your text before reloading.'}
+        </p>
+      )}
+      {replacement?.key === draftKey && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs">
+          <div role="status" className="min-w-0 flex-1 basis-48">
+            <strong>{isAr ? 'المسودة محفوظة' : 'Your draft is still here'}</strong>
+            <div dir="auto" className="truncate text-[var(--ac-text-muted)]">
+              {replacement.text.slice(0, 180) || (isAr ? 'صور' : 'Images')}
+            </div>
+          </div>
+          <button type="button" className="rounded px-2 py-1 hover:bg-[var(--ac-control-hover)]"
+            onClick={() => setReplacement(null)}>
+            {isAr ? 'إبقاء المسودة' : 'Keep draft'}
+          </button>
+          <button type="button" disabled={readingFiles || queuePending}
+            className="rounded px-2 py-1 font-semibold text-[var(--ac-gold)] disabled:opacity-50"
+            onClick={() => loadReplacement(replacement.text, replacement.files, true)}>
+            {isAr ? 'استبدال المسودة' : 'Replace draft'}
+          </button>
+        </div>
+      )}
+      {historyIndex !== null && (
+        <div className="mb-2 flex items-center justify-between gap-2 text-xs text-[var(--ac-text-muted)]">
+          <span role="status">{isAr ? 'سجل الرسائل' : 'Prompt history'} {historyIndex + 1}/{promptHistory.length}</span>
+          <button type="button" className="rounded px-2 py-1 text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]"
+            onClick={() => { setPreview(null); textareaRef.current?.focus(); }}>
+            {isAr ? 'استعادة المسودة' : 'Restore draft'} <kbd>Esc</kbd>
+          </button>
+        </div>
       )}
       {composerError && (
         <div className="ac-inline-error mb-2">
@@ -1324,7 +1388,6 @@ ${detail.prompt}` : detail.prompt;
               setSlashMenuOpen(false);
             }}
             onChange={e => {
-              setHistoryIndex(null);
               setText(e.target.value);
             }}
             onPaste={event => {

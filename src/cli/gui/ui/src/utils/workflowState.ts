@@ -43,7 +43,8 @@ export type TodoDisplayStatus =
   | 'in_progress'
   | 'completed'
   | 'failed'
-  | 'blocked';
+  | 'blocked'
+  | 'cancelled';
 
 export interface TodoProgressInput {
   status?: string;
@@ -60,6 +61,7 @@ export function normalizeTodoStatus(todo: TodoProgressInput): TodoDisplayStatus 
   }
   if (status === 'failed' || status === 'error') return 'failed';
   if (status === 'blocked') return 'blocked';
+  if (status === 'cancelled' || status === 'canceled') return 'cancelled';
   return 'pending';
 }
 

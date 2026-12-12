@@ -14,6 +14,11 @@ use tokio::io::AsyncBufReadExt as _;
 const MAX_MULTI_READ_PATHS: usize = 20;
 
 const DEFAULT_LIMIT: usize = 5000;
+// Leave room for labels and continuation hints inside the registry ceiling.
+// A byte budget also bounds memory for non-ASCII and very long prompts.
+const TEXT_PAGE_BYTES: usize = super::MAX_TOOL_OUTPUT_CHARS - 2_000;
+const MULTI_READ_WIDTH: usize = 4;
+const LARGE_FILE_BUFFER: usize = 64 * 1024;
 const MAX_LINE_LEN: usize = 2000;
 const BINARY_DETECT_SIZE: usize = 8192;
 const MAX_IMAGE_READ_BYTES: u64 = 64 * 1024 * 1024;
@@ -110,7 +115,13 @@ impl NormalizedReadRange {
         self.offset.saturating_add(self.limit)
     }
 
+    // Test-only: production continuation hints use the actual returned end
+    // (`end.saturating_add(1)`), which differs from the requested range when
+    // a page is clipped by the byte budget before the window fills.
+    #[cfg(test)]
     fn next_start_line(self) -> usize {
+        // 1-based counterpart of `next_offset` (start_line = offset + 1),
+        // saturating at the same ceiling so extreme ranges stay consistent.
         self.next_offset().saturating_add(1)
     }
 }
@@ -185,7 +196,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read files (text, images, PDFs) or list local directories. Use offset/limit for large files. Pass `paths` to read several files in one call. Always read before editing."
+        "Read files (text, images, PDFs) or list directories. Group independent text reads in one paths call. Text shares a 28 KB page. Use byte_offset and optional byte_limit for long UTF-8 lines instead of line fields. Follow the returned continuation. Always read before editing."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -200,7 +211,7 @@ impl Tool for ReadTool {
                 "paths": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Several file paths to read in one call (max 20). Each file is returned under its own header; a file that fails to read is reported inline instead of failing the call. Range fields apply to every file. Provide this or `file_path`."
+                    "description": "Read up to 20 paths in one call, concurrently for text. Each file is returned under its own header; a file that fails to read is reported inline instead of failing the call. Range fields apply to every file. Provide this or `file_path`."
                 },
                 "start_line": {
                     "type": "integer",
@@ -210,13 +221,23 @@ impl Tool for ReadTool {
                     "type": "integer",
                     "description": "Inclusive 1-based end line for text files. Defaults to using limit when omitted; omit offset."
                 },
+                "byte_offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Zero-based UTF-8 byte position for one text file. Do not combine with line fields or paths."
+                },
+                "byte_limit": {
+                    "type": "integer",
+                    "minimum": 4,
+                    "description": "Maximum text bytes from byte_offset, capped at the page budget."
+                },
                 "offset": {
                     "type": "integer",
                     "description": "0-based text line or directory entry offset. Use with limit; omit start_line/end_line. Do not mix 0-based offset with 1-based line fields."
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max text lines (default 5000) or directory entries (capped at 1000). May be used with either start_line or offset, but do not combine the coordinate styles."
+                    "description": "Max text lines (default 5000, subject to page size) or directory entries (capped at 1000). May be used with either start_line or offset, but do not combine the coordinate styles."
                 }
             }
         })
@@ -234,183 +255,315 @@ impl Tool for ReadTool {
         // inline instead of failing the whole batch.
         if let Some(paths) = multi_read_paths(&input) {
             anyhow::ensure!(
+                input.get("byte_offset").is_none() && input.get("byte_limit").is_none(),
+                "Use file_path for a byte range. Read each byte range separately."
+            );
+            anyhow::ensure!(
                 paths.len() <= MAX_MULTI_READ_PATHS,
                 "read accepts at most {MAX_MULTI_READ_PATHS} paths per call, got {}",
                 paths.len()
             );
-            let mut sections = Vec::with_capacity(paths.len());
-            for path in paths.iter() {
-                let mut sub_input = input.clone();
-                if let Some(obj) = sub_input.as_object_mut() {
-                    obj.remove("paths");
-                    obj.insert("file_path".to_string(), Value::String(path.clone()));
-                }
-                let sub_context = ctx.clone();
-                let section = match Box::pin(self.execute(sub_input, sub_context)).await {
-                    Ok(out) => out.output,
-                    Err(error) => format!("Error reading {path}: {error:#}"),
-                };
-                sections.push(format!("===== {path} =====\n{section}"));
+            use futures::StreamExt;
+            use std::fmt::Write as _;
+
+            let mut template = input;
+            if let Some(obj) = template.as_object_mut() {
+                obj.remove("paths");
             }
-            return Ok(ToolOutput::new(sections.join("\n\n"))
+            // Media decoding has a much higher peak and can draw to the terminal.
+            let media = paths.iter().any(|path| {
+                let path = Path::new(path);
+                is_image_file(path) || is_pdf_file(path)
+            });
+            let width = if media {
+                1
+            } else {
+                crate::alphacode_app_core::agent::parallel_tools::parallel_read_only_cap()
+                    .min(MULTI_READ_WIDTH)
+            };
+            let headers = paths.iter().map(|p| p.len() + 16).sum::<usize>();
+            let budget = TEXT_PAGE_BYTES.saturating_sub(headers) / paths.len();
+            anyhow::ensure!(
+                budget >= 256,
+                "Path labels exceed the page budget. Use fewer paths."
+            );
+            let jobs: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    let mut args = template.clone();
+                    args["file_path"] = Value::String(path.clone());
+                    read_one(args, ctx.clone(), budget)
+                })
+                .collect();
+            // Poll only a bounded window. Dropping the stream drops queued reads.
+            let mut reads = futures::stream::iter(jobs).buffered(width);
+            let mut output = String::new();
+            let mut images = Vec::new();
+            let mut image_bytes = 0usize;
+            let mut pages = Vec::with_capacity(paths.len());
+            for (index, path) in paths.iter().enumerate() {
+                if index > 0 {
+                    output.push_str("\n\n");
+                }
+                let _ = writeln!(output, "===== {path} =====");
+                let read_out = reads
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("one read per requested path"))?;
+                match read_out {
+                    Ok(out) => {
+                        pages.push(out.metadata);
+                        // Text pages have already been bounded at a line boundary.
+                        if out.output.len() > budget + 96 {
+                            output.push_str(crate::util::truncate_str(&out.output, budget));
+                            output.push_str("\n[Preview cut short. Read this path separately.]");
+                        } else {
+                            output.push_str(&out.output);
+                        }
+                        for image in out.images {
+                            // Across the entire call allow one single-image payload.
+                            if image_bytes.saturating_add(image.data.len()) <= 28 * 1024 * 1024 {
+                                image_bytes += image.data.len();
+                                images.push(image);
+                            } else {
+                                output.push_str(
+                                    "\n[Attachment omitted. Read this image separately.]",
+                                );
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        pages.push(None);
+                        let message = format!("Error reading {path}: {error:#}");
+                        output.push_str(crate::util::truncate_str(&message, budget));
+                    }
+                }
+            }
+            let mut result = ToolOutput::new(output)
                 .with_title(format!("{} files", paths.len()))
-                .with_metadata(json!({
-                    "tool": "read",
-                    "paths": paths,
-                })));
+                .with_metadata(json!({ "tool": "read", "paths": paths, "pages": pages }));
+            result.images = images;
+            return Ok(result);
         }
+        read_one(input, ctx, TEXT_PAGE_BYTES).await
+    }
+}
 
-        // The path is recovered before the range is normalized, because a bare
-        // string or a truncated payload made `from_value` fail with "missing
-        // field `file_path`" for a call that named the file correctly — and
-        // `read` is the tool a model reaches for to recover, so a failed read
-        // costs the whole turn.
-        let params = ReadInput::from_value(&input)?;
-        let range = normalize_read_range(&params)?;
-
-        let path = ctx.resolve_path_for_read(Path::new(&params.file_path));
-
-        let metadata = match tokio::fs::metadata(&path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let suggestions =
-                    tokio::task::spawn_blocking(move || find_similar_files(&path)).await?;
-                if suggestions.is_empty() {
-                    anyhow::bail!("File not found: {}", params.file_path);
-                }
-                anyhow::bail!(
-                    "File not found: {}\nDid you mean: {}",
-                    params.file_path,
-                    suggestions.join(", ")
-                );
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("Cannot access {}", path.display()));
-            }
-        };
-        if metadata.is_dir() {
-            return read_directory(&path, &params.file_path, range).await;
-        }
+async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolOutput> {
+    // The path is recovered before the range is normalized, because a bare
+    // string or a truncated payload made `from_value` fail with "missing
+    // field `file_path`" for a call that named the file correctly — and
+    // `read` is the tool a model reaches for to recover, so a failed read
+    // costs the whole turn.
+    let params = ReadInput::from_value(&input)?;
+    let byte_range = if input.get("byte_offset").is_some() || input.get("byte_limit").is_some() {
         anyhow::ensure!(
-            metadata.is_file(),
-            "Cannot read special file {}",
-            path.display()
+            ["offset", "limit", "start_line", "end_line"]
+                .iter()
+                .all(|key| input.get(*key).is_none()),
+            "Use either byte_offset/byte_limit or line ranges, never both."
         );
-
-        // Check for image files and display in terminal if supported
-        if is_image_file(&path) {
-            return tokio::task::spawn_blocking(move || {
-                handle_image_file(&path, &params.file_path)
-            })
-            .await?;
-        }
-
-        // Check for PDF files and extract text
-        if is_pdf_file(&path) {
-            return tokio::task::spawn_blocking(move || handle_pdf_file(&path, &params.file_path))
-                .await?;
-        }
-
-        let file = tokio::fs::File::open(&path)
-            .await
-            .with_context(|| format!("Cannot open {}", path.display()))?;
-        let mut reader = tokio::io::BufReader::with_capacity(BINARY_DETECT_SIZE, file);
-        if has_binary_extension(&path) || is_binary_sample(reader.fill_buf().await?) {
-            return Ok(ToolOutput::new(format!(
-                "Binary file detected: {}\nUse appropriate tools to handle binary files.",
-                params.file_path
-            )));
-        }
-
-        // Stream instead of loading the entire file. This keeps memory bounded
-        // for large logs and counts lines in the same pass.
-        let range_read = read_text_range(&mut reader, range).await?;
-        let mut output = range_read.output;
-        let total_lines = range_read.lines_observed;
-        let truncated_line_count = range_read.truncated_line_count;
-        // When the scan stopped at the end of the requested window, the file
-        // continues past it and the line count is a *lower bound*, not an
-        // exact total.
-        let more_lines = range_read.more_lines;
-        let returned_lines = total_lines.saturating_sub(range.offset).min(range.limit);
-        let end = if returned_lines == 0 {
-            range.offset.min(total_lines)
+        let start = ReadInput::optional_index(&input, "byte_offset")
+            .context("Provide byte_offset as a nonnegative integer.")?;
+        let limit = if input.get("byte_limit").is_some() {
+            ReadInput::optional_index(&input, "byte_limit").context("Invalid byte_limit.")?
         } else {
-            range.offset.saturating_add(returned_lines)
+            budget
         };
+        anyhow::ensure!(limit >= 4, "byte_limit must be at least 4 for UTF-8 text.");
+        Some((start, limit.min(budget)))
+    } else {
+        None
+    };
+    let range = normalize_read_range(&params)?;
 
-        // Publish file touch event for swarm coordination
+    let path = ctx.resolve_path_for_read(Path::new(&params.file_path));
+
+    let metadata = match tokio::fs::metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let suggestions =
+                tokio::task::spawn_blocking(move || find_similar_files(&path)).await?;
+            if suggestions.is_empty() {
+                anyhow::bail!("File not found: {}", params.file_path);
+            }
+            anyhow::bail!(
+                "File not found: {}\nDid you mean: {}",
+                params.file_path,
+                suggestions.join(", ")
+            );
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot access {}", path.display()));
+        }
+    };
+    if byte_range.is_some() {
+        anyhow::ensure!(
+            metadata.is_file() && !is_image_file(&path) && !is_pdf_file(&path),
+            "Byte ranges require a regular UTF-8 text file."
+        );
+    }
+    if metadata.is_dir() {
+        return read_directory(&path, &params.file_path, range).await;
+    }
+    anyhow::ensure!(
+        metadata.is_file(),
+        "Cannot read special file {}",
+        path.display()
+    );
+
+    // Check for image files and display in terminal if supported
+    if is_image_file(&path) {
+        return tokio::task::spawn_blocking(move || handle_image_file(&path, &params.file_path))
+            .await?;
+    }
+
+    // Check for PDF files and extract text
+    if is_pdf_file(&path) {
+        return tokio::task::spawn_blocking(move || handle_pdf_file(&path, &params.file_path))
+            .await?;
+    }
+
+    let file = tokio::fs::File::open(&path)
+        .await
+        .with_context(|| format!("Cannot open {}", path.display()))?;
+    let capacity = if metadata.len() >= LARGE_FILE_BUFFER as u64 && range.offset > 0 {
+        LARGE_FILE_BUFFER
+    } else {
+        BINARY_DETECT_SIZE
+    };
+    let mut reader = tokio::io::BufReader::with_capacity(capacity, file);
+    let binary = if has_binary_extension(&path) {
+        true
+    } else {
+        let sample = reader.fill_buf().await?;
+        is_binary_sample(&sample[..sample.len().min(BINARY_DETECT_SIZE)])
+    };
+    if binary {
+        return Ok(ToolOutput::new(format!(
+            "Binary file detected: {}\nUse appropriate tools to handle binary files.",
+            params.file_path
+        )));
+    }
+
+    if let Some((start, limit)) = byte_range {
+        let out = read_byte_page(reader, &params.file_path, start, limit).await?;
         Bus::global().publish(BusEvent::FileTouch(FileTouch {
             session_id: ctx.session_id.clone(),
             path: path.to_path_buf(),
             op: FileOp::Read,
             intent: None,
-            summary: Some(format!(
-                "read lines {}-{} of {}",
-                range.offset.saturating_add(1),
-                end,
-                total_lines
-            )),
+            summary: Some(format!("read text at byte {start}")),
             detail: None,
         }));
+        return Ok(out);
+    }
 
-        if truncated_line_count > 0 || more_lines {
-            crate::logging::warn(&format!(
-                "[tool:read] returned truncated output for {} in session {} (tool_call={} range={}..{} total_lines={} truncated_lines={})",
-                params.file_path,
-                ctx.session_id,
-                ctx.tool_call_id,
-                range.offset.saturating_add(1),
-                end,
-                total_lines,
-                truncated_line_count
-            ));
-        }
+    // Stream instead of loading the entire file. This keeps memory bounded
+    // for large logs and counts lines in the same pass.
+    anyhow::ensure!(range.limit > 0, "Text limit must be greater than zero.");
+    // A multi-file section may need both line and byte continuations.
+    // Leave space for both so the outer page does not cut either hint.
+    let text_budget = if budget < TEXT_PAGE_BYTES {
+        budget.saturating_sub(96)
+    } else {
+        budget
+    };
+    let range_read = read_text_range(&mut reader, range, text_budget).await?;
+    let mut output = range_read.output;
+    let total_lines = range_read.lines_observed;
+    let truncated_line_count = range_read.truncated_line_count;
+    // When the scan stopped at the end of the requested window, the file
+    // continues past it and the line count is a *lower bound*, not an
+    // exact total.
+    let more_lines = range_read.more_lines;
+    let returned_lines = total_lines.saturating_sub(range.offset).min(range.limit);
+    let end = if returned_lines == 0 {
+        range.offset.min(total_lines)
+    } else {
+        range.offset.saturating_add(returned_lines)
+    };
 
-        // Add metadata
-        if more_lines {
-            // The exact number of remaining lines is unknown without reading
-            // the rest of the file, so state the lower bound honestly instead
-            // of claiming a precise remainder.
-            let continuation_hint = match range.style {
-                ReadRangeStyle::OffsetLimit => {
-                    format!("Use `offset={}` to continue.", range.next_offset())
-                }
-                ReadRangeStyle::StartEnd => {
-                    format!("Use `start_line={}` to continue.", range.next_start_line())
-                }
-            };
-            output.push_str(&format!("\n[{continuation_hint} more lines remain]"));
-        }
+    // Publish file touch event for swarm coordination
+    Bus::global().publish(BusEvent::FileTouch(FileTouch {
+        session_id: ctx.session_id.clone(),
+        path: path.to_path_buf(),
+        op: FileOp::Read,
+        intent: None,
+        summary: Some(format!(
+            "read lines {}-{} of {}",
+            range.offset.saturating_add(1),
+            end,
+            total_lines
+        )),
+        detail: None,
+    }));
 
-        if output.is_empty() {
-            let message = if total_lines == 0 {
-                "(empty file)".to_string()
-            } else if more_lines {
-                format!("(no lines in the requested range; file has at least {total_lines} lines)")
-            } else {
-                format!("(no lines in the requested range; file contains {total_lines} lines)")
-            };
-            Ok(ToolOutput::new(message).with_metadata(json!({
+    if truncated_line_count > 0 {
+        crate::logging::warn(&format!(
+            "[tool:read] returned truncated output for {} in session {} (tool_call={} range={}..{} total_lines={} truncated_lines={})",
+            params.file_path,
+            ctx.session_id,
+            ctx.tool_call_id,
+            range.offset.saturating_add(1),
+            end,
+            total_lines,
+            truncated_line_count
+        ));
+    }
+
+    // Add metadata
+    if more_lines {
+        // The exact number of remaining lines is unknown without reading
+        // the rest of the file, so state the lower bound honestly instead
+        // of claiming a precise remainder.
+        let continuation_hint = match range.style {
+            ReadRangeStyle::OffsetLimit => {
+                format!("Use `offset={}` to continue.", end)
+            }
+            ReadRangeStyle::StartEnd => {
+                format!("Use `start_line={}` to continue.", end.saturating_add(1))
+            }
+        };
+        output.push_str(&format!("\n[{continuation_hint} more lines remain]"));
+    }
+
+    if let Some(next) = range_read.first_clipped_byte {
+        output.push_str(&format!(
+            "\n[Clipped line. Read file_path with byte_offset={next} for omitted text.]"
+        ));
+    }
+
+    if output.is_empty() {
+        let message = if total_lines == 0 {
+            "(empty file)".to_string()
+        } else if more_lines {
+            format!("(no lines in the requested range; file has at least {total_lines} lines)")
+        } else {
+            format!("(no lines in the requested range; file contains {total_lines} lines)")
+        };
+        Ok(ToolOutput::new(message).with_metadata(json!({
+            "tool": "read",
+            "path": params.file_path,
+            "lines": 0,
+            "total_lines": total_lines,
+            "total_lines_is_lower_bound": more_lines,
+        })))
+    } else {
+        Ok(ToolOutput::new(output)
+            .with_title(params.file_path.clone())
+            .with_metadata(json!({
                 "tool": "read",
                 "path": params.file_path,
-                "lines": 0,
+                "start_line": range.offset.saturating_add(1),
+                "end_line": end,
+                "has_more": more_lines,
+                "next_offset": more_lines.then_some(end),
                 "total_lines": total_lines,
                 "total_lines_is_lower_bound": more_lines,
+                "truncated_lines": truncated_line_count,
+                "first_clipped_byte": range_read.first_clipped_byte,
             })))
-        } else {
-            Ok(ToolOutput::new(output)
-                .with_title(params.file_path.clone())
-                .with_metadata(json!({
-                    "tool": "read",
-                    "path": params.file_path,
-                    "start_line": range.offset.saturating_add(1),
-                    "end_line": end,
-                    "total_lines": total_lines,
-                    "total_lines_is_lower_bound": more_lines,
-                    "truncated_lines": truncated_line_count,
-                })))
-        }
     }
 }
 
@@ -490,6 +643,62 @@ async fn read_directory(
         })))
 }
 
+/// Seek instead of rescanning the prefix. A one-byte lookahead distinguishes
+/// a full final page from a page that ends exactly before more data.
+async fn read_byte_page(
+    mut reader: tokio::io::BufReader<tokio::fs::File>,
+    path: &str,
+    start: usize,
+    limit: usize,
+) -> Result<ToolOutput> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    if start > 0 {
+        reader.seek(std::io::SeekFrom::Start(start as u64)).await?;
+    }
+    let mut bytes = Vec::with_capacity(limit + 1);
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    let page = &bytes[..limit.min(bytes.len())];
+    if page.first().is_some_and(|&byte| byte & 0xc0 == 0x80) {
+        let skip = page.iter().take_while(|&&byte| byte & 0xc0 == 0x80).count();
+        anyhow::ensure!(skip <= 3, "Invalid UTF-8 text at byte {start}.");
+        anyhow::bail!(
+            "Inside a UTF-8 character. Use byte_offset={}.",
+            start.saturating_add(skip)
+        );
+    }
+    let body = match std::str::from_utf8(page) {
+        Ok(text) => text,
+        Err(err) if err.error_len().is_none() && bytes.len() > limit => {
+            std::str::from_utf8(&page[..err.valid_up_to()])?
+        }
+        Err(err) => anyhow::bail!(
+            "Invalid UTF-8 at byte {}.",
+            start.saturating_add(err.valid_up_to())
+        ),
+    };
+    anyhow::ensure!(
+        !body.contains('\0'),
+        "Binary data encountered in text range."
+    );
+    let end = start.saturating_add(body.len());
+    let more = bytes.len() > body.len();
+    let mut output = body.to_owned();
+    if more {
+        output.push_str(&format!("\n[Continue with byte_offset={end}]"));
+    } else if output.is_empty() {
+        output.push_str("(end of file)");
+    }
+    Ok(ToolOutput::new(output)
+        .with_title(path.to_owned())
+        .with_metadata(json!({
+            "tool": "read", "path": path, "byte_offset": start, "bytes": body.len(),
+            "has_more": more, "next_byte_offset": more.then_some(end),
+        })))
+}
+
 /// The outcome of a bounded range read.
 struct RangeRead {
     /// The rendered lines for the requested window.
@@ -502,6 +711,7 @@ struct RangeRead {
     lines_observed: usize,
     /// Number of lines whose content was truncated at `MAX_LINE_LEN`.
     truncated_line_count: usize,
+    first_clipped_byte: Option<usize>,
     /// True when the file continues past the requested window.
     ///
     /// The previous implementation scanned the whole file to count lines it
@@ -511,107 +721,116 @@ struct RangeRead {
     more_lines: bool,
 }
 
-/// Read only the requested window of lines, stopping at `end_exclusive`.
-///
-/// The scan stops as soon as the requested window is complete, so the bytes
-/// read are proportional to the window rather than to the file size. The
-/// line count is reported as a lower bound when the file continues past the
-/// window.
+/// Count skipped lines a buffer at a time. A deep offset must not allocate,
+/// decode, or perform an async read for every preceding line.
+async fn skip_lines(
+    reader: &mut tokio::io::BufReader<tokio::fs::File>,
+    target: usize,
+) -> Result<(usize, usize)> {
+    let mut position = 0usize;
+    let mut skipped = 0usize;
+    let mut partial = false;
+    while skipped < target {
+        let bytes = reader.fill_buf().await?;
+        if bytes.is_empty() {
+            return Ok((skipped.saturating_add(usize::from(partial)), position));
+        }
+        let mut consumed = bytes.len();
+        for pos in memchr::memchr_iter(b'\n', bytes) {
+            skipped += 1;
+            if skipped == target {
+                consumed = pos + 1;
+                break;
+            }
+        }
+        partial = bytes[consumed - 1] != b'\n';
+        position = position.saturating_add(consumed);
+        reader.consume(consumed);
+    }
+    Ok((skipped, position))
+}
+
+/// Page at whole-line boundaries. A line that would cross the byte budget
+/// belongs to the next page, including when it is the final unterminated line.
 async fn read_text_range(
     reader: &mut tokio::io::BufReader<tokio::fs::File>,
     range: NormalizedReadRange,
+    budget: usize,
 ) -> Result<RangeRead> {
-    let mut output = String::with_capacity(range.limit.min(2000) * 80);
-    let mut line_bytes = Vec::with_capacity(MAX_LINE_LEN + 1);
+    let mut output = String::with_capacity((range.limit.min(2000) * 80).min(budget));
+    let line_limit = MAX_LINE_LEN.min(budget.saturating_sub(32));
+    let mut line_bytes = Vec::with_capacity(line_limit + 1);
     let mut line_len = 0usize;
     let mut last_byte = None;
-    let mut total_lines = 0usize;
+    let (mut total_lines, mut line_start) = skip_lines(reader, range.offset).await?;
+    let mut first_clipped_byte = None;
     let mut truncated_line_count = 0usize;
     let end_exclusive = range.next_offset();
 
-    loop {
-        // Bounded read: the window is complete, so stop scanning. The
-        // remaining file is never read. The one `fill_buf` below only
-        // establishes whether the file continues past the window.
+    let more_lines = loop {
         if total_lines >= end_exclusive {
-            let more = !reader.fill_buf().await?.is_empty();
-            return Ok(RangeRead {
-                output,
-                lines_observed: total_lines,
-                truncated_line_count,
-                more_lines: more,
-            });
+            break !reader.fill_buf().await?.is_empty();
+        }
+        let bytes = reader.fill_buf().await?;
+        let at_eof = bytes.is_empty();
+        if at_eof && line_len == 0 {
+            break false;
+        }
+        let newline = memchr::memchr(b'\n', bytes);
+        let len = newline.unwrap_or(bytes.len());
+        if len > 0 {
+            let remaining = (line_limit + 1).saturating_sub(line_bytes.len());
+            line_bytes.extend_from_slice(&bytes[..len.min(remaining)]);
+            line_len = line_len.saturating_add(len);
+            last_byte = Some(bytes[len - 1]);
+        }
+        reader.consume(len + usize::from(newline.is_some()));
+        if newline.is_none() && !at_eof {
+            continue;
         }
 
-        let (consumed, ended_line, at_eof) = {
-            let buffer = reader.fill_buf().await?;
-            if buffer.is_empty() {
-                (0, false, true)
-            } else {
-                let newline = buffer.iter().position(|byte| *byte == b'\n');
-                let content_len = newline.unwrap_or(buffer.len());
-                let selected = total_lines >= range.offset && total_lines < end_exclusive;
-                if selected {
-                    let remaining_capture = (MAX_LINE_LEN + 1).saturating_sub(line_bytes.len());
-                    line_bytes.extend_from_slice(&buffer[..content_len.min(remaining_capture)]);
-                }
-                if content_len > 0 {
-                    line_len = line_len.saturating_add(content_len);
-                    last_byte = Some(buffer[content_len - 1]);
-                }
-                let ended_line = newline.is_some();
-                let consumed = content_len + usize::from(ended_line);
-                (consumed, ended_line, false)
-            }
-        };
-
+        let previous_len = output.len();
+        let previous_truncated = truncated_line_count;
+        append_read_line(
+            &mut output,
+            ReadLinePreview {
+                index: total_lines,
+                len: line_len,
+                last_byte,
+                ended_with_newline: newline.is_some(),
+                bytes: &line_bytes,
+            },
+            line_limit,
+            &mut truncated_line_count,
+        )?;
+        if previous_len > 0 && output.len() > budget {
+            output.truncate(previous_len);
+            truncated_line_count = previous_truncated;
+            break true;
+        }
+        if first_clipped_byte.is_none() && truncated_line_count > previous_truncated {
+            let prefix = &line_bytes[..line_limit.min(line_bytes.len())];
+            let shown = std::str::from_utf8(prefix).map_or_else(|err| err.valid_up_to(), str::len);
+            first_clipped_byte = Some(line_start.saturating_add(shown));
+        }
+        line_start = line_start
+            .saturating_add(line_len)
+            .saturating_add(usize::from(newline.is_some()));
+        total_lines = total_lines.saturating_add(1);
         if at_eof {
-            // `str::lines` does not add an extra row after a trailing newline.
-            if line_len > 0 {
-                append_read_line(
-                    &mut output,
-                    ReadLinePreview {
-                        index: total_lines,
-                        len: line_len,
-                        last_byte,
-                        ended_with_newline: false,
-                        bytes: &line_bytes,
-                    },
-                    range,
-                    &mut truncated_line_count,
-                )?;
-                total_lines = total_lines.saturating_add(1);
-            }
-            break;
+            break false;
         }
-
-        reader.consume(consumed);
-        if ended_line {
-            append_read_line(
-                &mut output,
-                ReadLinePreview {
-                    index: total_lines,
-                    len: line_len,
-                    last_byte,
-                    ended_with_newline: true,
-                    bytes: &line_bytes,
-                },
-                range,
-                &mut truncated_line_count,
-            )?;
-            total_lines = total_lines.saturating_add(1);
-            line_len = 0;
-            last_byte = None;
-            line_bytes.clear();
-        }
-    }
+        line_len = 0;
+        last_byte = None;
+        line_bytes.clear();
+    };
 
     Ok(RangeRead {
         output,
         lines_observed: total_lines,
+        first_clipped_byte,
         truncated_line_count,
-        // The scan reached the end of the file, so the count is exact.
-        more_lines: false,
+        more_lines,
     })
 }
 
@@ -626,22 +845,18 @@ struct ReadLinePreview<'a> {
 fn append_read_line(
     output: &mut String,
     line: ReadLinePreview<'_>,
-    range: NormalizedReadRange,
+    line_limit: usize,
     truncated_line_count: &mut usize,
 ) -> Result<()> {
     use std::fmt::Write as _;
-
-    if line.index < range.offset || line.index >= range.next_offset() {
-        return Ok(());
-    }
 
     let line_num = line.index.saturating_add(1);
     let effective_len = line.len.saturating_sub(usize::from(
         line.ended_with_newline && line.last_byte == Some(b'\r'),
     ));
-    if effective_len > MAX_LINE_LEN {
+    if effective_len > line_limit {
         *truncated_line_count = truncated_line_count.saturating_add(1);
-        let prefix_len = MAX_LINE_LEN.min(line.bytes.len());
+        let prefix_len = line_limit.min(line.bytes.len());
         let prefix = match std::str::from_utf8(&line.bytes[..prefix_len]) {
             Ok(prefix) => prefix,
             Err(error) if error.error_len().is_none() => {

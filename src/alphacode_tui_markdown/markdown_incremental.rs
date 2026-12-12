@@ -15,10 +15,6 @@ pub struct IncrementalMarkdownRenderer {
     rendered_text: String,
     /// Position of last safe checkpoint (after complete block)
     last_checkpoint: usize,
-    /// Number of lines at last checkpoint
-    lines_at_checkpoint: usize,
-    /// Whether a blank separator should be preserved at the checkpoint boundary
-    checkpoint_needs_separator: bool,
     /// Whether the cached lines contain a deferred-mermaid pending
     /// placeholder; when true the identical-text fast path must re-render
     /// once the deferred render epoch advances so the completed diagram
@@ -43,13 +39,6 @@ pub struct IncrementalMarkdownRenderer {
     prefix_lines: Option<std::sync::Arc<Vec<Line<'static>>>>,
     /// Byte offset in the source text that `prefix_lines` was rendered from.
     prefix_checkpoint: usize,
-    /// Source text of the prefix that `prefix_lines` was rendered from.
-    ///
-    /// Kept so the prefix can be re-validated cheaply (a byte-for-byte
-    /// comparison of the immutable prefix is O(prefix) but with no
-    /// allocation and no parsing) and so a text that was *rewritten* rather
-    /// than appended is detected and forces a full re-render.
-    prefix_text: String,
     /// Whether the block that ends at `prefix_checkpoint` is followed by a
     /// blank separator line.
     ///
@@ -66,14 +55,11 @@ impl IncrementalMarkdownRenderer {
             rendered_shared: std::sync::Arc::new(Vec::new()),
             rendered_text: String::new(),
             last_checkpoint: 0,
-            lines_at_checkpoint: 0,
-            checkpoint_needs_separator: false,
             rendered_mermaid_pending: false,
             rendered_mermaid_epoch: 0,
             max_width,
             prefix_lines: None,
             prefix_checkpoint: 0,
-            prefix_text: String::new(),
             prefix_needs_separator: false,
         }
     }
@@ -103,12 +89,21 @@ impl IncrementalMarkdownRenderer {
     pub fn debug_memory_profile(&self) -> serde_json::Value {
         let rendered_lines_estimate_bytes = estimate_lines_bytes(&self.rendered_shared);
         let rendered_text_bytes = self.rendered_text.capacity();
+        // Only diagnostic requests need the approximate source line count.
+        let lines_at_checkpoint = if self.last_checkpoint == 0 {
+            0
+        } else {
+            self.rendered_text[..self.last_checkpoint]
+                .matches('\n')
+                .count()
+                + 1
+        };
         serde_json::json!({
             "rendered_lines_count": self.rendered_shared.len(),
             "rendered_lines_estimate_bytes": rendered_lines_estimate_bytes,
             "rendered_text_bytes": rendered_text_bytes,
             "last_checkpoint": self.last_checkpoint,
-            "lines_at_checkpoint": self.lines_at_checkpoint,
+            "lines_at_checkpoint": lines_at_checkpoint,
             "total_estimate_bytes": rendered_lines_estimate_bytes + rendered_text_bytes,
         })
     }
@@ -164,19 +159,19 @@ impl IncrementalMarkdownRenderer {
         // inside the full text. That holds for prose and headings, and fails
         // for the constructs whose rendered form depends on the rest of the
         // document (see [`supports_incremental_splice`]).
-        let can_reuse_prefix = supports_incremental_splice(full_text)
-            && match (&self.prefix_lines, self.prefix_checkpoint) {
-                (Some(_), 0) => false,
-                (Some(_), cp) => {
-                    cp <= checkpoint_offset
-                        && full_text
-                            .as_bytes()
-                            .starts_with(self.prefix_text.as_bytes())
-                }
-                (None, _) => false,
-            };
+        let splice_safe = checkpoint_offset > 0 && supports_incremental_splice(full_text);
+        // rendered_text already owns the source for every cached line.
+        // Compare borrowed bytes so rewritten UTF-8 cannot split a scalar.
+        let cp = self.prefix_checkpoint;
+        let can_reuse_prefix = splice_safe
+            && cp > 0
+            && cp <= checkpoint_offset
+            && self
+                .rendered_text
+                .get(..cp)
+                .is_some_and(|old| full_text.starts_with(old));
 
-        let (lines, new_prefix_lines, new_prefix_checkpoint, new_prefix_text, new_prefix_separator) =
+        let (lines, new_prefix_lines, new_prefix_checkpoint, new_prefix_separator) =
             if let Some(prefix) = self.prefix_lines.as_ref().filter(|_| can_reuse_prefix) {
                 let prefix_len = self.prefix_checkpoint;
                 // Re-render only the tail after the cached prefix.
@@ -186,9 +181,10 @@ impl IncrementalMarkdownRenderer {
                 // Splice the tail onto the cached prefix. The tail render starts
                 // on a block boundary, so it is a standalone document.
                 let mut combined: Vec<Line<'static>> =
-                    Vec::with_capacity(prefix.len() + tail_lines.len());
+                    Vec::with_capacity(prefix.len() + tail_lines.len() + 1);
                 combined.extend(prefix.iter().cloned());
-                // The prefix render strips trailing blank separator lines, so
+                combined = trim_trailing_blank_lines(combined);
+                // After stripping the prefix's trailing blank separator lines,
                 // restore the separator that the full renderer inserts between the
                 // last prefix block and the first tail block when the checkpoint
                 // requires it.
@@ -218,88 +214,69 @@ impl IncrementalMarkdownRenderer {
                 }
                 combined.extend(tail_lines);
 
-                // The new stable prefix is everything up to the newest
-                // checkpoint, and its rendered form is the prefix we already
-                // have plus the tail's rendering up to that point. Rather than
-                // re-render the prefix, we only advance the cached prefix when
-                // the *entire* tail has been consumed into the checkpoint, which
-                // keeps the cached prefix aligned with a block boundary.
-                let consumed = checkpoint_offset.saturating_sub(prefix_len);
-                let mut new_prefix_lines = std::sync::Arc::clone(prefix);
-                let mut new_prefix_checkpoint = prefix_len;
-                let mut new_prefix_text = self.prefix_text.clone();
-                let mut new_prefix_separator = self.prefix_needs_separator;
-                if consumed == full_text.len() - prefix_len && checkpoint_offset > prefix_len {
-                    // The checkpoint covers the whole tail: re-render the
-                    // checkpoint prefix once so the next batch has a bigger
-                    // stable base. This is a single O(checkpoint) render that
-                    // replaces many O(checkpoint) renders.
-                    let new_prefix = trim_trailing_blank_lines(render_markdown_with_width(
-                        &full_text[..checkpoint_offset],
-                        self.max_width,
-                    ));
-                    new_prefix_lines = std::sync::Arc::new(new_prefix);
-                    new_prefix_checkpoint = checkpoint_offset;
-                    new_prefix_text = full_text[..checkpoint_offset].to_string();
-                    new_prefix_separator = checkpoint.map(|cp| cp.needs_separator).unwrap_or(false);
+                // At a complete boundary the rendered Arc itself becomes
+                // the next prefix. Otherwise keep the last safe boundary.
+                if checkpoint_offset == full_text.len() && checkpoint_offset > prefix_len {
+                    (
+                        combined,
+                        None,
+                        checkpoint_offset,
+                        checkpoint.is_some_and(|cp| cp.needs_separator),
+                    )
                 } else {
-                    new_prefix_text.truncate(new_prefix_text.len().min(prefix_len));
+                    (
+                        combined,
+                        Some(std::sync::Arc::clone(prefix)),
+                        prefix_len,
+                        self.prefix_needs_separator,
+                    )
                 }
-                (
-                    combined,
-                    Some(new_prefix_lines),
-                    new_prefix_checkpoint,
-                    new_prefix_text,
-                    new_prefix_separator,
-                )
             } else {
                 // Full render: no usable cached prefix.
                 let lines = render_markdown_with_width(full_text, self.max_width);
-                // Cache the prefix for the next batch. The prefix render is a
-                // second pass over the prefix; it is amortised across every
-                // subsequent batch, so it pays for itself immediately.
-                let mut new_prefix_lines = None;
-                let mut new_prefix_checkpoint = 0;
-                let mut new_prefix_text = String::new();
-                let mut new_prefix_separator = false;
-                if checkpoint_offset > 0 && supports_incremental_splice(full_text) {
-                    let prefix = trim_trailing_blank_lines(render_markdown_with_width(
-                        &full_text[..checkpoint_offset],
-                        self.max_width,
-                    ));
-                    new_prefix_checkpoint = checkpoint_offset;
-                    new_prefix_text = full_text[..checkpoint_offset].to_string();
-                    new_prefix_lines = Some(std::sync::Arc::new(prefix));
-                    new_prefix_separator = checkpoint.map(|cp| cp.needs_separator).unwrap_or(false);
+                if splice_safe {
+                    let prefix = (checkpoint_offset < full_text.len()).then(|| {
+                        std::sync::Arc::new(render_markdown_with_width(
+                            &full_text[..checkpoint_offset],
+                            self.max_width,
+                        ))
+                    });
+                    (
+                        lines,
+                        prefix,
+                        checkpoint_offset,
+                        checkpoint.is_some_and(|cp| cp.needs_separator),
+                    )
+                } else {
+                    (lines, None, 0, false)
                 }
-                (
-                    lines,
-                    new_prefix_lines,
-                    new_prefix_checkpoint,
-                    new_prefix_text,
-                    new_prefix_separator,
-                )
             };
 
         self.rendered_mermaid_pending = lines.iter().any(line_is_mermaid_pending_placeholder);
         self.rendered_mermaid_epoch = mermaid_epoch_before;
 
         // Reuse the text buffer capacity across streaming deltas.
-        self.rendered_text.clear();
-        self.rendered_text.push_str(full_text);
+        // The stable prefix was compared above. Only replace its tail.
+        self.rendered_text
+            .truncate(if can_reuse_prefix { cp } else { 0 });
+        self.rendered_text
+            .push_str(&full_text[self.rendered_text.len()..]);
         // The freshly rendered lines are handed straight to the `Arc`. There is
         // deliberately no second `Vec` mirror: the renderer is the only owner,
         // so this is a move, and the previous contents of `rendered_shared` are
         // dropped here rather than being deep-copied on every frame.
         self.rendered_shared = std::sync::Arc::new(lines);
 
-        self.prefix_lines = new_prefix_lines;
+        self.prefix_lines = if new_prefix_checkpoint > 0 && new_prefix_checkpoint == full_text.len()
+        {
+            Some(std::sync::Arc::clone(&self.rendered_shared))
+        } else {
+            new_prefix_lines
+        };
         self.prefix_checkpoint = new_prefix_checkpoint;
-        self.prefix_text = new_prefix_text;
         self.prefix_needs_separator = new_prefix_separator;
 
-        // Find checkpoint for next incremental update
-        self.refresh_checkpoint(full_text, true);
+        self.last_checkpoint = checkpoint_offset;
 
         std::sync::Arc::clone(&self.rendered_shared)
     }
@@ -319,7 +296,9 @@ impl IncrementalMarkdownRenderer {
         let mut last_nonblank_kind: Option<MarkdownBlockKind> = None;
         let spacing_mode = effective_markdown_spacing_mode();
 
-        while line_start <= text.len() {
+        // A final newline ends the preceding line. It does not add a
+        // second, empty line that would commit an unfinished paragraph.
+        while line_start < text.len() {
             let relative_end = text[line_start..].find('\n');
             let (line_end, line_ends_with_newline) = match relative_end {
                 Some(end) => (line_start + end, true),
@@ -386,7 +365,7 @@ impl IncrementalMarkdownRenderer {
                                     spacing_mode,
                                 ),
                             });
-                        } else if line.trim().is_empty() {
+                        } else if line_ends_with_newline && line.trim().is_empty() {
                             checkpoint = Some(CompleteBlockCheckpoint {
                                 offset: line_end_including_newline,
                                 needs_separator: last_nonblank_kind
@@ -409,45 +388,13 @@ impl IncrementalMarkdownRenderer {
         checkpoint
     }
 
-    /// Refresh checkpoint metadata from the latest rendered text.
-    ///
-    /// `force = true` recomputes prefix line counts even when checkpoint byte position is unchanged.
-    fn refresh_checkpoint(&mut self, full_text: &str, force: bool) {
-        let checkpoint = self.find_last_complete_block_checkpoint(full_text);
-        let new_checkpoint = checkpoint.map(|cp| cp.offset).unwrap_or(0);
-        let new_checkpoint_needs_separator =
-            checkpoint.map(|cp| cp.needs_separator).unwrap_or(false);
-        if !force
-            && new_checkpoint == self.last_checkpoint
-            && new_checkpoint_needs_separator == self.checkpoint_needs_separator
-        {
-            return;
-        }
-
-        self.last_checkpoint = new_checkpoint;
-        self.checkpoint_needs_separator = new_checkpoint_needs_separator;
-        if new_checkpoint == 0 {
-            self.lines_at_checkpoint = 0;
-        } else {
-            // PERF: previously this did a second full markdown render of the
-            // prefix just to count lines for debug telemetry → 2x parse cost
-            // per streaming delta (O(n²) on long answers). The checkpoint line
-            // count is only consumed by debug_memory_profile, so approximate
-            // with a cheap newline scan instead of a full render.
-            // SAFETY: byte index is always on a line boundary (produced by
-            // find_last_complete_block_checkpoint), so slicing is safe.
-            let prefix = full_text.get(..new_checkpoint).unwrap_or("");
-            self.lines_at_checkpoint = prefix.matches('\n').count() + 1;
-        }
-    }
-
     /// Reset the renderer state
     pub fn reset(&mut self) {
         self.rendered_shared = std::sync::Arc::new(Vec::new());
         self.rendered_text.clear();
         self.last_checkpoint = 0;
-        self.lines_at_checkpoint = 0;
-        self.checkpoint_needs_separator = false;
+        self.prefix_lines = None;
+        self.prefix_checkpoint = 0;
         self.prefix_needs_separator = false;
         self.rendered_mermaid_pending = false;
         self.rendered_mermaid_epoch = crate::alphacode_tui_mermaid::deferred_render_epoch();
@@ -469,14 +416,13 @@ struct CompleteBlockCheckpoint {
 }
 
 /// Drop the trailing blank lines of a rendered block.
-/// Drop the trailing blank lines of a rendered block.
 ///
 /// A prefix render is a *standalone* document, so it decides its own block
 /// separators: rendering `"# Heading\n\n"` on its own leaves a trailing blank
 /// line, while the same text as the head of a longer document does not (a
 /// heading sits tight against the paragraph that follows it).
 ///
-/// The cached prefix therefore must not carry that separator. Keeping it would
+/// The spliced prefix therefore must not carry that separator. Keeping it would
 /// make the spliced output differ from a full render of the same text by one
 /// blank line — the incremental stream would show a paragraph pushed down by a
 /// line that the full render does not have. The separator is restored by the

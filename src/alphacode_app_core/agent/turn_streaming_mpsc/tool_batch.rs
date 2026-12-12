@@ -39,7 +39,7 @@ impl Agent {
         let message_id = assistant_message_id
             .clone()
             .unwrap_or_else(|| self.session.id.clone());
-        let mut remaining_calls: Vec<(usize, ToolCall)> = Vec::with_capacity(tool_count);
+        let mut remaining_indices = Vec::with_capacity(tool_count);
 
         for tool_index in 0..tool_count {
             // === INJECTION POINT C (before): Check for urgent abort before each tool (except first) ===
@@ -84,7 +84,7 @@ impl Agent {
             // so recoverable calls execute instead of hitting validation.
             {
                 let normalized =
-                    ToolCall::normalize_input_to_object(tool_calls[tool_index].input.clone());
+                    ToolCall::normalize_input_to_object(tool_calls[tool_index].input.take());
                 tool_calls[tool_index].input = normalized;
                 tool_calls[tool_index].refresh_intent_from_input();
             }
@@ -137,7 +137,7 @@ impl Agent {
                 // Fall through to local execution for native tools with SDK errors
             }
 
-            remaining_calls.push((tool_index, tc.clone()));
+            remaining_indices.push(tool_index);
         }
 
         // Build the execution plan. Read-only calls that sit next to each
@@ -145,16 +145,22 @@ impl Agent {
         // `PARALLEL_READ_ONLY_CAP`); everything else stays serialized in
         // its original order. This is the same partitioning the headless
         // turn loop uses, so both paths schedule a batch identically.
+        let remaining_calls: Vec<_> = remaining_indices
+            .into_iter()
+            .map(|index| (index, &tool_calls[index]))
+            .collect();
         let mut tool_classes: Vec<ToolExecutionClass> = Vec::with_capacity(remaining_calls.len());
-        for (_index, call) in &remaining_calls {
+        for &(_index, call) in &remaining_calls {
             tool_classes.push(
                 self.registry
-                    .execution_class(&call.name, call.input.clone())
+                    .execution_class_ref(&call.name, &call.input)
                     .await,
             );
         }
-        let plan_calls: Vec<ToolCall> = remaining_calls.iter().map(|(_i, c)| c.clone()).collect();
-        let plan = super::super::parallel_tools::ExecutionPlan::build(&plan_calls, &tool_classes);
+        let plan = super::super::parallel_tools::ExecutionPlan::build_indexed(
+            remaining_calls.iter().copied(),
+            &tool_classes,
+        );
         if plan.has_parallel_runs() {
             crate::logging::info(&format!(
                 "Tool execution plan: {} call(s) across {} run(s), includes parallel read-only runs",
@@ -352,17 +358,25 @@ impl Agent {
                     if interrupted {
                         // Add results for any call that has not produced
                         // one yet, then exit the turn cleanly.
-                        for (_index, call) in &remaining_calls {
-                            let already_reported = self.session.messages.iter().any(|m| {
-                                m.content.iter().any(|b| {
-                                    matches!(
-                                        b,
-                                        ContentBlock::ToolResult { tool_use_id, .. }
-                                            if *tool_use_id == call.id
-                                    )
-                                })
-                            });
-                            if already_reported {
+                        // Only this plan can be missing local results. Scan
+                        // history once, keeping references into the plan so no
+                        // message borrows survive the first history append.
+                        let mut missing: std::collections::HashSet<&str> = remaining_calls
+                            .iter()
+                            .map(|(_, call)| call.id.as_str())
+                            .collect();
+                        for message in self.session.messages.iter().rev() {
+                            for block in &message.content {
+                                if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+                                    missing.remove(tool_use_id.as_str());
+                                }
+                            }
+                            if missing.is_empty() {
+                                break;
+                            }
+                        }
+                        for &(_, call) in &remaining_calls {
+                            if !missing.remove(call.id.as_str()) {
                                 continue;
                             }
                             self.add_message(
@@ -590,7 +604,10 @@ impl Agent {
                             // batch.
 
                             // Add results for any remaining tools too
-                            for remaining_tc in &tool_calls[(pt.index + 1)..] {
+                            for &(index, remaining_tc) in &remaining_calls {
+                                if index <= pt.index {
+                                    continue;
+                                }
                                 self.add_message(
                                     Role::User,
                                     vec![ContentBlock::ToolResult {

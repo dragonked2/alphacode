@@ -331,6 +331,23 @@ fn test_journal_replay_salvages_glued_entries_on_torn_line() -> Result<()> {
     assert_eq!(loaded.messages.len(), 2);
     assert_eq!(loaded.messages[0].content_preview(), "first");
     assert_eq!(loaded.messages[1].content_preview(), "third");
+
+    // A valid record on either side of a broken fragment must survive,
+    // even when the final record has no newline. Replay in original order
+    // and never process the first record twice while resynchronizing.
+    let mut interrupted = lines[0].as_bytes().to_vec();
+    interrupted.extend_from_slice(&lines[0].as_bytes()[..split]);
+    interrupted.extend_from_slice(lines[1].as_bytes());
+    std::fs::write(&journal_path, interrupted)?;
+    for restored in [
+        Session::load_for_remote_startup(session_id)?,
+        Session::load(session_id)?,
+    ] {
+        assert_eq!(restored.messages.len(), 3);
+        assert_eq!(restored.messages[0].content_preview(), "first");
+        assert_eq!(restored.messages[1].content_preview(), "second \u{1f980}");
+        assert_eq!(restored.messages[2].content_preview(), "third");
+    }
     Ok(())
 }
 

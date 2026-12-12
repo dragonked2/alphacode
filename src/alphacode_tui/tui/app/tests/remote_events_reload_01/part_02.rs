@@ -76,11 +76,12 @@ fn test_remote_done_offers_manual_resume_when_the_updated_plan_is_unfinished() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
 
-        for (status, reply, plan_updated, expect_notice) in [
-            ("in_progress", "I will read the sample now.", true, true),
-            ("completed", "I read the sample.", true, false),
-            ("in_progress", "What's your preferred sample?", true, false),
-            ("in_progress", "Hello again.", false, false),
+        for (status, reply, plan_updated, daemon_notice, expect_notice) in [
+            ("in_progress", "I will read the sample now.", true, false, true),
+            ("in_progress", "I saved the checkpoint.", true, true, true),
+            ("completed", "I read the sample.", true, false, false),
+            ("in_progress", "What's your preferred sample?", true, false, false),
+            ("in_progress", "Hello again.", false, false, false),
         ] {
             let mut app = create_test_app();
             let mut remote = crate::alphacode_tui::tui::backend::RemoteConnection::dummy();
@@ -112,12 +113,29 @@ fn test_remote_done_offers_manual_resume_when_the_updated_plan_is_unfinished() {
                 output: "Saved one task".to_string(),
                 error: None,
             };
+            let notice = "Work remains unfinished. This turn is idle. Send Continue to resume from this checkpoint.";
             if plan_updated {
+                app.push_display_message(DisplayMessage::system(notice));
                 app.push_display_message(DisplayMessage::user("Read a sample greeting"));
                 app.handle_server_event(tool_done, &mut remote);
             } else {
                 app.handle_server_event(tool_done, &mut remote);
                 app.push_display_message(DisplayMessage::user("Hello again"));
+            }
+            if daemon_notice {
+                app.handle_server_event(
+                    crate::protocol::ServerEvent::Notification {
+                        from_session: "agent".into(),
+                        from_name: Some("agent".into()),
+                        notification_type: crate::protocol::NotificationType::Message {
+                            scope: Some("turn_end".into()),
+                            channel: None,
+                            tldr: None,
+                        },
+                        message: notice.into(),
+                    },
+                    &mut remote,
+                );
             }
             app.handle_server_event(
                 crate::protocol::ServerEvent::TextDelta {
@@ -143,9 +161,11 @@ fn test_remote_done_offers_manual_resume_when_the_updated_plan_is_unfinished() {
                     .any(|message| message.content.contains(reply))
             );
             assert_eq!(
-                messages.iter().any(|message| message.role == "system"
-                    && message.content.contains("Send Continue to resume")),
-                expect_notice,
+                messages.iter().rev()
+                    .take_while(|message| message.role != "user")
+                    .filter(|message| message.content.contains("Send Continue to resume"))
+                    .count(),
+                usize::from(expect_notice),
                 "unexpected recovery hint for {reply:?} ({status})",
             );
             assert!(!app.is_processing);

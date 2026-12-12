@@ -213,9 +213,12 @@ impl super::Agent {
     /// The session's todo-list state as `(has_todos, all_completed)`.
     /// An unreadable list reads as no tracked work: the latch machinery
     /// must never engage on a guess.
-    fn todo_completion_state(&self) -> (bool, bool) {
+    fn todo_completion_state(&mut self) -> (bool, bool) {
         match crate::todo::load_todos(&self.session.id) {
             Ok(todos) => {
+                self.budget_enforcer
+                    .checkpoint
+                    .refresh(&self.session.id, &todos);
                 let has_todos = !todos.is_empty();
                 let all_completed = has_todos
                     && todos
@@ -223,7 +226,12 @@ impl super::Agent {
                         .all(|todo| todo.status.eq_ignore_ascii_case("completed"));
                 (has_todos, all_completed)
             }
-            Err(_) => (false, false),
+            Err(_) => {
+                self.budget_enforcer
+                    .checkpoint
+                    .refresh(&self.session.id, &[]);
+                (false, false)
+            }
         }
     }
 
@@ -232,6 +240,9 @@ impl super::Agent {
     /// and must not latch this turn shut.
     pub(super) fn note_todo_baseline(&mut self) {
         let (has_todos, all_completed) = self.todo_completion_state();
+        self.budget_enforcer
+            .checkpoint
+            .capture_resume(&self.session.messages);
         self.budget_enforcer
             .note_todo_baseline(has_todos, all_completed);
     }
@@ -294,16 +305,20 @@ impl super::Agent {
         &mut self,
         call: &crate::alphacode_message_types::ToolCall,
     ) -> Option<String> {
+        if !self.budget_enforcer.has_completed_reads() {
+            return None;
+        }
+        let class = self
+            .registry
+            .execution_class_ref(&call.name, &call.input)
+            .await;
+        if class != crate::alphacode_tool_core::ToolExecutionClass::ReadOnly {
+            self.budget_enforcer.invalidate_completed_reads();
+            return None;
+        }
         let (content, completed_at_call) = self
             .budget_enforcer
             .completed_call_content(&call.name, &call.input)?;
-        let class = self
-            .registry
-            .execution_class(&call.name, call.input.clone())
-            .await;
-        if class != crate::alphacode_tool_core::ToolExecutionClass::ReadOnly {
-            return None;
-        }
         Some(format!(
             "[Repeated call — not re-executed] This exact {} call already completed at call \
              {completed_at_call} of this turn and its result is unchanged on record. Vary the \

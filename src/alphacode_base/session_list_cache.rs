@@ -18,10 +18,13 @@ static INVALIDATORS: LazyLock<RwLock<Vec<Invalidator>>> = LazyLock::new(|| RwLoc
 /// registers its cache-clearing function here (via `cli::startup`) so the
 /// server can request invalidation without referencing `tui`.
 pub fn register_invalidator(invalidator: Invalidator) {
-    INVALIDATORS
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(invalidator);
+    let mut callbacks = INVALIDATORS.write().unwrap_or_else(|e| e.into_inner());
+    if !callbacks
+        .iter()
+        .any(|&cb| std::ptr::fn_addr_eq(cb, invalidator))
+    {
+        callbacks.push(invalidator);
+    }
 }
 
 /// Invalidate every registered session-list cache. No-op if none are
@@ -29,8 +32,10 @@ pub fn register_invalidator(invalidator: Invalidator) {
 pub fn invalidate() {
     let invalidators = INVALIDATORS
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    for invalidator in invalidators.iter() {
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    // Invoke outside the registry lock so a callback can register another cache.
+    for invalidator in invalidators {
         invalidator();
     }
 }

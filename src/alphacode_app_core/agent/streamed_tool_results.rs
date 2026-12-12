@@ -80,11 +80,13 @@ impl Agent {
                 // path's `record_tool_result`: read-only results are this
                 // turn's recorded answers, and a todo write may have
                 // completed the turn's tracked work.
-                if self
-                    .registry
-                    .execution_class(&call.name, call.input.clone())
-                    .await
-                    == crate::alphacode_tool_core::ToolExecutionClass::ReadOnly
+                // A text-only replay cannot reconstruct image attachments.
+                if output.images.is_empty()
+                    && self
+                        .registry
+                        .execution_class_ref(&call.name, &call.input)
+                        .await
+                        == crate::alphacode_tool_core::ToolExecutionClass::ReadOnly
                 {
                     self.budget_enforcer.record_completed_call(
                         &call.name,

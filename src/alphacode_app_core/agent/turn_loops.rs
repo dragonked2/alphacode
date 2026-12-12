@@ -100,6 +100,7 @@ impl Agent {
         let mut context_limit_retries = 0u32;
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
+        let mut retried_empty_prompt = false;
         let mut announced_tool_continuations = 0u32;
         let mut deferred_work_continuations = 0u32;
         let mut security_report_corrections = 0u32;
@@ -302,6 +303,8 @@ impl Agent {
                 .then(|| Message::with_timestamps(messages_with_memory));
             let send_messages = stamped.as_deref().unwrap_or(messages_with_memory);
             let prompt_has_recent_tool_result = Self::messages_end_with_tool_result(send_messages);
+            let fresh_user_turn = !prompt_has_recent_tool_result
+                && crate::message::ends_with_fresh_user_turn(send_messages);
             self.last_status_detail = None;
             let stream = match self
                 .provider
@@ -583,6 +586,23 @@ impl Agent {
                 });
             }
 
+            if saw_message_end
+                && content_blocks.is_empty()
+                && reasoning_content.trim().is_empty()
+                && openai_reasoning_items.is_empty()
+                && generated_image_contexts.is_empty()
+                && openai_native_compaction.is_none()
+                && !self.is_graceful_shutdown()
+                && Self::retry_empty_user_reply(
+                    fresh_user_turn,
+                    provider_manages_tools,
+                    stop_reason.as_deref(),
+                    &mut retried_empty_prompt,
+                )
+            {
+                continue;
+            }
+
             let assistant_message_id = if !content_blocks.is_empty() {
                 crate::telemetry::record_assistant_response();
                 let token_usage = Some(crate::session::StoredTokenUsage {
@@ -796,11 +816,7 @@ impl Agent {
                 let mut tool_classes: Vec<ToolExecutionClass> =
                     Vec::with_capacity(cleared_tool_calls.len());
                 for tc in &cleared_tool_calls {
-                    tool_classes.push(
-                        self.registry
-                            .execution_class(&tc.name, tc.input.clone())
-                            .await,
-                    );
+                    tool_classes.push(self.registry.execution_class_ref(&tc.name, &tc.input).await);
                 }
 
                 let plan =
@@ -1247,6 +1263,14 @@ impl Agent {
             model: Some(self.provider.model()),
         }));
 
+        // Headless preflight runs before the whole plan. An earlier parallel
+        // group can repopulate the cache after that preflight.
+        if self.budget_enforcer.has_completed_reads()
+            && self.registry.execution_class_ref(&tc.name, &tc.input).await
+                != ToolExecutionClass::ReadOnly
+        {
+            self.budget_enforcer.invalidate_completed_reads();
+        }
         let result = self.registry.execute(&tc.name, tc.input.clone(), ctx).await;
         crate::telemetry::record_tool_call();
         self.unlock_tools_if_needed(&tc.name);
@@ -1299,11 +1323,10 @@ impl Agent {
                 // it enters history, is this turn's recorded answer to
                 // that question. An identical repeat is served from here
                 // (see `repetition_short_circuit`) instead of re-executed.
-                if self
-                    .registry
-                    .execution_class(&tc.name, tc.input.clone())
-                    .await
-                    == ToolExecutionClass::ReadOnly
+                // A text-only replay cannot reconstruct image attachments.
+                if output.images.is_empty()
+                    && self.registry.execution_class_ref(&tc.name, &tc.input).await
+                        == ToolExecutionClass::ReadOnly
                 {
                     self.budget_enforcer.record_completed_call(
                         &tc.name,

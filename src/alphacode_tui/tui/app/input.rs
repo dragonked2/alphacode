@@ -390,12 +390,21 @@ impl App {
         if self.pending_queued_dispatch || self.pending_turn || self.has_queued_followups() {
             return;
         }
-        let mut turn_messages = self
+        let current_turn = self
             .display_messages
             .iter()
             .rev()
-            .take_while(|message| message.role != "user")
-            .filter(|message| matches!(message.role.as_str(), "assistant" | "tool"));
+            .take_while(|message| message.role != "user");
+        // The daemon's turn-end notice can precede the final text flush.
+        // Only suppress our fallback for a notice in this same turn.
+        if current_turn.clone().any(|message| {
+            matches!(message.role.as_str(), "swarm" | "system")
+                && message.content.contains("Send Continue to resume")
+        }) {
+            return;
+        }
+        let mut turn_messages =
+            current_turn.filter(|message| matches!(message.role.as_str(), "assistant" | "tool"));
         if !turn_messages.next().is_some_and(|message| {
             message.role == "assistant"
                 && !message.content.trim().is_empty()

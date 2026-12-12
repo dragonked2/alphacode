@@ -11,6 +11,7 @@ import { sameImageSources } from '../utils/imageSource';
 export type PromptImage = [mime: string, data: string];
 
 export interface ChatMessage {
+  failureDetail?: string;
   id: string;
   sessionId?: string;
   role: 'user' | 'assistant';
@@ -41,8 +42,8 @@ export interface ToolCall {
 }
 
 /** Retain unchanged tool output without serializing potentially megabytes of logs. */
-function reconcileToolCalls(previous: ToolCall[] | undefined, incoming: ToolCall[] | undefined): ToolCall[] | undefined {
-  if (!previous || !incoming) return incoming;
+export function reconcileToolCalls(previous: ToolCall[] | undefined, incoming: ToolCall[] | undefined): ToolCall[] | undefined {
+  if (previous === incoming || !previous || !incoming) return incoming;
   let unchanged = previous.length === incoming.length;
   const tools = incoming.map((tool, index) => {
     const old = previous[index];
@@ -66,6 +67,7 @@ export interface AgentStatus {
 }
 
 export interface TodoItem {
+  waitingFor?: string;
   id: string;
   title: string;
   done: boolean;
@@ -602,6 +604,7 @@ function todoDisplayStatus(status: unknown, done: unknown): TodoDisplayStatus {
   if (value === 'in_progress' || value === 'in-progress' || value === 'running' || value === 'working' || value === 'active') return 'in_progress';
   if (value === 'failed' || value === 'error') return 'failed';
   if (value === 'blocked') return 'blocked';
+  if (value === 'cancelled' || value === 'canceled') return 'cancelled';
   return 'pending';
 }
 
@@ -629,6 +632,8 @@ class BridgeService {
   private ws: WebSocket | null = null;
   private status: ConnectionStatus = 'disconnected';
   private activeSessionId = '__companion__';
+  private selectionVersion = 0;
+  private expiredRequests = new Set<string>();
   private activeWorkingDir = '';
   private pollingTimer: ReturnType<typeof setTimeout> | null = null;
   private isBusy = false;
@@ -649,7 +654,13 @@ class BridgeService {
 
   private pendingRequests = new Map<
     string,
-    { resolve: (data: Record<string, unknown>) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    {
+      resolve: (data: Record<string, unknown>) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+      selection?: number;
+      transcript: boolean;
+    }
   >();
 
   private messageHandlers = new Set<MessageHandler>();
@@ -857,7 +868,9 @@ class BridgeService {
   private request<T extends Record<string, unknown> = Record<string, unknown>>(
     payload: Record<string, unknown>,
     timeoutMs = 30000,
+    signal?: AbortSignal,
   ): Promise<T> {
+    if (signal?.aborted) return Promise.reject(new DOMException('Request cancelled', 'AbortError'));
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Bridge is not connected'));
     }
@@ -871,14 +884,34 @@ class BridgeService {
     const wire = { ...payload, request_id: requestId };
 
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingRequests.delete(requestId);
-        reject(new Error(`Request timed out (${String(payload.action || 'unknown')})`));
-      }, timeoutMs);
-
+      const retire = (error: Error) => {
+        if (!this.pendingRequests.delete(requestId)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
+        // Bound the ids retained to discard replies to abandoned requests.
+        if (this.expiredRequests.size >= 512) {
+          const first = this.expiredRequests.values().next();
+          if (!first.done) this.expiredRequests.delete(first.value);
+        }
+        this.expiredRequests.add(requestId);
+        reject(error);
+      };
+      const cancel = () => retire(new DOMException('Request cancelled', 'AbortError'));
+      const timer = setTimeout(() => retire(new Error(
+        'Request timed out (' + String(payload.action || 'unknown') + ')',
+      )), timeoutMs);
+      signal?.addEventListener('abort', cancel, { once: true });
       this.pendingRequests.set(requestId, {
-        resolve: data => resolve(data as T),
-        reject,
+        resolve: data => {
+          signal?.removeEventListener('abort', cancel);
+          resolve(data as T);
+        },
+        selection: payload.action === 'resume_chat' ? this.selectionVersion : undefined,
+        transcript: payload.action === 'transcript',
+        reject: error => {
+          signal?.removeEventListener('abort', cancel);
+          reject(error);
+        },
         timer,
       });
 
@@ -887,6 +920,7 @@ class BridgeService {
       } catch (error) {
         clearTimeout(timer);
         this.pendingRequests.delete(requestId);
+        signal?.removeEventListener('abort', cancel);
         reject(error);
       }
     });
@@ -959,7 +993,18 @@ class BridgeService {
     return this.activeSessionId;
   }
 
+  private resetAssistantSnapshot() {
+    this.activeAssistantMsgId = null;
+    this.lastAssistantSignature = '';
+    this.lastAssistantText = '';
+    this.lastAssistantThinking = undefined;
+    this.lastAssistantTools = undefined;
+    this.lastAssistantImages = undefined;
+    this.lastAssistantStreaming = false;
+  }
+
   setActiveSessionId(sessionId: string) {
+    this.selectionVersion++;
     if (this.activeSessionId !== sessionId) {
       const known = this.modelInfo;
       this.activeSessionId = sessionId;
@@ -967,11 +1012,8 @@ class BridgeService {
       this.publishInputRequest(null);
       this.resetTurnTiming();
       this.resetWorkflow();
-      this.activeAssistantMsgId = null;
-      this.lastAssistantSignature = '';
-      this.lastAssistantTools = undefined;
-      this.lastAssistantImages = undefined;
-      this.lastAssistantStreaming = false;
+      this.resetAssistantSnapshot();
+      this.isBusy = false;
       this.modelInfo = {
         model: '',
         provider: '',
@@ -1017,7 +1059,8 @@ class BridgeService {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
 
     const now = Date.now();
-    if (this.activeStatusRequest) {
+    // An invalidated request cannot satisfy the current chat.
+    if (this.activeStatusRequest && this.statusSeq > this.minValidStatusSeq) {
       if (this.activeStatusRequest.deadline > now) return;
       if (this.workflowRequested) {
         this.resetWorkflow('Live workflow updates timed out. Retrying the current chat.');
@@ -1073,7 +1116,12 @@ class BridgeService {
         id: this.activeAssistantMsgId!,
         sessionId: this.activeSessionId,
         role: 'assistant',
-        content: `⚠️ ${message}`,
+        content: this.lastAssistantText.trim()
+          ? [this.lastAssistantText.trimEnd(), '⚠️ ' + message].join('\n\n')
+          : '⚠️ ' + message,
+        failureDetail: message,
+        toolCalls: this.lastAssistantTools,
+        images: this.lastAssistantImages,
         timestamp: Date.now(),
         isStreaming: false,
         workDurationMs: this.turnTiming.durationMs ?? undefined,
@@ -1085,6 +1133,7 @@ class BridgeService {
   private handleBackendResponse(data: Record<string, unknown>) {
     // 1. Correlated request_id resolution
     const reqId = typeof data.request_id === 'string' ? data.request_id : undefined;
+    if (reqId && this.expiredRequests.delete(reqId)) return;
     if (data.action === 'prompt' && reqId?.startsWith('prompt-')) {
       if (this.submittedPromptId === reqId && data.ok === false) {
         this.failStreamingTurn(String(data.error || 'The prompt could not be sent.'));
@@ -1124,8 +1173,14 @@ class BridgeService {
         pending.reject(new Error(String(data.error || data.stderr || 'Backend request failed')));
       } else {
         // Apply side-effect updates if present (e.g. git_action returns diff/status/git_branch)
-        this.applyBroadcastFields(data);
-        pending.resolve(data);
+        try {
+          if (pending.selection === undefined || pending.selection === this.selectionVersion) {
+            this.applyBroadcastFields(data, pending.transcript);
+          }
+          pending.resolve(data);
+        } catch (error) {
+          pending.reject(error instanceof Error ? error : new Error(String(error)));
+        }
       }
       return;
     }
@@ -1258,7 +1313,7 @@ class BridgeService {
     this.notify(this.turnTimingHandlers, handler => handler(next));
   }
 
-  private applyBroadcastFields(data: Record<string, unknown>) {
+  private applyBroadcastFields(data: Record<string, unknown>, deferTranscript = false) {
     if ((data.action === 'capabilities' || data.action === 'model_catalog' || data.action === 'model' || data.action === 'effort') &&
         typeof data.selected_session_id === 'string' &&
         data.selected_session_id !== this.activeSessionId &&
@@ -1484,7 +1539,7 @@ class BridgeService {
     }
 
     // Transcript
-    const transcriptPayload = this.parseTranscriptPayload(data);
+    const transcriptPayload = deferTranscript ? null : this.parseTranscriptPayload(data);
     if (transcriptPayload) {
       this.notify(this.transcriptHandlers, h => h(transcriptPayload));
     }
@@ -1507,7 +1562,15 @@ class BridgeService {
       const snapshot = JSON.stringify(wf);
       if (snapshot !== this.workflowSnapshot) {
         this.workflowSnapshot = snapshot;
-        const rawTodos = Array.isArray(wf.todos) ? wf.todos : [];
+        const rawTodos: Record<string, unknown>[] = Array.isArray(wf.todos)
+          ? wf.todos.filter(item => item && typeof item === 'object') : [];
+        const titles = new Map<string, string>();
+        for (const item of rawTodos) {
+          if (item.id != null) titles.set(String(item.id), String(item.content || item.title || item.id));
+        }
+        const completedIds = new Set(rawTodos
+          .filter(item => item.id != null && todoDisplayStatus(item.status, item.done) === 'completed')
+          .map(item => String(item.id)));
         const rawSwarm = Array.isArray(wf.swarm) ? wf.swarm : [];
         const rawMessages = Array.isArray(wf.messages) ? wf.messages : [];
         const plan = wf.swarm_plan as { items?: Array<{ content?: string; status?: string }> } | null;
@@ -1523,8 +1586,14 @@ class BridgeService {
           available: wf.available !== false,
           detail: typeof wf.detail === 'string' ? wf.detail : undefined,
           todos: rawTodos.map((item: Record<string, unknown>, index: number) => {
-            const status = todoDisplayStatus(item.status, item.done);
+            const rawStatus = todoDisplayStatus(item.status, item.done);
+            const dependency = (rawStatus === 'in_progress' || rawStatus === 'pending' || rawStatus === 'blocked')
+              && Array.isArray(item.blocked_by)
+              ? item.blocked_by.find(id => id != null && !completedIds.has(String(id)))
+              : undefined;
+            const status = dependency != null ? 'blocked' : rawStatus;
             return {
+              waitingFor: dependency == null ? undefined : titles.get(String(dependency)) || String(dependency),
               id: String(item.id ?? index),
               title: String(item.content || item.title || ''),
               done: status === 'completed',
@@ -1704,7 +1773,7 @@ class BridgeService {
         ? activeBackendSession.detail.trim()
         : '';
     const turnError = !effectiveBusy ? ownedError || sessionDetailError : '';
-    const completed = isOwnedActive && !effectiveBusy && data.owned_completed === true;
+    const completed = isOwnedActive && !effectiveBusy && !turnError && data.owned_completed === true;
 
     let displayContent = assistantText;
     if (turnError) {
@@ -1782,6 +1851,7 @@ class BridgeService {
       sessionId: msgSessionId,
       role: 'assistant',
       content: displayContent,
+      failureDetail: turnError || undefined,
       timestamp: Date.now(),
       thinking: thinkingText,
       thinkingActive,
@@ -2032,15 +2102,14 @@ class BridgeService {
   private resetOwnedChat(selectReplacement: boolean) {
     this.currentOwnedSessionId = '';
     if (!selectReplacement) return;
+    this.selectionVersion++;
     this.activeSessionId = '__companion__';
     this.submittedPromptId = undefined;
     this.publishInputRequest(null);
     this.resetTurnTiming();
     this.resetWorkflow();
     this.minValidStatusSeq = this.statusSeq;
-    this.activeAssistantMsgId = null;
-    this.lastAssistantSignature = '';
-    this.lastAssistantStreaming = false;
+    this.resetAssistantSnapshot();
     this.isBusy = false;
     this.seedPreferredModel('__companion__', this.modelInfo);
     this.pollStatus();
@@ -2066,17 +2135,25 @@ class BridgeService {
     // An older backend sends a tool's output as its own `tool` row. It belongs to the assistant turn
     // that called it, so fold it in rather than letting it read as a message the user sent.
     const rawMsgs: Array<Record<string, unknown>> = [];
+    let appendedTools: unknown[] | undefined;
     for (const row of rawRows) {
+      if (!row || typeof row !== 'object') continue;
       if (row.role !== 'tool') {
+        appendedTools = undefined;
         rawMsgs.push(row);
         continue;
       }
       const entry = { name: 'tool', status: 'done', ...row, result: row.text ?? row.content };
       const owner = rawMsgs[rawMsgs.length - 1];
       if (owner && owner.role === 'assistant') {
-        owner.tools = [...(Array.isArray(owner.tools) ? owner.tools : []), entry];
+        if (!appendedTools) {
+          appendedTools = Array.isArray(owner.tools) ? [...owner.tools] : [];
+          rawMsgs[rawMsgs.length - 1] = { ...owner, tools: appendedTools };
+        }
+        appendedTools.push(entry);
       } else {
-        rawMsgs.push({ role: 'assistant', text: '', tools: [entry] });
+        appendedTools = [entry];
+        rawMsgs.push({ role: 'assistant', text: '', tools: appendedTools });
       }
     }
     const messageCount = typeof tObj.message_count === 'number' ? tObj.message_count : rawMsgs.length;
@@ -2091,10 +2168,10 @@ class BridgeService {
         typeof m.thinking === 'string' && m.thinking.trim() ? m.thinking.trim() : undefined;
       const rawTools = Array.isArray(m.tools) ? m.tools : undefined;
       const toolCalls: ToolCall[] | undefined = rawTools?.map((tc: Record<string, unknown>, tcIdx: number) => ({
-        id: String(tc.id || `${sessionId}-tool-${idx}-${tcIdx}`),
+        id: String(tc.id || `${sessionId}-tool-${windowOffset + idx}-${tcIdx}`),
         name: String(tc.name || tc.tool || 'tool'),
         args: (tc.args && typeof tc.args === 'object' ? tc.args : {}) as Record<string, unknown>,
-        result: tc.result ? String(tc.result) : undefined,
+        result: tc.result == null ? undefined : String(tc.result),
         status: (tc.status as ToolCall['status']) || 'done',
       }));
 
@@ -2118,9 +2195,10 @@ class BridgeService {
   }
 
   async resumeChat(sessionId: string): Promise<void> {
-    this.activeAssistantMsgId = null;
-    this.lastAssistantSignature = '';
-    this.lastAssistantStreaming = false;
+    const version = ++this.selectionVersion;
+    this.submittedPromptId = undefined;
+    this.publishInputRequest(null);
+    this.resetAssistantSnapshot();
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = false;
     if (this.activeSessionId !== sessionId) {
@@ -2130,12 +2208,10 @@ class BridgeService {
     this.activeSessionId = sessionId;
 
     const res = await this.request({ action: 'resume_chat', session_id: sessionId });
-    if (this.activeSessionId !== sessionId) return;
+    if (version !== this.selectionVersion || this.activeSessionId !== sessionId) return;
     this.updateOwnedSessionId(sessionId);
     this.minValidStatusSeq = this.statusSeq;
-    this.activeAssistantMsgId = null;
-    this.lastAssistantSignature = '';
-    this.lastAssistantStreaming = false;
+    this.resetAssistantSnapshot();
     this.isBusy = false;
     if (res.transcript && !res.session_id) {
       const payload = this.parseTranscriptPayload(res, sessionId);
@@ -2166,7 +2242,7 @@ class BridgeService {
     const res = await this.request({ action: 'transcript', session_id: sessionId });
     const payload = this.parseTranscriptPayload(res, sessionId);
     if (!payload) throw new Error('The conversation transcript was unavailable.');
-    if (!res.session_id) this.notify(this.transcriptHandlers, handler => handler(payload));
+    this.notify(this.transcriptHandlers, handler => handler(payload));
     return payload;
   }
 
@@ -2295,10 +2371,11 @@ class BridgeService {
     return entry.promise;
   }
 
-  async fetchFiles(query: string, workingDir: string): Promise<string[]> {
+  async fetchFiles(query: string, workingDir: string, limit = 100): Promise<string[]> {
+    if (limit <= 0) return [];
     const { files } = await this.listWorkspaceEntries(workingDir);
     const needle = query.toLowerCase().trim().replace(/\\/g, '/');
-    if (!needle) return files.slice(0, 100);
+    if (!needle) return files.slice(0, limit);
     let normalized = this.workspaceSearchPaths.get(files);
     if (!normalized) {
       normalized = [];
@@ -2309,7 +2386,7 @@ class BridgeService {
       const path = files[index];
       const searchable = normalized[index] ?? (normalized[index] = path.toLowerCase().replace(/\\/g, '/'));
       if (searchable.includes(needle)) matches.push(path);
-      if (matches.length === 100) break;
+      if (matches.length >= limit) break;
     }
     return matches;
   }
@@ -2328,7 +2405,7 @@ class BridgeService {
       path: path.replace(/\\/g, '/'),
       working_dir: workingDir,
       session_id: this.activeSessionId,
-    });
+    }, 30000, signal);
     if (signal?.aborted) throw new DOMException('Preview cancelled', 'AbortError');
     const binary = atob(result.data);
     const bytes = new Uint8Array(binary.length);
@@ -3106,6 +3183,8 @@ class BridgeService {
   }
 
   disconnect() {
+    this.selectionVersion++;
+    this.resetAssistantSnapshot();
     this.clearConnectionTimer();
     this.reconnectAttempts = 0;
     this.workspaceFileCache = undefined;

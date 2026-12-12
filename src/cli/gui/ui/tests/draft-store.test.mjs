@@ -71,3 +71,34 @@ test('a storage backend that throws never breaks typing', () => {
   saveDrafts(hostile, {}); // must not throw
   assert.deepEqual(loadDrafts(null), {});
 });
+
+test('acknowledging a queued message preserves concurrent edits and other chats', () => {
+  const drafts = { a: 'revised message', b: 'other chat' };
+  assert.equal(store.acknowledgeDraft(drafts, 'a', 'sent message'), drafts);
+  assert.deepEqual(store.acknowledgeDraft(drafts, 'a', 'revised message'), { b: 'other chat' });
+  const original = { id: 'old' };
+  const added = { id: 'new' };
+  assert.deepEqual(store.removeSubmittedFiles([original, added], [original]), [added]);
+});
+
+test('history deduplicates per draft and bounds retained paste size', () => {
+  let history = store.recordPrompt([], 'a', 'same');
+  history = store.recordPrompt(history, 'b', 'same');
+  history = store.recordPrompt(history, 'a', 'same');
+  assert.deepEqual(history.map(item => item.key), ['b', 'a']);
+  const huge = 'x'.repeat(1024 * 1024);
+  assert.equal(store.recordPrompt(history, 'a', huge + '!'), history);
+  assert.deepEqual(store.recordPrompt(history, 'a', huge), [{ key: 'a', text: huge }]);
+  for (let i = 0; i < 300; i++) history = store.recordPrompt(history, 'a', String(i));
+  assert.equal(history.length, 200);
+  assert.equal(history[199].text, '299');
+});
+
+test('storage failure preserves the last saved draft and reports failure', () => {
+  const storage = fakeStorage();
+  assert.equal(saveDrafts(storage, { a: 'original' }), true);
+  storage.setItem = () => { throw new Error('quota exceeded'); };
+  assert.equal(saveDrafts(storage, { a: 'edited' }), false);
+  assert.deepEqual(loadDrafts(storage), { a: 'original' });
+  assert.equal(saveDrafts(null, { a: 'edited' }), false);
+});

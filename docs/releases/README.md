@@ -21,3 +21,6 @@ security hunt activation and evidence, browser and streaming stability, GUI/TUI
 improvements, and bounded shell-output capture. See the root changelog for notes.
 Publication requires green CI on the exact tagged revision, verified signed
 Windows artifacts, archive checksums, and clean-install checks.
+
+Version **1.1.43** is in preparation. See the [changelog](../../CHANGELOG.md#1143)
+for model picker, command palette and chat layout changes.

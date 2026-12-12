@@ -377,6 +377,43 @@ pub fn tokenize(command: &str) -> Vec<Token> {
                 if substitution_depth > 0 || in_backticks {
                     has_content = true;
                     current.push('<');
+                } else if chars.peek() == Some(&'<') {
+                    chars.next();
+                    if chars.peek() == Some(&'<') {
+                        // `<<<` is a here-string: its word stays on the same
+                        // line and is an ordinary operand, not a heredoc body.
+                        // Treating it as a heredoc would swallow the rest of
+                        // the command looking for a terminator that never
+                        // comes.
+                        chars.next();
+                        flush!();
+                    } else {
+                        // A heredoc: `<<` or `<<-`. Its body is *stdin data*,
+                        // not shell — with one exception: when the command
+                        // consuming it is a shell or interpreter (`bash
+                        // <<EOF`, `python <<EOF`), the body is a program and
+                        // must still be assessed. Skipping it unconditionally
+                        // would have removed a real detection path.
+                        let strip_tabs = if chars.peek() == Some(&'-') {
+                            chars.next();
+                            true
+                        } else {
+                            false
+                        };
+                        flush!();
+                        if !heredoc_feeds_an_interpreter(&tokens) {
+                            skip_heredoc_body(&mut chars, strip_tabs);
+                            // The terminator line ends the command in a real
+                            // shell; the newline that followed it was consumed
+                            // with the body. Without re-emitting a separator,
+                            // `cat <<EOF ... EOF\nrm -rf x` would tokenize the
+                            // trailing command into the *same* segment, hidden
+                            // behind `cat`.
+                            let mut op = Token::word("\n");
+                            op.is_operator = true;
+                            tokens.push(op);
+                        }
+                    }
                 } else {
                     flush!()
                 }
@@ -421,6 +458,126 @@ pub fn tokenize(command: &str) -> Vec<Token> {
     flush!();
 
     tokens
+}
+
+/// Whether a heredoc's body feeds a shell or interpreter, in which case the
+/// body is a program rather than data and must stay in the token stream.
+///
+/// Conservative on purpose: it looks at the program words already collected in
+/// the current segment plus the word being built. A false positive only costs
+/// the old behaviour (the body is tokenized), while a false negative would
+/// skip genuine interpreter input.
+fn heredoc_feeds_an_interpreter(tokens: &[Token]) -> bool {
+    tokens.iter().any(|token| {
+        let name = token.basename();
+        crate::alphacode_command_risk::SHELL_COMMANDS.contains(&name.as_str())
+            || matches!(
+                name.as_str(),
+                "python"
+                    | "python3"
+                    | "python2"
+                    | "perl"
+                    | "ruby"
+                    | "node"
+                    | "nodejs"
+                    | "php"
+                    | "lua"
+                    | "osascript"
+                    | "awk"
+                    | "gawk"
+            )
+    })
+}
+
+/// Consume a heredoc body from the character stream.
+///
+/// Called with the cursor just past the `<<` (and any `-`). Reads the
+/// delimiter word from the remainder of the current line — the delimiter is
+/// the next word, optionally quoted (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) — then
+/// discards every following line until one whose entire content (after
+/// stripping a leading tab for `<<-`) equals that delimiter.
+///
+/// This is intentionally forgiving. If no delimiter word can be read, or the
+/// terminator never appears, the rest of the stream is consumed rather than
+/// mis-parsed as shell. Consuming too much can only make the analyser *less*
+/// certain about a later command on the same line — which the opaque-path
+/// machinery already fails loud on — whereas consuming too little is the
+/// false-positive flood this exists to stop. Either way, nothing inside a
+/// heredoc body is ever treated as a redirect target or an operand.
+///
+/// Multiple heredocs always appear on one line (`cat <<A <<B`); the shell
+/// collects their bodies in order. The first body's terminator is where this
+/// returns, so the second heredoc's `<<B` is skipped along with the first
+/// body — acceptable, since a second heredoc on the same line is rare and the
+/// worst case is a later command being graded opaque.
+fn skip_heredoc_body(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, strip_tabs: bool) {
+    // Read the delimiter from the rest of the current line.
+    let mut delimiter = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    while let Some(&c) = chars.peek() {
+        match c {
+            '\n' => break,
+            '\'' | '"' if quote.is_none() && !started => {
+                quote = Some(c);
+                started = true;
+                chars.next();
+            }
+            '\'' | '"' if quote == Some(c) => {
+                quote = None;
+                chars.next();
+            }
+            '\\' => {
+                chars.next();
+                if let Some(&next) = chars.peek() {
+                    delimiter.push(next);
+                    chars.next();
+                    started = true;
+                }
+            }
+            ' ' | '\t' if quote.is_none() => {
+                if started {
+                    // Whitespace ends an unquoted delimiter.
+                    break;
+                }
+                chars.next();
+            }
+            _ => {
+                delimiter.push(c);
+                chars.next();
+                started = true;
+            }
+        }
+    }
+    if delimiter.is_empty() {
+        // Malformed (`<< ` at end of input): nothing to match, so leave the
+        // remaining stream alone rather than swallow real commands.
+        return;
+    }
+    // A newline separates the delimiter from the body; if the line simply
+    // ended the heredoc still begins on the next line, so consume it.
+    if chars.peek() == Some(&'\n') {
+        chars.next();
+    }
+    // Discard body lines until the terminator.
+    let mut line = String::new();
+    for c in chars.by_ref() {
+        if c == '\n' {
+            let candidate = if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line.as_str()
+            };
+            if candidate.trim_end_matches('\r') == delimiter {
+                return;
+            }
+            line.clear();
+        } else {
+            line.push(c);
+        }
+    }
+    // Unterminated heredoc: the whole remainder was the body (already
+    // consumed). Nothing further to do.
 }
 
 #[cfg(test)]

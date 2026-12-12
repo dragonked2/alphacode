@@ -43,21 +43,18 @@ impl InlineTailBuffer {
     pub(crate) fn set_live(&mut self, text: &str) {
         self.live.clear();
         // Bound both copying and retained memory to the visible suffix.
-        let start = text
-            .char_indices()
-            .rev()
-            .nth(MAX_CHARS - 1)
-            .map_or(0, |(offset, _)| offset);
-        self.live.push_str(&text[start..]);
+        self.live.push_str(visible_suffix(text));
     }
 
     /// Commit the live text into the rolling buffer (end of a message) and
     /// clear it. Empty/whitespace-only live text is discarded.
     pub(crate) fn commit_live(&mut self) {
-        let live = std::mem::take(&mut self.live);
+        let mut live = std::mem::take(&mut self.live);
         for line in live.lines().filter(|l| !l.trim().is_empty()) {
             self.push_committed(line.to_string());
         }
+        live.clear();
+        self.live = live;
     }
 
     /// Discard the live text (mid-stream retry rollback replays from the top).
@@ -96,24 +93,32 @@ impl InlineTailBuffer {
     /// Render the tail for the bus: committed lines then live lines, bounded
     /// to the last [`MAX_LINES`] lines / [`MAX_CHARS`] chars.
     pub(crate) fn render(&self) -> String {
-        let live_lines = self
+        // Walk backwards so old lines never enter the outgoing allocation.
+        let mut lines = [""; MAX_LINES];
+        let mut count = 0;
+        let mut bytes = 0;
+        for line in self
             .live
             .lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect::<Vec<_>>();
-        let mut lines: Vec<&str> = self
-            .committed
-            .iter()
-            .map(String::as_str)
-            .chain(live_lines)
-            .collect();
-        if lines.len() > MAX_LINES {
-            lines.drain(..lines.len() - MAX_LINES);
+            .rev()
+            .filter(|line| !line.trim().is_empty())
+            .chain(self.committed.iter().rev().map(String::as_str))
+            .take(MAX_LINES)
+        {
+            lines[count] = line;
+            bytes += line.len();
+            count += 1;
         }
-        let mut tail = lines.join("\n");
-        if tail.len() > MAX_CHARS {
-            let start = floor_char_boundary(&tail, tail.len() - MAX_CHARS);
-            tail = tail[start..].to_string();
+        let mut tail = String::with_capacity(bytes + count.saturating_sub(1));
+        for line in lines[..count].iter().rev() {
+            if !tail.is_empty() {
+                tail.push('\n');
+            }
+            tail.push_str(line);
+        }
+        let excess = tail.len() - visible_suffix(&tail).len();
+        if excess > 0 {
+            tail.drain(..excess);
         }
         tail
     }
@@ -171,16 +176,17 @@ fn humanize_secs(secs: f64) -> String {
     }
 }
 
-/// Largest byte index `<= index` that is a UTF-8 char boundary in `text`.
-fn floor_char_boundary(text: &str, index: usize) -> usize {
-    if index >= text.len() {
-        return text.len();
+/// Use the same character budget for live and committed Unicode text.
+fn visible_suffix(text: &str) -> &str {
+    if text.len() <= MAX_CHARS {
+        return text;
     }
-    let mut boundary = index;
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    boundary
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(MAX_CHARS - 1)
+        .map_or(0, |(offset, _)| offset);
+    &text[start..]
 }
 
 #[cfg(test)]
@@ -195,7 +201,7 @@ mod tests {
         assert_eq!(tail.live.chars().count(), MAX_CHARS);
         assert!(text.ends_with(&tail.live));
         tail.commit_live();
-        assert!(tail.render().chars().count() <= MAX_CHARS);
+        assert_eq!(tail.render().chars().count(), MAX_CHARS);
         assert!(text.ends_with(&tail.render()));
     }
 

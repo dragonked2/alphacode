@@ -3,30 +3,49 @@ interface SearchMessage {
   content: string;
 }
 
+const SEARCH_CACHE_UNITS = 4 * 1024 * 1024;
+
 /** Retain lowercase text only while search is active. Streaming invalidates
  * only the changed messages, rather than normalizing the entire history. */
 export class ConversationSearch {
-  private cache = new Map<string, { content: string; lower: string }>();
+  private cache = new Map<string, { content: string; lower?: string; query: string; hit: boolean; seen: number }>();
+  private generation = 0;
   private matches: string[] = [];
 
   find(messages: readonly SearchMessage[], query: string): string[] {
     const needle = query.trim().toLowerCase();
+    if (!needle && !this.cache.size && !this.matches.length) return this.matches;
     const next: string[] = [];
     if (!needle) {
       this.cache.clear();
     } else {
-      const live = new Set<string>();
+      const generation = ++this.generation;
+      let remaining = SEARCH_CACHE_UNITS;
       for (const message of messages) {
-        live.add(message.id);
         let entry = this.cache.get(message.id);
         if (!entry || entry.content !== message.content) {
-          entry = { content: message.content, lower: message.content.toLowerCase() };
+          entry = { content: message.content, query: '', hit: false, seen: generation };
           this.cache.set(message.id, entry);
         }
-        if (entry.lower.includes(needle)) next.push(message.id);
+        entry.seen = generation;
+        if (entry.query !== needle) {
+          entry.query = needle;
+          const lower = entry.lower ?? message.content.toLowerCase();
+          entry.hit = lower.includes(needle);
+          if (lower.length <= remaining) entry.lower = lower;
+        }
+        // Keep hit flags even for very large messages. Streaming a new
+        // answer must not rescan older file bodies on every delta.
+        if (entry.lower !== undefined) {
+          if (entry.lower.length > remaining) delete entry.lower;
+          else remaining -= entry.lower.length;
+        }
+        if (entry.hit) next.push(message.id);
       }
-      for (const id of this.cache.keys()) {
-        if (!live.has(id)) this.cache.delete(id);
+      if (this.cache.size > messages.length) {
+        for (const [id, entry] of this.cache) {
+          if (entry.seen !== generation) this.cache.delete(id);
+        }
       }
     }
     // Stable membership keeps navigation effects from restarting on each token.
@@ -35,4 +54,39 @@ export class ConversationSearch {
     }
     return this.matches;
   }
+}
+
+export const HISTORY_PAGE = 100;
+
+export interface HistoryRange {
+  start: number;
+  /** An open end includes new arrivals while reading the live page. */
+  end: number | null;
+}
+
+export function historyRange(total: number, target = total - 1): HistoryRange {
+  const start = Math.max(0, Math.min(total - HISTORY_PAGE, target - Math.floor(HISTORY_PAGE / 2)));
+  const end = start + HISTORY_PAGE;
+  return { start, end: end >= total ? null : end };
+}
+
+/** Locate the prompt preceding the first visible reply without mapping
+ *  every historical turn on each stream delta. */
+export function promptsForPage<T extends { role: string; content: string; images?: readonly string[] }>(
+  messages: readonly T[], start: number, end: number,
+): Array<T | undefined> {
+  const isPrompt = (item: T) => item.role === 'user' && (item.images?.length || item.content.trim());
+  let previous: T | undefined;
+  for (let i = start - 1; i >= 0; i--) {
+    if (isPrompt(messages[i])) {
+      previous = messages[i];
+      break;
+    }
+  }
+  const result: Array<T | undefined> = [];
+  for (let i = start; i < end; i++) {
+    result.push(previous);
+    if (isPrompt(messages[i])) previous = messages[i];
+  }
+  return result;
 }

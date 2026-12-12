@@ -4,7 +4,10 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::time::Instant;
 
-use super::journal::{PersistVectorMode, SessionJournalEntry, metadata_requires_snapshot};
+use super::journal::{
+    JournalAppend, PersistVectorMode, SessionJournalEntry, StartupJournalEntry,
+    metadata_requires_snapshot,
+};
 use super::storage_paths::{file_len_or_zero, session_journal_path_from_snapshot, session_path};
 use super::{MAX_SESSION_JOURNAL_BYTES, RemoteStartupSessionSnapshot, Session, SessionStartupStub};
 use crate::storage;
@@ -31,8 +34,11 @@ impl JournalReplayStats {
 /// `<torn json><complete entry json>\n` or `<entry json><entry json>\n`.
 /// Serialized entries always begin with `{"meta":` (struct field order), so
 /// scan for candidate starts and stream-parse consecutive complete entries
-/// from the first position that yields any.
-fn salvage_glued_journal_entries(line: &[u8], mut apply: impl FnMut(SessionJournalEntry)) -> usize {
+/// past each damaged fragment, skipping bytes already consumed.
+fn salvage_glued_journal_entries<T: serde::de::DeserializeOwned>(
+    line: &[u8],
+    mut apply: impl FnMut(T),
+) -> usize {
     const ENTRY_START: &[u8] = b"{\"meta\":";
     let mut salvaged = 0usize;
     let mut search_from = 0usize;
@@ -41,23 +47,16 @@ fn salvage_glued_journal_entries(line: &[u8], mut apply: impl FnMut(SessionJourn
             .position(|bytes| bytes == ENTRY_START)
     }) {
         let candidate_start = search_from + rel;
-        let mut stream = serde_json::Deserializer::from_slice(&line[candidate_start..])
-            .into_iter::<SessionJournalEntry>();
-        let mut parsed = Vec::new();
-        for item in &mut stream {
-            match item {
-                Ok(entry) => parsed.push(entry),
-                Err(_) => break,
-            }
-        }
-        if !parsed.is_empty() {
-            salvaged += parsed.len();
-            for entry in parsed {
-                apply(entry);
-            }
-            break;
-        }
+        let mut stream =
+            serde_json::Deserializer::from_slice(&line[candidate_start..]).into_iter::<T>();
+        // A second torn fragment can follow a valid record on the same
+        // line. Advance past complete records exactly once, then resync.
         search_from = candidate_start + ENTRY_START.len();
+        while let Some(Ok(entry)) = stream.next() {
+            search_from = candidate_start + stream.byte_offset();
+            apply(entry);
+            salvaged += 1;
+        }
     }
     salvaged
 }
@@ -73,16 +72,16 @@ fn salvage_glued_journal_entries(line: &[u8], mut apply: impl FnMut(SessionJourn
 /// line preserves the rest of the transcript; per-entry `meta` snapshots make
 /// later entries self-sufficient for metadata, and appended messages after a
 /// gap are far better than losing the whole tail.
-fn replay_journal_lines(
+fn replay_journal_lines<T: serde::de::DeserializeOwned>(
     journal_path: &Path,
-    mut apply: impl FnMut(SessionJournalEntry),
+    mut apply: impl FnMut(T),
 ) -> Result<JournalReplayStats> {
     let mut stats = JournalReplayStats::default();
-    if !journal_path.exists() {
-        return Ok(stats);
-    }
-
-    let file = std::fs::File::open(journal_path)?;
+    let file = match std::fs::File::open(journal_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
+        Err(err) => return Err(err.into()),
+    };
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut line_number = 0;
@@ -93,7 +92,7 @@ fn replay_journal_lines(
             line.clear();
             continue;
         }
-        match serde_json::from_slice::<SessionJournalEntry>(trimmed) {
+        match serde_json::from_slice::<T>(trimmed) {
             Ok(entry) => {
                 stats.entries += 1;
                 apply(entry);
@@ -146,8 +145,34 @@ impl Session {
 
     fn checkpoint_snapshot(&mut self, snapshot_path: &Path, journal_path: &Path) -> Result<()> {
         storage::write_json_fast(snapshot_path, self)?;
-        if journal_path.exists() {
-            let _ = std::fs::remove_file(journal_path);
+        // A successful snapshot already contains the journal. On Windows
+        // an open reader may prohibit deletion while allowing truncation.
+        // Never report a clean checkpoint while old records remain replayable.
+        if let Err(remove_error) = std::fs::remove_file(journal_path)
+            && remove_error.kind() != std::io::ErrorKind::NotFound
+        {
+            let truncate = std::fs::symlink_metadata(journal_path).and_then(|metadata| {
+                if !metadata.file_type().is_file() {
+                    return Err(std::io::Error::other("expected a regular session journal"));
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(journal_path)?
+                    .set_len(0)
+            });
+            if let Err(err) = truncate
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                // Force the next save to retry the whole checkpoint, even
+                // when this was a threshold-triggered snapshot after append.
+                self.mark_messages_full_dirty();
+                anyhow::bail!(
+                    "Snapshot saved but journal cleanup failed for {} (remove: {}, truncate: {}). Retry saving before reopening the session.",
+                    journal_path.display(),
+                    remove_error,
+                    err
+                );
+            }
         }
         self.reset_persist_state(true);
         // The journal was just truncated away, so the tracked size is zero.
@@ -280,7 +305,7 @@ impl Session {
         let journal_bytes = file_len_or_zero(&journal_path);
         let journal_start = Instant::now();
         let mut journal_entries = 0usize;
-        replay_journal_lines(&journal_path, |entry| {
+        replay_journal_lines(&journal_path, |entry: StartupJournalEntry| {
             journal_entries += 1;
             session.apply_journal_meta(entry.meta);
             session.messages.extend(entry.append_messages);
@@ -404,16 +429,13 @@ impl Session {
             )
         } else {
             let entry_build_start = Instant::now();
-            let entry = SessionJournalEntry {
-                meta: current_meta.clone(),
-                append_messages: self.messages[self.persist_state.messages_len..].to_vec(),
-                append_env_snapshots: self.env_snapshots[self.persist_state.env_snapshots_len..]
-                    .to_vec(),
-                append_memory_injections: self.memory_injections
-                    [self.persist_state.memory_injections_len..]
-                    .to_vec(),
-                append_replay_events: self.replay_events[self.persist_state.replay_events_len..]
-                    .to_vec(),
+            let entry = JournalAppend {
+                meta: &current_meta,
+                append_messages: &self.messages[self.persist_state.messages_len..],
+                append_env_snapshots: &self.env_snapshots[self.persist_state.env_snapshots_len..],
+                append_memory_injections: &self.memory_injections
+                    [self.persist_state.memory_injections_len..],
+                append_replay_events: &self.replay_events[self.persist_state.replay_events_len..],
             };
             let entry_build_ms = entry_build_start.elapsed().as_millis();
             let append_start = Instant::now();

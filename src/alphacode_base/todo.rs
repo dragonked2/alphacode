@@ -477,15 +477,46 @@ pub fn text_defers_remaining_work(text: &str) -> bool {
     false
 }
 
+/// Whether the reply's last non-empty line is a question.
+///
+/// Read by the continuation builder so the correction can name the actual
+/// shape ("you ended with a question") instead of the generic deferral
+/// wording, which is what made the nudge read like advice rather than a rule.
+pub fn text_ends_with_question(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .is_some_and(|last| last.ends_with(['?', '\u{061f}', '\u{ff1f}']))
+}
+
 /// Called after a terminal provider response with no executable tool calls.
 /// Actionable task state establishes unfinished work independently of language.
+///
+/// A trailing question is **never** a legal way to end a turn while actionable
+/// work remains. This used to carry a narrow phrase list ("should I
+/// continue", "want me to proceed", …) and an explicit exemption for every
+/// other question — "questions about a particular action, permission, cost or
+/// choice must reach the user". That exemption is what licensed the observed
+/// stop-and-ask loop: the model rephrased the same permission request as a
+/// concrete-sounding choice ("Which workspace should I use?", "Should I
+/// continue with deployment?"), which the exemption passed straight through to
+/// the user while the todo list still had open, runnable items.
+///
+/// The rule is now structural rather than lexical. If a decision is genuinely
+/// needed, the turn does not end on the question: the decision is recorded as
+/// a blocked item (with the specific request) and the remaining independent
+/// work continues. Asking is a tool-free act that stalls an authorized run, so
+/// it is treated exactly like an announced-but-not-executed continuation.
 pub fn turn_needs_continuation(text: &str, actionable_tasks: bool) -> bool {
     let last = text.lines().map(str::trim).rfind(|line| !line.is_empty());
     let Some(last) = last else {
         return false;
     };
-    if last.ends_with(['?', '؟', '？']) {
-        return false;
+    if last.ends_with(['?', '\u{061f}', '\u{ff1f}']) {
+        // No question ends a turn while work remains, whatever its shape or
+        // length. With no actionable work the question is the only path
+        // forward, so it stops normally.
+        return actionable_tasks;
     }
     actionable_tasks || text_defers_remaining_work(text)
 }
@@ -655,17 +686,26 @@ pub fn text_asks_permission_to_continue(text: &str) -> bool {
 
 /// True when the report carries the accounting a coverage-exhausted exit
 /// requires: what is blocked (with reasons) and what was not tested.
-/// Either heading may be a markdown heading or a plain label line.
+///
+/// Deliberately permissive about form. The report contract asks for findings
+/// and strong leads in the reply, with the accounting kept compact — "Not
+/// tested: kMeet, storage, races." is a complete answer, and demanding
+/// `## Blockers` / `## Not Tested` headings is what pushed the whole dead-end
+/// inventory into the operator's face.
 pub fn report_has_coverage_accounting(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let has_blockers = lower.contains("blockers")
         || lower.contains("blocked:")
         || lower.contains("## blocked")
-        || lower.contains("blocked items");
+        || lower.contains("blocked items")
+        || lower.contains("blocked —")
+        || lower.contains("blocked -");
     let has_not_tested = lower.contains("not tested")
         || lower.contains("not-tested")
         || lower.contains("untested coverage")
-        || lower.contains("untested:");
+        || lower.contains("untested:")
+        || lower.contains("not reached")
+        || lower.contains("out of scope");
     has_blockers && has_not_tested
 }
 
@@ -1595,9 +1635,12 @@ mod tests {
     fn hunt_question_ending_triggers_continuation_despite_generic_exemption() {
         // Transcript stop 1 shape: permission-asking for authorized work.
         let text = "Single-actor probes done. The second identity is blocked.\nWant me to proceed with the share-link tests?";
+        // The generic gate now blocks every turn-ending question while work
+        // remains; the hunt gate additionally classifies it so the
+        // continuation names the permission-asking shape.
         assert!(
-            !turn_needs_continuation(text, true),
-            "generic gate still exempts questions"
+            turn_needs_continuation(text, true),
+            "generic gate blocks a turn-ending question"
         );
         assert_eq!(
             hunt_turn_needs_continuation(text, &hunt_context()),
@@ -2799,7 +2842,42 @@ mod tests {
         assert!(!text_defers_remaining_work(
             "```markdown\n- [ ] Example\n```"
         ));
-        assert!(!turn_needs_continuation("هل تريد المتابعة؟", true));
-        assert!(!turn_needs_continuation("是否继续？", true));
+        assert!(turn_needs_continuation("هل تريد المتابعة؟", true));
+        assert!(turn_needs_continuation("是否继续？", true));
+        assert!(turn_needs_continuation("Should I continue?", true));
+        assert!(!turn_needs_continuation("Should I continue?", false));
+        // No question shape ends a turn while actionable work remains. The
+        // old exemption for "questions about a particular action, permission,
+        // cost or choice" is what let the model rephrase a permission request
+        // as a concrete-sounding choice and stop with work still open.
+        assert!(turn_needs_continuation(
+            "Should I continue with deployment?",
+            true
+        ));
+        assert!(turn_needs_continuation(
+            "- [x] Updated tests\n\nShould I continue?",
+            true
+        ));
+        assert!(!turn_needs_continuation(
+            "- [x] Updated tests\nShould I continue?",
+            false
+        ));
+        assert!(turn_needs_continuation(
+            "This requires approval.\nShould I continue?",
+            true
+        ));
+        assert!(turn_needs_continuation(
+            "Which branch?\nShould I continue?",
+            true
+        ));
+        assert!(turn_needs_continuation(
+            "Which workspace should I use?",
+            true
+        ));
+        // A long question is still a question: length is not an exemption.
+        assert!(turn_needs_continuation(
+            "I have finished mapping the surface and now need to know whether you would like me to continue testing the authenticated endpoints as the second account?",
+            true
+        ));
     }
 }

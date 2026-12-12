@@ -92,7 +92,8 @@ impl App {
                         tool_result_chars += msg.content.len();
                         if let Some(tool) = &msg.tool_data {
                             tool_call_count += 1;
-                            tool_call_chars += tool.name.len() + tool.input.to_string().len();
+                            tool_call_chars += tool.name.len()
+                                + crate::alphacode_compaction_core::tool_input_bytes(&tool.input);
                         }
                     }
                     _ => {}
@@ -141,7 +142,8 @@ impl App {
                         }
                         ContentBlock::ToolUse { name, input, .. } => {
                             tool_call_count += 1;
-                            tool_call_chars += name.len() + input.to_string().len();
+                            tool_call_chars += name.len()
+                                + crate::alphacode_compaction_core::tool_input_bytes(input);
                         }
                         ContentBlock::ToolResult { content, .. } => {
                             tool_result_count += 1;

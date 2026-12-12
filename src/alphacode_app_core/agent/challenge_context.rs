@@ -28,10 +28,10 @@ impl MissionKind {
                  banner header, cookie, or second account blocks only the specific tests that need \
                  it - do the independent permitted work first (passive reconnaissance, source or \
                  bundle review, API and documentation analysis, evidence capture) and record what \
-                 each step established. Ask the user only for a prerequisite that genuinely blocks \
-                 every remaining step, phrase it as one specific request, and continue everything \
-                 else while you wait. Do not repeat the scope summary back to the user, and do not \
-                 wait for permission for steps already authorized by the engagement.</system-reminder>"
+                 each step established. Never end the turn on a question: record a blocked \
+                 prerequisite as one specific request in the blocked list and keep working the \
+                 rest. Do not repeat the scope summary back to the user, and do not wait for \
+                 permission for steps already authorized by the engagement.</system-reminder>"
             }
         }
     }
@@ -505,7 +505,7 @@ mod tests {
         assert!(reminder.contains("instead of stopping to ask setup questions"));
         assert!(reminder.contains("blocks only the specific tests that need"));
         assert!(reminder.contains("do the independent permitted work first"));
-        assert!(reminder.contains("Ask the user only for a prerequisite"));
+        assert!(reminder.contains("Never end the turn on a question"));
         assert!(reminder.contains("Do not repeat the scope summary"));
     }
 

@@ -68,12 +68,13 @@ impl FrameReader {
                     FrameRead::Eof
                 });
             }
-            let end = available.iter().position(|&byte| byte == b'\n');
+            let end = memchr::memchr(b'\n', available);
             let count = end.map_or(available.len(), |index| index + 1);
             if !self.oversized {
                 if count > limit.saturating_sub(self.buffer.len()) {
                     self.oversized = true;
-                    self.buffer.clear();
+                    // Release the partial allocation while draining a rejected frame.
+                    self.buffer = Vec::new();
                 } else {
                     self.buffer.extend_from_slice(&available[..count]);
                 }

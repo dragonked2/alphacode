@@ -481,6 +481,20 @@ fn test_render_swarm_await_wake_message_as_compact_rail_free_summary() {
 }
 
 #[test]
+fn test_render_swarm_message_shows_one_resume_prompt() {
+    let notice =
+        "Work remains unfinished. This turn is idle. Send Continue to resume from this checkpoint.";
+    let msg = DisplayMessage::swarm("agent", notice);
+    let lines = render_swarm_message(&msg, 120, crate::config::DiffDisplayMode::Off);
+    let rendered = lines
+        .iter()
+        .map(extract_line_text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(rendered.matches(notice).count(), 1);
+}
+
+#[test]
 fn test_render_swarm_message_trims_extra_newlines() {
     crate::alphacode_tui::tui::markdown::set_center_code_blocks(false);
     let msg = DisplayMessage::swarm("Broadcast · coordinator", "\n\nPlan updated\n\n");

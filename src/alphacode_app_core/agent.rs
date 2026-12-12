@@ -19,6 +19,7 @@ mod provider;
 #[cfg(test)]
 pub(crate) mod recovery_fixtures;
 mod response_recovery;
+mod work_checkpoint;
 pub(crate) use response_recovery::{is_provider_busy_error, provider_error_continuation_delay};
 mod security_integration;
 pub(crate) use response_recovery::is_content_policy_rejection;
@@ -748,6 +749,10 @@ impl Agent {
                     let discarded_oversized_native =
                         manager.discard_oversized_openai_native_compaction();
                     let messages = {
+                        let checkpoint = &self.budget_enforcer.checkpoint;
+                        let resume_session = checkpoint
+                            .has_resume_request(&self.session.id)
+                            .then(|| self.session.id.clone());
                         let all_messages = self.session.provider_messages();
                         if self.provider.uses_alphacode_compaction() {
                             let action = manager
@@ -771,7 +776,21 @@ impl Agent {
                                 crate::compaction::CompactionAction::None => {}
                             }
                         }
-                        manager.messages_for_api_with(all_messages)
+                        let mut outgoing = manager.messages_for_api_with(all_messages);
+                        if let Some(session_id) = resume_session {
+                            checkpoint.restore_request(
+                                &session_id,
+                                manager.compacted_count(),
+                                &mut outgoing,
+                                || {
+                                    manager
+                                        .token_estimate_with(all_messages)
+                                        .saturating_add(768)
+                                        < manager.token_budget()
+                                },
+                            );
+                        }
+                        outgoing
                     };
                     let event = manager.take_compaction_event();
                     if event.is_some() || discarded_oversized_native {

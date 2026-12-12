@@ -69,3 +69,11 @@ test('turn timing formats and settles into terminal phases', () => {
   assert.equal(elapsedLabel('finished', 155_000, false), 'Finished in 02:35');
   assert.equal(elapsedLabel('working', 155_000, false), 'Working… 02:35');
 });
+
+test('cancelled tasks stay distinct from pending and failed work', () => {
+  for (const status of ['cancelled', 'canceled', 'CANCELLED']) {
+    assert.equal(normalizeTodoStatus({ status }), 'cancelled');
+  }
+  assert.equal(normalizeTodoStatus({ status: 'blocked' }), 'blocked');
+  assert.equal(normalizeTodoStatus({ status: 'failed' }), 'failed');
+});

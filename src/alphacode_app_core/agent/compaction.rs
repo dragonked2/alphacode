@@ -9,11 +9,10 @@ impl Agent {
     }
 
     pub fn poll_compaction_completion_event(&mut self) -> Option<CompactionEvent> {
-        let provider_messages = self.session.messages_for_provider();
         let compaction = self.registry.compaction();
         let event = match compaction.try_write() {
             Ok(mut manager) => {
-                let event = manager.poll_compaction_event_with(&provider_messages);
+                let event = manager.poll_compaction_event_with(self.session.provider_messages());
                 if event.is_some() {
                     self.sync_session_compaction_state_from_manager(&manager);
                 }
@@ -43,12 +42,12 @@ impl Agent {
         }
 
         let provider = self.provider.fork();
-        let messages = self.session.messages_for_provider();
         let compaction = self.registry.compaction();
 
         match compaction.try_write() {
             Ok(mut manager) => {
-                let stats = manager.stats_with(&messages);
+                let messages = self.session.provider_messages();
+                let stats = manager.stats_with(messages);
                 let status_msg = format!(
                     "**Context Status:**\n\
                     • Messages: {} (active), {} (total history)\n\
@@ -69,7 +68,7 @@ impl Agent {
                     }
                 );
 
-                match manager.force_compact_with(&messages, provider) {
+                match manager.force_compact_with(messages, provider) {
                     Ok(()) => (
                         format!(
                             "{}\n\n📦 **Compacting context** (manual) — summarizing older messages in the background to stay within the context window.\n\
@@ -366,9 +365,8 @@ impl Agent {
         }
         // Trigger background compaction to keep context healthy.
         let provider = self.provider.fork();
-        let messages = self.session.messages_for_provider();
         if let Ok(mut manager) = compaction.try_write() {
-            match manager.force_compact_with(&messages, provider) {
+            match manager.force_compact_with(self.session.provider_messages(), provider) {
                 Ok(()) => {
                     logging::info("Proactive compaction triggered: context usage above threshold");
                     true

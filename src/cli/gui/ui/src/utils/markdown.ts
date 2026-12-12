@@ -73,7 +73,7 @@ export function parseMarkdownParts(content: string): MarkdownPart[] {
     let rest = token.text;
     for (let tag = DETAILS_TAG.exec(rest); tag; tag = DETAILS_TAG.exec(rest)) {
       const before = rest.slice(0, tag.index);
-      if (before.trim()) pending.push(...parser.lexer(before));
+      if (before.trim()) pending = pending.concat(parser.lexer(before));
       flush();
       rest = rest.slice(tag.index + tag[0].length);
       if (tag[0].startsWith('</')) {
@@ -88,7 +88,7 @@ export function parseMarkdownParts(content: string): MarkdownPart[] {
         parts: [],
       });
     }
-    if (rest.trim()) pending.push(...parser.lexer(rest));
+    if (rest.trim()) pending = pending.concat(parser.lexer(rest));
   }
   flush();
   // A section the model never closed (still streaming) stays open around what has arrived.
@@ -130,21 +130,23 @@ export function sanitizeMarkdown(html: string, query?: string): string {
     if (!node.parentElement?.closest('pre, code')) nodes.push(node);
   }
   const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(escaped, 'gi');
   for (const node of nodes) {
-    const matches = Array.from(node.data.matchAll(new RegExp(escaped, 'gi')));
-    if (!matches.length) continue;
-    const fragment = document.createDocumentFragment();
+    const text = node.data;
+    let fragment: DocumentFragment | undefined;
     let offset = 0;
-    for (const match of matches) {
+    for (const match of text.matchAll(pattern)) {
+      fragment ??= document.createDocumentFragment();
       const start = match.index!;
-      fragment.append(document.createTextNode(node.data.slice(offset, start)));
+      fragment.append(document.createTextNode(text.slice(offset, start)));
       const mark = document.createElement('mark');
       mark.className = 'ac-search-mark';
       mark.textContent = match[0];
       fragment.append(mark);
       offset = start + match[0].length;
     }
-    fragment.append(document.createTextNode(node.data.slice(offset)));
+    if (!fragment) continue;
+    fragment.append(document.createTextNode(text.slice(offset)));
     node.replaceWith(fragment);
   }
   return serialize();

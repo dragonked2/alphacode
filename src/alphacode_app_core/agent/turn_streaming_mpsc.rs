@@ -123,6 +123,7 @@ impl Agent {
         let mut context_limit_retries = 0u32;
         let mut incomplete_continuations = 0u32;
         let mut empty_post_tool_continuations = 0u32;
+        let mut retried_empty_prompt = false;
         let mut announced_tool_continuations = 0u32;
         let mut deferred_work_continuations = 0u32;
         let mut security_report_corrections = 0u32;
@@ -350,6 +351,8 @@ impl Agent {
                 .then(|| Message::with_timestamps(messages_with_memory));
             let send_messages = stamped.as_deref().unwrap_or(messages_with_memory);
             let prompt_has_recent_tool_result = Self::messages_end_with_tool_result(send_messages);
+            let fresh_user_turn = !prompt_has_recent_tool_result
+                && crate::message::ends_with_fresh_user_turn(send_messages);
             let provider = Arc::clone(&self.provider);
             // Capture the model id the request was issued with. A provider may
             // transparently switch models mid-request (e.g. Anthropic's retired
@@ -734,7 +737,7 @@ impl Agent {
 
             // Add assistant message to history
             let mut content_blocks = Vec::new();
-            if !text_content.is_empty() {
+            if !text_content.trim().is_empty() {
                 content_blocks.push(ContentBlock::Text {
                     text: text_content.clone(),
                     cache_control: None,
@@ -757,6 +760,23 @@ impl Agent {
                     input: tc.input.clone(),
                     thought_signature: None,
                 });
+            }
+
+            if saw_message_end
+                && content_blocks.is_empty()
+                && reasoning_content.trim().is_empty()
+                && openai_reasoning_items.is_empty()
+                && generated_image_contexts.is_empty()
+                && openai_native_compaction.is_none()
+                && !self.is_graceful_shutdown()
+                && Self::retry_empty_user_reply(
+                    fresh_user_turn,
+                    provider_manages_tools,
+                    stop_reason.as_deref(),
+                    &mut retried_empty_prompt,
+                )
+            {
+                continue;
             }
 
             let assistant_message_id = if !content_blocks.is_empty() {

@@ -284,31 +284,32 @@ pub fn current_context_snapshot() -> LogContext {
 }
 
 fn context_prefix_for(ctx: &LogContext) -> String {
-    let mut parts = Vec::new();
-
-    if let Some(ref server) = ctx.server {
-        parts.push(format!("srv:{}", server));
+    let mut prefix = String::new();
+    let mut append = |label: &str, value: &str| {
+        prefix.push(if prefix.is_empty() { '[' } else { '|' });
+        prefix.push_str(label);
+        prefix.push_str(value);
+    };
+    if let Some(server) = &ctx.server {
+        append("srv:", server);
     }
-    if let Some(ref session) = ctx.session {
-        // Truncate on a character boundary. Session names can contain Unicode,
-        // so slicing the first 20 bytes can panic in the logging path.
-        let short = session.chars().take(20).collect::<String>();
-        parts.push(format!("ses:{short}"));
+    if let Some(session) = &ctx.session {
+        let end = session
+            .char_indices()
+            .nth(20)
+            .map_or(session.len(), |(i, _)| i);
+        append("ses:", &session[..end]);
     }
-    if let Some(ref provider) = ctx.provider {
-        parts.push(format!("prv:{}", provider));
+    if let Some(provider) = &ctx.provider {
+        append("prv:", provider);
     }
-    if let Some(ref model) = ctx.model {
-        // Just use first part of model name
-        let short = model.split('-').next().unwrap_or(model);
-        parts.push(format!("mod:{}", short));
+    if let Some(model) = &ctx.model {
+        append("mod:", model.split('-').next().unwrap_or(model));
     }
-
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("[{}] ", parts.join("|"))
+    if !prefix.is_empty() {
+        prefix.push_str("] ");
     }
+    prefix
 }
 
 /// The buffered log writer.

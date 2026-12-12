@@ -71,13 +71,15 @@ export function loadDrafts(storage: DraftStorage | null | undefined): Record<str
 export function saveDrafts(
   storage: DraftStorage | null | undefined,
   drafts: Record<string, string>,
-): void {
-  if (!storage) return;
+): boolean {
+  if (!storage) return false;
   try {
     if (Object.keys(drafts).length === 0) storage.removeItem(DRAFT_STORAGE_KEY);
     else storage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(pruneDrafts(drafts)));
+    return true;
   } catch {
-    // Quota exceeded or storage denied: drafts stay in memory for this session.
+    // Quota exceeded or storage denied. Leave the last good copy intact.
+    return false;
   }
 }
 
@@ -87,4 +89,39 @@ export function sessionDraftStorage(): DraftStorage | null {
   } catch {
     return null;
   }
+}
+
+export interface PromptHistoryItem {
+  key: string;
+  text: string;
+}
+
+/** Bound the whole window, including huge pasted prompts. Never truncate
+ * a recalled prompt, as sending a partial instruction can change its meaning. */
+export function recordPrompt(history: PromptHistoryItem[], key: string, text: string): PromptHistoryItem[] {
+  const limit = 1024 * 1024;
+  if (!text || text.length > limit) return history;
+  const next = [{ key, text }];
+  let size = text.length;
+  for (let i = history.length - 1; i >= 0 && next.length < 200; i--) {
+    const entry = history[i];
+    if (entry.key === key && entry.text === text) continue;
+    if (size + entry.text.length > limit) continue;
+    size += entry.text.length;
+    next.push(entry);
+  }
+  return next.reverse();
+}
+
+/** A late acknowledgement must not erase edits made while awaiting it. */
+export function acknowledgeDraft(
+  drafts: Record<string, string>, key: string, submitted: string,
+): Record<string, string> {
+  return drafts[key] === submitted ? setDraft(drafts, key, '') : drafts;
+}
+
+export function removeSubmittedFiles<T extends { id: string }>(current: T[], sent: T[]): T[] {
+  if (!sent.length || !current.length) return current;
+  const ids = new Set(sent.map(file => file.id));
+  return current.filter(file => !ids.has(file.id));
 }

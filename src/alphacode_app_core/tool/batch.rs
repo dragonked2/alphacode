@@ -6,10 +6,12 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const MAX_PARALLEL: usize = 20;
+const BATCH_TEXT_BYTES: usize = super::MAX_TOOL_OUTPUT_CHARS - 2_000;
+const COMPACT_SUCCESS_BYTES: usize = 768;
+const COMPACT_ERROR_BYTES: usize = 2048;
 
 pub(crate) fn generic_batch_schema() -> Value {
     json!({
@@ -17,6 +19,10 @@ pub(crate) fn generic_batch_schema() -> Value {
         "required": ["tool_calls"],
         "properties": {
             "intent": super::intent_schema_property(),
+            "compact": {
+                "type": "boolean",
+                "description": "Return short head/tail previews for checks where full output is unnecessary."
+            },
             "tool_calls": {
                 "type": "array",
                 "items": {
@@ -180,6 +186,8 @@ impl BatchTool {
 
 #[derive(Deserialize)]
 struct BatchInput {
+    #[serde(default)]
+    compact: bool,
     tool_calls: Vec<ToolCallInput>,
 }
 
@@ -261,6 +269,72 @@ fn normalize_batch_input(mut input: Value) -> Value {
     input
 }
 
+struct BatchResult {
+    index: usize,
+    failed: bool,
+    output: ToolOutput,
+}
+
+/// Give small results their full size before sharing the rest among large
+/// results. The order of completion must not change the output budget.
+fn result_budgets(sizes: &[usize], mut remaining: usize) -> Vec<usize> {
+    let mut order: Vec<_> = (0..sizes.len()).collect();
+    order.sort_unstable_by_key(|&i| (sizes[i], i));
+    let mut budgets = vec![0; sizes.len()];
+    for (rank, i) in order.into_iter().enumerate() {
+        budgets[i] = sizes[i].min(remaining / (sizes.len() - rank));
+        remaining -= budgets[i];
+    }
+    budgets
+}
+
+fn batch_preview(text: &str, budget: usize) -> String {
+    const GAP: &str = "\n... (truncated) ...\n";
+    let available = budget.saturating_sub(GAP.len());
+    let tail_bytes = available / 3;
+    let head = crate::util::truncate_str(text, available - tail_bytes);
+    let tail = text.len().saturating_sub(tail_bytes);
+    let tail = &text[text.ceil_char_boundary(tail)..];
+    format!("{head}{GAP}{tail}")
+}
+
+impl BatchTool {
+    async fn run_subcall(
+        &self,
+        ctx: &ToolContext,
+        subcalls: &[(usize, String, Value)],
+        progress: &Mutex<BatchExecutionProgress>,
+        index: usize,
+        compact: bool,
+    ) -> BatchResult {
+        let (_, name, input) = &subcalls[index];
+        let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, index, name));
+        record_batch_start(ctx, subcalls, progress, index).await;
+        let result = self.registry.execute(name, input.clone(), sub_ctx).await;
+        let failed = result.is_err();
+        record_batch_completion(ctx, subcalls, progress, index, name, failed).await;
+        let mut output = match result {
+            Ok(out) => out,
+            Err(error) => ToolOutput::new(super::agent_facing_error(name, &error)),
+        };
+        // Release large payloads as calls finish, before waiting for slow siblings.
+        let limit = match (compact, failed) {
+            (true, false) => COMPACT_SUCCESS_BYTES,
+            (true, true) => COMPACT_ERROR_BYTES,
+            _ => BATCH_TEXT_BYTES,
+        };
+        if output.output.len() > limit {
+            output.output = batch_preview(&output.output, limit);
+        }
+        output.metadata = None;
+        BatchResult {
+            index,
+            failed,
+            output,
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for BatchTool {
     fn name(&self) -> &str {
@@ -268,7 +342,7 @@ impl Tool for BatchTool {
     }
 
     fn description(&self) -> &str {
-        "Run multiple independent tool calls efficiently. Read-only calls run concurrently (up to 4); mutating and external-effect calls stay ordered. Use when calls do not depend on each other. Each sub-call has its own error handling."
+        "Group up to 20 independent calls in one turn. Read-only commands run concurrently within the configured cap. Writes and external effects stay ordered. Use compact for short previews."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -300,158 +374,76 @@ impl Tool for BatchTool {
         // Execute read-only groups concurrently and publish progress for each call.
         let num_tools = params.tool_calls.len();
         use futures::StreamExt;
-        let subcalls: Arc<Vec<(usize, String, Value)>> = Arc::new(
-            params
-                .tool_calls
-                .into_iter()
-                .enumerate()
-                .map(|(i, tc)| {
-                    let (tool_name, parameters) = tc.resolved_parameters();
-                    let tool_name = Registry::resolve_tool_name(&tool_name).to_string();
-                    (i, tool_name, parameters)
-                })
-                .collect(),
-        );
-        let progress = Arc::new(Mutex::new(BatchExecutionProgress::new(num_tools)));
-
-        // Start queued work as Pending. A subcall only becomes Running once
-        // its future is polled and is about to invoke the underlying tool.
+        let subcalls: Vec<_> = params
+            .tool_calls
+            .into_iter()
+            .enumerate()
+            .map(|(i, tc)| {
+                let (name, input) = tc.resolved_parameters();
+                (i, Registry::resolve_tool_name(&name).to_string(), input)
+            })
+            .collect();
+        let progress = Mutex::new(BatchExecutionProgress::new(num_tools));
         {
-            let progress = progress.lock().await;
-            publish_batch_progress(&ctx, &subcalls, &progress);
+            let initial = progress.lock().await;
+            publish_batch_progress(&ctx, &subcalls, &initial);
         }
 
-        let mut results: Vec<(usize, String, Result<ToolOutput>)> = Vec::with_capacity(num_tools);
-        let mut read_group: Vec<(usize, String, Value)> = Vec::new();
-
-        for (index, tool_name, parameters) in subcalls.iter() {
-            let class = self
-                .registry
-                .execution_class(tool_name, parameters.clone())
-                .await;
-            if class == ToolExecutionClass::ReadOnly {
-                read_group.push((*index, tool_name.clone(), parameters.clone()));
+        let cap = crate::alphacode_app_core::agent::parallel_tools::parallel_read_only_cap();
+        let mut results = Vec::with_capacity(num_tools);
+        let mut start = 0;
+        // The end sentinel drains the final read group through the same bounded
+        // scheduler as every prefix. Never dispatch across a mutation barrier.
+        for index in 0..=num_tools {
+            if let Some((_, name, input)) = subcalls.get(index)
+                && self.registry.execution_class_ref(name, input).await
+                    == ToolExecutionClass::ReadOnly
+            {
                 continue;
             }
-
-            // Flush the independent read-only prefix before any mutation. This
-            // preserves the caller's ordering barrier for writes and external
-            // effects while still overlapping safe work.
-            let pending = std::mem::take(&mut read_group);
-            let futures = pending.into_iter().map(|(i, name, input)| {
-                let registry = self.registry.clone();
-                let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, i, &name));
-                let progress = Arc::clone(&progress);
-                let subcalls = Arc::clone(&subcalls);
-                let progress_ctx = ctx.clone();
-                async move {
-                    record_batch_start(&progress_ctx, &subcalls, &progress, i).await;
-                    let result = registry.execute(&name, input, sub_ctx).await;
-                    record_batch_completion(
-                        &progress_ctx,
-                        &subcalls,
-                        &progress,
-                        i,
-                        &name,
-                        result.is_err(),
-                    )
-                    .await;
-                    (i, name, result)
+            if start < index {
+                let mut jobs = Vec::with_capacity(index - start);
+                for i in start..index {
+                    jobs.push(self.run_subcall(&ctx, &subcalls, &progress, i, params.compact));
                 }
-            });
-            let mut stream = futures::stream::iter(futures).buffer_unordered(
-                crate::alphacode_app_core::agent::parallel_tools::parallel_read_only_cap(),
-            );
-            while let Some((i, name, result)) = stream.next().await {
-                results.push((i, name, result));
+                let mut running = futures::stream::iter(jobs).buffer_unordered(cap);
+                while let Some(result) = running.next().await {
+                    results.push(result);
+                }
             }
-
-            record_batch_start(&ctx, &subcalls, &progress, *index).await;
-            let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, *index, tool_name));
-            let result = self
-                .registry
-                .execute(tool_name, parameters.clone(), sub_ctx)
-                .await;
-            record_batch_completion(
-                &ctx,
-                &subcalls,
-                &progress,
-                *index,
-                tool_name,
-                result.is_err(),
-            )
-            .await;
-            results.push((*index, tool_name.clone(), result));
+            if index < num_tools {
+                results.push(
+                    self.run_subcall(&ctx, &subcalls, &progress, index, params.compact)
+                        .await,
+                );
+            }
+            start = index + 1;
         }
 
-        // Final read-only suffix.
-        let pending = std::mem::take(&mut read_group);
-        let futures = pending.into_iter().map(|(i, name, input)| {
-            let registry = self.registry.clone();
-            let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, i, &name));
-            let progress = Arc::clone(&progress);
-            let subcalls = Arc::clone(&subcalls);
-            let progress_ctx = ctx.clone();
-            async move {
-                record_batch_start(&progress_ctx, &subcalls, &progress, i).await;
-                let result = registry.execute(&name, input, sub_ctx).await;
-                record_batch_completion(
-                    &progress_ctx,
-                    &subcalls,
-                    &progress,
-                    i,
-                    &name,
-                    result.is_err(),
-                )
-                .await;
-                (i, name, result)
-            }
-        });
-        let mut stream = futures::stream::iter(futures).buffer_unordered(
-            crate::alphacode_app_core::agent::parallel_tools::parallel_read_only_cap(),
-        );
-        while let Some((i, name, result)) = stream.next().await {
-            results.push((i, name, result));
-        }
-
-        // Restore original order for provider/model correlation.
-        results.sort_by_key(|(i, _, _)| *i);
-
-        // Format results: pre-size to avoid O(n^2) regrowth on large
-        // fan-outs (20 x 50KB outputs). Estimate 4KB per tool upfront.
-        let mut output = String::with_capacity(num_tools * 4096);
+        results.sort_unstable_by_key(|result| result.index);
+        let sizes: Vec<_> = results.iter().map(|r| r.output.output.len()).collect();
+        let budgets = result_budgets(&sizes, BATCH_TEXT_BYTES);
+        let mut output = String::with_capacity(budgets.iter().sum::<usize>() + num_tools * 48);
         let mut images = Vec::new();
-        let mut success_count = 0;
-        let mut error_count = 0;
         let mut failed_tools = Vec::new();
-
-        for (i, tool_name, result) in results {
-            // Single `format!` per subcall (not per chunk) is fine; the
-            // `with_capacity` above avoids regrowth on large outputs.
-            output.push_str(&format!("--- [{}] {} ---\n", i + 1, tool_name));
-            match result {
-                Ok(out) => {
-                    success_count += 1;
-                    images.extend(out.images);
-                    let max_per_tool = 50_000 / num_tools.max(1);
-                    if out.output.len() > max_per_tool {
-                        output.push_str(crate::util::truncate_str(&out.output, max_per_tool));
-                        output.push_str("...\n(truncated)");
-                    } else {
-                        output.push_str(&out.output);
-                    }
-                }
-                Err(e) => {
-                    error_count += 1;
-                    failed_tools.push(tool_name.clone());
-                    // Same recovery-hint treatment as top-level tool errors:
-                    // a sub-call that names its next step recovers in one
-                    // retry instead of two.
-                    output.push_str(&super::agent_facing_error(&tool_name, &e));
-                }
+        for (result, budget) in results.into_iter().zip(budgets) {
+            use std::fmt::Write as _;
+            let name = &subcalls[result.index].1;
+            let _ = writeln!(output, "--- [{}] {} ---", result.index + 1, name);
+            if result.failed {
+                failed_tools.push(name.as_str());
+            }
+            images.extend(result.output.images);
+            let text = result.output.output;
+            if text.len() > budget {
+                output.push_str(&batch_preview(&text, budget));
+            } else {
+                output.push_str(&text);
             }
             output.push_str("\n\n");
         }
+        let error_count = failed_tools.len();
+        let success_count = num_tools - error_count;
 
         if error_count > 0 {
             crate::logging::warn(&format!(
@@ -553,6 +545,23 @@ mod tests {
             graceful_shutdown_signal: None,
             execution_mode: ToolExecutionMode::Direct,
         }
+    }
+
+    #[test]
+    fn small_results_donate_unused_space_in_input_order() {
+        assert_eq!(result_budgets(&[1000, 10, 20, 1000], 100), [35, 10, 20, 35]);
+        assert_eq!(result_budgets(&[1, 2, 3], 100), [1, 2, 3]);
+        assert_eq!(result_budgets(&[100, 100, 100], 10), [3, 3, 4]);
+    }
+
+    #[test]
+    fn compact_previews_preserve_unicode_and_final_status() {
+        let text = format!("begin {} finished", "\u{754c}".repeat(10_000));
+        let preview = batch_preview(&text, COMPACT_SUCCESS_BYTES);
+        assert!(preview.len() <= COMPACT_SUCCESS_BYTES);
+        assert!(preview.starts_with("begin "));
+        assert!(preview.contains("(truncated)"));
+        assert!(preview.ends_with(" finished"));
     }
 
     #[test]

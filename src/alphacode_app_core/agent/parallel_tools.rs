@@ -1,10 +1,6 @@
 //! Parallel execution of independent read-only tool calls.
 //!
-//! The turn loop (`turn_loops.rs`) and the streaming loop
-//! (`turn_streaming_mpsc.rs`) both execute tool calls in a simple sequential
-//! `for` loop. When a model emits 3-5 parallel reads/greps (modern providers
-//! do this routinely), each 200-500 ms tool call stacks to 1-2.5 s of wall
-//! time that should be ~max(single call).
+//! Both the headless and streaming turn loops share this scheduler.
 //!
 //! This module partitions a batch of tool calls into consecutive runs of
 //! [`ToolExecutionClass::ReadOnly`] tools and executes each maximal run
@@ -21,7 +17,7 @@ use crate::alphacode_tool_core::ToolExecutionClass;
 /// Default maximum number of read-only tools that may execute concurrently
 /// within a single batch. Bounded fan-out reduces latency on read-heavy
 /// turns while preserving result order. The `batch` tool uses the same cap
-/// (`MAX_CONCURRENT_READ_ONLY` in `tool/batch.rs`).
+/// through the shared resolver.
 pub const PARALLEL_READ_ONLY_CAP: usize = 16;
 
 /// Environment override for [`PARALLEL_READ_ONLY_CAP`]
@@ -134,48 +130,36 @@ pub enum Run {
 impl ExecutionPlan {
     /// Build an execution plan from a slice of tool calls.
     pub fn build(calls: &[ToolCall], classes: &[ToolExecutionClass]) -> ExecutionPlan {
-        assert_eq!(
-            calls.len(),
-            classes.len(),
-            "ExecutionPlan::build requires parallel slices"
-        );
-        let mut runs: Vec<Run> = Vec::new();
-        let mut i = 0;
-        while i < calls.len() {
-            if classes[i] == ToolExecutionClass::ReadOnly {
-                // Collect the maximal run of ReadOnly calls.
-                let start = i;
-                while i < calls.len() && classes[i] == ToolExecutionClass::ReadOnly {
-                    i += 1;
-                }
-                let run: Vec<PendingToolCall> = (start..i)
-                    .map(|idx| PendingToolCall {
-                        index: idx,
-                        call: calls[idx].clone(),
-                    })
-                    .collect();
-                if run.len() >= 2 {
-                    runs.push(Run::Parallel(run));
-                } else {
-                    runs.push(Run::Serial(run));
-                }
-            } else {
-                // Collect the maximal run of consecutive non-ReadOnly calls.
-                // They must execute sequentially in this order, so one Serial
-                // run covers them all (a run of length 1 behaves identically
-                // to a single call).
-                let start = i;
-                while i < calls.len() && classes[i] != ToolExecutionClass::ReadOnly {
-                    i += 1;
-                }
-                let run: Vec<PendingToolCall> = (start..i)
-                    .map(|idx| PendingToolCall {
-                        index: idx,
-                        call: calls[idx].clone(),
-                    })
-                    .collect();
-                runs.push(Run::Serial(run));
+        Self::build_indexed(calls.iter().enumerate(), classes)
+    }
+
+    /// Keep source indices when validation or SDK results remove calls.
+    pub(super) fn build_indexed<'a>(
+        calls: impl ExactSizeIterator<Item = (usize, &'a ToolCall)>,
+        classes: &[ToolExecutionClass],
+    ) -> ExecutionPlan {
+        assert_eq!(calls.len(), classes.len(), "one class per scheduled call");
+        let mut runs = Vec::new();
+        let mut calls = calls.zip(classes).peekable();
+        while let Some(((index, call), class)) = calls.next() {
+            let parallel = *class == ToolExecutionClass::ReadOnly;
+            let mut group = vec![PendingToolCall {
+                index,
+                call: call.clone(),
+            }];
+            while let Some(((index, call), _)) =
+                calls.next_if(|(_, next)| (**next == ToolExecutionClass::ReadOnly) == parallel)
+            {
+                group.push(PendingToolCall {
+                    index,
+                    call: call.clone(),
+                });
             }
+            runs.push(if parallel && group.len() > 1 {
+                Run::Parallel(group)
+            } else {
+                Run::Serial(group)
+            });
         }
         ExecutionPlan { runs }
     }
@@ -274,6 +258,23 @@ mod tests {
         let plan = ExecutionPlan::build(&calls, &classes);
         assert_eq!(plan.runs.len(), 1);
         assert!(matches!(&plan.runs[0], Run::Parallel(v) if v.len() == 3));
+    }
+
+    #[test]
+    fn filtered_calls_keep_their_original_positions() {
+        let calls = [
+            make_call("read", "a"),
+            make_call("read", "b"),
+            make_call("write", "c"),
+        ];
+        let classes = [
+            ToolExecutionClass::ReadOnly,
+            ToolExecutionClass::ReadOnly,
+            ToolExecutionClass::Mutating,
+        ];
+        let plan = ExecutionPlan::build_indexed([0, 2, 5].into_iter().zip(&calls), &classes);
+        assert!(matches!(&plan.runs[0], Run::Parallel(v) if v[0].index == 0 && v[1].index == 2));
+        assert!(matches!(&plan.runs[1], Run::Serial(v) if v[0].index == 5));
     }
 
     #[test]

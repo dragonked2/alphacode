@@ -226,18 +226,34 @@ impl LineMatcher {
             }
         }
 
-        if !hits.is_empty() {
+        // Printable ASCII has one cell per scalar. Avoid building a full
+        // grapheme-to-cell table on the common source-code path.
+        if !hits.is_empty() && text.bytes().all(|b| matches!(b, b' '..=b'~')) {
+            for (_, end) in &mut hits {
+                *end += 1;
+            }
+        } else if !hits.is_empty() {
             // Only matched lines need cell geometry. Scalars inside a joined
             // emoji, flag, or combining sequence share its entire cell range.
-            let mut cell_ranges = Vec::new();
-            let mut width = 0;
+            // Equal-length matches have sorted starts and sorted ends,
+            // even when they overlap. Project each endpoint once without
+            // allocating a pair of integers for every scalar in a large line.
+            let (mut start_idx, mut end_idx) = (0, 0);
+            let (mut scalar, mut width) = (0, 0);
             for grapheme in text.graphemes(true) {
-                let end = width + unicode_width::UnicodeWidthStr::width(grapheme);
-                cell_ranges.extend(grapheme.chars().map(|_| (width, end)));
-                width = end;
-            }
-            for (start, end) in &mut hits {
-                (*start, *end) = (cell_ranges[*start].0, cell_ranges[*end].1);
+                scalar += grapheme.chars().count();
+                while start_idx < hits.len() && hits[start_idx].0 < scalar {
+                    hits[start_idx].0 = width;
+                    start_idx += 1;
+                }
+                width += unicode_width::UnicodeWidthStr::width(grapheme);
+                while end_idx < hits.len() && hits[end_idx].1 < scalar {
+                    hits[end_idx].1 = width;
+                    end_idx += 1;
+                }
+                if end_idx == hits.len() {
+                    break;
+                }
             }
         }
         hits
@@ -585,6 +601,18 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn overlapping_unicode_hits_preserve_both_cell_boundaries() {
+        let text = "\u{754c}".repeat(4);
+        let query = "\u{754c}".repeat(2);
+        assert_eq!(
+            find_line_matches(&text, &query, true),
+            vec![(0, 4), (2, 6), (4, 8)]
+        );
+        let long = format!("e\u{301} {}", "z".repeat(100_000));
+        assert_eq!(find_line_matches(&long, "e", true), vec![(0, 1)]);
     }
 
     #[test]

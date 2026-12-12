@@ -300,6 +300,7 @@ export function Sidebar({
   const drawer = useResponsiveDialog('(max-width: 740px)', onClose);
 
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const [isEditingWorkspace, setIsEditingWorkspace] = useState(false);
   const [workspaceInput, setWorkspaceInput] = useState('');
@@ -600,11 +601,17 @@ export function Sidebar({
           <Search size={13} aria-hidden="true" className="text-[var(--ac-text-dim)] shrink-0" />
           <input
             type="text"
+            ref={searchRef}
             value={query}
             onChange={e => setQuery(e.target.value)}
             onKeyDown={e => {
               if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === 'Escape') setQuery('');
+              if (e.key === 'Escape' && (query || favoritesOnly)) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (query) setQuery('');
+                else setFavoritesOnly(false);
+              }
             }}
             aria-label={t('sidebarAriaSearch')}
             placeholder={t('sidebarSearchShort')}
@@ -613,7 +620,7 @@ export function Sidebar({
           {query && (
             <button
               type="button"
-              onClick={() => setQuery('')}
+              onClick={() => { setQuery(''); searchRef.current?.focus(); }}
               aria-label={t('sidebarClearSearch')}
               className="p-1 rounded text-[var(--ac-text-dim)] hover:text-[var(--ac-text)] cursor-pointer"
             >
@@ -816,7 +823,20 @@ export function Sidebar({
 
         {!hasAnyContent && !loading && (
           <div className="px-3 py-8 text-center text-xs text-[var(--ac-text-muted)] space-y-3">
-            <p>{filtersActive ? noMatchLabel : t('sidebarOpenProject')}</p>
+            <p role="status">{filtersActive ? noMatchLabel : t('sidebarOpenProject')}</p>
+            {filtersActive && (
+              <button
+                type="button"
+                className="ac-mbtn"
+                onClick={() => {
+                  setQuery('');
+                  setFavoritesOnly(false);
+                  searchRef.current?.focus();
+                }}
+              >
+                {isAr ? 'مسح الفلاتر' : 'Clear filters'}
+              </button>
+            )}
             {!filtersActive && (
               <button
                 type="button"

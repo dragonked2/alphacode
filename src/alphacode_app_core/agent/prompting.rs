@@ -369,7 +369,14 @@ fn strip_system_reminder(text: &str) -> &str {
     if let Some(index) = text.find("<system-reminder>") {
         return text[..index].trim();
     }
-    if text.starts_with("# System Reminder") {
+    // Sessions saved before internal recovery prompts had a display role
+    // may still contain the original bracketed continuation messages.
+    if text.starts_with("# System Reminder")
+        || text.starts_with("[System reminder: your previous response ended ")
+        || text.starts_with("[System reminder: your last message deferred work ")
+        || text.starts_with("[System reminder: your last message described the next action ")
+        || text.starts_with("[System reminder: the last approach did not finish the task.")
+    {
         return "";
     }
     text
@@ -852,7 +859,7 @@ const HUNT_SCAFFOLD: &[(&str, &str)] = &[
         "medium",
     ),
     (
-        "Report: proof-backed findings, then Blockers / Not Tested; list not-tried classes by name",
+        "Report to the user only what they can act on: confirmed findings first, then strong leads that need one more check. Blockers, dead ends and Not-Tested stay in the ledger artifact — mention one only when it blocks the goal, never as a status roll-call",
         "medium",
     ),
 ];
@@ -1288,6 +1295,11 @@ impl Agent {
             crate::prompt::PromptCapabilities::current(),
         );
 
+        // The per-turn snapshot is rehydrated from disk once and updated by
+        // todo writes. Compaction can drop old messages without losing it.
+        split
+            .dynamic_part
+            .push_str(self.budget_enforcer.checkpoint.reminder(&self.session.id));
         self.append_current_turn_system_reminder(&mut split);
         split.dynamic_part.push_str(&evidence);
         self.detect_verification_loop(&mut split);
@@ -1306,35 +1318,32 @@ impl Agent {
     /// persist, so a follow-up real request naturally steps back up to the
     /// standard tier.
     fn infer_prompt_tier_from_history(&self) -> crate::prompt::PromptTier {
-        match self.latest_user_text() {
-            Some(text) if crate::prompt::looks_like_trivial_chat(&text) => {
-                crate::prompt::PromptTier::Minimal
-            }
-            Some(_) if self.uses_compact_context() => crate::prompt::PromptTier::Compact,
+        match self.latest_user_is_greeting() {
+            Some(true) => crate::prompt::PromptTier::Minimal,
+            Some(false) if self.uses_compact_context() => crate::prompt::PromptTier::Compact,
             _ => crate::prompt::PromptTier::Standard,
         }
     }
 
-    /// Returns the textual content of the most recent user message, if any.
-    /// Walks backwards through the stored messages to find the last `User`
-    /// role and concatenates any text blocks.
-    pub(super) fn latest_user_text(&self) -> Option<String> {
+    /// Borrow the text directly. A long paste or multipart request should
+    /// never be copied just to decide whether it might be a greeting.
+    fn latest_user_is_greeting(&self) -> Option<bool> {
         for stored in self.session.messages.iter().rev() {
-            if stored.role == Role::User {
-                let mut out = String::new();
-                for block in &stored.content {
-                    if let crate::alphacode_app_core::message::ContentBlock::Text { text, .. } =
-                        block
-                    {
-                        if !out.is_empty() {
-                            out.push('\n');
-                        }
-                        out.push_str(text);
-                    }
+            if stored.role != Role::User {
+                continue;
+            }
+            let mut parts = stored.content.iter().filter_map(|block| match block {
+                crate::alphacode_app_core::message::ContentBlock::Text { text, .. }
+                    if !text.is_empty() =>
+                {
+                    Some(text.as_str())
                 }
-                if !out.is_empty() {
-                    return Some(out);
-                }
+                _ => None,
+            });
+            if let Some(first) = parts.next() {
+                return Some(
+                    parts.next().is_none() && crate::prompt::looks_like_trivial_chat(first),
+                );
             }
         }
         None
@@ -1523,8 +1532,8 @@ mod automatic_routing_tests {
             "Per-class request budgets",
             "7-GATE VALIDATION",
             "WHEN YOU FIND NOTHING",
-            "Blockers",
-            "Not Tested",
+            "gaps.md",
+            "Not tested:",
             "Goal persistence",
             "Pivot, don't stop",
             "Capability manifest",

@@ -178,6 +178,42 @@ struct HttpFlowInput {
         deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
     )]
     max_body_chars: Option<u64>,
+    /// `allow_challenge`: skip the bot-protection heuristic entirely. The
+    /// response is returned either way — detection is advisory — but this
+    /// keeps a known-good endpoint from carrying a challenge hint.
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
+    allow_challenge: Option<bool>,
+    /// `raw`: emit the response body untouched (no `<style>`/`<script>`
+    /// stripping, no XSSI rewrite) for byte-level work. Still bounded by
+    /// `max_body_chars`.
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
+    raw: Option<bool>,
+    /// `show_cookies`: include full cookie values. Off by default — the jar
+    /// view reports name, length and a value hash, which is what a refresh
+    /// actually needs.
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
+    )]
+    include_values: Option<bool>,
+    /// `show_cookies`: return only cookies whose name matches this string.
+    #[serde(default)]
+    cookie_name: Option<String>,
+}
+
+/// A stable, non-reversible fingerprint of a cookie value: the first 8 hex
+/// characters of its SHA-256. Lets a refresh say "this cookie changed" without
+/// putting the secret in the transcript.
+fn value_fingerprint(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    hex::encode(&digest[..4])
 }
 
 /// One `multipart/form-data` part: a plain field (`value`), or a
@@ -555,7 +591,10 @@ impl Tool for HttpFlowTool {
                     .await
             }
             "clear_session" => self.clear_session(session_name, &ctx.session_id).await,
-            "show_cookies" => self.show_cookies(session_name, &ctx.session_id).await,
+            "show_cookies" => {
+                self.show_cookies(&params, session_name, &ctx.session_id)
+                    .await
+            }
             "set_auth" => self.set_auth(&params, session_name, &ctx.session_id).await,
             "import_cookies" => self.import_cookies(&params, session_name, &ctx).await,
             _ => Err(anyhow::anyhow!(
@@ -1222,14 +1261,32 @@ impl HttpFlowTool {
             // Read response body
             let body = read_response_body(response).await?;
 
-            // Detect an actual challenge, not merely delivery through a CDN.
-            if Self::detect_bot_protection(status, &body, &response_headers) {
-                return Err(anyhow::anyhow!(
-                    "Response classified as a likely bot-protection challenge (HTTP {}). \
-                     The requested resource's status remains unverified.",
-                    status
-                ));
-            }
+            // Challenge detection is ADVISORY, never fatal.
+            //
+            // This used to be `return Err(...)`, discarding a fully read
+            // response because a heuristic fired. Observed cost in one live
+            // session: four genuine 200s thrown away — a JSON
+            // `{"result":"success"}` profile endpoint, an org-list API, an SPA
+            // shell, and an ngrok interstitial — each forcing a fallback to
+            // `bash curl` that lost the session jar and the exchange record.
+            // A detection heuristic must never be able to delete the
+            // evidence it is judging. The body, status and headers are
+            // returned as-is and the suspicion is attached as a typed field
+            // the caller can weigh (or ignore, with `allow_challenge`).
+            let challenge = if params.allow_challenge.unwrap_or(false) {
+                None
+            } else {
+                Self::detect_bot_protection(status, &body, &response_headers).then(|| {
+                    json!({
+                        "reason": "response matches a bot-protection challenge profile",
+                        "body_bytes": body.len(),
+                        "content_type": response_headers
+                            .get("content-type")
+                            .cloned()
+                            .unwrap_or_default(),
+                    })
+                })
+            };
 
             // Handle redirects
             if follow && is_redirect(status) {
@@ -1341,6 +1398,18 @@ impl HttpFlowTool {
             if let Some(token) = csrf_token {
                 output.push_str(&format!("\nCSRF token: {}\n", token));
             }
+            if let Some(challenge) = &challenge {
+                // Advisory, actionable, and explicitly non-blocking. The
+                // response above is the real one either way.
+                output.push_str(&format!(
+                    "\nchallenge_suspected: {} (body_bytes: {}). The response was \
+                     returned unmodified — judge it on its content. Pass \
+                     allow_challenge:true to skip this check, or raw:true for an \
+                     untouched body.\n",
+                    challenge["reason"].as_str().unwrap_or("heuristic match"),
+                    challenge["body_bytes"].as_u64().unwrap_or(0),
+                ));
+            }
 
             // XSSI framing breaks JSON parsers and used to push
             // agents into hand-stripping it inside browser eval.
@@ -1364,6 +1433,20 @@ impl HttpFlowTool {
             // measured run. <style>/<script> blocks are stripped
             // before display, and the default display cap is 8 KB —
             // larger only on an explicit max_body_chars request.
+            //
+            // `raw:true` bypasses all of it for byte-level work (minified
+            // bundles, signature checks, exact-header proof): the body is
+            // emitted exactly as received, still bounded by the caller's cap.
+            if params.raw.unwrap_or(false) {
+                let max_body_chars = params
+                    .max_body_chars
+                    .map(|n| usize::try_from(n).unwrap_or(DEFAULT_DISPLAY_BODY_CHARS))
+                    .unwrap_or(DEFAULT_DISPLAY_BODY_CHARS);
+                // Untouched bytes, still bounded: `raw` means "do not rewrite
+                // the body", not "ignore the caller's size limit".
+                output.push_str(&format!("\n{}", truncate_body(&body, max_body_chars)));
+                return Ok(ToolOutput::new(output));
+            }
             let display_body = strip_style_script(display_body);
             let max_body_chars = params
                 .max_body_chars
@@ -1653,7 +1736,23 @@ impl HttpFlowTool {
         )))
     }
 
-    async fn show_cookies(&self, session_name: &str, owner: &str) -> Result<ToolOutput> {
+    /// Report a session's cookies compactly.
+    ///
+    /// The jar is a *presence and identity* view by default: name, domain and
+    /// a short SHA-256 prefix of the value. Full values are available with
+    /// `include_values:true`, and `cookie_name` narrows to one cookie.
+    ///
+    /// The old output printed every value. A 32-cookie production jar cost
+    /// roughly 2k tokens per refresh, four times in the measured session, and
+    /// the model rarely needed the values — it needed to know which cookies
+    /// existed and whether one had changed. Values are secrets: they belong in
+    /// the jar, not in the transcript.
+    async fn show_cookies(
+        &self,
+        params: &HttpFlowInput,
+        session_name: &str,
+        owner: &str,
+    ) -> Result<ToolOutput> {
         let sessions = self.sessions.read().await;
         let matching: Vec<_> = sessions
             .iter()
@@ -1667,23 +1766,69 @@ impl HttpFlowTool {
                 session_name
             )));
         }
+        let include_values = params.include_values.unwrap_or(false);
+        let only_name = params.cookie_name.as_deref();
         let mut output = format!("Session '{}': cookies by origin\n", session_name);
+        let mut shown = 0usize;
+        let mut hidden = 0usize;
         for (origin, jar) in matching {
             let jar = jar.read().await;
             output.push_str(&format!("\n{}: {} cookies\n", origin, jar.len()));
-            for (k, v) in jar.iter() {
-                output.push_str(&format!("  {}={}\n", k, v));
+            let mut keys: Vec<&String> = jar
+                .keys()
+                .filter(|key| only_name.is_none_or(|wanted| key.as_str() == wanted))
+                .collect();
+            keys.sort();
+            for key in keys {
+                let Some(value) = jar.get(key) else { continue };
+                shown += 1;
+                if include_values {
+                    output.push_str(&format!("  {key}={value}\n"));
+                } else {
+                    output.push_str(&format!(
+                        "  {key} (len {}, sha256 {})\n",
+                        value.len(),
+                        value_fingerprint(value)
+                    ));
+                }
             }
+            hidden += jar.len().saturating_sub(shown);
+        }
+        if hidden > 0 && only_name.is_some() {
+            output.push_str(&format!(
+                "\n({hidden} other cookie(s) hidden by cookie_name filter)\n"
+            ));
+        }
+        if !include_values {
+            output.push_str(
+                "\nValues are redacted (len + sha256 prefix). \
+                 Pass include_values:true for full values, or cookie_name to narrow to one cookie.\n",
+            );
         }
         Ok(ToolOutput::new(output))
     }
 
-    /// Detect a likely bot-protection challenge, not a CDN serving ordinary content.
+    /// Detect a likely bot-protection challenge, not a CDN serving ordinary
+    /// content.
     ///
-    /// Cloudflare's `server` and `cf-ray` headers can be present on normal 200
-    /// responses, so they are not challenge evidence on their own. A challenge
-    /// is recognized by an explicit mitigation header, a known challenge body,
-    /// or a blocked response carrying a provider/challenge marker.
+    /// This verdict is **advisory** — the caller returns the response either
+    /// way and attaches the result as `challenge_suspected`. That matters for
+    /// how confident the rule may be. The previous version matched a provider
+    /// name *anywhere* in the document, so a page mentioning Cloudflare in a
+    /// footer, an SPA shell that lazy-loads a CDN helper, and any JSON body
+    /// containing the word "challenge" were all flagged. Four genuine 200s
+    /// were discarded in one live session as a result.
+    ///
+    /// A challenge is now recognised only by evidence a challenge page
+    /// actually carries:
+    /// * an explicit `cf-mitigated: challenge` header, or
+    /// * a multi-word challenge phrase (`checking your browser`) that does not
+    ///   appear in ordinary prose, or
+    /// * a challenge script path / widget on an *interstitial-sized* body.
+    ///   Challenge pages are a few KB; the 100 KB+ application bundle that
+    ///   also links the challenge script is ordinary content, not a challenge.
+    ///
+    /// A bare provider name is never sufficient.
     fn detect_bot_protection(status: u16, body: &str, headers: &HashMap<String, String>) -> bool {
         let body = body.to_ascii_lowercase();
         let explicit_challenge_header = headers.iter().any(|(name, value)| {
@@ -1694,35 +1839,50 @@ impl HttpFlowTool {
             return true;
         }
 
-        let provider_marker = ["datadome", "cloudflare", "perimeterx", "akamai bot manager"]
-            .iter()
-            .any(|marker| body.contains(marker));
-        let strong_challenge_marker = [
-            "cf-chl-",
-            "challenge-platform",
+        // Multi-word phrases an interstitial says and an application does not.
+        // Safe regardless of body size.
+        let interstitial_phrase = [
             "checking your browser",
             "verify you are human",
             "are you a robot",
+            "enable javascript and cookies to continue",
+            "please complete the security check",
+            "attention required! | cloudflare",
+        ]
+        .iter()
+        .any(|phrase| body.contains(phrase));
+        if interstitial_phrase {
+            return true;
+        }
+
+        // Challenge artefacts only count in an interstitial-sized document.
+        const CHALLENGE_PAGE_MAX_BYTES: usize = 32 * 1024;
+        if body.len() > CHALLENGE_PAGE_MAX_BYTES {
+            return false;
+        }
+
+        let challenge_artifact = [
+            "cf-chl-",
+            "/cdn-cgi/challenge-platform",
+            "distil_r_captcha",
+            "px-captcha",
+            "_incapsula_resource",
         ]
         .iter()
         .any(|marker| body.contains(marker));
-        let captcha_marker = body.contains("captcha")
-            && ["verify", "challenge", "human", "robot"]
-                .iter()
-                .any(|marker| body.contains(marker));
-
-        if matches!(status, 403 | 429 | 503) {
-            // A provider name on a blocked response is useful evidence. A
-            // generic application 403/429 is not automatically a bot defense.
-            provider_marker || strong_challenge_marker || captcha_marker
-        } else {
-            // For successful-status challenge pages require specific challenge
-            // content. Generic `server: cloudflare` / `cf-ray` headers are
-            // deliberately ignored because they also describe normal CDN traffic.
-            strong_challenge_marker
-                || captcha_marker
-                || (provider_marker && body.contains("challenge"))
+        if challenge_artifact {
+            return true;
         }
+
+        // A captcha widget on a text-sparse page with a block status. The word
+        // "captcha" alone is not enough: legitimate forms embed one.
+        let captcha_marker = body.contains("captcha")
+            && ["verify", "challenge", "human", "robot", "blocked"]
+                .iter()
+                .any(|word| body.contains(word));
+        let sparse = body.split_whitespace().count() < 200;
+        let blocked_status = matches!(status, 403 | 429 | 503);
+        captcha_marker && sparse && blocked_status
     }
 }
 

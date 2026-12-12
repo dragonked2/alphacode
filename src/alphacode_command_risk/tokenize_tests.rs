@@ -177,3 +177,86 @@ fn nested_substitution_balances() {
     assert_eq!(tokens[1].text, "$(echo $(date +%s))");
     assert_eq!(tokens[2].text, "done");
 }
+
+// --- Heredoc handling -------------------------------------------------------
+//
+// A heredoc body is stdin data, not shell. Before this was parsed, a
+// `cat > poc.html << 'EOF'` whose body contained a redirect-looking line was
+// graded as a truncating write outside the working directory, and the write of
+// a tiny test file was held for justification (IMPROVEMENT-PLAN-100X.md §1.4).
+
+#[test]
+fn heredoc_body_is_not_shell() {
+    let command = "cat > poc.html << 'EOF'\n<html>\n> \\html\nEOF\n";
+    let tokens: Vec<_> = tokenize(command)
+        .into_iter()
+        .filter(|t| !t.is_operator)
+        .map(|t| t.text)
+        .collect();
+    // Only the command itself and the real redirect target survive; the body
+    // is data and yields no tokens.
+    assert_eq!(tokens, vec!["cat", "poc.html"], "{tokens:?}");
+}
+
+#[test]
+fn heredoc_body_redirect_like_lines_are_not_targets() {
+    let command = "cat > out.txt <<EOF\nredirect > /etc/passwd here\nEOF\n";
+    let segments = split_segments(command);
+    let targets: Vec<_> = segments
+        .iter()
+        .flatten()
+        .filter(|t| t.is_truncating_redirect_target)
+        .map(|t| t.text.as_str())
+        .collect();
+    assert_eq!(targets, vec!["out.txt"], "{targets:?}");
+}
+
+#[test]
+fn heredoc_unquoted_and_dash_forms_terminate() {
+    for command in [
+        "cat <<EOF\nbody\nEOF\nrm -rf build",
+        "cat <<-EOF\n\tbody\n\tEOF\nrm -rf build",
+        "cat <<\"EOF\"\nbody\nEOF\nrm -rf build",
+        "cat <<\\EOF\nbody\nEOF\nrm -rf build",
+    ] {
+        let segments = split_segments(command);
+        let last = segments.last().expect("a segment after the heredoc");
+        assert_eq!(last[0].text, "rm", "for {command:?}: {segments:?}");
+    }
+}
+
+#[test]
+fn unterminated_heredoc_consumes_rest_without_false_targets() {
+    // No terminator: the remainder is body. Nothing inside it may be graded
+    // as a redirect target.
+    let command = "cat <<EOF\n> /etc/shadow\n";
+    let targets: Vec<_> = tokenize(command)
+        .into_iter()
+        .filter(|t| t.is_truncating_redirect_target)
+        .map(|t| t.text)
+        .collect();
+    assert!(targets.is_empty(), "{targets:?}");
+}
+
+#[test]
+fn heredoc_does_not_hide_a_real_preceding_redirect() {
+    // The `> real.txt` is genuine shell and must still be graded.
+    let command = "tee > real.txt <<'EOF'\n> decoy\nEOF\n";
+    let targets: Vec<_> = tokenize(command)
+        .into_iter()
+        .filter(|t| t.is_truncating_redirect_target)
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(targets, vec!["real.txt"], "{targets:?}");
+}
+
+#[test]
+fn heredoc_body_fed_to_a_shell_is_still_assessed() {
+    // `bash <<EOF` runs the body as a program, so its destructive content
+    // must remain visible to the analyser.
+    let tokens: Vec<_> = tokenize("bash <<EOF\nrm -rf /etc\nEOF\n")
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert!(tokens.contains(&"rm".to_string()), "{tokens:?}");
+}

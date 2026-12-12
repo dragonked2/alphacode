@@ -40,6 +40,8 @@ pub(super) struct PromptCompletionIndex {
 /// State for the Ctrl+R reverse history search overlay.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PromptHistorySearchState {
+    /// Freeze the source list during preview so editing cannot reorder history.
+    history: Option<Vec<String>>,
     /// Current filter text typed into the overlay.
     pub(crate) query: String,
     /// Byte position of the editing caret within `query`.
@@ -76,17 +78,20 @@ pub(crate) fn load_from_path(path: &Path) -> Vec<String> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let entries: Vec<String> = content
+    parse_history(&content)
+}
+
+fn parse_history(content: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries: Vec<_> = content
         .lines()
+        .rev()
         .filter_map(|line| serde_json::from_str::<String>(line).ok())
-        .filter(|entry| !entry.trim().is_empty())
+        .filter(|entry| !entry.trim().is_empty() && seen.insert(entry.clone()))
+        .take(MAX_PERSISTED_PROMPTS)
         .collect();
-    let mut deduped = dedupe_keep_last(entries);
-    if deduped.len() > MAX_PERSISTED_PROMPTS {
-        let overflow = deduped.len() - MAX_PERSISTED_PROMPTS;
-        deduped.drain(..overflow);
-    }
-    deduped
+    entries.reverse();
+    entries
 }
 
 /// Append one prompt to the history file, compacting when the append-only
@@ -139,10 +144,10 @@ fn maybe_compact(path: &Path) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
-    if content.lines().count() <= COMPACT_THRESHOLD_LINES {
+    if content.lines().nth(COMPACT_THRESHOLD_LINES).is_none() {
         return;
     }
-    let entries = load_from_path(path);
+    let entries = parse_history(&content);
     let mut out = String::new();
     for entry in &entries {
         if let Ok(line) = serde_json::to_string(entry) {
@@ -158,19 +163,6 @@ fn maybe_compact(path: &Path) {
     if let Err(error) = std::fs::rename(&tmp, path) {
         crate::logging::warn(&format!("prompt history: compact rename failed: {}", error));
     }
-}
-
-/// Dedupe keeping the last occurrence of each entry, preserving order.
-fn dedupe_keep_last(entries: Vec<String>) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut reversed: Vec<String> = Vec::with_capacity(entries.len());
-    for entry in entries.into_iter().rev() {
-        if seen.insert(entry.clone()) {
-            reversed.push(entry);
-        }
-    }
-    reversed.reverse();
-    reversed
 }
 
 /// Collapse a prompt to a single display line for the search overlay.
@@ -372,20 +364,21 @@ impl App {
     /// most recent occurrence so each prompt appears exactly once.
     pub(super) fn merged_prompt_history(&mut self) -> Vec<String> {
         self.ensure_persisted_prompt_history_loaded();
-        let mut combined: Vec<String> = self
-            .persisted_prompt_history
-            .as_deref()
-            .unwrap_or_default()
-            .to_vec();
-        combined.retain(|prompt| !contains_paste_placeholder(prompt));
-        combined.extend(
-            self.display_messages
-                .iter()
-                .filter(|message| message.role == "user")
-                .map(|message| message.content.trim().to_string())
-                .filter(|content| !content.is_empty() && !contains_paste_placeholder(content)),
-        );
-        dedupe_keep_last(combined)
+        let persisted = self.persisted_prompt_history.as_deref().unwrap_or_default();
+        let current = self
+            .display_messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .map(|message| message.content.trim());
+        let mut seen = std::collections::HashSet::new();
+        let mut combined: Vec<_> = current
+            .rev()
+            .chain(persisted.iter().rev().map(String::as_str))
+            .filter(|p| !p.is_empty() && !contains_paste_placeholder(p) && seen.insert(*p))
+            .map(str::to_owned)
+            .collect();
+        combined.reverse();
+        combined
     }
 
     /// Record a submitted prompt into the persistent history. Only new
@@ -448,36 +441,54 @@ impl App {
     }
 
     fn refresh_prompt_history_search_matches(&mut self) {
-        let history = self.merged_prompt_history();
+        let history = self
+            .prompt_history_search
+            .as_ref()
+            .is_some_and(|state| state.history.is_none() && !state.query.trim().is_empty())
+            .then(|| self.merged_prompt_history());
         let Some(state) = self.prompt_history_search.as_mut() else {
             return;
         };
-        let query = state.query.trim().to_string();
+        if history.is_some() {
+            state.history = history;
+        }
+        let query = state.query.trim();
         // Readline-style: an empty query matches nothing (the overlay only
         // shows results once the user starts typing).
-        let mut matches: Vec<String> = if query.is_empty() {
+        let matches: Vec<String> = if query.is_empty() {
             Vec::new()
         } else {
             let terms = query
                 .split_whitespace()
                 .nth(1)
-                .map(|_| crate::alphacode_fuzzy::PreparedTokenQuery::new(&query));
-            let mut scored: Vec<_> = history
-                .into_iter()
+                .map(|_| crate::alphacode_fuzzy::PreparedTokenQuery::new(query));
+            let mut scored: Vec<_> = state
+                .history
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
                 .enumerate()
                 .filter_map(|(recency, prompt)| {
                     // Phrase matches lead. Independent terms also let a file
                     // name and a remembered word find the same prompt in
                     // either order.
-                    let ordered = crate::alphacode_fuzzy::fuzzy_score(&query, &prompt);
-                    let score = ordered.or_else(|| terms.as_ref()?.score(&prompt))?;
+                    let ordered = crate::alphacode_fuzzy::fuzzy_score(query, prompt);
+                    let score = ordered.or_else(|| terms.as_ref()?.score(prompt))?;
                     Some((ordered.is_some(), score, recency, prompt))
                 })
                 .collect();
-            scored.sort_by_key(|entry| std::cmp::Reverse((entry.0, entry.1, entry.2)));
-            scored.into_iter().map(|(_, _, _, prompt)| prompt).collect()
+            if scored.len() > MAX_SEARCH_MATCHES {
+                scored.select_nth_unstable_by_key(MAX_SEARCH_MATCHES, |entry| {
+                    std::cmp::Reverse((entry.0, entry.1, entry.2))
+                });
+                scored.truncate(MAX_SEARCH_MATCHES);
+            }
+            scored.sort_unstable_by_key(|entry| std::cmp::Reverse((entry.0, entry.1, entry.2)));
+            scored
+                .into_iter()
+                .map(|(_, _, _, prompt)| prompt.clone())
+                .collect()
         };
-        matches.truncate(MAX_SEARCH_MATCHES);
         state.selected = state.selected.min(matches.len().saturating_sub(1));
         state.matches = matches;
         self.apply_prompt_history_search_preview();

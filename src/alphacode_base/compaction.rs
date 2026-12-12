@@ -1157,36 +1157,39 @@ impl CompactionManager {
         self.discard_oversized_openai_native_compaction();
 
         let active = self.active_messages(all_messages);
-
-        match &self.active_summary {
-            Some(summary) => {
-                let summary_block = summary
-                    .openai_encrypted_content
-                    .as_ref()
-                    .map(|encrypted_content| ContentBlock::OpenAICompaction {
-                        encrypted_content: encrypted_content.clone(),
-                    })
-                    .unwrap_or_else(|| ContentBlock::Text {
-                        text: compacted_summary_text_block(&summary.text),
-                        cache_control: None,
-                    });
-
-                let mut result = Vec::with_capacity(active.len() + 1);
-
-                result.push(Message {
-                    role: Role::User,
-                    content: vec![summary_block],
-                    timestamp: None,
-                    tool_duration_ms: None,
+        let mut result =
+            Vec::with_capacity(active.len() + usize::from(self.active_summary.is_some()));
+        if let Some(summary) = &self.active_summary {
+            let summary_block = summary
+                .openai_encrypted_content
+                .as_ref()
+                .map(|encrypted_content| ContentBlock::OpenAICompaction {
+                    encrypted_content: encrypted_content.clone(),
+                })
+                .unwrap_or_else(|| ContentBlock::Text {
+                    text: compacted_summary_text_block(&summary.text),
+                    cache_control: None,
                 });
 
-                // Clone only the active (non-compacted) messages
-                result.extend(active.iter().cloned());
-
-                result
-            }
-            None => active.to_vec(),
+            result.push(Message {
+                role: Role::User,
+                content: vec![summary_block],
+                timestamp: None,
+                tool_duration_ms: None,
+            });
         }
+
+        // A single turn can overflow even when there is no safe turn
+        // boundary to compact. Only shorten the outbound copy in that case.
+        let estimate = self.token_estimate_with(all_messages);
+        if estimate > self.token_budget && self.token_budget > 0 {
+            let target = self.token_budget.saturating_sub(self.token_budget / 20);
+            let excess = (estimate - target).saturating_mul(CHARS_PER_TOKEN);
+            request_budget::append_reduced(&mut result, active, excess);
+        } else {
+            result.extend(active.iter().cloned());
+        }
+        result
     }
 
     /// Check if compaction is in progress
@@ -1519,6 +1522,8 @@ pub async fn build_transfer_compaction_state(
 
 #[path = "compaction/hard_limits.rs"]
 mod hard_limits;
+#[path = "compaction/request_budget.rs"]
+mod request_budget;
 
 #[cfg(test)]
 mod tests {

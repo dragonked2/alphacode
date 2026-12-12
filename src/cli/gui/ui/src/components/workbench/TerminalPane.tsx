@@ -137,7 +137,7 @@ export function TerminalPane({
   const [selected, setSelected] = useState(-1);
   const [dismissed, setDismissed] = useState(false);
   const [inputFocused, setInputFocused] = useState(false);
-  const slashCommands = useRef<SlashCommandInfo[] | null>(null);
+  const slashCommands = useRef<Promise<SlashCommandInfo[]> | null>(null);
   const dirCache = useRef(new Map<string, string[]>());
   const suggestSeq = useRef(0);
 
@@ -149,6 +149,8 @@ export function TerminalPane({
 
   useEffect(() => {
     const offDir = bridge.onWorkingDir(nextDir => {
+      dirCache.current.clear();
+      slashCommands.current = null;
       setWorkingDir(nextDir);
       setCwd(nextDir);
       previousCwd.current = '';
@@ -169,29 +171,28 @@ export function TerminalPane({
     const seq = ++suggestSeq.current;
     const show = (list: Suggestion[]) => {
       if (seq !== suggestSeq.current) return;
-      setSuggestions(list);
+      setSuggestions(prev => !list.length && !prev.length ? prev : list);
       setSelected(-1);
     };
-    if (isRunning || historyIndex !== null || !inputVal.trim()) {
+    if (!active || isRunning || historyIndex !== null || !inputVal.trim()) {
       show([]);
       return;
     }
     const pathCtx = pathContext(inputVal);
     if (!pathCtx) {
-      if (inputVal.startsWith('/') && slashCommands.current === null) {
-        slashCommands.current = [];
-        bridge
-          .fetchSlashCommands()
-          .then(list => {
-            slashCommands.current = list.map(c => ({ name: c.name, help: c.help }));
-            if (seq === suggestSeq.current) {
-              show(commandSuggestions(inputVal, { history: commandHistory.current, slash: slashCommands.current }));
-            }
-          })
-          .catch(() => undefined);
-      }
-      show(commandSuggestions(inputVal, { history: commandHistory.current, slash: slashCommands.current ?? [] }));
-      return;
+      show(commandSuggestions(inputVal, { history: commandHistory.current, slash: [] }));
+      if (!inputVal.startsWith('/')) return;
+      // Each edit subscribes to the same request with its own query and sequence.
+      const request = slashCommands.current ??= bridge.fetchSlashCommands()
+        .then(list => list.map(c => ({ name: c.name, help: c.help })));
+      void request.then(slash => {
+        if (seq === suggestSeq.current) {
+          show(commandSuggestions(inputVal, { history: commandHistory.current, slash }));
+        }
+      }).catch(() => {
+        if (slashCommands.current === request) slashCommands.current = null;
+      });
+      return () => { suggestSeq.current++; };
     }
     const from = cwd || workingDir;
     const windows = from ? isWindowsPath(from) : /win/i.test(navigator.platform);
@@ -201,9 +202,11 @@ export function TerminalPane({
       show(folderSuggestions(pathCtx, cached, windows));
       return;
     }
+    show([]);
     const timer = window.setTimeout(async () => {
       try {
         const res = await bridge.shellExec(listDirScript(pathCtx.dirPart, windows), from || undefined, 6000);
+        if (seq !== suggestSeq.current) return;
         const entries =
           res.exit_code === 0
             ? (res.stdout || '')
@@ -211,14 +214,23 @@ export function TerminalPane({
                 .map(l => l.trim())
                 .filter(Boolean)
             : [];
-        dirCache.current.set(key, entries);
+        if (res.exit_code === 0) {
+          if (dirCache.current.size >= 32) {
+            const first = dirCache.current.keys().next();
+            if (!first.done) dirCache.current.delete(first.value);
+          }
+          dirCache.current.set(key, entries);
+        }
         show(folderSuggestions(pathCtx, entries, windows));
       } catch {
         show([]);
       }
     }, 120);
-    return () => window.clearTimeout(timer);
-  }, [inputVal, cwd, workingDir, isRunning, historyIndex]);
+    return () => {
+      suggestSeq.current++;
+      window.clearTimeout(timer);
+    };
+  }, [active, inputVal, cwd, workingDir, isRunning, historyIndex]);
 
   const popupOpen = inputFocused && !dismissed && suggestions.length > 0;
 
@@ -879,17 +891,34 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
   const running = item.exitCode === -1;
   const elapsed = useElapsed(running);
   const [copied, setCopied] = useState(false);
-  const lineCount = useMemo(() => (item.stdout.match(/\n/g)?.length ?? 0) + (item.stdout ? 1 : 0), [item.stdout]);
-  const output = useMemo(() => renderAnsi(item.stdout), [item.stdout]);
+  const { lineCount, previewEnd } = useMemo(() => {
+    const text = item.stdout;
+    let lineCount = text ? 1 : 0;
+    let previewEnd = text.length;
+    for (let pos = text.indexOf('\n'); pos !== -1; pos = text.indexOf('\n', pos + 1)) {
+      if (lineCount === 16) previewEnd = pos;
+      if (pos + 1 < text.length) lineCount++;
+    }
+    return { lineCount, previewEnd };
+  }, [item.stdout]);
   const long = lineCount > COLLAPSE_LINES;
   const [expanded, setExpanded] = useState(false);
   const hidden = long && !expanded;
+  const output = useMemo(
+    () => renderAnsi(hidden ? item.stdout.slice(0, previewEnd) : item.stdout),
+    [hidden, item.stdout, previewEnd],
+  );
+  const errors = useMemo(() => item.stderr ? renderAnsi(item.stderr) : null, [item.stderr]);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   const copyBlock = async () => {
     const ok = await copyTextToClipboard(blockText(item));
     if (!ok) return;
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 1500);
   };
 
   return (
@@ -959,7 +988,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
           )}
           {item.stderr && (
             <pre className="whitespace-pre-wrap pl-4 text-[var(--ac-danger)] leading-relaxed overflow-x-auto bg-[var(--ac-danger-bg)] px-3 py-2 rounded-md border-l-2 border-[var(--ac-danger)]">
-              {renderAnsi(item.stderr)}
+              {errors}
             </pre>
           )}
           {!item.stdout && !item.stderr && !item.quiet && (

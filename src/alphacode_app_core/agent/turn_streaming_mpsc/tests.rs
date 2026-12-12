@@ -91,6 +91,43 @@ fn ordinary_provider_rate_limit_stops_after_one_recovery() {
 }
 
 #[test]
+fn continuations_preserve_original_task_across_reload() {
+    let _env_lock = crate::storage::lock_test_env();
+    let temp_home = tempfile::tempdir().unwrap();
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+    let _restore_home = RestoreAlphacodeHome(previous_home);
+    let provider = Arc::new(FailOnceProvider {
+        calls: Arc::new(AtomicUsize::new(0)),
+        partial_text: None,
+    });
+    let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
+    agent.add_message(
+        Role::User,
+        Message::user("Complete the editor layout").content,
+    );
+    let mut attempts = 0;
+    assert!(
+        agent
+            .maybe_continue_incomplete_response(Some("max_tokens"), &mut attempts)
+            .unwrap()
+    );
+    assert!(
+        agent
+            .maybe_continue_stranded_tool_use(Some("tool_use"), &mut attempts)
+            .unwrap()
+    );
+    let restored = crate::session::Session::load(&agent.session.id).unwrap();
+    assert_eq!(
+        super::super::prompting::latest_task_text(&restored.messages).as_deref(),
+        Some("Complete the editor layout")
+    );
+    for item in restored.messages.iter().rev().take(2) {
+        assert_eq!(item.display_role, Some(StoredDisplayRole::System));
+    }
+}
+
+#[test]
 fn empty_post_tool_recovery_is_a_system_reminder_and_only_retries_once() {
     let _env_lock = crate::storage::lock_test_env();
     let temp_home = tempfile::tempdir().unwrap();
@@ -389,7 +426,11 @@ async fn ctf_completion_retries_actionable_work_without_looping_on_unchanged_sta
         )
         .await
         .unwrap();
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    // Initial call + the deferred-work continuation budget
+    // (MAX_INCOMPLETE_CONTINUATION_ATTEMPTS = 3) + the one bounded mission
+    // nudge. The todo state never changes, so every budget is spent, but
+    // each is hard-bounded: the loop terminates instead of spinning.
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 5);
 }
 
 /// Regression for the reported behaviour: a bug-bounty request whose model
@@ -437,12 +478,13 @@ async fn security_mission_with_open_todos_is_continued_instead_of_stalling_on_qu
         .await
         .unwrap();
 
-    // One call for the stalling reply, one continuation driven by the
-    // security reminder. The unchanged todo list then bounds the loop, so
-    // it must not keep going.
+    // One call for the stalling reply, then every hard-bounded continuation
+    // budget is spent on the unchanged state: announced-tool-call (3) +
+    // deferred-work (3) + the one mission reminder. The loop must terminate
+    // at that bound, not keep going.
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
-        2,
+        8,
         "an authorized security mission with actionable todos must not end on a setup question"
     );
     let continuation = agent

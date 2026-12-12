@@ -903,3 +903,37 @@ test('a tool row from the transcript joins its assistant turn instead of becomin
   assert.equal(calls.at(-1).result, 'Created index.html (3 lines)');
   assert.ok(!payload.messages.some(m => m.role === 'user' && m.content.includes('Created index.html')));
 });
+
+test('cancelling a preview retires its pending request and ignores a late reply', async () => {
+  // Unique cache key: 'cancelled-preview' is already used above, and that
+  // test replaces bridge.request on the shared singleton.
+  const bridge = await loadBridge('cancelled-preview-late-reply');
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  const controller = new AbortController();
+  const pending = bridge.previewMedia('image.png', 'project', controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(bridge.pendingRequests.size, 0);
+  let broadcasts = 0;
+  bridge.applyBroadcastFields = () => { broadcasts++; };
+  bridge.handleBackendResponse({ request_id: sent[0].request_id, ok: true });
+  assert.equal(broadcasts, 0);
+});
+
+test('legacy transcript rows are folded once without mutating the backend snapshot', async () => {
+  const bridge = await loadBridge('legacy-fold');
+  const data = {
+    session_id: 'past',
+    transcript: { messages: [
+      { role: 'assistant', text: 'hello' },
+      { role: 'tool', content: 'one' },
+      { role: 'tool', content: 'two' },
+    ] },
+  };
+  for (let i = 0; i < 2; i++) {
+    const parsed = bridge.parseTranscriptPayload(data);
+    assert.deepEqual(parsed.messages[0].toolCalls.map(tool => tool.result), ['one', 'two']);
+  }
+  assert.equal(data.transcript.messages[0].tools, undefined);
+});

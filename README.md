@@ -499,6 +499,29 @@ Open Calculator, calculate 123 × 456, and read the result.
 
 The expected result is `56088`. Actual desktop interaction depends on a working accessibility backend and on the target application being available. If it does not work, see [Troubleshooting](#troubleshooting).
 
+## Large files and parallel commands
+
+Ask Alphacode to group independent work in one turn. For example,
+
+> Read the project manifest and README together. Run independent read-only checks in a compact batch, then summarize failures. Wait for those results before editing.
+
+- A single `read` can take up to 20 paths. Text-only groups overlap up to four reads.
+  Media groups run in order to limit memory use. Text shares a 28 KB page budget
+  before any tighter context limit. Follow the returned continuation for each file.
+  `offset` starts at zero and `start_line` starts at one.
+- For minified JSON or a long log line, use a direct UTF-8 byte range such as
+  `{"file_path":"example.json","byte_offset":0,"byte_limit":4096}`.
+  Use the returned next byte offset to continue. A page can end early to keep
+  a character intact. Byte ranges accept one text file and omit line fields.
+- A `batch` accepts up to 20 tool calls. Adjacent read-only operations can overlap.
+  Writes, unclassified commands and external effects run in sequence.
+  Set `compact` to `true` for short previews of each result. The middle of long
+  results may be omitted. Request full details for the specific calls that need them.
+- The default read-only concurrency cap is 16 per group. Set
+  `ALPHACODE_PARALLEL_READ_ONLY_CAP` to a value from 1 to 64 to tune it.
+  Batching can reduce model round trips. Each underlying command or service
+  request still runs separately.
+
 ## Swarm mode
 
 Swarm mode splits a large goal into parallel or semi-independent tasks and coordinates the results.
