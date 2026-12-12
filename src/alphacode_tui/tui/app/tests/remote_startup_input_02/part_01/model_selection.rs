@@ -550,9 +550,22 @@ fn test_remote_hydrated_catalog_adds_entitled_alphacode_subscription_routes() {
 
 #[test]
 fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
+    // `remote_model_routes_fallback` rebuilds missing routes from
+    // `AuthStatus::check_fast()`, which reads real credentials and the ambient
+    // OpenRouter runtime overrides. Without isolation the fallback observes
+    // whatever endpoint a concurrently running test (or the developer machine)
+    // left configured, the OpenRouter slot reports not-configured, and the
+    // repaired DeepSeek row is dropped instead of surfacing on the auto route
+    // this test asserts on. Pin the slot available for the duration of the test
+    // and restore the previous value; `with_temp_alphacode_home` already holds
+    // the process-wide env lock, so this cannot race another test.
     with_temp_alphacode_home(|| {
         let previous_tier = std::env::var_os(crate::subscription_catalog::ALPHACODE_TIER_ENV);
         crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, "plus");
+        let previous_allow_no_auth =
+            std::env::var_os("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH");
+        crate::alphacode_core::env::set_var("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH", "1");
+        crate::alphacode_base::auth::AuthStatus::invalidate_cache();
 
         let mut app = create_test_app();
         app.is_remote = true;
@@ -578,11 +591,6 @@ fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
             .collect();
 
         app.open_model_picker();
-
-        match previous_tier {
-            Some(value) => crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, value),
-            None => crate::alphacode_core::env::remove_var(crate::subscription_catalog::ALPHACODE_TIER_ENV),
-        }
 
         let alphacode_routes = app
             .remote_model_options
@@ -615,6 +623,19 @@ fn test_remote_non_alphacode_catalog_repairs_poisoned_all_alphacode_routes() {
                     "claude-opus-4-8" | "gpt-5.5" | "gpt-5.6-sol"
                 )
         }));
+
+        match previous_tier {
+            Some(value) => crate::alphacode_core::env::set_var(crate::subscription_catalog::ALPHACODE_TIER_ENV, value),
+            None => crate::alphacode_core::env::remove_var(crate::subscription_catalog::ALPHACODE_TIER_ENV),
+        }
+        match previous_allow_no_auth {
+            Some(value) => crate::alphacode_core::env::set_var(
+                "ALPHACODE_OPENROUTER_ALLOW_NO_AUTH",
+                value,
+            ),
+            None => crate::alphacode_core::env::remove_var("ALPHACODE_OPENROUTER_ALLOW_NO_AUTH"),
+        }
+        crate::alphacode_base::auth::AuthStatus::invalidate_cache();
     });
 }
 
@@ -950,6 +971,7 @@ fn graphrouter_automatic_picker_and_selection_hide_cached_router_endpoints() {
     app.remote_provider_model = Some(model.clone());
     app.remote_provider_name = Some("GraphRouter".to_string());
     app.remote_available_entries = vec![model.clone()];
+    app.reveal_free_gateway_for_tests();
     app.remote_model_options = vec![crate::provider::ModelRoute {
         model,
         provider: "GraphRouter".to_string(),
@@ -976,6 +998,7 @@ fn graphrouter_automatic_old_openrouter_route_is_repaired_before_effort_expansio
     app.is_remote = true;
     app.remote_provider_name = Some("OpenRouter".to_string());
     app.remote_available_entries = vec![alias.clone()];
+    app.reveal_free_gateway_for_tests();
     app.remote_model_options = vec![crate::provider::ModelRoute {
         model: alias.clone(), provider: "auto".to_string(),
         api_method: "openrouter".to_string(), available: true,

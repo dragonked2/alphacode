@@ -249,7 +249,7 @@ mod tests {
             Some(route_cloak::free_route_default_model().as_str())
         );
         assert_eq!(
-            resolve_free_pool_model_selection("  graphrouter free  "),
+            resolve_free_pool_model_selection("  graphrouter  "),
             Some(route_cloak::free_route_default_model().as_str())
         );
         // Real model ids are never rewritten by this helper.

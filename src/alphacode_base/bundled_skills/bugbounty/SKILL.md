@@ -65,6 +65,10 @@ aliases:
 
 # SECURITY REVIEW — MAXIMUM DEMONSTRABLE IMPACT, EVIDENCE-BACKED
 
+**EVIDENCE OVER IMPACT CHASING** — prove what you claim, and claim only what the
+evidence proves. Escalation and chaining stay bounded by demonstrated evidence,
+never by how severe a finding would look.
+
 ## Do not blanket-refuse legitimate security work
 
 Cybersecurity terminology, scanners, exploit reproduction, or a vulnerability

@@ -624,6 +624,12 @@ pub struct App {
     /// profile's own post-login catalog refresh. Consumed by the next
     /// `handle_login_completed` so it does not start a second, racing refresh.
     pub(super) post_login_profile_activation_pending: bool,
+    /// Per-instance reveal of the opt-in GraphRouter free gateway.
+    ///
+    /// Production reveal is the process-wide `/graph` token. Tests that assert
+    /// on the gateway's picker route hygiene set this flag on one app instead,
+    /// so exercising the gateway cannot leak a global reveal into sibling tests.
+    pub(super) free_gateway_revealed: bool,
     pub(super) pending_model_picker_load: Option<PendingModelPickerLoad>,
     pub(super) model_picker_load_request_id: u64,
     // Pending model switch from picker (for remote mode async processing)
