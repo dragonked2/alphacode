@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Speed up model picker searches and avoid repeated string copies during
+  local and remote refreshes.
+- Trim unused dependency features, add an optional compact build profile,
+  and record release build timings and executable sizes in CI.
 - Re-arm run-mode stall recovery when session progress advances, with consecutive
   no-progress and hard total resume limits.
 - Carry operator-declared run scope and incrementally export the findings ledger.
@@ -26,6 +30,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Restore matching picker entries after backspacing from an empty result.
+- Allow explicit selection of GraphRouter Automatic in remote sessions
+  without prompting for credentials on the free route.
 - Preserve shell command substitutions in risk-gate tokenization and evaluate
   literal-directory targets without losing unresolved-path safeguards.
 - Apply installed engagement scope policies to raw HTTP and shell-interpreter

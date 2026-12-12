@@ -302,6 +302,15 @@ impl Provider for MultiProvider {
 
         if let Some((profile, target_model)) = Self::openai_compatible_model_prefix(requested_model)
         {
+            // The picker runs in a different process from the daemon. An
+            // explicit selection of the anonymous automatic route is itself
+            // opt-in. Keep discovery and startup gated by the local reveal.
+            if profile.id == crate::provider_catalog::GRAPHROUTER_PROFILE_ID
+                && !profile.requires_api_key
+                && crate::provider_catalog::is_graphrouter_builtin_model(target_model)
+            {
+                return self.bind_compatible_model(profile, target_model);
+            }
             return self.set_model_on_openai_compatible_profile(profile, target_model);
         }
 

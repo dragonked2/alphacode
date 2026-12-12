@@ -939,7 +939,7 @@ impl App {
                             .recommendation_rank
                             .cmp(&picker.entries[b.0].recommendation_rank),
                     )
-                    .then(picker.entries[a.0].name.cmp(&picker.entries[b.0].name))
+                    .then_with(|| picker.entries[a.0].name.cmp(&picker.entries[b.0].name))
             });
             picker.filtered = scored
                 .into_iter()
@@ -955,9 +955,10 @@ impl App {
             picker.selected = 0;
         } else {
             picker.selected = picker.selected.min(picker.filtered.len() - 1);
-            picker.last_scored_filter = picker.filter.clone();
-            picker.filter_score_at = Some(std::time::Instant::now());
         }
+        // Cache empty results too so backspacing restores the previous matches.
+        picker.last_scored_filter.clone_from(&picker.filter);
+        picker.filter_score_at = Some(std::time::Instant::now());
     }
 }
 

@@ -603,5 +603,12 @@ fn hidden_free_gateway_is_excluded_from_connected_provider_rows() {
     );
     picker.filter = "lm stu".into();
     App::apply_inline_interactive_filter(picker);
+    let matches = picker.filtered.clone();
+    picker.filter.push_str(" zzzzzzzzzzzzzzzzzzzz");
+    App::apply_inline_interactive_filter(picker);
+    assert!(picker.filtered.is_empty());
+    picker.filter.truncate("lm stu".len());
+    App::apply_inline_interactive_filter(picker);
+    assert_eq!(picker.filtered, matches);
     assert!(picker.filtered.iter().any(|&index| picker.entries[index].options[0].provider == "LM Studio"));
 }

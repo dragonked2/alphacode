@@ -1373,6 +1373,26 @@ fn generic_compatible_live_catalog_resolves_models_while_another_provider_is_act
 }
 
 #[test]
+fn explicit_graphrouter_automatic_switch_works_without_daemon_reveal() {
+    with_clean_provider_test_env(|| {
+        let runtime = enter_test_runtime();
+        let _guard = runtime.enter();
+        let provider = MultiProvider::new();
+        let alias = crate::provider_catalog::route_cloak::free_route_default_model();
+        let revealed = crate::provider_catalog::graphrouter_revealed();
+        provider.set_model(&format!("graphrouter:{alias}")).unwrap();
+        assert_eq!(provider.model(), alias);
+        assert_eq!(crate::provider_catalog::graphrouter_revealed(), revealed);
+        assert_eq!(
+            ProviderRegistry::new(&provider)
+                .active_compatible_profile_id()
+                .as_deref(),
+            Some("graphrouter")
+        );
+    });
+}
+
+#[test]
 fn automatic_free_profile_ignores_gateway_catalog_models() {
     with_clean_provider_test_env(|| {
         let profile =

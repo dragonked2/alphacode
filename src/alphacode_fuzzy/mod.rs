@@ -250,26 +250,24 @@ fn run_dp<P: PositionTracker>(
         positions: P::default(),
     });
     for j in 1..=n {
-        if let Some(prev) = row_prev[j - 1].clone() {
+        if let Some(prev) = row_prev[j - 1].as_ref() {
             row_prev[j] = Some(Cell {
                 score: prev.score + LEADING_GAP,
                 errors: prev.errors,
                 last: prev.last,
                 tail_true: prev.tail_true,
-                positions: prev.positions,
+                positions: prev.positions.clone(),
             });
         }
     }
 
     for i in 1..=m {
-        for cell in row_cur.iter_mut() {
-            *cell = None;
-        }
+        // Each slot is overwritten before the next column reads it.
         for j in 0..=n {
             let mut best = None;
 
             if j >= 1
-                && let Some(prev) = row_cur[j - 1].clone()
+                && let Some(prev) = row_cur[j - 1].as_ref()
             {
                 keep_best(
                     &mut best,
@@ -278,13 +276,13 @@ fn run_dp<P: PositionTracker>(
                         errors: prev.errors,
                         last: prev.last,
                         tail_true: prev.tail_true,
-                        positions: prev.positions,
+                        positions: prev.positions.clone(),
                     },
                 );
             }
 
             if j >= 1
-                && let Some(prev) = row_prev[j - 1].clone()
+                && let Some(prev) = row_prev[j - 1].as_ref()
             {
                 let pos = j - 1;
                 if pat[i - 1] == hay[pos] {
@@ -321,14 +319,14 @@ fn run_dp<P: PositionTracker>(
                             errors: prev.errors + 1,
                             last: pos as i32,
                             tail_true: false,
-                            positions: prev.positions,
+                            positions: prev.positions.clone(),
                         },
                     );
                 }
             }
 
             if !pat[i - 1].is_whitespace()
-                && let Some(prev) = row_prev[j].clone()
+                && let Some(prev) = row_prev[j].as_ref()
                 && prev.errors < max_err
             {
                 keep_best(
@@ -338,7 +336,7 @@ fn run_dp<P: PositionTracker>(
                         errors: prev.errors + 1,
                         last: prev.last,
                         tail_true: false,
-                        positions: prev.positions,
+                        positions: prev.positions.clone(),
                     },
                 );
             }
@@ -350,7 +348,7 @@ fn run_dp<P: PositionTracker>(
                 && pat[i - 1] != pat[i - 2]
                 && !pat[i - 1].is_whitespace()
                 && !pat[i - 2].is_whitespace()
-                && let Some(prev) = row_prev2[j - 2].clone()
+                && let Some(prev) = row_prev2[j - 2].as_ref()
                 && prev.errors < max_err
             {
                 let first = j - 2;
@@ -380,8 +378,8 @@ fn run_dp<P: PositionTracker>(
     }
 
     let mut answer = None;
-    for row in row_prev.iter() {
-        if let Some(cell) = row.clone()
+    for row in row_prev.iter_mut() {
+        if let Some(cell) = row.take()
             && (!require_true_tail || cell.tail_true)
         {
             keep_best(&mut answer, cell);
@@ -668,10 +666,48 @@ fn score_prepared_word(
         return None;
     }
 
+    // A single ASCII letter has no error budget. Compare all occurrences
+    // because a later word boundary can beat an earlier interior match.
+    if word.chars.len() == 1 && token.is_ascii() {
+        let bytes = token.as_bytes();
+        let mut best = None;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if char::from(byte.to_ascii_lowercase()) != word.chars[0] {
+                continue;
+            }
+            if i == 0 {
+                return Some(
+                    MATCH
+                        + CONSECUTIVE
+                        + BOUNDARY
+                        + FIRST
+                        + if bytes.len() == 1 { EXACT } else { 0 },
+                );
+            }
+            let bonus = if is_boundary(char::from(bytes[i - 1])) {
+                BOUNDARY
+            } else {
+                0
+            };
+            let score = MATCH + LEADING_GAP * i as i32 + bonus;
+            if best.is_none_or(|(old, _)| score > old) {
+                best = Some((score, i));
+            }
+        }
+        let (score, pos) = best?;
+        return (floor_score(score, Some(pos)) >= word.floor).then_some(score);
+    }
+
     scratch.hay.clear();
-    scratch
-        .hay
-        .extend(token.chars().flat_map(char::to_lowercase));
+    if token.is_ascii() {
+        scratch
+            .hay
+            .extend(token.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+    } else {
+        scratch
+            .hay
+            .extend(token.chars().flat_map(char::to_lowercase));
+    }
     if scratch.hay.is_empty() {
         return None;
     }
@@ -729,6 +765,25 @@ pub fn command_fuzzy_match_positions(needle: &str, haystack: &str) -> Vec<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_single_character_matches_full_scoring() {
+        for q in ["a", "Z", "é", "."] {
+            let query = PreparedTokenQuery::new(q);
+            for token in [
+                "A",
+                "az",
+                "xa-a",
+                "zz.z",
+                "01234567890123456789a",
+                "Éa",
+                "x.y",
+                "none",
+            ] {
+                assert_eq!(query.score(token), fuzzy_score(q, token), "{q} {token}");
+            }
+        }
+    }
 
     #[test]
     fn prefilter_counts_large_repeated_inputs_without_saturation() {

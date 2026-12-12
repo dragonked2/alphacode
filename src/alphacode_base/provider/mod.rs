@@ -1160,8 +1160,8 @@ impl MultiProvider {
         if model.is_empty() {
             anyhow::bail!("Model cannot be empty");
         }
-        let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
         if !crate::provider_catalog::openai_compatible_profile_is_configured(profile) {
+            let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
             anyhow::bail!(
                 "{} credentials not available. Run `alphacode login --provider {}` first.",
                 resolved.display_name,
@@ -1169,7 +1169,15 @@ impl MultiProvider {
             );
         }
 
-        let profile_id = resolved.id.clone();
+        self.bind_compatible_model(profile, model)
+    }
+
+    fn bind_compatible_model(
+        &self,
+        profile: crate::provider_catalog::OpenAiCompatibleProfile,
+        model: &str,
+    ) -> Result<()> {
+        let profile_id = profile.id.to_owned();
         let registry = ProviderRegistry::new(self);
         let provider = {
             let existing = registry.compatible_profile(&profile_id).filter(|provider| {

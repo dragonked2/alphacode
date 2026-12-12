@@ -20,6 +20,7 @@ env:
   # Test binaries are large; omit debug symbols to keep linking and cache
   # uploads within runner disk and time budgets. Backtraces retain names.
   CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 permissions:
   contents: read
@@ -64,9 +65,9 @@ jobs:
             target
           # Save on main so tagged releases can restore this cache. GitHub
           # cannot restore a cache saved only under an earlier release tag.
-          key: release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          key: release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'alphagrep/Cargo.toml', 'rust-toolchain.toml') }}
           restore-keys: |
-            release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}-
+            release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'alphagrep/Cargo.toml', 'rust-toolchain.toml') }}-
             release-v2-${{ runner.os }}-${{ matrix.target }}-1.94.1-
 
       - name: Setup Node.js for GUI frontend build
@@ -128,7 +129,19 @@ jobs:
             # the CI account name otherwise and would silently skip the check.
             export ALPHACODE_BUILD_PATH_MARKER="$REMAP_MARKER"
           fi
-          cargo build --release --locked --target ${{ matrix.target }} --bin alphacode
+          cargo build --release --locked --timings --target ${{ matrix.target }} --bin alphacode
+
+      - name: Record release size and Cargo timings
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/alphacode"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          echo "Release size for ${{ matrix.target }} is $(wc -c < "$bin") bytes" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cargo-timings-${{ matrix.target }}
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 7
 
       - name: Clean-install client spawn and owner lifecycle
         shell: bash
@@ -244,8 +257,7 @@ jobs:
             target
           key: cargo-perf-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-
-            cargo-
+            cargo-perf-
       # Release profile: the budgets and the scaling curves are only
       # meaningful against the build that ships. `--test-threads=1` because the
       # gates compare timings and must not contend with each other.
@@ -276,6 +288,7 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-lint-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-lint-
       - run: cargo clippy --locked --lib --all-targets -- -D warnings
       - name: Compile the optional Bedrock provider
         run: cargo check --locked --lib --features bedrock

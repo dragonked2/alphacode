@@ -230,22 +230,19 @@ pub(super) fn model_picker_route_is_default(
     default_model == model_name
 }
 
-/// Apply filter if the debounce window has elapsed (for tick/refresh paths).
-pub(crate) fn refresh_inline_interactive_filter_if_due(picker: &mut InlineInteractiveState) {
-    if picker.filter == picker.last_scored_filter {
-        return;
+/// Return whether a pending filter was applied and needs a redraw.
+pub(crate) fn refresh_inline_interactive_filter_if_due(
+    picker: &mut InlineInteractiveState,
+) -> bool {
+    if picker.filter == picker.last_scored_filter
+        || picker
+            .filter_score_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(80))
+    {
+        return false;
     }
-    let due = picker
-        .filter_score_at
-        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(80));
-    if due {
-        picker.filter_score_at = None;
-        // App::apply_inline_interactive_filter is pub(super) on App impl in this module's context?
-        // It's defined as `pub(super) fn apply_inline_interactive_filter` in an impl App block.
-        // We can call it via the inherent impl - but from module scope we need the type.
-        // `App` is in scope via `use super::super::*;`
-        App::apply_inline_interactive_filter(picker);
-    }
+    App::apply_inline_interactive_filter(picker);
+    true
 }
 
 impl App {
