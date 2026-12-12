@@ -1039,6 +1039,10 @@ pub fn is_auto_poke_message(message: &str) -> bool {
         || trimmed.starts_with(TODO_GATE_DIGEST_PREFIX)
         || trimmed.starts_with(todo_gate_repeat_prefix())
         || trimmed.starts_with(HUNT_PERSISTENCE_CONTINUATION_PREFIX)
+        // Auto-resume continuation (run_supervisor): synthetic, so
+        // latest-task routing skips to the operator's original brief
+        // and security routing survives stall+resume.
+        || trimmed.starts_with("The previous turn stalled at the transport layer")
 }
 
 /// Short, user-facing stand-in for a synthetic auto-poke/gate continuation.

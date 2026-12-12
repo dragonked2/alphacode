@@ -224,6 +224,12 @@ mod tests {
             setup_intents: Default::default(),
             parked: Default::default(),
             session_headers: Default::default(),
+            scope_grant: None,
+            archived_exchanges: 0,
+            archived_receipts: 0,
+            archived_call_id_hashes: Default::default(),
+            unrecorded_network_calls: 0,
+            last_operator_decision: None,
         }
     }
 
