@@ -35,7 +35,7 @@ impl TotpRefresh {
             }
         }
         if key.is_empty() || bits != 0 {
-            return Err("empty or noncanonical base32 TOTP secret".into());
+            return Err("empty or ngraphnonical base32 TOTP secret".into());
         }
         let mut mac = Hmac::<sha1::Sha1>::new_from_slice(&key).map_err(|_| "invalid TOTP key")?;
         mac.update(&(unix_seconds / self.period_seconds).to_be_bytes());

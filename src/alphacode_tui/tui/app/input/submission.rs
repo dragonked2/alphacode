@@ -433,6 +433,26 @@ impl App {
         }
 
         let trimmed = input.trim();
+        // `/graph` reveals the opt-in GraphRouter free gateway (hidden by
+        // default). A bare trigger is consumed; the token inside a larger
+        // prompt reveals the gateway and the prompt still runs.
+        if crate::alphacode_provider_metadata::text_reveals_graphrouter(trimmed) {
+            let first = crate::alphacode_provider_metadata::reveal_graphrouter();
+            let bare = trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .count()
+                == 1;
+            if first {
+                self.push_display_message(DisplayMessage::system(
+                    "Free gateway enabled for this session. Use /model to select it; it stays hidden from provider and model lists until you type /graph again.".to_string(),
+                ));
+                self.set_status_notice("Free gateway enabled");
+            }
+            if bare {
+                return;
+            }
+        }
         // Learn from executed commands (and /skill invocations): the palette
         // ranks them by recency/frequency so muscle memory survives re-typing.
         self.record_command_usage(trimmed);

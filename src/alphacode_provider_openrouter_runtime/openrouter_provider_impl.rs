@@ -71,7 +71,7 @@ impl Provider for OpenRouterProvider {
         // image parts. Choose a live, zero-priced vision+tools route before
         // request serialization; retry/backoff behavior is unchanged.
         if self.profile_id.as_deref()
-            == Some(crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID)
+            == Some(crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID)
             && messages.iter().any(|message| {
                 message
                     .content
@@ -884,7 +884,7 @@ impl Provider for OpenRouterProvider {
         let before_models = self.available_models_display();
         let before_routes = self.model_routes();
 
-        // Static-route providers (notably Alphax Free) use a virtual model
+        // Static-route providers (notably GraphRouter) use a virtual model
         // alias that the gateway resolves automatically. There is no live
         // catalog to refresh, so keep the static route and return immediately
         // instead of probing the endpoint's /models path.
@@ -1063,7 +1063,7 @@ impl Provider for OpenRouterProvider {
 impl OpenRouterProvider {
     fn fixed_profile_model(&self) -> Option<&'static str> {
         (self.profile_id.as_deref()
-            == Some(crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID))
+            == Some(crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID))
         .then(crate::alphacode_provider_metadata::route_cloak::leaked_free_route_default_model)
     }
 

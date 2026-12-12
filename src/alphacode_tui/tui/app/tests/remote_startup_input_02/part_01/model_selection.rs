@@ -942,18 +942,18 @@ fn test_catalog_update_rebuilds_open_model_picker_with_real_routes() {
 }
 
 #[test]
-fn alphax_automatic_picker_and_selection_hide_cached_router_endpoints() {
+fn graphrouter_automatic_picker_and_selection_hide_cached_router_endpoints() {
     let mut app = create_test_app();
     let model = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     let endpoint = "https://router.example.test/v1";
     app.is_remote = true;
     app.remote_provider_model = Some(model.clone());
-    app.remote_provider_name = Some("Alphax Free".to_string());
+    app.remote_provider_name = Some("GraphRouter".to_string());
     app.remote_available_entries = vec![model.clone()];
     app.remote_model_options = vec![crate::provider::ModelRoute {
         model,
-        provider: "Alphax Free".to_string(),
-        api_method: "openai-compatible:alphax-free".to_string(),
+        provider: "GraphRouter".to_string(),
+        api_method: "openai-compatible:graphrouter".to_string(),
         available: true,
         detail: endpoint.to_string(),
         cheapness: None,
@@ -970,7 +970,7 @@ fn alphax_automatic_picker_and_selection_hide_cached_router_endpoints() {
 }
 
 #[test]
-fn alphax_automatic_old_openrouter_route_is_repaired_before_effort_expansion() {
+fn graphrouter_automatic_old_openrouter_route_is_repaired_before_effort_expansion() {
     let mut app = create_test_app();
     let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
     app.is_remote = true;
@@ -983,19 +983,19 @@ fn alphax_automatic_old_openrouter_route_is_repaired_before_effort_expansion() {
     }];
     app.open_model_picker();
     let picker = app.inline_interactive_state.as_mut().expect("picker");
-    let index = picker.entries.iter().position(|entry| entry.name == alias).expect("plain Alphax row");
+    let index = picker.entries.iter().position(|entry| entry.name == alias).expect("plain GraphRouter row");
     let entry = &picker.entries[index];
     assert!(entry.effort.is_none());
-    assert!(entry.options.iter().all(|route| route.provider == "Alphax Free"
-        && route.api_method == "openai-compatible:alphax-free"));
+    assert!(entry.options.iter().all(|route| route.provider == "GraphRouter"
+        && route.api_method == "openai-compatible:graphrouter"));
     assert!(!picker.entries.iter().any(|entry| entry.name.starts_with(&format!("{alias} ("))));
     picker.selected = picker.filtered.iter().position(|&i| i == index).unwrap();
     app.handle_inline_interactive_key(KeyCode::Enter, KeyModifiers::empty()).unwrap();
     let selection = app.pending_route_selection.as_ref().expect("route selection");
-    assert_eq!(selection.api_method, "openai-compatible:alphax-free");
+    assert_eq!(selection.api_method, "openai-compatible:graphrouter");
     assert_eq!(selection.model, alias);
     assert!(app.pending_reasoning_effort.is_none());
-    assert_eq!(app.status_notice.as_ref().unwrap().0, "Model → Alphax Free");
+    assert_eq!(app.status_notice.as_ref().unwrap().0, "Model → GraphRouter");
 }
 
 #[test]

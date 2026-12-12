@@ -112,6 +112,12 @@ pub struct SetupHintsState {
     /// shows the quickstart pointer ahead of every other nudge.
     #[serde(default)]
     pub quickstart_completed: bool,
+    /// Whether the one-time "free AI has been disabled" announcement has been
+    /// shown. Surfaced once per install so every user learns the bundled free
+    /// tier was retired (after abuse) and that real providers or local models
+    /// are the path forward, without repeating the notice on every launch.
+    #[serde(default)]
+    pub free_ai_disable_notice_shown: bool,
     /// Counts successful launches by canonical launch-hotkey chord. Used to stop
     /// showing already-learned repo hotkey hints.
     #[serde(default)]
@@ -153,6 +159,7 @@ impl Default for SetupHintsState {
             keymap_conflict_signature: String::new(),
             glyph_safe_notice_shown: false,
             quickstart_completed: false,
+            free_ai_disable_notice_shown: false,
             launch_hotkey_usage: HashMap::new(),
             cli_launch_hint_last_shown: HashMap::new(),
             cli_launch_hint_shown_count: HashMap::new(),
@@ -1360,11 +1367,28 @@ pub fn maybe_show_setup_hints() -> Option<StartupHints> {
     // other nudge — a new user needs the guided path, not a hotkey tip.
     // (`launch_count` was already incremented above, so the first launch
     // reads exactly 1.)
-    let startup_hints = if state.launch_count == 1 && !state.quickstart_completed {
+    let first_run = state.launch_count == 1 && !state.quickstart_completed;
+    let mut startup_hints = if first_run {
         Some(quickstart::first_run_hint())
     } else {
         startup_hints
     };
+
+    // The retired free-AI tier: announce it once per install. The first-run
+    // screen already carries it in its body; otherwise it becomes its own card
+    // when no other hint is showing. The flag is set only when the notice is
+    // actually surfaced, so a launch that shows another card retries later.
+    if !state.free_ai_disable_notice_shown {
+        if first_run {
+            state.free_ai_disable_notice_shown = true;
+            let _ = state.save();
+        } else if startup_hints.is_none() {
+            state.free_ai_disable_notice_shown = true;
+            let _ = state.save();
+            startup_hints = Some(quickstart::free_ai_disabled_hint());
+        }
+    }
+    let startup_hints = startup_hints;
 
     #[cfg(target_os = "macos")]
     let startup_hints = startup_hints.or_else(|| macos_launch_hotkeys_notice(&state));

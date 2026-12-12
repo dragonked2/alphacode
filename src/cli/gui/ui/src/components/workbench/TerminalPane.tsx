@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback, memo, KeyboardEvent } from 'react';
+import { useState, useRef, useEffect, useCallback, useMemo, memo, KeyboardEvent } from 'react';
 import {
   Terminal,
   Play,
@@ -130,7 +130,8 @@ export function TerminalPane({
   const [isRunning, setIsRunning] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [isMaximized, setIsMaximized] = useState(false);
-  const commandHistory = useRef<string[]>(loadCommandHistory());
+  const [initialHistory] = useState(loadCommandHistory);
+  const commandHistory = useRef<string[]>(initialHistory);
   const inputRef = useRef<HTMLInputElement>(null);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [selected, setSelected] = useState(-1);
@@ -878,7 +879,8 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
   const running = item.exitCode === -1;
   const elapsed = useElapsed(running);
   const [copied, setCopied] = useState(false);
-  const lineCount = (item.stdout.match(/\n/g)?.length ?? 0) + (item.stdout ? 1 : 0);
+  const lineCount = useMemo(() => (item.stdout.match(/\n/g)?.length ?? 0) + (item.stdout ? 1 : 0), [item.stdout]);
+  const output = useMemo(() => renderAnsi(item.stdout), [item.stdout]);
   const long = lineCount > COLLAPSE_LINES;
   const [expanded, setExpanded] = useState(false);
   const hidden = long && !expanded;
@@ -938,7 +940,7 @@ const TerminalOutput = memo(function TerminalOutput({ item, isAr }: { item: Comm
                   hidden && 'max-h-[calc(1.625em*16)] overflow-y-hidden',
                 )}
               >
-                {renderAnsi(item.stdout)}
+                {output}
               </pre>
             </div>
           )}

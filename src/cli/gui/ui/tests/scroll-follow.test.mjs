@@ -12,6 +12,23 @@ const mod = await import(
 );
 const { ScrollFollower, isAtLatest, distanceFromLatest } = mod;
 
+test('explicit upward input interrupts a pending automatic jump', () => {
+  const follower = new ScrollFollower();
+  follower.noteProgrammaticScroll(2000);
+  follower.pause();
+  assert.equal(follower.handleContentGrowth(), false);
+  assert.equal(follower.handleScroll({ scrollHeight: 2000, scrollTop: 900, clientHeight: 500 }), false);
+  follower.followLatest();
+  assert.equal(follower.handleContentGrowth(), true);
+});
+
+test('a transcript shorter than the viewport settles at zero', () => {
+  const follower = new ScrollFollower();
+  follower.noteProgrammaticScroll(200);
+  assert.equal(follower.handleScroll({ scrollHeight: 200, scrollTop: 0, clientHeight: 500 }), true);
+  assert.equal(follower.handleScroll({ scrollHeight: 1000, scrollTop: 0, clientHeight: 500 }), false);
+});
+
 test('at-latest is measured against a threshold, not exact equality', () => {
   assert.equal(distanceFromLatest({ scrollHeight: 1000, scrollTop: 500, clientHeight: 470 }), 30);
   assert.equal(isAtLatest({ scrollHeight: 1000, scrollTop: 500, clientHeight: 470 }), true);

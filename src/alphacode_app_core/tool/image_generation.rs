@@ -1,7 +1,7 @@
 //! Image generation independent of the model handling the conversation.
 //!
 //! The tool resolves a backend at call time rather than hardcoding one
-//! provider: it prefers the active OpenAI-compatible provider (Alphax Free,
+//! provider: it prefers the active OpenAI-compatible provider (GraphRouter,
 //! NVIDIA NIM, DeepSeek, a custom endpoint, ...) and falls back to OpenAI's
 //! dedicated image API only when the active provider does not expose an
 //! OpenAI-compatible route. That is what lets a free model generate an image
@@ -147,7 +147,7 @@ impl Tool for ImageGenerationTool {
 /// Resolve the image backend.
 ///
 /// Preference order:
-/// 1. The active provider, when it is an OpenAI-compatible profile (Alphax
+/// 1. The active provider, when it is an OpenAI-compatible profile (GraphRouter
 ///    Free, NVIDIA NIM, DeepSeek, a custom endpoint, ...): use the profile's
 ///    own `api_base`, key, and the active model, via the chat `modalities`
 ///    route. This lets a free model generate without any extra credential.
@@ -389,10 +389,10 @@ mod tests {
         });
         let output = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(save_response(&response, &ctx, "Alphax Free", "free-alias"))
+            .block_on(save_response(&response, &ctx, "GraphRouter", "free-alias"))
             .unwrap();
         let metadata = output.metadata.unwrap();
-        assert_eq!(metadata["provider"].as_str(), Some("Alphax Free"));
+        assert_eq!(metadata["provider"].as_str(), Some("GraphRouter"));
         let path = metadata["image_path"].as_str().unwrap();
         assert_eq!(::image::image_dimensions(path).unwrap(), (4, 4));
     }

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
 import {
   Copy,
   Check,
@@ -44,6 +44,7 @@ import { splitUserMessage, isLongMessage, type SentAttachment } from '../../util
 import { openExternalLink } from '../../utils/externalLinks';
 import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
+import { ConversationSearch } from '../../utils/conversationSearch';
 import { ScrollFollower } from '../../utils/scrollFollow';
 import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
 import { ToolCallsCard } from '../tools';
@@ -98,6 +99,7 @@ export function ConversationView({
   const isAr = lang === 'ar';
   const { activeTab, openSettingsSection, setToolsCatalogOpen } = useApp();
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const transcriptContentRef = useRef<HTMLDivElement>(null);
   const follower = useRef(new ScrollFollower());
   const [showLatest, setShowLatest] = useState(false);
 
@@ -150,6 +152,19 @@ export function ConversationView({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentMatchIndex, setCurrentMatchIndex] = useState(0);
+  const deferredSearchQuery = useDeferredValue(searchOpen ? searchQuery : '');
+  const searchIndex = useMemo(() => new ConversationSearch(), [viewKey, chatId]);
+  const searchReturnFocus = useRef<HTMLElement | null>(null);
+  const openSearch = useCallback(() => {
+    if (!searchOpen) searchReturnFocus.current = document.activeElement as HTMLElement | null;
+    setSearchOpen(true);
+    searchInputRef.current?.focus({ preventScroll: true });
+  }, [searchOpen]);
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    const target = searchReturnFocus.current;
+    (target?.isConnected ? target : transcriptRef.current)?.focus({ preventScroll: true });
+  }, []);
 
   // Inline Title Rename State
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -242,30 +257,43 @@ export function ConversationView({
     const last = messages[messages.length - 1];
     if (last?.role === 'user') follower.current.followLatest();
     if (!follower.current.isFollowing) return;
-    // Scroll now, once after the next frame, and once after late layout
-    // (markdown, images, tool cards) settles, so streamed growth cannot
-    // strand the view above the newest message.
-    scrollToLatest();
     const frame = window.requestAnimationFrame(() => {
       if (follower.current.isFollowing) scrollToLatest();
     });
-    const timer = window.setTimeout(() => {
-      if (follower.current.isFollowing) scrollToLatest();
-    }, 90);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.clearTimeout(timer);
-    };
+    return () => window.cancelAnimationFrame(frame);
   }, [activeTab, messages, searchOpen, scrollToLatest]);
 
-  // Compute matching messages
-  const matchingMsgIds = useMemo(() => {
-    if (!searchQuery.trim()) return [];
-    const q = searchQuery.toLowerCase().trim();
-    return messages
-      .filter(m => m.content.toLowerCase().includes(q))
-      .map(m => m.id);
-  }, [messages, searchQuery]);
+  // Observe actual layout instead of guessing when markdown, media, tool cards,
+  // and composer resizes have settled. Coalesce resize notifications per frame.
+  useEffect(() => {
+    const viewport = transcriptRef.current;
+    const content = transcriptContentRef.current;
+    if (!viewport || !content || activeTab !== 'chat' || searchOpen || typeof ResizeObserver === 'undefined') return;
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (frame || !follower.current.handleContentGrowth()) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        if (follower.current.handleContentGrowth()) scrollToLatest();
+      });
+    });
+    observer.observe(viewport);
+    observer.observe(content);
+    return () => {
+      observer.disconnect();
+      window.cancelAnimationFrame(frame);
+    };
+  }, [activeTab, searchOpen, scrollToLatest]);
+
+  // Defer expensive history work so typing remains responsive on long chats.
+  const matchingMsgIds = useMemo(
+    () => searchIndex.find(messages, deferredSearchQuery),
+    [messages, deferredSearchQuery, searchIndex],
+  );
+  const activeMatchId = matchingMsgIds[currentMatchIndex];
+  const matchingMsgSet = useMemo(() => new Set(matchingMsgIds), [matchingMsgIds]);
+
+  useEffect(() => setCurrentMatchIndex(0), [deferredSearchQuery, searchIndex]);
 
   // Reset or clamp match index when matches change
   useEffect(() => {
@@ -278,36 +306,35 @@ export function ConversationView({
 
   // Scroll to active matching message
   useEffect(() => {
-    if (activeTab === 'chat' && searchOpen && currentMatchIndex < matchingMsgIds.length) {
-      const activeId = matchingMsgIds[currentMatchIndex];
-      const elem = document.getElementById(`msg-${activeId}`);
+    if (activeTab === 'chat' && searchOpen && activeMatchId) {
+      const elem = document.getElementById(`msg-${activeMatchId}`);
       if (elem) {
         const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         elem.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'center' });
       }
     }
-  }, [activeTab, searchOpen, matchingMsgIds, currentMatchIndex]);
+  }, [activeTab, searchOpen, activeMatchId]);
 
   // Global Ctrl+F keyboard shortcut for search
   useEffect(() => {
     if (searchOpen && activeTab === 'chat') searchInputRef.current?.focus({ preventScroll: true });
-  }, [searchOpen, activeTab]);
+  }, [searchOpen, activeTab, openSearch, closeSearch]);
 
   useEffect(() => {
     if (activeTab !== 'chat') return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || transcriptRef.current?.closest('[inert]')) return;
+      if (e.defaultPrevented || e.isComposing || document.querySelector('[aria-modal="true"]') || transcriptRef.current?.closest('[inert]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        setSearchOpen(true);
-        searchInputRef.current?.focus({ preventScroll: true });
+        openSearch();
       } else if (e.key === 'Escape' && searchOpen) {
-        setSearchOpen(false);
+        e.preventDefault();
+        closeSearch();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [searchOpen, activeTab]);
+  }, [searchOpen, activeTab, openSearch, closeSearch]);
 
   // Search navigation handlers
   const handleNextMatch = () => {
@@ -330,7 +357,9 @@ export function ConversationView({
         handleNextMatch();
       }
     } else if (e.key === 'Escape') {
-      setSearchOpen(false);
+      e.preventDefault();
+      e.stopPropagation();
+      closeSearch();
     }
   };
 
@@ -544,7 +573,7 @@ export function ConversationView({
 
             <button
               type="button"
-              onClick={() => setSearchOpen(prev => !prev)}
+              onClick={searchOpen ? closeSearch : openSearch}
               aria-pressed={searchOpen}
               className="ac-hbtn"
               title={isAr ? 'البحث داخل المحادثة (Ctrl+F)' : 'Find in conversation (Ctrl+F)'}
@@ -582,7 +611,7 @@ export function ConversationView({
 
           <div className="flex items-center gap-2 shrink-0">
             {/* Match Counter */}
-            <span className="text-[11px] font-mono" style={{ color: 'var(--ac-text-muted)' }}>
+            <span role="status" aria-live="polite" aria-atomic="true" className="text-[11px] font-mono" style={{ color: 'var(--ac-text-muted)' }}>
               {searchQuery.trim() ? (
                 matchingMsgIds.length > 0 ? (
                   <span>
@@ -627,7 +656,7 @@ export function ConversationView({
 
             {/* Close button */}
             <button
-              onClick={() => setSearchOpen(false)}
+              onClick={closeSearch}
               className="p-1 rounded hover:bg-[var(--ac-control-hover)] cursor-pointer"
               style={{ color: 'var(--ac-text-muted)' }}
               title={isAr ? 'إغلاق البحث (Esc)' : 'Close search (Esc)'}
@@ -652,6 +681,19 @@ export function ConversationView({
         aria-label={chatTitle || (isAr ? 'المحادثة' : 'Conversation')}
         aria-busy={isLoadingChat}
         tabIndex={0}
+        onWheel={event => {
+          if (event.deltaY < 0 && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
+            follower.current.pause();
+            setShowLatest(true);
+          }
+        }}
+        onKeyDown={event => {
+          if (event.target !== event.currentTarget || event.defaultPrevented || event.nativeEvent.isComposing) return;
+          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
+            follower.current.pause();
+            setShowLatest(true);
+          }
+        }}
         onScroll={event => {
           if (activeTab !== 'chat') return;
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
@@ -666,9 +708,10 @@ export function ConversationView({
           }
         }}
         data-switching={switching || undefined}
-        className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6 space-y-6"
+        className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6"
         style={{ background: 'var(--ac-bg-canvas)' }}
       >
+        <div ref={transcriptContentRef} className={cn('ac-transcript-content', messages.length === 0 ? 'min-h-full grid' : 'space-y-6')}>
         {isLoadingChat && messages.length === 0 ? (
           !showLoadingSkeleton ? null : (
             <div
@@ -832,7 +875,7 @@ export function ConversationView({
               workingDir={effectiveWorkingDir}
               retryPrompt={previousPrompts[idx]}
               onOpenProviderSettings={openProviderSettings}
-              highlightQuery={searchOpen ? searchQuery : undefined}
+              highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
               isActiveMatch={
                 searchOpen &&
                 matchingMsgIds.length > 0 &&
@@ -843,7 +886,7 @@ export function ConversationView({
             />
           );
         })}
-
+        </div>
       </div>
       {showLatest && !searchOpen && messages.length > 0 && (
         <div className="absolute inset-x-0 bottom-3 flex justify-center pointer-events-none">

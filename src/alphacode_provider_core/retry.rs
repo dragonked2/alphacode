@@ -85,10 +85,10 @@ pub(crate) fn stream_max_attempts() -> u32 {
         .clamp(1, 10)
 }
 
-/// Only the Alphax Free route has an extended rate-limit recovery budget.
+/// Only the GraphRouter route has an extended rate-limit recovery budget.
 pub(crate) fn stream_rate_limit_retry_budget(provider_name: &str) -> u32 {
     if provider_name
-        .eq_ignore_ascii_case(crate::alphacode_provider_metadata::ALPHAX_FREE_DISPLAY_NAME)
+        .eq_ignore_ascii_case(crate::alphacode_provider_metadata::GRAPHROUTER_DISPLAY_NAME)
     {
         20
     } else {

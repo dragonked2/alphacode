@@ -275,6 +275,16 @@ impl CoverageChecklist {
                     class.name, class.slug, class.wstg, class.probe
                 ));
             }
+            // Name the next class to attempt and the minimum honest probe for
+            // it. Listing the gaps makes "not tried" honest; pointing at the
+            // next one makes it actionable, so a hunt that reads this section
+            // knows where to go instead of stopping on the report.
+            if let Some(next) = self.next_untried() {
+                md.push_str(&format!(
+                    "\nNext class to attempt: **{}** (`{}`) — {}. `{}` per the checklist order; load its playbook before testing.\n",
+                    next.name, next.slug, next.probe, next.wstg
+                ));
+            }
         }
         md
     }
@@ -439,5 +449,31 @@ mod tests {
         // An untried class appears by name in the gaps, not as a count.
         assert!(md.contains("Server-side request forgery"));
         assert!(md.contains("unexamined, not clean"));
+        // The report points at the next class to attempt, so the ledger is
+        // actionable and not just a list of what was missed.
+        assert!(
+            md.contains("Next class to attempt:"),
+            "gaps section names the next class to attempt"
+        );
+    }
+
+    #[test]
+    fn render_omits_next_class_once_every_class_is_accounted_for() {
+        let mut checklist = CoverageChecklist::all();
+        // Rule every class out with a reason so nothing remains not-tried.
+        let slugs: Vec<String> = checklist
+            .classes
+            .iter()
+            .map(|class| class.slug.clone())
+            .collect();
+        for slug in slugs {
+            checklist.rule_out(&slug, "test accounting");
+        }
+        let md = checklist.render_markdown();
+        assert!(md.contains("Not tried: none"));
+        assert!(
+            !md.contains("Next class to attempt:"),
+            "an exhausted ledger must not name a next class"
+        );
     }
 }

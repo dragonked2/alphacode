@@ -4,7 +4,7 @@ use ratatui::{Terminal, backend::TestBackend};
 
 fn session_data() -> InfoWidgetData {
     InfoWidgetData {
-        model: Some("alphax-free".to_string()),
+        model: Some("graphrouter".to_string()),
         context_limit: Some(256_000),
         observed_context_tokens: Some(90_000),
         ..Default::default()

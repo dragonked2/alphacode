@@ -1276,8 +1276,8 @@ pub(crate) async fn run_bridge(once: bool) -> Result<()> {
 
 /// Replace free-pool model ids with the product display name.
 ///
-/// The Alphax Free gateway is an internal implementation detail. A user picked
-/// "Alphax Free"; which upstream concrete id happened to serve the turn — or
+/// The GraphRouter gateway is an internal implementation detail. A user picked
+/// "GraphRouter"; which upstream concrete id happened to serve the turn — or
 /// appears in the picker — is ours to hide, not theirs to reason about. The TUI
 /// applies the same mapping through `free_pool_display_name`; this keeps the
 /// desktop snapshot consistent so no internal gateway name reaches the GUI.

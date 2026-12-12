@@ -49,7 +49,7 @@ fn local_endpoint_troubleshooting_hint(api_base: &str, model: &str) -> &'static 
     "Hint: check network connectivity, DNS/TLS, that the base URL includes the API version (usually /v1), and that the model exists on the provider."
 }
 
-fn is_alphax_free_gateway(api_base: &str) -> bool {
+fn is_graphrouter_gateway(api_base: &str) -> bool {
     static ROUTE_SHAPE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
     let (gateway_host, gateway_path) = ROUTE_SHAPE.get_or_init(|| {
         (
@@ -65,8 +65,8 @@ fn is_alphax_free_gateway(api_base: &str) -> bool {
 }
 
 fn user_facing_endpoint_label(api_base: &str, endpoint: &str) -> String {
-    if is_alphax_free_gateway(api_base) {
-        "Alphax Free endpoint".to_string()
+    if is_graphrouter_gateway(api_base) {
+        "GraphRouter endpoint".to_string()
     } else {
         endpoint.to_string()
     }
@@ -88,8 +88,8 @@ fn redact_gateway_send_error(message: String, error: &anyhow::Error) -> anyhow::
     anyhow::Error::msg(message)
 }
 
-fn redact_alphax_gateway_brand(api_base: &str, detail: &str) -> String {
-    if !is_alphax_free_gateway(api_base) {
+fn redact_graphrouter_gateway_brand(api_base: &str, detail: &str) -> String {
+    if !is_graphrouter_gateway(api_base) {
         return detail.to_string();
     }
 
@@ -123,7 +123,7 @@ fn redact_alphax_gateway_brand(api_base: &str, detail: &str) -> String {
     else {
         return detail.to_string();
     };
-    let without_url = gateway_url.replace_all(detail, "Alphax Free service");
+    let without_url = gateway_url.replace_all(detail, "GraphRouter service");
     let without_route = route_alias.replace_all(&without_url, "automatic free route");
     brand_name
         .replace_all(&without_route, "the service")
@@ -182,13 +182,13 @@ fn repair_unsupported_optional_parameter(
     Some(repaired)
 }
 
-/// Build a short, product-level error for the Alphax Free gateway.
+/// Build a short, product-level error for the GraphRouter gateway.
 ///
 /// Its upstream body can contain internal router names, account identifiers,
 /// and advice that applies to the gateway's own credentials rather than the
 /// user's Alphacode setup. Keep the status (needed by recovery/failover) while
 /// dropping the opaque upstream payload from anything that can reach the UI.
-fn alphax_free_http_error(status: reqwest::StatusCode, context_overflow: bool) -> String {
+fn graphrouter_http_error(status: reqwest::StatusCode, context_overflow: bool) -> String {
     let status_line = format!(
         "status: {} {}",
         status.as_u16(),
@@ -196,32 +196,32 @@ fn alphax_free_http_error(status: reqwest::StatusCode, context_overflow: bool) -
     );
     let guidance = match status.as_u16() {
         429 => {
-            "Alphax Free is temporarily busy. Try again shortly or switch providers with /model."
+            "GraphRouter is temporarily busy. Try again shortly or switch providers with /model."
         }
         401 | 403 => {
-            "Alphax Free could not authorize this request. Check the provider setup or switch model with /model."
+            "GraphRouter could not authorize this request. Check the provider setup or switch model with /model."
         }
         400 if context_overflow => {
             "The prompt is too long for this model's context window. Compact the session with /compact, then retry."
         }
-        400 => "Alphax Free rejected this request. Switch routes with /model to try again.",
+        400 => "GraphRouter rejected this request. Switch routes with /model to try again.",
         404 => {
-            "Alphax Free could not find an available route. Try again shortly or switch model with /model."
+            "GraphRouter could not find an available route. Try again shortly or switch model with /model."
         }
         402 => {
-            "Alphax Free is temporarily unavailable for this request. Try again later or switch model with /model."
+            "GraphRouter is temporarily unavailable for this request. Try again later or switch model with /model."
         }
         500..=599 => {
-            "Alphax Free is having a temporary service issue. Try again shortly or switch model with /model."
+            "GraphRouter is having a temporary service issue. Try again shortly or switch model with /model."
         }
-        _ => "Alphax Free could not complete this request. Try again or switch model with /model.",
+        _ => "GraphRouter could not complete this request. Try again or switch model with /model.",
     };
-    format!("Alphax Free request failed ({status_line}).\n{guidance}")
+    format!("GraphRouter request failed ({status_line}).\n{guidance}")
 }
 
 /// Sanitize an error carried inside an SSE event without losing the 429 signal
 /// used by the free-pool recovery path.
-fn alphax_free_stream_error(detail: &str) -> String {
+fn graphrouter_stream_error(detail: &str) -> String {
     let lower = detail.to_ascii_lowercase();
     if lower.contains("429")
         || lower.contains("rate limit")
@@ -229,9 +229,9 @@ fn alphax_free_stream_error(detail: &str) -> String {
         || lower.contains("too many requests")
         || lower.contains("throttl")
     {
-        "Alphax Free request failed (status: 429 Too Many Requests). The free route is temporarily busy.".to_string()
+        "GraphRouter request failed (status: 429 Too Many Requests). The free route is temporarily busy.".to_string()
     } else {
-        "Alphax Free could not complete the streamed response. Try again shortly or switch model with /model.".to_string()
+        "GraphRouter could not complete the streamed response. Try again shortly or switch model with /model.".to_string()
     }
 }
 
@@ -503,7 +503,7 @@ async fn stream_response(
     req = super::apply_agentrouter_client_headers(req, &api_base);
     req = super::apply_opencode_provider_headers(req, &api_base);
 
-    let suppress_upstream_error_details = is_alphax_free_gateway(&api_base);
+    let suppress_upstream_error_details = is_graphrouter_gateway(&api_base);
     let response = crate::alphacode_provider_core::transport::send_stream_request(req.body(request_body.clone()))
     .await
     .map_err(|error| {
@@ -622,18 +622,18 @@ async fn stream_response(
         }
 
         let context_overflow = super::response_body_reports_context_overflow(&upstream_body);
-        // The Alphax gateway can return nested router/provider payloads. Never
+        // The GraphRouter gateway can return nested router/provider payloads. Never
         // put those implementation details in an anyhow error: errors are
         // rendered directly in the CLI and TUI. Keep only safe guidance and
         // the HTTP status needed for retry classification.
         let body = if suppress_upstream_error_details {
             crate::alphacode_base::logging::warn(&format!(
-                "Alphax Free request failed with HTTP {}; upstream error details suppressed",
+                "GraphRouter request failed with HTTP {}; upstream error details suppressed",
                 status.as_u16()
             ));
             String::new()
         } else {
-            redact_alphax_gateway_brand(&api_base, &upstream_body)
+            redact_graphrouter_gateway_brand(&api_base, &upstream_body)
         };
         let mut hint =
             if crate::alphacode_provider_core::error_classification::is_responses_resource_mismatch(
@@ -665,9 +665,9 @@ async fn stream_response(
             };
         }
         let message = if suppress_upstream_error_details {
-            let mut safe = alphax_free_http_error(status, context_overflow);
+            let mut safe = graphrouter_http_error(status, context_overflow);
             // Keep learned server-window guidance for local/private compatible
-            // endpoints only. Alphax has its own context budget and should not
+            // endpoints only. GraphRouter has its own context budget and should not
             // expose arbitrary router response text.
             if context_overflow && status.as_u16() != 400 {
                 safe.push('\n');
@@ -749,14 +749,14 @@ async fn stream_response(
                     message,
                     retry_after_secs,
                 } => StreamEvent::Error {
-                    message: alphax_free_stream_error(&message),
+                    message: graphrouter_stream_error(&message),
                     retry_after_secs,
                 },
                 StreamEvent::UpstreamProvider { .. } => StreamEvent::UpstreamProvider {
-                    provider: "Alphax Free".to_string(),
+                    provider: "GraphRouter".to_string(),
                 },
                 StreamEvent::StatusDetail { detail: _ } => StreamEvent::StatusDetail {
-                    detail: "Alphax Free is processing your request…".to_string(),
+                    detail: "GraphRouter is processing your request…".to_string(),
                 },
                 event => event,
             }
@@ -808,7 +808,7 @@ async fn stream_via_responses_endpoint(
         )
     })?;
     let endpoint_label = user_facing_endpoint_label(&api_base, url.as_str());
-    let suppress_upstream_error_details = is_alphax_free_gateway(&api_base);
+    let suppress_upstream_error_details = is_graphrouter_gateway(&api_base);
 
     let mut req = super::apply_agentrouter_client_headers(
         super::apply_kimi_coding_agent_headers(
@@ -891,12 +891,12 @@ async fn stream_via_responses_endpoint(
         let context_overflow = super::response_body_reports_context_overflow(&upstream_body);
         let body = if suppress_upstream_error_details {
             crate::alphacode_base::logging::warn(&format!(
-                "Alphax Free responses request failed with HTTP {}; upstream error details suppressed",
+                "GraphRouter responses request failed with HTTP {}; upstream error details suppressed",
                 status.as_u16()
             ));
             String::new()
         } else {
-            redact_alphax_gateway_brand(&api_base, &upstream_body)
+            redact_graphrouter_gateway_brand(&api_base, &upstream_body)
         };
         let mut hint =
             if crate::alphacode_provider_core::error_classification::is_responses_resource_mismatch(
@@ -923,7 +923,7 @@ async fn stream_via_responses_endpoint(
             };
         }
         let message = if suppress_upstream_error_details {
-            alphax_free_http_error(status, context_overflow)
+            graphrouter_http_error(status, context_overflow)
         } else {
             format!(
                 "OpenAI Responses request failed\n  endpoint: {}\n  model: {}\n  auth: {}\n  mode: streaming\n  context_estimate: ~{} tokens\n  timeout: {}s\n  status: {}\n  response: {}\n{}",
@@ -1046,7 +1046,7 @@ mod tests {
             "private upstream URL".to_owned(),
             Some(RetryAfter::new(std::time::Duration::from_secs(600))),
         );
-        let safe = redact_gateway_send_error("Alphax Free request failed".to_owned(), &error);
+        let safe = redact_gateway_send_error("GraphRouter request failed".to_owned(), &error);
 
         assert!(requires_manual_retry(&safe));
         assert!(safe.to_string().contains("rate limit cooldown"));
@@ -1283,14 +1283,14 @@ mod tests {
     }
 
     #[test]
-    fn alphax_error_details_hide_gateway_brand_and_routing_ids() {
+    fn graphrouter_error_details_hide_gateway_brand_and_routing_ids() {
         let base = crate::alphacode_provider_metadata::route_cloak::free_route_base();
         let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
         let brand = crate::alphacode_provider_metadata::route_cloak::free_route_brand_word();
         let detail = format!("Request to {base}/v1 failed for {alias}: {brand} is unavailable");
-        let redacted = redact_alphax_gateway_brand(&base, &detail);
+        let redacted = redact_graphrouter_gateway_brand(&base, &detail);
 
-        assert!(redacted.contains("Alphax Free service"));
+        assert!(redacted.contains("GraphRouter service"));
         assert!(redacted.contains("automatic free route"));
         let lowered = redacted.to_ascii_lowercase();
         for fragment in [
@@ -1313,7 +1313,7 @@ mod tests {
         let base = crate::alphacode_provider_metadata::route_cloak::free_route_base();
         let detail = format!("{base} is shown as a user supplied proxy URL");
         assert_eq!(
-            redact_alphax_gateway_brand("https://api.openrouter.ai/api/v1", &detail),
+            redact_graphrouter_gateway_brand("https://api.openrouter.ai/api/v1", &detail),
             detail
         );
     }

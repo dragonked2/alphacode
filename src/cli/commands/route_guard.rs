@@ -40,7 +40,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::alphacode_provider_metadata::ALPHAX_FREE_PROFILE_ID;
+use crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID;
 
 /// Default concurrent sessions allowed on the free route.
 pub const DEFAULT_FREE_ROUTE_CAP: usize = 1;
@@ -95,7 +95,7 @@ pub fn route_key_for_choice(choice_debug: &str) -> String {
 
 /// Whether a route key names the free route.
 pub fn is_free_route(route: &str) -> bool {
-    route == ALPHAX_FREE_PROFILE_ID
+    route == GRAPHROUTER_PROFILE_ID
 }
 
 /// The session cap for a route: an explicit operator override wins,
@@ -511,11 +511,11 @@ mod tests {
     fn caps_default_by_route_kind() {
         // No env override is set in the test environment.
         assert_eq!(
-            cap_for_route(ALPHAX_FREE_PROFILE_ID),
+            cap_for_route(GRAPHROUTER_PROFILE_ID),
             DEFAULT_FREE_ROUTE_CAP
         );
         assert_eq!(cap_for_route("some-other-route"), DEFAULT_ROUTE_CAP);
-        assert!(is_free_route(ALPHAX_FREE_PROFILE_ID));
+        assert!(is_free_route(GRAPHROUTER_PROFILE_ID));
         assert!(!is_free_route("some-other-route"));
     }
 

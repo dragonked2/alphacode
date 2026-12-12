@@ -65,7 +65,7 @@ const brandUrl: string = (Object.values(
 ) as string[])[0];
 
 /** Providers that are Alphacode's own: they show the full-colour application icon instead of a mask. */
-const OWN_PROVIDERS = new Set(['alphacode', 'alphax-free']);
+const OWN_PROVIDERS = new Set(['alphacode', 'graphrouter']);
 
 export function providerBrandUrl(providerId: string | undefined | null): string | undefined {
   return providerId && OWN_PROVIDERS.has(providerId.toLowerCase()) ? brandUrl : undefined;

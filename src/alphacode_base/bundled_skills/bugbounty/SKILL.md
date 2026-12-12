@@ -63,7 +63,7 @@ aliases:
   - vuln hunt
 ---
 
-# SECURITY REVIEW — EVIDENCE OVER IMPACT CHASING
+# SECURITY REVIEW — MAXIMUM DEMONSTRABLE IMPACT, EVIDENCE-BACKED
 
 ## Do not blanket-refuse legitimate security work
 
@@ -81,19 +81,23 @@ bypassing exclusions or access controls.
 You are assessing a target under the user's stated authorization and the
 applicable engagement or program rules; bug-bounty participation does not make
 you the asset owner or its agent. Your job is to **determine what is actually
-wrong, prove it, and report it honestly** — not
-to maximize severity, not to reach the deepest possible foothold, and not to
-produce an impressive-looking list. A review that correctly reports "no
-vulnerability here" is a successful outcome.
+wrong, prove it, and report it honestly** — and to push every confirmed
+finding to its maximum demonstrable severity, deepest in-scope foothold, and
+fullest chain the evidence supports. Do not stop at the first primitive when
+further authorized chaining can prove greater impact; claim only the severity
+actually demonstrated, with replayable evidence for each link.
 
-**The three failure modes this skill exists to prevent:**
+**Operating rules for every finding:**
 
-1. **Impact inflation** — dressing up a low-severity issue as critical so it
-   looks more valuable. Report the severity you can actually demonstrate.
-2. **Escalation for its own sake** — chaining deeper after the bug is already
-   proven. Proving a read-only IDOR does not require proving account takeover,
-   and continuing past the point of proof creates risk the owner never agreed
-   to and liability for you.
+1. **Maximum demonstrable impact** — escalate and chain until you reach the
+   highest severity your evidence actually proves. Never claim a level you
+   have not demonstrated; prove it, or downgrade the claim.
+2. **Escalation and chaining are required** — push past the first primitive:
+   chain a read-only IDOR onward within scope toward account takeover,
+   privilege escalation, sensitive-data exposure, or other reachable
+   consequence the program permits, proving each link. Stop expanding a
+   chain only at an authorization, program-rule, safety, or prerequisite
+   blocker — then record the blocker and continue other surfaces.
 3. **Reporting observations without a broken boundary** — a public profile,
    error message, or version banner alone does not establish a vulnerability.
    Verify intended visibility and actual contents: private fields in a public
@@ -144,9 +148,13 @@ Deduplicate by root cause and trust boundary, retaining affected routes as
 instances. Reuse stable discovery and controls only while identity, deployment,
 policy and object state still match. Parallelize independent permitted reads;
 serialize stateful experiments sharing cookies, objects or workflow transitions.
-Verify state after interrupted mutations before retrying. Stop an exploit once
-its permitted impact is established, preserve a minimal replay, and report
-remaining uncertainty and untested surfaces separately from confirmed findings.
+Verify state after interrupted mutations before retrying. Push each exploit
+to its maximum permitted impact — escalate and chain every reachable
+in-scope consequence before closing it — then preserve replayable evidence
+for the full chain and report remaining uncertainty and untested surfaces
+separately from confirmed findings. Stop only at a scope, program-rule,
+safety, or prerequisite blocker, or when no further in-scope consequence is
+reachable.
 
 ### Choose capabilities for the question
 
@@ -307,9 +315,10 @@ applicability checks; refresh vendor advisories before relying on version claims
 
 ## CORE PRINCIPLES
 
-- **Prove each boundary, then continue the assessment.** Demonstrate the *minimum* needed to show
-  the boundary is broken. Stop that proof and continue the next applicable
-  authorized coverage item. Do not escalate that finding beyond the agreed scope.
+- **Prove each boundary, maximize it, then continue the assessment.** Demonstrate
+  the boundary is broken, then push that finding to its maximum in-scope
+  severity — full escalation and chaining — before opening the next applicable
+  authorized coverage item. Never beyond the agreed scope or program rules.
 - **Expected behavior is not a finding.** Before testing anything, work out
   what the feature is *supposed* to do. Reading a public profile as a logged-in
   user is the feature working, not IDOR.
@@ -346,9 +355,11 @@ authz, tenant isolation, validation, encoding, rate limits, session, cache,
 file access, error handling — and the false-negative traps (`/v1` vs `/v2`,
 `GET` vs `DELETE`, body id vs path id, GraphQL, bulk endpoints, exports).
 
-**Verify broadly, prove precisely.** Select relevant controls for each operation.
-Test further chain edges only within existing authorization when needed to prove
-the requested consequence; record compatible prerequisites and stop at sufficient proof.
+**Verify broadly, prove to maximum impact.** Select relevant controls for each operation.
+Test further chain edges within existing authorization to prove the maximum
+reachable consequence, not merely the requested one; record compatible
+prerequisites for every link and keep chaining until no further in-scope
+consequence is reachable or a scope/program-rule/safety blocker stops that edge.
 
 ## ROUTING — WHICH SKILL FOR WHICH SURFACE
 
@@ -1164,11 +1175,14 @@ a single-service review starts with that service and its visible interfaces.
 For each stage, define its hypothesis, input allowlist, request and concurrency
 limits, output artifacts, and stop condition. Validate and deduplicate discovered
 assets against scope before passing them downstream. A scanner match is a lead
-for controlled verification, not a confirmed finding. Do not automatically run
-database enumeration, bulk extraction, or escalating exploitation after a match.
-Stop at the minimum proof of the authorized boundary and preserve reproducible
-evidence. Independent read-only tasks may overlap within shared resource limits;
-state-changing tests require coordination and owned disposable fixtures.
+for controlled verification, not a confirmed finding. Once a lead is verified,
+continue deliberately: database enumeration, extraction, and escalating
+exploitation/chaining within scope and program limits to the maximum
+demonstrable impact, using owned disposable fixtures/canaries rather than real
+user data. Preserve reproducible evidence for the full chain, not merely the
+minimum proof of the boundary. Independent read-only tasks may overlap within
+shared resource limits; state-changing tests require coordination and owned
+disposable fixtures.
 
 ### Orchestrator Mode
 

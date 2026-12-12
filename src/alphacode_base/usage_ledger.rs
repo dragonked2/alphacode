@@ -2,7 +2,7 @@
 //! install.
 //!
 //! Account endpoints (see `usage.rs`) report limits, not what alphacode itself
-//! spent, and the Alphax Free gateway exposes no per-model usage API. So every
+//! spent, and the GraphRouter gateway exposes no per-model usage API. So every
 //! completed API response is recorded here, keyed by the local calendar day
 //! and the model that served it, and both `/usage` and the session widget read
 //! from this one source.
@@ -12,7 +12,7 @@
 //! requests, estimated cost, and a per-day breakdown sorted newest first —
 //! instead of only the current process's session.
 //!
-//! Costs: Alphax Free pool models use the flat $10/1M-token rate the user
+//! Costs: GraphRouter pool models use the flat $10/1M-token rate the user
 //! configured for the gateway; other models use the models.dev catalog when a
 //! price is known, and report `None` (unknown) rather than inventing a number.
 
@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// USD per one million tokens for the Alphax Free pool.
-pub const ALPHAX_FREE_USD_PER_MTOK: f64 = 10.0;
+/// USD per one million tokens for the GraphRouter pool.
+pub const GRAPHROUTER_USD_PER_MTOK: f64 = 10.0;
 
 /// Minimum gap between debounced disk writes. Recording happens on every API
 /// response (several per minute in tool-heavy turns); rewriting a few-KB JSON
@@ -113,7 +113,7 @@ struct LedgerState {
     days: BTreeMap<String, BTreeMap<String, ModelUsage>>,
     pending: BTreeMap<String, BTreeMap<String, ModelUsage>>,
     last_flush: Option<Instant>,
-    alphax_totals: Option<(u64, u64, f64)>,
+    graphrouter_totals: Option<(u64, u64, f64)>,
 }
 
 impl LedgerState {
@@ -125,7 +125,7 @@ impl LedgerState {
                 .or_default()
                 .merge(usage);
         }
-        self.alphax_totals = None;
+        self.graphrouter_totals = None;
     }
 }
 
@@ -156,7 +156,7 @@ fn with_state<T>(f: impl FnOnce(&mut LedgerState) -> T) -> Option<T> {
             days: persisted.days,
             pending: BTreeMap::new(),
             last_flush: None,
-            alphax_totals: None,
+            graphrouter_totals: None,
         });
     }
     let state = guard.as_mut()?;
@@ -197,7 +197,7 @@ fn flush_locked(state: &mut LedgerState) {
         }
         if state.days != persisted.days {
             state.days = persisted.days;
-            state.alphax_totals = None;
+            state.graphrouter_totals = None;
         }
         Ok(())
     })();
@@ -314,7 +314,7 @@ pub fn totals() -> (u64, u64) {
 }
 
 /// Per-day rows, newest first. Cost is estimated per model (catalog price for
-/// priced providers, flat gateway rate for the Alphax Free pool) and summed;
+/// priced providers, flat gateway rate for the GraphRouter pool) and summed;
 /// days whose models have no known price report `None`.
 pub fn daily_usage() -> Vec<DailyRow> {
     with_state(|state| {
@@ -369,7 +369,7 @@ pub fn first_recorded_day() -> Option<String> {
 pub fn estimate_cost_usd(model: &str, usage: &ModelUsage) -> Option<f64> {
     if crate::alphacode_app_core::agent::free_pool_rotation::free_pool_display_name(model).is_some()
     {
-        return Some(usage.cost_usd_at(ALPHAX_FREE_USD_PER_MTOK));
+        return Some(usage.cost_usd_at(GRAPHROUTER_USD_PER_MTOK));
     }
     let provider = crate::alphacode_provider_core::models::provider_for_model(model)?;
     let cost = crate::model_pricing::lookup(provider, model)?;
@@ -398,8 +398,8 @@ pub struct UsageRow {
 
 /// Collapse ledger model ids into user-facing rows.
 ///
-/// Every model the Alphax Free pool serves presents under the single product
-/// name ("Alphax Free"), regardless of which upstream the gateway happened to
+/// Every model the GraphRouter pool serves presents under the single product
+/// name ("GraphRouter"), regardless of which upstream the gateway happened to
 /// route a given turn to. Raw alias rows would leak server-side routing — the
 /// leading pool id is a routing *alias*, not a model the user selected — and
 /// splitting one product across several pool ids would also split its spend
@@ -504,7 +504,7 @@ pub fn usage_report() -> Option<crate::alphacode_usage_types::ProviderUsage> {
         format!("{} model(s), newest usage first", rows.len()),
     ));
     // Pool members are already collapsed under the shared product label, so a
-    // gateway routing alias can never surface here: the user selected "Alphax
+    // gateway routing alias can never surface here: the user selected "GraphRouter
     // Free", and that is the name every row reports.
     for row in &rows {
         let cost_label = match row.cost_usd {
@@ -571,18 +571,18 @@ pub fn format_count(n: u64) -> String {
     }
 }
 
-/// Tokens and USD cost for models that belong to the Alphax Free pool.
+/// Tokens and USD cost for models that belong to the GraphRouter pool.
 /// Other providers are excluded so no rate is applied to them.
-pub fn alphax_pool_totals() -> (u64, f64) {
-    with_state(cached_alphax_pool_totals).unwrap_or_default()
+pub fn graphrouter_pool_totals() -> (u64, f64) {
+    with_state(cached_graphrouter_pool_totals).unwrap_or_default()
 }
 
-fn cached_alphax_pool_totals(state: &mut LedgerState) -> (u64, f64) {
+fn cached_graphrouter_pool_totals(state: &mut LedgerState) -> (u64, f64) {
     use crate::alphacode_app_core::agent::free_pool_rotation::{
         effective_free_pool, free_pool_revision,
     };
     let revision = free_pool_revision();
-    if let Some((cached_revision, tokens, cost)) = state.alphax_totals
+    if let Some((cached_revision, tokens, cost)) = state.graphrouter_totals
         && cached_revision == revision
     {
         return (tokens, cost);
@@ -598,10 +598,10 @@ fn cached_alphax_pool_totals(state: &mut LedgerState) -> (u64, f64) {
         .fold((0u64, 0.0f64), |(tokens, cost), (_, usage)| {
             (
                 tokens.saturating_add(usage.total_tokens()),
-                cost + usage.cost_usd_at(ALPHAX_FREE_USD_PER_MTOK),
+                cost + usage.cost_usd_at(GRAPHROUTER_USD_PER_MTOK),
             )
         });
-    state.alphax_totals = Some((revision, tokens, cost));
+    state.graphrouter_totals = Some((revision, tokens, cost));
     (tokens, cost)
 }
 
@@ -621,25 +621,25 @@ mod tests {
             days: BTreeMap::new(),
             pending: BTreeMap::new(),
             last_flush: None,
-            alphax_totals: None,
+            graphrouter_totals: None,
         };
         let usage = ModelUsage {
             input_tokens: 10,
             ..Default::default()
         };
         state.record_usage("day".to_string(), &alias, &usage);
-        assert_eq!(cached_alphax_pool_totals(&mut state).0, 10);
-        let cached = state.alphax_totals;
-        assert_eq!(cached_alphax_pool_totals(&mut state).0, 10);
-        assert_eq!(state.alphax_totals, cached);
+        assert_eq!(cached_graphrouter_pool_totals(&mut state).0, 10);
+        let cached = state.graphrouter_totals;
+        assert_eq!(cached_graphrouter_pool_totals(&mut state).0, 10);
+        assert_eq!(state.graphrouter_totals, cached);
         state.record_usage("day".to_string(), &alias, &usage);
-        assert!(state.alphax_totals.is_none());
-        assert_eq!(cached_alphax_pool_totals(&mut state).0, 20);
+        assert!(state.graphrouter_totals.is_none());
+        assert_eq!(cached_graphrouter_pool_totals(&mut state).0, 20);
         let discovered = "synthetic/cost-cache:free";
         state.record_usage("day".to_string(), discovered, &usage);
-        assert_eq!(cached_alphax_pool_totals(&mut state).0, 20);
+        assert_eq!(cached_graphrouter_pool_totals(&mut state).0, 20);
         absorb_discovered_free_models(vec![discovered.to_string()]);
-        assert_eq!(cached_alphax_pool_totals(&mut state).0, 30);
+        assert_eq!(cached_graphrouter_pool_totals(&mut state).0, 30);
     }
 
     #[test]
@@ -650,7 +650,7 @@ mod tests {
             days: BTreeMap::new(),
             pending: BTreeMap::new(),
             last_flush: None,
-            alphax_totals: None,
+            graphrouter_totals: None,
         };
         let mut first = new_writer();
         let mut second = new_writer();
@@ -675,7 +675,7 @@ mod tests {
             input_tokens: 1_000_000,
             ..Default::default()
         };
-        assert!((usage.cost_usd_at(ALPHAX_FREE_USD_PER_MTOK) - 10.0).abs() < 1e-9);
+        assert!((usage.cost_usd_at(GRAPHROUTER_USD_PER_MTOK) - 10.0).abs() < 1e-9);
     }
 
     #[test]
@@ -767,7 +767,7 @@ mod tests {
     fn pool_models_present_under_the_product_label_not_the_router_alias() {
         // `/usage` must never show the raw gateway routing alias (it is
         // server-side routing, not a model the user picked). The pool serves
-        // its turns behind the "Alphax Free" product name, and that is what
+        // its turns behind the "GraphRouter" product name, and that is what
         // the report row is keyed by.
         let usage = ModelUsage {
             requests: 5,
@@ -779,7 +779,7 @@ mod tests {
         let alias = crate::alphacode_provider_metadata::route_cloak::free_route_default_model();
         let out = aggregate_display_rows(vec![(alias.clone(), usage.clone())]);
         assert_eq!(out.len(), 1, "one member id -> one display row");
-        assert_eq!(out[0].label, "Alphax Free");
+        assert_eq!(out[0].label, "GraphRouter");
         assert_eq!(out[0].usage, usage);
         assert_eq!(
             out[0].cost_usd,
@@ -790,7 +790,7 @@ mod tests {
 
     #[test]
     fn unknown_models_keep_their_raw_label_in_display_rows() {
-        // Only the Alphax Free pool may borrow the product name; everything
+        // Only the GraphRouter pool may borrow the product name; everything
         // else must keep showing the model the user actually served with.
         let out = aggregate_display_rows(vec![(
             "claude-opus-4-8".to_string(),

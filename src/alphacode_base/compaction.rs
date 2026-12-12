@@ -1606,7 +1606,7 @@ mod tests {
 
     #[test]
     fn absolute_trigger_fires_at_the_working_set_limit_not_the_window_percentage() {
-        // Alphax Free shape: 2M window, 256k working-set trigger.
+        // GraphRouter shape: 2M window, 256k working-set trigger.
         let manager = manager_with_budget_and_trigger(2_000_000, Some(256_000));
 
         // 255k estimated tokens: below the trigger, no compaction.

@@ -204,7 +204,7 @@ impl Stream {
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         return Err(io::Error::new(
-                            io::ErrorKind::ConnectionRefused,
+                            io::ErrorKind::WouldBlock,
                             format!(
                                 "named pipe {pipe_name} stayed busy for 3 seconds; reconnect required"
                             ),
@@ -449,20 +449,25 @@ impl io::Write for SyncStream {
 }
 
 pub fn is_socket_path(path: &Path) -> bool {
-    let pipe_name = path_to_pipe_name(path);
-    match ClientOptions::new().open(&pipe_name) {
-        Ok(_) => true,
-        Err(error)
-            if error.raw_os_error()
-                == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
-        {
-            // Every published instance being occupied proves that a server is
-            // listening. Do not report the endpoint as absent and race a second
-            // daemon against it merely because another client connected first.
-            true
-        }
-        Err(_) => false,
+    use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
+    use windows_sys::Win32::System::Pipes::{NMPWAIT_NOWAIT, WaitNamedPipeW};
+
+    let pipe_name: Vec<u16> = path_to_pipe_name(path)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // Opening and dropping a client here consumes the sole listening instance.
+    // That instance stays occupied until the accept loop advances, so the real
+    // client can hit ERROR_PIPE_BUSY. A readiness probe must not become a client.
+    if unsafe { WaitNamedPipeW(pipe_name.as_ptr(), NMPWAIT_NOWAIT) } != 0 {
+        return true;
     }
+    // An existing pipe may be occupied or not have posted ConnectNamedPipe yet.
+    // Both still prove the endpoint exists; a missing pipe returns FILE_NOT_FOUND.
+    matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(code) if code == ERROR_PIPE_BUSY as i32 || code == ERROR_SEM_TIMEOUT as i32
+    )
 }
 
 /// Named pipes disappear when their owning handles close; Windows has no unlink.
@@ -641,5 +646,93 @@ mod tests {
             is_socket_path(&path),
             "a busy named pipe must still be recognized as a live server endpoint"
         );
+    }
+
+    #[tokio::test]
+    async fn busy_connect_returns_a_retryable_error_within_its_deadline() {
+        let path = std::env::temp_dir().join(format!(
+            "alphacode-busy-deadline-{}-{}.sock",
+            std::process::id(),
+            BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _listener = Listener::bind(&path).expect("bind named pipe");
+        let _client = Stream::connect(&path).await.expect("occupy named pipe");
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), Stream::connect(&path))
+                .await
+                .expect("busy connect must remain bounded");
+        let error = match result {
+            Ok(_) => panic!("occupied instance must not accept another client"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn missing_pipe_is_not_reported_as_live() {
+        let path = std::env::temp_dir().join(format!(
+            "alphacode-missing-probe-{}-{}.sock",
+            std::process::id(),
+            BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(!is_socket_path(&path));
+    }
+
+    #[tokio::test]
+    async fn liveness_probes_do_not_consume_the_listening_instance() {
+        let path = std::env::temp_dir().join(format!(
+            "alphacode-passive-probe-{}-{}.sock",
+            std::process::id(),
+            BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _listener = Listener::bind(&path).expect("bind named pipe");
+        for _ in 0..16 {
+            assert!(is_socket_path(&path));
+        }
+        let _client = ClientOptions::new()
+            .open(path_to_pipe_name(&path))
+            .expect("liveness checks must leave the pipe available to the real client");
+    }
+
+    #[tokio::test]
+    async fn listener_recovers_when_a_client_leaves_before_accept() {
+        let path = std::env::temp_dir().join(format!(
+            "alphacode-abandoned-client-{}-{}.sock",
+            std::process::id(),
+            BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut listener = Listener::bind(&path).expect("bind named pipe");
+        drop(
+            ClientOptions::new()
+                .open(path_to_pipe_name(&path))
+                .expect("open abandoned client"),
+        );
+
+        let exchange = async {
+            let accept = async {
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await?;
+                    let mut byte = [0];
+                    match stream.read(&mut byte).await {
+                        Ok(1) => return Ok::<_, io::Error>(byte),
+                        Ok(_) => continue,
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(io::Error::other("real client was not accepted"))
+            };
+            let connect = async {
+                let mut stream = Stream::connect(&path).await?;
+                stream.write_all(b"x").await?;
+                stream.flush().await
+            };
+            tokio::try_join!(accept, connect)
+        };
+        let (byte, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), exchange)
+            .await
+            .expect("abandoned client must not leave the listener stuck busy")
+            .expect("accept the next real client");
+        assert_eq!(byte, *b"x");
     }
 }

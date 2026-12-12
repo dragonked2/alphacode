@@ -616,14 +616,14 @@ fn model_picker_hides_unavailable_provider_routes() {
         logged_out_anthropic,
         model_route("qwen3-coder", "llama.cpp", "openai-compatible:llamacpp"),
         model_route(
-            "alphax/free",
-            "Alphax Free",
-            "openai-compatible:alphax-free",
+            "graphrouter/free",
+            "GraphRouter",
+            "openai-compatible:graphrouter",
         ),
     ]);
 
     let providers: Vec<&str> = routes.iter().map(|route| route.provider.as_str()).collect();
-    assert_eq!(providers, ["llama.cpp", "Alphax Free"]);
+    assert_eq!(providers, ["llama.cpp", "GraphRouter"]);
     assert!(routes.iter().all(|route| route.available));
 }
 

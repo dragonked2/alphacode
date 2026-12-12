@@ -1346,7 +1346,7 @@ impl Default for ProviderConfig {
             default_model: Some(
                 crate::alphacode_provider_metadata::route_cloak::free_route_default_model(),
             ),
-            default_provider: Some("alphax-free".to_string()),
+            default_provider: Some("graphrouter".to_string()),
             openai_reasoning_effort: Some("medium".to_string()),
             anthropic_reasoning_effort: None,
             openai_transport: None,
