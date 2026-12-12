@@ -2,6 +2,33 @@
 use super::*;
 
 #[test]
+fn navigation_url_alias_preserves_explicit_target() {
+    let input = browser_input(json!({
+        "action": "navigate_to_url", "url": "https://example.com", "tab_id": 14,
+        "new_tab": false
+    }));
+    let (wire, params, _) = bridge_request(normalize_action(&input.action), &input).unwrap();
+    assert_eq!(wire, "navigate");
+    assert_eq!(params["tabId"], 14);
+    assert_eq!(params["newTab"], false);
+}
+
+#[test]
+fn markdown_content_alias_uses_bounded_annotated_content() {
+    for format in ["markdown", "md"] {
+        let input = browser_input(json!({
+            "action": "get_content", "format": format, "tab_id": 14, "max_length": 1500
+        }));
+        let (wire, params, _) = bridge_request("get_content", &input).unwrap();
+        assert_eq!(wire, "getContent");
+        assert_eq!(params["format"], "annotated");
+        assert_eq!(params["tabId"], 14);
+        assert_eq!(params["maxChars"], 1500);
+        assert_eq!(params["textMaxChars"], 1500);
+    }
+}
+
+#[test]
 fn model_content_aliases_use_the_browser_content_contract() {
     for (alias, expected) in [
         ("get_page_content", "text"),

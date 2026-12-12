@@ -9,6 +9,28 @@ const { outputText } = ts.transpileModule(source, {
 });
 const m = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
+test('failures keep the cause and recovery hint without bridge wrappers', () => {
+  assert.deepEqual(m.toolFailure("Error: [eval-error: runtime] Browser bridge action 'evaluate' failed: Error: TypeError: missing value\n\nHint: Inspect the selected tab."), {
+    reason: 'TypeError: missing value', hint: 'Inspect the selected tab.',
+  });
+  assert.deepEqual(m.toolFailure(undefined), { reason: '', hint: '' });
+  assert.deepEqual(m.toolFailure('Missing host permission for the tab'), {
+    reason: 'Missing host permission for the tab', hint: '',
+  });
+  assert.deepEqual(m.toolFailure("Error: Firefox script evaluation failed: Missing host permission\r\n\r\nHint: Check site permissions."), {
+    reason: 'Missing host permission', hint: 'Check site permissions.',
+  });
+});
+
+test('browser summaries expose the action and explicit target tab', () => {
+  assert.deepEqual(m.toolSummary('browser', { action: 'get_content', tab_id: 14 }, ''), {
+    text: 'get content', meta: 'tab 14',
+  });
+  assert.deepEqual(m.toolSummary('browser', { action: 'open', url: 'https://example.com' }, ''), {
+    text: 'open · https://example.com', meta: undefined,
+  });
+});
+
 test('structured todos are normalised and counted', () => {
   const items = m.todoItems({
     todos: [

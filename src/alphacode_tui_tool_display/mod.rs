@@ -255,6 +255,13 @@ pub fn concise_tool_error_summary(content: &str) -> Option<String> {
     if detail.starts_with("This command is blocked because") {
         return Some("blocked: protected path · inspect the target before retrying".to_string());
     }
+    // The classification prefix is useful in full diagnostics, but must not
+    // consume the collapsed row's budget before the actual exception.
+    let detail = if detail.starts_with("[eval-error:") {
+        detail.split_once("] ").map_or(detail, |(_, cause)| cause)
+    } else {
+        detail
+    };
     if let Some(rest) = detail.strip_prefix("Browser bridge action '")
         && let Some((action, cause)) = rest.split_once("' failed: ")
     {
@@ -325,6 +332,15 @@ pub fn concise_tool_error_summary(content: &str) -> Option<String> {
         });
     }
     Some(format!("error: {}", truncate_tail_display(detail, 80)))
+}
+
+#[test]
+fn classified_browser_failure_summary_keeps_the_actual_exception() {
+    let summary = concise_tool_error_summary(
+        "Error: [eval-error: runtime] Browser bridge action 'evaluate' failed: Error: Evaluate error: TypeError: missing value\n\nHint: Inspect the tab.",
+    )
+    .expect("failure summary");
+    assert_eq!(summary, "evaluate: TypeError: missing value");
 }
 
 pub fn tool_output_looks_failed(content: &str) -> bool {

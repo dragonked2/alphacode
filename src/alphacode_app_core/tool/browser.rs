@@ -788,8 +788,8 @@ impl Tool for BrowserTool {
             "format".into(),
             json!({
                 "type": "string",
-                "enum": ["annotated", "text", "html", "title"],
-                "description": "Output format for get_content."
+                "enum": ["annotated", "text", "html", "title", "markdown", "md"],
+                "description": "Output format for get_content. markdown/md are compatibility aliases for readable annotated content, not a Markdown conversion."
             }),
         );
         properties.insert(
@@ -913,7 +913,7 @@ fn invalid_input_error(input: &Value, error: &serde_json::Error) -> anyhow::Erro
 /// rejecting a correct intent over vocabulary.
 pub(crate) fn normalize_action(action: &str) -> &str {
     match action.trim() {
-        "navigate" | "navigate_and_wait" | "goto" | "visit" => "open",
+        "navigate" | "navigate_to_url" | "navigate_and_wait" | "goto" | "visit" => "open",
         "back" => "go_back",
         "forward" => "go_forward",
         "close" => "close_tab",
@@ -2546,6 +2546,9 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             });
             let format = match requested {
                 "annotated" | "html" | "text" => requested,
+                // Older clients request markdown. Annotated content preserves
+                // readable structure and element references without executing JS.
+                "markdown" | "md" => "annotated",
                 "textFast" | "title" => "text",
                 other => anyhow::bail!(
                     "Unsupported get_content format '{other}'. Use annotated, text, html, or title."
