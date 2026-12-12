@@ -165,7 +165,12 @@ pub(crate) fn matches_query(name: &str, description: &str, query: &str) -> bool 
                 )
         })
         .collect();
-    !terms.is_empty() && terms.iter().all(|word| haystack.contains(word))
+    // A multi-tool query can name each tool directly. Semantic searches still
+    // require every term: matching "browser" in a shared family label must
+    // not suggest websearch for "browser automation".
+    !terms.is_empty()
+        && (terms.iter().any(|word| name.eq_ignore_ascii_case(word))
+            || terms.iter().all(|word| haystack.contains(word)))
 }
 
 pub(crate) fn eligible_names(
@@ -291,6 +296,14 @@ mod tests {
         ));
         assert!(matches_query("subfinder", "", "recon"));
         assert!(!matches_query("read", "Read a file", "binary analysis"));
+        // Multi-tool query: each named tool matches on its own term.
+        assert!(matches_query("investigation", "", "investigation httpflow"));
+        assert!(matches_query("httpflow", "", "investigation httpflow"));
+        assert!(!matches_query(
+            "read",
+            "Read a file",
+            "investigation httpflow"
+        ));
         assert!(!matches_query("read", "Read a file", "   "));
         assert!(matches_query("gau", "", "historical endpoints"));
         assert!(matches_query("httpflow", "", "request replay"));
@@ -311,6 +324,8 @@ mod tests {
             "browser automation"
         ));
         assert!(matches_query("browser", "", "browser automation"));
+        assert!(matches_query("websearch", "", "online sources"));
+        assert!(!matches_query("httpflow", "", "request deployment"));
     }
 
     #[test]

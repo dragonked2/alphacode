@@ -71,7 +71,12 @@ pub async fn run_single_message_command(
     // installing it cannot widen scope mid-run; a declaration with no
     // parseable pattern installs nothing (fail closed, as before).
     if let Some(policy) = run_scope_policy_from_env() {
-        crate::tool::scope::set_session_scope(agent.session_id(), Some(policy.clone()));
+        // Record the operator grant with the policy: finalize/report
+        // surfaces name who authorized the scope, and the grant
+        // persists into the engagement state (audit P3).
+        let grant =
+            crate::tool::scope::ScopeGrant::new(format!("operator_env:{RUN_SCOPE_ENV}"), &policy);
+        crate::tool::scope::set_session_scope_with_grant(agent.session_id(), policy.clone(), grant);
         // stderr, never stdout: capture mode parses stdout.
         eprintln!(
             "alphacode run: engagement scope installed from {}: {}",
@@ -157,6 +162,10 @@ pub async fn run_single_message_command(
         match outcome {
             Ok(()) => {
                 supervisor.finish("completed", None);
+                // Final findings-ledger flush at the termination
+                // path: a hunt ending between transactions still
+                // leaves its ledger current.
+                crate::engagement_runtime::flush_session_state(agent.session_id());
                 work_time.set_outcome("finished");
                 return Ok(());
             }
@@ -192,8 +201,12 @@ pub async fn run_single_message_command(
                         resume_budget.consecutive_no_progress(),
                         super::run_supervisor::AUTO_RESUME_ENV,
                     );
-                    attempt_message =
-                        super::run_supervisor::AUTO_RESUME_CONTINUATION_MESSAGE.to_string();
+                    // Flush before handoff, and resume with the
+                    // synthetic continuation carrying the original
+                    // brief, so task-text routing (security skill,
+                    // ledger, gates) survives the stall (audit P4).
+                    crate::engagement_runtime::flush_session_state(agent.session_id());
+                    attempt_message = super::run_supervisor::auto_resume_continuation(message);
                     // The stalled attempt's record already carries
                     // its "stalled" verdict; the next attempt's
                     // supervisor overwrites the record as running,
@@ -202,6 +215,7 @@ pub async fn run_single_message_command(
                     continue;
                 }
                 supervisor.finish("failed", Some(err.to_string()));
+                crate::engagement_runtime::flush_session_state(agent.session_id());
                 work_time.set_outcome("failed");
                 return Err(err);
             }

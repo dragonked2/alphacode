@@ -8,6 +8,10 @@ impl Agent {
         tools: &mut std::sync::Arc<Vec<crate::message::ToolDefinition>>,
         task: &str,
     ) {
+        // Security engagements surface the hunt set on the same request;
+        // see include_security_tools. Runs first so the browser early
+        // returns below cannot skip it.
+        self.include_security_tools(tools, task).await;
         if self.provider.handles_tools_internally()
             || tools.iter().any(|tool| tool.name == "browser")
             || self.validate_tool_allowed("browser").is_err()
@@ -25,6 +29,42 @@ impl Agent {
             .await;
         if !browser.is_empty() {
             std::sync::Arc::make_mut(tools).extend(browser);
+        }
+    }
+
+    /// Surface the hunt tool schemas for this request when the task
+    /// declares a security engagement.
+    ///
+    /// Promotion recorded during prompt assembly (`routed_skill_context`)
+    /// only reaches the *next* request build, and a locked tool list can
+    /// defer it further — the measured result was a hunt whose prompt
+    /// prescribed `investigation`/`httpflow` flows while their schemas
+    /// were absent. This mirrors `include_task_browser`: add the missing
+    /// definitions for this turn without touching the session's locked
+    /// list, respecting the allowlist per tool.
+    pub(super) async fn include_security_tools(
+        &self,
+        tools: &mut std::sync::Arc<Vec<crate::message::ToolDefinition>>,
+        task: &str,
+    ) {
+        if self.provider.handles_tools_internally() || !super::prompting::security_request(task) {
+            return;
+        }
+        let missing: Vec<&str> = crate::tool::disclosure::HUNT_TOOLS
+            .iter()
+            .copied()
+            .filter(|name| !tools.iter().any(|tool| tool.name == *name))
+            .filter(|name| self.validate_tool_allowed(name).is_ok())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let definitions = self
+            .registry
+            .definitions_filtered(self.allowed_tools.as_ref(), |name| missing.contains(&name))
+            .await;
+        if !definitions.is_empty() {
+            std::sync::Arc::make_mut(tools).extend(definitions);
         }
     }
 
@@ -132,6 +172,52 @@ mod tests {
                 crate::message::ContentBlock::ToolResult { tool_use_id, content, is_error: Some(true) }
                 if tool_use_id == "denied-write" && content.contains("session tool allowlist") && !content.contains("session interrupted")
             )));
+        }
+    }
+
+    #[tokio::test]
+    async fn security_task_surfaces_hunt_tool_schemas_on_the_same_request() {
+        let _guard = crate::storage::lock_test_env();
+        let provider = Arc::new(RecordingProvider::default());
+        let registry = crate::tool::Registry::empty();
+        for name in ["tool_help", "httpflow", "investigation", "jwt"] {
+            registry
+                .register(
+                    name.into(),
+                    Arc::new(crate::tool::tool_help::ToolHelpTool::for_registry(
+                        &registry,
+                    )),
+                )
+                .await;
+        }
+        let mut agent = Agent::new(provider.clone(), registry);
+        agent
+            .run_once_capture("Inspect this session's available tool inventory")
+            .await
+            .unwrap();
+        {
+            let requests = provider.requests.lock().unwrap();
+            let request = requests.last().expect("provider request");
+            assert!(
+                !request.tools.iter().any(|name| name == "httpflow"),
+                "ordinary turns must not pay for hunt schemas: {:?}",
+                request.tools
+            );
+        }
+        agent
+            .run_once_capture(
+                "Run an authorized security assessment of https://lab.example — bug bounty hunt",
+            )
+            .await
+            .unwrap();
+        let requests = provider.requests.lock().unwrap();
+        let request = requests.last().expect("provider request");
+        for name in ["httpflow", "investigation", "jwt"] {
+            assert!(
+                request.tools.iter().any(|tool| tool == name),
+                "{name} schema must be advertised on the security request: {:?}",
+                request.tools
+            );
         }
     }
 

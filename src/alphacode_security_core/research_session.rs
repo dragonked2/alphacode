@@ -763,7 +763,7 @@ impl ResearchSession {
                 !matches!(
                     f.stage,
                     FindingStage::ConfirmedFinding | FindingStage::Report
-                )
+                ) && !f.stage.is_dead_end()
             })
             .collect();
         if candidates.is_empty() {
@@ -779,6 +779,31 @@ impl ResearchSession {
             ));
         }
         out.push('\n');
+
+        // Dead ends get their own section with reasons: blocked and
+        // rejected hypotheses are accounting, never findings, and the
+        // reason is what stops a resumed hunt re-probing them.
+        let dead_ends: Vec<&Finding> = self
+            .findings
+            .iter()
+            .filter(|f| f.stage.is_dead_end())
+            .collect();
+        if !dead_ends.is_empty() {
+            out.push_str("## Blocked / rejected (dead ends — not findings)\n\n");
+            for finding in dead_ends {
+                out.push_str(&format!(
+                    "- **{}** — {} (stage: {}): {}\n",
+                    finding.id,
+                    finding.title,
+                    finding.stage.as_str(),
+                    finding
+                        .terminal_reason
+                        .as_deref()
+                        .unwrap_or("no reason recorded")
+                ));
+            }
+            out.push('\n');
+        }
 
         let withheld = self.findings.iter().filter_map(|finding| {
             if matches!(

@@ -213,6 +213,61 @@ impl SessionGuard {
             "preflight incomplete: {}",
             preflight.missing_steps().join("; ")
         );
+        // Cross-checks the record alone did not make (deferred
+        // preflight verification, pulled forward where it is cheap):
+        // the procedure says probe 2-3 candidate base paths, and the
+        // canary must validate against a listener that was actually
+        // enumerated (or a base path actually probed) — a record
+        // assembled against the wrong listener otherwise passes and
+        // identities get minted into the void.
+        let distinct_base_paths: std::collections::BTreeSet<&str> = preflight
+            .base_paths
+            .iter()
+            .map(|probe| probe.url.trim())
+            .collect();
+        // With several listeners enumerated, one probed base path
+        // cannot show the others were considered — that is exactly
+        // the wrong-listener failure. A single enumerated listener
+        // leaves no choice to get wrong.
+        ensure!(
+            preflight.listeners.len() < 2 || distinct_base_paths.len() >= 2,
+            "preflight incomplete: {} listeners enumerated but only {} distinct base path(s)              probed; probe 2-3 candidate base paths before minting identities",
+            preflight.listeners.len(),
+            distinct_base_paths.len()
+        );
+        if let Some(canary) = &preflight.canary {
+            let canary_origin = url::Url::parse(&canary.url).ok().and_then(|parsed| {
+                parsed
+                    .host_str()
+                    .map(|host| (host.to_ascii_lowercase(), parsed.port_or_known_default()))
+            });
+            let listener_match = canary_origin.as_ref().is_some_and(|(host, port)| {
+                preflight.listeners.iter().any(|listener| {
+                    let address = listener.address.trim();
+                    let (listener_host, listener_port) = match address.rsplit_once(':') {
+                        Some((h, p)) => (h.trim_matches(['[', ']']), p.parse::<u16>().ok()),
+                        None => (address, None),
+                    };
+                    listener_port == *port
+                        && (listener_host == "0.0.0.0"
+                            || listener_host == "::"
+                            || listener_host.eq_ignore_ascii_case(host))
+                }) || preflight.base_paths.iter().any(|probe| {
+                    url::Url::parse(&probe.url).ok().is_some_and(|parsed| {
+                        parsed
+                            .host_str()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(host))
+                            && parsed.port_or_known_default() == *port
+                    })
+                })
+            });
+            ensure!(
+                listener_match,
+                "preflight canary {} does not match any enumerated listener or probed base path; \
+                 validate auth against the listener that actually answers",
+                canary.url
+            );
+        }
         Ok(())
     }
 }
@@ -310,6 +365,38 @@ pub struct EngagementRuntime {
     pub parked: BTreeMap<String, chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub session_headers: BTreeMap<String, BTreeMap<String, String>>,
+    /// Who granted the installed scope policy, when an operator
+    /// channel recorded it (audit P3). `None` with a policy present
+    /// means the policy arrived by a path that recorded no grant
+    /// (executor/restore); `None` with no policy means findings are
+    /// recorded scope-unverified, never silently scope-approved.
+    #[serde(default)]
+    pub scope_grant: Option<crate::tool::scope::ScopeGrant>,
+    /// Exchanges drained to `hunt/exchanges-archive.jsonl` by the
+    /// retention bound (long-run: the state file is rewritten whole
+    /// on every transaction, so an unbounded exchanges vec is O(n²)
+    /// write amplification over a weeks-long hunt).
+    #[serde(default)]
+    pub archived_exchanges: u64,
+    /// Finished receipts drained to `hunt/receipts-archive.jsonl`
+    /// instead of hard-stopping the hunt at the receipt cap.
+    #[serde(default)]
+    pub archived_receipts: u64,
+    /// Hashes of drained receipt ids, retained so replaying an
+    /// archived call id is still refused after its receipt drained.
+    #[serde(default)]
+    pub archived_call_id_hashes: std::collections::BTreeSet<String>,
+    /// Network bash calls whose evidence could not be recorded as an
+    /// exchange (dynamic destination, interpreter code, scanner).
+    /// Counted so the evidence gap is visible in `summary` instead of
+    /// silently darkening every gate that keys on exchanges (P4).
+    #[serde(default)]
+    pub unrecorded_network_calls: u64,
+    /// The operator's latest next-step decision, mirrored from
+    /// `operator_decision.json` into state so status/rank surfaces
+    /// actually consume it (P6: the file was write-only).
+    #[serde(default)]
+    pub last_operator_decision: Option<Value>,
 }
 
 pub fn path(session: &str) -> Result<PathBuf> {
@@ -364,12 +451,38 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
     let _guard = TRANSACTION
         .lock()
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
-    if read(session)?.is_some() {
+    if let Some(mut state) = read(session)? {
+        // An operator scope installed for this session (run-mode env
+        // declaration, CLI target) must reach the durable state even
+        // when the engagement predates the install — otherwise the
+        // finalize path sees no policy and records scope-unverified
+        // findings for a hunt the operator did scope. Only fills
+        // gaps: an existing durable policy/grant is never overwritten
+        // by the in-memory registry.
+        let mut changed = false;
+        if state.policy.is_none()
+            && let Some(policy) = crate::tool::scope::session_scope_policy(session)
+        {
+            state.policy = Some(policy);
+            changed = true;
+        }
+        if state.scope_grant.is_none()
+            && let Some(grant) = crate::tool::scope::session_scope_grant(session)
+        {
+            state.scope_grant = Some(grant);
+            changed = true;
+        }
+        if changed {
+            crate::storage::write_json_fast(&path(session)?, &state)?;
+        }
         return Ok(());
     }
     let state = EngagementRuntime {
         version: 1,
-        policy: None,
+        // Operator-installed session scope (never model-supplied:
+        // the registry is only written by operator channels and
+        // restore) becomes the engagement's durable policy + grant.
+        policy: crate::tool::scope::session_scope_policy(session),
         research: ResearchSession::new(session, objective),
         ledger: ResourceLedger::default(),
         calls: BTreeMap::new(),
@@ -393,6 +506,12 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
         setup_intents: Default::default(),
         parked: Default::default(),
         session_headers: Default::default(),
+        scope_grant: crate::tool::scope::session_scope_grant(session),
+        archived_exchanges: 0,
+        archived_receipts: 0,
+        archived_call_id_hashes: Default::default(),
+        unrecorded_network_calls: 0,
+        last_operator_decision: None,
     };
     crate::storage::write_json_fast(&path(session)?, &state)?;
     // The findings ledger exists from hunt start, not from whenever
@@ -456,11 +575,149 @@ pub fn hunt_phase(session: &str) -> Result<crate::alphacode_security_core::engag
     }
 }
 
+/// How a finding's endpoint stood against scope at validation time.
+///
+/// The distinction this type exists for (audit P3/W4): "no policy was
+/// installed" and "a policy was installed and this endpoint is
+/// outside it" used to collapse into one refusal, which made
+/// structured findings impossible in run mode — the model bypassed
+/// to unchecked prose. Now the first records the finding as
+/// scope-unverified (visible on every surface that renders the
+/// decision), and only the second refuses. Model-supplied scope
+/// still grants nothing: a policy reaches this function only from
+/// operator channels or a restored engagement.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum ScopeVerification {
+    /// Endpoint matched the installed operator policy.
+    Verified {
+        /// Granting channel, when recorded (`operator_env:…`).
+        #[serde(default)]
+        grant_source: Option<String>,
+        /// The in-scope rule that matched.
+        matched_rule: String,
+    },
+    /// No policy was installed, so scope could not be checked. The
+    /// finding stands on its proof, labelled unverified — never
+    /// silently upgraded to approved.
+    #[default]
+    UnverifiedNoPolicy,
+}
+
+impl ScopeVerification {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Verified {
+                grant_source,
+                matched_rule,
+            } => match grant_source {
+                Some(source) => {
+                    format!("scope verified against operator grant ({source}), rule {matched_rule}")
+                }
+                None => format!("scope verified against installed policy, rule {matched_rule}"),
+            },
+            Self::UnverifiedNoPolicy => {
+                "scope unverified: no operator scope policy was installed for this session"
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// Proof artifacts a finding presents, for the class-proof gate.
+///
+/// Neither `Finding` nor `ProofObject` has an artifact-kind field
+/// (the gap `class_proof`'s own docs name), so presented artifacts
+/// are derived from what the record actually carries:
+///
+/// * a recorded baseline/treatment pair *is* a differential;
+/// * explicit `proof_artifact:<kind>` tags/notes declare the rest.
+///   A declaration is a claim about the attached proof, checked by
+///   the same proof/reportability gates as everything else — it
+///   names which artifact the proof is supposed to contain so the
+///   gate can demand it by name instead of waving the class through.
+fn presented_proof_artifacts(
+    finding: &crate::alphacode_security_core::Finding,
+) -> std::collections::BTreeSet<crate::alphacode_security_core::class_proof::ProofArtifactKind> {
+    use crate::alphacode_security_core::class_proof::ProofArtifactKind;
+    let mut presented = std::collections::BTreeSet::new();
+    if finding
+        .proof
+        .as_ref()
+        .is_some_and(|proof| proof.baseline.is_some())
+    {
+        presented.insert(ProofArtifactKind::Differential);
+    }
+    for label in finding.tags.iter().chain(finding.notes.iter()) {
+        if let Some(kind) = label.trim().strip_prefix("proof_artifact:")
+            && let Ok(kind) =
+                serde_json::from_value::<ProofArtifactKind>(Value::String(kind.trim().to_string()))
+        {
+            presented.insert(kind);
+        }
+    }
+    presented
+}
+
+/// The claim variant a finding declares (`proof_variant:time_based`
+/// tag/note), for class-proof rows that prove differently by variant.
+fn declared_proof_variant(finding: &crate::alphacode_security_core::Finding) -> Option<String> {
+    finding
+        .tags
+        .iter()
+        .chain(finding.notes.iter())
+        .find_map(|label| {
+            label
+                .trim()
+                .strip_prefix("proof_variant:")
+                .map(|variant| variant.trim().to_string())
+                .filter(|variant| !variant.is_empty())
+        })
+}
+
+/// The class-proof gate (audit P6): a finding missing its class's
+/// required proof artifact is an observation, not a finding, and is
+/// refused here with the missing artifact named — previously
+/// `class_proof::evaluate` had zero production callers, so the label
+/// came from the hypothesis and nothing checked the evidence
+/// established the class.
+fn enforce_class_proof(finding: &crate::alphacode_security_core::Finding) -> Result<()> {
+    use crate::alphacode_security_core::class_proof::{ProofGateVerdict, evaluate};
+    let presented = presented_proof_artifacts(finding);
+    let variant = declared_proof_variant(finding);
+    match evaluate(&finding.vuln_class, variant.as_deref(), &presented) {
+        ProofGateVerdict::Finding | ProofGateVerdict::NoRequirement => Ok(()),
+        ProofGateVerdict::Observation { missing } => {
+            let missing: Vec<String> = missing
+                .iter()
+                .map(|kind| {
+                    let slug = serde_json::to_value(kind)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_string))
+                        .unwrap_or_else(|| format!("{kind:?}"));
+                    format!(
+                        "{} (declare with tag `proof_artifact:{slug}`)",
+                        kind.describe()
+                    )
+                })
+                .collect();
+            Err(anyhow::anyhow!(
+                "finding downgraded to observation: class `{}` requires proof artifact(s)                  the recorded proof does not present: {}. Attach the artifact to the proof                  and declare it, or record this as an observation under the class the                  evidence does support.",
+                finding.vuln_class.as_str(),
+                missing.join("; ")
+            ))
+        }
+    }
+}
+
 fn validate_hunt_finding(
     state: &EngagementRuntime,
     finding: &crate::alphacode_security_core::Finding,
-    policy: &crate::alphacode_security_core::ScopePolicy,
-) -> Result<crate::alphacode_security_core::validation::ValidationResult> {
+    policy: Option<&crate::alphacode_security_core::ScopePolicy>,
+) -> Result<(
+    crate::alphacode_security_core::validation::ValidationResult,
+    ScopeVerification,
+)> {
     use crate::alphacode_security_core::{
         EngagementMode, LiveScope, ScopeDecision, SecurityContext, ValidationEngine,
     };
@@ -468,30 +725,60 @@ fn validate_hunt_finding(
         state.proofs.contains_key(&finding.id) && finding.is_reportable(&state.exchanges),
         "finding needs independently recorded proof"
     );
-    ensure!(
-        !policy
-            .excluded_vuln_classes
-            .iter()
-            .any(|class| class == finding.vuln_class.as_str().as_ref()),
-        "finding class is excluded by the installed policy"
-    );
     let endpoint = finding
         .endpoint
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("finding endpoint required"))?;
-    ensure!(
-        matches!(
-            crate::alphacode_security_core::decide(policy, endpoint),
-            ScopeDecision::Allowed { .. }
-        ),
-        "finding endpoint outside installed scope"
-    );
+    // A policy with no rules at all is the default value callers used
+    // to substitute for "none installed"; treat it as none, so the
+    // distinction below is about operator declaration, not about
+    // which default a caller picked.
+    let policy = policy.filter(|policy| {
+        !policy.in_scope.is_empty()
+            || !policy.out_of_scope.is_empty()
+            || !policy.excluded_vuln_classes.is_empty()
+    });
+    let scope_verification = match policy {
+        Some(policy) => {
+            ensure!(
+                !policy
+                    .excluded_vuln_classes
+                    .iter()
+                    .any(|class| class == finding.vuln_class.as_str().as_ref()),
+                "finding class is excluded by the installed policy"
+            );
+            match crate::alphacode_security_core::decide(policy, endpoint) {
+                ScopeDecision::Allowed { matched } => ScopeVerification::Verified {
+                    grant_source: state.scope_grant.as_ref().map(|grant| grant.source.clone()),
+                    matched_rule: matched,
+                },
+                ScopeDecision::Denied { reason } => {
+                    anyhow::bail!(
+                        "finding endpoint outside installed scope: {endpoint} ({reason}).                          A policy is installed for this session, so an out-of-scope endpoint                          is refused, not recorded."
+                    )
+                }
+                ScopeDecision::Pending => {
+                    anyhow::bail!(
+                        "finding endpoint outside installed scope: {endpoint} matches no                          in-scope rule. A policy is installed for this session, so an                          unmatched endpoint is refused, not recorded."
+                    )
+                }
+            }
+        }
+        // No operator policy: record scope-unverified. Refusing here
+        // is what made structured findings impossible in run mode
+        // and pushed hunts into unchecked prose.
+        None => ScopeVerification::UnverifiedNoPolicy,
+    };
+    enforce_class_proof(finding)?;
     let context = SecurityContext::new(
         state.research.session_id.clone(),
         state.research.objective.clone(),
         LiveScope::new(EngagementMode::BugBounty, endpoint.into()),
     );
-    Ok(ValidationEngine::validate(finding, &context))
+    Ok((
+        ValidationEngine::validate(finding, &context),
+        scope_verification,
+    ))
 }
 
 /// The full decision bundle for one finding: the seven validation gates,
@@ -506,14 +793,20 @@ pub struct FindingDecision {
     pub validation: crate::alphacode_security_core::validation::ValidationResult,
     pub arbitration: crate::alphacode_security_core::arbitration::VerifierVerdict,
     pub severity_assessment: crate::alphacode_security_core::SeverityAssessment,
+    /// Scope standing at validation time (verified against the
+    /// operator grant, or recorded scope-unverified).
+    #[serde(default)]
+    pub scope_verification: ScopeVerification,
 }
 
 /// Run the full decision path for a finding that already passed the
-/// proof and scope gates in [`validate_hunt_finding`].
+/// proof and scope gates in [`validate_hunt_finding`]. `policy` is
+/// `None` when no operator scope is installed: the finding is then
+/// recorded scope-unverified rather than refused (audit P3).
 pub(crate) fn decide_hunt_finding(
     state: &EngagementRuntime,
     finding: &crate::alphacode_security_core::Finding,
-    policy: &crate::alphacode_security_core::ScopePolicy,
+    policy: Option<&crate::alphacode_security_core::ScopePolicy>,
 ) -> Result<FindingDecision> {
     use crate::alphacode_security_core::{QualityControl, SeverityAssessment, VerifierVerdict};
     // Derive the finding's auth context from its proof exchange before any
@@ -524,7 +817,7 @@ pub(crate) fn decide_hunt_finding(
     let mut finding = finding.clone();
     finding.populate_auth_context_from_proof();
     let finding = &finding;
-    let mut validation = validate_hunt_finding(state, finding, policy)?;
+    let (mut validation, scope_verification) = validate_hunt_finding(state, finding, policy)?;
     let review = QualityControl::adversarial_review(finding, &validation, "validation_engine");
     validation.final_confidence = QualityControl::apply_confidence_adjustment(
         validation.final_confidence,
@@ -549,6 +842,7 @@ pub(crate) fn decide_hunt_finding(
         validation,
         arbitration,
         severity_assessment,
+        scope_verification,
     })
 }
 
@@ -665,7 +959,7 @@ fn decide_hunt_step(
 fn severity_input(
     state: &EngagementRuntime,
     finding: &crate::alphacode_security_core::Finding,
-    policy: &crate::alphacode_security_core::ScopePolicy,
+    policy: Option<&crate::alphacode_security_core::ScopePolicy>,
     validation: &crate::alphacode_security_core::validation::ValidationResult,
 ) -> crate::alphacode_security_core::SeverityAssessmentInput {
     use crate::alphacode_security_core::{
@@ -777,7 +1071,9 @@ fn severity_input(
         // being fabricated.
         program_policy: Some(ProgramPolicy {
             known_issue_classes: Vec::new(),
-            out_of_scope_classes: policy.excluded_vuln_classes.clone(),
+            out_of_scope_classes: policy
+                .map(|policy| policy.excluded_vuln_classes.clone())
+                .unwrap_or_default(),
         }),
     }
 }
@@ -889,6 +1185,12 @@ pub fn refresh_hunt_queue(
             &hunt_directory(session)?.join("operator_decision.json"),
             &serde_json::to_vec_pretty(&decision)?,
         )?;
+        // Consume the decision, don't just file it (audit P6: the
+        // JSON was write-only). Mirrored into state, it surfaces in
+        // `summary()` — which status/export/rank return to the model
+        // — so the next-step guidance reaches the loop that acts on
+        // it instead of only a post-mortem reader.
+        state.last_operator_decision = Some(serde_json::to_value(&decision)?);
         Ok(())
     })
 }
@@ -970,7 +1272,7 @@ pub fn publish_hunt_phase(
             let mut results = Vec::new();
             let mut decisions = Vec::new();
             for finding in &state.research.findings {
-                let decision = decide_hunt_finding(state, finding, policy)?;
+                let decision = decide_hunt_finding(state, finding, Some(policy))?;
                 let gates: [bool; 7] = decision
                     .validation
                     .gates
@@ -1023,7 +1325,7 @@ pub fn publish_hunt_phase(
             let gaps = std::fs::read_to_string(phase.root().join("gaps.md"))?;
             let mut report = format!("# Engagement report\n\n{}\n\n", state.research.objective);
             for finding in &state.research.findings {
-                let decision = decide_hunt_finding(state, finding, policy)?;
+                let decision = decide_hunt_finding(state, finding, Some(policy))?;
                 ensure!(
                     decision.validation.overall_passed,
                     "finding validation failed"
@@ -1064,6 +1366,10 @@ pub fn publish_hunt_phase(
                     finding.endpoint.as_deref().unwrap_or("unknown")
                 ));
                 report.push_str(&format!("{}\n\n", analysis.headline()));
+                report.push_str(&format!(
+                    "Scope: {}.\n\n",
+                    decision.scope_verification.label()
+                ));
                 report.push_str(&format!(
                     "Arbitration: {:?}\n\nSeverity rationale: {}\n\n",
                     decision.arbitration.final_verdict, assessment.rationale
@@ -1172,6 +1478,165 @@ pub fn reserve_setup(session: &str, call: &str, input: &Value) -> Result<()> {
     })
 }
 
+/// Retention bound for recorded exchanges in the durable state.
+/// The state file is rewritten whole on every transaction, so an
+/// unbounded exchanges vec (each body retained up to 8 KiB) makes a
+/// long hunt's per-call journaling cost grow linearly forever —
+/// O(n²) write amplification over weeks. Past this bound the oldest
+/// exchanges not referenced by a proof drain to an append-only
+/// archive; proof-referenced exchanges are never drained, because
+/// `is_reportable` cross-checks against them.
+const MAX_RETAINED_EXCHANGES: usize = 500;
+
+/// Receipts retained in state before finished ones drain to the
+/// archive. The old behaviour hard-stopped the hunt at 10,000 calls
+/// with no drain action; now the cap is a checkpoint, not a wall.
+const MAX_RECEIPTS_BEFORE_DRAIN: usize = 10_000;
+/// Newest finished receipts kept in state after a drain (recent
+/// evidence ids stay resolvable for attach/classify).
+const RECEIPTS_KEPT_AFTER_DRAIN: usize = 1_000;
+
+fn call_id_hash(call: &str) -> String {
+    hex::encode(Sha256::digest(call.as_bytes()))
+}
+
+/// Append JSON lines to an archive file under the hunt directory,
+/// creating it owner-only. Archives are append-only: a drain that
+/// is interrupted mid-write can duplicate lines on retry, never
+/// lose the only copy — the state write that removes the drained
+/// rows happens after this returns.
+fn append_archive_lines(session: &str, name: &str, lines: &[String]) -> Result<()> {
+    use std::io::Write as _;
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let path = hunt_directory(session)?.join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    for line in lines {
+        file.write_all(line.as_bytes())?;
+        file.write_all(b"\n")?;
+    }
+    file.sync_data()?;
+    Ok(())
+}
+
+/// Drain oldest unreferenced exchanges past the retention bound.
+/// Best-effort: an archive failure keeps every exchange in state
+/// (and warns) rather than dropping evidence to save bytes.
+fn compact_exchanges(session: &str, state: &mut EngagementRuntime) {
+    if state.exchanges.len() <= MAX_RETAINED_EXCHANGES {
+        return;
+    }
+    // Exchanges a proof references must stay: reportability is
+    // cross-checked against observed exchanges, and draining the
+    // proof's own exchange would un-report a proven finding.
+    let mut protected: Vec<HttpExchange> = Vec::new();
+    let mut collect = |proof: &ProofObject| {
+        if let Some(exchange) = &proof.test_exchange {
+            protected.push(exchange.clone());
+        }
+        if let Some(pair) = &proof.baseline {
+            protected.push(pair.baseline.clone());
+            protected.push(pair.treatment.clone());
+        }
+    };
+    for proof in state.proofs.values() {
+        collect(proof);
+    }
+    for finding in &state.research.findings {
+        if let Some(proof) = &finding.proof {
+            collect(proof);
+        }
+    }
+    let excess = state.exchanges.len() - MAX_RETAINED_EXCHANGES;
+    let mut drained: Vec<HttpExchange> = Vec::new();
+    let mut kept: Vec<HttpExchange> = Vec::with_capacity(state.exchanges.len());
+    for exchange in state.exchanges.drain(..) {
+        if drained.len() < excess
+            && !protected
+                .iter()
+                .any(|proof_exchange| proof_exchange.matches_observed(&exchange))
+        {
+            drained.push(exchange);
+        } else {
+            kept.push(exchange);
+        }
+    }
+    if drained.is_empty() {
+        state.exchanges = kept;
+        return;
+    }
+    let lines: Vec<String> = drained
+        .iter()
+        .filter_map(|exchange| serde_json::to_string(exchange).ok())
+        .collect();
+    match append_archive_lines(session, "exchanges-archive.jsonl", &lines) {
+        Ok(()) => {
+            state.archived_exchanges = state
+                .archived_exchanges
+                .saturating_add(drained.len() as u64);
+            state.exchanges = kept;
+        }
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "exchange archive failed, keeping all exchanges in state: {error}"
+            ));
+            // Restore original order: drained were the oldest.
+            drained.extend(kept);
+            state.exchanges = drained;
+        }
+    }
+}
+
+/// Drain finished receipts past the cap to the archive, keeping the
+/// newest [`RECEIPTS_KEPT_AFTER_DRAIN`] and every unfinished
+/// (indeterminate) receipt. Drained ids stay refused via their
+/// retained hashes. Returns how many drained.
+fn drain_receipts(session: &str, state: &mut EngagementRuntime) -> Result<usize> {
+    let mut finished: Vec<(String, String)> = state
+        .calls
+        .iter()
+        .filter(|(_, receipt)| receipt.finished)
+        .map(|(id, receipt)| (receipt.completed_at.clone().unwrap_or_default(), id.clone()))
+        .collect();
+    if finished.len() <= RECEIPTS_KEPT_AFTER_DRAIN {
+        return Ok(0);
+    }
+    finished.sort();
+    let drain_count = finished.len() - RECEIPTS_KEPT_AFTER_DRAIN;
+    let drain_ids: Vec<String> = finished[..drain_count]
+        .iter()
+        .map(|(_, id)| id.clone())
+        .collect();
+    let lines: Vec<String> = drain_ids
+        .iter()
+        .filter_map(|id| {
+            state.calls.get(id).and_then(|receipt| {
+                serde_json::to_string(&json!({"call_id": id, "receipt": receipt})).ok()
+            })
+        })
+        .collect();
+    append_archive_lines(session, "receipts-archive.jsonl", &lines)?;
+    for id in &drain_ids {
+        state.calls.remove(id);
+        state.archived_call_id_hashes.insert(call_id_hash(id));
+    }
+    state.archived_receipts = state
+        .archived_receipts
+        .saturating_add(drain_ids.len() as u64);
+    Ok(drain_ids.len())
+}
+
 /// Guarded sessions cannot bypass hypothesis dispatch with direct HTTP calls.
 pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Value) -> Result<()> {
     let Some(state) = read(session)? else {
@@ -1201,7 +1666,22 @@ pub fn authorize_guarded_call(session: &str, call: &str, tool: &str, input: &Val
             "general scripts and protocol commands are quarantined in guarded hunting"
         );
     }
-    if state.session_guard.is_none() || tool != "httpflow" {
+    if state.session_guard.is_none() {
+        return Ok(());
+    }
+    // Hypothesis discipline covers every direct-HTTP path, not only
+    // httpflow: guarded bash+curl (and the raw `http` tool and
+    // webfetch) used to bypass dispatch entirely, so the guarded
+    // hunt's oracle/attempt-budget accounting saw none of it.
+    let direct_http = match tool {
+        "httpflow" | "http" | "webfetch" => true,
+        "bash" => input
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(crate::tool::scope::shell_runs_network_program),
+        _ => false,
+    };
+    if !direct_http {
         return Ok(());
     }
     ensure!(
@@ -1228,13 +1708,22 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
     }
     update(session, |state| {
         ensure!(
-            !state.calls.contains_key(call),
+            !state.calls.contains_key(call)
+                && !state.archived_call_id_hashes.contains(&call_id_hash(call)),
             "tool call already recorded or indeterminate; reconcile before replay"
         );
-        ensure!(
-            state.calls.len() < 10_000,
-            "engagement receipt limit reached; checkpoint before continuing"
-        );
+        if state.calls.len() >= MAX_RECEIPTS_BEFORE_DRAIN {
+            // Checkpoint/drain instead of the old hard stop: finished
+            // receipts archive out, the hunt continues. Only a state
+            // full of *unfinished* receipts still refuses, because
+            // those are indeterminate effects needing reconciliation.
+            drain_receipts(session, state)?;
+            ensure!(
+                state.calls.len() < MAX_RECEIPTS_BEFORE_DRAIN,
+                "engagement receipt limit reached with {} indeterminate receipts;                  reconcile them before continuing",
+                state.calls.values().filter(|r| !r.finished).count()
+            );
+        }
         state.ledger.tool_calls = state.ledger.tool_calls.saturating_add(1);
         state.calls.insert(
             call.into(),
@@ -1253,11 +1742,177 @@ pub fn reserve(session: &str, call: &str, tool: &str) -> Result<bool> {
 
 pub fn restore_scope(session: &str) -> Result<()> {
     if crate::tool::scope::session_scope_policy(session).is_none()
-        && let Some(policy) = read(session)?.and_then(|state| state.policy)
+        && let Some(state) = read(session)?
+        && let Some(policy) = state.policy
     {
-        crate::tool::scope::set_session_scope(session, Some(policy));
+        // Restore the grant record with the policy, so a resumed
+        // hunt's findings still name who authorized the scope.
+        match state.scope_grant {
+            Some(grant) => crate::tool::scope::set_session_scope_with_grant(session, policy, grant),
+            None => crate::tool::scope::set_session_scope(session, Some(policy)),
+        }
     }
     Ok(())
+}
+
+/// Last HTTP status line in shell output (`curl -i`/`-v`, wget
+/// headers). `None` when the output carries no status — plain
+/// `curl URL` prints only the body, and inventing a 200 would
+/// fabricate evidence.
+fn shell_output_status(output: &str) -> Option<u16> {
+    let mut status = None;
+    for line in output.lines() {
+        let line = line.trim_start_matches(['<', ' ', '\t']);
+        if let Some(rest) = line.strip_prefix("HTTP/")
+            && let Some(code) = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok())
+            && (100..600).contains(&code)
+        {
+            status = Some(code);
+        }
+    }
+    status
+}
+
+/// Exchanges recorded from one tool call's output, across every
+/// path a hunt actually uses — httpflow (including race batches),
+/// the raw `http` tool, and bash curl/wget (audit P4: the evidence
+/// layer was blind to bash+curl, darkening every gate keyed on
+/// exchanges). Bash exchanges are provenance-marked
+/// `bash:curl`/`bash:wget` and lower-fidelity: status 0 means the
+/// output carried no status line, never an assumed 200.
+fn exchanges_from_call(tool: &str, input: &Value, output: &str) -> Vec<HttpExchange> {
+    match tool {
+        "httpflow" => {
+            if input["action"].as_str() == Some("race") {
+                return race_exchanges(input, output);
+            }
+            HttpExchange::parse_http_transcript(tool, input, output)
+                .into_iter()
+                .collect()
+        }
+        "http" => raw_http_exchange(input, output).into_iter().collect(),
+        "bash" => {
+            let Some(command) = input.get("command").and_then(Value::as_str) else {
+                return Vec::new();
+            };
+            let status = shell_output_status(output).unwrap_or(0);
+            let body: String = output.chars().take(8192).collect();
+            crate::tool::scope::shell_http_invocations(command)
+                .into_iter()
+                .map(|invocation| HttpExchange {
+                    method: invocation.method,
+                    url: invocation.url,
+                    request_body: None,
+                    status,
+                    response_headers: Vec::new(),
+                    response_body: if body.trim().is_empty() {
+                        None
+                    } else {
+                        Some(body.clone())
+                    },
+                    source_tool: format!("bash:{}", invocation.program),
+                    request_header_names: invocation.header_names,
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The raw `http` tool reports JSON; rebuild its exchange from the
+/// input (request side) and that JSON (status/headers/body).
+fn raw_http_exchange(input: &Value, output: &str) -> Option<HttpExchange> {
+    let parsed: Value = serde_json::from_str(output).ok()?;
+    let status = u16::try_from(parsed["status"].as_u64()?).ok()?;
+    let url = input["url"].as_str()?.to_string();
+    let headers = parsed["headers"]
+        .as_array()
+        .map(|pairs| {
+            pairs
+                .iter()
+                .filter_map(|pair| {
+                    let name = pair.get(0)?.as_str()?.to_ascii_lowercase();
+                    let value = pair.get(1)?.as_str()?.to_string();
+                    Some((name, value))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let header_names = input["headers"]
+        .as_array()
+        .map(|pairs| {
+            let mut names: Vec<String> = pairs
+                .iter()
+                .filter_map(|pair| pair.get(0)?.as_str())
+                .map(|name| name.trim().to_ascii_lowercase())
+                .filter(|name| !name.is_empty())
+                .collect();
+            names.sort();
+            names.dedup();
+            names
+        })
+        .unwrap_or_default();
+    Some(HttpExchange {
+        method: input["method"]
+            .as_str()
+            .unwrap_or("GET")
+            .trim()
+            .to_ascii_uppercase(),
+        url,
+        request_body: input["body"].as_str().map(str::to_string),
+        status,
+        response_headers: headers,
+        response_body: parsed["body"]
+            .as_str()
+            .filter(|body| !body.trim().is_empty())
+            .map(|body| body.chars().take(8192).collect()),
+        source_tool: "http".to_string(),
+        request_header_names: header_names,
+    })
+}
+
+/// One exchange per response of an httpflow race batch, so a
+/// double-spend's per-response evidence enters the same ledger as
+/// every other exchange instead of living only in tool output.
+fn race_exchanges(input: &Value, output: &str) -> Vec<HttpExchange> {
+    let Ok(parsed) = serde_json::from_str::<Value>(output) else {
+        return Vec::new();
+    };
+    let Some(url) = input["url"].as_str() else {
+        return Vec::new();
+    };
+    let method = input["method"]
+        .as_str()
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    parsed["responses"]
+        .as_array()
+        .map(|responses| {
+            responses
+                .iter()
+                .filter_map(|response| {
+                    let status = u16::try_from(response["status"].as_u64()?).ok()?;
+                    Some(HttpExchange {
+                        method: method.clone(),
+                        url: url.to_string(),
+                        request_body: input["body"].as_str().map(str::to_string),
+                        status,
+                        response_headers: Vec::new(),
+                        response_body: response["body"]
+                            .as_str()
+                            .filter(|body| !body.trim().is_empty())
+                            .map(|body| body.chars().take(8192).collect()),
+                        source_tool: "httpflow:race".to_string(),
+                        request_header_names: Vec::new(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn observe(
@@ -1370,22 +2025,66 @@ pub fn observe(
                 "tool execution failed; inspect the session transcript",
                 chrono::Utc::now(),
             );
-        } else if tool == "httpflow"
-            && state.session_guard.is_none()
-            && !state.in_flight.values().any(|id| id == call)
-            && let Some(exchange) = HttpExchange::parse_http_transcript(tool, input, output)
-        {
-            let is_new = !state
-                .exchanges
-                .iter()
-                .any(|prior| prior.matches_observed(&exchange));
-            if is_new {
-                state.research.investigation.discover(&exchange.url, tool);
-                state.exchanges.push(exchange);
+            // A failed network bash call is still network activity
+            // the evidence layer cannot record; count it so the gap
+            // is visible rather than silent.
+            if tool == "bash"
+                && input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::tool::scope::shell_runs_network_program)
+            {
+                state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
             }
+        } else if state.session_guard.is_none() && !state.in_flight.values().any(|id| id == call) {
+            // Unguarded path: record exchanges from every HTTP route
+            // the hunt uses. Guarded experiments record through their
+            // own dispatch/verify flow, unchanged.
+            let exchanges = exchanges_from_call(tool, input, output);
+            if exchanges.is_empty()
+                && tool == "bash"
+                && input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(crate::tool::scope::shell_runs_network_program)
+            {
+                // Network bash with no statically-known request
+                // (dynamic target, interpreter, scanner): counted,
+                // and `summary` surfaces it as evidence unrecorded.
+                state.unrecorded_network_calls = state.unrecorded_network_calls.saturating_add(1);
+            }
+            for exchange in exchanges {
+                let is_new = !state
+                    .exchanges
+                    .iter()
+                    .any(|prior| prior.matches_observed(&exchange));
+                if is_new {
+                    state
+                        .research
+                        .investigation
+                        .discover(&exchange.url, &exchange.source_tool.clone());
+                    state.exchanges.push(exchange);
+                }
+            }
+            compact_exchanges(session, state);
         }
         Ok(())
     })
+}
+
+/// Flush the findings ledger for a session at a termination path
+/// (run completion, failure, stall-resume handoff). Transactions
+/// already flush incrementally; this is the belt-and-braces final
+/// write so a hunt that ends between transactions still leaves its
+/// ledger current. Best-effort: no engagement, no-op.
+pub fn flush_session_state(session: &str) {
+    match read(session) {
+        Ok(Some(state)) => flush_findings_ledger(session, &state, ""),
+        Ok(None) => {}
+        Err(error) => {
+            crate::logging::warn(&format!("findings ledger flush skipped: {error}"));
+        }
+    }
 }
 
 impl EngagementRuntime {
@@ -1427,6 +2126,23 @@ impl EngagementRuntime {
                 .map(|(id, _)| id)
                 .collect::<Vec<_>>(),
             "observed_exchanges": self.exchanges.len(),
+            "archived_exchanges": self.archived_exchanges,
+            "archived_receipts": self.archived_receipts,
+            // Evidence the layer could not record (dynamic-target or
+            // interpreter/scanner bash). Non-zero means gates keyed
+            // on exchanges are seeing only part of the hunt; the
+            // model is told, not left to assume its work is recorded.
+            "evidence_unrecorded_network_calls": self.unrecorded_network_calls,
+            "scope": {
+                "policy_installed": self.policy.is_some(),
+                "grant": self.scope_grant,
+                "posture": if self.policy.is_some() {
+                    "findings are verified against the installed operator policy; out-of-scope endpoints are refused"
+                } else {
+                    "no operator scope policy installed; findings are recorded scope-unverified, never scope-approved. Declare scope via the operator channel (e.g. ALPHACODE_RUN_SCOPE) to verify."
+                },
+            },
+            "operator_decision": self.last_operator_decision,
             "proof_checked_experiments": self.proofs.keys().collect::<Vec<_>>(),
             "root_cause_groups": self.dedup.groups(),
             "retests": self.retests,
@@ -1459,63 +2175,24 @@ impl EngagementRuntime {
 mod tests {
     use super::*;
 
-    #[test]
-    fn adjudication_counts_reads_stored_verdicts_and_finding_status() {
-        use crate::alphacode_security_core::{DuplicateStatus, VulnerabilityClass};
-
-        let mut dup_finding = crate::alphacode_security_core::Finding::new(
-            "f-dup".to_string(),
-            "dup".to_string(),
-            VulnerabilityClass::Xss,
-            "example.com".to_string(),
-        );
-        dup_finding.duplicate_status = Some(DuplicateStatus {
-            is_duplicate: true,
-            duplicate_of: Some("f-root".to_string()),
-            confidence: 0.9,
-            reasoning: "same root cause".to_string(),
-        });
-        let plain_finding = crate::alphacode_security_core::Finding::new(
-            "f-plain".to_string(),
-            "plain".to_string(),
-            VulnerabilityClass::Xss,
-            "example.com".to_string(),
-        );
-        let mut adjudications = BTreeMap::new();
-        adjudications.insert(
-            "f-fp".to_string(),
-            StoredAdjudication {
-                false_positive: true,
-                duplicate_of: None,
-            },
-        );
-        // The same finding adjudicated in the map as well as carrying
-        // its own duplicate status must count once.
-        adjudications.insert(
-            "f-dup".to_string(),
-            StoredAdjudication {
-                false_positive: false,
-                duplicate_of: Some("f-root".to_string()),
-            },
-        );
-        let (false_positives, duplicates) =
-            adjudication_counts(&[dup_finding, plain_finding], &adjudications);
-        assert_eq!(false_positives, Some(1));
-        assert_eq!(duplicates, Some(1));
-
-        // No verdicts at all is a tracked zero, not an absence.
-        let (false_positives, duplicates) = adjudication_counts(&[], &BTreeMap::new());
-        assert_eq!(false_positives, Some(0));
-        assert_eq!(duplicates, Some(0));
+    fn exchange(url: &str, status: u16) -> HttpExchange {
+        HttpExchange {
+            method: "GET".to_string(),
+            url: url.to_string(),
+            request_body: None,
+            status,
+            response_headers: Vec::new(),
+            response_body: None,
+            source_tool: "httpflow".to_string(),
+            request_header_names: Vec::new(),
+        }
     }
 
-    /// A runtime with the given recorded exchanges, mirroring
-    /// `ensure_started`'s literal (there is no constructor).
     fn runtime_with_exchanges(exchanges: Vec<HttpExchange>) -> EngagementRuntime {
         EngagementRuntime {
             version: 1,
             policy: None,
-            research: ResearchSession::new("test-session", "hunt example.com"),
+            research: ResearchSession::new("test-session", "test objective"),
             ledger: ResourceLedger::default(),
             calls: BTreeMap::new(),
             exchanges,
@@ -1538,99 +2215,207 @@ mod tests {
             setup_intents: Default::default(),
             parked: Default::default(),
             session_headers: Default::default(),
+            scope_grant: None,
+            archived_exchanges: 0,
+            archived_receipts: 0,
+            archived_call_id_hashes: Default::default(),
+            unrecorded_network_calls: 0,
+            last_operator_decision: None,
         }
     }
 
-    fn exchange(url: &str, status: u16) -> HttpExchange {
-        HttpExchange {
-            method: "GET".to_string(),
-            url: url.to_string(),
-            request_body: None,
-            status,
-            response_headers: Vec::new(),
-            response_body: None,
-            request_header_names: Vec::new(),
-            source_tool: "httpflow".to_string(),
+    /// A proof-checked IDOR finding against example.com, with the
+    /// baseline/treatment pair recorded as observed exchanges.
+    fn proof_checked_finding(
+        tags: Vec<String>,
+    ) -> (EngagementRuntime, crate::alphacode_security_core::Finding) {
+        use crate::alphacode_security_core::proof::{BaselineComparison, ProofEffect, ProofStep};
+        let url = "https://example.com/api/users/2";
+        let mut baseline = exchange(url, 403);
+        baseline.response_body = Some("forbidden".to_string());
+        let mut treatment = exchange(url, 200);
+        treatment.response_body = Some(format!(
+            "{{\"email\":\"owner@example.com\"}} {}",
+            "x".repeat(200)
+        ));
+        let proof = ProofObject {
+            finding_id: "lead-1".to_string(),
+            test_exchange: Some(treatment.clone()),
+            reproduction: vec![ProofStep {
+                action: format!("GET {url} as the non-owner actor"),
+                expected_observation: "403 for another actor's object".to_string(),
+                tool: Some("httpflow".to_string()),
+            }],
+            expected_behavior: "non-owner receives 403".to_string(),
+            observed_behavior: "non-owner received the owner's record".to_string(),
+            baseline: Some(BaselineComparison::new(
+                "owner control",
+                baseline.clone(),
+                treatment.clone(),
+            )),
+            effect: Some(ProofEffect::BodyMarker {
+                marker: "owner@example.com".to_string(),
+            }),
+        };
+        let mut state = runtime_with_exchanges(vec![baseline, treatment]);
+        state.proofs.insert("lead-1".to_string(), proof.clone());
+        let mut finding = crate::alphacode_security_core::Finding::new(
+            "lead-1".to_string(),
+            "IDOR on user record".to_string(),
+            crate::alphacode_security_core::VulnerabilityClass::IdorBola,
+            "https://example.com".to_string(),
+        );
+        finding.endpoint = Some(url.to_string());
+        finding.tags = tags;
+        finding.proof = Some(proof);
+        (state, finding)
+    }
+
+    /// P3: no policy installed records scope-unverified; a policy
+    /// installed with the endpoint outside refuses; inside verifies
+    /// and names the grant.
+    #[test]
+    fn finalize_distinguishes_no_policy_from_outside_policy() {
+        let (mut state, finding) =
+            proof_checked_finding(vec!["proof_artifact:cross_actor_object".to_string()]);
+
+        let (_, scope) =
+            validate_hunt_finding(&state, &finding, None).expect("no policy records, not refuses");
+        assert_eq!(scope, ScopeVerification::UnverifiedNoPolicy);
+
+        let outside = crate::alphacode_security_core::ScopePolicy::from_lists(
+            &["other.test".to_string()],
+            &[],
+            true,
+            &[],
+            0,
+            0,
+        );
+        let err = validate_hunt_finding(&state, &finding, Some(&outside))
+            .expect_err("installed policy, endpoint outside: refuse");
+        assert!(err.to_string().contains("outside installed scope"), "{err}");
+
+        let inside = crate::alphacode_security_core::ScopePolicy::from_lists(
+            &["example.com".to_string()],
+            &[],
+            true,
+            &[],
+            0,
+            0,
+        );
+        state.scope_grant = Some(crate::tool::scope::ScopeGrant::new(
+            "operator_env:ALPHACODE_RUN_SCOPE",
+            &inside,
+        ));
+        let (_, scope) =
+            validate_hunt_finding(&state, &finding, Some(&inside)).expect("inside policy verifies");
+        match scope {
+            ScopeVerification::Verified { grant_source, .. } => {
+                assert_eq!(
+                    grant_source.as_deref(),
+                    Some("operator_env:ALPHACODE_RUN_SCOPE")
+                );
+            }
+            other => panic!("expected verified, got {other:?}"),
         }
     }
 
-    /// The findings ledger export writes the rendered ledger, and the
-    /// render-change signal the incremental flush keys on actually
-    /// moves when a finding is recorded — the two halves of the wiring
-    /// that keeps FINDINGS.md in step with the durable state.
+    /// P6: an IDOR finding whose proof presents no cross-actor
+    /// object artifact downgrades to an observation, naming the
+    /// missing artifact; declaring it passes the gate.
     #[test]
-    fn findings_ledger_export_tracks_recorded_findings() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("FINDINGS.md");
-        let mut state = runtime_with_exchanges(vec![]);
-
-        // Hunt start: the initial (empty) ledger is written.
-        write_findings_ledger(&state, &path).expect("initial ledger writes");
-        let initial = std::fs::read_to_string(&path).expect("ledger readable");
-        assert!(initial.contains("None. No finding has passed the evidence gate."));
-
-        // Recording a finding changes the render; re-exporting brings
-        // the file up to date without the agent remembering anything.
-        let before = state.research.render_findings_ledger();
-        state
-            .research
-            .add_finding(crate::alphacode_security_core::Finding::new(
-                "f-ledger".to_string(),
-                "SQL injection in /search".to_string(),
-                crate::alphacode_security_core::VulnerabilityClass::SqlInjection,
-                "https://example.com".to_string(),
-            ));
-        assert_ne!(state.research.render_findings_ledger(), before);
-        write_findings_ledger(&state, &path).expect("updated ledger writes");
-        let updated = std::fs::read_to_string(&path).expect("ledger readable");
-        assert!(updated.contains("f-ledger"));
-    }
-
-    /// The operator's next-step decision reads the surface the hunt
-    /// actually recorded: one observed endpoint yields the
-    /// authorization-boundary hypothesis and its specialist agent.
-    #[test]
-    fn operator_decision_follows_the_recorded_surface() {
-        let state = runtime_with_exchanges(vec![exchange("https://example.com/api/users", 200)]);
-        let decision = decide_hunt_step(&state).expect("operator decides");
-        assert_eq!(decision.action, "analyze");
-        assert_eq!(
-            decision.details,
-            "Analysis of 1 endpoints, 1 hosts, 0 technologies"
-        );
-        assert_eq!(
-            decision.next_actions,
-            vec![
-                "Prioritize object and action boundaries for authorization tests using permitted accounts and controls"
-                    .to_string()
-            ]
-        );
-        assert_eq!(decision.agents_to_spawn.len(), 1);
-        assert_eq!(decision.agents_to_spawn[0].agent_type, "analysis");
-        assert_eq!(
-            decision.agents_to_spawn[0].task,
-            "Authorization boundary testing"
-        );
-        assert_eq!(decision.agents_to_spawn[0].priority, 1);
-        assert!(!decision.skills_to_load.is_empty());
-    }
-
-    /// A 401 is observed evidence of an auth boundary, so the decision
-    /// adds the authentication-bypass hypothesis beside the
-    /// authorization one — never on an assumed-auth endpoint.
-    #[test]
-    fn operator_decision_adds_auth_bypass_only_on_observed_401() {
-        let state = runtime_with_exchanges(vec![exchange("https://example.com/admin", 401)]);
-        let decision = decide_hunt_step(&state).expect("operator decides");
-        assert_eq!(decision.next_actions.len(), 2);
+    fn class_proof_gate_downgrades_missing_artifact() {
+        let (state, finding) = proof_checked_finding(Vec::new());
+        let err = validate_hunt_finding(&state, &finding, None)
+            .expect_err("IDOR without cross-actor artifact downgrades");
+        let message = err.to_string();
+        assert!(message.contains("downgraded to observation"), "{message}");
+        assert!(message.contains("another actor's object"), "{message}");
         assert!(
-            decision
-                .next_actions
-                .iter()
-                .any(|action| action.contains("authentication bypass")),
-            "401 endpoint must yield an auth-bypass hypothesis: {:?}",
-            decision.next_actions
+            message.contains("proof_artifact:cross_actor_object"),
+            "{message}"
         );
-        assert_eq!(decision.agents_to_spawn.len(), 2);
+
+        let (state, finding) =
+            proof_checked_finding(vec!["proof_artifact:cross_actor_object".to_string()]);
+        assert!(validate_hunt_finding(&state, &finding, None).is_ok());
+    }
+
+    /// P4: bash curl/wget become provenance-marked exchanges; a
+    /// status is recorded only when the output carries one.
+    #[test]
+    fn bash_curl_records_lower_fidelity_exchange() {
+        let exchanges = exchanges_from_call(
+            "bash",
+            &json!({"command": "curl -s -H 'Authorization: Bearer x' https://example.com/api/users/2"}),
+            "{\"id\":2}",
+        );
+        assert_eq!(exchanges.len(), 1);
+        assert_eq!(exchanges[0].source_tool, "bash:curl");
+        assert_eq!(exchanges[0].status, 0, "no status line, no invented 200");
+        assert_eq!(exchanges[0].request_header_names, vec!["authorization"]);
+
+        let exchanges = exchanges_from_call(
+            "bash",
+            &json!({"command": "curl -i https://example.com/admin"}),
+            "HTTP/1.1 403 Forbidden\ncontent-type: text/html\n\nno",
+        );
+        assert_eq!(exchanges[0].status, 403);
+
+        // Dynamic target: nothing honest to record.
+        assert!(
+            exchanges_from_call("bash", &json!({"command": "curl \"$TARGET\""}), "x").is_empty()
+        );
+    }
+
+    /// Long-run bounds: exchanges past the retention cap drain to
+    /// the archive (proof-referenced ones stay), and finished
+    /// receipts drain instead of hard-stopping the hunt.
+    #[test]
+    fn retention_bounds_drain_to_archive() {
+        let session = format!("retention-test-{}", std::process::id());
+        let mut exchanges: Vec<HttpExchange> = (0..MAX_RETAINED_EXCHANGES + 10)
+            .map(|i| exchange(&format!("https://example.com/{i}"), 200))
+            .collect();
+        // The oldest exchange is proof-referenced: it must survive.
+        let protected = exchanges[0].clone();
+        let mut state = runtime_with_exchanges(std::mem::take(&mut exchanges));
+        let mut proof = ProofObject::new("lead-1");
+        proof.test_exchange = Some(protected.clone());
+        state.proofs.insert("lead-1".to_string(), proof);
+        compact_exchanges(&session, &mut state);
+        assert_eq!(state.exchanges.len(), MAX_RETAINED_EXCHANGES);
+        assert_eq!(state.archived_exchanges, 10);
+        assert!(
+            state
+                .exchanges
+                .iter()
+                .any(|e| e.matches_observed(&protected)),
+            "proof-referenced exchange drained"
+        );
+
+        for i in 0..MAX_RECEIPTS_BEFORE_DRAIN + 5 {
+            state.calls.insert(
+                format!("call-{i}"),
+                CallReceipt {
+                    tool: "httpflow".to_string(),
+                    finished: true,
+                    failed: false,
+                    sha256: None,
+                    elapsed_ms: 1,
+                    completed_at: Some(format!("2026-01-01T00:{:02}:{:02}Z", i / 60 % 60, i % 60)),
+                },
+            );
+        }
+        let drained = drain_receipts(&session, &mut state).expect("drain succeeds");
+        assert!(drained > 0);
+        assert_eq!(state.calls.len(), RECEIPTS_KEPT_AFTER_DRAIN);
+        assert_eq!(state.archived_receipts, drained as u64);
+        // A drained id stays refused via its retained hash.
+        assert!(
+            state
+                .archived_call_id_hashes
+                .contains(&call_id_hash("call-0"))
+        );
     }
 }

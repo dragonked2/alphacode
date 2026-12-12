@@ -383,8 +383,8 @@ impl Tool for InvestigationTool {
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","enum":["start","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","chain","classify_control","propose","plan","prioritize","next","execute","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","export"]},
-            "finding":{"type":"object","description":"finalize_finding: complete Finding tied to a proof-checked lead; all seven existing validation gates must pass"},
+            "action":{"type":"string","enum":["start","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","export"]},
+            "finding":{"type":"object","description":"finalize_finding: complete Finding tied to a proof-checked lead. Seven validation gates and class-proof apply. Tag proof artifacts (e.g. proof_artifact:cross_actor_object); missing required proof downgrades to an observation. Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified."},
             "edge":{"type":"object","description":"chain: VerifiedTransition with distinct validated endpoints, independent proof and evidence receipts"},
             "artifact_name":{"type":"string","description":"hunt_artifact: declared exit artifact for the current phase"},
             "artifact":{"description":"JSON value or Markdown text for hunt_artifact"},
@@ -464,7 +464,8 @@ impl Tool for InvestigationTool {
                     installed.is_some(),
                     "no engagement scope is installed for this session, so `in_scope` cannot \
                      grant one. Scope comes from the operator (for example an explicit \
-                     `alphacode bugbounty` target) or from a saved engagement. Continue with \
+                     `alphacode bugbounty` target, or ALPHACODE_RUN_SCOPE for `alphacode run`) \
+                     or from a saved engagement. Continue with \
                      offline analysis, or ask the operator to start an authorized engagement."
                 );
                 // Recording the operator-visible asset list is still useful, and
@@ -476,7 +477,14 @@ impl Tool for InvestigationTool {
                 })?;
             }
         }
-        let policy = super::scope::session_scope_policy(&ctx.session_id).unwrap_or_default();
+        // `installed_policy` is the operator's declaration, if any;
+        // `policy` is the default-substituted value for callers that
+        // require a policy struct. The distinction is load-bearing
+        // (audit P3): no policy installed records scope-unverified,
+        // a policy installed refuses out-of-scope — substituting the
+        // default early collapsed the two into one refusal.
+        let installed_policy = super::scope::session_scope_policy(&ctx.session_id);
+        let policy = installed_policy.clone().unwrap_or_default();
         let response = match params.action.as_str() {
             "start" | "status" | "export" => {
                 let state = runtime::read(&ctx.session_id)?
@@ -495,11 +503,12 @@ impl Tool for InvestigationTool {
                 runtime::refresh_hunt_queue(&ctx.session_id, &policy)?;
                 let state = runtime::read(&ctx.session_id)?
                     .ok_or_else(|| anyhow::anyhow!("missing engagement"))?;
-                json!({"queue":state.active_queue,"attempts":state.dispatch_attempts,"timer":"unchanged"})
+                json!({"queue":state.active_queue,"attempts":state.dispatch_attempts,"timer":"unchanged","operator_decision":state.last_operator_decision})
             }
             "hunt_status" => {
                 let phase = runtime::hunt_phase(&ctx.session_id)?;
-                json!({"phase":phase.phase(),"required_exit_artifacts":phase.phase().artifacts(),"time_cap_seconds":phase.phase().time_cap_seconds(runtime::read(&ctx.session_id)?.and_then(|state| state.session_guard.map(|guard| guard.time_budget_seconds)).unwrap_or(10800))})
+                let state = runtime::read(&ctx.session_id)?;
+                json!({"phase":phase.phase(),"required_exit_artifacts":phase.phase().artifacts(),"time_cap_seconds":phase.phase().time_cap_seconds(state.as_ref().and_then(|state| state.session_guard.as_ref().map(|guard| guard.time_budget_seconds)).unwrap_or(10800)),"operator_decision":state.as_ref().and_then(|state| state.last_operator_decision.clone()),"scope_grant":state.as_ref().and_then(|state| state.scope_grant.clone()),"evidence_unrecorded_network_calls":state.as_ref().map(|state| state.unrecorded_network_calls).unwrap_or(0)})
             }
             "hunt_artifact" => {
                 let phase = runtime::hunt_phase(&ctx.session_id)?;
@@ -703,7 +712,12 @@ impl Tool for InvestigationTool {
                 // scope gates live inside that path, and the error
                 // contract is unchanged: a finding whose gates fail still
                 // errors out here.
-                let decision = runtime::decide_hunt_finding(state, &finding, &policy)?;
+                // Effective policy: the session's installed operator
+                // policy, else the engagement's durable policy, else
+                // none — in which case the finding records
+                // scope-unverified instead of being refused (P3).
+                let effective_policy = installed_policy.as_ref().or(state.policy.as_ref());
+                let decision = runtime::decide_hunt_finding(state, &finding, effective_policy)?;
                 ensure!(
                     decision.validation.overall_passed,
                     "finding failed mandatory validation gates: {}",
@@ -728,12 +742,68 @@ impl Tool for InvestigationTool {
                             .and_then(|status| status.duplicate_of.clone()),
                     },
                 );
+                // Record the scope standing on the finding itself, so
+                // every later surface (ledger, report, export) carries
+                // verified-vs-unverified without re-deriving it.
+                finding.scope_status = Some(crate::alphacode_security_core::ScopeStatus {
+                    in_scope: matches!(
+                        decision.scope_verification,
+                        runtime::ScopeVerification::Verified { .. }
+                    ),
+                    scope_reason: decision.scope_verification.label(),
+                    excluded_by_class: false,
+                    requires_approval: matches!(
+                        decision.scope_verification,
+                        runtime::ScopeVerification::UnverifiedNoPolicy
+                    ),
+                });
                 state.research.findings.retain(|old| old.id != finding.id);
                 state.research.findings.push(finding);
+                let scope_label = decision.scope_verification.label();
                 Ok(
-                    json!({"validation":decision.validation,"arbitration":decision.arbitration,"severity_assessment":decision.severity_assessment,"report":"requires one independently evidenced impact edge and gap audit"}),
+                    json!({"validation":decision.validation,"arbitration":decision.arbitration,"severity_assessment":decision.severity_assessment,"scope_verification":decision.scope_verification,"scope":scope_label,"report":"requires one independently evidenced impact edge and gap audit"}),
                 )
             })?,
+            // Dead ends are recorded, not reported: a blocked or
+            // rejected hypothesis gets a terminal stage with its
+            // reason in the durable record (and the findings ledger),
+            // and the hunt pivots to the next hypothesis instead of
+            // stopping or laundering the dead end into a "finding".
+            "block_finding" | "reject_finding" => {
+                let blocked = params.action == "block_finding";
+                runtime::update(&ctx.session_id, |state| {
+                    ensure!(
+                        !params.reason.trim().is_empty(),
+                        "a reason is required to record a dead end"
+                    );
+                    let finding = state
+                        .research
+                        .findings
+                        .iter_mut()
+                        .find(|finding| finding.id == params.lead_id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "unknown finding {}; record the hypothesis as a finding/lead first",
+                                params.lead_id
+                            )
+                        })?;
+                    if blocked {
+                        finding
+                            .mark_blocked(&params.reason)
+                            .map_err(anyhow::Error::msg)?;
+                    } else {
+                        finding
+                            .mark_rejected(&params.reason)
+                            .map_err(anyhow::Error::msg)?;
+                    }
+                    Ok(json!({
+                        "finding_id": finding.id,
+                        "stage": finding.stage.as_str(),
+                        "terminal_reason": finding.terminal_reason,
+                        "next": "recorded as a dead end, not a finding; continue to the next ranked hypothesis",
+                    }))
+                })?
+            }
             "classify_control" => runtime::update(&ctx.session_id, |state| {
                 let lead = state
                     .research
@@ -799,13 +869,28 @@ impl Tool for InvestigationTool {
                     state.research.investigation.leads().len() < 1000,
                     "lead limit reached"
                 );
-                ensure!(
-                    matches!(
-                        crate::alphacode_security_core::scope_gate::decide(&policy, &params.asset),
-                        crate::alphacode_security_core::ScopeDecision::Allowed { .. }
-                    ),
-                    "asset requires an explicit installed scope rule"
-                );
+                // With a policy installed, an asset outside it is
+                // refused. With none installed, the lead records
+                // scope-unverified (P3): refusing to even record the
+                // hypothesis is what pushed run-mode hunts out of the
+                // structured path entirely. Recording grants nothing —
+                // dispatch/verify still require authorization.
+                let scope_unverified = match &installed_policy {
+                    Some(policy) => {
+                        ensure!(
+                            matches!(
+                                crate::alphacode_security_core::scope_gate::decide(
+                                    policy,
+                                    &params.asset
+                                ),
+                                crate::alphacode_security_core::ScopeDecision::Allowed { .. }
+                            ),
+                            "asset is outside the installed operator scope"
+                        );
+                        false
+                    }
+                    None => true,
+                };
                 state
                     .research
                     .investigation
@@ -816,7 +901,7 @@ impl Tool for InvestigationTool {
                     .investigation
                     .propose(&params.asset, &params.category, &params.claim)
                     .map_err(anyhow::Error::msg)?;
-                Ok(json!({"lead_id":id,"status":"discovered"}))
+                Ok(json!({"lead_id":id,"status":"discovered","scope_unverified":scope_unverified}))
             })?,
             "plan" => runtime::update(&ctx.session_id, |state| {
                 ensure!(
@@ -979,7 +1064,7 @@ impl Tool for InvestigationTool {
                             ),
                             crate::alphacode_security_core::ScopeDecision::Allowed { .. }
                         ),
-                        "lead is outside the current installed scope"
+                        "lead cannot dispatch: it is outside the installed operator scope, or no operator scope is installed for this session (declare one via the operator channel, e.g. ALPHACODE_RUN_SCOPE, before dispatch)"
                     );
                     let plan = state
                         .plans

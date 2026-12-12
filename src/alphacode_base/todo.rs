@@ -490,6 +490,280 @@ pub fn turn_needs_continuation(text: &str, actionable_tasks: bool) -> bool {
     actionable_tasks || text_defers_remaining_work(text)
 }
 
+// --- Hunt goal persistence -------------------------------------------------
+//
+// The generic gate above lets a trailing "?" end any turn: asking a genuine
+// question is a legitimate stop. In an active engagement that exemption is
+// exactly backwards — the observed failure was an agent ending hunts by
+// asking permission to continue already-authorized work ("Want me to
+// proceed…?"), and, after being told never to stop, announcing "I'm
+// continuing the hunt — no more stopping", running a few tools, and ending
+// the turn anyway. Stopping must be harder than pivoting: while an
+// engagement is active with open leads or untested coverage, an announced
+// continuation without a tool call, a permission/option question with an
+// actionable in-authorization path, and a coverage-exhausted claim without
+// Blockers/Not-Tested accounting are all non-terminal. The existing
+// per-turn continuation budgets remain the runaway guard — persistence
+// within budget, not infinite continuation.
+
+/// What the engagement state says about whether a hunt may stop.
+/// Built by the agent layer from the durable engagement record; this
+/// module stays free of engagement types.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HuntContinuationContext {
+    /// An engagement record exists for this session.
+    pub engagement_active: bool,
+    /// Leads still open (discovered/hypothesized/investigating/…).
+    pub open_leads: usize,
+    /// Coverage cells known untested/invalid, or coverage simply unknown
+    /// while the hunt has produced exchanges but no accounted matrix.
+    pub untested_coverage: usize,
+    /// Recorded blocked items (leads/findings) — accounted dead ends.
+    pub blocked_items: usize,
+    /// The next ranked hypothesis, named in the continuation so the model
+    /// pivots to specific work instead of re-planning from scratch.
+    pub next_hypothesis: Option<String>,
+}
+
+impl HuntContinuationContext {
+    /// Actionable in-authorization work remains.
+    pub fn has_open_work(&self) -> bool {
+        self.engagement_active && (self.open_leads > 0 || self.untested_coverage > 0)
+    }
+}
+
+/// Why a hunt reply that looks like a stop is not terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HuntStopReason {
+    /// "I'm continuing the hunt…" with no tool call behind it.
+    AnnouncedContinuation,
+    /// Asking permission/options for work already authorized, while an
+    /// actionable path exists.
+    PermissionQuestion,
+    /// Any other trailing question while open leads/untested coverage
+    /// remain — park the question's branch and work the open path.
+    QuestionWithOpenWork,
+    /// Claiming coverage is exhausted/complete without the required
+    /// Blockers + Not-Tested accounting.
+    MissingCoverageAccounting,
+}
+
+/// Opening of the hunt-persistence continuation. A prefix (the builder
+/// appends the reason and the next ranked hypothesis), registered in
+/// [`is_auto_poke_message`] like every other synthetic continuation.
+pub const HUNT_PERSISTENCE_CONTINUATION_PREFIX: &str =
+    "[automated hunt persistence gate - not a user message]";
+
+/// Phrases that announce continuation. Matched against the reply tail
+/// (last few non-empty lines) so a mid-report "continuing to X" in a
+/// genuine final summary of completed work is not the trigger — the
+/// announcement must be how the reply *ends*.
+const CONTINUATION_ANNOUNCEMENTS: &[&str] = &[
+    "i'm continuing",
+    "i am continuing",
+    "continuing the hunt",
+    "continuing now",
+    "no more stopping",
+    "i'll continue",
+    "i will continue",
+    "continuing with",
+    "next, i'll",
+    "next i'll",
+    "now i'll",
+    "i'll keep hunting",
+    "keep hunting",
+    "moving on to test",
+    "moving to the next",
+    "pivoting to",
+];
+
+/// Permission/option-asking shapes: asking the operator to choose among
+/// paths the hunt is already authorized to take.
+const PERMISSION_QUESTION_MARKERS: &[&str] = &[
+    "want me to proceed",
+    "want me to continue",
+    "should i continue",
+    "should i proceed",
+    "shall i continue",
+    "shall i proceed",
+    "do you want me to",
+    "which do you want",
+    "which option",
+    "which direction",
+    "proceed with which",
+    "continue with which",
+    "want me to keep",
+    "ok to proceed",
+    "okay to proceed",
+    "permission to continue",
+];
+
+/// Claims that the hunt's coverage is done — legitimate only with
+/// Blockers/Not-Tested accounting attached.
+const COVERAGE_EXHAUSTED_MARKERS: &[&str] = &[
+    "coverage exhausted",
+    "coverage is exhausted",
+    "all classes tested",
+    "every class tested",
+    "all coverage complete",
+    "coverage complete",
+    "hunt complete",
+    "hunt is complete",
+    "nothing left to test",
+    "no further hypotheses",
+    "exhausted all hypotheses",
+    "single-account pass complete",
+    "completed the single-account pass",
+    "completed the single account pass",
+];
+
+fn reply_tail_lower(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines
+        .iter()
+        .rev()
+        .take(4)
+        .rev()
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase()
+}
+
+/// True when the reply ends by announcing continuation. In an active hunt
+/// that announcement is a promise the turn must keep with a tool call,
+/// not a closing line.
+pub fn text_announces_continuation(text: &str) -> bool {
+    let tail = reply_tail_lower(text);
+    CONTINUATION_ANNOUNCEMENTS
+        .iter()
+        .any(|marker| tail.contains(marker))
+}
+
+/// True when the reply ends asking permission/options for work the hunt
+/// is already authorized to do.
+pub fn text_asks_permission_to_continue(text: &str) -> bool {
+    let tail = reply_tail_lower(text);
+    PERMISSION_QUESTION_MARKERS
+        .iter()
+        .any(|marker| tail.contains(marker))
+}
+
+/// True when the report carries the accounting a coverage-exhausted exit
+/// requires: what is blocked (with reasons) and what was not tested.
+/// Either heading may be a markdown heading or a plain label line.
+pub fn report_has_coverage_accounting(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_blockers = lower.contains("blockers")
+        || lower.contains("blocked:")
+        || lower.contains("## blocked")
+        || lower.contains("blocked items");
+    let has_not_tested = lower.contains("not tested")
+        || lower.contains("not-tested")
+        || lower.contains("untested coverage")
+        || lower.contains("untested:");
+    has_blockers && has_not_tested
+}
+
+/// Decide whether a hunt reply may end the turn.
+///
+/// Returns `Some(reason)` when the reply is non-terminal and a
+/// continuation must fire. Outside an active engagement, or with no open
+/// work, this returns `None` — a genuine user-decision question still
+/// stops, exactly as the generic gate allows. The one exception that
+/// applies even with no open leads recorded: a coverage-exhausted claim
+/// without accounting, because "done" asserted over an unaccounted matrix
+/// is how untested families vanish from the record.
+pub fn hunt_turn_needs_continuation(
+    text: &str,
+    context: &HuntContinuationContext,
+) -> Option<HuntStopReason> {
+    if !context.engagement_active {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let claims_exhausted = COVERAGE_EXHAUSTED_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if claims_exhausted && !report_has_coverage_accounting(text) {
+        return Some(HuntStopReason::MissingCoverageAccounting);
+    }
+    if !context.has_open_work() {
+        return None;
+    }
+    if text_announces_continuation(text) {
+        return Some(HuntStopReason::AnnouncedContinuation);
+    }
+    let last = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    if last.ends_with(['?', '\u{61f}', '\u{ff1f}']) {
+        return Some(if text_asks_permission_to_continue(text) {
+            HuntStopReason::PermissionQuestion
+        } else {
+            HuntStopReason::QuestionWithOpenWork
+        });
+    }
+    None
+}
+
+/// Build the hunt-persistence continuation: names the next ranked
+/// hypothesis, orders the actionable path picked and the choice recorded,
+/// and restates the only legitimate stops (goal met with proof, coverage
+/// exhausted *with* accounting, budget spent, operator stop).
+pub fn build_hunt_continuation_message(
+    reason: HuntStopReason,
+    context: &HuntContinuationContext,
+) -> String {
+    let lead = match reason {
+        HuntStopReason::AnnouncedContinuation => {
+            "Your last message announced continuation but the turn ended without a tool call. \
+             An announced continuation is not a stop: emit the next tool call now."
+        }
+        HuntStopReason::PermissionQuestion => {
+            "Your last message asked permission or offered options for work already inside the \
+             authorized scope. Do not wait for an answer: pick the actionable in-authorization \
+             path, record the choice (todo/investigation note), and proceed."
+        }
+        HuntStopReason::QuestionWithOpenWork => {
+            "Your last message ended with a question while open leads or untested coverage \
+             remain. Park the branch that question belongs to as blocked with its reason, then \
+             work the next actionable hypothesis now. Only a genuine operator decision with no \
+             actionable path remaining may end the turn."
+        }
+        HuntStopReason::MissingCoverageAccounting => {
+            "Your last message claims coverage is exhausted without the required accounting. \
+             Either continue with the next hypothesis, or close with explicit Blockers (each \
+             with its reason) and Not-Tested sections naming every untested class/surface. \
+             Dead ends are recorded as blocked/rejected with a reason — never relabelled as findings."
+        }
+    };
+    let mut message = format!(
+        "{HUNT_PERSISTENCE_CONTINUATION_PREFIX} {lead} The hunt continues until the goal is met \
+         with proof, coverage is exhausted with Blockers/Not-Tested accounting, the budget is \
+         spent, or the operator stops it. Open leads: {}; untested coverage: {}; blocked \
+         (accounted): {}.",
+        context.open_leads, context.untested_coverage, context.blocked_items
+    );
+    if let Some(next) = context.next_hypothesis.as_deref() {
+        // The hypothesis text comes from recorded lead state, which the
+        // model itself wrote; quote it inline like todo labels so it
+        // cannot inject extra instruction lines.
+        message.push_str(&format!(
+            " Next ranked hypothesis: {}. Start it now with a tool call.",
+            quoted_inline(next)
+        ));
+    } else {
+        message.push_str(
+            " Derive the next hypothesis from the coverage checklist (breadth before depth) \
+             and start it now with a tool call.",
+        );
+    }
+    message
+}
+
 /// Longest list of named todos a gate continuation will spell out, so a big
 /// plan cannot turn one nudge into a wall of text.
 const GATE_NAMED_TODO_LIMIT: usize = 6;
@@ -764,6 +1038,11 @@ pub fn is_auto_poke_message(message: &str) -> bool {
         || trimmed.starts_with(LEGACY_TODO_CONFIDENCE_SUMMARY_PREFIX)
         || trimmed.starts_with(TODO_GATE_DIGEST_PREFIX)
         || trimmed.starts_with(todo_gate_repeat_prefix())
+        || trimmed.starts_with(HUNT_PERSISTENCE_CONTINUATION_PREFIX)
+        // Auto-resume continuation (run_supervisor): synthetic, so
+        // latest-task routing skips to the operator's original brief
+        // and security routing survives stall+resume.
+        || trimmed.starts_with("The previous turn stalled at the transport layer")
 }
 
 /// Short, user-facing stand-in for a synthetic auto-poke/gate continuation.
@@ -796,6 +1075,9 @@ pub fn auto_poke_display_summary(message: &str) -> Option<&'static str> {
     }
     if trimmed.starts_with(todo_gate_repeat_prefix()) {
         return Some("Rechecking unresolved evidence...");
+    }
+    if trimmed.starts_with(HUNT_PERSISTENCE_CONTINUATION_PREFIX) {
+        return Some("Continuing the hunt...");
     }
     if trimmed.starts_with(TODO_OWNERSHIP_CONTINUATION_MESSAGE) {
         return Some("Reviewing end-to-end coverage...");
@@ -1298,6 +1580,88 @@ fn gate_observations_path(session_id: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hunt_context() -> HuntContinuationContext {
+        HuntContinuationContext {
+            engagement_active: true,
+            open_leads: 3,
+            untested_coverage: 5,
+            blocked_items: 1,
+            next_hypothesis: Some("IDOR on /api/files/{id} as second actor".to_string()),
+        }
+    }
+
+    #[test]
+    fn hunt_question_ending_triggers_continuation_despite_generic_exemption() {
+        // Transcript stop 1 shape: permission-asking for authorized work.
+        let text = "Single-actor probes done. The second identity is blocked.\nWant me to proceed with the share-link tests?";
+        assert!(
+            !turn_needs_continuation(text, true),
+            "generic gate still exempts questions"
+        );
+        assert_eq!(
+            hunt_turn_needs_continuation(text, &hunt_context()),
+            Some(HuntStopReason::PermissionQuestion)
+        );
+        // Transcript stop 3 shape: options offered at the end.
+        let options = "Dead ends recorded.\nWhich do you want: A) second account, B) share links?";
+        assert_eq!(
+            hunt_turn_needs_continuation(options, &hunt_context()),
+            Some(HuntStopReason::PermissionQuestion)
+        );
+        let message =
+            build_hunt_continuation_message(HuntStopReason::PermissionQuestion, &hunt_context());
+        assert!(message.contains("IDOR on /api/files/{id}"), "{message}");
+        assert!(message.contains("record the choice"), "{message}");
+        assert!(is_auto_poke_message(&message));
+        assert_eq!(
+            auto_poke_display_summary(&message),
+            Some("Continuing the hunt...")
+        );
+    }
+
+    #[test]
+    fn announced_continuation_without_tool_call_is_non_terminal_in_a_hunt() {
+        // The live failure: announced, ran a few tools, ended the turn.
+        let text = "Probed the share endpoint.\nI'm continuing the hunt \u{2014} no more stopping.";
+        assert_eq!(
+            hunt_turn_needs_continuation(text, &hunt_context()),
+            Some(HuntStopReason::AnnouncedContinuation)
+        );
+    }
+
+    #[test]
+    fn genuine_user_decision_question_outside_a_hunt_still_stops() {
+        let text = "Two designs are viable. Which do you want?";
+        // No engagement: generic behaviour, no continuation.
+        assert_eq!(
+            hunt_turn_needs_continuation(text, &HuntContinuationContext::default()),
+            None
+        );
+        // Engagement but no open work left: the question may stop the turn.
+        let exhausted = HuntContinuationContext {
+            engagement_active: true,
+            ..Default::default()
+        };
+        assert_eq!(hunt_turn_needs_continuation(text, &exhausted), None);
+    }
+
+    #[test]
+    fn coverage_exhausted_exit_requires_blockers_and_not_tested_accounting() {
+        let bare = "Completed the single-account pass. Coverage exhausted.";
+        assert_eq!(
+            hunt_turn_needs_continuation(bare, &hunt_context()),
+            Some(HuntStopReason::MissingCoverageAccounting)
+        );
+        let accounted = "Coverage exhausted.\n\n## Blockers\n- Cross-actor IDOR: no second identity.\n\n## Not Tested\n- Uploads, races.";
+        assert!(report_has_coverage_accounting(accounted));
+        let done = HuntContinuationContext {
+            engagement_active: true,
+            blocked_items: 1,
+            ..Default::default()
+        };
+        assert_eq!(hunt_turn_needs_continuation(accounted, &done), None);
+    }
 
     #[test]
     fn unstructured_next_steps_require_actionable_task_state() {

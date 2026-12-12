@@ -66,7 +66,16 @@ impl Tool for SkillTool {
     }
 
     fn description(&self) -> &str {
-        "Manage skills."
+        "Discover and load skills and their reference playbooks. action=search matches \
+         skill names, descriptions, content, AND reference names/descriptions — the \
+         bug-bounty class playbooks (hunt-idor, hunt-upload, hunt-jwt, hunt-graphql, \
+         control-verification, …) are references of the `bugbounty` skill, so search \
+         'idor' or 'upload' to find them. action=load loads a skill by name (a \
+         reference name like hunt-idor also loads directly). action=read with name + \
+         reference loads one reference. action=list/info show the catalog and a \
+         skill's references with descriptions. Load the class reference matching \
+         the surface before testing it; do not hunt a class from memory when its \
+         playbook exists."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -77,19 +86,19 @@ impl Tool for SkillTool {
                 "action": {
                     "type": "string",
                     "enum": ["load", "list", "search", "reload", "reload_all", "read", "info"],
-                    "description": "Action. 'search' finds skills by keyword. 'info' shows skill details including reference files."
+                    "description": "Action. 'search' finds skills and reference playbooks by keyword (e.g. 'idor'). 'load' loads a skill or a reference by exact name (e.g. hunt-idor). 'read' loads one reference of a named skill. 'info' shows skill details including described references."
                 },
                 "query": {
                     "type": "string",
-                    "description": "Search query (for 'search' action)."
+                    "description": "Search query (for 'search' action). Multiple words match any term, ranked; reference names/descriptions are indexed."
                 },
                 "reference": {
                     "type": "string",
-                    "description": "Reference file name (for 'read' action with a skill)."
+                    "description": "Reference name (for 'read' action with a skill), e.g. hunt-idor."
                 },
                 "name": {
                     "type": "string",
-                    "description": "Skill name."
+                    "description": "Skill name (or reference name for 'load')."
                 }
             }
         })
@@ -272,6 +281,12 @@ impl SkillTool {
             for skill in &skills {
                 output.push_str(&format!("## /{}\n", skill.name));
                 output.push_str(&format!("  {}\n", skill.description));
+                let references = skill.list_references().len();
+                if references > 0 {
+                    output.push_str(&format!(
+                        "  References: {references} playbooks (search by class, e.g. skill_manage search 'idor'; info lists them with descriptions)\n"
+                    ));
+                }
                 output.push_str(&format!("  Path: {}\n", skill.path.display()));
                 if let Some(ref tools) = skill.allowed_tools {
                     output.push_str(&format!("  Tools: {}\n", tools.join(", ")));
@@ -456,47 +471,27 @@ impl SkillTool {
         };
 
         let registry = self.effective_registry(working_dir).await;
-        let all_skills = registry.list();
-
-        let mut matches: Vec<(&str, &str, u32)> = all_skills
-            .iter()
-            .map(|skill| {
-                let name_lower = skill.name.to_lowercase();
-                let desc_lower = skill.description.to_lowercase();
-                let content_lower = skill.content.to_lowercase();
-
-                let mut score = 0u32;
-                // Name match (highest weight)
-                if name_lower.contains(&query) {
-                    score += 10;
-                }
-                // Description match
-                if desc_lower.contains(&query) {
-                    score += 5;
-                }
-                // Content match (count occurrences)
-                score += content_lower.matches(&*query).count() as u32;
-
-                (skill.name.as_str(), skill.description.as_str(), score)
-            })
-            .filter(|(_, _, score)| *score > 0)
-            .collect::<Vec<_>>();
-
-        matches.sort_by(|a, b| b.2.cmp(&a.2));
+        let matches = search_catalog(&registry.list(), &query);
 
         if matches.is_empty() {
             Ok(ToolOutput::new(format!(
-                "No skills found matching '{}'.\n\nUse 'list' to see all available skills.",
+                "No skills or references found matching '{}'.\n\nUse 'list' to see all available skills.",
                 query
             ))
             .with_title("Skills: Search"))
         } else {
-            let mut output = format!("Skills matching '{}':\n\n", query);
-            for (name, desc, score) in &matches {
-                output.push_str(&format!(
-                    "- /{} (relevance: {})\n  {}\n\n",
-                    name, score, desc
-                ));
+            let mut output = format!("Skills and references matching '{}':\n\n", query);
+            for hit in &matches {
+                match &hit.parent {
+                    Some(parent) => output.push_str(&format!(
+                        "- {} (reference of /{}, relevance: {})\n  {}\n  Load: skill_manage action=read, name=\"{}\", reference=\"{}\"\n\n",
+                        hit.name, parent, hit.score, hit.description, parent, hit.name
+                    )),
+                    None => output.push_str(&format!(
+                        "- /{} (relevance: {})\n  {}\n\n",
+                        hit.name, hit.score, hit.description
+                    )),
+                }
             }
             Ok(ToolOutput::new(output).with_title(format!("Skills: {} results", matches.len())))
         }
@@ -520,14 +515,18 @@ impl SkillTool {
                 output.push_str(&format!("**Allowed tools:** {}\n", tools.join(", ")));
             }
 
-            let refs = skill.list_references();
+            let refs = skill.reference_index();
             if !refs.is_empty() {
                 output.push_str(&format!(
                     "\n## Reference Files ({} available)\n\n",
                     refs.len()
                 ));
-                for name in &refs {
-                    output.push_str(&format!("- `{}`\n", name));
+                for (name, description) in &refs {
+                    if description.is_empty() {
+                        output.push_str(&format!("- `{name}`\n"));
+                    } else {
+                        output.push_str(&format!("- `{name}` — {description}\n"));
+                    }
                 }
                 output.push_str(&format!(
                 "\nLoad a reference file with: skill_manage read, name=\"{}\", reference=\"<filename>\"\n",
@@ -552,6 +551,90 @@ impl SkillTool {
             .with_title("Skills: Not found"))
         }
     }
+}
+
+/// One search hit: a top-level skill, or a reference playbook inside one.
+struct SearchHit {
+    name: String,
+    description: String,
+    parent: Option<String>,
+    score: u32,
+}
+
+/// Search skills *and their references* by keyword.
+///
+/// References are first-class hits: the bug-bounty class playbooks
+/// (`hunt-idor`, `hunt-upload`, …) live as references of `bugbounty`,
+/// and a search that only scored top-level name/description/content
+/// could never return them — measured hunts therefore never loaded a
+/// class playbook. Multi-word queries score per term and rank by total,
+/// so "idor authorization" finds hunt-idor instead of requiring every
+/// term inside one haystack.
+fn search_catalog(
+    skills: &[&crate::alphacode_app_core::skill::Skill],
+    query: &str,
+) -> Vec<SearchHit> {
+    let terms: Vec<String> = query
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '-' && ch != '_')
+        .map(str::trim)
+        .filter(|term| term.len() >= 2)
+        .map(str::to_string)
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let score = |name: &str, description: &str, content: &str| -> u32 {
+        let name = name.to_lowercase();
+        let description = description.to_lowercase();
+        let content = content.to_lowercase();
+        terms
+            .iter()
+            .map(|term| {
+                let mut term_score = 0u32;
+                if name == *term {
+                    term_score += 40;
+                } else if name.contains(term.as_str()) {
+                    term_score += 20;
+                }
+                if description.contains(term.as_str()) {
+                    term_score += 8;
+                }
+                // Content occurrences, capped so a huge parent body
+                // cannot outrank the playbook actually named for the class.
+                term_score += (content.matches(term.as_str()).count() as u32).min(6);
+                term_score
+            })
+            .sum()
+    };
+
+    let mut hits = Vec::new();
+    for skill in skills {
+        let skill_score = score(&skill.name, &skill.description, &skill.content);
+        if skill_score > 0 {
+            hits.push(SearchHit {
+                name: skill.name.clone(),
+                description: skill.description.clone(),
+                parent: None,
+                score: skill_score,
+            });
+        }
+        for (reference, description) in skill.reference_index() {
+            let body = skill.get_reference(reference).unwrap_or_default();
+            let reference_score = score(reference, &description, body);
+            if reference_score > 0 {
+                hits.push(SearchHit {
+                    name: reference.to_string(),
+                    description,
+                    parent: Some(skill.name.clone()),
+                    score: reference_score,
+                });
+            }
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    hits.truncate(25);
+    hits
 }
 
 /// Append the curated alphacode-endorsed skill catalog to `output`, grouped by
@@ -666,6 +749,53 @@ mod tests {
     fn test_tool_description() {
         let tool = create_test_tool();
         assert!(tool.description().contains("skill"));
+        // The two-word "Manage skills." description hid the whole hunt
+        // corpus; the description must name the reference playbooks.
+        assert!(tool.description().contains("hunt-idor"));
+        assert!(tool.description().contains("reference"));
+    }
+
+    #[test]
+    fn search_indexes_reference_playbooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = SkillRegistry::load_for_working_dir(Some(dir.path())).unwrap();
+        let skills = registry.list();
+
+        let hits = search_catalog(&skills, "idor");
+        let idor = hits
+            .iter()
+            .find(|hit| hit.name == "hunt-idor")
+            .expect("search 'idor' must return the hunt-idor reference");
+        assert_eq!(idor.parent.as_deref(), Some("bugbounty"));
+        assert!(!idor.description.is_empty());
+        // The class playbook outranks the parent body that merely
+        // mentions the term.
+        assert_eq!(hits.first().map(|hit| hit.name.as_str()), Some("hunt-idor"));
+
+        // Multi-term queries rank by total score instead of requiring
+        // every term in one haystack.
+        let hits = search_catalog(&skills, "upload multipart");
+        assert!(
+            hits.iter().any(|hit| hit.name == "hunt-upload"),
+            "multi-term search must find hunt-upload: {:?}",
+            hits.iter().map(|hit| &hit.name).collect::<Vec<_>>()
+        );
+        assert!(search_catalog(&skills, "zzqqxxyy").is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_action_returns_reference_with_load_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = SkillRegistry::load_for_working_dir(Some(dir.path())).unwrap();
+        let tool = SkillTool::new(Arc::new(RwLock::new(registry)));
+        let mut ctx = create_test_context();
+        ctx.working_dir = Some(dir.path().to_path_buf());
+        let result = tool
+            .execute(json!({"action": "search", "query": "idor"}), ctx)
+            .await
+            .unwrap();
+        assert!(result.output.contains("hunt-idor"), "{}", result.output);
+        assert!(result.output.contains("reference=\"hunt-idor\""));
     }
 
     #[test]

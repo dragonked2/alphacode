@@ -220,6 +220,104 @@ pub fn tier_for(name: &str) -> ToolTier {
     ToolTier::Standard
 }
 
+/// The hunt tool set: advertised as a unit when security mode engages.
+///
+/// Measured failure this fixes: progressive disclosure hid every hunt
+/// tool except `bash`/`webfetch`, promotion depended on a `tool_help`
+/// search that returned nothing for existing tools, and a real hunt
+/// therefore ran on bash+webfetch alone. When the operator's task is a
+/// security engagement, these schemas belong in the prompt from the
+/// first request — the prompt prescribes `investigation`/`httpflow`
+/// flows, so their contracts must be visible, not discoverable.
+pub const HUNT_TOOLS: &[&str] = &[
+    "http",
+    "httpflow",
+    "investigation",
+    "jwt",
+    "batch",
+    "hunt_reasoning",
+    "authorization_review",
+    "browser",
+];
+
+/// One-line capability + limit for each hunt tool, for the capability
+/// manifest injected at hunt start. Kept beside [`HUNT_TOOLS`] and
+/// test-asserted to cover it exactly, so the manifest cannot silently
+/// drift from the advertised set.
+pub const HUNT_TOOL_MANIFEST: &[(&str, &str)] = &[
+    (
+        "httpflow",
+        "stateful HTTP: named cookie-jar sessions per actor, set_auth, import_cookies, compare_actors/compare_preview differentials; exchanges are recorded as evidence. Limits: cookie attributes and some response headers are not surfaced; use `http` for wire-level proof.",
+    ),
+    (
+        "http",
+        "raw HTTP with full wire control: any method, duplicate headers, host-header override, chunked framing, timing. Use for desync/header/blind classes httpflow cannot evidence.",
+    ),
+    (
+        "investigation",
+        "engagement state machine: propose/plan/next/execute hypotheses with controls and attempt budgets, attach evidence, verify proofs, finalize_finding through the 7 gates, export the ledger. This is the hunt's memory — leads recorded here survive compaction and resume.",
+    ),
+    (
+        "jwt",
+        "inspect/decode JSON Web Tokens and forge HS-family variants for alg-confusion and weak-secret tests (JSON action API, not CLI syntax).",
+    ),
+    (
+        "batch",
+        "run independent calls together; mutating calls still serialize, so batch is breadth, not a race primitive.",
+    ),
+    (
+        "hunt_reasoning",
+        "offline structural reasoning: invariants, counterexamples, and experiment design for a stalled lead.",
+    ),
+    (
+        "authorization_review",
+        "offline authorization evidence matrix: ownership/tenant/IDOR-BOLA false-positive control review before claiming.",
+    ),
+    (
+        "browser",
+        "interactive pages and existing Firefox tabs via the connected bridge; for human-gated setup (login/MFA) and DOM-only surfaces, not ordinary HTTP probing. Needs the live bridge — verify readiness before depending on it.",
+    ),
+];
+
+/// Render the hunt capability manifest: every hunt tool with what it
+/// does and where it stops, plus the non-tool actions a hunt can take.
+/// Generated from [`HUNT_TOOL_MANIFEST`]; `skills_line` carries the
+/// live skill/reference counts from the registry so this stays truthful
+/// as the corpus grows.
+pub fn hunt_capability_manifest(skills_line: &str) -> String {
+    let mut out =
+        String::from("\n## Capability manifest (what you can actually do in this hunt)\n");
+    for (name, line) in HUNT_TOOL_MANIFEST {
+        out.push_str(&format!("- `{name}` — {line}\n"));
+    }
+    out.push_str(
+        "- `skill_manage` — search/load/read skills and their references; \
+         class playbooks (hunt-idor, hunt-upload, …) are references of `bugbounty`, \
+         loadable by exact name. Search matches reference names and descriptions.\n",
+    );
+    out.push_str(
+        "- `todo` — the hunt scaffold and coverage accounting; an empty todo list \
+         is not completion while classes remain not-tried.\n",
+    );
+    out.push_str(
+        "- `swarm` / subagents — delegate independent recon or class sweeps in \
+         parallel; reconcile their evidence yourself, never paste unverified claims.\n",
+    );
+    out.push_str(
+        "- `bash` — curl/python for what first-party tools cannot express; \
+         prefer httpflow/http so exchanges are recorded as evidence.\n",
+    );
+    if !skills_line.is_empty() {
+        out.push_str(&format!("- Skills: {skills_line}\n"));
+    }
+    out.push_str(
+        "Registration is not readiness: a tool may still need an installed binary, \
+         a live bridge, or an authenticated session. Verify with the smallest call, \
+         and treat a tool failure as UNKNOWN, never as a negative result.\n",
+    );
+    out
+}
+
 /// Which tool definitions to advertise for one request.
 #[derive(Debug, Clone, Default)]
 pub struct DisclosureSelection {
@@ -236,6 +334,12 @@ impl DisclosureSelection {
     /// advertised set actually grows).
     pub fn promote(&mut self, name: &str) -> bool {
         self.promoted.insert(name.to_string())
+    }
+
+    /// Promote the whole hunt tool set (security mode engaged).
+    /// Returns how many were newly promoted.
+    pub fn promote_hunt_tools(&mut self) -> usize {
+        self.promote_all(HUNT_TOOLS.iter().copied())
     }
 
     /// Promote a whole family by explicit name list.
@@ -446,6 +550,51 @@ mod tests {
                 "{raw}"
             );
         }
+    }
+
+    #[test]
+    fn hunt_tools_are_extended_until_security_mode_promotes_them() {
+        let mut sel = DisclosureSelection::new();
+        let forced = HashSet::new();
+        let none = HashSet::new();
+        for name in HUNT_TOOLS {
+            assert_eq!(
+                tier_for(name),
+                ToolTier::Extended,
+                "{name} must stay out of ordinary turns"
+            );
+            assert!(!sel.is_visible(name, DisclosurePolicy::Progressive, &forced, &none));
+        }
+        assert_eq!(sel.promote_hunt_tools(), HUNT_TOOLS.len());
+        for name in HUNT_TOOLS {
+            assert!(
+                sel.is_visible(name, DisclosurePolicy::Progressive, &forced, &none),
+                "{name} must be advertised once security mode engages"
+            );
+        }
+        // Idempotent: re-engaging security mode does not re-promote.
+        assert_eq!(sel.promote_hunt_tools(), 0);
+    }
+
+    #[test]
+    fn manifest_covers_exactly_the_hunt_tool_set() {
+        let manifest_names: Vec<&str> = HUNT_TOOL_MANIFEST.iter().map(|(name, _)| *name).collect();
+        for name in HUNT_TOOLS {
+            assert!(
+                manifest_names.contains(name),
+                "{name} advertised but missing from the capability manifest"
+            );
+        }
+        assert_eq!(manifest_names.len(), HUNT_TOOLS.len());
+        let rendered = hunt_capability_manifest("46 skills; bugbounty carries 86 references");
+        for name in HUNT_TOOLS {
+            assert!(
+                rendered.contains(&format!("`{name}`")),
+                "{name} in manifest"
+            );
+        }
+        assert!(rendered.contains("86 references"));
+        assert!(rendered.contains("skill_manage"));
     }
 
     #[test]

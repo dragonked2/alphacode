@@ -585,9 +585,37 @@ impl Agent {
     /// work — absence of a plan is not by itself proof of a stall (the
     /// challenge path handles no-plan sessions separately).
     pub(crate) fn session_work_remaining(&self) -> bool {
-        crate::todo::load_todos(&self.session.id)
+        let todos_remaining = crate::todo::load_todos(&self.session.id)
             .map(|todos| super::challenge_context::has_actionable_todo(&todos))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        // An active hunt with open leads/untested coverage is remaining
+        // work even when the model never created todos — the scaffold it
+        // skipped must not become its exit.
+        todos_remaining
+            || self
+                .hunt_continuation_context()
+                .is_some_and(|context| context.has_open_work())
+    }
+
+    /// Hunt goal-persistence verdict for a terminal reply, if this
+    /// session is an active hunt and the reply's stop shape is
+    /// non-terminal (announced continuation, permission/option question
+    /// with an actionable path, question over open work, or unaccounted
+    /// coverage exhaustion). `None` outside a hunt or when the reply may
+    /// legitimately end the turn.
+    fn hunt_stop(
+        &self,
+        visible_text: &str,
+    ) -> Option<(
+        crate::todo::HuntStopReason,
+        crate::todo::HuntContinuationContext,
+    )> {
+        if self.is_graceful_shutdown() {
+            return None;
+        }
+        let context = self.hunt_continuation_context()?;
+        let reason = crate::todo::hunt_turn_needs_continuation(visible_text, &context)?;
+        Some((reason, context))
     }
 
     /// Ask for the tool call the previous response only described.
@@ -599,6 +627,35 @@ impl Agent {
         visible_text: &str,
         attempts: &mut u32,
     ) -> Result<bool> {
+        // Hunt persistence first: an announced continuation ("I'm
+        // continuing the hunt — no more stopping") or a permission
+        // question over open leads is non-terminal even though the
+        // generic gate exempts trailing questions. Same budget as every
+        // other continuation here — persistence within budget.
+        if let Some((reason, context)) = self.hunt_stop(visible_text) {
+            if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
+                logging::warn(
+                    "Hunt reply is non-terminal but the continuation budget is exhausted; ending turn with state flushed",
+                );
+                self.session.save()?;
+                return Ok(false);
+            }
+            *attempts += 1;
+            logging::warn(&format!(
+                "Hunt reply announced continuation or asked over open work ({reason:?}); requesting the next tool call (attempt {}/{})",
+                attempts,
+                Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
+            ));
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: crate::todo::build_hunt_continuation_message(reason, &context),
+                    cache_control: None,
+                }],
+            );
+            self.session.save()?;
+            return Ok(true);
+        }
         if !Self::visible_text_announces_missing_tool_call(
             visible_text,
             self.session_work_remaining(),
@@ -650,8 +707,13 @@ impl Agent {
         visible_text: &str,
         attempts: &mut u32,
     ) -> Result<bool> {
+        let hunt_stop = self.hunt_stop(visible_text);
         if self.is_graceful_shutdown()
-            || !crate::todo::turn_needs_continuation(visible_text, self.session_work_remaining())
+            || (hunt_stop.is_none()
+                && !crate::todo::turn_needs_continuation(
+                    visible_text,
+                    self.session_work_remaining(),
+                ))
         {
             return Ok(false);
         }
@@ -667,11 +729,17 @@ impl Agent {
             attempts,
             Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS
         ));
+        let text = match hunt_stop {
+            Some((reason, context)) => {
+                crate::todo::build_hunt_continuation_message(reason, &context)
+            }
+            None => "[System reminder: your last message deferred work or promised continued monitoring, but the turn ended without a tool call. Continue authorized work now. If the user asked you to watch an existing job to a result, wait or poll that job in this turn, using its existing ID or source. For an explicit unattended monitoring request, register a supported wake if one does not already exist and report the actual ID, target, and next wake. Do not duplicate an existing job or claim a wake has fired before verifying it. Report the verified outcome or the specific blocker.]"
+                .to_string(),
+        };
         self.add_message(
             Role::User,
             vec![ContentBlock::Text {
-                text: "[System reminder: your last message deferred work or promised continued monitoring, but the turn ended without a tool call. Continue authorized work now. If the user asked you to watch an existing job to a result, wait or poll that job in this turn, using its existing ID or source. For an explicit unattended monitoring request, register a supported wake if one does not already exist and report the actual ID, target, and next wake. Do not duplicate an existing job or claim a wake has fired before verifying it. Report the verified outcome or the specific blocker.]"
-                    .to_string(),
+                text,
                 cache_control: None,
             }],
         );

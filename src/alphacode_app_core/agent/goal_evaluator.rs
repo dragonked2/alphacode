@@ -134,6 +134,40 @@ impl GoalEvaluator {
     }
 }
 
+/// The hunt goal-persistence decision: may this reply end the turn, or
+/// must the hunt continue?
+///
+/// A hunt stops for exactly four reasons — goal met with proof, coverage
+/// exhausted with Blockers/Not-Tested accounting, budget spent, operator
+/// stop. Everything else that looks like a stop (announced continuation
+/// with no tool call, permission/option-asking with an actionable path,
+/// a question while leads/coverage remain open) is non-terminal. The
+/// budget input is the caller's existing per-turn continuation counter:
+/// persistence lives *inside* that budget, so this can never spin a turn
+/// forever — when the budget is spent the turn ends and the state flush
+/// (session + engagement record) is what resume reconstructs from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HuntPersistenceDecision {
+    Continue(crate::todo::HuntStopReason),
+    MayStop,
+}
+
+pub fn hunt_persistence_decision(
+    reply_text: &str,
+    context: &crate::todo::HuntContinuationContext,
+    goal_met_with_proof: bool,
+    budget_spent: bool,
+    operator_stop: bool,
+) -> HuntPersistenceDecision {
+    if goal_met_with_proof || budget_spent || operator_stop {
+        return HuntPersistenceDecision::MayStop;
+    }
+    match crate::todo::hunt_turn_needs_continuation(reply_text, context) {
+        Some(reason) => HuntPersistenceDecision::Continue(reason),
+        None => HuntPersistenceDecision::MayStop,
+    }
+}
+
 impl super::Agent {
     /// An interrupted or handed-off rerun has no completed observation yet.
     /// Revoke its old verification without treating a notice as new evidence.
@@ -558,5 +592,45 @@ mod tests {
         contract.mark_terminal(evidence);
         assert!(GoalEvaluator::should_reject_tool_call(&contract, "bash"));
         assert!(!GoalEvaluator::should_reject_tool_call(&contract, "read"));
+    }
+
+    #[test]
+    fn hunt_persistence_continues_until_goal_coverage_budget_or_operator_stop() {
+        let context = crate::todo::HuntContinuationContext {
+            engagement_active: true,
+            open_leads: 2,
+            untested_coverage: 4,
+            blocked_items: 1,
+            next_hypothesis: Some("upload extension bypass".to_string()),
+        };
+        let announced = "I'm continuing the hunt \u{2014} no more stopping.";
+        assert_eq!(
+            hunt_persistence_decision(announced, &context, false, false, false),
+            HuntPersistenceDecision::Continue(crate::todo::HuntStopReason::AnnouncedContinuation)
+        );
+        // Each legitimate stop reason releases the turn.
+        assert_eq!(
+            hunt_persistence_decision(announced, &context, true, false, false),
+            HuntPersistenceDecision::MayStop
+        );
+        assert_eq!(
+            hunt_persistence_decision(announced, &context, false, true, false),
+            HuntPersistenceDecision::MayStop
+        );
+        assert_eq!(
+            hunt_persistence_decision(announced, &context, false, false, true),
+            HuntPersistenceDecision::MayStop
+        );
+        // Outside a hunt, a genuine question still stops.
+        assert_eq!(
+            hunt_persistence_decision(
+                "Which design do you want?",
+                &crate::todo::HuntContinuationContext::default(),
+                false,
+                false,
+                false
+            ),
+            HuntPersistenceDecision::MayStop
+        );
     }
 }
