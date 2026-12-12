@@ -4,6 +4,37 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.42]
+
+### Changed
+
+- Reuse unchanged desktop tool snapshots and completed tool cards while responses
+  stream, avoiding repeated serialization of full tool output.
+- Borrow session-preview history on TUI redraws instead of cloning the transcript
+  and search index before each render-cache lookup.
+- Keep browser recovery guidance visible in narrow TUI layouts and desktop error
+  cards; expose browser actions and target tab IDs in desktop tool summaries.
+- Improve desktop tool-card keyboard controls, output scrolling, and copy actions.
+
+### Fixed
+
+- Accept browser `navigate_to_url` and `markdown`/`md` compatibility inputs;
+  Markdown requests use readable annotated content rather than a conversion.
+- Preserve bounded input-shell output while draining stdout and stderr
+  concurrently, preventing noisy commands from growing daemon memory unchecked.
+- Recover status polling after a WebSocket send failure and end a failed prompt's
+  streaming placeholder without automatically replaying the prompt.
+- Detect changed desktop images with equal lengths and suffixes using exact value
+  comparisons, without serializing their Base64 contents.
+
+### Release preparation
+
+- Version and notes are prepared; no 1.1.42 tag or release has been published.
+- The current run-mode fixes in PR #180 and the user's two upcoming agent PRs
+  must be included before the final release revision is selected.
+- Publication remains gated on CI for the exact tagged revision, signed Windows
+  artifacts, archive/checksum verification, and clean-install checks.
+
 ## [1.1.41]
 
 ### Changed
