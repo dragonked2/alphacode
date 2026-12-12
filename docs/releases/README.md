@@ -15,3 +15,8 @@ automation and skill improvements as a source-only release. Its original
 source tag was replaced at the user's explicit request. No checks, compilation,
 tests, benchmarks or binary packaging were run. The 1.1.40 binaries remain the
 installer default.
+
+Version **1.1.42** is being prepared for the browser, streaming, GUI, TUI preview,
+and bounded shell-output fixes. The run-mode changes in PR #180 and two additional
+agent PRs are required before selecting the final release commit. No 1.1.42 tag
+or release has been published; see the changelog's release-preparation section.

@@ -2,6 +2,42 @@
 use super::*;
 
 #[test]
+fn browser_failure_keeps_recovery_hint_in_narrow_collapsed_output() {
+    let msg = DisplayMessage {
+        role: "tool".into(),
+        content: "Error: Missing host permission for the tab\n\nHint: Check site permissions before retrying.".into(),
+        tool_calls: Vec::new(),
+        duration_secs: None,
+        title: None,
+        tool_data: Some(crate::message::ToolCall {
+            id: "browser_permission".into(),
+            name: "browser".into(),
+            input: serde_json::json!({"action": "eval", "tab_id": 14}),
+            intent: None,
+            thought_signature: None,
+        }),
+    };
+    let lines = render_tool_message(&msg, 48, crate::config::DiffDisplayMode::Off);
+    let rendered = lines
+        .iter()
+        .map(extract_line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Next: Check site permissions"),
+        "{rendered}"
+    );
+    let recovery = lines
+        .iter()
+        .map(extract_line_text)
+        .skip_while(|line| !line.contains("Next:"))
+        .map(|line| line.trim().to_string())
+        .collect::<String>();
+    assert!(recovery.contains("before retrying."), "{rendered}");
+    assert!(lines.iter().all(|line| line.width() <= 48));
+}
+
+#[test]
 fn noisy_encoded_previews_use_compact_rows_without_changing_raw_content() {
     let encoded = r"\nia,312,u,120".repeat(1000);
     let marker = "[Output truncated: kept first 18000 and last 12000 of 75677 chars (~11k tokens)]";
