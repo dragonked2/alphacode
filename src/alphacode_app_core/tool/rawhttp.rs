@@ -53,6 +53,12 @@ struct HttpInput {
     body: Option<String>,
     #[serde(default)]
     body_base64: Option<String>,
+    /// Multipart form parts (fields + file parts), encoded with the
+    /// same builder httpflow uses. Mutually exclusive with
+    /// `body`/`body_base64`; adds a Content-Type header unless the
+    /// caller supplied one in `headers`.
+    #[serde(default)]
+    multipart: Option<Vec<super::httpflow::MultipartPart>>,
     /// "content-length" (default when a body is present), "chunked",
     /// or "none".
     #[serde(default)]
@@ -152,7 +158,23 @@ impl HttpTool {
             Some(value) => parse_connect_to(value, parsed.port)?,
             None => (parsed.host.clone(), parsed.port),
         };
-        let body = if let Some(encoded) = &params.body_base64 {
+        let body = if let Some(parts) = &params.multipart {
+            anyhow::ensure!(
+                params.body.is_none() && params.body_base64.is_none(),
+                "send either `multipart` or `body`/`body_base64`, not both"
+            );
+            let (boundary, encoded) = super::httpflow::multipart_boundary(parts)?;
+            if !headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push((
+                    "Content-Type".to_string(),
+                    format!("multipart/form-data; boundary={boundary}"),
+                ));
+            }
+            encoded
+        } else if let Some(encoded) = &params.body_base64 {
             base64::engine::general_purpose::STANDARD.decode(encoded)?
         } else {
             params.body.clone().unwrap_or_default().into_bytes()
@@ -228,6 +250,21 @@ impl Tool for HttpTool {
                 "server_name": { "type": "string", "description": "TLS server name (SNI + certificate verification) override." },
                 "body": { "type": "string", "description": "Request body as text." },
                 "body_base64": { "type": "string", "description": "Request body as base64 (for binary payloads); wins over body." },
+                "multipart": {
+                    "type": "array",
+                    "description": "Multipart form parts for uploads: fields {name, value} and file parts {name, filename, content_type, value|content_base64}. Same builder as httpflow; adds Content-Type unless headers already carry one.",
+                    "items": {
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "value": {"type": "string"},
+                            "filename": {"type": "string"},
+                            "content_type": {"type": "string"},
+                            "content_base64": {"type": "string"}
+                        }
+                    }
+                },
                 "framing": {
                     "type": "string",
                     "enum": ["content-length", "chunked", "none"],
@@ -315,6 +352,39 @@ mod tests {
         assert!(req.tls);
         assert_eq!(req.server_name, "public.test");
         assert_eq!(req.headers[0].1, "public.test");
+    }
+
+    #[test]
+    fn multipart_builds_body_and_content_type() {
+        let params = input(json!({
+            "url": "http://a.test/upload",
+            "method": "POST",
+            "multipart": [
+                {"name": "note", "value": "hi"},
+                {"name": "file", "filename": "x.txt", "content_type": "text/plain", "value": "data"}
+            ]
+        }));
+        let req = HttpTool::build_request(&params).unwrap();
+        let body = String::from_utf8_lossy(&req.body);
+        assert!(body.contains("name=\"note\""));
+        assert!(body.contains("filename=\"x.txt\""));
+        let content_type = req
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .expect("multipart content type added");
+        assert!(content_type.starts_with("multipart/form-data; boundary="));
+        // Boundary in the header is the boundary in the body.
+        let boundary = content_type.rsplit('=').next().unwrap();
+        assert!(body.contains(&format!("--{boundary}--")));
+
+        let params = input(json!({
+            "url": "http://a.test/upload",
+            "body": "x",
+            "multipart": [{"name": "f", "value": "y"}]
+        }));
+        assert!(HttpTool::build_request(&params).is_err());
     }
 
     #[test]

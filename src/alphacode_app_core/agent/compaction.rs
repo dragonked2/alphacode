@@ -24,6 +24,10 @@ impl Agent {
 
         if event.is_some() {
             self.note_compaction_applied();
+            // The summary that just landed is prose; pin the hunt's
+            // accounting deterministically so resume cannot lose scope,
+            // coverage, blocked items, or open hypotheses.
+            self.pin_hunt_state_after_compaction();
             self.persist_session_best_effort("compaction completion");
         }
 
@@ -166,6 +170,7 @@ impl Agent {
         self.provider_session_id = None;
         self.session.provider_session_id = None;
 
+        self.pin_hunt_state_after_compaction();
         logging::warn(&format!(
             "Context limit exceeded; auto-compacted and retrying (dropped {} messages, usage was {:.1}%)",
             dropped, usage_pct
@@ -400,6 +405,315 @@ impl Agent {
     }
 }
 
+/// Marker opening the pinned hunt-state message. Exactly one such
+/// message exists per session: each compaction replaces it in place, so
+/// weeks of compactions cannot accumulate stale pins.
+pub(super) const HUNT_STATE_PIN_MARKER: &str = "[hunt-state-pin]";
+
+/// Bounds for the pin: a summary must retain hunt state without the pin
+/// itself becoming the context problem.
+const HUNT_PIN_MAX_CHARS: usize = 6_000;
+const HUNT_PIN_MAX_ITEMS_PER_SECTION: usize = 20;
+const HUNT_PIN_MAX_ITEM_CHARS: usize = 200;
+
+fn pin_line(value: &str) -> String {
+    let flat: String = value
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    let trimmed = flat.trim();
+    if trimmed.chars().count() > HUNT_PIN_MAX_ITEM_CHARS {
+        let kept: String = trimmed.chars().take(HUNT_PIN_MAX_ITEM_CHARS).collect();
+        format!("{kept}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn pin_section(out: &mut String, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(&format!("\n{title}:\n"));
+    for item in items.iter().take(HUNT_PIN_MAX_ITEMS_PER_SECTION) {
+        out.push_str(&format!("- {}\n", pin_line(item)));
+    }
+    if items.len() > HUNT_PIN_MAX_ITEMS_PER_SECTION {
+        out.push_str(&format!(
+            "- …and {} more in the durable engagement record\n",
+            items.len() - HUNT_PIN_MAX_ITEMS_PER_SECTION
+        ));
+    }
+}
+
+/// Render the hunt state a compaction summary must not lose: scope,
+/// coverage tried/untried, findings with stage, blocked items with
+/// reasons, open hypotheses/leads, rejected hypotheses, next actions.
+///
+/// Compaction summaries are model-written prose over a truncated
+/// transcript; nothing in them is guaranteed to retain the hunt's
+/// accounting, and a resumed hunt that forgets blocked items re-probes
+/// dead ends while one that forgets coverage re-walks tested classes.
+/// This pin is rendered deterministically from the durable engagement
+/// record instead, bounded in size, and replaced (never appended) on
+/// each compaction. Returns `None` when there is no hunt substance.
+pub(super) fn render_hunt_state_pin(
+    state: &crate::engagement_runtime::EngagementRuntime,
+) -> Option<String> {
+    render_hunt_state_pin_from(
+        &state.research,
+        state.policy.as_ref(),
+        &state.coverage.gaps(),
+        !state.exchanges.is_empty(),
+    )
+}
+
+/// Parts-based core of [`render_hunt_state_pin`], so the rendering is
+/// testable without constructing the whole engagement record.
+pub(super) fn render_hunt_state_pin_from(
+    research: &crate::alphacode_security_core::ResearchSession,
+    policy: Option<&crate::alphacode_security_core::ScopePolicy>,
+    coverage_gaps: &[crate::alphacode_security_core::gap_audit::Gap],
+    has_exchanges: bool,
+) -> Option<String> {
+    use crate::alphacode_security_core::investigation::InvestigationStatus;
+
+    let leads = research.investigation.leads();
+    if !has_exchanges
+        && leads.is_empty()
+        && research.findings.is_empty()
+        && research.rejected_hypotheses.is_empty()
+    {
+        return None;
+    }
+
+    let mut out = format!(
+        "{HUNT_STATE_PIN_MARKER} Durable hunt state (rendered from the engagement record at \
+         compaction; trust this over summary prose). Resume from here: do not re-probe blocked \
+         or rejected items without new evidence, and do not re-test covered classes.\nObjective: {}",
+        pin_line(&research.objective)
+    );
+
+    let mut scope: Vec<String> = research.scope.clone();
+    if let Some(policy) = policy {
+        scope.extend(
+            policy
+                .in_scope
+                .iter()
+                .map(|pattern| format!("in scope: {}", pattern.describe())),
+        );
+        scope.extend(
+            policy
+                .out_of_scope
+                .iter()
+                .map(|pattern| format!("out of scope: {}", pattern.describe())),
+        );
+        if !policy.excluded_vuln_classes.is_empty() {
+            scope.push(format!(
+                "excluded classes: {}",
+                policy.excluded_vuln_classes.join(", ")
+            ));
+        }
+    }
+    pin_section(&mut out, "Scope", &scope);
+
+    // Coverage tried (ledger entries with techniques) and untried (gap
+    // matrix cells that do not count as coverage).
+    let tried: Vec<String> = research
+        .coverage
+        .entries
+        .values()
+        .map(|entry| {
+            format!(
+                "{}@{} [{}] techniques: {}",
+                entry.component.component,
+                entry.revision,
+                entry.component.repository,
+                entry
+                    .techniques
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect();
+    pin_section(&mut out, "Coverage tried", &tried);
+    let untried: Vec<String> = coverage_gaps
+        .iter()
+        .map(|gap| {
+            format!(
+                "{} / {} ({}){}",
+                gap.surface,
+                gap.class,
+                gap.state.as_str(),
+                gap.blocker
+                    .as_deref()
+                    .map(|blocker| format!(" — blocked: {blocker}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    pin_section(&mut out, "Coverage untried (gaps)", &untried);
+
+    let findings: Vec<String> = research
+        .findings
+        .iter()
+        .map(|finding| {
+            format!(
+                "{} [{}] {}{}",
+                finding.id,
+                finding.stage.as_str(),
+                finding.title,
+                finding
+                    .terminal_reason
+                    .as_deref()
+                    .map(|reason| format!(" — reason: {reason}"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    pin_section(&mut out, "Findings by stage", &findings);
+
+    let status_name = |status: InvestigationStatus| match status {
+        InvestigationStatus::Discovered => "discovered",
+        InvestigationStatus::Hypothesized => "hypothesized",
+        InvestigationStatus::Investigating => "investigating",
+        InvestigationStatus::Validated => "validated",
+        InvestigationStatus::Rejected => "rejected",
+        InvestigationStatus::Blocked => "blocked",
+        InvestigationStatus::Supported => "supported",
+        InvestigationStatus::Inconclusive => "inconclusive",
+        InvestigationStatus::Paused => "paused",
+    };
+    let open: Vec<String> = leads
+        .values()
+        .filter(|lead| {
+            matches!(
+                lead.status,
+                InvestigationStatus::Discovered
+                    | InvestigationStatus::Hypothesized
+                    | InvestigationStatus::Investigating
+                    | InvestigationStatus::Supported
+                    | InvestigationStatus::Inconclusive
+                    | InvestigationStatus::Paused
+            )
+        })
+        .map(|lead| {
+            format!(
+                "{} [{}] {} on {}: {}",
+                lead.id,
+                status_name(lead.status),
+                lead.category,
+                lead.asset,
+                lead.suspected_behavior
+            )
+        })
+        .collect();
+    pin_section(&mut out, "Open hypotheses/leads", &open);
+
+    let blocked: Vec<String> = leads
+        .values()
+        .filter(|lead| lead.status == InvestigationStatus::Blocked)
+        .map(|lead| {
+            format!(
+                "{} {} on {} — blocked: {}",
+                lead.id,
+                lead.category,
+                lead.asset,
+                lead.blocker
+                    .as_deref()
+                    .or(lead.disposition.as_deref())
+                    .unwrap_or("reason not recorded")
+            )
+        })
+        .chain(
+            research
+                .findings
+                .iter()
+                .filter(|finding| finding.stage.is_dead_end())
+                .map(|finding| {
+                    format!(
+                        "{} [{}] {} — {}",
+                        finding.id,
+                        finding.stage.as_str(),
+                        finding.title,
+                        finding
+                            .terminal_reason
+                            .as_deref()
+                            .unwrap_or("reason not recorded")
+                    )
+                }),
+        )
+        .collect();
+    pin_section(&mut out, "Blocked/rejected (do not re-probe)", &blocked);
+
+    let rejected: Vec<String> = research
+        .rejected_hypotheses
+        .iter()
+        .map(|record| {
+            format!(
+                "{} — {} (gaps: {})",
+                record.hypothesis,
+                record.rationale,
+                if record.coverage_gaps.is_empty() {
+                    "none".to_string()
+                } else {
+                    record.coverage_gaps.join("; ")
+                }
+            )
+        })
+        .collect();
+    pin_section(&mut out, "Rejected hypotheses", &rejected);
+    pin_section(&mut out, "Next actions", &research.next_actions);
+
+    if out.chars().count() > HUNT_PIN_MAX_CHARS {
+        out = out.chars().take(HUNT_PIN_MAX_CHARS).collect();
+        out.push_str("\n…pin truncated; full state in the durable engagement record");
+    }
+    Some(out)
+}
+
+impl Agent {
+    /// Pin current hunt state into the transcript after a compaction is
+    /// applied, replacing any previous pin in place (bounded: exactly
+    /// one pin, capped size). Best-effort: a pin failure must never
+    /// fail the compaction that triggered it.
+    pub(super) fn pin_hunt_state_after_compaction(&mut self) {
+        let Ok(Some(state)) = crate::engagement_runtime::read(&self.session.id) else {
+            return;
+        };
+        let Some(pin) = render_hunt_state_pin(&state) else {
+            return;
+        };
+        // Index first: holding a &mut into the transcript across the
+        // add_message call in the None arm would not borrow-check.
+        let existing = self.session.messages.iter().position(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Text { text, .. } if text.starts_with(HUNT_STATE_PIN_MARKER))
+            })
+        });
+        match existing {
+            Some(index) => {
+                self.session.messages[index].content = vec![ContentBlock::Text {
+                    text: pin,
+                    cache_control: None,
+                }];
+            }
+            None => {
+                self.add_message(
+                    Role::User,
+                    vec![ContentBlock::Text {
+                        text: pin,
+                        cache_control: None,
+                    }],
+                );
+            }
+        }
+        self.persist_session_best_effort("hunt state pin after compaction");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Agent;
@@ -425,5 +739,93 @@ mod tests {
             "provider response: context_length_exceeded"
         ));
         assert!(!Agent::is_context_limit_error("connection refused"));
+    }
+    /// Compaction must pin hunt state deterministically: scope, coverage
+    /// tried, findings with stage, blocked items with reasons, and open
+    /// hypotheses all survive in the rendered pin, bounded in size.
+    #[test]
+    fn hunt_state_pin_retains_scope_coverage_findings_blocked_and_open_leads() {
+        use crate::alphacode_security_core::ResearchSession;
+        use crate::alphacode_security_core::finding::{Finding, VulnerabilityClass};
+        use crate::alphacode_security_core::research_session::{
+            ComponentRef, RejectedHypothesisRecord, ReviewDepth,
+        };
+
+        let mut research = ResearchSession::new("session-1", "find cross-actor access flaws");
+        research.scope = vec!["example.com only".to_string()];
+        research.next_actions = vec!["test upload extension bypass".to_string()];
+
+        let mut blocked = Finding::new(
+            "f-blocked".to_string(),
+            "Cross-actor object access".to_string(),
+            VulnerabilityClass::IdorBola,
+            "https://example.com".to_string(),
+        );
+        blocked
+            .mark_blocked("needs a second controlled identity")
+            .unwrap();
+        research.findings.push(blocked);
+
+        research.rejected_hypotheses.push(RejectedHypothesisRecord {
+            hypothesis: "Reflected XSS in search".to_string(),
+            attack_surface: "/search".to_string(),
+            repository: "target".to_string(),
+            revision: "live".to_string(),
+            code_examined: Vec::new(),
+            experiments: vec!["payload reflected encoded".to_string()],
+            rationale: "output encoding held".to_string(),
+            coverage_gaps: vec!["DOM sinks untested".to_string()],
+            rejected_at: chrono::Utc::now(),
+        });
+
+        research.coverage.record_review(
+            ComponentRef {
+                repository: "target".to_string(),
+                component: "authz".to_string(),
+            },
+            "live",
+            "authz_path_trace",
+            ReviewDepth::Validated,
+            &[],
+            chrono::Utc::now(),
+        );
+
+        research
+            .investigation
+            .discover("https://example.com/api/files", "recon");
+        research
+            .investigation
+            .propose(
+                "https://example.com/api/files",
+                "idor",
+                "file ids are enumerable across actors",
+            )
+            .unwrap();
+
+        let pin = super::render_hunt_state_pin_from(&research, None, &[], false)
+            .expect("hunt substance renders a pin");
+        for expected in [
+            super::HUNT_STATE_PIN_MARKER,
+            "find cross-actor access flaws",
+            "example.com only",
+            "authz@live",
+            "authz_path_trace",
+            "f-blocked [blocked] Cross-actor object access",
+            "needs a second controlled identity",
+            "file ids are enumerable across actors",
+            "Reflected XSS in search",
+            "DOM sinks untested",
+            "test upload extension bypass",
+            "do not re-probe",
+        ] {
+            assert!(pin.contains(expected), "pin missing {expected:?}:\n{pin}");
+        }
+        assert!(pin.chars().count() <= super::HUNT_PIN_MAX_CHARS + 128);
+    }
+
+    #[test]
+    fn hunt_state_pin_is_none_without_hunt_substance() {
+        let research = crate::alphacode_security_core::ResearchSession::new("s", "objective");
+        assert!(super::render_hunt_state_pin_from(&research, None, &[], false).is_none());
     }
 }

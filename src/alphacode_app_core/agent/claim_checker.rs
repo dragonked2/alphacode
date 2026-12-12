@@ -28,9 +28,15 @@
 use std::path::Path;
 
 use crate::alphacode_message_types::ContentBlock;
+use crate::alphacode_security_core::finding::Finding;
 use crate::alphacode_security_core::proof::{
     HttpExchange, ProofObject, ProofVerdict, StatusClass, describe_verdict,
 };
+
+/// Bounds for one claim-check pass. A long hunt's report and evidence must
+/// not make the acceptance gate itself unbounded work.
+pub const MAX_CLAIMS_PER_REPORT: usize = 256;
+pub const MAX_PROOFS_PER_REPORT: usize = 64;
 
 /// Tools whose results can contain a real HTTP request/response exchange.
 ///
@@ -64,6 +70,12 @@ pub enum ClaimType {
     VulnerabilityConfirmed(String),
     /// Class-wide absence cannot be established by a finite endpoint sample.
     SecurityAbsence,
+    /// A "finding(s)" heading/label/count in an engagement report. The
+    /// label is itself a claim: it must map to recorded findings passing
+    /// `Finding::is_reportable`, or the dead ends under it are being
+    /// laundered into findings by typography. Carries the claimed count
+    /// when the label states one (`"4 findings"`), else `None`.
+    FindingLabel(Option<usize>),
     /// Generic claim that can't be mechanically verified.
     Generic,
 }
@@ -132,6 +144,10 @@ pub struct SessionEvidence {
     pub modified_files: Vec<String>,
     /// Structured proofs declared by the report, matched to claims below.
     pub proofs: Vec<ProofObject>,
+    /// Findings recorded in the durable engagement state. A "finding(s)"
+    /// label in the report verifies only against these, and only those
+    /// passing `is_reportable` against the observed exchanges count.
+    pub findings: Vec<Finding>,
 }
 
 impl SessionEvidence {
@@ -325,6 +341,17 @@ pub fn extract_claims(report: &str) -> Vec<Claim> {
             continue;
         }
 
+        // Finding-label claims come first: "## Verified findings" is the
+        // exact relabelling move this gate exists to catch, and it must
+        // not be reinterpreted as some weaker claim type below.
+        if let Some(claimed) = extract_finding_label_claim(line) {
+            claims.push(Claim {
+                text: line.to_string(),
+                claim_type: ClaimType::FindingLabel(claimed),
+            });
+            continue;
+        }
+
         // File modification claims
         if let Some(file_path) = extract_file_claim(line) {
             claims.push(Claim {
@@ -368,6 +395,10 @@ pub fn extract_claims(report: &str) -> Vec<Claim> {
                 claim_type: ClaimType::VulnerabilityConfirmed(vuln),
             });
             continue;
+        }
+
+        if claims.len() >= MAX_CLAIMS_PER_REPORT {
+            break;
         }
     }
 
@@ -464,6 +495,8 @@ pub fn check_claim(
         ClaimType::HttpStatus(status) => check_http_status_claim(claim, *status, evidence),
 
         ClaimType::VulnerabilityConfirmed(vuln) => check_vulnerability_claim(claim, vuln, evidence),
+
+        ClaimType::FindingLabel(claimed) => check_finding_label_claim(claim, *claimed, evidence),
 
         ClaimType::SecurityAbsence => ClaimCheckResult::unverified(
             claim,
@@ -689,7 +722,19 @@ pub fn check_all_claims(
     evidence: &SessionEvidence,
 ) -> Vec<ClaimCheckResult> {
     let mut context = evidence.clone();
-    context.proofs = extract_proofs(report);
+    // Merge, never replace: the caller may already carry proofs recorded
+    // in the durable engagement state, and discarding them made a
+    // proof-backed report fail its own gate. Report-declared proofs are
+    // added (deduplicated) and the total is capped.
+    for proof in extract_proofs(report) {
+        if context.proofs.len() >= MAX_PROOFS_PER_REPORT {
+            break;
+        }
+        if !context.proofs.iter().any(|existing| existing == &proof) {
+            context.proofs.push(proof);
+        }
+    }
+    context.proofs.truncate(MAX_PROOFS_PER_REPORT);
     extract_claims(report)
         .into_iter()
         .map(|claim| check_claim(&claim, working_dir, &context))
@@ -990,6 +1035,118 @@ pub fn check_citations(report: &str, working_dir: &Path) -> Vec<CitationCheck> {
         });
     }
     checks
+}
+
+/// Extract a "finding(s)" label claim from one report line.
+///
+/// Shapes caught: markdown/bold headings naming findings (`## Verified
+/// findings (negative evidence with controls)` — the transcript stop-3
+/// relabelling), numbered finding items (`Finding 1: …`), and explicit
+/// counts (`4 findings`, `found 3 findings`). Explicitly negated labels
+/// ("No findings", "Findings: none", "0 findings", "… (not findings)")
+/// are honest accounting, not claims, and are left alone. Ordinary prose
+/// mentioning findings mid-sentence is not a label and is not caught —
+/// the gate scopes to headings/labels to keep false positives bounded.
+fn extract_finding_label_claim(line: &str) -> Option<Option<usize>> {
+    let lower = line.to_ascii_lowercase();
+    if !lower.contains("finding") {
+        return None;
+    }
+    // Honest negations / accounted dead-end sections.
+    if [
+        "no findings",
+        "no confirmed findings",
+        "no verified findings",
+        "zero findings",
+        "0 findings",
+        "findings: none",
+        "finding: none",
+        "not findings",
+        "not a finding",
+        "no finding has",
+        "findings ledger",
+    ]
+    .iter()
+    .any(|negation| lower.contains(negation))
+    {
+        return None;
+    }
+
+    let trimmed = line.trim();
+    let is_heading = trimmed.starts_with('#')
+        || (trimmed.starts_with("**") && trimmed.ends_with("**"))
+        || trimmed.ends_with(':');
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let finding_at = words
+        .iter()
+        .position(|word| *word == "finding" || *word == "findings")?;
+
+    // Explicit count directly before the label: "4 findings".
+    let claimed_count = finding_at
+        .checked_sub(1)
+        .and_then(|index| words[index].parse::<usize>().ok())
+        .filter(|count| *count > 0);
+
+    // Numbered item: "Finding 1: …" / "Finding #2 — …".
+    let numbered_item = finding_at == 0
+        && words
+            .get(1)
+            .is_some_and(|word| word.parse::<usize>().is_ok());
+
+    if is_heading || numbered_item || claimed_count.is_some() {
+        Some(claimed_count)
+    } else {
+        None
+    }
+}
+
+/// Check a "finding(s)" label against the recorded findings.
+///
+/// The label verifies only when at least one recorded finding passes
+/// `is_reportable` against the observed exchanges — and, when the label
+/// states a count, at least that many do. Anything else is the stop-3
+/// shape: dead ends wearing a findings heading. The correction names the
+/// honest disposition (record as blocked/negative with reason, continue
+/// to the next hypothesis) rather than merely rejecting the prose.
+fn check_finding_label_claim(
+    claim: &Claim,
+    claimed: Option<usize>,
+    evidence: &SessionEvidence,
+) -> ClaimCheckResult {
+    let reportable = evidence
+        .findings
+        .iter()
+        .filter(|finding| finding.is_reportable(&evidence.exchanges))
+        .count();
+    let required = claimed.unwrap_or(1);
+    if reportable >= required {
+        return ClaimCheckResult::verified(
+            claim,
+            format!(
+                "Finding label maps to {reportable} recorded finding(s) passing is_reportable against observed exchanges"
+            ),
+        );
+    }
+    let recorded = evidence.findings.len();
+    let dead_ends = evidence
+        .findings
+        .iter()
+        .filter(|finding| finding.stage.is_dead_end())
+        .count();
+    ClaimCheckResult::unverified(
+        claim,
+        format!(
+            "Finding label '{}' claims {} finding(s) but only {reportable} recorded finding(s) pass is_reportable \
+             ({recorded} recorded, {dead_ends} blocked/rejected). Blocked or negative results are not findings: \
+             record each dead end as blocked/rejected with its reason, retitle the section honestly \
+             (e.g. 'Blocked / negative results'), and continue to the next hypothesis instead of stopping.",
+            claim.text.trim(),
+            required
+        ),
+    )
 }
 
 // --- Claim extraction helpers ---

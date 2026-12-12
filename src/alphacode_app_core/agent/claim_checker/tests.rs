@@ -825,3 +825,128 @@ fn an_empty_transcript_verifies_nothing() {
         "an empty transcript must not verify anything"
     );
 }
+
+// --- FindingLabel claims (P2: blocked is not a finding) ---
+
+/// Transcript stop-3 shape: four dead ends relabelled under a "Verified
+/// findings" heading, with zero recorded reportable findings. The checker
+/// must reject the label even though the text admits negative evidence.
+#[test]
+fn transcript_stop3_verified_findings_heading_is_rejected() {
+    let report = "\
+## Verified findings (negative evidence with controls)\n\
+- Object access enforced for objects not owned by the actor (403).\n\
+- Share-link creation unavailable on the single account.\n\
+- Session cookie flags present.\n\
+- No second identity available for cross-actor tests.\n\
+Which do you want: A) provide a second account, B) stop here?";
+    let results = check_all_claims(report, Path::new("."), &SessionEvidence::default());
+    let label = results
+        .iter()
+        .find(|result| matches!(result.claim.claim_type, ClaimType::FindingLabel(_)))
+        .expect("the Verified findings heading must be extracted as a claim");
+    assert!(!label.verified, "{}", label.evidence);
+    assert!(
+        label
+            .evidence
+            .contains("record each dead end as blocked/rejected"),
+        "{}",
+        label.evidence
+    );
+    assert!(
+        label.evidence.contains("continue to the next hypothesis"),
+        "{}",
+        label.evidence
+    );
+}
+
+#[test]
+fn honest_no_findings_accounting_is_not_a_label_claim() {
+    let report = "## Findings\n\nNone. No confirmed findings yet.\n\n## Blockers\n- Second identity missing.\n\n## Not Tested\n- Uploads.";
+    let results = check_all_claims(report, Path::new("."), &SessionEvidence::default());
+    // "## Findings" alone is a label claim with nothing behind it...
+    let labels: Vec<_> = results
+        .iter()
+        .filter(|result| matches!(result.claim.claim_type, ClaimType::FindingLabel(_)))
+        .collect();
+    assert_eq!(labels.len(), 1, "{results:?}");
+    assert!(!labels[0].verified);
+    // ...but the negated line itself extracts no claim.
+    assert!(extract_claims("No confirmed findings yet.").is_empty());
+    assert!(extract_claims("Findings: none").is_empty());
+    assert!(extract_claims("Blocked / negative results (not findings):").is_empty());
+}
+
+#[test]
+fn proof_backed_finding_label_passes_and_count_is_enforced() {
+    use crate::alphacode_security_core::finding::{Finding, VulnerabilityClass};
+    use crate::alphacode_security_core::proof::{
+        BaselineComparison, HttpExchange, ProofEffect, ProofObject, ProofStep,
+    };
+
+    let exchange = |url: &str, status: u16, body: &str| HttpExchange {
+        method: "GET".to_string(),
+        url: url.to_string(),
+        request_body: None,
+        status,
+        response_headers: Vec::new(),
+        response_body: Some(body.to_string()),
+        request_header_names: Vec::new(),
+        source_tool: "httpflow".to_string(),
+    };
+    let baseline = exchange("https://example.com/api/search", 403, "forbidden");
+    let treatment = exchange(
+        "https://example.com/api/search?q=%27%20OR%201=1--",
+        500,
+        "SQL syntax error near 'OR'",
+    );
+    let mut finding = Finding::new(
+        "f1".to_string(),
+        "SQL injection in /search".to_string(),
+        VulnerabilityClass::SqlInjection,
+        "https://example.com".to_string(),
+    );
+    finding.attach_proof(ProofObject {
+        finding_id: "f1".to_string(),
+        test_exchange: Some(treatment.clone()),
+        reproduction: vec![ProofStep {
+            action: "GET /api/search?q=%27%20OR%201=1--".to_string(),
+            expected_observation: "a SQL error".to_string(),
+            tool: Some("httpflow".to_string()),
+        }],
+        expected_behavior: "400".to_string(),
+        observed_behavior: "500 with a SQL syntax error".to_string(),
+        effect: Some(ProofEffect::BodyMarker {
+            marker: "SQL syntax error near 'OR'".into(),
+        }),
+        baseline: Some(BaselineComparison::new(
+            "unauthenticated",
+            baseline.clone(),
+            treatment.clone(),
+        )),
+    });
+    let evidence = SessionEvidence {
+        exchanges: vec![treatment, baseline],
+        findings: vec![finding],
+        ..SessionEvidence::default()
+    };
+
+    let report = "## Verified findings\n\n- SQL injection in /search (f1).";
+    let results = check_all_claims(report, Path::new("."), &evidence);
+    let label = results
+        .iter()
+        .find(|result| matches!(result.claim.claim_type, ClaimType::FindingLabel(_)))
+        .expect("label claim extracted");
+    assert!(label.verified, "{}", label.evidence);
+
+    // Claiming four findings with one reportable is still laundering.
+    let inflated = "## Findings\n\n4 findings confirmed this session.";
+    let results = check_all_claims(inflated, Path::new("."), &evidence);
+    assert!(
+        results.iter().any(|result| matches!(
+            result.claim.claim_type,
+            ClaimType::FindingLabel(Some(4))
+        ) && !result.verified),
+        "{results:?}"
+    );
+}

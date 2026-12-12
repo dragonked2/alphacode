@@ -3,6 +3,11 @@ use std::borrow::Cow;
 
 use super::proof::{ProofObject, ProofVerdict};
 
+/// Cap on a dead-end reason; rendered into ledgers and compaction pins.
+pub const MAX_TERMINAL_REASON_CHARS: usize = 512;
+/// Cap on retained notes per finding (most recent kept).
+pub const MAX_FINDING_NOTES: usize = 256;
+
 /// Finding lifecycle stages.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +22,17 @@ pub enum FindingStage {
     ProgramCheck,
     ConfirmedFinding,
     Report,
+    /// Terminal: the hypothesis could not be tested to a verdict because a
+    /// prerequisite is missing (second identity, fixture, operator grant).
+    /// A blocked finding is *not* a finding and never reportable; the
+    /// reason is carried on [`Finding::terminal_reason`] and in the stage
+    /// history. Serializes as `"blocked"` — a new unit variant, so every
+    /// previously persisted stage value still parses unchanged.
+    Blocked,
+    /// Terminal: the hypothesis was tested and refuted, or adjudicated a
+    /// false positive / duplicate / out of scope. Like `Blocked`, never
+    /// reportable; reason on [`Finding::terminal_reason`].
+    Rejected,
 }
 
 impl FindingStage {
@@ -32,10 +48,33 @@ impl FindingStage {
             Self::ProgramCheck => "program_check",
             Self::ConfirmedFinding => "confirmed_finding",
             Self::Report => "report",
+            Self::Blocked => "blocked",
+            Self::Rejected => "rejected",
         }
     }
 
+    /// Terminal stages admit no further transitions. `Report` is the
+    /// successful terminal; `Blocked`/`Rejected` are the honest dead-end
+    /// terminals that used to be unrepresentable — which is how dead ends
+    /// ended up relabelled as findings in final reports.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Report | Self::Blocked | Self::Rejected)
+    }
+
+    /// A dead-end terminal: recorded, reasoned, and never reportable.
+    pub fn is_dead_end(&self) -> bool {
+        matches!(self, Self::Blocked | Self::Rejected)
+    }
+
     pub fn can_advance_to(&self, next: &FindingStage) -> bool {
+        // Any non-terminal stage may be parked as Blocked/Rejected (with a
+        // reason, enforced by `Finding::mark_blocked`/`mark_rejected`);
+        // a terminal stage may not move at all, and a confirmed/reported
+        // finding may not be retroactively dead-ended through this path —
+        // that is an adjudication, recorded separately.
+        if next.is_dead_end() {
+            return !self.is_terminal() && !matches!(self, Self::ConfirmedFinding);
+        }
         matches!(
             (self, next),
             (Self::Observation, Self::Hypothesis)
@@ -390,6 +429,12 @@ pub struct Finding {
     /// reported as real, so it is the point where the evidence gate belongs.
     #[serde(default)]
     pub proof: Option<ProofObject>,
+    /// Why this finding reached a dead-end terminal stage (`Blocked` /
+    /// `Rejected`). `None` for every live or confirmed finding. Defaults
+    /// on deserialize so checkpoints written before these stages existed
+    /// load unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
 }
 
 impl Finding {
@@ -423,6 +468,7 @@ impl Finding {
             duplicate_status: None,
             scope_status: None,
             proof: None,
+            terminal_reason: None,
         }
     }
 
@@ -534,6 +580,11 @@ impl Finding {
     /// Fail-closed: unverified findings are never reportable, and a finding
     /// with no proof at all is not reportable.
     pub fn is_reportable(&self, observed: &[super::proof::HttpExchange]) -> bool {
+        // A blocked/rejected hypothesis is a recorded dead end, not a
+        // finding — no proof attached along the way changes that.
+        if self.stage.is_dead_end() {
+            return false;
+        }
         match self.proof.as_ref() {
             Some(proof) => proof.verify_report_evidence(Some(observed)).verified,
             None => false,
@@ -552,6 +603,17 @@ impl Finding {
             FindingStage::ProgramCheck => FindingStage::ConfirmedFinding,
             FindingStage::ConfirmedFinding => FindingStage::Report,
             FindingStage::Report => return Err("Already in final stage".to_string()),
+            FindingStage::Blocked | FindingStage::Rejected => {
+                return Err(format!(
+                    "Finding '{}' is in terminal stage '{}'{}; record a new hypothesis instead of advancing a dead end",
+                    self.id,
+                    self.stage.as_str(),
+                    self.terminal_reason
+                        .as_deref()
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default()
+                ));
+            }
         };
 
         if !self.stage.can_advance_to(&next_stage) {
@@ -598,8 +660,60 @@ impl Finding {
         Ok(())
     }
 
+    /// Park this finding as `Blocked`: untestable to a verdict until the
+    /// named prerequisite exists. The reason is mandatory — an unexplained
+    /// dead end is indistinguishable from an untested one, and resume
+    /// after compaction must not re-probe it or forget why it stopped.
+    pub fn mark_blocked(&mut self, reason: impl Into<String>) -> Result<(), String> {
+        self.mark_dead_end(FindingStage::Blocked, reason.into())
+    }
+
+    /// Close this finding as `Rejected`: tested and refuted (or
+    /// adjudicated false-positive/duplicate/out-of-scope), with reason.
+    pub fn mark_rejected(&mut self, reason: impl Into<String>) -> Result<(), String> {
+        self.mark_dead_end(FindingStage::Rejected, reason.into())
+    }
+
+    fn mark_dead_end(&mut self, stage: FindingStage, reason: String) -> Result<(), String> {
+        let reason = reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(format!(
+                "Refusing to mark finding '{}' {} without a reason",
+                self.id,
+                stage.as_str()
+            ));
+        }
+        if !self.stage.can_advance_to(&stage) {
+            return Err(format!(
+                "Cannot mark finding '{}' {} from stage '{}'",
+                self.id,
+                stage.as_str(),
+                self.stage.as_str()
+            ));
+        }
+        // Bound the stored reason: it is rendered into ledgers, compaction
+        // pins and reports, so one verbose dead end must not grow state
+        // without limit over a long hunt.
+        let reason: String = reason.chars().take(MAX_TERMINAL_REASON_CHARS).collect();
+        self.stage_history.push(StageTransition {
+            from: Some(self.stage.clone()),
+            to: stage.clone(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            reason: reason.clone(),
+        });
+        self.stage = stage;
+        self.terminal_reason = Some(reason);
+        Ok(())
+    }
+
     pub fn add_note(&mut self, note: String) {
         self.notes.push(note);
+        // Bounded growth for long hunts: keep the most recent notes.
+        // Stage history (the audit trail) is lifecycle-bounded already.
+        if self.notes.len() > MAX_FINDING_NOTES {
+            let excess = self.notes.len() - MAX_FINDING_NOTES;
+            self.notes.drain(..excess);
+        }
     }
 
     pub fn link_related(&mut self, finding_id: String) {
@@ -633,6 +747,9 @@ impl Finding {
             FindingStage::ProgramCheck => 0.9,
             FindingStage::ConfirmedFinding => 1.0,
             FindingStage::Report => 1.0,
+            // Dead ends sink below every live hypothesis in ranked queues.
+            FindingStage::Blocked => 0.05,
+            FindingStage::Rejected => 0.0,
         };
         let chain_weight = if self.related_findings.is_empty() {
             0.5
@@ -957,5 +1074,103 @@ mod tests {
             !finding.is_reportable(&[]),
             "an empty history means the request cannot be confirmed as sent"
         );
+    }
+    #[test]
+    fn blocked_and_rejected_are_terminal_dead_ends_with_reason() {
+        let mut blocked = Finding::new(
+            "f-blocked".to_string(),
+            "Cross-actor object access".to_string(),
+            VulnerabilityClass::IdorBola,
+            "https://example.com".to_string(),
+        );
+        // A reason is mandatory.
+        assert!(blocked.mark_blocked("  ").is_err());
+        blocked
+            .mark_blocked(
+                "needs a second controlled identity; ownership of probed ids unestablished",
+            )
+            .unwrap();
+        assert_eq!(blocked.stage, FindingStage::Blocked);
+        assert!(blocked.stage.is_terminal() && blocked.stage.is_dead_end());
+        assert!(
+            blocked
+                .terminal_reason
+                .as_deref()
+                .unwrap()
+                .contains("second controlled identity")
+        );
+        assert!(!blocked.is_reportable(&[]), "a dead end is never a finding");
+        assert!(blocked.advance("keep going".to_string()).is_err());
+        assert!(blocked.mark_rejected("changed my mind").is_err());
+        assert!(!FindingStage::Blocked.can_advance_to(&FindingStage::Hypothesis));
+
+        let mut rejected = Finding::new(
+            "f-rejected".to_string(),
+            "Reflected XSS".to_string(),
+            VulnerabilityClass::Xss,
+            "https://example.com".to_string(),
+        );
+        rejected.advance("hypothesis".to_string()).unwrap();
+        rejected
+            .mark_rejected("payload reflected only HTML-encoded; control and treatment identical")
+            .unwrap();
+        assert_eq!(rejected.stage, FindingStage::Rejected);
+        assert!(!rejected.is_reportable(&[]));
+
+        // A confirmed finding cannot be retroactively dead-ended here.
+        let mut confirmed = Finding::new(
+            "f-confirmed".to_string(),
+            "SQLi".to_string(),
+            VulnerabilityClass::SqlInjection,
+            "https://example.com".to_string(),
+        );
+        confirmed.stage = FindingStage::ConfirmedFinding;
+        assert!(confirmed.mark_blocked("too late").is_err());
+    }
+
+    #[test]
+    fn blocked_stage_round_trips_and_old_checkpoints_still_load() {
+        let mut finding = Finding::new(
+            "f1".to_string(),
+            "Share-link disclosure".to_string(),
+            VulnerabilityClass::SensitiveDataExposure,
+            "https://example.com".to_string(),
+        );
+        finding
+            .mark_blocked("no share link could be created with the single account")
+            .unwrap();
+        let json = serde_json::to_string(&finding).unwrap();
+        assert!(
+            json.contains("\"stage\":\"blocked\"") || json.contains("\"blocked\""),
+            "{json}"
+        );
+        let back: Finding = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.stage, FindingStage::Blocked);
+        assert_eq!(back.terminal_reason, finding.terminal_reason);
+
+        // A checkpoint written before Blocked/Rejected existed: no
+        // terminal_reason field, old stage spelling. Must load unchanged.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("terminal_reason");
+        obj.insert("stage".to_string(), serde_json::json!("candidate"));
+        let old: Finding = serde_json::from_value(value).unwrap();
+        assert_eq!(old.stage, FindingStage::Candidate);
+        assert_eq!(old.terminal_reason, None);
+    }
+
+    #[test]
+    fn finding_notes_are_bounded_for_long_hunts() {
+        let mut finding = Finding::new(
+            "f1".to_string(),
+            "t".to_string(),
+            VulnerabilityClass::Xss,
+            "target".to_string(),
+        );
+        for i in 0..(MAX_FINDING_NOTES + 10) {
+            finding.add_note(format!("note {i}"));
+        }
+        assert_eq!(finding.notes.len(), MAX_FINDING_NOTES);
+        assert_eq!(finding.notes[0], "note 10");
     }
 }

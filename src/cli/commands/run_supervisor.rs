@@ -239,12 +239,54 @@ impl std::fmt::Display for StallError {
 
 impl std::error::Error for StallError {}
 
+/// Stable opening of the auto-resume continuation. The continuation
+/// is a synthetic supervisor message, not a user task: task-text
+/// routing must classify it as such and keep reading the original
+/// brief, or security routing (skill body, ledger re-injection,
+/// gates) silently drops after the first stall+resume (audit
+/// P4/W2). `is_auto_poke_message` in `alphacode_base::todo` is the
+/// classifier that must recognize this prefix.
+pub const AUTO_RESUME_CONTINUATION_PREFIX: &str =
+    "The previous turn stalled at the transport layer";
+
 /// The continuation sent when a stalled run auto-resumes. The session
 /// (todos, findings ledger, coverage ledger, recorded evidence) is
 /// preserved across the resume; the message says so, because an agent
 /// that believes it is starting over will re-run settled probes and
 /// burn the budget the resume was meant to save.
 pub const AUTO_RESUME_CONTINUATION_MESSAGE: &str = "The previous turn stalled at the transport layer — no response arrived — and the run supervisor aborted it. Your session state is intact: todos, findings ledger, coverage ledger and all recorded evidence are preserved. Continue the task from where you left off. Do not restart from scratch, and do not repeat probes whose results are already recorded.";
+
+/// Whether a message is the supervisor's synthetic auto-resume
+/// continuation (as opposed to operator task text).
+pub fn is_auto_resume_continuation(message: &str) -> bool {
+    message
+        .trim_start()
+        .starts_with(AUTO_RESUME_CONTINUATION_PREFIX)
+}
+
+/// The continuation actually sent on auto-resume: the synthetic
+/// notice plus the original task, bounded. Embedding the brief is
+/// belt-and-braces for routing that keys on the latest task text —
+/// even where the synthetic classification has not landed, the
+/// original brief's terms are present, so hunt routing cannot
+/// silently switch off after a stall. The cap keeps a huge brief
+/// from being re-sent whole on every resume.
+pub fn auto_resume_continuation(original_task: &str) -> String {
+    const MAX_EMBEDDED_TASK_CHARS: usize = 8_000;
+    let task = original_task.trim();
+    if task.is_empty() || is_auto_resume_continuation(task) {
+        return AUTO_RESUME_CONTINUATION_MESSAGE.to_string();
+    }
+    let embedded: String = task.chars().take(MAX_EMBEDDED_TASK_CHARS).collect();
+    let truncated = if task.chars().count() > MAX_EMBEDDED_TASK_CHARS {
+        "\n[original task truncated in this continuation; the full brief is in the session history]"
+    } else {
+        ""
+    };
+    format!(
+        "{AUTO_RESUME_CONTINUATION_MESSAGE}\n\nOriginal task (unchanged; resume it, do not restart it):\n{embedded}{truncated}"
+    )
+}
 
 /// Default bound on *consecutive no-progress* stall auto-resumes per
 /// `alphacode run` invocation.
@@ -404,6 +446,12 @@ pub struct RunRecord {
     pub cumulative_output_tokens: u64,
     pub last_progress_age_secs: Option<u64>,
     pub detail: Option<String>,
+    /// Every stall verdict this session's record has carried, oldest
+    /// first. Attempts overwrite the record's status, so without
+    /// this the stall history post-mortems need was lost on the
+    /// first auto-resume (audit §5 supervisor details).
+    #[serde(default)]
+    pub stall_history: Vec<String>,
     #[serde(skip)]
     path: PathBuf,
     #[serde(skip)]
@@ -430,6 +478,14 @@ impl RunRecord {
             std::fs::create_dir_all(parent).ok()?;
         }
         let now = unix_now();
+        // Carry the previous record's stall history forward: a new
+        // attempt overwrites status, not history.
+        let stall_history = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<RunRecord>(&raw).ok())
+            .filter(|previous| previous.session_id == session_id)
+            .map(|previous| previous.stall_history)
+            .unwrap_or_default();
         let record = Self {
             session_id: session_id.to_string(),
             pid: std::process::id(),
@@ -442,6 +498,7 @@ impl RunRecord {
             cumulative_output_tokens: 0,
             last_progress_age_secs: None,
             detail: None,
+            stall_history,
             path,
             terminal: false,
         };
@@ -472,6 +529,20 @@ impl RunRecord {
             return;
         }
         self.status = status.to_string();
+        if status == "stalled" {
+            // Bounded history: a weeks-long hunt can stall often;
+            // keep the most recent verdicts rather than growing
+            // the record forever.
+            const MAX_STALL_HISTORY: usize = 50;
+            if self.stall_history.len() >= MAX_STALL_HISTORY {
+                self.stall_history.remove(0);
+            }
+            self.stall_history.push(format!(
+                "{}: {}",
+                unix_now(),
+                detail.as_deref().unwrap_or("stalled")
+            ));
+        }
         if detail.is_some() {
             self.detail = detail;
         }
@@ -524,6 +595,10 @@ impl RunSupervisor {
         &mut self,
         turn: impl Future<Output = anyhow::Result<T>>,
     ) -> anyhow::Result<T> {
+        // Progress is judged per turn: a productive earlier turn
+        // must not reclassify this turn's no-progress stall as
+        // "stalled after progress" forever (sticky-flag defect).
+        self.any_progress = false;
         if self.config.disabled() {
             let outcome = turn.await;
             if outcome.is_ok() {
@@ -565,6 +640,7 @@ impl RunSupervisor {
     /// on `Some(report)`, drop the turn future and surface
     /// `stall_error(report)`.
     pub fn begin_watch(&mut self) -> TurnWatch<'_> {
+        self.any_progress = false;
         crate::session_metrics::record_activity(&self.session_id);
         let started = Instant::now();
         let probe = ProgressProbe::new(&sample_session(&self.session_id), started);
@@ -888,5 +964,37 @@ mod tests {
         let disabled = AutoResumePolicy::from_values(Some("0"), Some("60"));
         let mut budget = ResumeBudget::new(disabled, &progress_sample(0, 0));
         assert!(!budget.record_stall(StallKind::NoProgress, &progress_sample(9, 9)));
+    }
+    #[test]
+    fn auto_resume_continuation_is_synthetic_and_keeps_the_brief() {
+        assert!(is_auto_resume_continuation(
+            AUTO_RESUME_CONTINUATION_MESSAGE
+        ));
+        assert!(!is_auto_resume_continuation("Hunt example.com for IDOR"));
+        let continuation = auto_resume_continuation("Hunt example.com for IDOR");
+        assert!(is_auto_resume_continuation(&continuation));
+        // The original brief rides along so latest-task routing
+        // cannot lose the hunt terms after a stall.
+        assert!(continuation.contains("Hunt example.com for IDOR"));
+        // Re-resuming does not nest continuations.
+        assert_eq!(
+            auto_resume_continuation(&continuation),
+            AUTO_RESUME_CONTINUATION_MESSAGE
+        );
+    }
+
+    #[test]
+    fn run_record_preserves_stall_history_across_attempts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.run.json");
+        let mut first = RunRecord::create_at(path.clone(), "session-1", "plain").expect("record");
+        first.finish("stalled", Some("no progress for 180s".to_string()));
+        // Next attempt overwrites status, not history.
+        let mut second = RunRecord::create_at(path.clone(), "session-1", "plain").expect("record");
+        assert_eq!(second.stall_history.len(), 1);
+        assert!(second.stall_history[0].contains("no progress"));
+        second.finish("stalled", Some("stalled again".to_string()));
+        let third = RunRecord::create_at(path, "session-1", "plain").expect("record");
+        assert_eq!(third.stall_history.len(), 2);
     }
 }

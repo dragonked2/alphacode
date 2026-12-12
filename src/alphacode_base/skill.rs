@@ -1545,13 +1545,24 @@ impl Skill {
             self.name, self.description, self.content
         );
 
-        // Append reference files if any exist
+        // Append reference files if any exist. Each entry carries its
+        // one-line description: a bare name list is undiscoverable in
+        // practice (the model cannot tell `hunt-idor` from `hunt-csrf`
+        // without loading both), which is how 86 bundled class playbooks
+        // went unused in measured hunts.
         if !self.reference_files.is_empty() {
             prompt.push_str("\n\n---\n\n## Reference Files\n\n");
             prompt.push_str("The following reference files are available for this skill. ");
-            prompt.push_str("Load them with `skill_manage` (action=read) when needed:\n\n");
-            for name in self.list_references() {
-                prompt.push_str(&format!("- `{}`\n", name));
+            prompt.push_str(
+                "Load one with `skill_manage` (action=read, name=\"<skill>\", \
+                 reference=\"<name>\") when its surface appears:\n\n",
+            );
+            for (name, description) in self.reference_index() {
+                if description.is_empty() {
+                    prompt.push_str(&format!("- `{name}`\n"));
+                } else {
+                    prompt.push_str(&format!("- `{name}` — {description}\n"));
+                }
             }
         }
 
@@ -1577,6 +1588,26 @@ impl Skill {
         let mut names: Vec<&str> = self.reference_files.keys().map(String::as_str).collect();
         names.sort_unstable();
         names
+    }
+
+    /// Reference index generated from the live reference set: every
+    /// reference name with a one-line description taken from its own
+    /// frontmatter (falling back to its first heading). Generated, never
+    /// hand-maintained, so a new bundled playbook appears in every
+    /// prompt, search result, and manifest that consumes this index
+    /// without a second edit anywhere.
+    pub fn reference_index(&self) -> Vec<(&str, String)> {
+        self.list_references()
+            .into_iter()
+            .map(|name| {
+                let description = self
+                    .reference_files
+                    .get(name)
+                    .map(|body| reference_description(body))
+                    .unwrap_or_default();
+                (name, description)
+            })
+            .collect()
     }
 
     /// Load additional files from the skill directory
@@ -1981,6 +2012,99 @@ fn normalize_skill_search_text(text: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// One-line description for a reference body: its frontmatter
+/// `description:` when present, else its first `# ` heading, else empty.
+/// Bounded so a full index of ~90 references stays prompt-affordable.
+fn reference_description(body: &str) -> String {
+    const MAX_DESCRIPTION_CHARS: usize = 100;
+    let mut description = String::new();
+    let mut lines = body.lines();
+    if lines.next().is_some_and(|line| line.trim() == "---") {
+        for line in lines.by_ref() {
+            let line = line.trim();
+            if line == "---" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("description:") {
+                description = value
+                    .trim()
+                    .trim_matches(|ch| ch == '"' || ch == '\'')
+                    .to_string();
+                break;
+            }
+        }
+    }
+    if description.is_empty() {
+        description = body
+            .lines()
+            .find_map(|line| line.strip_prefix("# ").map(str::trim))
+            .unwrap_or_default()
+            .to_string();
+    }
+    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if description.chars().count() <= MAX_DESCRIPTION_CHARS {
+        return description;
+    }
+    let mut truncated: String = description.chars().take(MAX_DESCRIPTION_CHARS).collect();
+    if let Some(cut) = truncated.rfind(' ') {
+        truncated.truncate(cut);
+    }
+    truncated.push('…');
+    truncated
+}
+
+#[cfg(test)]
+mod reference_index_tests {
+    use super::reference_description;
+
+    #[test]
+    fn description_comes_from_frontmatter_then_heading() {
+        let with_frontmatter = "---\nname: hunt-idor\ndescription: IDOR/BOLA testing with controlled identities.\n---\n\n# Investigate\n";
+        assert_eq!(
+            reference_description(with_frontmatter),
+            "IDOR/BOLA testing with controlled identities."
+        );
+        let quoted = "---\nname: x\ndescription: \"Quoted description.\"\n---\n# Heading\n";
+        assert_eq!(reference_description(quoted), "Quoted description.");
+        let heading_only = "# Upload testing\n\nBody.";
+        assert_eq!(reference_description(heading_only), "Upload testing");
+        assert_eq!(reference_description("plain body, no heading"), "");
+    }
+
+    #[test]
+    fn long_descriptions_are_bounded_on_a_word_boundary() {
+        let body = format!("---\ndescription: {}\n---\n", "word ".repeat(60));
+        let description = reference_description(&body);
+        assert!(description.chars().count() <= 101, "{description}");
+        assert!(description.ends_with('…'));
+    }
+
+    #[test]
+    fn bundled_bugbounty_index_covers_every_reference_with_descriptions() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = super::SkillRegistry::load_for_working_dir(Some(dir.path())).unwrap();
+        let bugbounty = registry.get("bugbounty").expect("bundled bugbounty");
+        let index = bugbounty.reference_index();
+        assert_eq!(index.len(), bugbounty.list_references().len());
+        assert!(
+            index.len() >= 80,
+            "expected the full hunt corpus, got {}",
+            index.len()
+        );
+        let idor = index
+            .iter()
+            .find(|(name, _)| *name == "hunt-idor")
+            .expect("hunt-idor in index");
+        assert!(idor.1.contains("IDOR"), "{}", idor.1);
+        assert!(
+            index.iter().all(|(_, description)| !description.is_empty()),
+            "every bundled reference must describe itself"
+        );
+        // The full-load prompt carries the described index too.
+        assert!(bugbounty.get_prompt().contains("`hunt-idor` — "));
+    }
 }
 
 #[cfg(test)]

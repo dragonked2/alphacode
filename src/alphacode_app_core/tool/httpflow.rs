@@ -139,6 +139,18 @@ struct HttpFlowInput {
     auth_scheme: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    /// Multipart form parts (fields + file parts). When present the
+    /// body is encoded as `multipart/form-data` with a generated
+    /// boundary; mutually exclusive with `body`.
+    #[serde(default)]
+    multipart: Option<Vec<MultipartPart>>,
+    /// `race`: how many identical concurrent requests to fire
+    /// (2..=32, default 10).
+    #[serde(
+        default,
+        deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
+    )]
+    race_count: Option<u64>,
     #[serde(
         default,
         deserialize_with = "super::serde_coerce::opt_bool_from_string_or_bool"
@@ -166,6 +178,144 @@ struct HttpFlowInput {
         deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
     )]
     max_body_chars: Option<u64>,
+}
+
+/// One `multipart/form-data` part: a plain field (`value`), or a
+/// file part (`filename` + `value` or `content_base64`, optional
+/// `content_type`).
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct MultipartPart {
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+}
+
+const MAX_MULTIPART_PARTS: usize = 64;
+const MAX_MULTIPART_BYTES: usize = 10 * 1024 * 1024;
+/// Race batch bounds: enough concurrency to win a double-spend
+/// window, small enough that one call cannot flood a target.
+pub(crate) const MIN_RACE_COUNT: u64 = 2;
+pub(crate) const MAX_RACE_COUNT: u64 = 32;
+
+fn validate_multipart_token(kind: &str, value: &str) -> Result<()> {
+    anyhow::ensure!(
+        !value.is_empty()
+            && !value
+                .chars()
+                .any(|c| matches!(c, '\r' | '\n' | '"') || c.is_control()),
+        "multipart {kind} {value:?} is not encodable (no quotes, CR/LF, or controls)"
+    );
+    Ok(())
+}
+
+/// Encode parts as a `multipart/form-data` body for `boundary`.
+/// Pure and byte-exact: the same parts and boundary always produce
+/// the same bytes, which is what makes race batches identical and
+/// upload probes reproducible. Shared with the raw `http` tool.
+pub(crate) fn encode_multipart(parts: &[MultipartPart], boundary: &str) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    anyhow::ensure!(
+        !parts.is_empty() && parts.len() <= MAX_MULTIPART_PARTS,
+        "multipart requires 1..={MAX_MULTIPART_PARTS} parts"
+    );
+    validate_multipart_token("boundary", boundary)?;
+    let mut body: Vec<u8> = Vec::new();
+    for part in parts {
+        validate_multipart_token("field name", &part.name)?;
+        let content: Vec<u8> = match (&part.content_base64, &part.value) {
+            (Some(encoded), _) => base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|err| {
+                    anyhow::anyhow!("multipart part {:?}: bad base64: {err}", part.name)
+                })?,
+            (None, Some(value)) => value.clone().into_bytes(),
+            (None, None) => Vec::new(),
+        };
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        match &part.filename {
+            Some(filename) => {
+                validate_multipart_token("filename", filename)?;
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+                        part.name, filename
+                    )
+                    .as_bytes(),
+                );
+                let content_type = part
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream");
+                anyhow::ensure!(
+                    !content_type.chars().any(|c| matches!(c, '\r' | '\n')),
+                    "multipart content_type is not encodable"
+                );
+                body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+            }
+            None => {
+                body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{}\"\r\n", part.name)
+                        .as_bytes(),
+                );
+                if let Some(content_type) = &part.content_type {
+                    anyhow::ensure!(
+                        !content_type.chars().any(|c| matches!(c, '\r' | '\n')),
+                        "multipart content_type is not encodable"
+                    );
+                    body.extend_from_slice(format!("Content-Type: {content_type}\r\n").as_bytes());
+                }
+            }
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(&content);
+        body.extend_from_slice(b"\r\n");
+        anyhow::ensure!(
+            body.len() <= MAX_MULTIPART_BYTES,
+            "multipart body exceeds {MAX_MULTIPART_BYTES} bytes"
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok(body)
+}
+
+/// A boundary that does not occur in the encoded content. Seeded
+/// from time+pid; extended until absent from the body bytes.
+pub(crate) fn multipart_boundary(parts: &[MultipartPart]) -> Result<(String, Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+    let seed = format!(
+        "{}:{}:{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        parts.iter().map(|part| &part.name).collect::<Vec<_>>()
+    );
+    let mut boundary = format!(
+        "----alphacode{}",
+        hex::encode(&Sha256::digest(seed.as_bytes())[..16])
+    );
+    loop {
+        let body = encode_multipart(parts, &boundary)?;
+        // The delimiters themselves contain the boundary; check the
+        // content cannot forge one by searching for a mid-body
+        // delimiter beyond the expected part count.
+        let delimiter = format!("--{boundary}");
+        let occurrences = body
+            .windows(delimiter.len())
+            .filter(|window| *window == delimiter.as_bytes())
+            .count();
+        if occurrences == parts.len() + 1 {
+            return Ok((boundary, body));
+        }
+        boundary.push('x');
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -258,8 +408,8 @@ impl Tool for HttpFlowTool {
                 "intent": super::intent_schema_property(),
                 "action": {
                     "type": "string",
-                    "enum": ["request", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
-                    "description": "request sends HTTP; compare_actors compares two cookie sessions with a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential for same-origin requests; import_cookies seeds a session from externally captured cookies."
+                    "enum": ["request", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
+                    "description": "request sends HTTP; race fires race_count identical concurrent requests (2..=32) for race-condition/double-spend probes, returning per-response status/body/timing; compare_actors compares two cookie sessions with a missing-object control; compare_preview compares captured content offline; get_csrf extracts a token; clear_session/show_cookies manage a session; set_auth stores a bearer credential for same-origin requests; import_cookies seeds a session from externally captured cookies."
                 },
                 "import_cookies": {
                     "type": "array",
@@ -305,7 +455,28 @@ impl Tool for HttpFlowTool {
                 },
                 "body": {
                     "type": "string",
-                    "description": "Request body (for POST/PUT/PATCH)."
+                    "description": "Request body (for POST/PUT/PATCH). Mutually exclusive with multipart."
+                },
+                "multipart": {
+                    "type": "array",
+                    "description": "Multipart form parts for uploads: fields {name, value} and file parts {name, filename, content_type, value|content_base64}. Encoded as multipart/form-data with a generated boundary. Works with request and race.",
+                    "items": {
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "value": {"type": "string", "description": "Field value, or file content as text."},
+                            "filename": {"type": "string", "description": "Present = file part with this filename."},
+                            "content_type": {"type": "string", "description": "File part content type (default application/octet-stream)."},
+                            "content_base64": {"type": "string", "description": "File content as base64; wins over value."}
+                        }
+                    }
+                },
+                "race_count": {
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": 32,
+                    "description": "race: identical concurrent requests to fire (default 10). The batch is scope-checked once and explicitly exempt from per-host pacing; redirects are not followed."
                 },
                 "follow_redirects": {
                     "type": "boolean",
@@ -346,7 +517,7 @@ impl Tool for HttpFlowTool {
                 "httpflow arguments not understood ({err}). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \
                  \"method\": \"GET\"}}. `action` is one of \
-                 request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies (defaults to \
+                 request, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies (defaults to \
                  `request` when `url` is given)."
             )
         })?;
@@ -367,13 +538,14 @@ impl Tool for HttpFlowTool {
             return Err(anyhow::anyhow!(
                 "httpflow needs `action` (or `url`). Send an object like \
                  {{\"action\": \"request\", \"url\": \"https://...\", \"method\": \"GET\"}}. \
-                 Valid actions: request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies."
+                 Valid actions: request, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, import_cookies."
             ));
         }
         let session_name = params.session.as_deref().unwrap_or("default");
 
         match action {
             "request" => self.send_request(&params, session_name, &ctx).await,
+            "race" => self.race(&params, session_name, &ctx).await,
             "compare_actors" => self.compare_actors(&params, &ctx).await,
             "compare_preview" => compare_preview(params.preview_comparison.as_ref().context(
                 "compare_preview requires preview_comparison with public and tested captures",
@@ -387,7 +559,7 @@ impl Tool for HttpFlowTool {
             "set_auth" => self.set_auth(&params, session_name, &ctx.session_id).await,
             "import_cookies" => self.import_cookies(&params, session_name, &ctx).await,
             _ => Err(anyhow::anyhow!(
-                "Unknown action: {}. Use request, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
+                "Unknown action: {}. Use request, race, compare_actors, compare_preview, get_csrf, clear_session, show_cookies, set_auth, or import_cookies.",
                 action
             )),
         }
@@ -592,6 +764,237 @@ impl HttpFlowTool {
         )?))
     }
 
+    /// Fire `race_count` identical requests concurrently — the race
+    /// primitive business-logic testing needs and serialized
+    /// mutating calls cannot express (audit P8). One scope check for
+    /// the batch, one session snapshot (cookies + stored auth +
+    /// headers + body bytes identical for every request), a barrier
+    /// release so the requests actually overlap, and per-response
+    /// status/body/timing so a double-spend is visible in the
+    /// result. The batch is explicitly exempt from per-host pacing
+    /// — pacing would serialize exactly what is being tested — and
+    /// the exemption is logged and named in the output. Redirects
+    /// are not followed: a 3xx is a response, not a hop.
+    async fn race(
+        &self,
+        params: &HttpFlowInput,
+        session_name: &str,
+        ctx: &ToolContext,
+    ) -> Result<ToolOutput> {
+        let url = params
+            .url
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("race requires `url`"))?;
+        let count = params.race_count.unwrap_or(10);
+        anyhow::ensure!(
+            (MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&count),
+            "race_count must be {MIN_RACE_COUNT}..={MAX_RACE_COUNT}, got {count}"
+        );
+        let count = count as usize;
+        let method = params.method.as_deref().unwrap_or("GET").to_uppercase();
+        anyhow::ensure!(
+            matches!(
+                method.as_str(),
+                "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+            ),
+            "race method must be a standard HTTP method, got {method:?}"
+        );
+        // Scope-checked once per target for the whole batch.
+        super::scope::enforce_call(ctx, self.name(), &json!({"url": url}))
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            params.body.is_none() || params.multipart.is_none(),
+            "send either `body` or `multipart`, not both"
+        );
+        let (body, content_type): (Option<Vec<u8>>, Option<String>) = match &params.multipart {
+            Some(parts) => {
+                let (boundary, encoded) = multipart_boundary(parts)?;
+                (
+                    Some(encoded),
+                    Some(format!("multipart/form-data; boundary={boundary}")),
+                )
+            }
+            None => (params.body.clone().map(String::into_bytes), None),
+        };
+
+        // One session snapshot for every request in the batch.
+        let parsed = Url::parse(url)?;
+        let origin = parsed.origin().ascii_serialization();
+        let jar = self
+            .get_session_cookies(&ctx.session_id, session_name, url)
+            .await?;
+        let cookies_snapshot = jar.read().await.clone();
+        let explicit_cookie = params.headers.as_ref().is_some_and(|headers| {
+            headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("cookie"))
+        });
+        anyhow::ensure!(
+            !explicit_cookie || cookies_snapshot.is_empty(),
+            "This session already has stored cookies for the URL. Remove the explicit Cookie header or use a new session."
+        );
+        let stored_auth = {
+            let auth = self.auth_headers.read().await;
+            auth.get(&(ctx.session_id.clone(), session_name.to_string(), origin))
+                .cloned()
+        };
+        let timeout_secs = match params.timeout {
+            Some(0) | None => 60,
+            Some(n) => n.min(120),
+        };
+
+        tracing::warn!(
+            session_id = %ctx.session_id,
+            url,
+            count,
+            "httpflow race: {count} concurrent identical requests, per-host pacing explicitly exempted for this batch"
+        );
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(count));
+        let mut handles = Vec::with_capacity(count);
+        for index in 0..count {
+            let client = self.client.clone();
+            let barrier = Arc::clone(&barrier);
+            let url = url.to_string();
+            let method = method.clone();
+            let headers = params.headers.clone();
+            let cookies = cookies_snapshot.clone();
+            let stored_auth = stored_auth.clone();
+            let body = body.clone();
+            let content_type = content_type.clone();
+            handles.push(tokio::spawn(async move {
+                let mut builder = match method.as_str() {
+                    "POST" => client.post(&url),
+                    "PUT" => client.put(&url),
+                    "DELETE" => client.delete(&url),
+                    "PATCH" => client.patch(&url),
+                    "HEAD" => client.head(&url),
+                    "OPTIONS" => client.request(reqwest::Method::OPTIONS, &url),
+                    _ => client.get(&url),
+                }
+                .timeout(std::time::Duration::from_secs(timeout_secs));
+                if !cookies.is_empty() && !explicit_cookie {
+                    let cookie_header: Vec<String> =
+                        cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    builder = builder.header("cookie", cookie_header.join("; "));
+                }
+                if let Some(headers) = &headers {
+                    for (key, value) in headers {
+                        builder = builder.header(key.as_str(), value.as_str());
+                    }
+                }
+                if let Some((name, value)) = &stored_auth {
+                    let overridden = headers.as_ref().is_some_and(|headers| {
+                        headers.keys().any(|key| key.eq_ignore_ascii_case(name))
+                    });
+                    if !overridden {
+                        builder = builder.header(name.as_str(), value.as_str());
+                    }
+                }
+                if let Some(body) = &body
+                    && !body.is_empty()
+                {
+                    if let Some(content_type) = &content_type {
+                        builder = builder.header("content-type", content_type.as_str());
+                    }
+                    builder = builder.body(body.clone());
+                }
+                // Barrier release: every request leaves together.
+                barrier.wait().await;
+                let started = std::time::Instant::now();
+                match builder.send().await {
+                    Ok(mut response) => {
+                        let status = response.status().as_u16();
+                        let set_cookies = Self::parse_cookies_from_headers(response.headers());
+                        // Bounded per-response capture: a race result
+                        // needs the discriminating bytes, not 32 full
+                        // bodies in memory and context.
+                        const MAX_RACE_BODY_BYTES: usize = 64 * 1024;
+                        let mut captured: Vec<u8> = Vec::new();
+                        let mut truncated = false;
+                        loop {
+                            match response.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    if captured.len() + chunk.len() > MAX_RACE_BODY_BYTES {
+                                        let keep = MAX_RACE_BODY_BYTES - captured.len();
+                                        captured.extend_from_slice(&chunk[..keep]);
+                                        truncated = true;
+                                        break;
+                                    }
+                                    captured.extend_from_slice(&chunk);
+                                }
+                                Ok(None) => break,
+                                Err(error) => {
+                                    return (
+                                        index,
+                                        json!({"index":index,"status":status,"elapsed_ms":started.elapsed().as_millis(),"error":format!("body read failed: {error}")}),
+                                        set_cookies,
+                                    );
+                                }
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&captured);
+                        let display: String = text.chars().take(2048).collect();
+                        (
+                            index,
+                            json!({
+                                "index": index,
+                                "status": status,
+                                "elapsed_ms": started.elapsed().as_millis(),
+                                "body": display,
+                                "body_truncated": truncated || text.chars().count() > 2048,
+                            }),
+                            set_cookies,
+                        )
+                    }
+                    Err(error) => (
+                        index,
+                        json!({"index":index,"status":null,"elapsed_ms":started.elapsed().as_millis(),"error":error.to_string()}),
+                        HashMap::new(),
+                    ),
+                }
+            }));
+        }
+        let mut responses: Vec<Value> = Vec::with_capacity(count);
+        let mut merged_cookies: HashMap<String, String> = HashMap::new();
+        for handle in handles {
+            match handle.await {
+                Ok((_, response, set_cookies)) => {
+                    merged_cookies.extend(set_cookies);
+                    responses.push(response);
+                }
+                Err(error) => responses
+                    .push(json!({"status":null,"error":format!("race task failed: {error}")})),
+            }
+        }
+        responses.sort_by_key(|response| response["index"].as_u64().unwrap_or(u64::MAX));
+        if !merged_cookies.is_empty() {
+            let mut jar = jar.write().await;
+            for (name, value) in merged_cookies {
+                jar.insert(name, value);
+            }
+        }
+        let mut status_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for response in &responses {
+            let key = response["status"]
+                .as_u64()
+                .map(|status| status.to_string())
+                .unwrap_or_else(|| "error".to_string());
+            *status_counts.entry(key).or_default() += 1;
+        }
+        Ok(ToolOutput::new(serde_json::to_string_pretty(&json!({
+            "action": "race",
+            "url": url,
+            "method": method,
+            "count": count,
+            "pacing_exemption": "per-host pacing explicitly exempted for this bounded, scope-checked batch; the exemption is logged",
+            "status_counts": status_counts,
+            "responses": responses,
+            "interpretation": "Per-response evidence only: a race finding needs the state change read back from the application (balance, redemption count, object state), not merely multiple 2xx responses.",
+        }))?))
+    }
+
     async fn get_session_cookies(
         &self,
         owner: &str,
@@ -657,7 +1060,28 @@ impl HttpFlowTool {
         let mut redirect_chain = Vec::new();
         let mut current_url = url.to_string();
         let mut current_method = method.clone();
-        let mut current_body = params.body.clone();
+        // Body as bytes with an explicit content type when the caller
+        // built one (multipart). `body` and `multipart` together are
+        // refused rather than silently preferring one.
+        anyhow::ensure!(
+            params.body.is_none() || params.multipart.is_none(),
+            "send either `body` or `multipart`, not both"
+        );
+        let (mut current_body, mut current_content_type): (Option<Vec<u8>>, Option<String>) =
+            match &params.multipart {
+                Some(parts) => {
+                    anyhow::ensure!(
+                        !matches!(current_method.as_str(), "GET" | "HEAD"),
+                        "multipart requires a body-carrying method (POST/PUT/PATCH)"
+                    );
+                    let (boundary, encoded) = multipart_boundary(parts)?;
+                    (
+                        Some(encoded),
+                        Some(format!("multipart/form-data; boundary={boundary}")),
+                    )
+                }
+                None => (params.body.clone().map(String::into_bytes), None),
+            };
         let mut all_cookies: Vec<String> = Vec::new();
 
         for hop in 0..MAX_REDIRECTS {
@@ -743,20 +1167,32 @@ impl HttpFlowTool {
                 }
             }
 
-            // Add body for POST/PUT/PATCH
+            // Add body for POST/PUT/PATCH. An explicit content type
+            // (multipart boundary, or a caller-supplied header) wins;
+            // sniffing only fills the gap, and never duplicates a
+            // caller Content-Type.
             if let Some(ref body) = current_body
                 && !body.is_empty()
             {
-                // Check if body looks like JSON
-                if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
-                    request_builder = request_builder
-                        .header("content-type", "application/json")
-                        .body(body.clone());
-                } else {
-                    request_builder = request_builder
-                        .header("content-type", "application/x-www-form-urlencoded")
-                        .body(body.clone());
+                let caller_content_type = params.headers.as_ref().is_some_and(|headers| {
+                    headers
+                        .keys()
+                        .any(|name| name.eq_ignore_ascii_case("content-type"))
+                });
+                if !caller_content_type {
+                    let sniffed = {
+                        let text = String::from_utf8_lossy(body);
+                        let trimmed = text.trim_start();
+                        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                            "application/json"
+                        } else {
+                            "application/x-www-form-urlencoded"
+                        }
+                    };
+                    let content_type = current_content_type.as_deref().unwrap_or(sniffed);
+                    request_builder = request_builder.header("content-type", content_type);
                 }
+                request_builder = request_builder.body(body.clone());
             }
 
             // Set referer
@@ -830,6 +1266,7 @@ impl HttpFlowTool {
                     // Other redirects preserve method
                     current_method = if matches!(status, 301..=303) && current_method == "POST" {
                         current_body = None; // GET has no body
+                        current_content_type = None;
                         "GET".to_string()
                     } else {
                         current_method
@@ -1444,3 +1881,79 @@ mod tests;
 #[cfg(test)]
 #[path = "httpflow/forwarded_header_lab_tests.rs"]
 mod forwarded_header_lab_tests;
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    fn part(value: Value) -> MultipartPart {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn multipart_encoding_is_byte_exact() {
+        let parts = vec![
+            part(json!({"name": "title", "value": "hello"})),
+            part(json!({
+                "name": "file",
+                "filename": "shell.php",
+                "content_type": "application/x-php",
+                "value": "<?php echo 1; ?>"
+            })),
+            part(json!({
+                "name": "blob",
+                "filename": "a.bin",
+                "content_base64": "AAEC"
+            })),
+        ];
+        let body = encode_multipart(&parts, "BOUNDARY").unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(
+            text,
+            "--BOUNDARY\r\n\
+             Content-Disposition: form-data; name=\"title\"\r\n\r\n\
+             hello\r\n\
+             --BOUNDARY\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"shell.php\"\r\n\
+             Content-Type: application/x-php\r\n\r\n\
+             <?php echo 1; ?>\r\n\
+             --BOUNDARY\r\n\
+             Content-Disposition: form-data; name=\"blob\"; filename=\"a.bin\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n\
+             \u{0}\u{1}\u{2}\r\n\
+             --BOUNDARY--\r\n"
+        );
+    }
+
+    #[test]
+    fn multipart_rejects_unencodable_parts() {
+        // Header injection through a field name or filename.
+        assert!(
+            encode_multipart(
+                &[part(json!({"name": "a\r\nInjected: 1", "value": "x"}))],
+                "B"
+            )
+            .is_err()
+        );
+        assert!(
+            encode_multipart(
+                &[part(json!({"name": "f", "filename": "a\"b", "value": "x"}))],
+                "B"
+            )
+            .is_err()
+        );
+        assert!(encode_multipart(&[], "B").is_err());
+        let (boundary, body) =
+            multipart_boundary(&[part(json!({"name": "f", "value": "x"}))]).unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(&boundary));
+    }
+
+    #[test]
+    fn race_bounds_are_bounded() {
+        assert_eq!(MIN_RACE_COUNT, 2);
+        assert_eq!(MAX_RACE_COUNT, 32);
+        assert!((MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&10));
+        assert!(!(MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&1));
+        assert!(!(MIN_RACE_COUNT..=MAX_RACE_COUNT).contains(&1000));
+    }
+}

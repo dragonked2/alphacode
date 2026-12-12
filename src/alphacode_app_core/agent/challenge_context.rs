@@ -49,6 +49,7 @@ pub(super) fn is_ctf_request(text: &str) -> bool {
 /// Used to avoid appending the standalone `bug-bounty-methodology` skill on top
 /// of a workflow that already contains it. Stacking both was ~14 KB of
 /// duplicated guidance on every security-routed turn.
+#[cfg(test)]
 pub(super) fn is_security_skill(skill: Option<&str>) -> bool {
     skill.is_some_and(|skill| {
         matches!(

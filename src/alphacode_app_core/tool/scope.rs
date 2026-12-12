@@ -44,6 +44,32 @@ use crate::alphacode_security_core::probe_runtime::HostRateLimiter;
 use crate::alphacode_security_core::scope_gate::{ScopeDecision, ScopePolicy};
 use crate::tool::ToolContext;
 
+/// Record of an operator scope grant: the channel that carried the
+/// operator's declaration and a summary of what was declared. Never
+/// constructed from model-supplied tool input — the only constructors
+/// are operator channels (CLI target, `ALPHACODE_RUN_SCOPE` env,
+/// restored saved engagement).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScopeGrant {
+    /// Granting channel, e.g. `operator_env:ALPHACODE_RUN_SCOPE`,
+    /// `operator_cli`, `restored_engagement`.
+    pub source: String,
+    /// One-line summary of the granted policy (`ScopePolicy::summary`).
+    pub summary: String,
+    /// RFC 3339 instant the grant was recorded.
+    pub granted_at: String,
+}
+
+impl ScopeGrant {
+    pub fn new(source: impl Into<String>, policy: &ScopePolicy) -> Self {
+        Self {
+            source: source.into(),
+            summary: policy.summary(),
+            granted_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+}
+
 /// Per-session scope policy plus the sticky decision cache.
 #[derive(Clone, Debug, Default)]
 struct SessionScopeState {
@@ -51,6 +77,13 @@ struct SessionScopeState {
     /// allowed through (subject to its own SSRF guard). Present means the
     /// centralized gate applies to every network tool call in this session.
     policy: Option<ScopePolicy>,
+    /// Who granted the installed policy, when the installing path
+    /// recorded it. Scope is operator-granted or it is nothing: this
+    /// record is what lets a finalized finding say "verified against
+    /// the operator's declared scope (source: …)" instead of merely
+    /// "a policy happened to be installed", and what distinguishes an
+    /// operator grant from a policy restored out of saved state.
+    grant: Option<ScopeGrant>,
     /// Cache of raw target -> decision so repeat probes of the same host do not
     /// re-parse rules. The cache is bounded to prevent unbounded growth on a
     /// long recon run.
@@ -123,6 +156,15 @@ pub(crate) fn is_network_tool(tool: &str) -> bool {
         "webfetch"
             | "ctf_web_recon"
             | "httpflow"
+            // The raw-wire tool was absent here, so in a fail-closed
+            // engagement it bypassed scope *and* pacing entirely while
+            // the managed client was gated — the gate taxed the honest
+            // path, not the bypass (audit P7). Its destinations are
+            // extracted specially in `all_targets_from_input`: the URL
+            // and the `connect_to` TCP target, never the `host` header
+            // override (vhost probing against an in-scope connection is
+            // legitimate technique, not egress).
+            | "http"
             | "scrapling"
             | "dalfox"
             | "sqlmap"
@@ -210,6 +252,55 @@ const SHELL_NETWORK_PROGRAMS: &[&str] = &[
     "gf",
 ];
 
+/// Interpreters whose inline code (`python3 -c '...'`, `node -e '...'`)
+/// is a network program in disguise. They are *not* in
+/// [`SHELL_NETWORK_PROGRAMS`]: their operands are code and script
+/// paths, not destinations, so the generic operand scan would treat
+/// `exploit.py` as a hostname. Inline code is scanned for literal
+/// URLs instead (see `collect_interpreter_targets`); a script *file*
+/// operand is not read, exactly like `sh script.sh`. Inline code that
+/// plainly does network I/O but names no literal destination is a
+/// dynamic target, refused on the same terms as `curl "$TARGET"`.
+const SHELL_INTERPRETER_PROGRAMS: &[&str] = &[
+    "python",
+    "python3",
+    "python.exe",
+    "python3.exe",
+    "node",
+    "nodejs",
+    "node.exe",
+    "perl",
+    "perl.exe",
+    "ruby",
+    "ruby.exe",
+];
+
+/// Substrings that mark inline interpreter code as doing network I/O.
+/// Deliberately broad: a false positive only matters when the code
+/// also names no literal URL, and then the refusal message tells the
+/// caller to write the target literally.
+const INTERPRETER_NETWORK_MARKERS: &[&str] = &[
+    "requests.",
+    "urllib",
+    "http.client",
+    "httplib",
+    "socket",
+    "fetch(",
+    "axios",
+    "http.get",
+    "https.get",
+    "http.request",
+    "https.request",
+    "net::http",
+    "open-uri",
+    "lwp::",
+    "io::socket",
+    "tcpclient",
+    "curl_",
+    "urlopen",
+    "websocket",
+];
+
 /// Flags whose following token is a value, not a destination.
 ///
 /// Without this table `curl -H 'Accept: */*' https://in-scope.test` would treat
@@ -294,6 +385,10 @@ pub fn set_session_scope(session_id: &str, policy: Option<ScopePolicy>) {
             .unwrap_or_default(),
     );
     entry.policy = policy;
+    // A bare install carries no grant record; `set_session_scope_with_grant`
+    // re-attaches one immediately after. Clearing here keeps a stale
+    // grant from describing a policy it did not grant.
+    entry.grant = None;
     // A policy change invalidates cached decisions so stale allow/deny results
     // cannot survive an updated config.
     entry.decisions.clear();
@@ -302,6 +397,27 @@ pub fn set_session_scope(session_id: &str, policy: Option<ScopePolicy>) {
     // one. Without this, switching from 1 req/s to a higher rate would keep
     // waiting on a reservation made under the previous policy.
     entry.permits.next_admission = None;
+}
+
+/// Install a policy together with its operator-grant record. This is
+/// the install path operator channels use; the grant is recorded so
+/// finalize/report surfaces can name who authorized the scope.
+pub fn set_session_scope_with_grant(session_id: &str, policy: ScopePolicy, grant: ScopeGrant) {
+    set_session_scope(session_id, Some(policy));
+    let mut scopes = SESSION_SCOPES.write().unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = scopes.get_mut(session_id) {
+        entry.grant = Some(grant);
+    }
+}
+
+/// The recorded operator grant for a session's installed policy, if
+/// the installing path recorded one.
+pub fn session_scope_grant(session_id: &str) -> Option<ScopeGrant> {
+    SESSION_SCOPES
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(session_id)
+        .and_then(|state| state.grant.clone())
 }
 
 /// Remove a session's scope state entirely.
@@ -448,10 +564,30 @@ fn looks_like_target(value: &str) -> bool {
 /// `{"targets": ["in-scope.test", "out-of-scope.test"]}` through, which is the
 /// ordinary shape of a recon call rather than an exotic one.
 pub(crate) fn all_targets_from_input(tool: &str, input: &Value) -> Vec<String> {
-    let _ = tool;
     let Some(obj) = input.as_object() else {
         return Vec::new();
     };
+    if tool == "http" {
+        // The raw-wire tool's real destinations are the URL authority
+        // and the `connect_to` TCP override. `host`/`server_name` are
+        // header/TLS-name overrides sent *to* that destination —
+        // gating them would refuse vhost and SNI probing against an
+        // in-scope connection, while missing `connect_to` would let
+        // an in-scope URL launder a connection anywhere.
+        let mut targets = Vec::new();
+        if let Some(url) = obj.get("url").and_then(Value::as_str) {
+            targets.push(url.trim().to_string());
+        }
+        if let Some(connect_to) = obj.get("connect_to").and_then(Value::as_str) {
+            let connect_to = connect_to.trim();
+            if !connect_to.is_empty() {
+                targets.push(connect_to.to_string());
+            }
+        }
+        targets.sort();
+        targets.dedup();
+        return targets;
+    }
     let mut targets: Vec<String> = Vec::new();
 
     for (key, value) in obj {
@@ -872,6 +1008,11 @@ fn collect_segment_targets(
         return;
     }
 
+    if SHELL_INTERPRETER_PROGRAMS.contains(&program.as_str()) {
+        collect_interpreter_targets(&program, &words[idx..], targets);
+        return;
+    }
+
     if !SHELL_NETWORK_PROGRAMS.contains(&program.as_str()) {
         return;
     }
@@ -908,6 +1049,429 @@ fn collect_segment_targets(
             }
         }
         push_shell_operand(word, working_dir, targets);
+    }
+}
+
+/// Literal URLs embedded in a blob of inline interpreter code.
+/// Trailing quote/bracket/comma punctuation from the surrounding code
+/// is trimmed; a URL built by concatenation yields its literal prefix,
+/// which still names the host the gate must decide on.
+fn literal_urls_in_code(code: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for scheme in ["https://", "http://", "wss://", "ws://"] {
+        let mut rest = code;
+        while let Some(start) = rest.find(scheme) {
+            let tail = &rest[start..];
+            let end = tail
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | '<' | '>')
+                })
+                .unwrap_or(tail.len());
+            let url = tail[..end].trim_end_matches([',', ';']);
+            if url.len() > scheme.len() {
+                urls.push(url.to_string());
+            }
+            rest = &tail[end.max(scheme.len())..];
+        }
+    }
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+/// Destinations of one interpreter segment. Only inline code is
+/// scanned (`-c`/`-e`/`--eval` and the joined remainder, which is how
+/// a heredoc body reaches the tokenizer); a script-file operand names
+/// no static destination and is not read — the same rule the gate
+/// already applies to `sh script.sh`, so `python3 exploit.py` in a
+/// scoped session behaves like any other local program launch, while
+/// `python3 -c 'requests.get("https://…")'` is gated on its literal
+/// target and network code with no literal target is refused as
+/// dynamic, consistent with `curl "$TARGET"`.
+fn collect_interpreter_targets(program: &str, args: &[&str], targets: &mut Vec<String>) {
+    let inline_flag = match program {
+        "node" | "nodejs" | "node.exe" | "perl" | "perl.exe" | "ruby" | "ruby.exe" => {
+            matches!(args.first(), Some(&"-e" | &"--eval" | &"-E"))
+        }
+        _ => matches!(args.first(), Some(&"-c")),
+    };
+    if !inline_flag {
+        return;
+    }
+    let code = args[1..].join(" ");
+    let urls = literal_urls_in_code(&code);
+    if !urls.is_empty() {
+        targets.extend(urls);
+        return;
+    }
+    let lower = code.to_ascii_lowercase();
+    if INTERPRETER_NETWORK_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        targets.push(SHELL_DYNAMIC_TARGET.to_string());
+    }
+}
+
+/// One HTTP request a shell command line would send, as far as static
+/// parsing can tell. This is the evidence-layer view of bash+curl
+/// (audit P4): exchanges recorded from it are lower-fidelity than
+/// httpflow's — the status is known only when the output carries one
+/// (`curl -i`/`-v`) — and are provenance-marked as such by the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShellHttpInvocation {
+    /// `curl` or `wget`.
+    pub program: String,
+    pub method: String,
+    pub url: String,
+    /// Request header *names* only (values are credentials and are
+    /// never retained), lowercased.
+    pub header_names: Vec<String>,
+    /// Whether a request body flag was present.
+    pub has_body: bool,
+}
+
+/// Every statically-known curl/wget request in a command line,
+/// unwrapping wrappers and shell `-c` scripts the same way the scope
+/// gate does. Dynamic destinations (`curl "$TARGET"`) yield no
+/// invocation — there is no honest exchange to record for a target
+/// the parser cannot name.
+pub(crate) fn shell_http_invocations(command: &str) -> Vec<ShellHttpInvocation> {
+    let mut out = Vec::new();
+    collect_invocations(command, &mut out, 0);
+    out
+}
+
+/// Whether a command line runs any network program at all (curl,
+/// wget, scanners, interpreter inline network code, …), including
+/// ones whose destination is dynamic. The evidence layer uses this
+/// to count network bash it could not record as an exchange, so the
+/// gap is visible instead of silent.
+pub(crate) fn shell_runs_network_program(command: &str) -> bool {
+    // A dynamic-target marker or any extracted target proves a
+    // network segment ran. Interpreter inline code with a literal
+    // URL is covered the same way; network code with no literal is
+    // the dynamic marker.
+    if !shell_network_targets(command, None).is_empty() {
+        return true;
+    }
+    // A network segment can also name no extractable target at all
+    // (`nmap -sn`, a scanner driven from a list file the gate could
+    // not read). Resolve each segment's program the cheap way —
+    // assignments and wrappers stripped — and match the lists.
+    crate::alphacode_command_risk::split_segments(command)
+        .iter()
+        .any(|segment| {
+            let words: Vec<&str> = segment
+                .iter()
+                .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+                .map(|token| token.text.as_str())
+                .collect();
+            let mut idx = 0;
+            while idx < words.len()
+                && (is_shell_assignment(words[idx])
+                    || WRAPPER_COMMANDS.contains(&shell_program_name(words[idx]).as_str()))
+            {
+                idx += 1;
+            }
+            words.get(idx).is_some_and(|word| {
+                let program = shell_program_name(word);
+                SHELL_NETWORK_PROGRAMS.contains(&program.as_str())
+                    || (SHELL_INTERPRETER_PROGRAMS.contains(&program.as_str())
+                        && matches!(words.get(idx + 1), Some(&"-c" | &"-e" | &"--eval" | &"-E")))
+            })
+        })
+}
+
+fn collect_invocations(command: &str, out: &mut Vec<ShellHttpInvocation>, depth: usize) {
+    if depth > MAX_SHELL_NESTING_DEPTH {
+        return;
+    }
+    for segment in crate::alphacode_command_risk::split_segments(command) {
+        let words: Vec<&str> = segment
+            .iter()
+            .filter(|token| !token.is_operator && !token.is_truncating_redirect_target)
+            .map(|token| token.text.as_str())
+            .collect();
+        collect_segment_invocations(&words, out, depth);
+    }
+}
+
+fn collect_segment_invocations(words: &[&str], out: &mut Vec<ShellHttpInvocation>, depth: usize) {
+    // Mirror the gate's program resolution: strip assignments, unwrap
+    // wrappers, re-parse shell `-c` scripts. Duplicated in miniature
+    // rather than shared, because the gate collects *targets* from
+    // every network program while this collects *requests* from two.
+    let mut idx = 0;
+    while idx < words.len() && is_shell_assignment(words[idx]) {
+        idx += 1;
+    }
+    loop {
+        let Some(&word) = words.get(idx) else {
+            return;
+        };
+        let wrapper = shell_program_name(word);
+        if !WRAPPER_COMMANDS.contains(&wrapper.as_str()) {
+            break;
+        }
+        idx += 1;
+        while idx < words.len() {
+            let word = words[idx];
+            if is_shell_assignment(word) {
+                idx += 1;
+                continue;
+            }
+            if word == "--" {
+                idx += 1;
+                break;
+            }
+            if word.starts_with('-') && word.len() > 1 {
+                if wrapper == "su" && word == "-c" {
+                    if let Some(script) = words.get(idx + 1) {
+                        collect_invocations(script, out, depth + 1);
+                    }
+                    return;
+                }
+                idx += 1;
+                if WRAPPER_FLAGS_WITH_VALUES.contains(&word)
+                    || (wrapper == "xargs" && XARGS_FLAGS_WITH_VALUES.contains(&word))
+                {
+                    idx += 1;
+                }
+                continue;
+            }
+            if word.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    let Some(&word) = words.get(idx) else {
+        return;
+    };
+    let program = shell_program_name(word);
+    idx += 1;
+    if is_shell_script_program(&program) {
+        if program == "eval" {
+            let script = words[idx..].join(" ");
+            if !script.is_empty() {
+                collect_invocations(&script, out, depth + 1);
+            }
+            return;
+        }
+        for (offset, flag) in words[idx..].iter().enumerate() {
+            if *flag == "-c" || *flag == "-Command" || flag.eq_ignore_ascii_case("/c") {
+                if let Some(script) = words[idx..].get(offset + 1) {
+                    collect_invocations(script, out, depth + 1);
+                }
+                return;
+            }
+            if !flag.starts_with('-') {
+                return;
+            }
+        }
+        return;
+    }
+    match program.as_str() {
+        "curl" | "curl.exe" => parse_curl_invocations(&words[idx..], out),
+        "wget" | "wget.exe" => parse_wget_invocations(&words[idx..], out),
+        _ => {}
+    }
+}
+
+/// Normalize a curl/wget operand into a URL, or `None` when it is not
+/// a statically-known HTTP destination (dynamic expansion, local
+/// file, bare word with no host shape).
+fn invocation_url(operand: &str) -> Option<String> {
+    let trimmed = operand.trim();
+    if trimmed.is_empty() || is_dynamic_word(trimmed) {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let scheme = trimmed.split("://").next().unwrap_or_default();
+        return matches!(scheme, "http" | "https").then(|| trimmed.to_string());
+    }
+    // curl/wget default a bare host to http://.
+    looks_like_target(trimmed).then(|| format!("http://{trimmed}"))
+}
+
+fn parse_curl_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
+    let mut method: Option<String> = None;
+    let mut header_names: Vec<String> = Vec::new();
+    let mut has_body = false;
+    let mut urls: Vec<String> = Vec::new();
+    let mut idx = 0;
+    let mut after_separator = false;
+    while idx < args.len() {
+        let word = args[idx];
+        idx += 1;
+        if after_separator {
+            if let Some(url) = invocation_url(word) {
+                urls.push(url);
+            }
+            continue;
+        }
+        // `--flag=value` spellings of the flags that matter here.
+        if let Some((flag, value)) = word.split_once('=') {
+            match flag {
+                "--request" => method = Some(value.to_ascii_uppercase()),
+                "--header" => push_header_name(&mut header_names, value),
+                "--url" => {
+                    if let Some(url) = invocation_url(value) {
+                        urls.push(url);
+                    }
+                }
+                "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "--form"
+                | "--upload-file" | "--json" => has_body = true,
+                _ => {}
+            }
+            continue;
+        }
+        match word {
+            "--" => after_separator = true,
+            "-X" | "--request" => {
+                if let Some(value) = args.get(idx) {
+                    method = Some(value.to_ascii_uppercase());
+                    idx += 1;
+                }
+            }
+            "-H" | "--header" => {
+                if let Some(value) = args.get(idx) {
+                    push_header_name(&mut header_names, value);
+                    idx += 1;
+                }
+            }
+            "-b" | "--cookie" => {
+                header_names.push("cookie".to_string());
+                idx += 1;
+            }
+            "-u" | "--user" => {
+                header_names.push("authorization".to_string());
+                idx += 1;
+            }
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-urlencode" | "-F"
+            | "--form" | "-T" | "--upload-file" | "--json" => {
+                has_body = true;
+                idx += 1;
+            }
+            "-I" | "--head" => method = Some("HEAD".to_string()),
+            "--url" => {
+                if let Some(value) = args.get(idx) {
+                    if let Some(url) = invocation_url(value) {
+                        urls.push(url);
+                    }
+                    idx += 1;
+                }
+            }
+            _ if word.starts_with('-') && word.len() > 1 => {
+                // Combined short flags (`-sS`, `-sk`): only `-I`
+                // changes the request shape we record. Value flags in
+                // combined form (`-H...`) are rare enough to skip.
+                if !word.starts_with("--") && word[1..].contains('I') {
+                    method = Some("HEAD".to_string());
+                }
+                if SHELL_VALUE_FLAGS.contains(&word) {
+                    idx += 1;
+                }
+            }
+            _ => {
+                if let Some(url) = invocation_url(word) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    header_names.sort();
+    header_names.dedup();
+    let method = method.unwrap_or_else(|| {
+        if has_body {
+            "POST".to_string()
+        } else {
+            "GET".to_string()
+        }
+    });
+    for url in urls {
+        out.push(ShellHttpInvocation {
+            program: "curl".to_string(),
+            method: method.clone(),
+            url,
+            header_names: header_names.clone(),
+            has_body,
+        });
+    }
+}
+
+fn parse_wget_invocations(args: &[&str], out: &mut Vec<ShellHttpInvocation>) {
+    let mut method: Option<String> = None;
+    let mut header_names: Vec<String> = Vec::new();
+    let mut has_body = false;
+    let mut urls: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let word = args[idx];
+        idx += 1;
+        if let Some((flag, value)) = word.split_once('=') {
+            match flag {
+                "--method" => method = Some(value.to_ascii_uppercase()),
+                "--header" => push_header_name(&mut header_names, value),
+                "--post-data" | "--post-file" | "--body-data" | "--body-file" => has_body = true,
+                _ => {}
+            }
+            continue;
+        }
+        match word {
+            "--header" => {
+                if let Some(value) = args.get(idx) {
+                    push_header_name(&mut header_names, value);
+                    idx += 1;
+                }
+            }
+            "--post-data" | "--post-file" | "--body-data" | "--body-file" => {
+                has_body = true;
+                idx += 1;
+            }
+            "--spider" => method = Some("HEAD".to_string()),
+            _ if word.starts_with('-') && word.len() > 1 => {
+                if SHELL_VALUE_FLAGS.contains(&word) {
+                    idx += 1;
+                }
+            }
+            _ => {
+                if let Some(url) = invocation_url(word) {
+                    urls.push(url);
+                }
+            }
+        }
+    }
+    header_names.sort();
+    header_names.dedup();
+    let method = method.unwrap_or_else(|| {
+        if has_body {
+            "POST".to_string()
+        } else {
+            "GET".to_string()
+        }
+    });
+    for url in urls {
+        out.push(ShellHttpInvocation {
+            program: "wget".to_string(),
+            method: method.clone(),
+            url,
+            header_names: header_names.clone(),
+            has_body,
+        });
+    }
+}
+
+/// Record a header's name from a `Name: value` flag argument. The
+/// value is a credential channel and is dropped here, at parse time.
+fn push_header_name(names: &mut Vec<String>, header: &str) {
+    if let Some((name, _)) = header.split_once(':') {
+        let name = name.trim().to_ascii_lowercase();
+        if !name.is_empty() && !name.contains(char::is_whitespace) {
+            names.push(name);
+        }
     }
 }
 
@@ -1315,3 +1879,81 @@ async fn acquire_global_slot(
 #[cfg(test)]
 #[path = "scope/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    #[test]
+    fn http_tool_is_a_network_tool_with_connect_to_extraction() {
+        assert!(is_network_tool("http"));
+        // URL + connect_to are destinations; the Host override is not.
+        let targets = all_targets_from_input(
+            "http",
+            &serde_json::json!({
+                "url": "https://in-scope.test/admin",
+                "host": "vhost.other.test",
+                "server_name": "sni.other.test",
+                "connect_to": "10.0.0.5:8443"
+            }),
+        );
+        assert_eq!(
+            targets,
+            vec![
+                "10.0.0.5:8443".to_string(),
+                "https://in-scope.test/admin".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn interpreter_inline_network_code_is_gated_on_literal_urls() {
+        let targets = shell_network_targets(
+            "python3 -c 'import requests; requests.get(\"https://evil.test/x\")'",
+            None,
+        );
+        assert_eq!(targets, vec!["https://evil.test/x".to_string()]);
+
+        let targets = shell_network_targets("node -e 'fetch(process.env.TARGET)'", None);
+        assert_eq!(targets, vec![SHELL_DYNAMIC_TARGET.to_string()]);
+
+        // A script file is not read, like `sh script.sh`: no target,
+        // and the script name is not mistaken for a hostname.
+        assert!(shell_network_targets("python3 exploit.py https://evil.test", None).is_empty());
+        // Local inline code with no network markers is untouched.
+        assert!(shell_network_targets("python3 -c 'print(1 + 1)'", None).is_empty());
+    }
+
+    #[test]
+    fn curl_invocations_carry_method_url_and_header_names_only() {
+        let invocations = shell_http_invocations(
+            "curl -s -X POST -H 'Authorization: Bearer secret' -H 'Content-Type: application/json' \
+             -d '{\"a\":1}' https://in-scope.test/api && wget -q https://in-scope.test/next",
+        );
+        assert_eq!(invocations.len(), 2);
+        assert_eq!(invocations[0].program, "curl");
+        assert_eq!(invocations[0].method, "POST");
+        assert_eq!(invocations[0].url, "https://in-scope.test/api");
+        assert_eq!(
+            invocations[0].header_names,
+            vec!["authorization".to_string(), "content-type".to_string()]
+        );
+        assert!(invocations[0].has_body);
+        assert_eq!(invocations[1].program, "wget");
+        assert_eq!(invocations[1].method, "GET");
+
+        // Dynamic destinations record nothing; wrappers still unwrap.
+        assert!(shell_http_invocations("curl \"$TARGET\"").is_empty());
+        let wrapped = shell_http_invocations("timeout 5 curl -I https://in-scope.test/");
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].method, "HEAD");
+    }
+
+    #[test]
+    fn network_program_probe_counts_unrecordable_network_bash() {
+        assert!(shell_runs_network_program("curl \"$TARGET\""));
+        assert!(shell_runs_network_program("nmap -sn 10.0.0.0/24"));
+        assert!(!shell_runs_network_program("cargo test"));
+        assert!(!shell_runs_network_program("python3 local_script.py"));
+    }
+}
