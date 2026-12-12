@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Re-arm run-mode stall recovery when session progress advances, with consecutive
+  no-progress and hard total resume limits.
+- Carry operator-declared run scope and incrementally export the findings ledger.
+- Deliver bounded security hunt briefs with capability/reference discovery,
+  durable goal and coverage state, blocked/rejected findings, and proof-aware
+  reporting and completion gates.
+- Add bounded HTTP race requests and multipart request building, and preserve
+  hunt evidence through compaction and archival retention.
 - Reuse unchanged desktop tool snapshots and completed tool cards while responses
   stream, avoiding repeated serialization of full tool output.
 - Borrow session-preview history on TUI redraws instead of cloning the transcript
@@ -18,6 +26,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Preserve shell command substitutions in risk-gate tokenization and evaluate
+  literal-directory targets without losing unresolved-path safeguards.
+- Apply installed engagement scope policies to raw HTTP and shell-interpreter
+  network tools, and retain evidence from supported shell HTTP invocations.
 - Accept browser `navigate_to_url` and `markdown`/`md` compatibility inputs;
   Markdown requests use readable annotated content rather than a conversion.
 - Preserve bounded input-shell output while draining stdout and stderr
@@ -29,11 +41,10 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Install Linux CI and release dependencies from signed Ubuntu sources so an
   unrelated vendor feed's expired signing key cannot block verification.
 
-### Release preparation
+### Release validation
 
-- Version and notes are prepared; no 1.1.42 tag or release has been published.
-- The current run-mode fixes in PR #180 and the user's two upcoming agent PRs
-  must be included before the final release revision is selected.
+- Integrates the original run-mode and security-audit work from PRs #180 and #182
+  with the UI, browser, streaming, and release preparation in PR #181.
 - Publication remains gated on CI for the exact tagged revision, signed Windows
   artifacts, archive/checksum verification, and clean-install checks.
 

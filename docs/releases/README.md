@@ -16,7 +16,8 @@ source tag was replaced at the user's explicit request. No checks, compilation,
 tests, benchmarks or binary packaging were run. The 1.1.40 binaries remain the
 installer default.
 
-Version **1.1.42** is being prepared for the browser, streaming, GUI, TUI preview,
-and bounded shell-output fixes. The run-mode changes in PR #180 and two additional
-agent PRs are required before selecting the final release commit. No 1.1.42 tag
-or release has been published; see the changelog's release-preparation section.
+Version **1.1.42** combines PRs #180, #181, and #182: run-mode recovery and scope,
+security hunt activation and evidence, browser and streaming stability, GUI/TUI
+improvements, and bounded shell-output capture. See the root changelog for notes.
+Publication requires green CI on the exact tagged revision, verified signed
+Windows artifacts, archive checksums, and clean-install checks.
