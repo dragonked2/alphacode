@@ -104,6 +104,10 @@ impl Tool for McpManagementTool {
 
     fn description(&self) -> &str {
         "Manage MCP (Model Context Protocol) servers. \
+         This tool only manages servers (list, connect, disconnect, reload); it does not \
+         call a server's tools. Once a server is connected, its tools are invoked \
+         directly as their own mcp__<server>__<tool> tools — there is no \"call\" action \
+         here. \
          Trust rule: servers from ~/.alphacode/mcp.json are user-installed and may be \
          connected. Servers defined inside a repository (.alphacode/mcp.json, .mcp.json, \
          .claude/mcp.json) are listed but blocked from execution. Do not pass an inline \

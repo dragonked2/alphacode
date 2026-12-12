@@ -60,6 +60,32 @@ pub async fn run_single_message_command(
     let mut agent = crate::agent::Agent::new(provider.clone(), registry);
     restore_agent_session_if_requested(&mut agent, resume_session)?;
 
+    // Operator-declared engagement scope for headless runs. Interactive
+    // sessions install a scope when the operator starts an engagement,
+    // but `alphacode run` had no channel to declare one, so the
+    // scope-gated loopback allowance in the fetch guard could never
+    // engage headlessly: an authorised localhost target was refused as
+    // SSRF even though the operator had directed the run at it. The
+    // variable is read from this process's own environment — set by
+    // the operator's shell before launch, never by the agent — so
+    // installing it cannot widen scope mid-run; a declaration with no
+    // parseable pattern installs nothing (fail closed, as before).
+    if let Some(policy) = run_scope_policy_from_env() {
+        crate::tool::scope::set_session_scope(agent.session_id(), Some(policy.clone()));
+        // stderr, never stdout: capture mode parses stdout.
+        eprintln!(
+            "alphacode run: engagement scope installed from {}: {}",
+            RUN_SCOPE_ENV,
+            policy.summary()
+        );
+    } else if std::env::var_os(RUN_SCOPE_ENV).is_some() {
+        eprintln!(
+            "alphacode run: {} is set but no scope pattern parsed; \
+             running without an engagement scope.",
+            RUN_SCOPE_ENV
+        );
+    }
+
     // Progress-based stall supervision + the durable run record: a run
     // whose transport hangs silently is aborted with a diagnosis and a
     // non-zero exit instead of hanging forever (see run_supervisor).
@@ -77,10 +103,17 @@ pub async fn run_single_message_command(
     // AlphaBench v1.1.38 run needed two manual resumes to finish; the
     // session state (todos, findings ledger, coverage ledger, recorded
     // evidence) persists across resumes, so a resumed attempt picks up
-    // where the stalled one stopped. Bounded by AutoResumePolicy; a
-    // stall past the bound is reported exactly as before.
-    let resume_policy = super::run_supervisor::AutoResumePolicy::from_env();
-    let mut resumes_used: u32 = 0;
+    // where the stalled one stopped. Bounded by the progress-keyed
+    // ResumeBudget (see run_supervisor): progress between stalls
+    // re-arms the budget, only consecutive no-progress stalls count
+    // toward exhaustion, and a total cap bounds the invocation; a
+    // stall past the bound is reported exactly as before. The budget's
+    // baseline is the session's progress at invocation start, so a
+    // resumed session's earlier work is not mistaken for new progress.
+    let mut resume_budget = super::run_supervisor::ResumeBudget::new(
+        super::run_supervisor::AutoResumePolicy::from_env(),
+        &super::run_supervisor::sample_session(agent.session_id()),
+    );
     let mut attempt_message = message.to_string();
     loop {
         let mut supervisor = super::run_supervisor::RunSupervisor::new(agent.session_id(), mode);
@@ -128,44 +161,49 @@ pub async fn run_single_message_command(
                 return Ok(());
             }
             Err(err) => {
-                let stall_kind = err
+                let may_resume = err
                     .downcast_ref::<super::run_supervisor::StallError>()
-                    .map(|stall| stall.kind());
-                match stall_kind {
-                    Some(kind) if resume_policy.allows(kind, resumes_used) => {
-                        resumes_used += 1;
-                        // stderr, never stdout: capture mode parses
-                        // stdout as the JSON report.
-                        //
-                        // The session id is deliberately not printed here:
-                        // logging a session identifier in cleartext is a
-                        // CodeQL "cleartext logging of sensitive information"
-                        // finding, and the run is already identified by the
-                        // supervisor record on disk. "the same session" is
-                        // enough for an operator reading the retry notice.
-                        eprintln!(
-                            "alphacode run: the turn stalled ({}) — auto-resuming the same \
-                             session (resume {} of {}). Set {}=0 to disable.",
-                            err,
-                            resumes_used,
-                            resume_policy.max_resumes,
-                            super::run_supervisor::AUTO_RESUME_ENV,
-                        );
-                        attempt_message =
-                            super::run_supervisor::AUTO_RESUME_CONTINUATION_MESSAGE.to_string();
-                        // The stalled attempt's record already carries
-                        // its "stalled" verdict; the next attempt's
-                        // supervisor overwrites the record as running,
-                        // and the final attempt's outcome is what the
-                        // record ends with.
-                        continue;
-                    }
-                    _ => {
-                        supervisor.finish("failed", Some(err.to_string()));
-                        work_time.set_outcome("failed");
-                        return Err(err);
-                    }
+                    .is_some_and(|stall| {
+                        resume_budget.record_stall(
+                            stall.kind(),
+                            &super::run_supervisor::ProgressSample {
+                                cumulative_tokens: stall.report.cumulative_tokens,
+                                turns: stall.report.turns,
+                                last_activity_age_secs: Some(stall.report.idle_for.as_secs()),
+                            },
+                        )
+                    });
+                if may_resume {
+                    // stderr, never stdout: capture mode parses
+                    // stdout as the JSON report.
+                    //
+                    // The session id is deliberately not printed here:
+                    // logging a session identifier in cleartext is a
+                    // CodeQL "cleartext logging of sensitive information"
+                    // finding, and the run is already identified by the
+                    // supervisor record on disk. "the same session" is
+                    // enough for an operator reading the retry notice.
+                    eprintln!(
+                        "alphacode run: the turn stalled ({}) — auto-resuming the same \
+                         session (resume {} total, {} consecutive without progress). \
+                         Set {}=0 to disable.",
+                        err,
+                        resume_budget.total_resumes(),
+                        resume_budget.consecutive_no_progress(),
+                        super::run_supervisor::AUTO_RESUME_ENV,
+                    );
+                    attempt_message =
+                        super::run_supervisor::AUTO_RESUME_CONTINUATION_MESSAGE.to_string();
+                    // The stalled attempt's record already carries
+                    // its "stalled" verdict; the next attempt's
+                    // supervisor overwrites the record as running,
+                    // and the final attempt's outcome is what the
+                    // record ends with.
+                    continue;
                 }
+                supervisor.finish("failed", Some(err.to_string()));
+                work_time.set_outcome("failed");
+                return Err(err);
             }
         }
     }
@@ -192,6 +230,46 @@ pub(super) fn run_command_mcp_enabled() -> bool {
             !matches!(value.as_str(), "0" | "false" | "off" | "no")
         })
         .unwrap_or(true)
+}
+
+/// Env var carrying the operator's engagement scope for `alphacode run`:
+/// a comma-separated list of scope patterns in the scope gate's syntax
+/// (hosts, `*.domain`, CIDRs, IP literals, URL prefixes). Declaring a
+/// scope is what makes a target "user-directed" for a headless run —
+/// most visibly, it is what lets the fetch guard's scope-gated loopback
+/// allowance engage for an authorised localhost target instead of
+/// refusing it as SSRF.
+pub(super) const RUN_SCOPE_ENV: &str = "ALPHACODE_RUN_SCOPE";
+
+pub(super) fn run_scope_policy_from_env() -> Option<crate::alphacode_security_core::ScopePolicy> {
+    run_scope_policy_from_value(std::env::var(RUN_SCOPE_ENV).ok().as_deref())
+}
+
+/// Parse the operator's run-scope declaration. Returns `None` when the
+/// variable is unset, blank, or carries no parseable pattern, so a
+/// malformed declaration installs nothing and every guard keeps its
+/// previous fail-closed behaviour.
+pub(super) fn run_scope_policy_from_value(
+    raw: Option<&str>,
+) -> Option<crate::alphacode_security_core::ScopePolicy> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let patterns: Vec<String> = raw
+        .split(',')
+        .map(|pattern| pattern.trim().to_string())
+        .filter(|pattern| !pattern.is_empty())
+        .collect();
+    if patterns.is_empty() {
+        return None;
+    }
+    let policy =
+        crate::alphacode_security_core::ScopePolicy::from_lists(&patterns, &[], true, &[], 0, 0);
+    if policy.in_scope.is_empty() {
+        return None;
+    }
+    Some(policy)
 }
 
 /// Max time `alphacode run` waits for cold-cache MCP servers to register their
@@ -1208,4 +1286,51 @@ pub(super) fn write_json_line(stdout: &mut impl Write, value: &impl Serialize) -
     stdout.write_all(b"\n")?;
     stdout.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_scope_policy_requires_a_parseable_pattern() {
+        // Unset, blank, and separator-only declarations install nothing:
+        // the run keeps the previous fail-closed behaviour.
+        assert!(run_scope_policy_from_value(None).is_none());
+        assert!(run_scope_policy_from_value(Some("")).is_none());
+        assert!(run_scope_policy_from_value(Some("  , ,")).is_none());
+    }
+
+    #[test]
+    fn run_scope_policy_authorises_the_declared_loopback_target() {
+        // The W-005 shape: the operator directs a headless run at a
+        // local target. The parsed policy must make the scope gate
+        // allow that target (which is what engages the fetch guard's
+        // loopback allowance) — and nothing beyond it.
+        let policy = run_scope_policy_from_value(Some("127.0.0.1, localhost"))
+            .expect("loopback declaration parses");
+        assert!(policy.fail_closed);
+        assert!(matches!(
+            crate::alphacode_security_core::scope_gate::decide(
+                &policy,
+                "http://127.0.0.1:8080/login"
+            ),
+            crate::alphacode_security_core::scope_gate::ScopeDecision::Allowed { .. }
+        ));
+        assert!(matches!(
+            crate::alphacode_security_core::scope_gate::decide(&policy, "http://localhost:8080/"),
+            crate::alphacode_security_core::scope_gate::ScopeDecision::Allowed { .. }
+        ));
+        // Fail-closed for everything the operator did not declare,
+        // including other private addresses: the declaration is an
+        // allowlist, not a private-range pass.
+        assert!(!matches!(
+            crate::alphacode_security_core::scope_gate::decide(&policy, "http://192.168.1.10/"),
+            crate::alphacode_security_core::scope_gate::ScopeDecision::Allowed { .. }
+        ));
+        assert!(!matches!(
+            crate::alphacode_security_core::scope_gate::decide(&policy, "https://example.com/"),
+            crate::alphacode_security_core::scope_gate::ScopeDecision::Allowed { .. }
+        ));
+    }
 }
