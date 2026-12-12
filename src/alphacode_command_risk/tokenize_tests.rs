@@ -137,3 +137,43 @@ fn plain_ampersand_still_separates_commands() {
         "{tokens:?}"
     );
 }
+
+/// A space inside `$(...)` is word content, not a word boundary. The
+/// path this command writes is one word; splitting it graded the
+/// truncated fragment `.alphacode/recon/headers_$(date` as the target
+/// and held a routine recon write as destruction.
+#[test]
+fn command_substitution_stays_one_word() {
+    let tokens = tokenize("curl -s -D .alphacode/recon/headers_$(date +%s) https://example.test/");
+    let target = tokens
+        .iter()
+        .find(|t| t.text.contains("headers_"))
+        .expect("target token");
+    assert_eq!(target.text, ".alphacode/recon/headers_$(date +%s)");
+}
+
+/// Operators inside a substitution belong to the substituted command;
+/// they must not split the outer command into segments (which would
+/// grade the fragments as commands of their own).
+#[test]
+fn operators_inside_substitution_do_not_split_segments() {
+    let segments = split_segments("echo $(echo a; echo b) && rm -rf build");
+    assert_eq!(segments.len(), 2, "{segments:?}");
+    assert_eq!(segments[1][0].text, "rm");
+}
+
+/// Backtick substitution gets the same treatment as `$(...)`.
+#[test]
+fn backtick_substitution_stays_one_word() {
+    let tokens = tokenize("echo `date +%s` done");
+    assert_eq!(tokens[1].text, "`date +%s`");
+}
+
+/// Nested substitutions balance: the word ends at the outer close
+/// paren, not the inner one.
+#[test]
+fn nested_substitution_balances() {
+    let tokens = tokenize("echo $(echo $(date +%s)) done");
+    assert_eq!(tokens[1].text, "$(echo $(date +%s))");
+    assert_eq!(tokens[2].text, "done");
+}

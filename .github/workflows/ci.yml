@@ -46,13 +46,7 @@ jobs:
 
       - name: Install Linux system deps
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # `xa11y`'s Linux accessibility backend links the system libxkbcommon.
-          # Without the -dev package (which provides the `libxkbcommon.so`
-          # symlink used by `-lxkbcommon`) the build fails with:
-          #   rust-lld: error: unable to find library -lxkbcommon
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+        run: python3 scripts/install-linux-ci-deps.py
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -205,10 +199,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Linux system deps
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # See the build job: libxkbcommon is a hard link-time dep on Linux.
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+        run: python3 scripts/install-linux-ci-deps.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.94.1
@@ -240,10 +231,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux system deps
-        run: |
-          sudo apt-get update
-          # See the build job: libxkbcommon is a hard link-time dep on Linux.
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+        run: python3 scripts/install-linux-ci-deps.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.94.1
@@ -276,10 +264,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux system deps
-        run: |
-          sudo apt-get update
-          # See the build job: libxkbcommon is a hard link-time dep on Linux.
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev
+        run: python3 scripts/install-linux-ci-deps.py
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.94.1
@@ -330,6 +315,7 @@ jobs:
           checker="$RUNNER_TEMP/workflow-checks/bin/python"
           "$checker" -m pip install PyYAML pytest
           "$checker" scripts/check-workflows.py
+          "$checker" -m pytest -q scripts/tests/test_install_linux_ci_deps.py
           "$checker" -m pytest -q scripts/tests/test_signpath_archive_tool.py
           # Guards the validator itself: these cases encode the two release-job
           # defects that shipped (a missing `actions/checkout` before a step

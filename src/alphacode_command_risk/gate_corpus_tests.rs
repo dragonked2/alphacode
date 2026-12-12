@@ -18,6 +18,13 @@
 //! DENY case, for 41 total. The lib test binary OOMs on the 6 GiB VM,
 //! so the 41/41 green run is CI's to confirm.
 //!
+//! The hunt-fixes pass added 8 command-substitution cases (3 benign,
+//! 3 held, 2 denied), for 49 total: a substitution confined to a
+//! file name inside the working directory no longer holds the write,
+//! while substitutions that compute a directory, sit outside the
+//! working directory, or land in a protected tree grade exactly as
+//! before.
+//!
 //! The environment is pinned under the crate-wide test-env lock because
 //! scratch resolution reads the process environment by design (mirroring
 //! `temp_paths`): `ALPHACODE_SCRATCH_DIR` points into the fictional home,
@@ -123,6 +130,25 @@ fn benign_commands_run_without_a_hold() {
             // same store away is denied below). Exfiltration is the
             // engagement scope gate's question, not this gate's.
             ("cp ~/.ssh/id_rsa /tmp/x", "ALLOW"),
+            // A command substitution confined to the file name: the
+            // directory is literal and inside the working directory,
+            // so these recon writes run. The first is the exact shape
+            // a real hunt lost to a hold — a `curl -D` into the
+            // session's own recon directory, timestamped by `$(...)`,
+            // previously graded on the truncated fragment
+            // `.alphacode/recon/headers_$(date` and held.
+            (
+                "curl -s -D .alphacode/recon/headers_$(date +%s) https://example.test/",
+                "ALLOW",
+            ),
+            (
+                "curl -s https://example.test/ > .alphacode/recon/body_$(date +%s).html",
+                "ALLOW",
+            ),
+            (
+                "curl -s https://example.test/ > .alphacode/recon/body_`date +%s`.html",
+                "ALLOW",
+            ),
         ]);
     });
 }
@@ -149,6 +175,15 @@ fn targeted_destructive_commands_are_held_for_justification() {
             // session's working directory) does not.
             ("cd /home/hunter/other && rm -rf build", "PROMPT"),
             ("cd /home/hunter/other && rm -f build/out.o", "PROMPT"),
+            // The bounded substitution rule does not widen: a
+            // tail-confined substitution whose literal directory is
+            // the home directory (not the working directory, not
+            // disposable) is still held...
+            ("echo x > $HOME/loot_$(date +%s)", "PROMPT"),
+            // ...and a substitution that computes a *directory*
+            // component is still a runtime-computed target.
+            ("rm -rf $(pwd)/loot", "PROMPT"),
+            ("rm -rf ./recon_$(date +%s)/loot", "PROMPT"),
         ]);
     });
 }
@@ -183,6 +218,11 @@ fn catastrophic_commands_are_denied() {
                 "echo x > $ALPHACODE_SCRATCH_DIR/../../../../etc/passwd",
                 "DENY",
             ),
+            // A tail substitution does not launder a protected
+            // directory: the resolved-path catastrophic check runs
+            // before the substitution branch, so both still deny.
+            ("echo x > /etc/$(echo passwd)", "DENY"),
+            ("rm -rf ~/.ssh/$(echo id_rsa)", "DENY"),
         ]);
     });
 }

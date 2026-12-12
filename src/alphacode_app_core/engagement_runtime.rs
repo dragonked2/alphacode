@@ -348,6 +348,7 @@ pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result
         .map_err(|_| anyhow::anyhow!("engagement transaction poisoned"))?;
     let mut state = read(session)?
         .ok_or_else(|| anyhow::anyhow!("no engagement; start investigation first"))?;
+    let ledger_before = state.research.render_findings_ledger();
     let value = f(&mut state)?;
     state
         .research
@@ -355,6 +356,7 @@ pub fn update<T>(session: &str, f: impl FnOnce(&mut EngagementRuntime) -> Result
         .check_integrity()
         .map_err(anyhow::Error::msg)?;
     crate::storage::write_json_fast(&path(session)?, &state)?;
+    flush_findings_ledger(session, &state, &ledger_before);
     Ok(value)
 }
 
@@ -392,11 +394,55 @@ pub fn ensure_started(session: &str, objective: &str) -> Result<()> {
         parked: Default::default(),
         session_headers: Default::default(),
     };
-    crate::storage::write_json_fast(&path(session)?, &state)
+    crate::storage::write_json_fast(&path(session)?, &state)?;
+    // The findings ledger exists from hunt start, not from whenever
+    // the agent first remembers to write one: an empty render differs
+    // from the empty baseline, so this always writes the initial file.
+    flush_findings_ledger(session, &state, "");
+    Ok(())
 }
 
 pub fn hunt_directory(session: &str) -> Result<PathBuf> {
     Ok(path(session)?.with_extension("").join("hunt"))
+}
+
+/// The human-facing findings ledger for a session's hunt: the same
+/// hunt directory that already holds each finding's report bundle.
+pub fn findings_ledger_path(session: &str) -> Result<PathBuf> {
+    Ok(hunt_directory(session)?.join("FINDINGS.md"))
+}
+
+/// Write the session's current findings ledger to `path`.
+fn write_findings_ledger(state: &EngagementRuntime, path: &std::path::Path) -> Result<()> {
+    crate::alphacode_security_core::research_session::write_private_atomic(
+        path,
+        state.research.render_findings_ledger().as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Best-effort incremental export of the findings ledger.
+///
+/// The ledger used to exist only if the agent remembered to maintain
+/// it, so hunts that were terminated mid-flight left no findings file
+/// at all — the record of what had been proven died with the process
+/// even though the engagement state itself was durable. This flush is
+/// wired into the two points that already bracket every state change
+/// (`ensure_started` and the `update` transaction): whenever the
+/// rendered ledger differs from `rendered_before`, the file on disk is
+/// brought up to date. Export is deliberately not part of the
+/// transaction — a failed export warns and the state write stands,
+/// because losing a finding from the durable state to save its
+/// human-readable rendering would invert the priorities.
+fn flush_findings_ledger(session: &str, state: &EngagementRuntime, rendered_before: &str) {
+    if state.research.render_findings_ledger() == rendered_before {
+        return;
+    }
+    let exported =
+        findings_ledger_path(session).and_then(|path| write_findings_ledger(state, &path));
+    if let Err(error) = exported {
+        crate::logging::warn(&format!("findings ledger export failed: {error}"));
+    }
 }
 pub fn hunt_phase(session: &str) -> Result<crate::alphacode_security_core::engagement::Engagement> {
     let root = hunt_directory(session)?;
@@ -1506,6 +1552,38 @@ mod tests {
             request_header_names: Vec::new(),
             source_tool: "httpflow".to_string(),
         }
+    }
+
+    /// The findings ledger export writes the rendered ledger, and the
+    /// render-change signal the incremental flush keys on actually
+    /// moves when a finding is recorded — the two halves of the wiring
+    /// that keeps FINDINGS.md in step with the durable state.
+    #[test]
+    fn findings_ledger_export_tracks_recorded_findings() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("FINDINGS.md");
+        let mut state = runtime_with_exchanges(vec![]);
+
+        // Hunt start: the initial (empty) ledger is written.
+        write_findings_ledger(&state, &path).expect("initial ledger writes");
+        let initial = std::fs::read_to_string(&path).expect("ledger readable");
+        assert!(initial.contains("None. No finding has passed the evidence gate."));
+
+        // Recording a finding changes the render; re-exporting brings
+        // the file up to date without the agent remembering anything.
+        let before = state.research.render_findings_ledger();
+        state
+            .research
+            .add_finding(crate::alphacode_security_core::Finding::new(
+                "f-ledger".to_string(),
+                "SQL injection in /search".to_string(),
+                crate::alphacode_security_core::VulnerabilityClass::SqlInjection,
+                "https://example.com".to_string(),
+            ));
+        assert_ne!(state.research.render_findings_ledger(), before);
+        write_findings_ledger(&state, &path).expect("updated ledger writes");
+        let updated = std::fs::read_to_string(&path).expect("ledger readable");
+        assert!(updated.contains("f-ledger"));
     }
 
     /// The operator's next-step decision reads the surface the hunt
