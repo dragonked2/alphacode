@@ -87,6 +87,30 @@ fn sample_sessions() -> SessionPicker {
 }
 
 #[test]
+fn preview_reuses_wrapped_history_and_invalidates_when_content_changes() {
+    let mut picker = sample_sessions();
+    picker.all_sessions[0].messages_preview[0].content = "history line\n".repeat(100);
+    draw(&mut picker, 140, 32);
+    let cache = picker.preview_cache.as_ref().expect("preview cache");
+    let wrapped = cache.wrapped_lines.as_ptr();
+    let original_hash = cache.key.content_hash;
+    picker.scroll_preview_up(3);
+    draw(&mut picker, 140, 32);
+    let refreshed = picker.preview_cache.as_ref().unwrap();
+    // The relative-age header may legitimately cross its 15-second time
+    // bucket while this runs. Otherwise scrolling must reuse wrapped history.
+    if refreshed.key.content_hash == original_hash {
+        assert_eq!(refreshed.wrapped_lines.as_ptr(), wrapped);
+    }
+    picker.all_sessions[0].messages_preview[0].content = "changed line\n".repeat(100);
+    draw(&mut picker, 140, 32);
+    assert_ne!(
+        picker.preview_cache.as_ref().unwrap().key.content_hash,
+        original_hash
+    );
+}
+
+#[test]
 fn session_list_brings_more_titles_into_view_and_expands_only_the_selection() {
     let mut picker = sample_sessions();
     let rows = draw(&mut picker, 42, 14);

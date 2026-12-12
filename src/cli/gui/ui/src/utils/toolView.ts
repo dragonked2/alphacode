@@ -141,6 +141,19 @@ export interface ToolSummary {
   meta?: string;
 }
 
+/** Preserve recovery instructions separately from a short, readable failure. */
+export function toolFailure(result: string | undefined): { reason: string; hint: string } {
+  const text = (result ?? '').replace(/\r\n/g, '\n').trim();
+  const hintStart = text.indexOf('\n\nHint:');
+  const body = hintStart >= 0 ? text.slice(0, hintStart) : text;
+  const reason = body.split(/\r?\n/).find(line => line.trim())?.trim()
+    .replace(/^error:\s*/i, '')
+    .replace(/^\[eval-error:\s*[^\]]+\]\s*/i, '')
+    .replace(/^Browser bridge action '[^']+' failed:\s*(?:Error:\s*)?/i, '')
+    .replace(/^(?:Firefox script evaluation failed|Evaluate error):\s*/i, '') ?? '';
+  return { reason, hint: hintStart >= 0 ? text.slice(hintStart + '\n\nHint:'.length).trim() : '' };
+}
+
 const SUMMARY_LIMIT = 90;
 
 function clip(value: string): string {
@@ -160,6 +173,15 @@ function firstString(args: Record<string, unknown> | undefined, keys: string[]):
 export function toolSummary(name: string, args: Record<string, unknown> | undefined, result: string | undefined): ToolSummary {
   const n = name.toLowerCase();
   const action = codeAction(n);
+  if (n === 'browser') {
+    const actionName = firstString(args, ['action']).replaceAll('_', ' ');
+    const target = firstString(args, ['url', 'selector']);
+    const tabId = args?.tab_id;
+    return {
+      text: clip([actionName, target].filter(Boolean).join(' · ')),
+      meta: typeof tabId === 'number' || typeof tabId === 'string' ? `tab ${clip(String(tabId))}` : undefined,
+    };
+  }
   if (['read', 'write', 'edit', 'multiedit', 'patch', 'apply_patch'].includes(n)) {
     const file = fileLabel(args);
     if (action === 'edit') {

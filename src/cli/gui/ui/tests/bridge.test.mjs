@@ -22,7 +22,7 @@ const bridgeOutputText = outputText.replace(
   `from '${steerModuleUrl}'`,
 );
 
-// bridge.ts also imports a cheap image-list key from utils/imageSource; inline
+// bridge.ts also imports image comparison from utils/imageSource; inline
 // it the same way so the data: URL module graph resolves.
 const imageSource = await readFile(new URL('../src/utils/imageSource.ts', import.meta.url), 'utf8');
 const { outputText: imageSourceText } = ts.transpileModule(imageSource, {
@@ -90,6 +90,103 @@ async function loadBridge(testName) {
   const url = 'data:text/javascript;base64,' + Buffer.from(bridgeWithImageSource).toString('base64');
   return (await import(url + '#' + testName)).bridge;
 }
+
+test('changed images with equal lengths and suffixes still publish during streaming', async t => {
+  const bridge = await loadBridge('image-suffix-collision');
+  t.after(() => bridge.stopPolling());
+  bridge.activeSessionId = 'images';
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+  const publish = data => bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'images', owned_busy: true,
+    live_reply: 'Image', side_pane_images: [{ data, media_type: 'image/png' }],
+  });
+  const a = 'AAAA' + 'C'.repeat(64);
+  const b = 'BBBB' + 'C'.repeat(64);
+  publish(a);
+  assert.equal(messages.length, 1);
+  publish(a);
+  assert.equal(messages.length, 1, 'unchanged images must not republish');
+  publish(b);
+  assert.equal(messages.length, 2, 'the changed image must reach the transcript');
+  assert.equal(messages.at(-1).images[0], `data:image/png;base64,${b}`);
+});
+
+test('a prompt send failure ends its placeholder without replaying the action', async t => {
+  const bridge = await loadBridge('prompt-send-race');
+  t.after(() => bridge.stopPolling());
+  let attempts = 0;
+  bridge.ws = { readyState: WebSocket.OPEN, send() { attempts++; throw new Error('Send failed'); } };
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+  assert.doesNotThrow(() => bridge.sendMessage('hello', '', 'Auto'));
+  assert.equal(attempts, 1);
+  assert.equal(bridge.isBusy, false);
+  assert.equal(bridge.submittedPromptId, undefined);
+  assert.equal(messages.at(-1).isStreaming, false);
+  assert.match(messages.at(-1).content, /could not be sent/);
+});
+
+test('streaming reuses unchanged tools and still publishes same-length output changes', async t => {
+  const bridge = await loadBridge('stable-tool-snapshots');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+  bridge.sendMessage('hello', '', 'Auto');
+  const tool = { id: 'read-1', name: 'read', args: { path: 'big.log' }, output: 'A'.repeat(100_000), status: 'done' };
+  let seq = 0;
+  const publish = (text, tools) => bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'local-session', owned_busy: true,
+    client_prompt_id: sent[0].request_id,
+    owned_snapshot_seq: ++seq, live_reply: text, live_tools: tools,
+  });
+  publish('first', [tool]);
+  const first = messages.at(-1).toolCalls;
+  assert.equal(first?.length, 1);
+  publish('second', [{ ...tool, args: { ...tool.args } }]);
+  assert.equal(messages.at(-1).toolCalls, first, 'text-only streaming keeps tool identity');
+  const count = messages.length;
+  publish('second', [{ ...tool }]);
+  assert.equal(messages.length, count, 'identical snapshots do not publish');
+  publish('second', [{ ...tool, output: 'B'.repeat(100_000) }]);
+  assert.equal(messages.length, count + 1, 'same-length result changes must publish');
+  assert.notEqual(messages.at(-1).toolCalls, first);
+  assert.equal(first[0].result, tool.output, 'published snapshots remain immutable');
+  const changed = messages.at(-1).toolCalls;
+  publish('third', [{ ...tool, output: changed[0].result }, { ...tool, id: 'read-2', status: 'running' }]);
+  assert.equal(messages.at(-1).toolCalls[0], changed[0], 'unchanged cards survive another tool starting');
+  publish('fourth', []);
+  assert.equal(messages.at(-1).toolCalls, undefined, 'removing tools must publish');
+  publish('fifth', [{ ...tool, status: 'running' }]);
+  const running = messages.at(-1).toolCalls;
+  publish('fifth', [{ ...tool, status: 'done' }]);
+  assert.notEqual(messages.at(-1).toolCalls, running, 'status-only changes must publish');
+  publish('fifth', [{ ...tool, args: { path: 'different.log' } }]);
+  assert.equal(messages.at(-1).toolCalls[0].args.path, 'different.log', 'argument-only changes must publish');
+  bridge.setActiveSessionId('another-chat');
+  assert.equal(bridge.lastAssistantTools, undefined, 'tool snapshots must not retain another chat');
+});
+
+test('a failed status send cannot wedge the polling loop', async t => {
+  const bridge = await loadBridge('status-send-failure');
+  const timers = [];
+  t.mock.method(globalThis, 'setTimeout', callback => { timers.push(callback); return timers.length; });
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+  t.mock.method(console, 'warn', () => {});
+  t.after(() => bridge.stopPolling());
+  bridge.ws = { readyState: WebSocket.OPEN, send() { throw new Error('Socket closed during send'); } };
+  bridge.scheduleNextPoll();
+  assert.doesNotThrow(() => timers.shift()());
+  assert.equal(bridge.activeStatusRequest, undefined);
+  assert.equal(timers.length, 1, 'a retry must remain scheduled');
+  const sent = [];
+  bridge.ws.send = wire => sent.push(JSON.parse(wire));
+  timers.shift()();
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].action, 'status');
+});
 
 test('file mention search matches Windows separators and caps results in source order', async () => {
   const bridge = await loadBridge('file-search');
