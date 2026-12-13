@@ -762,13 +762,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           ci_run=""
           for attempt in $(seq 1 20); do
             # A successful manual retry verifies the same source as a push run.
             # Prefer it over a delayed duplicate push run that is still queued.
-            ci_run="$(gh run list --workflow ci.yml --commit "$RELEASE_SHA" --branch main --limit 10 --json databaseId,conclusion --jq '[.[] | select(.conclusion == "success")][0].databaseId // .[0].databaseId // empty')" || {
+            ci_run="$(gh run list --workflow ci.yml --commit "$RELEASE_SHA" --limit 10 --json databaseId,conclusion --jq '[.[] | select(.conclusion == "success")][0].databaseId // empty')" || {
               sleep 10
               continue
             }
@@ -776,8 +777,27 @@ jobs:
             sleep 10
           done
           if [ -z "$ci_run" ]; then
-            echo "::error::No main-branch CI run exists for release source $RELEASE_SHA"
-            exit 1
+            # ci.yml only triggers on pushes to main and on pull requests, so a
+            # commit that exists only as a release tag (for example a release
+            # branch merged after tagging) has no CI run at all. Publishing is
+            # still gated on green CI, so run the suite for this exact commit
+            # instead of failing the release: dispatch ci.yml on the tag and
+            # watch that run. The workflow is already running on this ref, so
+            # workflow_dispatch is permitted.
+            echo "No CI run exists for $RELEASE_SHA; dispatching ci.yml on $RELEASE_TAG."
+            gh workflow run ci.yml --ref "$RELEASE_TAG"
+            dispatched=""
+            for attempt in $(seq 1 60); do
+              sleep 10
+              dispatched="$(gh run list --workflow ci.yml --commit "$RELEASE_SHA" --event workflow_dispatch \
+                --limit 10 --json databaseId --jq '.[0].databaseId // empty')" || continue
+              [ -n "$dispatched" ] && break
+            done
+            if [ -z "$dispatched" ]; then
+              echo "::error::ci.yml did not start for release source $RELEASE_SHA"
+              exit 1
+            fi
+            ci_run="$dispatched"
           fi
           gh run watch "$ci_run" --exit-status --interval 30
 

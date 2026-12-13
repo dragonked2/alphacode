@@ -6,6 +6,37 @@ Signing is the last structural input to Windows reputation remaining after the
 
 ## Status
 
+### Verified production signing (2026-12-13)
+
+The certificate is imported and release signing works end to end. The
+`release-signing` request from the 1.1.43 release run reported
+`WaitingForApproval` -> `InProgress` -> `Completed`, the signed archive was
+downloaded, and `Get-AuthenticodeSignature` returned `Valid` for both binaries
+with signer `CN=SIGNPATH FOUNDATION, O=SIGNPATH FOUNDATION, C=US`.
+
+Because the approved policy has trusted-build-system verification enabled and
+`Verify origin` set, the request is approved automatically: the connector
+accepts only a real GitHub Actions job, the artifact is read from the workflow
+artifact store, and origin metadata is supplied by GitHub rather than the build
+script. `WaitingForApproval` there is the connector's transient queue state, not
+a human prompt. No `environment:` reviewer gate exists on the publishing job.
+
+Approval comes from SignPath, not from this repository. To keep it automatic
+rather than manual, the signing policy (app.signpath.io -> project `alphacode` ->
+`release-signing`) must keep **Use approval process** off. Turning it on, or
+adding approvers with self-approval disabled, makes every release wait for a
+person. If a manual gate is wanted, prefer GitHub's own environment reviewer gate on the
+`publish release` job, so all eight platform builds keep running and only
+publishing waits.
+
+Where the API key lives: it is the repository secret **`SIGNPATH_API_TOKEN`**
+(Settings -> Secrets and variables -> Actions -> Secrets), set 2026-11-25 and
+already used successfully. It is deliberately not in the SignPath UI, not in
+`~/.alphacode`, and never in source. Replacing it means updating that one secret
+and nothing else; `organization-id` and `project-slug` come from repository
+variables, not the token.
+
+
 | Item | State |
 |---|---|
 | SignPath Foundation OSS application | **accepted** |
