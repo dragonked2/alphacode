@@ -6,11 +6,7 @@ import { loadHiddenWorkspaces, saveHiddenWorkspaces } from './utils/hiddenWorksp
 import { sameImageSources } from './utils/imageSource';
 import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
-import { WorkflowPanel } from './components/workflow/WorkflowPanel';
-import { QuickOpenModal } from './components/modals/QuickOpenModal';
 import { TelemetryBar } from './components/workbench/TelemetryBar';
-import { CommandInputModal } from './components/modals/CommandInputModal';
-import { RewindModal } from './components/modals/RewindModal';
 import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { WifiOff } from 'lucide-react';
@@ -44,6 +40,10 @@ const DiffViewer = lazy(() => import('./components/workbench/DiffViewer').then(m
 const FileExplorer = lazy(() => import('./components/workbench/FileExplorer').then(module => ({ default: module.FileExplorer })));
 const ReconDashboard = lazy(() => import('./components/workbench/ReconDashboard').then(module => ({ default: module.ReconDashboard })));
 const SwarmVisualizer = lazy(() => import('./components/workbench/SwarmVisualizer').then(module => ({ default: module.SwarmVisualizer })));
+const WorkflowPanel = lazy(() => import('./components/workflow/WorkflowPanel').then(module => ({ default: module.WorkflowPanel })));
+const QuickOpenModal = lazy(() => import('./components/modals/QuickOpenModal').then(module => ({ default: module.QuickOpenModal })));
+const CommandInputModal = lazy(() => import('./components/modals/CommandInputModal').then(module => ({ default: module.CommandInputModal })));
+const RewindModal = lazy(() => import('./components/modals/RewindModal').then(module => ({ default: module.RewindModal })));
 
 interface Chat {
   id: string;
@@ -1543,7 +1543,9 @@ export default function App() {
         {workflowOpen && (
           <>
             <button type="button" className="ac-workflow-backdrop" aria-label={isAr ? 'إغلاق سير العمل' : 'Close workflow'} onClick={closeWorkflowPanel} />
-            <WorkflowPanel workflow={workflow} onClose={closeWorkflowPanel} />
+            <Suspense fallback={null}>
+              <WorkflowPanel workflow={workflow} onClose={closeWorkflowPanel} />
+            </Suspense>
           </>
         )}
       </div>
@@ -1598,39 +1600,47 @@ export default function App() {
         />
         </Suspense>
       )}
-      <QuickOpenModal
-        isOpen={quickOpen}
-        workingDir={workingDir}
-        onClose={() => setQuickOpen(false)}
-        onOpenFile={filePath => {
-          setSelectedExplorerFile({ path: filePath, workingDir });
-          setActiveTab('explorer');
-        }}
-      />
+      {quickOpen && (
+        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الملفات…' : 'Opening files…'} />}>
+          <QuickOpenModal
+            isOpen={quickOpen}
+            workingDir={workingDir}
+            onClose={() => setQuickOpen(false)}
+            onOpenFile={filePath => {
+              setSelectedExplorerFile({ path: filePath, workingDir });
+              setActiveTab('explorer');
+            }}
+          />
+        </Suspense>
+      )}
       {rewindSessionId && (
-        <RewindModal
-          key={rewindSessionId}
-          sessionId={rewindSessionId}
-          onClose={() => setRewindSessionId(undefined)}
-          onRefreshError={setSessionActionError}
-        />
+        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح المحادثة…' : 'Opening conversation…'} />}>
+          <RewindModal
+            key={rewindSessionId}
+            sessionId={rewindSessionId}
+            onClose={() => setRewindSessionId(undefined)}
+            onRefreshError={setSessionActionError}
+          />
+        </Suspense>
       )}
       </div>
       {commandInput && (
-        <CommandInputModal
-          key={commandInput.request_id}
-          request={commandInput}
-          onSubmit={async response => {
-            const id = commandInput.request_id;
-            await bridge.sendInput(id, response);
-            setCommandInput(current => current?.request_id === id ? null : current);
-          }}
-          onCancel={async () => {
-            const id = commandInput.request_id;
-            await bridge.cancelTurn('__companion__');
-            setCommandInput(current => current?.request_id === id ? null : current);
-          }}
-        />
+        <Suspense fallback={<DialogLoadingFallback label={isAr ? 'جاري فتح الطلب…' : 'Opening request…'} />}>
+          <CommandInputModal
+            key={commandInput.request_id}
+            request={commandInput}
+            onSubmit={async response => {
+              const id = commandInput.request_id;
+              await bridge.sendInput(id, response);
+              setCommandInput(current => current?.request_id === id ? null : current);
+            }}
+            onCancel={async () => {
+              const id = commandInput.request_id;
+              await bridge.cancelTurn('__companion__');
+              setCommandInput(current => current?.request_id === id ? null : current);
+            }}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -251,12 +251,14 @@ pub fn push_rate_limit_with_recovery(
         "{provider}: rate-limited, retrying in {retry_after_secs}s (attempt {attempt}/{max_attempts})"
     );
     let hint = if retry_after_secs >= 5 {
-        "This is normal for free-tier providers; the agent will keep trying."
+        "Task preserved and queued; the agent will keep trying automatically."
     } else {
         "Retrying now."
     };
-    let recovery = "/model — Switch to a different provider if this persists";
-    let ttl = Duration::from_secs(retry_after_secs.max(2));
+    let recovery = "Task preserved and queued. Use /model only if you choose to switch providers.";
+    // Do not pin a toast to the screen for the entire provider cooldown. The
+    // queue owns the retry deadline; the UI should remain unobtrusive.
+    let ttl = Duration::from_secs(retry_after_secs.clamp(2, 12));
     push_with_ttl_and_recovery(
         Severity::Warning,
         message,
@@ -286,11 +288,11 @@ pub fn push_rate_limit(provider: &str, attempt: u32, max_attempts: u32, retry_af
         "{provider}: rate-limited, retrying in {retry_after_secs}s (attempt {attempt}/{max_attempts})"
     );
     let hint = if retry_after_secs >= 5 {
-        "This is normal for free-tier providers; the agent will keep trying."
+        "Task preserved and queued; the agent will keep trying automatically."
     } else {
         "Retrying now."
     };
-    let ttl = Duration::from_secs(retry_after_secs.max(2));
+    let ttl = Duration::from_secs(retry_after_secs.clamp(2, 12));
     push_with_ttl(Severity::Warning, message, Some(hint.to_string()), ttl);
 }
 
@@ -872,6 +874,38 @@ mod tests {
         // After 0ms TTL, the toast is already expired at snapshot time.
         std::thread::sleep(Duration::from_millis(2));
         assert_eq!(count(), 0);
+        reset();
+    }
+
+    #[test]
+    fn rate_limit_toast_renders_preserved_task_guidance_without_long_cooldown() {
+        reset();
+        push_rate_limit_with_recovery("provider", 1, 3, 60);
+        let toast = &snapshot()[0];
+        assert_eq!(
+            toast.expires_at() - toast.created_at,
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            toast.recovery.as_deref(),
+            Some("Task preserved and queued. Use /model only if you choose to switch providers.")
+        );
+        expand(0);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 18))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| draw(frame, frame.area()))
+            .expect("render toast");
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..18)
+            .map(|y| {
+                (0..120)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Task preserved and queued"), "{rendered}");
         reset();
     }
 

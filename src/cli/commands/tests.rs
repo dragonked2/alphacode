@@ -168,14 +168,12 @@ fn run_poke_progress_tracker_counts_session_movement_as_progress() {
         );
     }
     // Once the session also stops moving, the budget runs down.
-    assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 5000),
-        RunPokeVerdict::KeepPoking
-    );
-    assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 5000),
-        RunPokeVerdict::KeepPoking
-    );
+    for _ in 1..MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
+        assert_eq!(
+            tracker.record_incomplete_poke(&stuck, 5000),
+            RunPokeVerdict::KeepPoking
+        );
+    }
     assert_eq!(
         tracker.record_incomplete_poke(&stuck, 5000),
         RunPokeVerdict::Rotate

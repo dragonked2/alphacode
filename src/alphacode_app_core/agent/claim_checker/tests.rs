@@ -950,3 +950,61 @@ fn proof_backed_finding_label_passes_and_count_is_enforced() {
         "{results:?}"
     );
 }
+
+#[test]
+fn findings_section_without_a_structured_line_is_a_shape_problem() {
+    // The heading promises findings and the body does not contain one, so a
+    // reader cannot tell whether the section is empty or the findings were
+    // written elsewhere. The message must say what to add.
+    let report = "## Findings\n\nNothing exploitable turned up here.\n";
+    let problems = report_shape_problems(report);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("FINDING:"), "{problems:?}");
+    assert!(
+        problems[0].contains("Blocked / negative results"),
+        "the fix must name the honest alternative heading: {problems:?}"
+    );
+}
+
+#[test]
+fn an_honest_report_passes_the_shape_check() {
+    for report in [
+        // A real finding, under a findings heading.
+        "## Findings\n\nFINDING: idor | /api/items/2 | id | GET | owner marker returned\n",
+        // No findings at all, stated as such: the negative result is not a
+        // finding and the heading says so.
+        "## Blocked / negative results\n\n- /api/usage returned 403 for the test account\n",
+        "## Not tested\n\n- billing endpoints were out of scope\n",
+    ] {
+        assert!(
+            report_shape_problems(report).is_empty(),
+            "false positive on: {report}"
+        );
+    }
+}
+
+#[test]
+fn a_structured_line_outside_a_findings_heading_is_flagged() {
+    // Emitting the machine-readable line while filing it under the blocked
+    // section inverts the contract: the structured line is what a consumer
+    // reads as a confirmed finding.
+    let report =
+        "## Blocked / negative results\n\nFINDING: idor | /api/items/2 | id | GET | marker\n";
+    let problems = report_shape_problems(report);
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("## Findings")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn section_split_ignores_headings_inside_code_fences() {
+    let report = "## Findings\n\n```sh\n# not a section\n```\n\nFINDING: x | /y | z | - | marker\n";
+    let sections = report_sections(report);
+    assert_eq!(sections.len(), 1, "{sections:?}");
+    assert_eq!(sections[0].heading, "Findings");
+    assert!(sections[0].body.contains("FINDING:"));
+    assert!(report_shape_problems(report).is_empty());
+}

@@ -741,6 +741,155 @@ pub fn check_all_claims(
         .collect()
 }
 
+/// A markdown section heading in a report, with the lines under it.
+///
+/// Section *shape* is a separate question from claim truth. A heading called
+/// "Findings" whose body contains no `FINDING:` line is a structural mistake
+/// even when every sentence in it is true: the reader cannot tell whether the
+/// section is empty or whether the findings were written somewhere else. The
+/// report gate previously discovered this only after rejecting the whole
+/// report, which is the expensive way to learn the heading is missing its
+/// content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportSection {
+    pub heading: String,
+    pub body: String,
+}
+
+impl ReportSection {
+    /// Whether this heading presents itself as a findings section.
+    fn claims_findings(&self) -> bool {
+        let heading = self.heading.to_ascii_lowercase();
+        if [
+            "not a finding",
+            "not findings",
+            "no findings",
+            "non-findings",
+            "blocked",
+            "negative",
+            "dead end",
+            "dead-end",
+            "untested",
+            "not tested",
+            "coverage",
+        ]
+        .iter()
+        .any(|marker| heading.contains(marker))
+        {
+            return false;
+        }
+        heading.contains("finding")
+    }
+
+    /// Whether this heading presents itself as the blocked/negative section.
+    fn claims_blocked(&self) -> bool {
+        let heading = self.heading.to_ascii_lowercase();
+        [
+            "blocked",
+            "negative",
+            "dead end",
+            "dead-end",
+            "untested",
+            "not tested",
+        ]
+        .iter()
+        .any(|marker| heading.contains(marker))
+    }
+}
+
+/// Split a report into `##`-level sections.
+///
+/// Only `##`/`###` headings start a section: they are what the report contract
+/// uses, and treating every `#`-prefixed line as a section boundary would split
+/// on fenced code comments.
+pub fn report_sections(report: &str) -> Vec<ReportSection> {
+    let mut sections: Vec<ReportSection> = Vec::new();
+    let mut current: Option<ReportSection> = None;
+    let mut in_fence = false;
+    for line in report.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        let is_heading = !in_fence
+            && trimmed.starts_with('#')
+            && trimmed.trim_start_matches('#').starts_with(' ');
+        if is_heading {
+            if let Some(section) = current.take() {
+                sections.push(section);
+            }
+            current = Some(ReportSection {
+                heading: trimmed.trim_start_matches('#').trim().to_string(),
+                body: String::new(),
+            });
+            continue;
+        }
+        if let Some(section) = current.as_mut() {
+            section.body.push_str(line);
+            section.body.push('\n');
+        }
+    }
+    if let Some(section) = current {
+        sections.push(section);
+    }
+    sections
+}
+
+/// Structural problems in a report, phrased as instructions to fix them.
+///
+/// These are reported *before* the expensive claim gate so the model gets a
+/// message that says what to add, rather than a rejection it has to decode.
+pub fn report_shape_problems(report: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let sections = report_sections(report);
+    let has_finding_line = report.lines().any(|line| {
+        line.trim_start()
+            .to_ascii_uppercase()
+            .starts_with("FINDING:")
+    });
+    for section in &sections {
+        if section.claims_findings() && !section.body.to_ascii_uppercase().contains("FINDING:") {
+            problems.push(format!(
+                "section `{}` is presented as findings but contains no `FINDING:` line. \
+                 Add the structured line for each confirmed finding \
+                 (`FINDING: <class> | <endpoint> | <parameter> | <payload> | <evidence>`), \
+                 or retitle the section `## Blocked / negative results` if it records \
+                 dead ends — blocked results are not findings.",
+                section.heading
+            ));
+        }
+        if section.claims_blocked()
+            && section.body.lines().any(|line| {
+                line.trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("FINDING:")
+            })
+        {
+            problems.push(format!(
+                "section `{}` records a `FINDING:` line under blocked results. \
+                 Move confirmed findings under `## Findings`, or remove the structured \
+                 line if this is a negative result.",
+                section.heading
+            ));
+        }
+    }
+    // A report with a findings section but no structured line anywhere is the
+    // same mistake in a different shape.
+    if has_finding_line
+        && !sections.iter().any(|section| section.claims_findings())
+        && !sections.iter().any(|section| section.claims_blocked())
+    {
+        problems.push(
+            "the report emits `FINDING:` lines but has no `## Findings` or \
+             `## Blocked / negative results` section, so a reader cannot tell confirmed \
+             findings from dead ends. Add both headings, keeping blocked work under the \
+             blocked one."
+                .to_string(),
+        );
+    }
+    problems
+}
+
 /// Generate a verification summary.
 pub fn verification_summary(results: &[ClaimCheckResult]) -> String {
     let total = results.len();

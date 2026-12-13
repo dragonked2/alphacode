@@ -76,7 +76,9 @@ pub(super) fn error_ends_turn(event_id: u64, request_id: u64) -> bool {
 /// instead of being used to keep the turn in a running state.
 pub(super) fn turn_error_message(message: &str, retry_after_secs: Option<u64>) -> String {
     match retry_after_secs.filter(|secs| *secs > 0) {
-        Some(secs) => format!("{message} (provider asked to retry after {secs}s)"),
+        Some(secs) => format!(
+            "{message}\n\nTask preserved. Alphacode can continue automatically or retry after {secs}s."
+        ),
         None => message.to_owned(),
     }
 }
@@ -153,7 +155,7 @@ mod tests {
         assert_eq!(turn_error_message("boom", Some(0)), "boom");
         assert_eq!(
             turn_error_message("rate limited", Some(30)),
-            "rate limited (provider asked to retry after 30s)"
+            "rate limited\n\nTask preserved. Alphacode can continue automatically or retry after 30s."
         );
     }
 

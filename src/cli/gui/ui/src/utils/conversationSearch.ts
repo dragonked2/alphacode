@@ -21,7 +21,10 @@ export class ConversationSearch {
     } else {
       const generation = ++this.generation;
       let remaining = SEARCH_CACHE_UNITS;
-      for (const message of messages) {
+      // Spend the bounded lowercase cache on the newest messages first.
+      // The live reply changes most often, while old hit flags stay cached.
+      for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index];
         let entry = this.cache.get(message.id);
         if (!entry || entry.content !== message.content) {
           entry = { content: message.content, query: '', hit: false, seen: generation };
@@ -42,6 +45,7 @@ export class ConversationSearch {
         }
         if (entry.hit) next.push(message.id);
       }
+      next.reverse();
       if (this.cache.size > messages.length) {
         for (const [id, entry] of this.cache) {
           if (entry.seen !== generation) this.cache.delete(id);

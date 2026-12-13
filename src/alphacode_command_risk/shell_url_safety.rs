@@ -82,20 +82,74 @@ pub fn quote_curl_query_url(command: &str) -> Option<String> {
 /// Detect Windows-URL-safety issues in a command string. Cheap,
 /// deterministic, no network.
 pub fn scan_for_shell_url_issues(command: &str) -> ShellUrlSafety {
-    let Some(warning) = detect_url_with_shell_chars(command) else {
-        return ShellUrlSafety::Clean;
-    };
-    let mut details = vec![warning];
+    let mut details = Vec::new();
+    if let Some(warning) = detect_url_with_shell_chars(command) {
+        details.push(warning);
+    }
+    if let Some(detail) = detect_unquoted_query_path(command) {
+        details.push(detail);
+    }
     if let Some(detail) = detect_findstr_with_url(command) {
         details.push(detail);
     }
     if let Some(detail) = detect_powershell_pipe_with_url(command) {
         details.push(detail);
     }
+    if details.is_empty() {
+        return ShellUrlSafety::Clean;
+    }
     ShellUrlSafety::Warning(format!(
         "Command not run: quote the entire URL, for example `curl \"https://example.test/path?a=1&b=2\"`, or use `webfetch`. {}.",
         details.join(". ")
     ))
+}
+
+/// A bare path carrying a multi-parameter query, e.g. `/api/usage?start=2&end=3`.
+///
+/// The absolute-URL scan above only matches `http://` / `https://`, so a loop
+/// over API paths — the ordinary shape of a recon sweep, `for p in /api/a
+/// /api/usage?start=2&end=3` — slipped past it and reached the shell, which
+/// reported:
+///
+/// ```text
+/// /usr/bin/bash: -c: line 1: syntax error near unexpected token `&'
+/// ```
+///
+/// The whole command is lost, the run looks like the model wrote broken shell,
+/// and a retry costs a turn. An unquoted `&` or `|` inside a query string is
+/// the actual defect, and it is visible before the shell ever runs.
+///
+/// Only the *unquoted* case is flagged: quoting is the fix, and a quoted path
+/// with the same characters is exactly what the operator should have written.
+fn detect_unquoted_query_path(command: &str) -> Option<String> {
+    // The risk tokenizer splits at `&` before we inspect a word. Read raw
+    // whitespace-delimited text here so `/path?x=1&y=2` stays intact.
+    for text in command.split_ascii_whitespace() {
+        if text.contains(['"', '\'']) {
+            continue;
+        }
+        // A path with a query, not an absolute URL (that case is handled above
+        // with a more specific message) and not a flag.
+        if !text.contains('?') || text.starts_with('-') || contains_url(text) {
+            continue;
+        }
+        let Some((_, query)) = text.split_once('?') else {
+            continue;
+        };
+        let bad: Vec<char> = ['&', '|', '<', '>', '^']
+            .into_iter()
+            .filter(|character: &char| query.contains(*character))
+            .collect();
+        if bad.is_empty() {
+            continue;
+        }
+        return Some(format!(
+            "`{text}` is an unquoted path whose query contains {:?}; the shell \
+             reads them as operators and splits the command",
+            bad
+        ));
+    }
+    None
 }
 
 fn detect_url_with_shell_chars(command: &str) -> Option<String> {
@@ -287,5 +341,56 @@ mod tests {
     fn clean_powershell_no_url_passes() {
         let v = scan_for_shell_url_issues("powershell Get-Process | Select-String chrome");
         assert!(v.runs_immediately());
+    }
+
+    #[test]
+    fn unquoted_relative_path_with_query_is_refused_not_sent_to_the_shell() {
+        // The shape a recon sweep actually writes: a loop over API paths. The
+        // absolute-URL scan never matched these, so bash received the `&` and
+        // reported "syntax error near unexpected token `&'".
+        for command in [
+            "for p in /login /api/usage?start=2&end=3; do echo $p; done",
+            "curl -s http://host/api/usage?start=2&end=3 | head",
+            "wget http://host/api/items?page=1&limit=50",
+        ] {
+            match scan_for_shell_url_issues(command) {
+                ShellUrlSafety::Warning(message) => {
+                    assert!(message.contains("unquoted"), "{command}: {message}");
+                }
+                ShellUrlSafety::Clean => panic!("expected a refusal for {command}"),
+            }
+        }
+    }
+
+    #[test]
+    fn quoting_the_same_path_is_the_fix_and_passes() {
+        // Quoting is what the operator should have written, so it must not be
+        // refused -- a gate that blocks its own remedy is worse than none.
+        for command in [
+            "for p in /login '/api/usage?start=2&end=3'; do echo $p; done",
+            "curl -s 'http://host/api/usage?start=2&end=3' | head",
+            "wget 'http://host/api/items?page=1&limit=50'",
+        ] {
+            assert!(
+                scan_for_shell_url_issues(command).runs_immediately(),
+                "a quoted query must pass: {command}"
+            )
+        }
+    }
+
+    #[test]
+    fn ordinary_queries_and_globs_are_not_mistaken_for_shell_operators() {
+        // A `|` inside a grep pattern is a quoted argument, and a single `?`
+        // used as a filename glob with no operator after it is ordinary shell.
+        for command in [
+            "grep -rn 'a|b' src/",
+            "ls src/file?.rs",
+            "curl -s 'http://host/items?page=2'",
+        ] {
+            assert!(
+                scan_for_shell_url_issues(command).runs_immediately(),
+                "false positive: {command}"
+            )
+        }
     }
 }

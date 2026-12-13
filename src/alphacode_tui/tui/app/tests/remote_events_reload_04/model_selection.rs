@@ -199,7 +199,7 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        text.contains("The provider endpoint returned HTTP 429."),
+        text.contains("request was deferred temporarily"),
         "{text}"
     );
     assert!(!text.contains("Network appears offline"));
@@ -219,7 +219,7 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        rendered.contains("The provider endpoint returned HTTP 429."),
+        rendered.contains("request was deferred temporarily"),
         "{rendered}"
     );
     assert!(!rendered.contains("Network appears offline"));
@@ -234,8 +234,8 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         &mut remote,
     );
     let local_deferral = &app.display_messages().last().unwrap().content;
-    assert!(local_deferral.contains("Alphacode deferred this request locally"));
-    assert!(local_deferral.contains("Retry in 12s"));
+    assert!(local_deferral.contains("paused this request locally"));
+    assert!(local_deferral.contains("kept it queued"));
     assert!(!local_deferral.contains("returned HTTP 429"));
 }
 

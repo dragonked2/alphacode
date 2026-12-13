@@ -168,6 +168,43 @@ impl Agent {
             evidence.findings.drain(..excess);
         }
         let cwd = self.working_dir().map(PathBuf::from).unwrap_or_default();
+        // Structural problems first. A findings section with no `FINDING:` line
+        // is a typography mistake, and the claim gate would report it only as
+        // "label claims 1 finding but 0 pass is_reportable" after rejecting the
+        // whole report. Saying what to add is cheaper than making the model
+        // decode a rejection, and it targets the exact failure the report
+        // contract exists to prevent: dead ends laundered into findings by
+        // heading placement.
+        let shape_problems = super::claim_checker::report_shape_problems(&report);
+        if !shape_problems.is_empty() {
+            if *attempts >= 2 {
+                self.flush_hunt_gate_state();
+                // A report-shape issue must not terminate an otherwise live
+                // engagement. Preserve the evidence and let the next turn
+                // continue investigation; the report remains explicitly
+                // unverified until its structure is repaired.
+                crate::logging::warn(&format!(
+                    "Security report shape remains unverified after two corrections; continuing engagement: {}",
+                    shape_problems.join("; ")
+                ));
+                return Ok(false);
+            }
+            *attempts += 1;
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: format!(
+                        "<system-reminder>Security report structure needs one correction before \
+                     it can be accepted. {}\nThis is about section shape, not about \
+                     confidence: keep every observed result and every blocker, just put each \
+                     under a heading that says what it is.</system-reminder>",
+                        shape_problems.join("\n")
+                    ),
+                    cache_control: None,
+                }],
+            );
+            return Ok(true);
+        }
         let results = super::claim_checker::check_all_claims(&report, &cwd, &evidence);
         let failures: Vec<_> = results
             .into_iter()
@@ -185,9 +222,14 @@ impl Agent {
         if !failures.is_empty() {
             if *attempts >= 2 {
                 self.flush_hunt_gate_state();
-                anyhow::bail!(
-                    "Security report rejected: unsupported vulnerability, finding-label, or class-wide absence claims remain after two correction attempts. Findings are not verified; inspect the engagement evidence."
+                // Do not convert claim validation into a hard stop. Unsupported
+                // claims remain unverified and are never promoted to findings,
+                // but the operator/model must still be able to continue the
+                // authorized hunt and gather better evidence.
+                crate::logging::warn(
+                    "Security report claims remain unverified after two corrections; continuing engagement without accepting them",
                 );
+                return Ok(false);
             }
             *attempts += 1;
             let details = failures

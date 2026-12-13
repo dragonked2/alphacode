@@ -19,6 +19,9 @@ adheres to [Semantic Versioning](https://semver.org/).
   count model providers in one pass.
 - Separate native and combined session list caches and reduce copying during
   session refresh, title generation and worker output updates.
+- Load infrequent desktop dialogs and the workflow panel when opened, split
+  Markdown libraries into a reusable chunk, and favor recent chat search text
+  in the bounded cache.
 
 ### Changed
 
@@ -29,6 +32,8 @@ adheres to [Semantic Versioning](https://semver.org/).
 - Empty sidebar searches offer a single action to clear text and favorites filters.
 - The desktop command palette announces result counts, highlights keyboard
   selection, and restores search focus after category changes.
+- Add structured hunt references for phased recon, WSTG coverage, auth and
+  workflow matrices, upload testing, oracle fuzzing, reporting, and chains.
 
 ### Fixed
 
@@ -38,6 +43,13 @@ adheres to [Semantic Versioning](https://semver.org/).
   IDs in the info screen and preserve Unicode worker output across commits.
 - Enter in the command palette follows the highlighted result. Exact slash
   commands appear first within the selected category.
+- Keep streamed conversations following new content while automatic scrolling
+  settles, and preserve clear retry guidance when a provider rate-limits a turn.
+- Route fragmented desktop WebSocket handshakes after reading the complete
+  request head, without blocking the accept loop.
+- Validate structured findings under the correct report section, recognize
+  unquoted query paths before shell parsing, and keep tool descriptions within
+  their token limit.
 
 ## [1.1.42]
 

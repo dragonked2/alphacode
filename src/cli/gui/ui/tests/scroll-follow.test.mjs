@@ -75,16 +75,30 @@ test('a programmatic follow scroll cannot unpin itself while settling', () => {
   );
 });
 
-test('content growth during the settling window is judged on real metrics', () => {
+test('content growth during the settling window preserves a landed follow jump', () => {
   const follower = new ScrollFollower();
   follower.followLatest();
   follower.noteProgrammaticScroll(2000);
-  // The content grew past the recorded height before our scroll landed:
-  // the user is genuinely far from the new bottom, so following ends.
+  // The jump reached the old bottom while the reply grew. The resize
+  // observer should still be allowed to move to the new bottom.
   assert.equal(
     follower.handleScroll({ scrollHeight: 2600, scrollTop: 1500, clientHeight: 500 }),
-    false,
+    true,
   );
+  assert.equal(follower.handleContentGrowth(), true);
+  assert.equal(follower.handleScroll({ scrollHeight: 2600, scrollTop: 1500, clientHeight: 500 }), true);
+  follower.pause();
+  assert.equal(follower.handleScroll({ scrollHeight: 2600, scrollTop: 800, clientHeight: 500 }), false);
+});
+
+test('growth while a follow jump is in flight waits for the resize correction', () => {
+  const follower = new ScrollFollower();
+  follower.noteProgrammaticScroll(2000);
+  assert.equal(follower.handleScroll({ scrollHeight: 2600, scrollTop: 900, clientHeight: 500 }), true);
+  assert.equal(follower.handleScroll({ scrollHeight: 2600, scrollTop: 1200, clientHeight: 500 }), true);
+  assert.equal(follower.handleContentGrowth(), true);
+  follower.pause();
+  assert.equal(follower.handleScroll({ scrollHeight: 2600, scrollTop: 900, clientHeight: 500 }), false);
 });
 
 test('sending a prompt re-pins via followLatest even after scrolling up', () => {

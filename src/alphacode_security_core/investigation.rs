@@ -1662,6 +1662,7 @@ mod tests {
             outcome: AttemptOutcome::Supports,
             observation: "The unauthorized actor received the private marker".into(),
             evidence_ids: BTreeSet::from([positive.into()]),
+            positive_control_evidence: None,
             negative_cause: None,
             at: now(),
         };
@@ -1708,6 +1709,8 @@ mod tests {
             .unwrap();
         let negative = "research-negative";
         state.record_evidence(evidence(negative)).unwrap();
+        let negative_control = "research-negative-control";
+        state.record_evidence(evidence(negative_control)).unwrap();
         state
             .record_experiment_attempt(
                 &id,
@@ -1717,6 +1720,10 @@ mod tests {
                     outcome: AttemptOutcome::Contradicts,
                     observation: "The matched unauthorized request was denied".into(),
                     evidence_ids: BTreeSet::from([negative.into()]),
+                    // A negative about a path the request never reached is not
+                    // evidence, so the record names the exchange that proves
+                    // the handler ran.
+                    positive_control_evidence: Some(negative_control.into()),
                     negative_cause: None,
                     at: now(),
                 },

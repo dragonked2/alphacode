@@ -37,6 +37,8 @@ async fn read_response_body(mut response: reqwest::Response) -> Result<String> {
 /// Shared cookie jar across requests in a session.
 type CookieJar = Arc<RwLock<HashMap<String, String>>>;
 type CookieSessions = HashMap<(String, String, String), CookieJar>;
+type SessionObservations = HashMap<(String, String, String), SessionObservation>;
+type DomainCookies = HashMap<(String, String), Vec<DomainCookie>>;
 /// Stored auth headers: (owner, session, origin) -> (header name, value).
 type AuthHeaderStore = HashMap<(String, String, String), (String, String)>;
 
@@ -103,10 +105,10 @@ pub struct HttpFlowTool {
     /// Per-(owner, session, origin) exchange observations (see
     /// [`SessionObservation`]). Separate from the jar so the jar stays the one
     /// place a cookie value lives.
-    observations: Arc<RwLock<HashMap<(String, String, String), SessionObservation>>>,
+    observations: Arc<RwLock<SessionObservations>>,
     /// Cookies captured with a `Domain` attribute, kept per (owner, session)
     /// and attached to every matching host rather than one origin.
-    domain_cookies: Arc<RwLock<HashMap<(String, String), Vec<DomainCookie>>>>,
+    domain_cookies: Arc<RwLock<DomainCookies>>,
     /// Stored auth headers per (owner, session, origin): header name and
     /// full header value. Set once via `set_auth` — from a file, so the
     /// credential never has to be re-typed — and attached automatically
@@ -626,7 +628,7 @@ impl Tool for HttpFlowTool {
                 "action": {
                     "type": "string",
                     "enum": ["request", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
-                    "description": "request sends HTTP; race sends 2..=32 identical concurrent requests and returns each status/body/timing. compare_actors compares cookie sessions with a missing-object control; compare_preview compares captures offline. get_csrf extracts tokens; clear_session/show_cookies manage sessions; set_auth stores same-origin bearer auth; import_cookies seeds cookies. show_cookies accepts identity_url to report which account the session is signed in as."
+                    "description": "request sends HTTP; race sends 2..=32 concurrent requests with per-response status/body/timing. compare_actors compares cookie sessions using a missing-object control; compare_preview compares captures offline. get_csrf extracts tokens; clear_session/show_cookies manage sessions; set_auth stores bearer auth; import_cookies seeds cookies."
                 },
                 "identity_url": {"type": "string", "description": "show_cookies: a cheap JSON endpoint that names the signed-in account (e.g. https://host/api/me). Called once per session with the session's own cookies and cached, so 'is this the same user?' is measured instead of inferred. Reported as session_identity."},
                 "cookie_domain": {"type": "string", "description": "import_cookies: the capture's cookie Domain attribute (e.g. .example.com). The imported cookies then attach to every host that domain covers instead of only the origin of url. Pass it when the browser capture carried Domain= and the engagement spans sibling subdomains."},

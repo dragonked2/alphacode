@@ -876,11 +876,15 @@ async fn accept_loop(
             // `Upgrade: websocket` line arrives in a later segment would
             // otherwise be misrouted to the plain-HTTP path. Running this in the
             // spawned task also keeps a slow client from stalling the accept loop.
-            let header_preview =
-                match tokio::time::timeout(REQUEST_READ_TIMEOUT, peek_request_head(&stream)).await {
-                    Ok(Ok(head)) => head,
-                    _ => return,
-                };
+            let header_preview = match tokio::time::timeout(
+                REQUEST_READ_TIMEOUT,
+                peek_request_head(&stream),
+            )
+            .await
+            {
+                Ok(Ok(head)) => head,
+                _ => return,
+            };
 
             if is_ws_upgrade_preview(&header_preview) {
                 ws_bridge(stream, exe, no_update, bound_port, open_browser, ws_token)

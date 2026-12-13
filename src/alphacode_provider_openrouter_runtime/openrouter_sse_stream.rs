@@ -261,7 +261,7 @@ fn http_status_troubleshooting_hint(
         404 => "Hint: endpoint or model not found (HTTP 404) — check that the base URL includes the API version (usually /v1) and that the model exists on the provider (/model).".to_string(),
         402 => "Hint: payment or quota required (HTTP 402) — this model needs credits on the provider account; switch model (/model) or top up.".to_string(),
         429 => format!(
-            "Hint: rate limited (HTTP 429) — wait before retrying, or switch model (/model). Context estimate ~{} tokens.",
+            "Hint: the provider returned HTTP 429. Alphacode keeps the task checkpointed and will retry through its recovery queue; you can keep working or switch model with /model. Context estimate ~{} tokens.",
             request_estimate
         ),
         s if (500..600).contains(&s) => format!(

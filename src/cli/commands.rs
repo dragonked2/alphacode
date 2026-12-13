@@ -1111,12 +1111,16 @@ pub async fn run_usage_command(emit_json: bool) -> Result<()> {
 /// indefinitely while any todo stayed incomplete; the TUI bounds
 /// self-continuation with a no-progress budget, and the run loops now carry
 /// both budgets (see `MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES`).
-const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 25;
+// Long repository tasks routinely need more than a few dozen continuation
+// turns. Keep a generous safety ceiling by default while retaining the
+// environment override for operators who need a tighter request budget.
+const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 100;
 
 /// No-progress budget for headless run auto-poke, mirroring the TUI's
-/// `MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS` (3): stop poking when the incomplete
-/// todo set has not changed across this many consecutive pokes.
-const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 3;
+/// `MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS` (8): stop poking when the incomplete
+/// todo set has not changed across this many consecutive pokes. Keep this in
+/// line with the interactive TUI so headless work is not abandoned earlier.
+const MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES: usize = 8;
 
 /// What the run loop should do after recording an incomplete-todo poke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

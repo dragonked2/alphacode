@@ -66,7 +66,7 @@ impl crate::alphacode_app_core::provider::Provider for FailOnceProvider {
 }
 
 #[test]
-fn ordinary_provider_rate_limit_stops_after_one_recovery() {
+fn ordinary_provider_rate_limit_stops_at_its_bounded_budget() {
     let provider = Arc::new(FailOnceProvider {
         calls: Arc::new(AtomicUsize::new(0)),
         partial_text: None,
@@ -82,6 +82,17 @@ fn ordinary_provider_rate_limit_stops_after_one_recovery() {
             .unwrap(),
         Some(2)
     );
+    let budget =
+        crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget("retry-test");
+    for _ in 1..budget {
+        assert!(
+            agent
+                .maybe_continue_after_provider_error("status: 429 Too Many Requests", &mut attempts)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(attempts, budget);
     assert_eq!(
         agent
             .maybe_continue_after_provider_error("status: 429 Too Many Requests", &mut attempts)
@@ -128,7 +139,7 @@ fn continuations_preserve_original_task_across_reload() {
 }
 
 #[test]
-fn empty_post_tool_recovery_is_a_system_reminder_and_only_retries_once() {
+fn empty_post_tool_recovery_is_a_system_reminder_and_stays_bounded() {
     let _env_lock = crate::storage::lock_test_env();
     let temp_home = tempfile::tempdir().unwrap();
     let previous_home = std::env::var_os("ALPHACODE_HOME");
@@ -166,6 +177,14 @@ fn empty_post_tool_recovery_is_a_system_reminder_and_only_retries_once() {
     let prompt = agent.provider_messages();
     assert!(!crate::message::ends_with_fresh_user_turn(&prompt));
     assert!(Agent::messages_end_with_tool_result(&prompt));
+    for _ in 1..Agent::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS {
+        assert!(
+            agent
+                .maybe_continue_empty_post_tool_response(true, true, None, &mut attempts)
+                .unwrap()
+        );
+    }
+    assert_eq!(attempts, Agent::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS);
     assert!(
         !agent
             .maybe_continue_empty_post_tool_response(true, true, None, &mut attempts)
@@ -293,7 +312,7 @@ fn graphrouter_rate_limit_retries_within_budget_then_stops() {
 }
 
 #[test]
-fn non_free_provider_keeps_single_rate_limit_retry() {
+fn non_free_provider_keeps_bounded_rate_limit_retries() {
     let provider = Arc::new(FailOnceProvider {
         calls: Arc::new(AtomicUsize::new(0)),
         partial_text: None,
@@ -306,17 +325,27 @@ fn non_free_provider_keeps_single_rate_limit_retry() {
             .maybe_continue_after_provider_error(error, &mut attempts)
             .unwrap()
             .is_some(),
-        "a non-free provider still earns its single rate-limit retry"
+        "a non-free provider still earns a rate-limit retry"
     );
-    assert_eq!(attempts, 1);
+    let budget =
+        crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget("retry-test");
+    for _ in 1..budget {
+        assert!(
+            agent
+                .maybe_continue_after_provider_error(error, &mut attempts)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(attempts, budget);
     assert_eq!(
         agent
             .maybe_continue_after_provider_error(error, &mut attempts)
             .unwrap(),
         None,
-        "a non-free provider stops after one rate-limit retry"
+        "a non-free provider stops at its rate-limit retry budget"
     );
-    assert_eq!(attempts, 1);
+    assert_eq!(attempts, budget);
 }
 
 struct RestoreAlphacodeHome(Option<std::ffi::OsString>);
@@ -427,10 +456,13 @@ async fn ctf_completion_retries_actionable_work_without_looping_on_unchanged_sta
         .await
         .unwrap();
     // Initial call + the deferred-work continuation budget
-    // (MAX_INCOMPLETE_CONTINUATION_ATTEMPTS = 3) + the one bounded mission
+    // (MAX_INCOMPLETE_CONTINUATION_ATTEMPTS) + the one bounded mission
     // nudge. The todo state never changes, so every budget is spent, but
     // each is hard-bounded: the loop terminates instead of spinning.
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        Agent::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS as usize + 2
+    );
 }
 
 /// Regression for the reported behaviour: a bug-bounty request whose model
@@ -479,12 +511,12 @@ async fn security_mission_with_open_todos_is_continued_instead_of_stalling_on_qu
         .unwrap();
 
     // One call for the stalling reply, then every hard-bounded continuation
-    // budget is spent on the unchanged state: announced-tool-call (3) +
-    // deferred-work (3) + the one mission reminder. The loop must terminate
+    // budget is spent on the unchanged state: announced-tool-call and
+    // deferred-work budgets, plus one mission reminder. The loop must terminate
     // at that bound, not keep going.
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
-        8,
+        2 * Agent::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS as usize + 2,
         "an authorized security mission with actionable todos must not end on a setup question"
     );
     let continuation = agent

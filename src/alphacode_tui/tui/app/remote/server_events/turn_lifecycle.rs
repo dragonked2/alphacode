@@ -277,15 +277,18 @@ pub(super) fn apply(
             let http_status = crate::alphacode_provider_core::retry::embedded_http_status(&message);
             let local_deferral =
                 message.contains("Provider request deferred\n  status: 429\n  rate limit cooldown");
-            let provider_busy = (local_deferral
-                || match http_status {
+            // A local cooldown is an internal scheduling decision. Treating it
+            // as a provider-enforced 429 strands the pending user message and
+            // prevents independent work from continuing. Keep true endpoint
+            // responses rate-aware while allowing the local queue to recover.
+            let provider_busy =
+                (match http_status {
                     Some(status) => status == 429,
                     None => ["rate limited", "rate limit exceeded", "too many requests"]
                         .iter()
                         .any(|marker| lower.contains(marker)),
-                })
-                && !crate::alphacode_provider_core::retry::is_hard_quota_error(&lower)
-                && !crate::alphacode_app_core::agent::is_content_policy_rejection(&message);
+                }) && !crate::alphacode_provider_core::retry::is_hard_quota_error(&lower)
+                    && !crate::alphacode_app_core::agent::is_content_policy_rejection(&message);
             let failed_fallback_payload = app
                 .rate_limit_pending_message
                 .take()
@@ -302,6 +305,12 @@ pub(super) fn apply(
             if provider_busy {
                 crate::logging::warn(&format!("Provider request deferred or rejected: {message}"));
             }
+            if local_deferral {
+                // The local gate must never become a user-visible lockout.
+                // Release its client-side deadline after preserving the
+                // pending payload so the next authorized turn can proceed.
+                app.rate_limit_reset = None;
+            }
             let failed_duration = app.display_turn_duration_secs();
             app.commit_pending_streaming_assistant_message();
             if failed_duration.is_some() {
@@ -311,14 +320,9 @@ pub(super) fn apply(
             app.streaming_tool_calls.clear();
             app.batch_progress = None;
             if failover_prompt.is_none() {
-                let content = if provider_busy {
-                    let reason = if local_deferral {
-                        "Alphacode deferred this request locally because a shared request budget or cooldown is active."
-                    } else if http_status == Some(429) {
-                        "The provider endpoint returned HTTP 429."
-                    } else {
-                        "The provider reported a request limit."
-                    };
+                let content = if local_deferral {
+                    "Alphacode paused this request locally and kept it queued. Continuing when the session is ready.".to_string()
+                } else if provider_busy {
                     let retry = retry_after_secs
                         .or_else(|| {
                             crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(
@@ -326,7 +330,9 @@ pub(super) fn apply(
                             )
                         })
                         .map_or_else(|| "Retry when ready".to_string(), |secs| format!("Retry in {secs}s"));
-                    format!("{reason} {retry} or use /model to switch.")
+                    format!(
+                        "The provider reported a request limit. Your task is saved. {retry} or use /model to switch."
+                    )
                 } else {
                     message.clone()
                 };

@@ -417,7 +417,9 @@ impl Tool for InvestigationTool {
             "attempt":{"type":"object","description":"Action=record_attempt: interpretation of a completed experiment, not independent proof. Evidence IDs must already be attached from real completed receipts.","required":["id","request_fingerprint","outcome","observation","evidence_ids","at"],"properties":{
                 "id":{"type":"string"},"request_fingerprint":{"type":"string","description":"SHA-256 of the redacted request capture; does not authenticate supplied interpretations."},
                 "outcome":{"type":"string","enum":["supports","contradicts","inconclusive","blocked","paused"]},"observation":{"type":"string"},
-                "evidence_ids":{"type":"array","items":{"type":"string"}},"negative_cause":{"type":["string","null"],"enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other",null]},"at":{"type":"string"}
+                "evidence_ids":{"type":"array","items":{"type":"string"}},"negative_cause":{"type":["string","null"],"enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other",null]},
+                "positive_control_evidence":{"type":["string","null"],"description":"The exchange ID proving the tested path was reachable. Required when outcome=contradicts: a negative about a route that returned 404, an expired session, or a WAF interstitial is not evidence that a boundary held. Record inconclusive with a cause instead when the control is missing."},
+                "at":{"type":"string"}
             }},
             "reviewed_attempts":{"type":"array","items":{"type":"string"}},
             "cause":{"type":"string","enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other"]},

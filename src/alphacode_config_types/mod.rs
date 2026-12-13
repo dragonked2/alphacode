@@ -1362,7 +1362,9 @@ impl Default for ProviderConfig {
             model_picker_providers: None,
             stream_idle_timeout_secs: 300,
             stream_response_header_timeout_secs: 600,
-            stream_max_attempts: 3,
+            // Give transient streaming provider failures more recovery room;
+            // the value is still clamped by the provider retry policy.
+            stream_max_attempts: 5,
         }
     }
 }

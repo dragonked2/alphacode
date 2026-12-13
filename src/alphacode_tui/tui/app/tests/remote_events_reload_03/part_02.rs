@@ -385,6 +385,6 @@ fn remote_rate_limit_hint_is_visible_without_automatic_replay() {
     assert_eq!(last.role, "error");
     assert_eq!(
         last.content,
-        "The provider reported a request limit. Retry in 3s or use /model to switch."
+        "The provider reported a request limit. Your task is saved. Retry in 3s or use /model to switch."
     );
 }

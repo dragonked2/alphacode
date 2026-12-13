@@ -634,6 +634,7 @@ function liveToolDetail(tool: Record<string, unknown>): string | undefined {
 // History arrays can be much larger than the visible task itself.
 type TaskSource = Record<string, unknown>;
 const taskFields = ['id', 'content', 'title', 'status', 'done', 'priority', 'confidence'] as const;
+const MAX_WORKFLOW_MESSAGES = 200;
 
 function sameTaskSources(previous: TaskSource[], incoming: TaskSource[]): boolean {
   if (previous.length !== incoming.length) return false;
@@ -662,6 +663,35 @@ function sameActivity(a: NonNullable<WorkflowState['activity']>, b: NonNullable<
     return item.id === other.id && item.name === other.name &&
       item.status === other.status && item.detail === other.detail;
   });
+}
+
+function workflowFingerprint(workflow: Record<string, unknown>): string {
+  const compactText = (value: unknown) => {
+    const text = String(value ?? '');
+    if (text.length <= 512) return text;
+    return `${text.slice(0, 256)}\u2026${text.slice(-256)}:${text.length}`;
+  };
+  const swarm = Array.isArray(workflow.swarm) ? workflow.swarm : [];
+  const allMessages = Array.isArray(workflow.messages) ? workflow.messages : [];
+  const messages = allMessages.length > MAX_WORKFLOW_MESSAGES
+    ? allMessages.slice(-MAX_WORKFLOW_MESSAGES)
+    : allMessages;
+  const plan = workflow.swarm_plan;
+  const planItems = plan && typeof plan === 'object' && Array.isArray((plan as { items?: unknown[] }).items)
+    ? (plan as { items: unknown[] }).items
+        .map(item => item && typeof item === 'object'
+          ? `${String((item as Record<string, unknown>).content ?? '')}:${String((item as Record<string, unknown>).status ?? '')}`
+          : '')
+        .join('\u001f')
+    : '';
+  const swarmKey = swarm.map(item => item && typeof item === 'object'
+    ? `${String((item as Record<string, unknown>).session_id ?? (item as Record<string, unknown>).id ?? '')}:${String((item as Record<string, unknown>).status ?? '')}:${compactText((item as Record<string, unknown>).detail)}`
+    : '').join('\u001f');
+  const messageKey = messages.map((item, index) => item && typeof item === 'object'
+    ? `${String((item as Record<string, unknown>).seq ?? index)}:${String((item as Record<string, unknown>).agent ?? '')}:${String((item as Record<string, unknown>).kind ?? '')}:${compactText((item as Record<string, unknown>).text)}`
+    : '').join('\u001f');
+  return [workflow.available, workflow.detail, workflow.intention, planItems, swarmKey,
+    allMessages.length, messageKey].join('\u001e');
 }
 
 class BridgeService {
@@ -1636,7 +1666,7 @@ class BridgeService {
       const wf = data.workflow as Record<string, unknown>;
       const incoming: TaskSource[] = Array.isArray(wf.todos) ? wf.todos : [];
       const tasksChanged = !sameTaskSources(this.taskSources, incoming);
-      const snapshot = JSON.stringify([wf.available, wf.detail, wf.intention, wf.swarm_plan, wf.swarm, wf.messages]);
+      const snapshot = workflowFingerprint(wf);
       if (tasksChanged || snapshot !== this.workflowSnapshot) {
         let todos = this.workflowState.todos;
         if (tasksChanged) {
@@ -1674,7 +1704,10 @@ class BridgeService {
         }
         this.workflowSnapshot = snapshot;
         const rawSwarm = Array.isArray(wf.swarm) ? wf.swarm : [];
-        const rawMessages = Array.isArray(wf.messages) ? wf.messages : [];
+        const allMessages = Array.isArray(wf.messages) ? wf.messages : [];
+        const rawMessages = allMessages.length > MAX_WORKFLOW_MESSAGES
+          ? allMessages.slice(-MAX_WORKFLOW_MESSAGES)
+          : allMessages;
         const plan = wf.swarm_plan as { items?: Array<{ content?: string; status?: string }> } | null;
         const planItems = Array.isArray(plan?.items)
           ? plan.items.flatMap(item => typeof item?.content === 'string'
@@ -1708,7 +1741,7 @@ class BridgeService {
           activity: this.workflowActivity,
           streams: this.workflowStreams,
           swarmMessages: rawMessages.map((m: Record<string, unknown>, idx: number) => ({
-            seq: Number(m.seq ?? idx + 1),
+            seq: Number(m.seq ?? Math.max(0, allMessages.length - rawMessages.length) + idx + 1),
             agent: String(m.agent || 'agent'),
             text: String(m.text || ''),
             timestamp: typeof m.timestamp === 'number' ? m.timestamp : Date.now(),

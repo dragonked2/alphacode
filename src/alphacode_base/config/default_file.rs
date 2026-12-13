@@ -421,7 +421,7 @@ cross_provider_failover = "countdown"
 # Seconds to wait for HTTP streaming response headers. Default: 600.
 # stream_response_header_timeout_secs = 600
 # Attempts before any stream output, including the initial attempt. Default: 3.
-# stream_max_attempts = 3
+# stream_max_attempts = 5
 
 [agents]
 # Defaults for spawned helper agents (swarm workers, subagents, sidecars).

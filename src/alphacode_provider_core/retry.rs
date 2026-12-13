@@ -75,7 +75,9 @@ use crate::alphacode_provider_core::transport::{
 };
 
 /// Maximum number of attempts (initial + retries) for a single request.
-pub const MAX_ATTEMPTS: u32 = 3;
+/// A short 429/5xx burst should reach the provider's recovery window before
+/// the request is surfaced as failed, while remaining finite and backoff-bound.
+pub const MAX_ATTEMPTS: u32 = 5;
 
 /// Bound retries for streaming providers independently of ordinary HTTP tools.
 pub(crate) fn stream_max_attempts() -> u32 {
@@ -85,14 +87,16 @@ pub(crate) fn stream_max_attempts() -> u32 {
         .clamp(1, 10)
 }
 
-/// Only the GraphRouter route has an extended rate-limit recovery budget.
+/// GraphRouter gets an extended budget, while other streaming routes still
+/// receive several bounded retries so a brief provider burst does not end the
+/// task after a single failed reconnect.
 pub(crate) fn stream_rate_limit_retry_budget(provider_name: &str) -> u32 {
     if provider_name
         .eq_ignore_ascii_case(crate::alphacode_provider_metadata::GRAPHROUTER_DISPLAY_NAME)
     {
         20
     } else {
-        1
+        3
     }
 }
 
