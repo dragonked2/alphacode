@@ -84,7 +84,9 @@ mod batch;
 #[cfg(test)]
 pub(super) use batch::parse_batch_sub_outputs;
 pub(crate) use batch::{batch_subcall_intent, batch_subcall_params};
-pub(super) use batch::{parse_batch_completion_counts, parse_batch_sub_outputs_by_index};
+pub(super) use batch::{
+    interrupted_batch_outcomes, parse_batch_completion_counts, parse_batch_sub_outputs_by_index,
+};
 
 pub(super) fn summarize_unified_patch_input(patch_text: &str) -> String {
     let lines = patch_text.lines().count();

@@ -90,3 +90,13 @@ test('task focus prefers active work, then highest ready priority in plan order'
   assert.equal(workflow.taskFocus(tasks), tasks[1]);
   assert.equal(workflow.taskFocus(tasks.slice(0, 1)), undefined);
 });
+
+test('deep task jumps render a bounded page and clamp after live updates', () => {
+  const tasks = Array.from({ length: 10001 }, (_, id) => ({ id }));
+  const index = 9999;
+  const page = workflow.taskPage(tasks, Math.floor(index / workflow.TASK_PAGE_SIZE));
+  assert.ok(page.visible.includes(tasks[index]));
+  assert.ok(page.visible.length <= workflow.TASK_PAGE_SIZE);
+  assert.equal(workflow.taskPage(tasks.slice(0, 61), page.page).start, 60);
+  assert.deepEqual(workflow.taskPage([], page.page), { page: 0, pages: 1, start: 0, visible: [] });
+});

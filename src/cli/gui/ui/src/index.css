@@ -1627,6 +1627,10 @@ kbd {
 }
 
 .ac-task-focus {
+  display: block;
+  width: 100%;
+  text-align: start;
+  cursor: pointer;
   margin-block-start: .75rem;
   padding-inline-start: .65rem;
   border-inline-start: 2px solid var(--ac-gold);
@@ -1635,7 +1639,41 @@ kbd {
   overflow-wrap: anywhere;
 }
 .ac-task-focus > span { color: var(--ac-gold); font-size: .6875rem; font-weight: 600; }
-.ac-task-focus p { margin-block-start: .125rem; }
+.ac-task-focus bdi { display: block; margin-block-start: .125rem; }
+.ac-task-focus:hover bdi, .ac-task-dependency:hover, .ac-task-return:hover {
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+.ac-task-row { scroll-margin-block: 1rem; }
+.ac-task-row:focus, .ac-task-focus:focus-visible, .ac-task-dependency:focus-visible,
+.ac-task-pager button:focus-visible, .ac-task-return:focus-visible {
+  outline: 2px solid var(--ac-gold);
+  outline-offset: 1px;
+}
+.ac-task-dependency, .ac-task-return {
+  color: var(--ac-gold);
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.ac-task-return { font-size: .75rem; padding: .375rem; }
+.ac-task-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  color: var(--ac-text-muted);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+}
+.ac-task-pager button {
+  border-radius: .375rem;
+  padding: .5rem;
+  color: var(--ac-gold);
+  cursor: pointer;
+}
+.ac-task-pager button:hover:enabled { background: var(--ac-control); }
+.ac-task-pager button:disabled { color: var(--ac-text-dim); cursor: default; }
 .ac-task-filters { display: flex; flex-wrap: wrap; gap: .25rem; }
 .ac-task-filters button {
   flex: 1 0 auto;

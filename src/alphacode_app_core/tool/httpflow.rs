@@ -40,9 +40,73 @@ type CookieSessions = HashMap<(String, String, String), CookieJar>;
 /// Stored auth headers: (owner, session, origin) -> (header name, value).
 type AuthHeaderStore = HashMap<(String, String, String), (String, String)>;
 
+/// What the last exchange in one (owner, session, origin) actually did to the
+/// session, in a form that can be reported safely.
+///
+/// The jar stores values; this stores *metadata about* those values — which
+/// names arrived, which ones changed — and the previous status code. A live
+/// hunt concluded "both sessions are the same user" because a 401 was read as
+/// a permission decision when it was really a cookie that had already been
+/// replaced. Names and booleans cost a few tokens; values cost the transcript.
+#[derive(Clone, Debug, Default)]
+struct SessionObservation {
+    /// Cookie names carried by the most recent response's `Set-Cookie`.
+    last_set_cookie_names: Vec<String>,
+    /// Those names whose value *differed* from the one already in the jar —
+    /// i.e. the session was re-issued, not merely extended.
+    last_rotated_names: Vec<String>,
+    /// Status of the previous response on this origin. A 401/403 immediately
+    /// after a 2xx is a session transition, not a new authorization answer.
+    previous_status: Option<u16>,
+    /// Cached identity string for this session, filled by `show_cookies` with
+    /// `identity_url`. Fetched once and reused so an identity check is one
+    /// request, not one per status call.
+    identity: Option<String>,
+    /// The URL the cached identity came from, so a stale cache is obvious.
+    identity_source: Option<String>,
+}
+
+/// A cookie imported with an explicit `Domain` attribute.
+///
+/// `import_cookies` used to bind every capture to the single origin of `url`,
+/// so a cookie captured for `.infomaniak.com` silently failed to attach on
+/// `kdrive.infomaniak.com` — the operator had done the right thing and the
+/// tool threw it away. Honouring the `Domain` attribute is what makes a
+/// cross-subdomain capture usable.
+#[derive(Clone, Debug)]
+struct DomainCookie {
+    name: String,
+    value: String,
+    /// Leading-dot or bare domain, matched per the cookie `Domain` rule:
+    /// exact host, or any subdomain of it.
+    domain: String,
+}
+
+impl DomainCookie {
+    /// RFC 6265 domain matching: the host is the domain, or a subdomain of it.
+    fn matches_host(&self, host: &str) -> bool {
+        let domain = self.domain.trim_start_matches('.');
+        let host = host.trim_start_matches('.');
+        if domain.is_empty() {
+            return false;
+        }
+        host == domain
+            || (host.len() > domain.len()
+                && host.ends_with(domain)
+                && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+    }
+}
+
 pub struct HttpFlowTool {
     client: reqwest::Client,
     sessions: Arc<RwLock<CookieSessions>>,
+    /// Per-(owner, session, origin) exchange observations (see
+    /// [`SessionObservation`]). Separate from the jar so the jar stays the one
+    /// place a cookie value lives.
+    observations: Arc<RwLock<HashMap<(String, String, String), SessionObservation>>>,
+    /// Cookies captured with a `Domain` attribute, kept per (owner, session)
+    /// and attached to every matching host rather than one origin.
+    domain_cookies: Arc<RwLock<HashMap<(String, String), Vec<DomainCookie>>>>,
     /// Stored auth headers per (owner, session, origin): header name and
     /// full header value. Set once via `set_auth` — from a file, so the
     /// credential never has to be re-typed — and attached automatically
@@ -84,6 +148,8 @@ impl HttpFlowTool {
         Self {
             client,
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            observations: Arc::new(RwLock::new(HashMap::new())),
+            domain_cookies: Arc::new(RwLock::new(HashMap::new())),
             auth_headers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -205,6 +271,21 @@ struct HttpFlowInput {
     /// `show_cookies`: return only cookies whose name matches this string.
     #[serde(default)]
     cookie_name: Option<String>,
+    /// `show_cookies`: a cheap endpoint that returns the signed-in account as
+    /// JSON (for example `/api/me`). Called once per session and cached, so
+    /// "which identity is this session?" is answerable instead of inferred —
+    /// the inference is what produced the false "both sessions are the same
+    /// user" conclusion. Never send a credential to it; the session's own
+    /// cookies are used.
+    #[serde(default)]
+    identity_url: Option<String>,
+    /// `import_cookies`: the cookie `Domain` attribute from the capture
+    /// (for example `.example.com`). When given, the imported cookies attach
+    /// to every host that the domain covers — the operator's capture said
+    /// `Domain=.infomaniak.com` and the previous version nonetheless bound it
+    /// to one origin, silently dropping it on every sibling subdomain.
+    #[serde(default)]
+    cookie_domain: Option<String>,
 }
 
 /// A stable, non-reversible fingerprint of a cookie value: the first 8 hex
@@ -214,6 +295,75 @@ fn value_fingerprint(value: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(value.as_bytes());
     hex::encode(&digest[..4])
+}
+
+/// Pull a short, quotable account identifier out of a JSON identity response.
+///
+/// Prefers the fields that identify an *account* (`id`, `sub`, `login`,
+/// `email`, `account`, `username`, `user`) over anything else, and truncates
+/// the result so a full profile body never reaches the transcript. Returns
+/// `None` when the payload carries nothing account-shaped, so the caller can
+/// say "this endpoint does not identify an account" instead of caching a
+/// number that happens to be the first field in the object.
+fn extract_identity_hint(body: &str) -> Option<String> {
+    const MAX_IDENTITY_CHARS: usize = 120;
+    const PREFERRED: &[&str] = &[
+        "id",
+        "sub",
+        "uuid",
+        "login",
+        "email",
+        "account",
+        "account_id",
+        "username",
+        "user",
+        "user_id",
+        "name",
+    ];
+    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    // Look one level deep: identity endpoints commonly wrap the account
+    // (`{"data": {...}}`, `{"user": {...}}`), and the wrapper key is itself a
+    // useful hint (`user 1234`).
+    let mut scopes: Vec<(&str, &serde_json::Map<String, serde_json::Value>)> = Vec::new();
+    if let Some(root) = value.as_object() {
+        scopes.push(("", root));
+        for key in [
+            "data",
+            "user",
+            "account",
+            "me",
+            "profile",
+            "result",
+            "current_user",
+        ] {
+            if let Some(inner) = root.get(key).and_then(|inner| inner.as_object()) {
+                scopes.push((key, inner));
+            }
+        }
+    }
+    for (prefix, scope) in scopes {
+        for key in PREFERRED {
+            let Some(field) = scope.get(*key) else {
+                continue;
+            };
+            let rendered = match field {
+                serde_json::Value::String(text) => text.trim().to_string(),
+                serde_json::Value::Number(number) => number.to_string(),
+                _ => continue,
+            };
+            if rendered.is_empty() {
+                continue;
+            }
+            let label = if prefix.is_empty() {
+                (*key).to_string()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            let rendered: String = rendered.chars().take(MAX_IDENTITY_CHARS).collect();
+            return Some(format!("{label}={rendered}"));
+        }
+    }
+    None
 }
 
 /// One `multipart/form-data` part: a plain field (`value`), or a
@@ -445,8 +595,10 @@ impl Tool for HttpFlowTool {
                 "action": {
                     "type": "string",
                     "enum": ["request", "race", "compare_actors", "compare_preview", "get_csrf", "clear_session", "show_cookies", "set_auth", "import_cookies"],
-                    "description": "request sends HTTP; race sends 2..=32 identical concurrent requests and returns each status/body/timing. compare_actors compares cookie sessions with a missing-object control; compare_preview compares captures offline. get_csrf extracts tokens; clear_session/show_cookies manage sessions; set_auth stores same-origin bearer auth; import_cookies seeds cookies."
+                    "description": "request sends HTTP; race sends 2..=32 identical concurrent requests and returns each status/body/timing. compare_actors compares cookie sessions with a missing-object control; compare_preview compares captures offline. get_csrf extracts tokens; clear_session/show_cookies manage sessions; set_auth stores same-origin bearer auth; import_cookies seeds cookies. show_cookies accepts identity_url to report which account the session is signed in as."
                 },
+                "identity_url": {"type": "string", "description": "show_cookies: a cheap JSON endpoint that names the signed-in account (e.g. https://host/api/me). Called once per session with the session's own cookies and cached, so 'is this the same user?' is measured instead of inferred. Reported as session_identity."},
+                "cookie_domain": {"type": "string", "description": "import_cookies: the capture's cookie Domain attribute (e.g. .example.com). The imported cookies then attach to every host that domain covers instead of only the origin of url. Pass it when the browser capture carried Domain= and the engagement spans sibling subdomains."},
                 "import_cookies": {
                     "type": "array",
                     "description": "import_cookies: cookies captured outside httpflow (e.g. exported from the browser after an interactive login) as name/value pairs. They are stored in the session's jar for the origin of url — the same scoping as cookies the tool captures itself — and are never echoed back.",
@@ -591,10 +743,7 @@ impl Tool for HttpFlowTool {
                     .await
             }
             "clear_session" => self.clear_session(session_name, &ctx.session_id).await,
-            "show_cookies" => {
-                self.show_cookies(&params, session_name, &ctx.session_id)
-                    .await
-            }
+            "show_cookies" => self.show_cookies(&params, session_name, &ctx).await,
             "set_auth" => self.set_auth(&params, session_name, &ctx.session_id).await,
             "import_cookies" => self.import_cookies(&params, session_name, &ctx).await,
             _ => Err(anyhow::anyhow!(
@@ -1009,9 +1158,25 @@ impl HttpFlowTool {
         responses.sort_by_key(|response| response["index"].as_u64().unwrap_or(u64::MAX));
         if !merged_cookies.is_empty() {
             let mut jar = jar.write().await;
+            let (names, rotated) = Self::rotate_set_cookie_names(&jar, &merged_cookies);
             for (name, value) in merged_cookies {
                 jar.insert(name, value);
             }
+            drop(jar);
+            // A race is exactly where rotation matters: several concurrent
+            // responses each issuing the session cookie is how a superseded
+            // login shows up, and the observation has to come from the same
+            // place as an ordinary request's.
+            let origin = Url::parse(url)?.origin().ascii_serialization();
+            self.record_observation(
+                &ctx.session_id,
+                session_name,
+                &origin,
+                200,
+                &names,
+                &rotated,
+            )
+            .await;
         }
         let mut status_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -1054,6 +1219,77 @@ impl HttpFlowTool {
             .entry((owner.to_string(), session_name.to_string(), origin))
             .or_insert_with(|| Arc::new(RwLock::new(HashMap::new())))
             .clone())
+    }
+
+    /// Record what one response did to the session, and report a session
+    /// transition when the status dropped from 2xx to 401/403.
+    ///
+    /// Two signals come out of one place because they are the same question —
+    /// "is this response an authorization answer, or a session event?".
+    /// A 401/403 that follows a 2xx on the same session is far more often an
+    /// expired, replaced or superseded cookie than a fresh denial: the previous
+    /// request proved the request *was* authorized. Reporting it as
+    /// `expired_or_superseded` is what stops that being read as a permission
+    /// result — in the measured session it produced the conclusion "both
+    /// sessions are the same user", which then cost four turns and a false
+    /// report.
+    async fn record_observation(
+        &self,
+        owner: &str,
+        session_name: &str,
+        origin: &str,
+        status: u16,
+        set_cookie_names: &[String],
+        rotated: &[String],
+    ) -> Option<String> {
+        let key = (
+            owner.to_string(),
+            session_name.to_string(),
+            origin.to_string(),
+        );
+        let mut observations = self.observations.write().await;
+        let entry = observations.entry(key).or_default();
+        let previous = entry.previous_status;
+        entry.previous_status = Some(status);
+        entry.last_set_cookie_names = set_cookie_names.to_vec();
+        entry.last_rotated_names = rotated.to_vec();
+        let transitioned = matches!(previous, Some(prev) if (200..300).contains(&prev))
+            && matches!(status, 401 | 403);
+        if transitioned {
+            // The session demonstrably answered for itself moments ago, so an
+            // authorization denial now means the credential changed. The
+            // identity cache belongs to the old credential: drop it rather
+            // than report a stale account.
+            entry.identity = None;
+            entry.identity_source = None;
+            return Some(format!(
+                "session_state: expired_or_superseded — this session returned {previous:?} on \
+                 {origin} earlier and now returns {status}. The previous request proved the \
+                 session was authenticated, so treat this as the credential having been \
+                 replaced or expired (or a second login superseding it), not as an access \
+                 decision about the object. Re-check the session's identity before comparing \
+                 it with another session."
+            ));
+        }
+        None
+    }
+
+    /// Split `Set-Cookie` headers into names, and the subset whose value
+    /// replaced one already present (a genuine rotation rather than a re-send
+    /// of the same value).
+    fn rotate_set_cookie_names(
+        prior: &HashMap<String, String>,
+        values: &HashMap<String, String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut names: Vec<String> = values.keys().cloned().collect();
+        names.sort();
+        let mut rotated: Vec<String> = names
+            .iter()
+            .filter(|name| prior.get(*name).is_some_and(|old| old != &values[*name]))
+            .cloned()
+            .collect();
+        rotated.sort();
+        (names, rotated)
     }
 
     fn parse_cookies_from_headers(headers: &reqwest::header::HeaderMap) -> HashMap<String, String> {
@@ -1164,11 +1400,29 @@ impl HttpFlowTool {
                     );
                 }
             } else {
-                let jar = cookies.read().await;
-                if !jar.is_empty() {
-                    let cookie_header: Vec<String> =
-                        jar.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-                    request_builder = request_builder.header("cookie", cookie_header.join("; "));
+                let mut pairs: Vec<String> = {
+                    let jar = cookies.read().await;
+                    jar.iter().map(|(k, v)| format!("{}={}", k, v)).collect()
+                };
+                // Cookies imported with an explicit `Domain` attribute attach
+                // by host coverage, not by the origin the capture happened to
+                // use. Without this, an operator's `.example.com` capture was
+                // stored against one origin and silently absent on every
+                // sibling subdomain, which reads as "the session is not
+                // authenticated there" — the wrong conclusion about a working
+                // credential.
+                if let Some(host) = parsed_url.host_str() {
+                    let store = self.domain_cookies.read().await;
+                    if let Some(imported) =
+                        store.get(&(ctx.session_id.clone(), session_name.to_string()))
+                    {
+                        for cookie in imported.iter().filter(|c| c.matches_host(host)) {
+                            pairs.push(format!("{}={}", cookie.name, cookie.value));
+                        }
+                    }
+                }
+                if !pairs.is_empty() {
+                    request_builder = request_builder.header("cookie", pairs.join("; "));
                 }
             }
 
@@ -1250,13 +1504,18 @@ impl HttpFlowTool {
 
             // Store cookies from response
             let new_cookies = Self::parse_cookies_from_headers(response.headers());
-            {
+            let set_cookie_names_this_hop = {
                 let mut jar = cookies.write().await;
+                // Names and rotations are computed against the jar *before* the
+                // merge: afterwards every incoming name looks unchanged because
+                // it was just written.
+                let (names, rotated) = Self::rotate_set_cookie_names(&jar, &new_cookies);
                 for (k, v) in &new_cookies {
                     jar.insert(k.clone(), v.clone());
                     all_cookies.push(k.clone());
                 }
-            }
+                (names, rotated)
+            };
 
             // Read response body
             let body = read_response_body(response).await?;
@@ -1350,12 +1609,43 @@ impl HttpFlowTool {
                 cookies: all_cookies.clone(),
             };
 
+            // Session bookkeeping for this exchange: which cookies the response
+            // issued, which of those actually replaced an older value, and
+            // whether the status just fell from 2xx to 401/403 (a session
+            // transition, not an access decision).
+            let (issued_names, issued_rotated) = &set_cookie_names_this_hop;
+            let observation_origin = initial_origin.ascii_serialization();
+            let session_state = self
+                .record_observation(
+                    &ctx.session_id,
+                    session_name,
+                    &observation_origin,
+                    status,
+                    issued_names,
+                    issued_rotated,
+                )
+                .await;
+
             let mut output = format!(
                 "HTTP {} {}\nURL: {}\n",
                 result.status,
                 status_text(result.status),
                 result.url
             );
+
+            if !issued_rotated.is_empty() {
+                // Rotation is the signal that matters: a re-sent cookie keeps
+                // the same value and means nothing changed, while a changed
+                // value means the session was re-issued — often because a
+                // second login superseded the first.
+                output.push_str(&format!(
+                    "cookies_rotated: {} (a stored value was replaced by this response)\n",
+                    issued_rotated.join(", ")
+                ));
+            }
+            if let Some(session_state) = &session_state {
+                output.push_str(&format!("\n{session_state}\n"));
+            }
 
             if !result.redirect_chain.is_empty() {
                 output.push_str(&format!(
@@ -1709,14 +1999,72 @@ impl HttpFlowTool {
                 if !names.contains(&name) {
                     names.push(name.clone());
                 }
-                jar.insert(name, value);
+                jar.insert(name.clone(), value.clone());
             }
         }
         names.sort();
+
+        // A `Domain` attribute widens the attachment set beyond the capture's
+        // own origin. The cookies stay in this session's origin jar *and* are
+        // registered under the declared domain, so `kdrive.example.com` gets
+        // the cookie an operator captured on `.example.com`.
+        if let Some(domain) = params
+            .cookie_domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|domain| !domain.is_empty())
+        {
+            anyhow::ensure!(
+                !domain.contains('/')
+                    && !domain.contains(':')
+                    && !domain.contains(char::is_whitespace),
+                "cookie_domain must be a bare domain such as .example.com"
+            );
+            let host = parsed.host_str().unwrap_or_default();
+            anyhow::ensure!(
+                DomainCookie {
+                    name: String::new(),
+                    value: String::new(),
+                    domain: domain.to_string(),
+                }
+                .matches_host(host),
+                "cookie_domain {domain} does not cover {host}; a cookie cannot be attached \
+                 to a host outside its declared domain"
+            );
+            let values: Vec<(String, String)> = {
+                let jar = jar.read().await;
+                names
+                    .iter()
+                    .filter_map(|name| jar.get(name).map(|value| (name.clone(), value.clone())))
+                    .collect()
+            };
+            let mut store = self.domain_cookies.write().await;
+            let entry = store
+                .entry((ctx.session_id.clone(), session_name.to_string()))
+                .or_default();
+            // Replace rather than append: re-importing the same capture must not
+            // grow the header with duplicates.
+            entry.retain(|cookie| !values.iter().any(|(name, _)| name == &cookie.name));
+            for (name, value) in values {
+                entry.push(DomainCookie {
+                    name,
+                    value,
+                    domain: domain.to_string(),
+                });
+            }
+            return Ok(ToolOutput::new(format!(
+                "Imported {imported} cookie(s) into session '{session_name}' for {origin}: {}. \
+                 cookie_domain {domain} attaches them to every host that domain covers. \
+                 Values are stored, never echoed.",
+                names.join(", ")
+            )));
+        }
+
         Ok(ToolOutput::new(format!(
             "Imported {imported} cookie(s) into session '{session_name}' for {origin}: {}. \
              Values are stored, never echoed; they attach only to same-origin requests \
-             in this session.",
+             in this session. Pass cookie_domain when the capture carried a Domain \
+             attribute so sibling subdomains receive them too.",
             names.join(", ")
         )))
     }
@@ -1730,10 +2078,111 @@ impl HttpFlowTool {
             .write()
             .await
             .retain(|(session_owner, name, _), _| session_owner != owner || name != session_name);
+        // A cleared session must forget its observations too: a stale
+        // `previous_status` or cached identity would describe a credential
+        // that no longer exists and could make the next request look like a
+        // session transition.
+        self.observations
+            .write()
+            .await
+            .retain(|(session_owner, name, _), _| session_owner != owner || name != session_name);
+        self.domain_cookies
+            .write()
+            .await
+            .retain(|(session_owner, name), _| session_owner != owner || name != session_name);
         Ok(ToolOutput::new(format!(
             "Session '{}' cleared. Cookies and stored auth deleted.",
             session_name
         )))
+    }
+
+    /// Resolve and cache "which account is this session?" from a cheap JSON
+    /// identity endpoint.
+    ///
+    /// `show_cookies` is where the answer belongs, because the question it
+    /// replaces — "are these two sessions the same user?" — was previously
+    /// answered by comparing behaviour, and got it wrong. One request, cached
+    /// per session and origin, is cheaper than the four turns of inference it
+    /// replaces. Only the session's own cookies are sent; no other credential
+    /// is involved, and the identity value is truncated so a full profile
+    /// cannot end up in the transcript.
+    async fn resolve_identity(
+        &self,
+        params: &HttpFlowInput,
+        session_name: &str,
+        ctx: &ToolContext,
+    ) -> Result<Option<String>> {
+        let Some(identity_url) = params.identity_url.as_deref() else {
+            return Ok(None);
+        };
+        let parsed =
+            Url::parse(identity_url).context("identity_url must be an absolute HTTP(S) URL")?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some(),
+            "identity_url must be an absolute HTTP(S) URL"
+        );
+        super::scope::enforce_call(ctx, self.name(), &json!({ "url": identity_url }))
+            .map_err(anyhow::Error::msg)?;
+        let origin = parsed.origin().ascii_serialization();
+        let key = (
+            ctx.session_id.clone(),
+            session_name.to_string(),
+            origin.clone(),
+        );
+        {
+            let observations = self.observations.read().await;
+            if let Some(observation) = observations.get(&key)
+                && observation.identity_source.as_deref() == Some(identity_url)
+                && let Some(identity) = observation.identity.clone()
+            {
+                return Ok(Some(identity));
+            }
+        }
+
+        let jar = self
+            .get_session_cookies(&ctx.session_id, session_name, identity_url)
+            .await?;
+        let mut request = self.client.get(identity_url);
+        {
+            let jar = jar.read().await;
+            if !jar.is_empty() {
+                let cookie_header: Vec<String> = jar
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect();
+                request = request.header("cookie", cookie_header.join("; "));
+            }
+        }
+        let response = request
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .context(format!("identity check against {identity_url} failed"))?;
+        let status = status_from_response(&response);
+        let body = read_response_body(response).await?;
+        // A non-2xx identity endpoint usually means the session is not
+        // authenticated on this origin. Say that here rather than returning an
+        // empty identity, which would look like "no account information"
+        // instead of "this session is not signed in".
+        anyhow::ensure!(
+            (200..300).contains(&status),
+            "identity check against {identity_url} returned HTTP {status}; the session is \
+             probably not authenticated on {origin}. Re-run the sign-in and import the \
+             cookies again before comparing sessions."
+        );
+        let identity = extract_identity_hint(&body).ok_or_else(|| {
+            anyhow::anyhow!(
+                "identity check against {identity_url} returned HTTP {status} but no \
+                 recognisable account identifier (looked for id/login/email/account fields). \
+                 Point identity_url at an endpoint whose JSON identifies the account."
+            )
+        })?;
+
+        let mut observations = self.observations.write().await;
+        let entry = observations.entry(key).or_default();
+        entry.identity = Some(identity.clone());
+        entry.identity_source = Some(identity_url.to_string());
+        Ok(Some(identity))
     }
 
     /// Report a session's cookies compactly.
@@ -1751,8 +2200,9 @@ impl HttpFlowTool {
         &self,
         params: &HttpFlowInput,
         session_name: &str,
-        owner: &str,
+        ctx: &ToolContext,
     ) -> Result<ToolOutput> {
+        let owner = ctx.session_id.as_str();
         let sessions = self.sessions.read().await;
         let matching: Vec<_> = sessions
             .iter()
@@ -1768,7 +2218,21 @@ impl HttpFlowTool {
         }
         let include_values = params.include_values.unwrap_or(false);
         let only_name = params.cookie_name.as_deref();
+        // Resolve identity before printing, so a failed identity check is a
+        // clear error instead of a silently absent line. Cached per session.
+        let identity_line = if params.identity_url.is_some() {
+            match self.resolve_identity(params, session_name, ctx).await {
+                Ok(Some(identity)) => Some(format!("session_identity: {identity}\n")),
+                Ok(None) => None,
+                Err(error) => Some(format!("session_identity: unavailable — {error}\n")),
+            }
+        } else {
+            None
+        };
         let mut output = format!("Session '{}': cookies by origin\n", session_name);
+        if let Some(line) = &identity_line {
+            output.push_str(line);
+        }
         let mut shown = 0usize;
         let mut hidden = 0usize;
         for (origin, jar) in matching {
@@ -1792,6 +2256,29 @@ impl HttpFlowTool {
                     ));
                 }
             }
+            // Rotation is reported per origin: a value the last response on
+            // *this* origin replaced is the difference between "the cookie is
+            // still valid" and "a second login superseded this session".
+            let observations = self.observations.read().await;
+            if let Some(observation) =
+                observations.get(&(owner.to_string(), session_name.to_string(), origin.clone()))
+            {
+                if observation.last_rotated_names.is_empty() {
+                    output.push_str("  rotated_since_last_request: false\n");
+                } else {
+                    output.push_str(&format!(
+                        "  rotated_since_last_request: true ({})\n",
+                        observation.last_rotated_names.join(", ")
+                    ));
+                }
+                if !observation.last_set_cookie_names.is_empty() {
+                    output.push_str(&format!(
+                        "  last_set_cookie: {}\n",
+                        observation.last_set_cookie_names.join(", ")
+                    ));
+                }
+            }
+            drop(observations);
             hidden += jar.len().saturating_sub(shown);
         }
         if hidden > 0 && only_name.is_some() {

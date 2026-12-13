@@ -150,9 +150,11 @@ async fn record_batch_start(
     let mut progress = progress.lock().await;
     // A stop can be reset while earlier calls drain. A changed epoch
     // still cancels admission for this batch, including later writes.
-    if ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| {
-        signal.is_set() || signal.epoch() != progress.start_epoch
-    }) {
+    if ctx
+        .graceful_shutdown_signal
+        .as_ref()
+        .is_some_and(|signal| signal.is_set() || signal.epoch() != progress.start_epoch)
+    {
         return false;
     }
     if let Some(state) = progress.states.get_mut(index) {
@@ -392,9 +394,14 @@ impl Tool for BatchTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
-        let start_epoch = ctx.graceful_shutdown_signal.as_ref().map_or(0, |signal| signal.epoch());
+        let start_epoch = ctx
+            .graceful_shutdown_signal
+            .as_ref()
+            .map_or(0, |signal| signal.epoch());
         anyhow::ensure!(
-            !ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| signal.is_set()),
+            !ctx.graceful_shutdown_signal
+                .as_ref()
+                .is_some_and(|signal| signal.is_set()),
             "Batch interrupted before dispatch. No calls started."
         );
         let input = normalize_batch_input(input);
@@ -465,8 +472,10 @@ impl Tool for BatchTool {
                 }
             }
             if index < num_tools {
-                let Some(result) = self.run_subcall(&ctx, &subcalls, &progress, index, params.compact)
-                    .await else {
+                let Some(result) = self
+                    .run_subcall(&ctx, &subcalls, &progress, index, params.compact)
+                    .await
+                else {
                     break;
                 };
                 collect_result(&mut results, result, BATCH_IMAGE_BYTES);
@@ -479,7 +488,8 @@ impl Tool for BatchTool {
             // executed batch or presenting skipped calls as successful.
             let mut summary = format!(
                 "Batch interrupted. {} of {} calls started. Check effects before retrying.",
-                results.len(), num_tools
+                results.len(),
+                num_tools
             );
             let progress = progress.lock().await;
             for (index, name, _) in &subcalls {
@@ -629,8 +639,11 @@ mod tests {
             let result = BatchResult {
                 index,
                 failed: false,
-                output: ToolOutput::new(String::new())
-                    .with_labeled_image("image/png", "abcd".to_owned(), index.to_string()),
+                output: ToolOutput::new(String::new()).with_labeled_image(
+                    "image/png",
+                    "abcd".to_owned(),
+                    index.to_string(),
+                ),
                 omitted_images: 0,
             };
             collect_result(&mut results, result, 6);
@@ -665,10 +678,13 @@ mod tests {
                 ("probe_read", ToolExecutionClass::ReadOnly),
                 ("probe_write", ToolExecutionClass::Mutating),
             ] {
-                tools.insert(name.into(), Arc::new(ProbeTool {
-                    class,
-                    state: Arc::clone(&state),
-                }));
+                tools.insert(
+                    name.into(),
+                    Arc::new(ProbeTool {
+                        class,
+                        state: Arc::clone(&state),
+                    }),
+                );
             }
         }
         let batch = BatchTool::new(registry);

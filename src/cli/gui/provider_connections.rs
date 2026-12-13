@@ -302,17 +302,23 @@ impl ProviderConnections {
             }
             .into(),
         };
+        // Shared with the supervisor task: false the moment the child is reaped
+        // (including its timeout/cancel kill), so output buffered at exit cannot
+        // leave a stale `waiting_input` prompt on screen.
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut out = tokio::spawn(read_progress(
             stdout,
             self.status.clone(),
             secrets.clone(),
             method != "api_key",
+            running.clone(),
         ));
         let mut err = tokio::spawn(read_progress(
             stderr,
             self.status.clone(),
             secrets.clone(),
             method != "api_key",
+            running.clone(),
         ));
         let (input, mut inputs) = mpsc::channel::<String>(4);
         let (cancel, mut cancels) = mpsc::channel::<()>(1);
@@ -342,6 +348,9 @@ impl ProviderConnections {
                     _ = &mut timeout => { let _ = child.kill().await; break ("failed", "Sign-in timed out. Start again when ready."); },
                 }
             };
+            // The child has been reaped (normally or by kill): stop letting the
+            // readers promote a buffered prompt to `waiting_input`.
+            running.store(false, Ordering::Release);
             // A browser or helper may inherit the child's output pipes.
             if tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 let _ = tokio::join!(&mut out, &mut err);
@@ -479,13 +488,46 @@ impl ProviderConnections {
     }
 }
 
+/// Whether a chunk of forwarded CLI output shows the sign-in process waiting
+/// for the user to type something.
+///
+/// The cues are the literal prompt strings the login flows emit immediately
+/// before `read_line` (`src/cli/login.rs`): the manual OAuth callback paste, the
+/// Google client-id/secret paste, the numbered `Choose [1/2]` menus, and the
+/// "Press Enter when…" pauses. Detecting them lets the desktop surface an input
+/// box instead of a spinner that never resolves.
+///
+/// Deliberately **excluded**: the device-flow `Enter code: XXXX` line. The
+/// device flow polls the provider and never reads stdin, so treating it as a
+/// prompt would offer an input box with nothing to type into.
+const INPUT_PROMPT_CUES: &[&str] = &[
+    "callback url",
+    "authorization code",
+    "verification code",
+    "paste the full",
+    "paste your",
+    "paste your google",
+    "paste client id",
+    "choose [",
+    "press enter",
+];
+
+fn stdin_prompt_seen(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    INPUT_PROMPT_CUES.iter().any(|cue| lower.contains(cue))
+}
+
 async fn read_progress(
     mut reader: impl AsyncRead + Unpin,
     state: Arc<Mutex<ConnectionStatus>>,
     secrets: Arc<Mutex<Vec<String>>>,
     show_output: bool,
+    alive: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut buffer = [0; 1024];
+    // Detecting a prompt that straddles two reads requires looking at the
+    // stream, not just the latest chunk: keep a bounded tail of prior text.
+    let mut tail = String::new();
     while let Ok(size) = reader.read(&mut buffer).await {
         if size == 0 {
             break;
@@ -497,6 +539,22 @@ async fn read_progress(
         }
         let text =
             crate::message::strip_ansi_escape_sequences(&String::from_utf8_lossy(&buffer[..size]));
+        // Transition to `waiting_input` only while the process is still running:
+        // output buffered at exit must not leave a stale prompt on screen.
+        if alive.load(Ordering::Acquire) && stdin_prompt_seen(&format!("{tail}{text}")) {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.phase == "connecting" {
+                state.phase = "waiting_input".into();
+            }
+        }
+        tail.push_str(&text);
+        if tail.len() > 240 {
+            let mut cut = tail.len() - 240;
+            while cut < tail.len() && !tail.is_char_boundary(cut) {
+                cut += 1;
+            }
+            tail.drain(..cut);
+        }
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let mut detail = format!("{}{}", state.detail, text);
         for secret in secrets

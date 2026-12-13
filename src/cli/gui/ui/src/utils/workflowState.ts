@@ -109,3 +109,14 @@ export function todoProgress(todos: readonly TodoProgressInput[]): TodoProgress 
     percent: total === 0 ? 0 : Math.round((done / total) * 100),
   };
 }
+
+export const TASK_PAGE_SIZE = 60;
+
+/** Clamp after a live update removes tasks from the last page. */
+export function taskPage<T>(tasks: readonly T[], requested: number) {
+  const pages = Math.max(1, Math.ceil(tasks.length / TASK_PAGE_SIZE));
+  const page = Math.min(pages - 1, Math.max(0, requested));
+  const start = page * TASK_PAGE_SIZE;
+  const visible = tasks.slice(start, start + TASK_PAGE_SIZE);
+  return { page, pages, start, visible };
+}

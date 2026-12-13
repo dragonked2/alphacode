@@ -455,7 +455,7 @@ fn todo_card_payload_json(
         goals: &'a [crate::todo::TodoGoal],
     }
     serde_json::to_string(&Card { todos, plan, goals })
-    .unwrap_or_else(|_| r#"{"todos":[],"goals":[]}"#.to_string())
+        .unwrap_or_else(|_| r#"{"todos":[],"goals":[]}"#.to_string())
 }
 
 fn build_todos_view_markdown(

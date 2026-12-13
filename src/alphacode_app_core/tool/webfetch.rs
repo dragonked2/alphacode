@@ -663,6 +663,11 @@ struct WebFetchInput {
     method: Option<String>,
     headers: Option<std::collections::HashMap<String, String>>,
     body: Option<String>,
+    /// Restrict extraction to the first element matching this simple CSS
+    /// selector (`main`, `#content`, `article.body`). Scoping to the content
+    /// region is what keeps a 5 MB application shell from consuming the whole
+    /// context budget for the 400 words it actually contains.
+    selector: Option<String>,
 }
 
 impl WebFetchInput {
@@ -712,6 +717,11 @@ impl WebFetchInput {
                     .collect()
             }),
             body: get("body").and_then(Value::as_str).map(String::from),
+            selector: get("selector")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
         }
     }
 }
@@ -850,6 +860,10 @@ impl Tool for WebFetchTool {
                     "enum": ["text", "markdown", "html"],
                     "description": "Output format."
                 },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional simple CSS selector (tag, #id, .class, or tag.class). When set, only the first matching element's content is extracted, so a large application shell can be reduced to its content region."
+                },
                 "timeout": {
                     "type": "integer",
                     "description": "Timeout in seconds."
@@ -959,13 +973,18 @@ impl Tool for WebFetchTool {
                     if cacheable_get && page.status == 404 {
                         remember_dead_get(&ctx.session_id, &start_url);
                     }
-                    return Ok(ToolOutput::new(render_page(&page, format, &start_url))
-                        .with_metadata(json!({
-                            "url": page.url,
-                            "status": page.status,
-                            "redirects": page.hops,
-                            "tls_verification_disabled": false,
-                        })));
+                    return Ok(ToolOutput::new(render_page_with_selector(
+                        &page,
+                        format,
+                        &start_url,
+                        params.selector.as_deref(),
+                    ))
+                    .with_metadata(json!({
+                        "url": page.url,
+                        "status": page.status,
+                        "redirects": page.hops,
+                        "tls_verification_disabled": false,
+                    })));
                 }
                 Attempt::Redirect { status, location } => {
                     if hop == MAX_REDIRECTS {
@@ -1277,14 +1296,57 @@ impl WebFetchTool {
 }
 
 /// Format a completed fetch for the model.
+///
+/// The call site passes a selector, so production goes through
+/// [`render_page_with_selector`]; this arity is the test entry point for the
+/// unscoped path, which is what most extraction assertions exercise.
+#[cfg(test)]
 fn render_page(page: &FetchedPage, format: &str, start_url: &str) -> String {
+    render_page_with_selector(page, format, start_url, None)
+}
+
+/// [`render_page`] with optional CSS-selector scoping.
+///
+/// When `selector` matches, extraction is confined to the first matching
+/// element's content, which is how a 5 MB application shell is reduced to the
+/// few hundred words that actually matter.
+fn render_page_with_selector(
+    page: &FetchedPage,
+    format: &str,
+    start_url: &str,
+    selector: Option<&str>,
+) -> String {
+    let is_html = page.content_type.contains("text/html");
+    // Scope the body before any extraction so both `text` and `markdown` (and
+    // the SPA-shell measurement below) see the same region.
+    let scoped;
+    let source: &str = match selector.filter(|s| !s.trim().is_empty()) {
+        Some(sel) if is_html => match extract_selector(&page.body, sel) {
+            Some(fragment) => {
+                scoped = fragment;
+                &scoped
+            }
+            // A selector that matches nothing is reported, not silently
+            // ignored: the caller needs to know the path was wrong.
+            None => {
+                return format!(
+                    "Fetched {} ({:.1}KB)\nSelector `{sel}` matched no element in the response. \
+                     Re-check the selector or fetch without it.\n",
+                    page.url,
+                    page.body.len() as f64 / 1024.0,
+                );
+            }
+        },
+        _ => &page.body,
+    };
+
     let output = match format {
-        "html" => page.body.clone(),
-        "text" => html_to_text(&page.body),
+        "html" => source.to_string(),
+        "text" => html_to_text(source),
         // `markdown` and any unrecognised value both render HTML as markdown;
         // non-HTML payloads (JSON, CSV, source) pass through untouched.
-        _ if page.content_type.contains("text/html") => html_to_markdown(&page.body),
-        _ => page.body.clone(),
+        _ if is_html => html_to_markdown(source),
+        _ => source.to_string(),
     };
 
     let full_len = output.len();
@@ -1323,6 +1385,14 @@ fn render_page(page: &FetchedPage, format: &str, start_url: &str) -> String {
             MAX_SIZE
         ));
     }
+    // A page whose rendered text is tiny while its markup is large is a
+    // client-side application shell, not an empty document. Saying so is the
+    // difference between "the target has no content" (wrong) and "this needs a
+    // real browser" (actionable).
+    if let Some(shell) = detect_spa_shell(source, full_len) {
+        header.push_str(&shell);
+        header.push('\n');
+    }
     for name in ["set-cookie", "location", "content-security-policy"] {
         if let Some(value) = page.resp_headers.get(name) {
             header.push_str(name);
@@ -1336,11 +1406,38 @@ fn render_page(page: &FetchedPage, format: &str, start_url: &str) -> String {
         let saved_k = (full_len - output.len()) / 4 / 1000;
         header.push('\n');
         header.push_str(&format!(
-            "[Truncated: ~{saved_k}k tokens saved — fetch a more specific URL or anchor for the rest]"
+            "[Truncated: ~{saved_k}k tokens saved — fetch a more specific URL, add a `selector`, or anchor for the rest]"
         ));
     }
 
     format!("{header}\n\n{output}")
+}
+
+/// Minimum markup size for a document to be considered a possible SPA shell.
+const SPA_SHELL_MARKUP_BYTES: usize = 50_000;
+/// Extracted-text floor below which a large document is treated as a shell.
+const SPA_SHELL_TEXT_FLOOR: usize = 200;
+
+/// Flag a client-side application shell: little extracted text inside a large
+/// document. Returns the advisory line to place in the header, or `None` when
+/// the page has enough text to be treated as real content.
+///
+/// This is deliberately typed and non-fatal — the (small) extracted text is
+/// still returned, because "the shell plus its `<title>`/`<noscript>`" is more
+/// useful than a bare failure.
+fn detect_spa_shell(html: &str, extracted_len: usize) -> Option<String> {
+    if html.len() < SPA_SHELL_MARKUP_BYTES || extracted_len >= SPA_SHELL_TEXT_FLOOR {
+        return None;
+    }
+    let scripts = html_regex::script()
+        .map(|re| re.find_iter(html).count())
+        .unwrap_or(0);
+    Some(format!(
+        "(client-side application shell: {extracted_len} chars of text in a {}KB document, \
+         {scripts} <script> block(s). Re-fetching or adding a `selector` cannot help; use the \
+         browser tool to render it, or fetch the API the app calls.)",
+        html.len() / 1024
+    ))
 }
 
 /// Truncate at a char boundary, preferring to cut at the last newline so the tail
@@ -1719,6 +1816,210 @@ pub(crate) fn html_to_markdown(html: &str) -> String {
     // collapse now skips fence interiors, so a stack trace keeps its spacing.
     md = restore_code_blocks(&code_blocks, &md);
     collapse_whitespace(&md, whitespace).trim().to_string()
+}
+
+/// Scope an HTML document to the first element matching a simple CSS selector.
+///
+/// Supports the subset that covers how content regions are actually marked up:
+/// a bare tag (`main`), an id (`#content`), a class (`.article-body`), and the
+/// `tag.class`/`tag#id` combination. Attribute selectors, descendant
+/// combinators and pseudo-classes are out of scope — this is a context-budget
+/// tool, not a CSS engine, and a wrong match is worse than no match, so an
+/// unrecognised selector returns `None`.
+///
+/// Matching is on the opening tag; the returned fragment is the element's
+/// outer HTML (opening tag through its matching close, honouring nesting of the
+/// same tag). It is then run through the normal extraction pipeline.
+fn extract_selector(html: &str, selector: &str) -> Option<String> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return None;
+    }
+    // Split `tag#id` / `tag.class` / `#id` / `.class` / `tag`.
+    let (tag, id, class) = parse_simple_selector(sel)?;
+    let opening = html_regex::tag()?;
+    for mat in opening.find_iter(html) {
+        let raw = mat.as_str();
+        // Only opening tags carry an element we can scope to.
+        if raw.starts_with("</") || raw.starts_with("<!") {
+            continue;
+        }
+        let Some(name) = tag_name(raw) else {
+            continue;
+        };
+        if let Some(want) = tag.as_deref()
+            && !name.eq_ignore_ascii_case(want)
+        {
+            continue;
+        }
+        if let Some(want) = id.as_deref()
+            && attribute_value(raw, "id") != Some(want)
+        {
+            continue;
+        }
+        if let Some(want) = class.as_deref()
+            && !attribute_tokens(raw, "class").any(|c| c == want)
+        {
+            continue;
+        }
+        // Found the element; take its outer HTML by counting same-name
+        // open/close tags so a nested `<div>` does not end it early.
+        let start = mat.start();
+        let end = element_end(html, start, &name, &opening)?;
+        return Some(html[start..end].to_string());
+    }
+    None
+}
+
+/// Parse a simple CSS selector into `(tag, id, class)`.
+///
+/// Returns `None` for a selector this extractor cannot honour, so the caller
+/// reports "matched no element" rather than silently returning the whole page.
+fn parse_simple_selector(sel: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let mut rest = sel.trim();
+    // A tag is a leading run of name characters.
+    let tag_len = rest.find(|c| c == '#' || c == '.').unwrap_or(rest.len());
+    let (tag, tail) = rest.split_at(tag_len);
+    rest = tail;
+    let mut id = None;
+    let mut class = None;
+    while !rest.is_empty() {
+        let (kind, remainder) = rest.split_at(1);
+        let name_len = remainder
+            .find(|c| c == '#' || c == '.')
+            .unwrap_or(remainder.len());
+        let (name, remainder) = remainder.split_at(name_len);
+        if name.is_empty() || !name.chars().all(is_css_name_char) {
+            return None;
+        }
+        match kind {
+            "#" if id.is_none() => id = Some(name.to_string()),
+            "." if class.is_none() => class = Some(name.to_string()),
+            _ => return None,
+        }
+        rest = remainder;
+    }
+    if tag.is_empty() && id.is_none() && class.is_none() {
+        return None;
+    }
+    if !tag.is_empty() && !tag.chars().all(is_css_name_char) {
+        return None;
+    }
+    Some(((!tag.is_empty()).then(|| tag.to_string()), id, class))
+}
+
+/// Characters permitted inside a CSS identifier for our purposes.
+fn is_css_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')
+}
+
+/// The lowercased element name from an opening tag's raw text.
+fn tag_name(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('<')?.trim_start_matches('/');
+    let name: String = inner
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    (!name.is_empty()).then(|| name)
+}
+
+/// Value of a (double- or single-quoted, or bare) attribute in a tag's text.
+fn attribute_value<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    let lower = raw.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let at = from + rel;
+        // Require a word boundary before the attribute name, so `data-id`
+        // does not satisfy a request for `id`.
+        let preceded_ok = at == 0
+            || !raw[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if preceded_ok {
+            let value_start = at + needle.len();
+            let value = &raw[value_start..];
+            let value = value.trim_start();
+            return Some(match value.chars().next()? {
+                q @ ('"' | '\'') => value[1..].split(q).next().unwrap_or(""),
+                _ => value
+                    .split(|c: char| c.is_whitespace() || c == '>')
+                    .next()
+                    .unwrap_or(""),
+            });
+        }
+        from = at + needle.len();
+    }
+    None
+}
+
+/// Whitespace-separated tokens of an attribute value (used for `class`).
+fn attribute_tokens<'a>(raw: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
+    attribute_value(raw, name).unwrap_or("").split_whitespace()
+}
+
+/// Find the end (byte offset, exclusive) of the element whose opening tag
+/// begins at `start`, by counting same-name opening and closing tags.
+///
+/// A same-name nested element increments the depth, so the outer element's
+/// true close is returned rather than the first inner one.
+fn element_end(html: &str, start: usize, name: &str, tag: &regex::Regex) -> Option<usize> {
+    // Depth 1 is the element whose opening tag begins at `start`.
+    let mut depth = 1usize;
+    for mat in tag.find_iter(&html[start..]) {
+        let raw = mat.as_str();
+        let Some(found) = tag_name(raw) else {
+            continue;
+        };
+        if !found.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        if raw.starts_with("<!") {
+            continue;
+        }
+        let absolute = start + mat.start();
+        if absolute == start {
+            // The opening tag we came here for is already counted.
+            if raw.ends_with("/>") || is_void_element(name) {
+                return Some(start + mat.end());
+            }
+            continue;
+        }
+        if raw.starts_with("</") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(start + mat.end());
+            }
+        } else if raw.ends_with("/>") || is_void_element(name) {
+            // Self-closing or void: opens and closes in one tag, no change.
+        } else {
+            depth += 1;
+        }
+    }
+    // Unclosed element: take the rest of the document rather than nothing.
+    Some(html.len())
+}
+
+/// HTML void elements, which never have a closing tag.
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
 }
 
 /// Placeholder that survives the inline-element passes untouched.

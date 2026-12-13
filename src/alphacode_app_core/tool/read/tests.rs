@@ -783,16 +783,25 @@ async fn large_line_page_resumes_at_next_utf8_line_without_rescanning() {
     std::fs::write(dir.path().join("large.log"), format!("{prefix}{next}")).unwrap();
     let ctx = make_ctx(dir.path().to_path_buf());
     let tool = ReadTool::new();
-    let page = tool.execute(
-        json!({"file_path": "large.log", "offset": 89999, "limit": 1}),
-        ctx.clone(),
-    ).await.unwrap();
+    let page = tool
+        .execute(
+            json!({"file_path": "large.log", "offset": 89999, "limit": 1}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
     assert_eq!(page.metadata.unwrap()["next_line_byte"], prefix.len());
-    assert!(page.output.contains(&format!("byte_offset={}", prefix.len())));
-    let tail = tool.execute(
-        json!({"file_path": "large.log", "byte_offset": prefix.len()}),
-        ctx,
-    ).await.unwrap();
+    assert!(
+        page.output
+            .contains(&format!("byte_offset={}", prefix.len()))
+    );
+    let tail = tool
+        .execute(
+            json!({"file_path": "large.log", "byte_offset": prefix.len()}),
+            ctx,
+        )
+        .await
+        .unwrap();
     assert_eq!(tail.output, next);
 }
 
@@ -805,7 +814,11 @@ async fn page_lookahead_stops_before_consuming_a_giant_unreturned_line() {
     std::fs::write(&path, format!("{prefix}{}", "b".repeat(128 * 1024))).unwrap();
     let file = tokio::fs::File::open(&path).await.unwrap();
     let mut reader = tokio::io::BufReader::with_capacity(1024, file);
-    let range = NormalizedReadRange { offset: 0, limit: 2, style: ReadRangeStyle::OffsetLimit };
+    let range = NormalizedReadRange {
+        offset: 0,
+        limit: 2,
+        style: ReadRangeStyle::OffsetLimit,
+    };
     let page = read_text_range(&mut reader, range, 256).await.unwrap();
     assert_eq!(page.lines_observed, 1);
     assert_eq!(page.next_line_byte, Some(prefix.len()));
@@ -819,7 +832,9 @@ async fn cancelled_multi_read_does_not_return_inline_failures_as_success() {
     let signal = crate::alphacode_agent_runtime::InterruptSignal::new();
     signal.fire();
     ctx.graceful_shutdown_signal = Some(signal);
-    let result = ReadTool::new().execute(json!({"paths":["a.log", "b.log"]}), ctx).await;
+    let result = ReadTool::new()
+        .execute(json!({"paths":["a.log", "b.log"]}), ctx)
+        .await;
     assert!(result.is_err());
 }
 
@@ -840,7 +855,9 @@ async fn directory_byte_budget_keeps_complete_names_and_contiguous_offsets() {
             limit: 10,
             style: ReadRangeStyle::OffsetLimit,
         };
-        let page = read_directory(dir.path(), "folder", range, 360).await.unwrap();
+        let page = read_directory(dir.path(), "folder", range, 360)
+            .await
+            .unwrap();
         assert!(page.output.len() <= 360);
         let meta = page.metadata.unwrap();
         let count = meta["entries"].as_u64().unwrap() as usize;
@@ -854,7 +871,10 @@ async fn directory_byte_budget_keeps_complete_names_and_contiguous_offsets() {
             break;
         }
         assert_eq!(meta["next_offset"], offset);
-        assert!(page.output.contains(&format!("offset={offset} and limit=10")));
+        assert!(
+            page.output
+                .contains(&format!("offset={offset} and limit=10"))
+        );
     }
     assert_eq!(expected, seen);
 }
@@ -862,7 +882,13 @@ async fn directory_byte_budget_keeps_complete_names_and_contiguous_offsets() {
 #[test]
 fn filename_suggestions_keep_the_best_three_candidates() {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["notes1.txt", "notes2.txt", "notes3.txt", "notes4.txt", "notes.txt"] {
+    for name in [
+        "notes1.txt",
+        "notes2.txt",
+        "notes3.txt",
+        "notes4.txt",
+        "notes.txt",
+    ] {
         std::fs::write(dir.path().join(name), "").unwrap();
     }
     let suggestions = find_similar_files(&dir.path().join("NOTES.txt"));

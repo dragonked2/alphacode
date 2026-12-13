@@ -15,6 +15,7 @@ import { useApp } from './context/AppContext';
 import { useTranslation } from './i18n/useTranslation';
 import { WifiOff } from 'lucide-react';
 import { bridge, reconcileToolCalls } from './services/bridge';
+import { needsManualAuthInput, parseProviderConnectionBanner } from './utils/providerAuth';
 import { handleDesktopClose } from './utils/windowLifecycle';
 import { shouldAutoOpenWorkflow } from './utils/workflowState';
 import { mergeTranscriptMessages } from './utils/transcriptMerge';
@@ -59,9 +60,6 @@ interface Chat {
 }
 
 const UUID_TITLE_RE = /^(?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const OAUTH_URL_RE = /https:\/\/[^\s]+/i;
-const NEEDS_MANUAL_AUTH_INPUT_RE =
-  /(?:callback url\s*:|authorization code\s*:|verification code\s*:|enter (?:verification |auth )?code\s*:|paste .*below)/i;
 const GREETING_ONLY_RE =
   /^(?:hi|hello|hey|yo|test|ping|اهلا|أهلا|أهلاً|هلا|مرحبا|مرحباً|السلام عليكم|سلام|ازيك|ازيكم|هاي|صباح الخير|مساء الخير)[!?.؟،\s]*$/i;
 
@@ -165,27 +163,6 @@ function resolveReadableChatTitle(opts: {
   const msgTitle = opts.messages ? extractTitleFromMessages(opts.messages) : undefined;
   if (msgTitle) return msgTitle;
   return fallbackShortChatTitle(opts.id, opts.workingDir);
-}
-
-function parseProviderConnectionBanner(detail?: string) {
-  const text = (detail || '').trim();
-  const urlMatch = text.match(OAUTH_URL_RE);
-  const authUrl = urlMatch ? urlMatch[0] : null;
-  const lines = text
-    .split(/\r?\n/)
-    .map(l => l.trim())
-    .filter(
-      l =>
-        l &&
-        !OAUTH_URL_RE.test(l) &&
-        !l.includes('--no-browser') &&
-        !l.includes('alphacode desktop app is not required') &&
-        !l.includes('will prompt for the callback URL instead'),
-    );
-  const summary =
-    lines[lines.length - 1] ||
-    (authUrl ? 'Complete sign-in in your browser…' : 'Connecting…');
-  return { authUrl, summary };
 }
 
 /** Suspense fallback for lazily loaded dialogs: a skeleton card in the shared
@@ -1360,9 +1337,7 @@ export default function App() {
 
       {providerConnection && (providerConnection.phase === 'connecting' || providerConnection.phase === 'waiting_input') && (() => {
         const { authUrl, summary } = parseProviderConnectionBanner(providerConnection.detail);
-        const needsManualInput =
-          providerConnection.phase === 'waiting_input' ||
-          NEEDS_MANUAL_AUTH_INPUT_RE.test(providerConnection.detail || '');
+        const needsManualInput = needsManualAuthInput(providerConnection.detail, providerConnection.phase);
         return (
           <div className="bg-[var(--ac-gold-soft)] border-b border-[var(--ac-gold)]/30 px-4 py-2 flex items-center justify-between gap-3 text-xs animate-fadeIn z-30">
             <div className="flex items-center gap-2 min-w-0 flex-1 text-[var(--ac-gold)]">

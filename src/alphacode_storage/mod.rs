@@ -894,7 +894,11 @@ fn interrupted_snapshot_read_does_not_replace_primary_or_consult_backup() {
         &path,
         |_| panic!("unexpected recovery"),
         true,
-        |_| Ok(Err(serde_json::Error::io(std::io::Error::other("interrupted read")))),
+        |_| {
+            Ok(Err(serde_json::Error::io(std::io::Error::other(
+                "interrupted read",
+            ))))
+        },
     );
     assert!(result.is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "42");
@@ -910,7 +914,10 @@ fn streamed_snapshot_preserves_primary_on_late_serialization_failure() {
     let invalid_keys = std::collections::BTreeMap::from([((1, 2), "invalid")]);
     // Force the first field through the buffer before the bad map key.
     assert!(write_json_fast(&path, &("pending".repeat(32_768), invalid_keys)).is_err());
-    assert_eq!(std::fs::read(&path).unwrap(), serde_json::to_vec(&original).unwrap());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        serde_json::to_vec(&original).unwrap()
+    );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 

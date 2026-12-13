@@ -908,3 +908,73 @@ async fn set_auth_attaches_the_stored_credential_without_retyping_it() {
         "the stored credential must reach the server byte-exact"
     );
 }
+
+#[test]
+fn cross_subdomain_cookies_attach_by_declared_domain() {
+    // A capture whose Domain attribute was `.example.com` must attach on the
+    // sibling subdomain, not only on the origin the capture happened to use.
+    let cookie = DomainCookie {
+        name: "sid".into(),
+        value: "abc".into(),
+        domain: ".example.com".into(),
+    };
+    assert!(cookie.matches_host("kdrive.example.com"));
+    assert!(cookie.matches_host("example.com"));
+    assert!(cookie.matches_host("a.b.example.com"));
+    // A bare domain in the capture means the same thing as a dotted one.
+    let bare = DomainCookie {
+        name: "sid".into(),
+        value: "abc".into(),
+        domain: "example.com".into(),
+    };
+    assert!(bare.matches_host("kdrive.example.com"));
+    // Suffix collisions must not match: `notexample.com` is a different site.
+    assert!(!cookie.matches_host("notexample.com"));
+    assert!(!cookie.matches_host("example.com.evil.test"));
+    assert!(!cookie.matches_host("other.test"));
+}
+
+#[test]
+fn rotation_is_a_changed_value_not_a_reissued_name() {
+    // Renewing an expiry re-sends the same value: not a rotation. A changed
+    // value is what means "this session was re-issued".
+    let prior = HashMap::from([("sid".to_string(), "same".to_string())]);
+    let resent = HashMap::from([("sid".to_string(), "same".to_string())]);
+    let (names, rotated) = HttpFlowTool::rotate_set_cookie_names(&prior, &resent);
+    assert_eq!(names, vec!["sid".to_string()]);
+    assert!(rotated.is_empty(), "a re-sent value is not a rotation");
+
+    let replaced = HashMap::from([("sid".to_string(), "different".to_string())]);
+    let (_, rotated) = HttpFlowTool::rotate_set_cookie_names(&prior, &replaced);
+    assert_eq!(rotated, vec!["sid".to_string()]);
+
+    // First sight of a cookie is not a rotation: nothing was replaced.
+    let (names, rotated) = HttpFlowTool::rotate_set_cookie_names(&HashMap::new(), &replaced);
+    assert_eq!(names, vec!["sid".to_string()]);
+    assert!(
+        rotated.is_empty(),
+        "a first-issued cookie is not a rotation"
+    );
+}
+
+#[test]
+fn identity_hint_prefers_account_fields_and_stays_short() {
+    assert_eq!(
+        extract_identity_hint(r#"{"id":3489657,"name":"Example User"}"#).as_deref(),
+        Some("id=3489657")
+    );
+    // A wrapper names which object the identity came from.
+    assert_eq!(
+        extract_identity_hint(r#"{"data":{"login":"owner@example.test"}}"#).as_deref(),
+        Some("data.login=owner@example.test")
+    );
+    // Nothing account-shaped: report nothing rather than a random field.
+    assert_eq!(extract_identity_hint(r#"{"ok":true}"#), None);
+    assert_eq!(extract_identity_hint("not json"), None);
+    let long = format!(r#"{{"email":"{}"}}"#, "a".repeat(400));
+    let hint = extract_identity_hint(&long).expect("email is account-shaped");
+    assert!(
+        hint.chars().count() <= 128,
+        "an identity hint must stay quotable: {hint}"
+    );
+}

@@ -316,7 +316,11 @@ impl Tool for ReadTool {
                         .ok_or_else(|| anyhow::anyhow!("one read per requested path"))?;
                     pending[slot] = Some(result);
                 };
-                if ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| signal.is_set()) {
+                if ctx
+                    .graceful_shutdown_signal
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_set())
+                {
                     anyhow::bail!("Read interrupted.");
                 }
                 match read_out {
@@ -365,7 +369,11 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
     // field `file_path`" for a call that named the file correctly — and
     // `read` is the tool a model reaches for to recover, so a failed read
     // costs the whole turn.
-    if ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| signal.is_set()) {
+    if ctx
+        .graceful_shutdown_signal
+        .as_ref()
+        .is_some_and(|signal| signal.is_set())
+    {
         anyhow::bail!("Read interrupted.");
     }
     let params = ReadInput::from_value(&input)?;
@@ -561,11 +569,14 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
         output.push_str(&format!("\n[{continuation_hint} more lines remain]"));
     }
 
-    if budget == TEXT_PAGE_BYTES && range_read.first_clipped_byte.is_none()
+    if budget == TEXT_PAGE_BYTES
+        && range_read.first_clipped_byte.is_none()
         && let Some(next) = range_read.next_line_byte
         && next >= 1024 * 1024
     {
-        output.push_str(&format!("\n[For raw text without line numbers, seek with byte_offset={next}.]"));
+        output.push_str(&format!(
+            "\n[For raw text without line numbers, seek with byte_offset={next}.]"
+        ));
     }
     if let Some(next) = range_read.first_clipped_byte {
         output.push_str(&format!(
@@ -812,7 +823,8 @@ async fn skip_lines(
                 skipped = target;
                 memchr::memchr_iter(b'\n', bytes)
                     .nth(needed - 1)
-                    .context("Missing line boundary in read buffer")? + 1
+                    .context("Missing line boundary in read buffer")?
+                    + 1
             }
         } else {
             let mut consumed = bytes.len();
@@ -1090,7 +1102,10 @@ fn file_name_similarity_score(name: &str, target: &str) -> usize {
         } else {
             0
         };
-        let target_stem = target_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let target_stem = target_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
         let name_stem = name_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
 
         if !target_stem.is_empty() && !name_stem.is_empty() {

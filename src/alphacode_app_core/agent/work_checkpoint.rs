@@ -66,7 +66,10 @@ impl<'a> TaskSample<'a> {
     }
 
     fn labels(&self) -> Vec<String> {
-        self.entries.iter().map(|(_, text)| clip(text, 160)).collect()
+        self.entries
+            .iter()
+            .map(|(_, text)| clip(text, 160))
+            .collect()
     }
 }
 
@@ -97,34 +100,69 @@ pub(super) fn standalone_reply(text: &str) -> bool {
     if text.len() > 96 {
         return false;
     }
-    let cue = text.trim().trim_end_matches(['.', '!', '?', '\u{061f}', '\u{ff1f}', '\u{3002}']).trim();
+    let cue = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '\u{061f}', '\u{ff1f}', '\u{3002}'])
+        .trim();
     crate::prompt::looks_like_trivial_chat(cue)
         || [
-            "thanks", "thank you", "thanks a lot", "thank you very much",
-            "status", "status only", "just a status update", "progress update only",
-            "status update only", "just the status", "status update", "what's the status",
-            "what is the status", "how far along are you", "what's left", "what remains",
-            "pause", "pause here", "stop", "stop here", "stop working",
-            "do not continue", "don't continue", "pause for now", "please pause",
-            "please stop", "stop for now", "stop now", "hold on", "wait for me",
-            "wait for my approval", "wait for my confirmation",
+            "thanks",
+            "thank you",
+            "thanks a lot",
+            "thank you very much",
+            "status",
+            "status only",
+            "just a status update",
+            "progress update only",
+            "status update only",
+            "just the status",
+            "status update",
+            "what's the status",
+            "what is the status",
+            "how far along are you",
+            "what's left",
+            "what remains",
+            "pause",
+            "pause here",
+            "stop",
+            "stop here",
+            "stop working",
+            "do not continue",
+            "don't continue",
+            "pause for now",
+            "please pause",
+            "please stop",
+            "stop for now",
+            "stop now",
+            "hold on",
+            "wait for me",
+            "wait for my approval",
+            "wait for my confirmation",
             "\u{0627}\u{0646}\u{062a}\u{0638}\u{0631}",
             "\u{0627}\u{0644}\u{062d}\u{0627}\u{0644}\u{0629} \u{0641}\u{0642}\u{0637}",
-            "\u{0634}\u{0643}\u{0631}\u{0627}", "\u{062a}\u{0648}\u{0642}\u{0641}",
-            "\u{8c22}\u{8c22}", "\u{6682}\u{505c}",
-        ].iter().any(|candidate| cue.eq_ignore_ascii_case(candidate))
+            "\u{0634}\u{0643}\u{0631}\u{0627}",
+            "\u{062a}\u{0648}\u{0642}\u{0641}",
+            "\u{8c22}\u{8c22}",
+            "\u{6682}\u{505c}",
+        ]
+        .iter()
+        .any(|candidate| cue.eq_ignore_ascii_case(candidate))
 }
 
 fn user_text(block: &ContentBlock) -> Option<&str> {
-    let ContentBlock::Text { text, .. } = block else { return None };
-    let text = text.split_once("<system-reminder>")
-        .map_or(text.as_str(), |(before, _)| before).trim();
+    let ContentBlock::Text { text, .. } = block else {
+        return None;
+    };
+    let text = text
+        .split_once("<system-reminder>")
+        .map_or(text.as_str(), |(before, _)| before)
+        .trim();
     (!text.is_empty()
         && !text.starts_with("[System reminder:")
         && !text.starts_with("# System Reminder")
         && !text.starts_with("[automated ")
         && !crate::todo::is_auto_poke_message(text))
-        .then_some(text)
+    .then_some(text)
 }
 
 /// Tool results use the user role too. A status lookup after a pause or
@@ -135,11 +173,18 @@ pub(super) fn standalone_turn(messages: &[StoredMessage]) -> bool {
             continue;
         }
         if !message.content.is_empty()
-            && message.content.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            && message
+                .content
+                .iter()
+                .all(|b| matches!(b, ContentBlock::ToolResult { .. }))
         {
             continue;
         }
-        if !message.content.iter().all(|b| matches!(b, ContentBlock::Text { .. })) {
+        if !message
+            .content
+            .iter()
+            .all(|b| matches!(b, ContentBlock::Text { .. }))
+        {
             return false;
         }
         let mut parts = message.content.iter().filter_map(user_text);
@@ -178,7 +223,12 @@ fn resumed_request(messages: &[StoredMessage]) -> Option<(usize, String)> {
             continue;
         };
         let last = parts.next_back();
-        if last.is_none() && message.content.iter().all(|b| matches!(b, ContentBlock::Text { .. })) {
+        if last.is_none()
+            && message
+                .content
+                .iter()
+                .all(|b| matches!(b, ContentBlock::Text { .. }))
+        {
             if resume_cue(first) {
                 resuming = true;
                 continue;
@@ -265,7 +315,11 @@ impl WorkCheckpoint {
             match task.status.as_str() {
                 "blocked" => blocked.consider(task, 2),
                 "in_progress" | "pending" => {
-                    if task.blocked_by.iter().any(|id| !completed.contains(id.as_str())) {
+                    if task
+                        .blocked_by
+                        .iter()
+                        .any(|id| !completed.contains(id.as_str()))
+                    {
                         blocked.consider(task, 2);
                     } else {
                         ready.consider(task, 4);
@@ -400,17 +454,28 @@ mod tests {
     fn conversational_turns_leave_the_previous_task_available_for_resume() {
         let mut history = vec![user("Finish the layout"), user("Status only?")];
         assert!(standalone_turn(&history));
-        history.push(user("<system-reminder>automatic reminder</system-reminder>"));
+        history.push(user(
+            "<system-reminder>automatic reminder</system-reminder>",
+        ));
         assert!(standalone_turn(&history));
         history.push(user("Thanks!"));
         history.push(user("pause here"));
         assert!(standalone_turn(&history));
         history.push(user("continue"));
         assert!(!standalone_turn(&history));
-        assert_eq!(resumed_request(&history), Some((0, "Finish the layout".into())));
-        assert_eq!(super::super::prompting::latest_task_text(&history).as_deref(), Some("Finish the layout"));
+        assert_eq!(
+            resumed_request(&history),
+            Some((0, "Finish the layout".into()))
+        );
+        assert_eq!(
+            super::super::prompting::latest_task_text(&history).as_deref(),
+            Some("Finish the layout")
+        );
         history.push(user("Status only?"));
-        assert_eq!(super::super::prompting::latest_task_text(&history).as_deref(), Some("Status only?"));
+        assert_eq!(
+            super::super::prompting::latest_task_text(&history).as_deref(),
+            Some("Status only?")
+        );
     }
 
     #[test]
@@ -423,17 +488,26 @@ mod tests {
         assert!(standalone_turn(&history));
         history.push(user("resume"));
         assert!(!standalone_turn(&history));
-        assert_eq!(resumed_request(&history), Some((0, "Finish the layout".into())));
-        assert!(!standalone_reply("Please pause the timer and save the file"));
+        assert_eq!(
+            resumed_request(&history),
+            Some((0, "Finish the layout".into()))
+        );
+        assert!(!standalone_reply(
+            "Please pause the timer and save the file"
+        ));
         assert!(!standalone_reply("Status update, then finish the layout"));
     }
 
     #[test]
     fn standalone_detection_does_not_override_compound_requests() {
-        assert!(!standalone_turn(&[user("Thanks! Continue fixing the layout.")]));
+        assert!(!standalone_turn(&[user(
+            "Thanks! Continue fixing the layout."
+        )]));
         assert!(!standalone_turn(&[user("Stop here and write a summary")]));
         let mut multipart = user("Hello");
-        multipart.content.extend(Message::user("Fix the layout").content);
+        multipart
+            .content
+            .extend(Message::user("Fix the layout").content);
         assert!(!standalone_turn(&[multipart]));
         assert!(standalone_turn(&[user("\u{8c22}\u{8c22}\u{3002}")]));
     }
@@ -535,9 +609,14 @@ mod tests {
     fn desktop_poke_recovers_the_request_instead_of_the_command() {
         let messages = [
             user("Finish the editor layout"),
-            user("Continue working on the remaining incomplete todos/tasks in this session and report progress when done."),
+            user(
+                "Continue working on the remaining incomplete todos/tasks in this session and report progress when done.",
+            ),
         ];
-        assert_eq!(resumed_request(&messages), Some((0, "Finish the editor layout".into())));
+        assert_eq!(
+            resumed_request(&messages),
+            Some((0, "Finish the editor layout".into()))
+        );
     }
 
     #[test]
@@ -550,7 +629,9 @@ mod tests {
         urgent.priority = "high".into();
         list.push(urgent);
         let mut state = WorkCheckpoint::default();
-        state.update("a", &list, || Some(format!("Goal {} keep drafts", "x".repeat(500))));
+        state.update("a", &list, || {
+            Some(format!("Goal {} keep drafts", "x".repeat(500)))
+        });
         let prompt = state.reminder("a");
         assert!(prompt.contains(r#""open_count":102"#));
         assert!(prompt.contains(r#""open_sample":["active","urgent","item-0","item-1"]"#));

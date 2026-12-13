@@ -1,8 +1,8 @@
-import { useId, useMemo, useState } from 'react';
+import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Ban, ChevronDown, ChevronRight, CheckSquare, Loader2, Square, Bot, Cpu, X, XCircle } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus } from '../../services/bridge';
-import { taskFocus, todoProgress, visibleActivity } from '../../utils/workflowState';
+import { TASK_PAGE_SIZE, taskFocus, taskPage, todoProgress, visibleActivity } from '../../utils/workflowState';
 import { cn } from '../../utils/helpers';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 
@@ -23,7 +23,10 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
   const tabGroupId = useId();
   const panelId = `${tabGroupId}-panel`;
 
-  const doneTodos = workflow.todos.filter(t => t.done).length;
+  const doneTodos = useMemo(
+    () => workflow.todos.reduce((sum, todo) => sum + Number(todo.done), 0),
+    [workflow.todos],
+  );
   const totalTodos = workflow.todos.length;
 
   return (
@@ -141,26 +144,66 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
   );
 }
 
-function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
+const TodosTab = memo(function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
   const { t, lang } = useTranslation();
   const isAr = lang === 'ar';
   const [filter, setFilter] = useState<'all' | 'open' | 'waiting'>('all');
   const [query, setQuery] = useState('');
-  const [limit, setLimit] = useState(60);
+  const [requested, setRequested] = useState(0);
+  const [origin, setOrigin] = useState<{
+    query: string; filter: typeof filter; page: number; id?: string;
+  } | null>(null);
+  const [target, setTarget] = useState<{ id: string } | null>(null);
+  const targetRow = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!target) return;
+    targetRow.current?.focus({ preventScroll: true });
+    targetRow.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    setTarget(null);
+  }, [target]);
   const { progress, open, waiting, focus } = useMemo(() => {
     const open = todos.filter(todo => !todo.done && todo.status !== 'cancelled');
     const waiting = open.filter(todo => todo.status === 'blocked' || todo.status === 'failed');
     const focus = taskFocus(open);
     return { progress: todoProgress(todos), open, waiting, focus };
   }, [todos]);
-  if (todos.length === 0) return <EmptyState label={t('noTodos')} />;
-  const filtered = filter === 'all' ? todos : filter === 'open' ? open : waiting;
+  const matchingTasks = useCallback((scope: typeof filter, needle: string) => {
+    const filtered = scope === 'all' ? todos : scope === 'open' ? open : waiting;
+    return needle ? filtered.filter(todo =>
+      todo.title.toLowerCase().includes(needle) || todo.id.toLowerCase().includes(needle) ||
+      todo.waitingFor?.toLowerCase().includes(needle) || todo.waitingForId?.toLowerCase().includes(needle)
+    ) : filtered;
+  }, [todos, open, waiting]);
   const needle = query.trim().toLowerCase();
-  const matches = needle ? filtered.filter(todo =>
-    todo.title.toLowerCase().includes(needle) || todo.id.toLowerCase().includes(needle) ||
-    todo.waitingFor?.toLowerCase().includes(needle)
-  ) : filtered;
-  const visible = matches.slice(0, limit);
+  const matches = useMemo(() => matchingTasks(filter, needle), [filter, needle, matchingTasks]);
+  if (!todos.length) return <EmptyState label={t('noTodos')} />;
+  const { page, pages, start, visible } = taskPage(matches, requested);
+  const jumpTo = (id: string, from?: string) => {
+    const index = todos.findIndex(todo => todo.id === id);
+    if (index < 0) return;
+    setOrigin(previous => previous ?? { query, filter, page, id: from ?? visible[0]?.id });
+    setQuery('');
+    setFilter('all');
+    setRequested(Math.floor(index / TASK_PAGE_SIZE));
+    setTarget({ id });
+  };
+  const changePage = (next: number) => {
+    const first = matches[next * TASK_PAGE_SIZE];
+    if (!first) return;
+    setRequested(next);
+    setTarget({ id: first.id });
+  };
+  const pager = pages > 1 && (
+    <div className="ac-task-pager">
+      <button type="button" disabled={page === 0} onClick={() => changePage(page - 1)}>
+        {isAr ? '\u0627\u0644\u0633\u0627\u0628\u0642' : 'Previous'}
+      </button>
+      <span role="status" dir="ltr">{start + 1}{'\u2013'}{start + visible.length} / {matches.length}</span>
+      <button type="button" disabled={page + 1 === pages} onClick={() => changePage(page + 1)}>
+        {isAr ? '\u0627\u0644\u062a\u0627\u0644\u064a' : 'Next'}
+      </button>
+    </div>
+  );
   const labels = isAr
     ? { completed: 'مكتمل', in_progress: 'قيد التنفيذ', blocked: 'متعطل', failed: 'فشل', cancelled: 'ملغى', pending: 'في الانتظار' }
     : { completed: 'Completed', in_progress: 'In progress', blocked: 'Blocked', failed: 'Failed', cancelled: 'Cancelled', pending: 'Pending' };
@@ -192,10 +235,11 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
           />
         </div>
         {focus && (
-          <div className="ac-task-focus">
+          <button type="button" className="ac-task-focus" onClick={() => jumpTo(focus.id)}
+            title={isAr ? '\u0627\u0646\u062a\u0642\u0644 \u0625\u0644\u0649 \u0627\u0644\u0645\u0647\u0645\u0629' : 'Jump to task'}>
             <span>{focus.status === 'in_progress' ? labels.in_progress : isAr ? 'التالي' : 'Up next'}</span>
-            <p dir="auto">{focus.title}</p>
-          </div>
+            <bdi>{focus.title}</bdi>
+          </button>
         )}
       </div>
       <div className="ac-task-filters" role="group" aria-label={isAr ? 'تصفية المهام' : 'Filter tasks'}>
@@ -204,7 +248,7 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
           ['open', isAr ? 'مفتوحة' : 'Open', open.length],
           ['waiting', isAr ? 'تحتاج انتباهك' : 'Needs attention', waiting.length],
         ] as const).map(([value, label, count]) => (
-          <button type="button" key={value} aria-pressed={filter === value} onClick={() => { setFilter(value); setLimit(60); }}>
+          <button type="button" key={value} aria-pressed={filter === value} onClick={() => { setFilter(value); setRequested(0); }}>
             {label} <span>{count}</span>
           </button>
         ))}
@@ -213,10 +257,26 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
         <input type="search" dir="auto" value={query}
           aria-label={isAr ? 'بحث في المهام' : 'Search tasks'}
           placeholder={isAr ? 'بحث في المهام' : 'Search tasks or dependencies'}
-          onChange={event => { setQuery(event.target.value); setLimit(60); }}
+          onChange={event => { setQuery(event.target.value); setRequested(0); }}
           className="w-full rounded-lg border border-[var(--ac-border)] bg-[var(--ac-bg-surface)] px-3 py-2 text-xs focus-visible:outline-[var(--ac-gold)]"
         />
       )}
+      {origin && (
+        <button type="button" className="ac-task-return" onClick={() => {
+          setQuery(origin.query);
+          setFilter(origin.filter);
+          const restored = matchingTasks(origin.filter, origin.query.trim().toLowerCase());
+          const index = restored.findIndex(todo => todo.id === origin.id);
+          const destination = index < 0 ? origin.page : Math.floor(index / TASK_PAGE_SIZE);
+          setRequested(destination);
+          const row = restored[index] ?? taskPage(restored, destination).visible[0];
+          if (row) setTarget({ id: row.id });
+          setOrigin(null);
+        }}>
+          {isAr ? '\u0627\u0644\u0639\u0648\u062f\u0629 \u0644\u0644\u0642\u0627\u0626\u0645\u0629' : 'Back to previous list'}
+        </button>
+      )}
+      {pager}
       {visible.length === 0 && <p role="status" className="p-2 text-xs text-[var(--ac-text-muted)]">
         {needle ? (isAr ? 'لا توجد نتائج' : 'No matching tasks.') : filter === 'waiting' ? (isAr ? 'لا توجد مهام متعطلة أو فاشلة' : 'No blocked or failed tasks.') :
           (isAr ? 'لا توجد مهام مفتوحة' : 'No open tasks.')}
@@ -229,7 +289,9 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
           return (
             <div
               key={todo.id}
-              className="flex items-start gap-2 px-2 py-1.5 rounded-lg text-xs"
+              ref={target?.id === todo.id ? targetRow : undefined}
+              tabIndex={-1}
+              className="ac-task-row flex items-start gap-2 px-2 py-1.5 rounded-lg text-xs"
               style={{
                 background: inProgress ? 'var(--ac-gold-soft)' : 'var(--ac-bg-surface)',
                 border: `1px solid ${inProgress ? 'var(--ac-gold)' : 'var(--ac-border)'}`,
@@ -255,7 +317,11 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
                   {labels[todo.status]}
                   {blocked && todo.waitingFor && (
                     <span className="block font-normal text-[var(--ac-text-muted)]">
-                      {isAr ? 'بانتظار ' : 'Waiting for '}<bdi>{todo.waitingFor}</bdi>
+                      {isAr ? 'بانتظار ' : 'Waiting for '}{todo.waitingForId ? (
+                        <button type="button" className="ac-task-dependency" onClick={() => jumpTo(todo.waitingForId!, todo.id)}>
+                          <bdi>{todo.waitingFor}</bdi>
+                        </button>
+                      ) : <bdi>{todo.waitingFor}</bdi>}
                     </span>
                   )}
                 </span>
@@ -269,17 +335,12 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
           );
         })}
       </div>
-      {matches.length > limit && (
-        <button type="button" onClick={() => setLimit(current => current + 60)}
-          className="w-full rounded-lg py-2 text-xs font-medium text-[var(--ac-gold)] hover:bg-[var(--ac-control-hover)]">
-          {isAr ? 'عرض المزيد' : 'Show more'} ({visible.length}/{matches.length})
-        </button>
-      )}
+      {pager}
     </div>
   );
-}
+});
 
-function PlanTab({ plan }: { plan: string }) {
+const PlanTab = memo(function PlanTab({ plan }: { plan: string }) {
   const { t } = useTranslation();
   if (!plan) return <EmptyState label={t('noPlan')} />;
   const lines = plan.split('\n').filter(Boolean);
@@ -302,7 +363,7 @@ function PlanTab({ plan }: { plan: string }) {
       ))}
     </div>
   );
-}
+});
 
 function AgentsTab({ agents, streams }: { agents: AgentStatus[]; streams: NonNullable<WorkflowState['streams']> }) {
   const { t, lang } = useTranslation();

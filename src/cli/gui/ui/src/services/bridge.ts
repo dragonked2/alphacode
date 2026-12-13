@@ -69,6 +69,7 @@ export interface AgentStatus {
 export interface TodoItem {
   priority?: string;
   waitingFor?: string;
+  waitingForId?: string;
   id: string;
   title: string;
   done: boolean;
@@ -629,6 +630,40 @@ function liveToolDetail(tool: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+// Only fields consumed by the task panel participate in invalidation.
+// History arrays can be much larger than the visible task itself.
+type TaskSource = Record<string, unknown>;
+const taskFields = ['id', 'content', 'title', 'status', 'done', 'priority', 'confidence'] as const;
+
+function sameTaskSources(previous: TaskSource[], incoming: TaskSource[]): boolean {
+  if (previous.length !== incoming.length) return false;
+  for (let i = 0; i < previous.length; i++) {
+    const a = previous[i];
+    const b = incoming[i];
+    if (!b || typeof b !== 'object') return false;
+    for (const key of taskFields) if (a[key] !== b[key]) return false;
+    const oldDeps = a.blocked_by;
+    const deps = b.blocked_by;
+    if (oldDeps === deps) continue;
+    if (!Array.isArray(oldDeps) || !Array.isArray(deps) || oldDeps.length !== deps.length) return false;
+    for (let j = 0; j < deps.length; j++) if (oldDeps[j] !== deps[j]) return false;
+  }
+  return true;
+}
+
+function snapshotTask({ id, content, title, status, done, priority, confidence, blocked_by }: TaskSource): TaskSource {
+  return { id, content, title, status, done, priority, confidence,
+    blocked_by: Array.isArray(blocked_by) ? blocked_by.slice() : blocked_by };
+}
+
+function sameActivity(a: NonNullable<WorkflowState['activity']>, b: NonNullable<WorkflowState['activity']>) {
+  return a.length === b.length && a.every((item, index) => {
+    const other = b[index];
+    return item.id === other.id && item.name === other.name &&
+      item.status === other.status && item.detail === other.detail;
+  });
+}
+
 class BridgeService {
   private ws: WebSocket | null = null;
   private status: ConnectionStatus = 'disconnected';
@@ -671,6 +706,8 @@ class BridgeService {
   private workflowActivity: NonNullable<WorkflowState['activity']> = [];
   private workflowStreams: ToolStream[] = [];
   private workflowSnapshot = '';
+  private taskSources: TaskSource[] = [];
+  private taskPlanText?: string;
   private modelSnapshot = '';
   private pendingEffort: { id: string; effort: string } | null = null;
   private sessionsSnapshot = '';
@@ -1039,6 +1076,8 @@ class BridgeService {
 
   private resetWorkflow(detail?: string) {
     this.workflowSnapshot = '';
+    this.taskSources = [];
+    this.taskPlanText = undefined;
     this.workflowActivity = [];
     this.workflowStreams = [];
     const state: WorkflowState = {
@@ -1595,18 +1634,45 @@ class BridgeService {
     // Workflow state
     if (this.workflowRequested && data.workflow && typeof data.workflow === 'object') {
       const wf = data.workflow as Record<string, unknown>;
-      const snapshot = JSON.stringify(wf);
-      if (snapshot !== this.workflowSnapshot) {
-        this.workflowSnapshot = snapshot;
-        const rawTodos: Record<string, unknown>[] = Array.isArray(wf.todos)
-          ? wf.todos.filter(item => item && typeof item === 'object') : [];
-        const titles = new Map<string, string>();
-        for (const item of rawTodos) {
-          if (item.id != null) titles.set(String(item.id), String(item.content || item.title || item.id));
+      const incoming: TaskSource[] = Array.isArray(wf.todos) ? wf.todos : [];
+      const tasksChanged = !sameTaskSources(this.taskSources, incoming);
+      const snapshot = JSON.stringify([wf.available, wf.detail, wf.intention, wf.swarm_plan, wf.swarm, wf.messages]);
+      if (tasksChanged || snapshot !== this.workflowSnapshot) {
+        let todos = this.workflowState.todos;
+        if (tasksChanged) {
+          const rawTodos = incoming.filter(item => item && typeof item === 'object');
+          const titles = new Map<string, string>();
+          for (const item of rawTodos) {
+            if (item.id != null) titles.set(String(item.id), String(item.content || item.title || item.id));
+          }
+          const completedIds = new Set(rawTodos
+            .filter(item => item.id != null && todoDisplayStatus(item.status, item.done) === 'completed')
+            .map(item => String(item.id)));
+          todos = rawTodos.map((item: Record<string, unknown>, index: number) => {
+            const rawStatus = todoDisplayStatus(item.status, item.done);
+            const dependency = (rawStatus === 'in_progress' || rawStatus === 'pending' || rawStatus === 'blocked')
+              && Array.isArray(item.blocked_by)
+              ? item.blocked_by.find(id => id != null && !completedIds.has(String(id)))
+              : undefined;
+            const status = dependency != null ? 'blocked' : rawStatus;
+            return {
+              priority: typeof item.priority === 'string' ? item.priority.toLowerCase() : undefined,
+              ...(dependency != null && titles.has(String(dependency)) ? { waitingForId: String(dependency) } : {}),
+              waitingFor: dependency == null ? undefined : titles.get(String(dependency)) || String(dependency),
+              id: String(item.id ?? index),
+              title: String(item.content || item.title || ''),
+              done: status === 'completed',
+              status,
+              confidence:
+                typeof item.confidence === 'number' && Number.isFinite(item.confidence)
+                  ? Math.max(0, Math.min(100, Math.round(item.confidence)))
+                  : undefined,
+            };
+          });
+          this.taskSources = rawTodos.map(snapshotTask);
+          this.taskPlanText = undefined;
         }
-        const completedIds = new Set(rawTodos
-          .filter(item => item.id != null && todoDisplayStatus(item.status, item.done) === 'completed')
-          .map(item => String(item.id)));
+        this.workflowSnapshot = snapshot;
         const rawSwarm = Array.isArray(wf.swarm) ? wf.swarm : [];
         const rawMessages = Array.isArray(wf.messages) ? wf.messages : [];
         const plan = wf.swarm_plan as { items?: Array<{ content?: string; status?: string }> } | null;
@@ -1621,26 +1687,7 @@ class BridgeService {
         const workflowState: WorkflowState = {
           available: wf.available !== false,
           detail: typeof wf.detail === 'string' ? wf.detail : undefined,
-          todos: rawTodos.map((item: Record<string, unknown>, index: number) => {
-            const rawStatus = todoDisplayStatus(item.status, item.done);
-            const dependency = (rawStatus === 'in_progress' || rawStatus === 'pending' || rawStatus === 'blocked')
-              && Array.isArray(item.blocked_by)
-              ? item.blocked_by.find(id => id != null && !completedIds.has(String(id)))
-              : undefined;
-            const status = dependency != null ? 'blocked' : rawStatus;
-            return {
-              priority: typeof item.priority === 'string' ? item.priority.toLowerCase() : undefined,
-              waitingFor: dependency == null ? undefined : titles.get(String(dependency)) || String(dependency),
-              id: String(item.id ?? index),
-              title: String(item.content || item.title || ''),
-              done: status === 'completed',
-              status,
-              confidence:
-                typeof item.confidence === 'number' && Number.isFinite(item.confidence)
-                  ? Math.max(0, Math.min(100, Math.round(item.confidence)))
-                  : undefined,
-            };
-          }),
+          todos,
           agents: rawSwarm.map((member: Record<string, unknown>) => ({
             id: String(member.session_id || member.id || ''),
             name: String(member.friendly_name || member.name || member.session_id || 'Agent'),
@@ -1657,7 +1704,7 @@ class BridgeService {
             detail: member.detail ? String(member.detail) : undefined,
             brief: member.brief ? String(member.brief) : undefined,
           })),
-          plan: planStr || rawTodos.map((item: Record<string, unknown>) => `• ${String(item.content || item.title || '')}`).join('\n'),
+          plan: planStr || (this.taskPlanText ??= todos.map(item => '\u2022 ' + item.title).join('\n')),
           activity: this.workflowActivity,
           streams: this.workflowStreams,
           swarmMessages: rawMessages.map((m: Record<string, unknown>, idx: number) => ({
@@ -1713,8 +1760,8 @@ class BridgeService {
             status: 'running' as const,
           };
         });
-      const activityChanged = JSON.stringify(activity) !== JSON.stringify(this.workflowActivity);
-      const streamsChanged = JSON.stringify(streams) !== JSON.stringify(this.workflowStreams);
+      const activityChanged = !sameActivity(activity, this.workflowActivity);
+      const streamsChanged = !sameActivity(streams, this.workflowStreams);
       if (activityChanged || streamsChanged) {
         this.workflowActivity = activity;
         this.workflowStreams = streams;

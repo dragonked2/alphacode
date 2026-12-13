@@ -40,6 +40,7 @@ import {
   type ScheduleResult,
 } from '../../services/bridge';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
+import { OAUTH_URL_RE, connectionMatchesProvider, needsManualAuthInput } from '../../utils/providerAuth';
 import { ProviderIcon } from './ProviderIcon';
 import { ConnectorsHub } from './ConnectorsHub';
 import { useDialogA11y } from '../../utils/useDialogA11y';
@@ -932,21 +933,26 @@ export function SettingsModal({ onClose, initialSection, onSelectWorkspace, work
                       </div>
                     )}
 
-                    {connectionStatus && connectionStatus.phase !== 'idle' && (() => {
-                      const urlMatch = (connectionStatus.detail || '').match(/https:\/\/[^\s]+/i);
+                    {connectionStatus && connectionStatus.phase !== 'idle'
+                      && connectionMatchesProvider(connectionStatus, providerId) && (() => {
+                      const urlMatch = (connectionStatus.detail || '').match(OAUTH_URL_RE);
                       const authUrl = urlMatch ? urlMatch[0] : null;
-                      const needsManualInput =
-                        connectionStatus.phase === 'waiting_input' ||
-                        (connectionStatus.phase === 'connecting' &&
-                          /(?:callback url\s*:|authorization code\s*:|verification code\s*:|enter (?:verification |auth )?code\s*:|paste .*below)/i.test(
-                            connectionStatus.detail || '',
-                          ));
+                      const needsManualInput = needsManualAuthInput(connectionStatus.detail, connectionStatus.phase);
+                      const phaseLabel = connectionStatus.phase === 'connecting'
+                        ? (isAr ? 'جارٍ الربط…' : 'Connecting…')
+                        : connectionStatus.phase === 'completed' || connectionStatus.phase === 'succeeded'
+                          ? (isAr ? 'تم الاتصال' : 'Connected')
+                          : connectionStatus.phase === 'cancelled'
+                            ? (isAr ? 'أُلغي' : 'Cancelled')
+                            : connectionStatus.phase === 'failed'
+                              ? (isAr ? 'فشل الربط' : 'Connection failed')
+                              : connectionStatus.phase;
                       return (
                         <div className="ac-notice space-y-2" role="status">
                           <div className="flex items-center justify-between gap-2">
-                            <span className="flex items-center gap-2 font-medium capitalize text-[var(--ac-text)]">
+                            <span className="flex items-center gap-2 font-medium text-[var(--ac-text)]">
                               {connectionStatus.phase === 'connecting' && <Loader2 size={13} className="animate-spin" aria-hidden="true" />}
-                              {connectionStatus.phase}
+                              {phaseLabel}
                             </span>
                             <div className="flex items-center gap-1">
                               {authUrl && connectionStatus.phase === 'connecting' && (

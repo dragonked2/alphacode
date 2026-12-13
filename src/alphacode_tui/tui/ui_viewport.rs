@@ -344,11 +344,7 @@ pub(super) fn draw_messages(
     // very top of the viewport while the transcript is scrolled.
     let pinned_todo_band = cached_pinned_todo_band(app, text_render_area.width, render_area.height);
     let band_height = pinned_todo_band.as_ref().map_or(0, |band| band.height);
-    let max_scroll = compute_max_scroll_with_top_band(
-        total_lines,
-        text_render_area,
-        band_height,
-    );
+    let max_scroll = compute_max_scroll_with_top_band(total_lines, text_render_area, band_height);
 
     super::set_last_max_scroll(max_scroll);
     update_user_prompt_positions(wrapped_user_prompt_starts);
@@ -397,11 +393,7 @@ pub(super) fn draw_messages(
 
     // Total synthetic rows reserved at the top of the viewport (the
     // pinned todo band; the previous-prompt preview was removed).
-    let pinned_todo_lines = if scroll > 0 {
-        band_height
-    } else {
-        0u16
-    };
+    let pinned_todo_lines = if scroll > 0 { band_height } else { 0u16 };
     let top_band_lines = pinned_todo_lines;
 
     let content_area = Rect {
@@ -1200,7 +1192,9 @@ pub(super) fn draw_messages(
         }
     }
 
-    if pinned_todo_lines > 0 && let Some(band) = pinned_todo_band {
+    if pinned_todo_lines > 0
+        && let Some(band) = pinned_todo_band
+    {
         let band_area = Rect {
             x: content_area.x,
             y: render_area.y,
@@ -1403,8 +1397,9 @@ fn cached_pinned_todo_band(
         height: lines.len() as u16,
         paragraph: Paragraph::new(lines),
     });
-    *pinned_todo_band_cache().lock().unwrap_or_else(|err| err.into_inner()) =
-        Some(std::sync::Arc::clone(&band));
+    *pinned_todo_band_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some(std::sync::Arc::clone(&band));
     Some(band)
 }
 

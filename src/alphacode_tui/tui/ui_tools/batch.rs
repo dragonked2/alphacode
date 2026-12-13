@@ -21,24 +21,52 @@ pub(crate) struct BatchCompletionCounts {
 
 impl BatchCompletionCounts {
     pub(crate) fn total(self) -> usize {
-        self.succeeded + self.failed
+        self.succeeded.saturating_add(self.failed)
     }
 }
 
 pub(crate) fn batch_section_index(line: &str) -> Option<usize> {
-    let rest = batch_header_fragment(line)?.strip_prefix("--- [")?;
-    let (index, _) = rest.split_once(']')?;
-    index.parse::<usize>().ok()
+    let line = strip_timing(line);
+    let rest = line.strip_prefix("--- [")?.strip_suffix(" ---")?;
+    let (index, name) = rest.split_once("] ")?;
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    index.parse::<usize>().ok().filter(|&i| i > 0)
 }
 
-fn batch_header_fragment(line: &str) -> Option<&str> {
-    let header_start = line.find("--- [")?;
-    let header = &line[header_start..];
-    if header.ends_with(" ---") {
-        Some(header)
-    } else {
-        None
+fn strip_timing(line: &str) -> &str {
+    line.strip_prefix("[tool timing: ")
+        .and_then(|tail| tail.split_once(']'))
+        .map_or(line, |(_, rest)| rest.trim_start())
+}
+
+/// The cancellation report records outcomes without ordinary output sections.
+/// Never infer success for a missing row or a partially received report.
+pub(crate) fn interrupted_batch_outcomes(content: &str, total: usize) -> Option<Vec<&str>> {
+    let mut lines = content.lines();
+    let first = strip_timing(lines.next()?.trim());
+    let first = first.strip_prefix("Error: ").unwrap_or(first);
+    if first.starts_with("Batch interrupted before dispatch. No calls started.") {
+        return Some(vec!["skipped"; total.min(20)]);
     }
+    if !first.starts_with("Batch interrupted.") {
+        return None;
+    }
+    let mut outcomes = Vec::new();
+    for line in lines.take(total.min(20)) {
+        let Some((number, row)) = line.strip_prefix('[').and_then(|s| s.split_once("] ")) else {
+            break;
+        };
+        if number.parse::<usize>().ok() != Some(outcomes.len() + 1) {
+            break;
+        }
+        let Some((_, status)) = row.split_once(' ') else {
+            break;
+        };
+        outcomes.push(status);
+    }
+    Some(outcomes)
 }
 
 pub(crate) fn is_batch_footer_line(line: &str) -> bool {
@@ -123,7 +151,9 @@ pub(crate) fn parse_batch_sub_outputs_by_index(
         current_pos = next_pos;
         let trimmed = line.trim_end_matches(['\n', '\r']);
 
-        if let Some(index) = batch_section_index(trimmed) {
+        if let Some(index) = batch_section_index(trimmed)
+            && current_index.is_none_or(|previous| index > previous)
+        {
             if let (Some(prev_index), Some(start)) = (current_index, current_content_start) {
                 results.insert(
                     prev_index,
@@ -139,6 +169,17 @@ pub(crate) fn parse_batch_sub_outputs_by_index(
         results.insert(index, finalize_batch_section(&content[start..]));
     }
 
+    if let Some(counts) = parse_batch_completion_counts(content)
+        && counts.total() == results.len()
+    {
+        // Successful reads may contain literal examples beginning with
+        // "Error:". Prefer the batch footer when all outcomes agree.
+        if counts.failed == 0 || counts.succeeded == 0 {
+            for result in results.values_mut() {
+                result.errored = counts.failed > 0;
+            }
+        }
+    }
     results
 }
 
@@ -195,6 +236,34 @@ mod tests {
         assert_eq!(
             parsed.get(&2).map(|result| result.content.as_str()),
             Some("second output")
+        );
+    }
+
+    #[test]
+    fn literal_error_examples_and_header_fragments_stay_in_successful_output() {
+        let content = "--- [1] read ---\nError: example\nlog --- [2] bash ---\n--- [1] read ---\n\nCompleted: 1 succeeded, 0 failed";
+        let results = parse_batch_sub_outputs(content);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].errored);
+        assert!(results[0].content.contains("log --- [2] bash ---"));
+        assert!(results[0].content.ends_with("--- [1] read ---"));
+    }
+
+    #[test]
+    fn pre_dispatch_stop_skips_every_call_and_partial_reports_do_not_guess() {
+        assert_eq!(
+            interrupted_batch_outcomes(
+                "Error: Batch interrupted before dispatch. No calls started.",
+                2
+            ),
+            Some(vec!["skipped", "skipped"])
+        );
+        assert_eq!(
+            interrupted_batch_outcomes(
+                "Batch interrupted. 1 of 3 calls started.\n[1] read succeeded\n[3] write skipped",
+                3
+            ),
+            Some(vec!["succeeded"])
         );
     }
 

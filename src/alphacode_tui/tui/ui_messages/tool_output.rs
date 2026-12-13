@@ -277,7 +277,19 @@ pub(crate) fn render_tool_message(
         .is_none()
         .then(|| tools_ui::concise_tool_error_summary(&msg.content))
         .flatten();
-    let is_error = if let Some(counts) = batch_counts {
+    let interrupted = if tc.name == "batch" && batch_counts.is_none() {
+        let total = tc
+            .input
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .map_or(0, Vec::len);
+        tools_ui::interrupted_batch_outcomes(&msg.content, total)
+    } else {
+        None
+    };
+    let is_error = if interrupted.is_some() {
+        true
+    } else if let Some(counts) = batch_counts {
         counts.failed > 0 && counts.succeeded == 0
     } else {
         error_summary.is_some()
@@ -341,7 +353,17 @@ pub(crate) fn render_tool_message(
         .min(reserved_summary_width.saturating_sub(8));
     let technical_summary_width = reserved_summary_width.saturating_sub(intent_reserved_width);
 
-    let summary = if let Some(counts) = batch_counts {
+    let summary = if let Some(outcomes) = &interrupted {
+        let skipped = outcomes
+            .iter()
+            .filter(|&&status| status == "skipped")
+            .count();
+        if skipped > 0 {
+            format!("Interrupted, {skipped} skipped")
+        } else {
+            "Interrupted".to_string()
+        }
+    } else if let Some(counts) = batch_counts {
         if counts.failed > 0 {
             if counts.succeeded == 0 {
                 format!("{}/{} failed", counts.failed, counts.total())
@@ -617,10 +639,25 @@ pub(crate) fn render_tool_message(
                     counts.failed > 0 && counts.succeeded == 0 && counts.total() == calls.len()
                 })
             });
-            let (sub_icon, sub_icon_color) = if sub_errored {
-                ("✗", crate::alphacode_tui_style::theme::error_color())
+            let success = ("\u{2713}", rgb(100, 180, 100));
+            let failure = ("\u{2717}", crate::alphacode_tui_style::theme::error_color());
+            let unknown = ("?", dim_color());
+            let (sub_icon, sub_icon_color) = if let Some(outcomes) = &interrupted {
+                match outcomes.get(i).copied() {
+                    Some("succeeded") => success,
+                    Some("failed") => failure,
+                    Some("skipped") => ("\u{2013}", dim_color()),
+                    _ => unknown,
+                }
+            } else if sub_errored {
+                failure
+            } else if sub_result.is_some()
+                || batch_counts
+                    .is_some_and(|counts| counts.failed == 0 && counts.succeeded == calls.len())
+            {
+                success
             } else {
-                ("✓", rgb(100, 180, 100))
+                unknown
             };
 
             tools_ui::push_batch_subcall_lines(

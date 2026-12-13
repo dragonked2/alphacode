@@ -47,6 +47,46 @@ fn test_render_tool_message_batch_flat_subcall_params_include_read_details() {
 }
 
 #[test]
+fn interrupted_batch_marks_only_confirmed_successes() {
+    let msg = DisplayMessage {
+        role: "tool".to_string(),
+        content: "Error: Batch interrupted. 1 of 3 calls started. Check effects before retrying.\n[1] read succeeded\n[2] read skipped".to_string(),
+        tool_calls: vec![],
+        duration_secs: None,
+        title: None,
+        tool_data: Some(ToolCall {
+            id: "stopped".to_string(),
+            name: "batch".to_string(),
+            input: serde_json::json!({"tool_calls": [
+                {"tool":"read", "file_path":"first.rs"},
+                {"tool":"read", "file_path":"second.rs"},
+                {"tool":"read", "file_path":"third.rs"}
+            ]}),
+            intent: None,
+            thought_signature: None,
+        }),
+    };
+    let lines = render_tool_message(&msg, 120, crate::config::DiffDisplayMode::Off);
+    let rendered: Vec<String> = lines.iter().map(extract_line_text).collect();
+    assert!(
+        rendered[0].contains("Interrupted, 1 skipped"),
+        "{rendered:?}"
+    );
+    for (path, icon) in [
+        ("first.rs", '\u{2713}'),
+        ("second.rs", '\u{2013}'),
+        ("third.rs", '?'),
+    ] {
+        assert!(
+            rendered
+                .iter()
+                .any(|row| row.contains(path) && row.contains(icon)),
+            "{rendered:?}"
+        );
+    }
+}
+
+#[test]
 fn test_render_tool_message_batch_subcalls_show_individual_token_badges() {
     let msg = DisplayMessage {
             role: "tool".to_string(),

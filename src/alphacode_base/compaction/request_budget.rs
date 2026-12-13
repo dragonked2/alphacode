@@ -21,7 +21,9 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
     for (message_index, message) in active.iter().enumerate() {
         for (block_index, block) in message.content.iter().enumerate() {
             if excess > 0
-                && let ContentBlock::ToolResult { content, is_error, .. } = block
+                && let ContentBlock::ToolResult {
+                    content, is_error, ..
+                } = block
                 && *is_error != Some(true)
             {
                 available = available.saturating_add(content.len().saturating_sub(MIN_EXCERPT));
@@ -34,10 +36,13 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
                         reads.remove(id.as_str());
                     }
                 }
-                ContentBlock::ToolResult { tool_use_id, content, is_error }
-                    if reads.remove(tool_use_id.as_str())
-                        && *is_error != Some(true)
-                        && content.len() >= MIN_REPEAT =>
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } if reads.remove(tool_use_id.as_str())
+                    && *is_error != Some(true)
+                    && content.len() >= MIN_REPEAT =>
                 {
                     // Hash only a small sample. Compare the complete strings
                     // on a candidate hit. Same-size edits outside the sample
@@ -52,9 +57,8 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
                     );
                     let location = (message_index, block_index);
                     let current = (tool_use_id.as_str(), location);
-                    let (original, source) = *bodies
-                        .entry(sample)
-                        .or_insert((content.as_str(), current));
+                    let (original, source) =
+                        *bodies.entry(sample).or_insert((content.as_str(), current));
                     let (first, anchor) = if original == content.as_str() {
                         source
                     } else {
@@ -75,7 +79,8 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
                     }
                     let marker = format!(
                         "[Read succeeded. Identical to earlier read {:?} in this request ({} bytes).]",
-                        first, content.len()
+                        first,
+                        content.len()
                     );
                     savings = savings.saturating_add(content.len() - marker.len());
                     replacements.push(((message_index, block_index), marker));
@@ -93,10 +98,14 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
         if remaining <= available && !replacements.is_empty() {
             'messages: for (mi, message) in active.iter().enumerate() {
                 for (bi, block) in message.content.iter().enumerate() {
-                    let ContentBlock::ToolResult { content, is_error, .. } = block else {
+                    let ContentBlock::ToolResult {
+                        content, is_error, ..
+                    } = block
+                    else {
                         continue;
                     };
-                    if *is_error == Some(true) || content.len() <= MIN_EXCERPT
+                    if *is_error == Some(true)
+                        || content.len() <= MIN_EXCERPT
                         || protected.contains(&(mi, bi))
                     {
                         continue;
@@ -124,14 +133,22 @@ pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], exc
 
     let mut pending = replacements.into_iter().peekable();
     for (message_index, message) in active.iter().enumerate() {
-        if pending.peek().is_none_or(|((index, _), _)| *index != message_index) {
+        if pending
+            .peek()
+            .is_none_or(|((index, _), _)| *index != message_index)
+        {
             out.push(message.clone());
             continue;
         }
         let mut content = Vec::with_capacity(message.content.len());
         for (block_index, block) in message.content.iter().enumerate() {
-            if let ContentBlock::ToolResult { tool_use_id, is_error, .. } = block
-                && let Some((_, marker)) = pending.next_if(|(key, _)| *key == (message_index, block_index))
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } = block
+                && let Some((_, marker)) =
+                    pending.next_if(|(key, _)| *key == (message_index, block_index))
             {
                 content.push(ContentBlock::ToolResult {
                     tool_use_id: tool_use_id.clone(),
@@ -320,8 +337,10 @@ mod tests {
                 other.replace_range(100..101, "y");
             }
             let active = [
-                call("a", "read"), Message::tool_result("a", &body, false),
-                call("b", "read"), Message::tool_result("b", &other, false),
+                call("a", "read"),
+                Message::tool_result("a", &body, false),
+                call("b", "read"),
+                Message::tool_result("b", &other, false),
             ];
             let mut out = Vec::new();
             append_for_request(&mut out, &active, 0);

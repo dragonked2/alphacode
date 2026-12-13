@@ -1028,3 +1028,38 @@ test('fast steer delivery keeps attachment order across session binding and rele
   assert.equal(messages[2].id, messages[1].id);
   assert.equal(bridge.steerMessages.size, 0);
 });
+
+test('workflow reuses unchanged tasks across activity and resolves dependency transitions', async t => {
+  const bridge = await loadBridge('workflow-task-identity');
+  t.after(() => bridge.stopPolling());
+  const states = [];
+  bridge.onWorkflow(state => states.push(state));
+  bridge.setWorkflowRequested(true);
+  const tasks = [
+    { id: 'a', content: 'Layout', status: 'pending' },
+    { id: 'b', content: 'Review', status: 'pending', blocked_by: ['a'], priority: 'high' },
+  ];
+  const publish = detail => bridge.handleBackendResponse({
+    workflow: { available: true, detail, todos: tasks },
+  });
+  publish('first');
+  const first = states.at(-1);
+  assert.equal(first.todos[1].waitingForId, 'a');
+  assert.equal(first.todos[1].status, 'blocked');
+  const before = states.length;
+  tasks[0].confidence_history = [30, 70];
+  publish('first');
+  assert.equal(states.length, before);
+  publish('other activity');
+  assert.equal(states.at(-1).todos, first.todos);
+  assert.equal(states.at(-1).plan, first.plan);
+  tasks[0].status = 'completed';
+  publish('other activity');
+  assert.notEqual(states.at(-1).todos, first.todos);
+  assert.equal(states.at(-1).todos[1].status, 'pending');
+  assert.equal(states.at(-1).todos[1].waitingForId, undefined);
+  tasks[1].blocked_by[0] = 'missing';
+  publish('other activity');
+  assert.equal(states.at(-1).todos[1].waitingFor, 'missing');
+  assert.equal(states.at(-1).todos[1].status, 'blocked');
+});

@@ -978,19 +978,28 @@ pub(super) fn latest_task_text(
             continue;
         }
         let mut parts = message.content.iter().filter_map(|block| {
-            let ContentBlock::Text { text, .. } = block else { return None };
+            let ContentBlock::Text { text, .. } = block else {
+                return None;
+            };
             let text = strip_system_reminder(text).trim();
             (!text.is_empty() && !crate::todo::is_auto_poke_message(text)).then_some(text)
         });
         let Some(first) = parts.next() else {
-            if message.content.iter().any(|block| matches!(block, ContentBlock::Image { .. })) {
+            if message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. }))
+            {
                 return None;
             }
             continue;
         };
         let mut parts = parts.peekable();
         if parts.peek().is_none()
-            && message.content.iter().all(|block| matches!(block, ContentBlock::Text { .. }))
+            && message
+                .content
+                .iter()
+                .all(|block| matches!(block, ContentBlock::Text { .. }))
         {
             if super::work_checkpoint::resume_cue(first) {
                 resuming = true;
@@ -1313,7 +1322,8 @@ impl Agent {
         // todo writes. Compaction can drop old messages without losing it.
         let saved_work = self.budget_enforcer.checkpoint.reminder(&self.session.id);
         split.dynamic_part.push_str(saved_work);
-        if !saved_work.is_empty() && super::work_checkpoint::standalone_turn(&self.session.messages) {
+        if !saved_work.is_empty() && super::work_checkpoint::standalone_turn(&self.session.messages)
+        {
             split.dynamic_part.push_str(
                 "\nAddress only the latest conversational request. Use saved tasks for context, without resuming the plan or asking whether to continue.\n",
             );
