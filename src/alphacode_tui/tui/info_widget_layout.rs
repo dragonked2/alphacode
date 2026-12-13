@@ -684,7 +684,10 @@ mod tests {
         // Frame 1: the widget docks somewhere.
         let first = calculate_placements_anchored(area, &margins, &data, true, &[]);
         assert!(
-            first.visible.iter().any(|p| p.kind == WidgetKind::ModelInfo),
+            first
+                .visible
+                .iter()
+                .any(|p| p.kind == WidgetKind::ModelInfo),
             "widget should be placed on the first frame: {:?}",
             first.visible
         );
@@ -709,8 +712,7 @@ mod tests {
         );
 
         // Frame 3: the data is back.
-        let again =
-            calculate_placements_anchored(area, &margins, &data, true, &blink.anchors);
+        let again = calculate_placements_anchored(area, &margins, &data, true, &blink.anchors);
         let restored = again
             .visible
             .iter()

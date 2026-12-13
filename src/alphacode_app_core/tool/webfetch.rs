@@ -467,7 +467,10 @@ async fn guard_target(raw_url: &str) -> Result<String> {
 /// with the exception, only loopback passes — a name that resolves to
 /// a mix of loopback and private addresses is refused, and every
 /// non-loopback non-public range stays blocked.
-pub(crate) async fn guard_target_with_policy(raw_url: &str, allow_loopback: bool) -> Result<String> {
+pub(crate) async fn guard_target_with_policy(
+    raw_url: &str,
+    allow_loopback: bool,
+) -> Result<String> {
     let host = checked_url_host_with_policy(raw_url, allow_loopback)?;
 
     // Resolve the name and check every address it maps to. The literal check

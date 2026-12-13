@@ -10,7 +10,7 @@ const { outputText } = ts.transpileModule(source, {
 const mod = await import(
   'data:text/javascript;base64,' + Buffer.from(outputText).toString('base64')
 );
-const { ScrollFollower, isAtLatest, distanceFromLatest } = mod;
+const { FollowFrame, ScrollFollower, isAtLatest, distanceFromLatest } = mod;
 
 test('explicit upward input interrupts a pending automatic jump', () => {
   const follower = new ScrollFollower();
@@ -26,7 +26,7 @@ test('a transcript shorter than the viewport settles at zero', () => {
   const follower = new ScrollFollower();
   follower.noteProgrammaticScroll(200);
   assert.equal(follower.handleScroll({ scrollHeight: 200, scrollTop: 0, clientHeight: 500 }), true);
-  assert.equal(follower.handleScroll({ scrollHeight: 1000, scrollTop: 0, clientHeight: 500 }), false);
+  assert.equal(follower.handleScroll({ scrollHeight: 1000, scrollTop: 0, clientHeight: 500 }), true);
 });
 
 test('at-latest is measured against a threshold, not exact equality', () => {
@@ -91,6 +91,25 @@ test('content growth during the settling window preserves a landed follow jump',
   assert.equal(follower.handleScroll({ scrollHeight: 2600, scrollTop: 800, clientHeight: 500 }), false);
 });
 
+test('later anchored layout growth stays pinned after the target has landed', () => {
+  const follower = new ScrollFollower();
+  follower.followLatest();
+  follower.noteProgrammaticScroll(2000, 1500);
+  assert.equal(follower.handleScroll({ scrollHeight: 2000, scrollTop: 1500, clientHeight: 500 }), true);
+  assert.equal(follower.handleScroll({ scrollHeight: 3600, scrollTop: 2100, clientHeight: 500 }), true);
+  assert.equal(follower.handleScroll({ scrollHeight: 4000, scrollTop: 800, clientHeight: 500 }), false);
+});
+
+test('real upward movement still wins when content expands during a jump', () => {
+  const follower = new ScrollFollower();
+  follower.followLatest();
+  follower.noteProgrammaticScroll(2000, 1500);
+  assert.equal(
+    follower.handleScroll({ scrollHeight: 2600, scrollTop: 900, clientHeight: 500 }),
+    false,
+  );
+});
+
 test('growth while a follow jump is in flight waits for the resize correction', () => {
   const follower = new ScrollFollower();
   follower.noteProgrammaticScroll(2000);
@@ -108,4 +127,57 @@ test('sending a prompt re-pins via followLatest even after scrolling up', () => 
   follower.followLatest();
   assert.equal(follower.isFollowing, true);
   assert.equal(follower.handleContentGrowth(), true);
+});
+
+
+function frameQueue() {
+  let nextId = 0;
+  const callbacks = new Map();
+  const frame = new FollowFrame(
+    cb => {
+      const id = nextId++;
+      callbacks.set(id, cb);
+      return id;
+    },
+    id => callbacks.delete(id),
+  );
+  return { frame, callbacks };
+}
+
+test('message, resize and image notifications share one frame, including a zero ID', () => {
+  const { frame, callbacks } = frameQueue();
+  let runs = 0;
+  const follow = () => runs++;
+  frame.enqueue(follow);
+  frame.enqueue(follow);
+  frame.enqueue(follow);
+  assert.equal(callbacks.size, 1);
+  assert.equal(runs, 0);
+  const first = callbacks.get(0);
+  callbacks.delete(0);
+  first();
+  assert.equal(runs, 1);
+  frame.enqueue(follow);
+  assert.equal(callbacks.size, 1);
+});
+
+test('pause or search can cancel a queued follow even if its callback was already captured', () => {
+  const { frame, callbacks } = frameQueue();
+  const reads = [];
+  frame.enqueue(() => reads.push('stale'));
+  const stale = callbacks.get(0);
+  frame.cancel();
+  frame.enqueue(() => reads.push('current'));
+  stale();
+  callbacks.get(1)();
+  assert.deepEqual(reads, ['current']);
+});
+
+test('cancel is a no-op when there is no pending frame', () => {
+  const { frame, callbacks } = frameQueue();
+  frame.cancel();
+  frame.enqueue(() => {});
+  frame.cancel();
+  frame.cancel();
+  assert.equal(callbacks.size, 0);
 });

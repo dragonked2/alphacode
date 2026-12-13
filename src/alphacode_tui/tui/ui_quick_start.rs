@@ -6,7 +6,7 @@ use ratatui::{
 };
 
 pub(super) const GUIDE_HEIGHT: u16 = 8;
-const TWO_COLUMN_WIDTH: u16 = 108;
+const TWO_COLUMN_WIDTH: u16 = 80;
 
 pub(super) fn guide_height(width: u16) -> u16 {
     if width >= TWO_COLUMN_WIDTH {
@@ -67,10 +67,11 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
         .max()
         .unwrap_or(0);
     let mut lines = Vec::with_capacity(usize::from(GUIDE_HEIGHT));
-    lines.push(Line::from(Span::styled(
-        format!("{pad}Quick start"),
-        accent,
-    )));
+    let mut heading = vec![Span::raw(pad), Span::styled("Quick start", accent)];
+    if width >= 48 {
+        heading.push(Span::styled("  ·  Set up your workspace", dim));
+    }
+    lines.push(Line::from(heading));
     let command_spans =
         |(command, description, short): (&'static str, &'static str, &'static str),
          label_width: usize| {
@@ -82,14 +83,18 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
                     " ".repeat(label_width.saturating_sub(command.len()) + 2),
                 ));
                 spans.push(Span::styled(
-                    if width >= 64 { description } else { short },
+                    if width >= 108 || (!wide && width >= 64) {
+                        description
+                    } else {
+                        short
+                    },
                     dim,
                 ));
             }
             spans
         };
     if wide {
-        let column_width = 44usize;
+        let column_width = if width >= 108 { 44 } else { 34 };
         let section = Style::default()
             .fg(super::ai_text())
             .add_modifier(Modifier::BOLD);
@@ -115,14 +120,19 @@ pub(super) fn build_lines(width: u16, centered: bool) -> Vec<Line<'static>> {
             lines.push(Line::from(spans));
         }
     }
-    let footer = if width >= 64 {
-        "Enter sends · / opens commands · Tab completes · F1 opens help"
+    let shortcuts = if width >= 76 {
+        "Enter send  ·  / commands  ·  Tab complete  ·  Ctrl+F find  ·  F1 help"
+    } else if width >= 52 {
+        "Enter send  ·  / commands  ·  Tab complete  ·  F1 help"
     } else if width >= 38 {
-        "Enter sends · / commands · F1 help"
+        "Enter send  ·  / commands  ·  F1 help"
     } else {
         "F1 help"
     };
-    lines.push(Line::from(Span::styled(format!("{pad}{footer}"), dim)));
+    lines.push(Line::from(vec![
+        Span::raw(pad),
+        Span::styled(shortcuts, dim),
+    ]));
     let block_width = if wide {
         lines.iter().map(Line::width).max().unwrap_or(0).min(width)
     } else {
@@ -182,6 +192,18 @@ mod tests {
                 assert!(!text.contains("Press 1-"), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn conventional_terminal_uses_two_grouped_columns_without_losing_shortcuts() {
+        let lines = build_lines(80, false);
+        let text = lines
+            .iter()
+            .map(super::super::line_plain_text)
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), usize::from(guide_height(80)));
+        assert!(text[1].contains("Start or resume") && text[1].contains("Model controls"));
+        assert!(text.last().unwrap().contains("Ctrl+F find"));
     }
 
     #[test]

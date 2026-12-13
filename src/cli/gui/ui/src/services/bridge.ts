@@ -1064,6 +1064,8 @@ class BridgeService {
     return this.activeSessionId;
   }
 
+  // Do not keep another chat's potentially large tool output, images,
+  // response or reasoning alive solely for stream comparisons.
   private resetAssistantSnapshot() {
     this.interruptedPromptId = undefined;
     this.snapshotPromptId = undefined;
@@ -1643,8 +1645,13 @@ class BridgeService {
       }
     }
 
-    // Transcript
-    const transcriptPayload = deferTranscript ? null : this.parseTranscriptPayload(data);
+    // A late status poll must not replace a newer live turn's history.
+    // Explicit transcript/resume requests and other sessions remain independent.
+    // Deferred reads (a streaming frame already carried the transcript) skip
+    // parsing entirely.
+    const staleOwnedStatus = data.action === 'status' && ownedSelected && !currentOwnedTurn;
+    const transcriptPayload =
+      deferTranscript || staleOwnedStatus ? null : this.parseTranscriptPayload(data);
     if (transcriptPayload) {
       this.notify(this.transcriptHandlers, h => h(transcriptPayload));
     }
@@ -2260,26 +2267,28 @@ class BridgeService {
     // An older backend sends a tool's output as its own `tool` row. It belongs to the assistant turn
     // that called it, so fold it in rather than letting it read as a message the user sent.
     const rawMsgs: Array<Record<string, unknown>> = [];
-    let appendedTools: unknown[] | undefined;
+    let attachedTools: unknown[] | undefined;
     for (const row of rawRows) {
       if (!row || typeof row !== 'object') continue;
       if (row.role !== 'tool') {
-        appendedTools = undefined;
+        attachedTools = undefined;
         rawMsgs.push(row);
         continue;
       }
       const entry = { name: 'tool', status: 'done', ...row, result: row.text ?? row.content };
       const owner = rawMsgs[rawMsgs.length - 1];
-      if (owner && owner.role === 'assistant') {
-        if (!appendedTools) {
-          appendedTools = Array.isArray(owner.tools) ? [...owner.tools] : [];
-          rawMsgs[rawMsgs.length - 1] = { ...owner, tools: appendedTools };
+      // Both the subscriber and the requesting caller can parse the same
+      // response. Copy the owner once, then append to our own list in O(1).
+      if (!attachedTools) {
+        if (owner?.role === 'assistant') {
+          attachedTools = Array.isArray(owner.tools) ? [...owner.tools] : [];
+          rawMsgs[rawMsgs.length - 1] = { ...owner, tools: attachedTools };
+        } else {
+          attachedTools = [];
+          rawMsgs.push({ role: 'assistant', text: '', tools: attachedTools });
         }
-        appendedTools.push(entry);
-      } else {
-        appendedTools = [entry];
-        rawMsgs.push({ role: 'assistant', text: '', tools: appendedTools });
       }
+      attachedTools.push(entry);
     }
     const messageCount = typeof tObj.message_count === 'number' ? tObj.message_count : rawMsgs.length;
     // The payload is the tail window of the history; index messages by

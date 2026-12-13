@@ -345,9 +345,7 @@ pub fn lex(source: &str) -> LexedBundle {
             }
             _ if c.is_ascii_digit() => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == '.')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == '.') {
                     i += 1;
                 }
                 out.tokens.push(Token::Number {
@@ -496,17 +494,15 @@ mod tests {
     use super::*;
 
     fn strings(source: &str) -> Vec<String> {
-        lex(source)
-            .strings(true)
-            .map(str::to_string)
-            .collect()
+        lex(source).strings(true).map(str::to_string).collect()
     }
 
     #[test]
     fn a_quote_inside_a_line_comment_does_not_swallow_the_bundle() {
         // The exact failure the regex approach had: prose in a comment opening a
         // phantom string, hiding every endpoint after it.
-        let source = "// don't do this\nfetch('/api/real');\n/* it's fine */\nfetch(\"/api/also\");";
+        let source =
+            "// don't do this\nfetch('/api/real');\n/* it's fine */\nfetch(\"/api/also\");";
         let found = strings(source);
         assert!(found.contains(&"/api/real".to_string()), "{found:?}");
         assert!(found.contains(&"/api/also".to_string()), "{found:?}");
@@ -546,10 +542,15 @@ mod tests {
             .expect("template token");
         match token {
             Token::Str {
-                value, placeholders, ..
+                value,
+                placeholders,
+                ..
             } => {
                 assert_eq!(value, "/v1/items//detail");
-                assert_eq!(placeholders, &vec!["API_BASE".to_string(), "id".to_string()]);
+                assert_eq!(
+                    placeholders,
+                    &vec!["API_BASE".to_string(), "id".to_string()]
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -574,7 +575,10 @@ mod tests {
     fn escaped_quotes_and_url_slashes_are_decoded() {
         let found = strings(r#"a("x\"y"); b('https:\/\/api.test\/v1');"#);
         assert!(found.contains(&"x\"y".to_string()), "{found:?}");
-        assert!(found.contains(&"https://api.test/v1".to_string()), "{found:?}");
+        assert!(
+            found.contains(&"https://api.test/v1".to_string()),
+            "{found:?}"
+        );
     }
 
     #[test]

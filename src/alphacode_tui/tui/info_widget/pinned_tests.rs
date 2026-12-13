@@ -171,7 +171,11 @@ fn close_button_sits_inside_the_top_right_corner() {
 fn rendered_widget_draws_the_close_button_where_it_is_hit_tested() {
     let mut data = session_data();
     data.session_version = Some("v1.2.3-dev".into());
-    let placements = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 20), &data, &Default::default());
+    let placements = stack_pinned(
+        Rect::new(0, 0, PINNED_COLUMN_WIDTH, 20),
+        &data,
+        &Default::default(),
+    );
     let first = placements.first().expect("overview placed").rect;
     let button = close_button_rect(first).expect("wide enough for [x]");
 
@@ -234,10 +238,14 @@ fn session_widget_draws_named_tabs_on_the_footer_at_pinned_width() {
         total_count: 3,
         ..Default::default()
     });
-    let placement = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 6), &data, &Default::default())
-        .into_iter()
-        .next()
-        .unwrap();
+    let placement = stack_pinned(
+        Rect::new(0, 0, PINNED_COLUMN_WIDTH, 6),
+        &data,
+        &Default::default(),
+    )
+    .into_iter()
+    .next()
+    .unwrap();
     let mut terminal = Terminal::new(TestBackend::new(PINNED_COLUMN_WIDTH, 6)).unwrap();
     terminal
         .draw(|frame| render_single_widget(frame, &placement, &data))

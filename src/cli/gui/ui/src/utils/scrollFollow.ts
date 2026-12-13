@@ -34,7 +34,8 @@ export function isAtLatest(metrics: ScrollMetrics, threshold = AT_LATEST_THRESHO
 
 export class ScrollFollower {
   private following = true;
-  private programmaticHeight: number | null = null;
+  private programmaticTarget: { height: number; top?: number } | null = null;
+  private lastObserved: ScrollMetrics | null = null;
 
   /** Whether the view should currently stick to the newest message. */
   get isFollowing(): boolean {
@@ -51,33 +52,43 @@ export class ScrollFollower {
    * programmatic jump. A delayed scroll event must never swallow user intent. */
   pause(): void {
     this.following = false;
-    this.programmaticHeight = null;
+    this.programmaticTarget = null;
   }
 
   /** Record that a programmatic scroll to the bottom is settling, so the
    *  scroll events it triggers are judged against this content height. */
-  noteProgrammaticScroll(scrollHeight: number): void {
-    this.programmaticHeight = scrollHeight;
+  noteProgrammaticScroll(scrollHeight: number, scrollTop?: number): void {
+    this.programmaticTarget = { height: scrollHeight, top: scrollTop };
   }
 
   /** Handle a scroll event from the container. Returns the new follow state. */
   handleScroll(metrics: ScrollMetrics): boolean {
-    if (this.programmaticHeight !== null) {
-      if (metrics.scrollHeight !== this.programmaticHeight) {
-        // Streaming can grow the content while the jump is still in flight
-        // or just after it lands. The resize observer will finish the jump;
-        // explicit upward input calls pause() and wins over this event.
+    const previous = this.lastObserved;
+    this.lastObserved = metrics;
+    if (this.programmaticTarget !== null) {
+      const { height, top } = this.programmaticTarget;
+      const expectedTop = top ?? Math.max(0, height - metrics.clientHeight);
+      // An explicit landing position means the caller knows where the jump
+      // should end. With no recorded top, content that grew mid-jump is still
+      // in flight: adopt the new height and let the resize observer finish,
+      // unless the reader has already paused or scrolled away.
+      if (top === undefined && metrics.scrollHeight !== height) {
         if (this.following) {
-          this.programmaticHeight = metrics.scrollHeight;
+          this.programmaticTarget = { height: metrics.scrollHeight };
           return true;
         }
-        this.programmaticHeight = null;
+        this.programmaticTarget = null;
+      } else if (metrics.scrollHeight !== height) {
+        this.programmaticTarget = null;
+        // content-visibility can expand previously unmeasured rows during
+        // the jump. Landing at the previous bottom is not reader input.
+        if (metrics.scrollTop >= expectedTop - 2) return this.following;
+        // A scroll well above both bottoms still represents user intent.
       } else {
-        const expectedTop = Math.max(0, this.programmaticHeight - metrics.clientHeight);
         if (Math.abs(metrics.scrollTop - expectedTop) <= 2) {
           // The event is our own follow scroll landing: still following,
           // and the settling window is over once we reach the target.
-          this.programmaticHeight = null;
+          this.programmaticTarget = null;
           this.following = true;
           return this.following;
         }
@@ -85,6 +96,16 @@ export class ScrollFollower {
         // the transient distance reading instead of unpinning.
         return this.following;
       }
+    }
+    if (
+      this.following && previous &&
+      (metrics.scrollHeight > previous.scrollHeight || metrics.clientHeight < previous.clientHeight) &&
+      metrics.scrollTop >= previous.scrollTop - 2
+    ) {
+      // After the original scroll event lands, browser scroll anchoring
+      // may move the viewport forward again as rows materialize. The larger
+      // gap alone does not mean the reader moved toward history.
+      return true;
     }
     this.following = isAtLatest(metrics);
     return this.following;
@@ -94,5 +115,34 @@ export class ScrollFollower {
    *  true when the caller should scroll to the bottom to stay pinned. */
   handleContentGrowth(): boolean {
     return this.following;
+  }
+}
+
+
+/** One pending follow operation per frame, shared by all transcript changes. */
+export class FollowFrame {
+  private pending: number | null = null;
+  private generation = 0;
+
+  constructor(
+    private readonly request: (callback: () => void) => number,
+    private readonly cancelRequest: (id: number) => void,
+  ) {}
+
+  enqueue(callback: () => void): void {
+    if (this.pending !== null) return;
+    const generation = ++this.generation;
+    this.pending = this.request(() => {
+      if (generation !== this.generation) return;
+      this.pending = null;
+      callback();
+    });
+  }
+
+  cancel(): void {
+    if (this.pending === null) return;
+    this.cancelRequest(this.pending);
+    this.pending = null;
+    ++this.generation;
   }
 }

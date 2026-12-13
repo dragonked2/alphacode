@@ -31,66 +31,92 @@ pub(super) enum Guidance {
     SidePane,
 }
 
-fn actions(guidance: Guidance, app: &dyn TuiState) -> Vec<(&'static str, &'static str)> {
-    let (mode, history_preview) = match guidance {
+type Action = (&'static str, &'static str);
+
+struct Actions {
+    items: [Action; 7],
+    len: usize,
+}
+
+impl Actions {
+    fn new() -> Self {
+        Self {
+            items: [("", ""); 7],
+            len: 0,
+        }
+    }
+
+    fn add(&mut self, action: Action) {
+        self.items[self.len] = action;
+        self.len += 1;
+    }
+
+    fn extend(&mut self, actions: &[Action]) {
+        for action in actions {
+            self.add(*action);
+        }
+    }
+
+    fn as_slice(&self) -> &[Action] {
+        &self.items[..self.len]
+    }
+}
+
+fn actions(guidance: Guidance, app: &dyn TuiState) -> Actions {
+    let mut actions = Actions::new();
+    match guidance {
         Guidance::History => {
-            return vec![("Enter", "insert"), ("Esc", "close"), ("↑↓", "select")];
+            actions.extend(&[("Enter", "insert"), ("Esc", "close"), ("↑↓", "select")]);
         }
         Guidance::SidePane => {
-            return vec![("Up/Down", "scroll"), ("Esc", "back"), ("F1", "help")];
+            actions.extend(&[("↑↓", "scroll"), ("Esc", "back"), ("F1", "help")]);
         }
         Guidance::Suggestions(enter) => {
-            return vec![
+            actions.extend(&[
                 ("Enter", enter),
                 ("Esc", "close"),
                 ("↑↓", "select"),
                 ("Tab", "complete"),
-            ];
+            ]);
         }
         Guidance::Draft {
             mode,
             history_preview,
-        } => (mode, history_preview),
-    };
-    if app.input().is_empty() {
-        let mut actions = Vec::new();
-        if app.is_processing() {
-            actions.push(("Esc", "stop"));
+        } => {
+            let processing = app.is_processing();
+            let empty = app.input().is_empty();
+            if !empty {
+                let primary = primary_action(mode, app.next_prompt_new_session_armed(), processing);
+                actions.add(("Enter", primary));
+            }
+            if processing {
+                actions.add(("Esc", "stop"));
+            }
+            if empty {
+                actions.extend(&[
+                    ("/", "commands"),
+                    ("@", "files"),
+                    ("F1", "help"),
+                    ("Ctrl+F", "find"),
+                    ("Ctrl+R", "history"),
+                ]);
+            } else {
+                if history_preview {
+                    actions.add(("Tab", "accept"));
+                }
+                actions.extend(&[
+                    ("F1", "help"),
+                    ("Alt+Enter", "newline"),
+                    ("Ctrl+R", "history"),
+                    ("Ctrl+F", "find"),
+                ]);
+            }
         }
-        actions.extend([
-            ("/", "commands"),
-            ("@", "files"),
-            ("F1", "help"),
-            ("Ctrl+F", "find"),
-            ("Ctrl+R", "history"),
-        ]);
-        return actions;
     }
-    let primary = primary_action(
-        mode,
-        app.next_prompt_new_session_armed(),
-        app.is_processing(),
-    );
-    let mut actions = vec![("Enter", primary)];
-    if app.is_processing() {
-        actions.push(("Esc", "stop"));
-    }
-    if history_preview {
-        actions.push(("Tab", "accept"));
-    }
-    actions.push(("F1", "help"));
-    actions.push(("Alt+Enter", "newline"));
-    actions.push(("Ctrl+R", "history"));
-    // One newline affordance, not three. Shift+Enter (kitty keyboard
-    // protocol), Alt/Option+Enter, and a trailing `\` then Enter all insert
-    // a newline (`newline::enter_inserts_newline`). Listing the last two as
-    // separate "Alt+Enter newline" and "\+Enter newline" rows spent footer
-    // width repeating one action and made the footer look uncurated.
-    actions.push(("Ctrl+F", "find"));
     actions
 }
 
-fn action_line(actions: &[(&str, &str)], width: usize) -> Line<'static> {
+fn action_line(actions: &[Action], width: usize) -> Line<'static> {
     if let [("Enter", label), ("Esc", escape), ..] = actions
         && width < "Enter  · Esc ".width() + label.width() + escape.width()
     {
@@ -133,13 +159,14 @@ fn action_line(actions: &[(&str, &str)], width: usize) -> Line<'static> {
             spans.push(Span::styled(" · ", Style::default().fg(BrandTheme::dim())));
         }
         spans.push(Span::styled(
-            key.to_string(),
+            *key,
             Style::default()
                 .fg(BrandTheme::accent())
                 .add_modifier(Modifier::BOLD),
         ));
+        spans.push(Span::raw(" "));
         spans.push(Span::styled(
-            format!(" {label}"),
+            *label,
             Style::default().fg(BrandTheme::dim_bright()),
         ));
         used += needed;
@@ -189,6 +216,7 @@ pub(super) fn draw_footer(
     // Reserve the actual primary shortcut plus the gutter. A fixed reserve
     // could hide "Enter send now" behind line/column metadata on narrow frames.
     let actions = actions(guidance, app);
+    let actions = actions.as_slice();
     let primary_width = actions
         .first()
         .map(|(key, label)| key.width() + label.width() + 1)
@@ -206,7 +234,7 @@ pub(super) fn draw_footer(
     // the same convention — one leading blank — so the footer reads
     // "── / commands" like the top reads "── Message", instead of
     // "──/ commands" hard against the corner.
-    let mut line = action_line(&actions, left_width.saturating_sub(1));
+    let mut line = action_line(actions, left_width.saturating_sub(1));
     line.spans.insert(0, Span::raw(" "));
     let row = area.bottom().saturating_sub(1);
     frame.render_widget(

@@ -104,10 +104,7 @@ impl Tool for ReconJsTool {
                 "true" | "1" | "yes" | "on"
             ),
             Some(other) => {
-                anyhow::bail!(
-                    "follow_chunks must be a boolean, got {}",
-                    other
-                );
+                anyhow::bail!("follow_chunks must be a boolean, got {}", other);
             }
         };
         let includes: Vec<String> = input
@@ -339,7 +336,11 @@ fn scope_loopback(guarded_url: &str) -> bool {
 
 /// Whether a body is an HTML document rather than a script.
 fn looks_like_html(body: &str) -> bool {
-    let head: String = body.chars().take(2048).collect::<String>().to_ascii_lowercase();
+    let head: String = body
+        .chars()
+        .take(2048)
+        .collect::<String>()
+        .to_ascii_lowercase();
     head.contains("<!doctype html") || head.contains("<html") || head.contains("<head")
 }
 
@@ -354,10 +355,10 @@ fn script_sources(html: &str, base: &str) -> Vec<String> {
                 pending_src = true;
             }
             js_lexer::Token::Str { value, .. } if pending_src => {
-                if value.ends_with(".js") || value.contains(".js?") {
-                    if let Some(absolute) = resolve_reference(base, value) {
-                        sources.push(absolute);
-                    }
+                if (value.ends_with(".js") || value.contains(".js?"))
+                    && let Some(absolute) = resolve_reference(base, value)
+                {
+                    sources.push(absolute);
                 }
                 pending_src = false;
             }
@@ -372,19 +373,19 @@ fn script_sources(html: &str, base: &str) -> Vec<String> {
 fn chunk_references(inventory: &BundleInventory, base: &str) -> Vec<String> {
     let mut references: Vec<String> = Vec::new();
     for endpoint in &inventory.endpoints {
-        if endpoint.ends_with(".js") || endpoint.contains(".js?") {
-            if let Some(absolute) = resolve_reference(base, endpoint) {
-                references.push(absolute);
-            }
+        if (endpoint.ends_with(".js") || endpoint.contains(".js?"))
+            && let Some(absolute) = resolve_reference(base, endpoint)
+        {
+            references.push(absolute);
         }
     }
     // A chunk map keyed by chunk id carries hash-named bundles that are not
     // referenced as paths anywhere else.
     for placeholder in &inventory.parameters {
-        if placeholder.ends_with(".js") {
-            if let Some(absolute) = resolve_reference(base, placeholder) {
-                references.push(absolute);
-            }
+        if placeholder.ends_with(".js")
+            && let Some(absolute) = resolve_reference(base, placeholder)
+        {
+            references.push(absolute);
         }
     }
     references
@@ -414,7 +415,9 @@ fn mine_lexed(lexed: &js_lexer::LexedBundle) -> BundleInventory {
     };
     for token in &lexed.tokens {
         let js_lexer::Token::Str {
-            value, placeholders, ..
+            value,
+            placeholders,
+            ..
         } = token
         else {
             continue;
@@ -463,7 +466,10 @@ fn render_inventory(
     out.push_str(&format!("Entry: {entry_url}\n"));
     out.push_str(&format!("Bundles analyzed: {}\n", fetched.len()));
     for (url, body) in fetched {
-        out.push_str(&format!("  - {url} ({:.1}KB)\n", body.len() as f64 / 1024.0));
+        out.push_str(&format!(
+            "  - {url} ({:.1}KB)\n",
+            body.len() as f64 / 1024.0
+        ));
     }
     if !failed.is_empty() {
         out.push_str(&format!("Bundles not analyzed: {}\n", failed.len()));
@@ -521,7 +527,12 @@ fn render_inventory(
             &inventory.placeholder_routes,
         );
     }
-    section(&mut out, "Hosts", "Absolute hosts referenced.", &inventory.hosts);
+    section(
+        &mut out,
+        "Hosts",
+        "Absolute hosts referenced.",
+        &inventory.hosts,
+    );
     section(
         &mut out,
         "Parameters",
@@ -534,7 +545,12 @@ fn render_inventory(
         "Paths that mutate state: authorization mistakes here persist.",
         &inventory.state_bearing_verbs,
     );
-    section(&mut out, "Feature flags", "Server behavior gated from the client.", &inventory.feature_flags);
+    section(
+        &mut out,
+        "Feature flags",
+        "Server behavior gated from the client.",
+        &inventory.feature_flags,
+    );
     out
 }
 
@@ -611,7 +627,10 @@ mod tests {
         assert!(into.endpoints.contains("/a"));
         assert!(into.endpoints.contains("/b"));
         assert!(into.hosts.contains("h"));
-        assert_eq!(into.unterminated, 1, "truncation must not be lost in a merge");
+        assert_eq!(
+            into.unterminated, 1,
+            "truncation must not be lost in a merge"
+        );
     }
 
     #[test]
@@ -627,7 +646,11 @@ mod tests {
         let filtered = apply_includes(&inventory, &["/api/".to_string()]);
         assert_eq!(filtered.endpoints.len(), 1);
         assert!(filtered.endpoints.contains("/api/v1/a"));
-        assert_eq!(filtered.parameters.len(), 1, "short names survive filtering");
+        assert_eq!(
+            filtered.parameters.len(),
+            1,
+            "short names survive filtering"
+        );
         assert_eq!(filtered.state_bearing_verbs.len(), 1);
     }
 
@@ -640,7 +663,10 @@ mod tests {
             &[],
             "https://a.test/x.js",
         );
-        assert!(text.contains("not proof the API surface is empty"), "{text}");
+        assert!(
+            text.contains("not proof the API surface is empty"),
+            "{text}"
+        );
         assert!(text.contains("follow_chunks"), "{text}");
     }
 

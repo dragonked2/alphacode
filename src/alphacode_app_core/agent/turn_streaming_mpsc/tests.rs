@@ -179,11 +179,14 @@ fn empty_post_tool_recovery_is_a_system_reminder_and_only_retries_once() {
     );
     // The budget allows more than one bounded attempt (one transient empty
     // reply was too eager to abandon a task whose tools had just succeeded),
-    // and it still terminates.
-    assert!(
-        Agent::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS >= 1,
-        "the empty post-tool budget must allow at least one retry"
-    );
+    // and it still terminates. Evaluated at compile time so a budget of zero
+    // fails the build instead of one runtime path.
+    const {
+        assert!(
+            Agent::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS >= 1,
+            "the empty post-tool budget must allow at least one retry"
+        )
+    };
     assert_eq!(
         super::super::prompting::latest_task_text(&agent.session.messages).as_deref(),
         Some("Summarize the result")

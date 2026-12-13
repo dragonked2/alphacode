@@ -167,6 +167,48 @@ test('streaming reuses unchanged tools and still publishes same-length output ch
   assert.equal(messages.at(-1).toolCalls[0].args.path, 'different.log', 'argument-only changes must publish');
   bridge.setActiveSessionId('another-chat');
   assert.equal(bridge.lastAssistantTools, undefined, 'tool snapshots must not retain another chat');
+  assert.equal(bridge.lastAssistantText, '');
+  assert.equal(bridge.lastAssistantThinking, undefined);
+  assert.equal(bridge.lastAssistantImages, undefined);
+});
+
+test('a late owned status cannot replace newer history; explicit requests remain independent', async t => {
+  const bridge = await loadBridge('late-transcript');
+  t.after(() => bridge.stopPolling());
+  const delivered = [];
+  bridge.onTranscript(data => delivered.push(data));
+  const common = { owned_session_id: 's', session_id: 's', owned_busy: true };
+  bridge.handleBackendResponse({ ...common, action: 'live_status', owned_snapshot_seq: 5, live_reply: 'new' });
+  const transcript = { message_count: 1, messages: [{ role: 'user', text: 'first' }] };
+  bridge.handleBackendResponse({ ...common, action: 'status', owned_snapshot_seq: 4, transcript });
+  assert.equal(delivered.length, 0);
+  bridge.handleBackendResponse({ ...common, action: 'transcript', owned_snapshot_seq: 4, transcript });
+  bridge.handleBackendResponse({ ...common, action: 'status', owned_snapshot_seq: 6, transcript });
+  assert.equal(delivered.length, 2);
+});
+
+test('legacy tool rows are attached once for subscribers and the requesting caller', async t => {
+  const bridge = await loadBridge('legacy-tool-reparse');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  const delivered = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.onTranscript(data => delivered.push(data));
+  const response = bridge.fetchTranscript('s');
+  const assistant = Object.freeze({
+    role: 'assistant', text: 'done', tools: Object.freeze([{ name: 'first' }]),
+  });
+  bridge.handleBackendResponse({
+    action: 'transcript', request_id: sent[0].request_id, ok: true, session_id: 's',
+    transcript: { messages: [
+      assistant, { role: 'tool', name: 'second', text: 'two' }, { role: 'tool', name: 'third', text: 'three' },
+    ] },
+  });
+  const result = await response;
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(result.messages[0].toolCalls.map(tool => tool.name), ['first', 'second', 'third']);
+  assert.deepEqual(delivered[0].messages[0].toolCalls, result.messages[0].toolCalls);
+  assert.equal(assistant.tools.length, 1);
 });
 
 test('a failed status send cannot wedge the polling loop', async t => {

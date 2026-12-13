@@ -516,9 +516,7 @@ impl Tool for InvestigationTool {
             // create, whose token must match, and whose recorded rules must cover
             // what is being installed.
             "authorize" => {
-                use crate::alphacode_security_core::engagement_grant::{
-                    self, GrantRefusal,
-                };
+                use crate::alphacode_security_core::engagement_grant::{self, GrantRefusal};
                 let grant = match engagement_grant::read_installed() {
                     Some(Ok(grant)) => grant,
                     Some(Err(refusal)) => anyhow::bail!(refusal.message()),
@@ -526,9 +524,7 @@ impl Tool for InvestigationTool {
                         GrantRefusal::NoGrant {
                             path: engagement_grant::grant_path()
                                 .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| {
-                                    "~/.alphacode/engagement.token".to_string()
-                                }),
+                                .unwrap_or_else(|| { "~/.alphacode/engagement.token".to_string() }),
                         }
                         .message()
                     ),

@@ -27,8 +27,10 @@
 //! every frame.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{Graphemes, UnicodeSegmentation};
+use unicode_width::UnicodeWidthStr;
 
 use crate::alphacode_tui_messages::{PreparedChatFrame, PreparedSection, PreparedSectionKind};
 
@@ -179,6 +181,7 @@ struct LineMatcher {
     needle: Vec<char>,
     failure: Vec<usize>,
     case_sensitive: bool,
+    geometry_scratch: RefCell<VecDeque<CellRange>>,
 }
 
 impl LineMatcher {
@@ -203,16 +206,31 @@ impl LineMatcher {
             needle,
             failure,
             case_sensitive,
+            geometry_scratch: RefCell::new(VecDeque::new()),
         }
     }
 
-    fn find(&self, text: &str) -> Vec<(usize, usize)> {
+    fn for_each_match(&self, text: &str, mut emit: impl FnMut(usize, usize)) {
         if self.needle.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut hits = Vec::new();
+        let mut geometry = None;
+        let mut hit = |start, end| {
+            let (start, end) = geometry
+                .get_or_insert_with(|| MatchGeometry::new(text, &self.geometry_scratch))
+                .columns(start, end);
+            emit(start, end);
+        };
+        if text.is_ascii() {
+            self.scan_scalars(text.bytes().map(char::from), &mut hit);
+        } else {
+            self.scan_scalars(text.chars(), &mut hit);
+        }
+    }
+
+    fn scan_scalars(&self, chars: impl Iterator<Item = char>, mut hit: impl FnMut(usize, usize)) {
         let mut matched = 0;
-        for (end, ch) in text.chars().enumerate() {
+        for (end, ch) in chars.enumerate() {
             let folded = fold_char(ch, self.case_sensitive);
             while matched > 0 && folded != self.needle[matched] {
                 matched = self.failure[matched - 1];
@@ -221,48 +239,98 @@ impl LineMatcher {
                 matched += 1;
             }
             if matched == self.needle.len() {
-                hits.push((end + 1 - matched, end));
+                hit(end + 1 - matched, end);
                 matched = self.failure[matched - 1];
             }
         }
+    }
+}
 
-        // Printable ASCII has one cell per scalar. Avoid building a full
-        // grapheme-to-cell table on the common source-code path.
-        if !hits.is_empty() && text.bytes().all(|b| matches!(b, b' '..=b'~')) {
-            for (_, end) in &mut hits {
-                *end += 1;
-            }
-        } else if !hits.is_empty() {
-            // Only matched lines need cell geometry. Scalars inside a joined
-            // emoji, flag, or combining sequence share its entire cell range.
-            // Equal-length matches have sorted starts and sorted ends,
-            // even when they overlap. Project each endpoint once without
-            // allocating a pair of integers for every scalar in a large line.
-            let (mut start_idx, mut end_idx) = (0, 0);
-            let (mut scalar, mut width) = (0, 0);
-            for grapheme in text.graphemes(true) {
-                scalar += grapheme.chars().count();
-                while start_idx < hits.len() && hits[start_idx].0 < scalar {
-                    hits[start_idx].0 = width;
-                    start_idx += 1;
-                }
-                width += unicode_width::UnicodeWidthStr::width(grapheme);
-                while end_idx < hits.len() && hits[end_idx].1 < scalar {
-                    hits[end_idx].1 = width;
-                    end_idx += 1;
-                }
-                if end_idx == hits.len() {
-                    break;
-                }
+/// KMP emits monotonically increasing starts and ends, even for overlapping
+/// hits. Walk graphemes once and retain only the ranges an overlapping match
+/// can still need. The query reuses this scratch for all mixed-width lines.
+struct CellRange {
+    scalar_end: usize,
+    start_col: usize,
+}
+
+struct CellCursor<'a> {
+    graphemes: Graphemes<'a>,
+    scalar_end: usize,
+    end_col: usize,
+    recent: std::cell::RefMut<'a, VecDeque<CellRange>>,
+}
+
+impl<'a> CellCursor<'a> {
+    fn new(text: &'a str, scratch: &'a RefCell<VecDeque<CellRange>>) -> Self {
+        let mut recent = scratch.borrow_mut();
+        recent.clear();
+        Self {
+            graphemes: text.graphemes(true),
+            scalar_end: 0,
+            end_col: 0,
+            recent,
+        }
+    }
+
+    fn columns(&mut self, start: usize, end: usize) -> (usize, usize) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|range| range.scalar_end <= start)
+        {
+            self.recent.pop_front();
+        }
+        while self.scalar_end <= end {
+            let Some(grapheme) = self.graphemes.next() else {
+                break;
+            };
+            let previous_col = self.end_col;
+            self.scalar_end += grapheme.chars().count();
+            self.end_col += grapheme.width();
+            if self.scalar_end > start {
+                self.recent.push_back(CellRange {
+                    scalar_end: self.scalar_end,
+                    start_col: previous_col,
+                });
             }
         }
-        hits
+        let start_col = self
+            .recent
+            .front()
+            .map_or(self.end_col, |range| range.start_col);
+        (start_col, self.end_col)
+    }
+}
+
+struct MatchGeometry<'a> {
+    // None only for printable ASCII: control characters such as tabs and
+    // escapes still need the same display-width treatment as Unicode text.
+    cursor: Option<CellCursor<'a>>,
+}
+
+impl<'a> MatchGeometry<'a> {
+    fn new(text: &'a str, scratch: &'a RefCell<VecDeque<CellRange>>) -> Self {
+        let cursor = (!text.bytes().all(|byte| (b' '..=b'~').contains(&byte)))
+            .then(|| CellCursor::new(text, scratch));
+        Self { cursor }
+    }
+
+    fn columns(&mut self, start: usize, end: usize) -> (usize, usize) {
+        match &mut self.cursor {
+            Some(cursor) => cursor.columns(start, end),
+            None => (start, end + 1),
+        }
     }
 }
 
 #[cfg(test)]
 fn find_line_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
-    LineMatcher::new(query, case_sensitive).find(text)
+    let mut hits = Vec::new();
+    LineMatcher::new(query, case_sensitive).for_each_match(text, |start, end| {
+        hits.push((start, end));
+    });
+    hits
 }
 
 /// Scan the prepared transcript and collect every hit of `query`.
@@ -289,13 +357,13 @@ fn extend_hits<'a>(
     matcher: &LineMatcher,
 ) {
     for (abs_line, text) in lines {
-        for (start_col, end_col) in matcher.find(text) {
+        matcher.for_each_match(text, |start_col, end_col| {
             matches.push(TranscriptSearchMatch {
                 abs_line,
                 start_col,
                 end_col,
             });
-        }
+        });
     }
 }
 
@@ -321,7 +389,6 @@ fn extend_wrapped_hits(
     matcher: &LineMatcher,
     gutter: Option<&str>,
 ) -> bool {
-    use unicode_width::UnicodeWidthStr;
     let mut remainder = raw;
     let mut column = 0;
     let mut row_ranges = Vec::with_capacity(rows.len());
@@ -348,7 +415,7 @@ fn extend_wrapped_hits(
     if !remainder.trim().is_empty() {
         return false;
     }
-    for (start, end) in matcher.find(raw) {
+    matcher.for_each_match(raw, |start, end| {
         let first = row_ranges.partition_point(|(range, _)| range.end <= start);
         let index = matches.len();
         for (row, (range, display_start)) in row_ranges.iter().enumerate().skip(first) {
@@ -371,7 +438,7 @@ fn extend_wrapped_hits(
                 continuations.push((index, hit));
             }
         }
-    }
+    });
     true
 }
 
@@ -604,18 +671,6 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_unicode_hits_preserve_both_cell_boundaries() {
-        let text = "\u{754c}".repeat(4);
-        let query = "\u{754c}".repeat(2);
-        assert_eq!(
-            find_line_matches(&text, &query, true),
-            vec![(0, 4), (2, 6), (4, 8)]
-        );
-        let long = format!("e\u{301} {}", "z".repeat(100_000));
-        assert_eq!(find_line_matches(&long, "e", true), vec![(0, 1)]);
-    }
-
-    #[test]
     fn search_columns_follow_grapheme_cell_widths() {
         assert_eq!(
             find_line_matches("👩\u{200d}💻 target", "target", true),
@@ -626,6 +681,57 @@ mod tests {
             find_line_matches("e\u{301}x", "\u{301}", true),
             vec![(0, 1)]
         );
+    }
+
+    #[test]
+    fn streaming_cell_geometry_matches_scalar_map_on_mixed_rendered_lines() {
+        for text in [
+            "Ababa ASCII ~",
+            "日本 ababa العربية ababa",
+            "e\u{301}a e\u{301}a 👩\u{200d}💻a 🇪🇬a",
+            "\t\u{1b}[31maba\r\naba",
+        ] {
+            let mut ranges = Vec::new();
+            let mut start = 0;
+            for grapheme in text.graphemes(true) {
+                let end = start + grapheme.width();
+                ranges.extend(grapheme.chars().map(|_| (start, end)));
+                start = end;
+            }
+            let scratch = RefCell::new(VecDeque::new());
+            let mut geometry = MatchGeometry::new(text, &scratch);
+            for index in 0..ranges.len() {
+                let end = (index + 2).min(ranges.len() - 1);
+                assert_eq!(
+                    geometry.columns(index, end),
+                    (ranges[index].0, ranges[end].1),
+                    "{text:?} scalar {index}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_unicode_hits_preserve_order_and_entire_graphemes() {
+        assert_eq!(
+            find_line_matches("界a\u{301}a\u{301}a\u{301}", "a\u{301}a", true),
+            [(2, 4), (3, 5)]
+        );
+        assert_eq!(find_line_matches("ببب", "بب", true), [(0, 2), (1, 3)]);
+    }
+
+    #[test]
+    fn overlapping_wide_hits_do_not_scan_a_huge_tail() {
+        let text = "\u{754c}".repeat(4);
+        let query = "\u{754c}".repeat(2);
+        assert_eq!(
+            find_line_matches(&text, &query, true),
+            vec![(0, 4), (2, 6), (4, 8)]
+        );
+        // Stop after the last hit instead of building geometry for the rest
+        // of a 100k-character line.
+        let long = format!("e\u{301} {}", "z".repeat(100_000));
+        assert_eq!(find_line_matches(&long, "e", true), vec![(0, 1)]);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //!   A partial bundle yields a partial inventory, and the caller can say so
 //!   instead of concluding the bundle was empty.
 
-use super::js_lexer::{lex, Token};
+use super::js_lexer::{Token, lex};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -122,7 +122,9 @@ pub fn mine(source: &str) -> BundleInventory {
 
     for token in &lexed.tokens {
         let Token::Str {
-            value, placeholders, ..
+            value,
+            placeholders,
+            ..
         } = token
         else {
             continue;
@@ -137,11 +139,7 @@ pub fn mine(source: &str) -> BundleInventory {
 /// Public so a caller that already lexed a bundle (the `recon_js` tool, which
 /// lexes once and shares the token stream across every consumer) can feed that
 /// stream here instead of re-lexing the source.
-pub fn record_string_reference(
-    value: &str,
-    placeholders: &[String],
-    out: &mut BundleInventory,
-) {
+pub fn record_string_reference(value: &str, placeholders: &[String], out: &mut BundleInventory) {
     if placeholders.is_empty() {
         record_reference(value, false, out);
     } else {
@@ -207,7 +205,9 @@ fn literal_runs(decoded: &str) -> Vec<String> {
     if !current.trim().is_empty() {
         runs.push(current.trim().to_string());
     }
-    runs.into_iter().filter(|run| run.starts_with('/')).collect()
+    runs.into_iter()
+        .filter(|run| run.starts_with('/'))
+        .collect()
 }
 
 /// Record one candidate reference.
@@ -255,14 +255,13 @@ fn record_reference(raw: &str, from_template: bool, out: &mut BundleInventory) {
     // Not a reference. Feature flags are the one non-reference string worth
     // keeping, because they name server behavior the UI gates on.
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("feature_") || lower.starts_with("enable_") {
-        if trimmed.len() <= 128
-            && trimmed
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-        {
-            out.feature_flags.insert(trimmed.to_owned());
-        }
+    if (lower.starts_with("feature_") || lower.starts_with("enable_"))
+        && trimmed.len() <= 128
+        && trimmed
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    {
+        out.feature_flags.insert(trimmed.to_owned());
     }
 }
 
@@ -310,7 +309,8 @@ mod tests {
     fn endpoints_hidden_behind_a_comment_quote_are_still_found() {
         // The regression this module exists for: a stray apostrophe in a comment
         // used to consume the rest of the bundle.
-        let source = "// don't remove\nfetch('/api/items');\n/* isn't this neat */\nfetch('/api/users');";
+        let source =
+            "// don't remove\nfetch('/api/items');\n/* isn't this neat */\nfetch('/api/users');";
         let result = mine(source);
         assert!(result.endpoints.contains("/api/items"), "{result:?}");
         assert!(result.endpoints.contains("/api/users"), "{result:?}");
@@ -419,12 +419,17 @@ mod tests {
 
     #[test]
     fn state_bearing_verbs_are_detected_from_paths() {
-        let result = mine(
-            "fetch('/api/account/reset-password'); fetch('/api/org/transfer-ownership');",
-        );
+        let result =
+            mine("fetch('/api/account/reset-password'); fetch('/api/org/transfer-ownership');");
         assert!(result.state_bearing_verbs.contains("reset"), "{result:?}");
-        assert!(result.state_bearing_verbs.contains("transfer"), "{result:?}");
-        assert!(result.state_bearing_verbs.contains("password"), "{result:?}");
+        assert!(
+            result.state_bearing_verbs.contains("transfer"),
+            "{result:?}"
+        );
+        assert!(
+            result.state_bearing_verbs.contains("password"),
+            "{result:?}"
+        );
     }
 
     #[test]

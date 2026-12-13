@@ -780,7 +780,6 @@ impl ReportSection {
         }
         heading.contains("finding")
     }
-
 }
 
 /// Split a report into `##`-level sections.

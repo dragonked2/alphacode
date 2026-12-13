@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useDeferredValue } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useDeferredValue, useId } from 'react';
 import {
   Copy,
   Check,
@@ -13,6 +13,7 @@ import {
   ChevronRight,
   RotateCcw,
   Minimize2,
+  MoreHorizontal,
   Plus,
   FileDown,
   AlertTriangle,
@@ -47,7 +48,7 @@ import { useDelayedFlag } from '../../utils/useDelayedFlag';
 import { OutputView } from '../tools/OutputView';
 import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
 import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
-import { ScrollFollower } from '../../utils/scrollFollow';
+import { FollowFrame, ScrollFollower } from '../../utils/scrollFollow';
 import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
 import { ToolCallsCard } from '../tools';
 
@@ -102,23 +103,50 @@ export function ConversationView({
   const { activeTab, openSettingsSection, setToolsCatalogOpen } = useApp();
   const transcriptRef = useRef<HTMLDivElement>(null);
   const transcriptContentRef = useRef<HTMLDivElement>(null);
-  const follower = useRef(new ScrollFollower());
+  const [follower] = useState(() => new ScrollFollower());
+  const [followFrame] = useState(() => new FollowFrame(
+    callback => window.requestAnimationFrame(callback),
+    id => window.cancelAnimationFrame(id),
+  ));
+  const followEnabled = useRef(false);
+  const searchActive = useRef(false);
   const [showLatest, setShowLatest] = useState(false);
 
-  const scrollToLatest = useCallback(() => {
+  const applyFollow = useCallback(() => {
     const transcript = transcriptRef.current;
     if (transcript) {
-      // Record the target height before scrolling so the scroll events the
-      // jump itself triggers cannot unpin the follow state (see
-      // utils/scrollFollow.ts).
-      follower.current.followLatest();
-      follower.current.noteProgrammaticScroll(transcript.scrollHeight);
-      transcript.scrollTop = transcript.scrollHeight;
-    } else {
-      follower.current.followLatest();
+      const height = transcript.scrollHeight;
+      const top = Math.max(0, height - transcript.clientHeight);
+      // A no-op scroll emits no event; don't leave a settling marker that
+      // could cause the next real scrollbar movement to be ignored.
+      if (Math.abs(transcript.scrollTop - top) > 1) {
+        follower.noteProgrammaticScroll(height, top);
+        transcript.scrollTop = top;
+      }
     }
     setShowLatest(false);
-  }, []);
+  }, [follower]);
+
+  const queueFollow = useCallback(() => {
+    if (!followEnabled.current || searchActive.current || !follower.isFollowing) return;
+    followFrame.enqueue(() => {
+      if (followEnabled.current && !searchActive.current && follower.isFollowing) applyFollow();
+    });
+  }, [applyFollow, followFrame, follower]);
+
+  const pauseFollow = useCallback(() => {
+    followFrame.cancel();
+    follower.pause();
+    setShowLatest(true);
+  }, [followFrame, follower]);
+
+  const scrollToLatest = useCallback(() => {
+    followFrame.cancel();
+    follower.followLatest();
+    applyFollow();
+    // This button is removed once the view reaches the bottom.
+    transcriptRef.current?.focus({ preventScroll: true });
+  }, [applyFollow, followFrame, follower]);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Live workspace, model & capabilities state for Welcome Screen
@@ -155,18 +183,31 @@ export function ConversationView({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchSelection, setSearchSelection] = useState({ query: '', index: 0 });
   const deferredSearchQuery = useDeferredValue(searchOpen ? searchQuery : '');
-  const searchIndex = useMemo(() => new ConversationSearch(), [viewKey, chatId]);
+  const conversationKey = viewKey ?? chatId ?? '';
+  const searchIndex = useMemo(() => new ConversationSearch(), [conversationKey]);
   const searchReturnFocus = useRef<HTMLElement | null>(null);
   const openSearch = useCallback(() => {
-    if (!searchOpen) searchReturnFocus.current = document.activeElement as HTMLElement | null;
+    if (!searchActive.current) {
+      searchReturnFocus.current = document.activeElement as HTMLElement | null;
+      searchActive.current = true;
+      pauseFollow();
+    }
     setSearchOpen(true);
     searchInputRef.current?.focus({ preventScroll: true });
-  }, [searchOpen]);
+  }, [pauseFollow]);
   const closeSearch = useCallback(() => {
+    searchActive.current = false;
     setSearchOpen(false);
+    const transcript = transcriptRef.current;
+    if (transcript) {
+      // End any in-flight smooth search navigation before follow decisions.
+      transcript.scrollTo({ top: transcript.scrollTop, behavior: 'instant' });
+      const { scrollHeight, scrollTop, clientHeight } = transcript;
+      setShowLatest(!follower.handleScroll({ scrollHeight, scrollTop, clientHeight }));
+    }
     const target = searchReturnFocus.current;
-    (target?.isConnected ? target : transcriptRef.current)?.focus({ preventScroll: true });
-  }, []);
+    (target?.isConnected ? target : transcript)?.focus({ preventScroll: true });
+  }, [follower]);
 
   // Inline Title Rename State
   const [isEditingTitle, setIsEditingTitle] = useState(false);
@@ -218,7 +259,7 @@ export function ConversationView({
   // then jump to the bottom up to three times as off-screen messages measured themselves, with every
   // message fading in on its own. Now the transcript stays invisible while it settles (scroll set before
   // paint, then two frames for layout), and fades in once. Only messages that arrive after that animate.
-  const settleKey = `${viewKey ?? chatId ?? ''}${isLoadingChat ? ':loading' : ''}`;
+  const settleKey = `${conversationKey}${isLoadingChat ? ':loading' : ''}`;
   const [range, setRange] = useState(() => historyRange(messages.length));
   const [settledKey, setSettledKey] = useState(settleKey);
   const switching = settledKey !== settleKey;
@@ -233,7 +274,7 @@ export function ConversationView({
   );
   const anchor = useRef<{ node: Element; top: number } | null>(null);
   const expandHistory = (earlier: boolean) => {
-    follower.current.pause();
+    follower.pause();
     setShowLatest(true);
     const first = transcriptContentRef.current?.querySelector('[id^="msg-"]');
     if (earlier && first) anchor.current = { node: first, top: first.getBoundingClientRect().top };
@@ -252,77 +293,82 @@ export function ConversationView({
     setRange(historyRange(messages.length));
     scrollToLatest();
     window.requestAnimationFrame(() => {
-      if (follower.current.isFollowing) scrollToLatest();
+      if (follower.isFollowing) scrollToLatest();
     });
   };
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  // useRef(expression) evaluates expression every render; initialize the set
+  // once, then replace it only when a conversation opens or finishes loading.
   const knownMessageIds = useRef<Set<string> | null>(null);
-  if (!knownMessageIds.current) knownMessageIds.current = new Set(messages.map(message => message.id));
-  const settledIds = knownMessageIds.current;
+  const initialIds = knownMessageIds.current ??= new Set(messages.map(message => message.id));
+  const settledIds = initialIds;
+  const lastMessageId = useRef(messages.at(-1)?.id);
+  const chatControlsId = useId();
+  const conversationActionsId = useId();
+  const [actionMenu, setActionMenu] = useState<{ x: number; y: number } | null>(null);
+  const actionButton = useRef<HTMLButtonElement>(null);
+  const actionMenuRef = usePopupMenu(actionMenu, () => setActionMenu(null));
+  const titleButton = useRef<HTMLButtonElement>(null);
+  const shouldRestoreTitleFocus = useRef(false);
+
+  useLayoutEffect(() => {
+    setActionMenu(null);
+    setIsEditingTitle(false);
+  }, [conversationKey]);
+
+  // Follow work is admitted only while the chat view is mounted and not
+  // switching chats, so a background tab or a settling transcript cannot
+  // enqueue scrolls.
+  useLayoutEffect(() => {
+    followEnabled.current = activeTab === 'chat' && !switching;
+    return () => {
+      followEnabled.current = false;
+      followFrame.cancel();
+    };
+  }, [activeTab, switching, followFrame]);
+
   useLayoutEffect(() => {
     rangeKey.current = settleKey;
     setRange(historyRange(messagesRef.current.length));
-    scrollToLatest();
-    let second = 0;
-    const first = window.requestAnimationFrame(() => {
-      scrollToLatest();
-      second = window.requestAnimationFrame(() => {
-        scrollToLatest();
-        knownMessageIds.current = new Set(messagesRef.current.map(message => message.id));
-        setSettledKey(settleKey);
-      });
+    lastMessageId.current = messagesRef.current.at(-1)?.id;
+    if (!searchActive.current) {
+      follower.followLatest();
+      applyFollow();
+    }
+    // The layout pass handles the initial jump before paint; the next frame
+    // accommodates wrapped content, without rereading layout twice per frame.
+    const frame = window.requestAnimationFrame(() => {
+      if (!searchActive.current && follower.isFollowing) applyFollow();
+      knownMessageIds.current = new Set(messagesRef.current.map(message => message.id));
+      setSettledKey(settleKey);
     });
-    return () => {
-      window.cancelAnimationFrame(first);
-      window.cancelAnimationFrame(second);
-    };
-  }, [settleKey, scrollToLatest]);
+    return () => window.cancelAnimationFrame(frame);
+  }, [settleKey, applyFollow, followFrame, follower, searchActive]);
+
   // A load that finishes quickly never shows the skeleton at all.
-  const lastPromptId = useRef<string | undefined>(undefined);
   const showLoadingSkeleton = useDelayedFlag(isLoadingChat && messages.length === 0, 160);
 
   useEffect(() => {
-    if (activeTab !== 'chat' || searchOpen || messages.length === 0) return;
-    // A prompt the user just sent always re-pins the view to the bottom,
-    // even if they had scrolled up to read history before sending.
-    const last = messages[messages.length - 1];
-    if (last?.role === 'user' && last.id !== lastPromptId.current) {
-      lastPromptId.current = last.id;
-      follower.current.followLatest();
-      setRange(historyRange(messages.length));
-    }
-    if (hasLater || !follower.current.isFollowing) return;
-    if (messages.length - page.start > 2 * HISTORY_PAGE) {
-      setRange(historyRange(messages.length));
-    }
-    const frame = window.requestAnimationFrame(() => {
-      if (follower.current.isFollowing) scrollToLatest();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [activeTab, messages, searchOpen, scrollToLatest, hasLater, page.start]);
+    if (activeTab !== 'chat' || switching || messages.length === 0) return;
+    const last = messages.at(-1);
+    const newPrompt = last?.role === 'user' && last.id !== lastMessageId.current;
+    lastMessageId.current = last?.id;
+    // Only the newly arrived prompt repins, not every render where the same
+    // user message remains last while waiting for the answer.
+    if (newPrompt && !searchActive.current) follower.followLatest();
+    queueFollow();
+  }, [activeTab, messages, switching, follower, queueFollow]);
 
-  // Observe actual layout instead of guessing when markdown, media, tool cards,
-  // and composer resizes have settled. Coalesce resize notifications per frame.
   useEffect(() => {
     const viewport = transcriptRef.current;
     const content = transcriptContentRef.current;
-    if (!viewport || !content || activeTab !== 'chat' || searchOpen || typeof ResizeObserver === 'undefined') return;
-    let frame = 0;
-    const observer = new ResizeObserver(() => {
-      if (frame || !follower.current.handleContentGrowth()) return;
-      frame = window.requestAnimationFrame(() => {
-        frame = 0;
-        if (follower.current.handleContentGrowth()) scrollToLatest();
-      });
-    });
+    if (!viewport || !content || activeTab !== 'chat' || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(queueFollow);
     observer.observe(viewport);
     observer.observe(content);
-    return () => {
-      observer.disconnect();
-      window.cancelAnimationFrame(frame);
-    };
-  }, [activeTab, searchOpen, scrollToLatest]);
+    return () => observer.disconnect();
+  }, [activeTab, queueFollow]);
 
   // Defer expensive history work so typing remains responsive on long chats.
   const matchingMsgIds = useMemo(
@@ -343,7 +389,7 @@ export function ConversationView({
   useLayoutEffect(() => {
     const id = pendingMatch.current;
     if (!id) return;
-    follower.current.pause();
+    follower.pause();
     setShowLatest(true);
     const index = messages.findIndex(message => message.id === id);
     if (index < 0) return;
@@ -360,7 +406,7 @@ export function ConversationView({
   // Global Ctrl+F keyboard shortcut for search
   useEffect(() => {
     if (searchOpen && activeTab === 'chat') searchInputRef.current?.focus({ preventScroll: true });
-  }, [searchOpen, activeTab, openSearch, closeSearch]);
+  }, [searchOpen, activeTab]);
 
   useEffect(() => {
     if (activeTab !== 'chat') return;
@@ -419,13 +465,20 @@ export function ConversationView({
     setIsEditingTitle(false);
   };
 
+  const finishTitle = (save: boolean) => {
+    shouldRestoreTitleFocus.current = true;
+    if (save) handleSaveTitle();
+    else setIsEditingTitle(false);
+  };
+
   const handleTitleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
-      handleSaveTitle();
+      finishTitle(true);
     } else if (e.key === 'Escape') {
-      setIsEditingTitle(false);
+      e.preventDefault();
+      finishTitle(false);
     }
   };
 
@@ -482,14 +535,28 @@ export function ConversationView({
     },
   ];
 
+  let previousPrompt: ChatMessage | undefined;
+
+  const openConversationActions = (button: HTMLButtonElement) => {
+    if (actionMenu) {
+      setActionMenu(null);
+      return;
+    }
+    button.focus({ preventScroll: true });
+    const bounds = button.getBoundingClientRect();
+    setActionMenu({ x: dir === 'rtl' ? bounds.left : Math.max(8, bounds.right - 224), y: bounds.bottom + 6 });
+  };
+
+  const runConversationAction = (action: () => void) => {
+    setActionMenu(null);
+    actionButton.current?.focus({ preventScroll: true });
+    action();
+  };
+
   return (
     <div className="flex flex-col flex-1 min-h-0 overflow-hidden relative" dir={dir}>
-      {/* Top Header Strip: Bookmark, Title & Inline Rename, Search Trigger */}
-      <div
-        className="flex items-center justify-between gap-3 ps-3 pe-2 h-11 shrink-0 z-10 select-none"
-        style={{ background: 'var(--ac-bg-surface)', borderBottom: '1px solid var(--ac-border-subtle)' }}
-      >
-        <div className="flex items-center gap-1 min-w-0 max-w-[70%]">
+      <div className="ac-conversation-toolbar">
+        <div className="flex items-center gap-1 min-w-0 flex-1">
           {chatId && (
             <button
               type="button"
@@ -509,7 +576,14 @@ export function ConversationView({
           )}
 
           {isEditingTitle ? (
-            <div className="flex items-center gap-1 min-w-0 flex-1">
+            <div
+              className="flex items-center gap-1 min-w-0 flex-1"
+              onBlur={event => {
+                if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) {
+                  handleSaveTitle();
+                }
+              }}
+            >
               <input
                 autoFocus
                 type="text"
@@ -517,13 +591,12 @@ export function ConversationView({
                 value={titleInput}
                 onChange={e => setTitleInput(e.target.value)}
                 onKeyDown={handleTitleKeyDown}
-                onBlur={handleSaveTitle}
-                className="px-2 h-8 text-[13px] font-semibold rounded-lg bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] outline-none ring-1 ring-[var(--ac-gold)] w-64 max-w-full"
+                className="px-2 h-8 min-w-0 flex-1 max-w-64 text-[13px] font-semibold rounded-lg bg-[var(--ac-bg-elevated)] text-[var(--ac-text)] outline-none ring-1 ring-[var(--ac-gold)]"
                 placeholder={isAr ? 'عنوان المحادثة…' : 'Conversation title…'}
               />
               <button
                 type="button"
-                onClick={handleSaveTitle}
+                onClick={() => finishTitle(true)}
                 className="ac-hbtn ac-hbtn--icon"
                 title={isAr ? 'حفظ' : 'Save title'}
                 aria-label={isAr ? 'حفظ العنوان' : 'Save title'}
@@ -532,7 +605,7 @@ export function ConversationView({
               </button>
               <button
                 type="button"
-                onClick={() => setIsEditingTitle(false)}
+                onClick={() => finishTitle(false)}
                 className="ac-hbtn ac-hbtn--icon"
                 title={isAr ? 'إلغاء' : 'Cancel'}
                 aria-label={isAr ? 'إلغاء تعديل العنوان' : 'Cancel title edit'}
@@ -541,94 +614,118 @@ export function ConversationView({
               </button>
             </div>
           ) : (
-            <button
-              type="button"
-              disabled={!chatId || !onRenameChat}
-              className="ac-hbtn group min-w-0"
-              onClick={startEditingTitle}
-              title={isAr ? 'انقر لتعديل اسم المحادثة' : 'Click to rename conversation'}
-            >
-              <h2 dir="auto" className="text-[13px] font-semibold truncate text-[var(--ac-text)]">
-                {chatTitle || t('appTitle')}
-              </h2>
-              <Edit2
-                size={12}
-                aria-hidden="true"
-                className="opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0 text-[var(--ac-text-dim)]"
-              />
-            </button>
+            <h2 className="min-w-0 flex">
+              {chatId && onRenameChat ? (
+                <button
+                  type="button"
+                  ref={titleButton}
+                  className="ac-hbtn group min-w-0"
+                  onClick={startEditingTitle}
+                  title={isAr ? 'انقر لتعديل اسم المحادثة' : 'Click to rename conversation'}
+                >
+                  <span dir="auto" className="text-[13px] font-semibold truncate text-[var(--ac-text)]">
+                    {chatTitle || t('appTitle')}
+                  </span>
+                  <Edit2
+                    size={12}
+                    aria-hidden="true"
+                    className="opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity shrink-0 text-[var(--ac-text-dim)]"
+                  />
+                </button>
+              ) : (
+                <span dir="auto" className="px-2.5 py-1 text-[13px] font-semibold truncate text-[var(--ac-text)]">
+                  {chatTitle || t('appTitle')}
+                </span>
+              )}
+            </h2>
           )}
         </div>
 
-        {messages.length > 0 && (
-          <div className="flex items-center gap-0.5 shrink-0">
-            <span className="me-2 hidden sm:inline text-[11px] tabular-nums text-[var(--ac-text-dim)]">
-              {messages.length} {isAr ? 'رسالة' : 'messages'}
-            </span>
-
-            <button
-              type="button"
-              onClick={handleCopyMarkdown}
-              className="ac-hbtn ac-hbtn--icon"
-              title={isAr ? 'نسخ المحادثة بصيغة Markdown (/copy)' : 'Copy conversation as Markdown (/copy)'}
-              aria-label={isAr ? 'نسخ المحادثة' : 'Copy conversation'}
-            >
-              {copiedSession ? <Check size={15} aria-hidden="true" style={{ color: 'var(--ac-success)' }} /> : <FileDown size={15} aria-hidden="true" />}
-            </button>
-
-            {onRunSessionCommand && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onRunSessionCommand('/rewind')}
-                  disabled={sessionActionsDisabled}
-                  className="ac-hbtn ac-hbtn--icon"
-                  title={isAr ? 'التراجع في المحادثة (/rewind)' : 'Rewind conversation (/rewind)'}
-                  aria-label={isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}
-                >
-                  <RotateCcw size={15} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onRunSessionCommand('/compact')}
-                  disabled={sessionActionsDisabled}
-                  className="ac-hbtn ac-hbtn--icon"
-                  title={isAr ? 'ضغط السياق (/compact)' : 'Compact context (/compact)'}
-                  aria-label={isAr ? 'ضغط السياق' : 'Compact context'}
-                >
-                  <Minimize2 size={15} aria-hidden="true" />
-                </button>
-                {onNewChat && (
-                  <button
-                    type="button"
-                    onClick={() => onNewChat()}
-                    disabled={sessionActionsDisabled}
-                    className="ac-hbtn ac-hbtn--icon"
-                    title={isAr ? 'محادثة جديدة' : 'New chat'}
-                    aria-label={isAr ? 'محادثة جديدة' : 'New chat'}
-                  >
-                    <Plus size={15} aria-hidden="true" />
-                  </button>
-                )}
-              </>
-            )}
-
+        <div className="flex items-center gap-0.5 shrink-0">
+          {(messages.length > 0 || searchOpen) && (
             <button
               type="button"
               onClick={searchOpen ? closeSearch : openSearch}
+              aria-expanded={searchOpen}
               aria-pressed={searchOpen}
-              className="ac-hbtn"
+              aria-controls={searchOpen ? chatControlsId : undefined}
+              aria-label={isAr ? 'البحث داخل المحادثة' : 'Find in conversation'}
+              aria-keyshortcuts="Control+F Meta+F"
+              className="ac-hbtn ac-hbtn--icon"
               title={isAr ? 'البحث داخل المحادثة (Ctrl+F)' : 'Find in conversation (Ctrl+F)'}
             >
-              <Search size={15} aria-hidden="true" />
-              <span className="hidden sm:inline">{isAr ? 'بحث' : 'Search'}</span>
-              <span className="hidden md:inline text-[11px] text-[var(--ac-text-dim)]">Ctrl+F</span>
+              <Search size={16} aria-hidden="true" />
             </button>
-          </div>
-        )}
+          )}
+          {messages.length > 0 && (
+            <button
+              ref={actionButton}
+              type="button"
+              onPointerDown={event => {
+                // Keep the outside listener from closing the menu before
+                // clicking its own trigger, which would reopen it.
+                if (actionMenu) event.stopPropagation();
+              }}
+              onClick={event => openConversationActions(event.currentTarget)}
+              onKeyDown={event => {
+                if (event.key === 'ArrowDown' && !actionMenu) {
+                  event.preventDefault();
+                  openConversationActions(event.currentTarget);
+                }
+              }}
+              aria-haspopup="menu"
+              aria-expanded={Boolean(actionMenu)}
+              aria-controls={actionMenu ? conversationActionsId : undefined}
+              aria-label={isAr ? 'إجراءات المحادثة' : 'Conversation actions'}
+              className="ac-hbtn ac-hbtn--icon"
+              title={isAr ? 'إجراءات المحادثة' : 'Conversation actions'}
+            >
+              {copiedSession
+                ? <Check size={16} aria-hidden="true" style={{ color: 'var(--ac-success)' }} />
+                : <MoreHorizontal size={18} aria-hidden="true" />}
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Ctrl+F In-Conversation Search Bar */}
+      {actionMenu && messages.length > 0 && (
+        <div
+          ref={actionMenuRef}
+          id={conversationActionsId}
+          role="menu"
+          aria-label={isAr ? 'إجراءات المحادثة' : 'Conversation actions'}
+          className="ac-conversation-actions"
+          style={{ left: actionMenu.x, top: actionMenu.y }}
+        >
+          <button type="button" role="menuitem" onClick={() => runConversationAction(handleCopyMarkdown)}>
+            <FileDown size={15} aria-hidden="true" />
+            <span>{isAr ? 'نسخ بصيغة Markdown' : 'Copy as Markdown'}</span>
+            <kbd>/copy</kbd>
+          </button>
+          {onRunSessionCommand && (
+            <>
+              <button type="button" role="menuitem" disabled={sessionActionsDisabled} onClick={() => runConversationAction(() => onRunSessionCommand('/rewind'))}>
+                <RotateCcw size={15} aria-hidden="true" />
+                <span>{isAr ? 'التراجع في المحادثة' : 'Rewind conversation'}</span>
+                <kbd>/rewind</kbd>
+              </button>
+              <button type="button" role="menuitem" disabled={sessionActionsDisabled} onClick={() => runConversationAction(() => onRunSessionCommand('/compact'))}>
+                <Minimize2 size={15} aria-hidden="true" />
+                <span>{isAr ? 'ضغط السياق' : 'Compact context'}</span>
+                <kbd>/compact</kbd>
+              </button>
+            </>
+          )}
+          {onNewChat && (
+            <button type="button" role="menuitem" disabled={sessionActionsDisabled} onClick={() => runConversationAction(onNewChat)}>
+              <Plus size={15} aria-hidden="true" />
+              <span>{isAr ? 'محادثة جديدة' : 'New chat'}</span>
+            </button>
+          )}
+        </div>
+      )}
+      {copiedSession && <span className="sr-only" role="status">{isAr ? 'تم نسخ المحادثة' : 'Conversation copied'}</span>}
+
       {searchOpen && (
         <div
           className="ac-conversation-search border-b px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-xs z-20 select-none"
@@ -715,7 +812,6 @@ export function ConversationView({
           </div>
         </div>
       )}
-
       {copySessionError && (
         <div role="alert" className="shrink-0 px-4 py-2 text-sm text-[var(--ac-danger)]">
           {copySessionError}
@@ -731,29 +827,32 @@ export function ConversationView({
         tabIndex={0}
         onWheel={event => {
           if (event.deltaY < 0 && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
-            follower.current.pause();
-            setShowLatest(true);
+            pauseFollow();
+          }
+        }}
+        onTouchMove={event => {
+          if (follower.isFollowing && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
+            pauseFollow();
           }
         }}
         onKeyDown={event => {
           if (event.target !== event.currentTarget || event.defaultPrevented || event.nativeEvent.isComposing) return;
           if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
-            follower.current.pause();
-            setShowLatest(true);
+            pauseFollow();
           }
         }}
         onScroll={event => {
-          if (activeTab !== 'chat' || hasLater) return;
+          if (activeTab !== 'chat' || searchActive.current || hasLater) return;
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
-          const following = follower.current.handleScroll({ scrollHeight, scrollTop, clientHeight });
+          const following = follower.handleScroll({ scrollHeight, scrollTop, clientHeight });
+          if (!following) followFrame.cancel();
+          else if (scrollHeight - scrollTop - clientHeight > 1) queueFollow();
           setShowLatest(!following);
         }}
         onLoadCapture={event => {
           // Media inside a message finishing loading grows the transcript
           // after the follow scroll; re-pin while following.
-          if ((event.target as HTMLElement).tagName === 'IMG' && follower.current.isFollowing) {
-            scrollToLatest();
-          }
+          if ((event.target as HTMLElement).tagName === 'IMG') queueFollow();
         }}
         data-switching={switching || undefined}
         className="ac-transcript flex-1 min-h-0 overflow-y-auto px-4 py-6"
@@ -926,7 +1025,7 @@ export function ConversationView({
               key={msg.id}
               message={msg}
               workingDir={effectiveWorkingDir}
-              retryPrompt={previousPrompts[idx]}
+              retryPrompt={previousPrompts[page.start + idx]}
               onOpenProviderSettings={openProviderSettings}
               highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
               isActiveMatch={

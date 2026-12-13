@@ -271,7 +271,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, bytes).with_context(|| format!("could not write {}", path.display()))?;
+        std::fs::write(path, bytes)
+            .with_context(|| format!("could not write {}", path.display()))?;
         // Best effort on Windows: an inherited ACL is still better than nothing,
         // and the token is the only sensitive value in the file.
         let _ = crate::platform::set_permissions_owner_only(path);
@@ -449,16 +450,8 @@ mod tests {
 
     #[test]
     fn a_grant_requires_at_least_one_scope_rule() {
-        let error = EngagementGrant::issue(
-            "t".to_string(),
-            "test",
-            &[],
-            &[],
-            1,
-            1,
-            60,
-        )
-        .expect_err("empty grant must be refused");
+        let error = EngagementGrant::issue("t".to_string(), "test", &[], &[], 1, 1, 60)
+            .expect_err("empty grant must be refused");
         assert!(error.to_string().contains("at least one in-scope rule"));
     }
 
@@ -498,7 +491,10 @@ mod tests {
         let now = chrono::Utc::now();
         let refusal = authorize(&grant, &["other.test".to_string()], 1, 1, now)
             .expect_err("outside grant must be refused");
-        assert!(matches!(refusal, GrantRefusal::OutsideGrant { .. }), "{refusal:?}");
+        assert!(
+            matches!(refusal, GrantRefusal::OutsideGrant { .. }),
+            "{refusal:?}"
+        );
         assert!(refusal.message().contains("not authorized"));
     }
 
@@ -523,8 +519,14 @@ mod tests {
         // used the display string rejected all of them.
         let grant = grant(&["https://app.example.com/api", "203.0.113.0/24"]);
         let now = chrono::Utc::now();
-        authorize(&grant, &["https://app.example.com/api".to_string()], 1, 1, now)
-            .expect("url prefix inside the grant");
+        authorize(
+            &grant,
+            &["https://app.example.com/api".to_string()],
+            1,
+            1,
+            now,
+        )
+        .expect("url prefix inside the grant");
         authorize(&grant, &["203.0.113.7".to_string()], 1, 1, now)
             .expect("address inside the granted cidr");
     }
@@ -537,7 +539,10 @@ mod tests {
         let now = chrono::Utc::now();
         let refusal = authorize(&grant, &["example.com".to_string()], 1, 1, now)
             .expect_err("grant is narrower than the request");
-        assert!(matches!(refusal, GrantRefusal::OutsideGrant { .. }), "{refusal:?}");
+        assert!(
+            matches!(refusal, GrantRefusal::OutsideGrant { .. }),
+            "{refusal:?}"
+        );
     }
 
     #[test]
@@ -561,7 +566,10 @@ mod tests {
         let future = chrono::Utc::now() + chrono::Duration::seconds(7200);
         let refusal = authorize(&grant, &["example.com".to_string()], 1, 1, future)
             .expect_err("expired grant must be refused");
-        assert!(matches!(refusal, GrantRefusal::Expired { .. }), "{refusal:?}");
+        assert!(
+            matches!(refusal, GrantRefusal::Expired { .. }),
+            "{refusal:?}"
+        );
     }
 
     #[test]

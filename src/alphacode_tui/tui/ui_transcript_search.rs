@@ -7,6 +7,8 @@
 //! The bar shows the query, the hit counter, and the keys that drive it. It
 //! uses a second row for shortcuts when there is room.
 
+use std::borrow::Cow;
+
 use ratatui::{prelude::*, widgets::Paragraph};
 
 use super::super::TuiState;
@@ -39,12 +41,12 @@ pub(super) fn draw_transcript_search_overlay(
 
     let accent = Style::default().fg(BrandTheme::accent());
     let dim = Style::default().fg(BrandTheme::dim());
-    let muted = Style::default().fg(BrandTheme::dim_bright());
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(OVERLAY_HEIGHT as usize);
 
     let width = usize::from(rect.width);
-    let counter = truncate_tail_display(&counter_text(&view), width.saturating_sub(1));
+    let counter = counter_text(&view, width);
+    let counter_width = counter.width();
     let counter_style = if view.match_count == 0 && !view.query.is_empty() {
         Style::default().fg(BrandTheme::warning())
     } else {
@@ -53,22 +55,24 @@ pub(super) fn draw_transcript_search_overlay(
 
     // Reserve space for the result count first; narrow terminals should still
     // explain whether the search found anything, even for a long query.
-    let label = if width >= counter.width() + 7 {
+    let label = if width >= counter_width + 7 {
         "Find "
     } else {
         ""
     };
-    let case_marker = if view.case_sensitive && width >= counter.width() + label.len() + 6 {
+    let case_marker = if view.case_sensitive && width >= counter_width + label.len() + 6 {
         " Aa"
     } else {
         ""
     };
-    let separator = if width >= counter.width() + label.len() + case_marker.len() + 3 {
-        "  "
-    } else {
-        ""
-    };
-    let reserved = label.len() + case_marker.len() + separator.len() + counter.width();
+    let separator =
+        if counter_width > 0 && width >= counter_width + label.len() + case_marker.len() + 4 {
+            " · "
+        } else {
+            ""
+        };
+    let separator_width = separator.width();
+    let reserved = label.len() + case_marker.len() + separator_width + counter_width;
     let query_width = width.saturating_sub(reserved);
     let cursor = app.transcript_search_cursor().unwrap_or(view.query.len());
     let (before, after) = fit_query_at_cursor(&view.query, cursor, query_width);
@@ -81,12 +85,11 @@ pub(super) fn draw_transcript_search_overlay(
     ]);
     let centered = app.centered_mode();
     let used = query_line.width();
-    if !centered && used + counter.width() + separator.len() <= width {
-        let pad = width - used - counter.width();
+    if !centered && counter_width > 0 && used + counter_width + separator_width < width {
+        let pad = width - used - counter_width - separator_width;
         query_line.spans.push(Span::raw(" ".repeat(pad)));
-    } else {
-        query_line.spans.push(Span::styled(separator, dim));
     }
+    query_line.spans.push(Span::styled(separator, dim));
     query_line.spans.push(Span::styled(counter, counter_style));
     let cursor_col = if centered {
         cursor_col
@@ -99,42 +102,15 @@ pub(super) fn draw_transcript_search_overlay(
     };
     lines.push(query_line);
 
-    // Row 2: the keys that drive the overlay.
-    lines.push(if rect.width < 24 {
-        Line::from(vec![
-            Span::styled("Esc", muted),
-            Span::styled(" close", dim),
-        ])
-    } else if rect.width < 55 {
-        Line::from(vec![
-            Span::styled("↑↓", muted),
-            Span::styled(" navigate  ", dim),
-            Span::styled("Esc", muted),
-            Span::styled(" close", dim),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled("↑↓", muted),
-            Span::styled(" next/prev  ", dim),
-            Span::styled("⏎", muted),
-            Span::styled(" next  ", dim),
-            Span::styled("⇧⏎", muted),
-            Span::styled(" prev  ", dim),
-            Span::styled("Alt+C", muted),
-            Span::styled(" case  ", dim),
-            Span::styled("Esc", muted),
-            Span::styled(" close", dim),
-        ])
-    });
+    if rect.height > 1 {
+        lines.push(shortcut_line(width));
+    }
 
     if centered {
-        // Match the command palette: in centered mode the overlay is centred
-        // too, so the bar reads as part of the centred column rather than
-        // sticking out to the left of it.
-        lines = lines
-            .into_iter()
-            .map(|line| line.alignment(Alignment::Center))
-            .collect();
+        // Do not collect a second vector merely to align the same rows.
+        for line in &mut lines {
+            line.alignment = Some(Alignment::Center);
+        }
     }
 
     frame.render_widget(ratatui::widgets::Clear, rect);
@@ -204,15 +180,61 @@ fn overlay_rect(input_area: Rect, frame_area: Rect) -> Option<Rect> {
     }
 }
 
-fn counter_text(view: &TranscriptSearchView) -> String {
-    if view.match_count == 0 {
-        if view.query.is_empty() {
-            "type to search".to_string()
-        } else {
-            "no matches".to_string()
+/// Keep controls in priority order and never show half of a shortcut.
+fn shortcut_line(width: usize) -> Line<'static> {
+    let key_style = Style::default().fg(BrandTheme::dim_bright());
+    let label_style = Style::default().fg(BrandTheme::dim());
+    let shortcuts = if width >= 40 {
+        [("Esc", " close"), ("↑↓", " prev/next"), ("Alt+C", " case")]
+    } else {
+        [("Esc", " close"), ("↑↓", " navigate"), ("Alt+C", " case")]
+    };
+    let mut line = Line::default();
+    let mut used = 0;
+    for (key, label) in shortcuts {
+        let gap = if used == 0 { "" } else { "  ·  " };
+        let groups = gap.width() + key.width() + label.width();
+        if used + groups > width {
+            if used == 0 && key.width() <= width {
+                line.spans.push(Span::styled(key, key_style));
+            }
+            break;
+        }
+        if used != 0 {
+            line.spans.push(Span::styled(gap, label_style));
+        }
+        line.spans.push(Span::styled(key, key_style));
+        line.spans.push(Span::styled(label, label_style));
+        used += groups;
+    }
+    if width >= used + "  ·  Enter next  ·  Shift+Enter prev".width() {
+        line.spans.extend([
+            Span::styled("  ·  ", label_style),
+            Span::styled("Enter", key_style),
+            Span::styled(" next  ·  ", label_style),
+            Span::styled("Shift+Enter", key_style),
+            Span::styled(" prev", label_style),
+        ]);
+    }
+    line
+}
+
+fn counter_text(view: &TranscriptSearchView, width: usize) -> Cow<'static, str> {
+    let counter: Cow<'static, str> = if view.match_count == 0 {
+        match (view.query.is_empty(), width >= 24) {
+            (true, true) => "type to search".into(),
+            (true, false) => "".into(),
+            (false, true) => "no matches".into(),
+            (false, false) => "0".into(),
         }
     } else {
-        format!("{}/{}", view.selected + 1, view.match_count)
+        format!("{}/{}", view.selected + 1, view.match_count).into()
+    };
+    let budget = width.saturating_sub(1);
+    if counter.width() > budget {
+        truncate_tail_display(&counter, budget).into()
+    } else {
+        counter
     }
 }
 
@@ -244,13 +266,26 @@ mod tests {
 
     #[test]
     fn counter_reports_the_position_within_the_hits() {
-        assert_eq!(counter_text(&view("x", 17, 2)), "3/17");
+        assert_eq!(counter_text(&view("x", 17, 2), 80), "3/17");
     }
 
     #[test]
     fn counter_explains_an_empty_result_set() {
-        assert_eq!(counter_text(&view("x", 0, 0)), "no matches");
-        assert_eq!(counter_text(&view("", 0, 0)), "type to search");
+        assert_eq!(counter_text(&view("x", 0, 0), 80), "no matches");
+        assert_eq!(counter_text(&view("", 0, 0), 80), "type to search");
+    }
+
+    #[test]
+    fn shortcuts_fit_and_preserve_a_close_key_at_narrow_widths() {
+        for width in 0..=100 {
+            let line = shortcut_line(width);
+            assert!(line.width() <= width);
+            if width >= 3 {
+                assert!(line.spans.iter().any(|span| span.content == "Esc"));
+            }
+        }
+        assert_eq!(counter_text(&view("", 0, 0), 16), "");
+        assert_eq!(counter_text(&view("x", 0, 0), 16), "0");
     }
 
     #[test]

@@ -14,7 +14,7 @@ import { bridge, reconcileToolCalls } from './services/bridge';
 import { needsManualAuthInput, parseProviderConnectionBanner } from './utils/providerAuth';
 import { handleDesktopClose } from './utils/windowLifecycle';
 import { shouldAutoOpenWorkflow } from './utils/workflowState';
-import { mergeTranscriptMessages } from './utils/transcriptMerge';
+import { mergeTranscriptMessages, messageIndex, updateChat } from './utils/transcriptMerge';
 import type {
   ChatMessage,
   PromptImage,
@@ -454,134 +454,128 @@ export default function App() {
         // Prefer the exact session. During draft promotion either ID may arrive first.
         const requestedId = msgSessionId || activeChatIdRef.current;
         if (!requestedId) return prev;
-        let targetIndex = prev.findIndex(c => c.id === requestedId);
-        if (targetIndex < 0 && msgSessionId && ownedId) {
-          if (msgSessionId === '__companion__') {
-            targetIndex = prev.findIndex(c => c.id === ownedId);
-          } else if (msgSessionId === ownedId) {
-            targetIndex = prev.findIndex(c => c.id === '__companion__');
+        // Only the owned chat may be in transition between placeholder and real ID.
+        const fallbackId = msgSessionId === '__companion__'
+          ? ownedId || undefined
+          : msgSessionId && msgSessionId === ownedId ? '__companion__' : undefined;
+        return updateChat(prev, requestedId, chat => {
+          const isActiveTarget =
+            chat.id === activeChatIdRef.current ||
+            (activeChatIdRef.current === '__companion__' && chat.id === ownedId);
+
+          const isAssistant = msg.role === 'assistant';
+          const isEmptyDoneAssistant =
+            isAssistant &&
+            !msg.isStreaming &&
+            !msg.content.trim() &&
+            !msg.thinking &&
+            !(msg.toolCalls && msg.toolCalls.length > 0) &&
+            !(msg.images && msg.images.length > 0);
+          const tail = chat.messages.length - 1;
+          const existingIdx = chat.messages[tail]?.id === msg.id
+            ? tail
+            : chat.messages.findIndex(m => m.id === msg.id);
+
+          let newMessages: ChatMessage[];
+          if (isEmptyDoneAssistant) {
+            if (existingIdx < 0) {
+              if (isActiveTarget) {
+                setIsStreaming(false);
+                streamingMsgIdRef.current = null;
+              }
+            return chat;
+            }
+            newMessages = chat.messages.slice();
+            newMessages.splice(existingIdx, 1);
+          } else if (existingIdx >= 0) {
+            const existing = chat.messages[existingIdx];
+            const toolCalls = reconcileToolCalls(existing.toolCalls, msg.toolCalls);
+            if (
+              existing.content === msg.content &&
+              existing.failureDetail === msg.failureDetail &&
+              existing.isStreaming === msg.isStreaming &&
+              existing.completed === msg.completed &&
+              existing.workDurationMs === msg.workDurationMs &&
+              existing.workOutcome === msg.workOutcome &&
+              existing.delivery === msg.delivery &&
+              (msg.thinking ?? existing.thinking) === existing.thinking &&
+              msg.thinkingActive === existing.thinkingActive &&
+              (toolCalls === existing.toolCalls || (!toolCalls?.length && !existing.toolCalls?.length)) &&
+              sameImageSources(existing.images, msg.images)
+            ) {
+            return chat;
+            }
+            newMessages = [...chat.messages];
+            newMessages[existingIdx] = {
+              ...msg,
+              toolCalls,
+              workDurationMs: msg.isStreaming ? undefined : msg.workDurationMs ?? existing.workDurationMs,
+              workOutcome: msg.isStreaming ? undefined : msg.workOutcome ?? existing.workOutcome,
+              thinking: msg.thinking || existing.thinking,
+            };
+          } else {
+            const lastMsg = chat.messages[chat.messages.length - 1];
+            // Empty captions and repeated progress text are common across
+            // distinct tool runs. Only deduplicate equivalent completed payloads.
+            if (
+              isAssistant && lastMsg?.role === 'assistant' && !msg.isStreaming &&
+              lastMsg.content === msg.content &&
+              lastMsg.thinking === msg.thinking &&
+              lastMsg.failureDetail === msg.failureDetail &&
+              sameImageSources(lastMsg.images, msg.images) &&
+              (lastMsg.toolCalls?.length ?? 0) === (msg.toolCalls?.length ?? 0) &&
+              (!lastMsg.toolCalls?.length || lastMsg.toolCalls.every((call, index) => {
+                const incoming = msg.toolCalls?.[index];
+                return incoming && call.id === incoming.id && call.name === incoming.name &&
+                  call.status === incoming.status && call.result === incoming.result;
+              }))
+            ) {
+              newMessages = [...chat.messages];
+              newMessages[newMessages.length - 1] = msg;
+            } else if (isAssistant) {
+              // A reconnect or rekey can give the same turn a new stream ID.
+              // Retire only the superseded assistant bubble after the last prompt.
+              let lastPrompt = chat.messages.length - 1;
+              while (lastPrompt >= 0 && chat.messages[lastPrompt].role !== 'user') lastPrompt--;
+              newMessages = chat.messages.slice(0, lastPrompt + 1);
+              for (let i = lastPrompt + 1; i < chat.messages.length; i++) {
+                const previous = chat.messages[i];
+                if (previous.role !== 'assistant' || !previous.isStreaming) newMessages.push(previous);
+              }
+              newMessages.push(msg);
+            } else {
+              newMessages = [...chat.messages, msg];
+            }
+            if (isAssistant && isActiveTarget) {
+              streamingMsgIdRef.current = msg.id;
+            }
           }
-        }
-        if (targetIndex < 0) return prev;
-        const chat = prev[targetIndex];
-        const isActiveTarget =
-          chat.id === activeChatIdRef.current ||
-          (activeChatIdRef.current === '__companion__' && chat.id === ownedId);
 
-        const isAssistant = msg.role === 'assistant';
-        const isEmptyDoneAssistant =
-          isAssistant &&
-          !msg.isStreaming &&
-          !msg.content.trim() &&
-          !msg.thinking &&
-          !(msg.toolCalls && msg.toolCalls.length > 0) &&
-          !(msg.images && msg.images.length > 0);
-        const tail = chat.messages.length - 1;
-        const existingIdx = chat.messages[tail]?.id === msg.id
-          ? tail
-          : chat.messages.findIndex(m => m.id === msg.id);
-
-        let newMessages: ChatMessage[];
-        if (isEmptyDoneAssistant) {
-          if (existingIdx < 0) {
-            if (isActiveTarget) {
+          if (isActiveTarget) {
+            if (isAssistant && !msg.isStreaming) {
               setIsStreaming(false);
               streamingMsgIdRef.current = null;
+            } else if (isAssistant && msg.isStreaming) {
+              setIsStreaming(true);
+              streamingMsgIdRef.current = msg.id;
             }
-            return prev;
           }
-          newMessages = chat.messages.slice();
-          newMessages.splice(existingIdx, 1);
-        } else if (existingIdx >= 0) {
-          const existing = chat.messages[existingIdx];
-          const toolCalls = reconcileToolCalls(existing.toolCalls, msg.toolCalls);
-          if (
-            existing.content === msg.content &&
-            existing.failureDetail === msg.failureDetail &&
-            existing.isStreaming === msg.isStreaming &&
-            existing.completed === msg.completed &&
-            existing.workDurationMs === msg.workDurationMs &&
-            existing.workOutcome === msg.workOutcome &&
-            existing.delivery === msg.delivery &&
-            (msg.thinking ?? existing.thinking) === existing.thinking &&
-            msg.thinkingActive === existing.thinkingActive &&
-            (toolCalls === existing.toolCalls || (!toolCalls?.length && !existing.toolCalls?.length)) &&
-            sameImageSources(existing.images, msg.images)
-          ) {
-            return prev;
-          }
-          newMessages = [...chat.messages];
-          newMessages[existingIdx] = {
-            ...msg,
-            toolCalls,
-            workDurationMs: msg.isStreaming ? undefined : msg.workDurationMs ?? existing.workDurationMs,
-            workOutcome: msg.isStreaming ? undefined : msg.workOutcome ?? existing.workOutcome,
-            thinking: msg.thinking || existing.thinking,
-          };
-        } else {
-          const lastMsg = chat.messages[chat.messages.length - 1];
-          // Empty captions and repeated progress text are common across
-          // distinct tool runs. Only deduplicate equivalent completed payloads.
-          if (
-            isAssistant && lastMsg?.role === 'assistant' && !msg.isStreaming &&
-            lastMsg.content === msg.content &&
-            lastMsg.thinking === msg.thinking &&
-            lastMsg.failureDetail === msg.failureDetail &&
-            sameImageSources(lastMsg.images, msg.images) &&
-            (lastMsg.toolCalls?.length ?? 0) === (msg.toolCalls?.length ?? 0) &&
-            (!lastMsg.toolCalls?.length || lastMsg.toolCalls.every((call, index) => {
-              const incoming = msg.toolCalls?.[index];
-              return incoming && call.id === incoming.id && call.name === incoming.name &&
-                call.status === incoming.status && call.result === incoming.result;
-            }))
-          ) {
-            newMessages = [...chat.messages];
-            newMessages[newMessages.length - 1] = msg;
-          } else if (isAssistant) {
-            // A reconnect or rekey can give the same turn a new stream ID.
-            // Retire only the superseded assistant bubble after the last prompt.
-            let lastPrompt = chat.messages.length - 1;
-            while (lastPrompt >= 0 && chat.messages[lastPrompt].role !== 'user') lastPrompt--;
-            newMessages = chat.messages.slice(0, lastPrompt + 1);
-            for (let i = lastPrompt + 1; i < chat.messages.length; i++) {
-              const previous = chat.messages[i];
-              if (previous.role !== 'assistant' || !previous.isStreaming) newMessages.push(previous);
-            }
-            newMessages.push(msg);
-          } else {
-            newMessages = [...chat.messages, msg];
-          }
-          if (isAssistant && isActiveTarget) {
-            streamingMsgIdRef.current = msg.id;
-          }
-        }
 
-        if (isActiveTarget) {
-          if (isAssistant && !msg.isStreaming) {
-            setIsStreaming(false);
-            streamingMsgIdRef.current = null;
-          } else if (isAssistant && msg.isStreaming) {
-            setIsStreaming(true);
-            streamingMsgIdRef.current = msg.id;
-          }
-        }
-
-        const lastMsg = newMessages[newMessages.length - 1];
-        const next = prev.slice();
-        next[targetIndex] = {
-          ...chat,
-          messages: newMessages,
-          preview: lastMsg?.content.slice(0, 60) ?? '',
-          title: resolveReadableChatTitle({
-            existingTitle: chat.title,
+          const lastMsg = newMessages[newMessages.length - 1];
+          return {
+            ...chat,
             messages: newMessages,
-            id: chat.id,
-            workingDir: chat.workingDir,
-          }),
-        };
-        return next;
+            preview: lastMsg?.content.slice(0, 60) ?? '',
+            title: resolveReadableChatTitle({
+              existingTitle: chat.title,
+              messages: newMessages,
+              id: chat.id,
+              workingDir: chat.workingDir,
+            }),
+          };
+        }, fallbackId);
+        });
       });
-    });
 
     const offWorkflow = bridge.onWorkflow(setWorkflow);
     const offWorkingDir = bridge.onWorkingDir(dirPath => {
@@ -813,29 +807,31 @@ export default function App() {
     });
 
     const offTranscript = bridge.onTranscript((t: TranscriptPayload) => {
-      setChats(prev => {
-        const index = prev.findIndex(chat => chat.id === t.sessionId);
-        if (index < 0) return prev;
-        const c = prev[index];
-        const nextMessages = mergeTranscriptMessages(c.messages, t);
-        // Preserve the outer list as well, so unchanged history polls do
-        // not invalidate the sidebar and active conversation together.
-        if (nextMessages === c.messages) return prev;
-        const lastMsg = nextMessages[nextMessages.length - 1];
-        const next = prev.slice();
-        next[index] = {
-          ...c,
-          title: resolveReadableChatTitle({
-            existingTitle: c.title,
+      setChats(prev =>
+        updateChat(prev, t.sessionId, c => {
+          // Merge, never blindly replace: the payload is a truncated tail
+          // window of the history, while the chat may already hold the full
+          // live record (and its in-flight turn). The merge keeps local
+          // messages the window merely echoes, fills in what completed while
+          // the chat was in the background, and only lets the payload take
+          // over when the history shrank. Returning the same chat preserves
+          // the outer list too, so an unchanged poll invalidates nothing.
+          const nextMessages = mergeTranscriptMessages(c.messages, t);
+          if (nextMessages === c.messages) return c;
+          const lastMsg = nextMessages[nextMessages.length - 1];
+          return {
+            ...c,
+            title: resolveReadableChatTitle({
+              existingTitle: c.title,
+              messages: nextMessages,
+              id: c.id,
+              workingDir: c.workingDir,
+            }),
             messages: nextMessages,
-            id: c.id,
-            workingDir: c.workingDir,
-          }),
-          messages: nextMessages,
-          preview: lastMsg?.content.slice(0, 60) || c.preview,
-        };
-        return next;
-      });
+            preview: lastMsg?.content.slice(0, 60) || c.preview,
+          };
+        }),
+      );
     });
 
     const offInputReq = bridge.onInputRequest(setCommandInput);
@@ -1647,6 +1643,7 @@ export default function App() {
             onCancel={async () => {
               const id = commandInput.request_id;
               await bridge.cancelTurn('__companion__');
+              setCommandInput(current => current?.request_id === id ? null : current);
               setCommandInput(current => current?.request_id === id ? null : current);
             }}
           />

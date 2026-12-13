@@ -591,10 +591,7 @@ fn print_token(
     println!("Engagement grant written to {}", path.display());
     println!("  scope:       {}", grant.in_scope.join(", "));
     if !grant.out_of_scope.is_empty() {
-        println!(
-            "  exclusions:  {}",
-            grant.out_of_scope.join(", ")
-        );
+        println!("  exclusions:  {}", grant.out_of_scope.join(", "));
     }
     println!(
         "  rate:        {} req/s, {} concurrent",

@@ -1,0 +1,10 @@
+    Checking alphacode v1.1.43 (C:\Users\or0to\OneDrive\Desktop\alphacode)
+src\alphacode_security_core\js_mine.rs:258:5: error: this `if` statement can be collapsed
+src\alphacode_app_core\tool\recon_js.rs:358:17: error: this `if` statement can be collapsed
+src\alphacode_app_core\tool\recon_js.rs:376:9: error: this `if` statement can be collapsed
+src\alphacode_app_core\tool\recon_js.rs:385:9: error: this `if` statement can be collapsed
+error: could not compile `alphacode` (lib) due to 4 previous errors
+warning: build failed, waiting for other jobs to finish...
+src\alphacode_app_core\agent\turn_streaming_mpsc\tests.rs:183:5: error: this assertion has a constant value
+error: could not compile `alphacode` (lib test) due to 5 previous errors
+EXIT=101

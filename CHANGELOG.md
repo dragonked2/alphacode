@@ -47,17 +47,24 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
-- Overlap independent text reads, skip deep file offsets in chunks and
-  return continuation hints at page boundaries.
-- Add compact batch previews and share unused output space between commands.
-  Preserve original call positions after validation and SDK filtering.
-- Invalidate cached reads across side effects so later reads can see edits.
-- Reuse unchanged chat rows, tool results and search matches while streaming.
-  Render only the visible prefix of collapsed terminal output.
-- Reuse prompt history during reverse search, rank the top 50 results and
-  count model providers in one pass.
-- Separate native and combined session list caches and reduce copying during
-  session refresh, title generation and worker output updates.
+- Desktop transcript merge: align the server window against local history with
+  a bit-packed decision tape partitioned into bounded blocks, instead of a
+  per-pair matrix. An unchanged 40-row window over 10,000 local rows drops from
+  ~33 ms to ~0.38 ms p95 in the bundled paired benchmark; appended rows improve
+  from ~41 ms to ~30 ms. These are synthetic merge-CPU samples, not end-to-end
+  render or provider latency.
+- Desktop transcript merge: skip the alignment walk entirely when the window
+  already matches the local tail, and dedupe repeated snapshot IDs so a
+  corrected row cannot produce duplicate React keys.
+- Desktop follow-scroll: coalesce message, resize and image notifications into
+  one pending follow per frame, and never enqueue a follow while the transcript
+  is switching chats or the reader is searching.
+- Desktop toolbar: keep title, find and the menu trigger on the surface; move
+  copy/rewind/compact/new-chat into one keyboard-accessible menu, and make Find
+  fit narrow widths with thumb-sized controls.
+- Terminal search: compute display columns from a reused grapheme cursor
+  instead of allocating a per-scalar cell map for every mixed-width line, and
+  skip geometry entirely for printable ASCII.
 
 ### Changed
 

@@ -301,7 +301,7 @@ fn composer_guidance_follows_side_pane_focus() {
         .map(|x| terminal.backend().buffer()[(x, 2)].symbol())
         .collect();
     assert!(
-        footer.contains("Up/Down scroll") && footer.contains("Esc back"),
+        footer.contains("\u{2191}\u{2193} scroll") && footer.contains("Esc back"),
         "{footer}"
     );
     assert!(

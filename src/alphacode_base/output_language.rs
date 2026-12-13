@@ -85,17 +85,22 @@ pub fn script_of(c: char) -> Option<Script> {
         0x0370..=0x03FF | 0x1F00..=0x1FFF => Some(Script::Greek),
         0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => Some(Script::Cyrillic),
         0x0590..=0x05FF | 0xFB1D..=0xFB4F => Some(Script::Hebrew),
-        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF
-        | 0xFE70..=0xFEFF => Some(Script::Arabic),
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            Some(Script::Arabic)
+        }
         0x0900..=0x097F | 0xA8E0..=0xA8FF => Some(Script::Devanagari),
         0x0980..=0x09FF => Some(Script::Bengali),
         0x0E00..=0x0E7F => Some(Script::Thai),
         0x3040..=0x309F | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Some(Script::Kana),
-        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF
-        | 0xD7B0..=0xD7FF => Some(Script::Hangul),
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF | 0xD7B0..=0xD7FF => {
+            Some(Script::Hangul)
+        }
         // Han: radicals, extension A, the main CJK block, compatibility
         // ideographs, and the supplementary planes (surrogate-decoded here).
-        0x2E80..=0x2EFF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+        0x2E80..=0x2EFF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
         | 0x20000..=0x2FA1F => Some(Script::Han),
         _ => None,
     }
@@ -128,8 +133,8 @@ pub fn allowed_scripts(language_tag: &str) -> Vec<Script> {
     };
     match primary_subtag(language_tag).as_str() {
         "el" => add(Script::Greek),
-        "ru" | "uk" | "bg" | "sr" | "mk" | "be" | "kk" | "ky" | "mn" | "tg" | "ab" | "os" | "ce"
-        | "cv" | "ba" | "tt" | "sah" | "udm" | "xal" => add(Script::Cyrillic),
+        "ru" | "uk" | "bg" | "sr" | "mk" | "be" | "kk" | "ky" | "mn" | "tg" | "ab" | "os"
+        | "ce" | "cv" | "ba" | "tt" | "sah" | "udm" | "xal" => add(Script::Cyrillic),
         "he" | "iw" => add(Script::Hebrew),
         "ar" | "fa" | "ur" | "ps" | "sd" | "ug" | "ku" | "ckb" | "yi" => add(Script::Arabic),
         "hi" | "mr" | "ne" | "sa" | "kok" | "mai" => add(Script::Devanagari),
@@ -164,7 +169,9 @@ pub fn dominant_non_latin_script(text: &str, min_occurrences: usize) -> Option<S
             *counts.entry(script).or_default() += 1;
         }
     }
-    let (script, count) = counts.into_iter().max_by_key(|&(script, count)| (count, script))?;
+    let (script, count) = counts
+        .into_iter()
+        .max_by_key(|&(script, count)| (count, script))?;
     (count >= min_occurrences).then_some(script)
 }
 
@@ -266,11 +273,7 @@ pub fn prose_without_artifacts(text: &str) -> String {
 fn scan_tokens(prose: &str) -> Vec<String> {
     prose
         .split_whitespace()
-        .map(|raw| {
-            raw.trim_matches(|c: char| {
-                !c.is_alphanumeric() && script_of(c).is_none()
-            })
-        })
+        .map(|raw| raw.trim_matches(|c: char| !c.is_alphanumeric() && script_of(c).is_none()))
         .filter(|token| !token.is_empty())
         .filter(|token| !is_structural(token))
         .map(str::to_string)
@@ -311,7 +314,11 @@ fn is_structural(token: &str) -> bool {
 /// returned (the first ones, in reading order), and Latin is never a violation.
 /// An empty result means "no script drift detected", not "the language is
 /// correct": unknown scripts and spelling variants pass this check.
-pub fn language_violations(text: &str, declared: Option<&str>, limit: usize) -> Vec<LanguageViolation> {
+pub fn language_violations(
+    text: &str,
+    declared: Option<&str>,
+    limit: usize,
+) -> Vec<LanguageViolation> {
     let declared = declared
         .map(str::trim)
         .filter(|tag| !tag.is_empty())
@@ -375,7 +382,8 @@ mod tests {
     #[test]
     fn chinese_fragment_in_an_english_session_is_reported() {
         // The observed failure: an English deliverable carrying Han text.
-        let report = "## Findings\n\nThe endpoint rejects the token.\n\n\u{4f60}\u{597d}\u{4e16}\u{754c}\n";
+        let report =
+            "## Findings\n\nThe endpoint rejects the token.\n\n\u{4f60}\u{597d}\u{4e16}\u{754c}\n";
         let violations = language_violations(report, Some("en-US"), 5);
         assert_eq!(violations.len(), 1, "{violations:?}");
         assert_eq!(violations[0].script, "han");
@@ -422,7 +430,8 @@ mod tests {
     fn a_declared_session_accepts_its_own_script_and_still_flags_others() {
         // A Chinese session is not a violation of itself, but Cyrillic drifting
         // into it is, which is the same rule applied symmetrically.
-        let report = "\u{4f60}\u{597d}\u{4e16}\u{754c} \u{041f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}\n";
+        let report =
+            "\u{4f60}\u{597d}\u{4e16}\u{754c} \u{041f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}\n";
         let violations = language_violations(report, Some("zh-CN"), 5);
         assert_eq!(violations.len(), 1, "{violations:?}");
         assert_eq!(violations[0].script, "cyrillic");
@@ -457,7 +466,10 @@ mod tests {
 
     #[test]
     fn dominant_script_needs_more_than_a_stray_glyph() {
-        assert_eq!(dominant_non_latin_script("mostly english \u{4e2d}", 2), None);
+        assert_eq!(
+            dominant_non_latin_script("mostly english \u{4e2d}", 2),
+            None
+        );
         assert_eq!(
             dominant_non_latin_script("\u{4e2d}\u{6587}\u{6d4b}\u{8bd5}", 2),
             Some(Script::Han)
