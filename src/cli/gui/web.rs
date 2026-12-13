@@ -828,6 +828,31 @@ async fn wait_for_console_close() {
     }
 }
 
+/// Peek at `stream` until the full HTTP request head is buffered — or the 4 KiB
+/// peek buffer fills — so protocol classification sees the complete headers.
+///
+/// A single `peek` can return a short TCP segment that omits the
+/// `Upgrade: websocket` header, which would misroute a valid WebSocket
+/// handshake to the plain-HTTP path. `peek` leaves the bytes in the socket for
+/// the chosen handler to read. Mirrors the gateway's `peek_request_head`.
+async fn peek_request_head(stream: &TcpStream) -> std::io::Result<String> {
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = stream.peek(&mut buf).await?;
+        if n == 0 {
+            return Ok(String::new());
+        }
+        let complete = {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            head.contains("\r\n\r\n") || head.contains("\n\n")
+        };
+        if complete || n == buf.len() {
+            return Ok(String::from_utf8_lossy(&buf[..n]).into_owned());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     disk_dist: Option<Arc<PathBuf>>,
@@ -842,29 +867,33 @@ async fn accept_loop(
             continue;
         };
 
-        // Peek to detect WebSocket upgrade on `/ws`
-        let mut peek_buf = [0u8; 4096];
-        let n = match stream.peek(&mut peek_buf).await {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-        let header_preview = std::str::from_utf8(&peek_buf[..n]).unwrap_or("");
+        let disk_dist = disk_dist.clone();
+        let exe = Arc::clone(&exe);
+        let ws_token = Arc::clone(&ws_token);
+        tokio::spawn(async move {
+            // Classify on the COMPLETE request head rather than a single,
+            // possibly-partial TCP segment: a WebSocket handshake whose
+            // `Upgrade: websocket` line arrives in a later segment would
+            // otherwise be misrouted to the plain-HTTP path. Running this in the
+            // spawned task also keeps a slow client from stalling the accept loop.
+            let header_preview = match tokio::time::timeout(
+                REQUEST_READ_TIMEOUT,
+                peek_request_head(&stream),
+            )
+            .await
+            {
+                Ok(Ok(head)) => head,
+                _ => return,
+            };
 
-        if is_ws_upgrade_preview(header_preview) {
-            let exe2 = Arc::clone(&exe);
-            let token2 = Arc::clone(&ws_token);
-            tokio::spawn(async move {
-                ws_bridge(stream, exe2, no_update, bound_port, open_browser, token2)
+            if is_ws_upgrade_preview(&header_preview) {
+                ws_bridge(stream, exe, no_update, bound_port, open_browser, ws_token)
                     .await
                     .ok();
-            });
-        } else {
-            let dist2 = disk_dist.clone();
-            let token2 = Arc::clone(&ws_token);
-            tokio::spawn(async move {
-                serve_http(stream, dist2, token2).await.ok();
-            });
-        }
+            } else {
+                serve_http(stream, disk_dist, ws_token).await.ok();
+            }
+        });
     }
 }
 
@@ -1015,6 +1044,36 @@ pub async fn run(no_update: bool, open_browser: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn peek_request_head_waits_for_the_full_request_head() {
+        // A WebSocket handshake split across TCP segments must still be
+        // classified as an upgrade: peek_request_head waits for the complete
+        // head (including the `Upgrade:` line) before the routing decision.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            let mut sock = TcpStream::connect(addr).await.unwrap();
+            sock.write_all(b"GET /ws HTTP/1.1\r\n").await.unwrap();
+            // Force the `Upgrade:` line into a later segment.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            sock.write_all(b"Host: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let (server, _) = listener.accept().await.unwrap();
+        let head = tokio::time::timeout(REQUEST_READ_TIMEOUT, peek_request_head(&server))
+            .await
+            .expect("peek did not time out")
+            .expect("peek succeeded");
+
+        assert!(head.contains("Upgrade: websocket"));
+        assert!(is_ws_upgrade_preview(&head));
+        client.abort();
+    }
 
     #[test]
     fn trusted_ws_origin_enforces_exact_loopback_host_and_port() {

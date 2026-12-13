@@ -6,6 +6,7 @@ interface Props {
   children: ReactNode;
   label: string;
   onClose?: () => void;
+  resetKey?: string | null;
 }
 
 export class PanelBoundary extends Component<Props, { failed: boolean }> {
@@ -17,6 +18,12 @@ export class PanelBoundary extends Component<Props, { failed: boolean }> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error(`AlphaCode panel failed: ${this.props.label}`, error, info.componentStack);
+  }
+
+  componentDidUpdate(previous: Props) {
+    if (this.state.failed && previous.resetKey !== this.props.resetKey) {
+      this.setState({ failed: false });
+    }
   }
 
   render() {

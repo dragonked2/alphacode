@@ -821,9 +821,17 @@ export const TOOLS_DATABASE: ToolDefinition[] = [
   },
 ];
 
+// Shared by tool cards: normalize catalog IDs once rather than scanning the
+// full catalog every time history mounts another card.
+const toolsById = new Map<string, ToolDefinition>();
+for (const tool of TOOLS_DATABASE) {
+  const key = tool.id.toLowerCase();
+  if (!toolsById.has(key)) toolsById.set(key, tool);
+}
+
 // Helper functions for easy consumption across the UI
 export function getToolById(id: string): ToolDefinition | undefined {
-  return TOOLS_DATABASE.find(t => t.id.toLowerCase() === id.toLowerCase());
+  return toolsById.get(id.toLowerCase());
 }
 
 export function getToolsByCategory(category: ToolCategory): ToolDefinition[] {

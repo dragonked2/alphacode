@@ -1766,3 +1766,13 @@ kbd {
   text-align: left;
 }
 .ac-output-view :focus-visible { outline: 2px solid var(--ac-gold); outline-offset: -2px; }
+
+/* Search stays usable at narrow widths and with touch or keyboard input. */
+.ac-conversation-search { flex-shrink: 0; }
+.ac-conversation-search button { min-inline-size: 2rem; min-block-size: 2rem; }
+.ac-conversation-search input { min-block-size: 2rem; }
+.ac-conversation-search button:focus-visible {
+  outline: 2px solid var(--ac-gold);
+  outline-offset: 2px;
+}
+.ac-conversation-search [role="status"] { min-inline-size: 5rem; text-align: center; }

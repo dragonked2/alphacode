@@ -130,41 +130,42 @@ struct EventCoalescer {
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl EventCoalescer {
     /// Absorb one event; returns the events to send now, in order.
-    fn push(&mut self, event: ReadEvent) -> Vec<ReadEvent> {
+    fn push(&mut self, event: ReadEvent) -> impl Iterator<Item = ReadEvent> {
         if is_mouse_drag(&event.event) {
             // Supersede any unsent drag: only the newest position can
             // change the selection.
             self.drag_after_resize = self.pending_resize.is_some();
             self.pending_drag = Some(event);
-            return Vec::new();
+            return [None, None, None].into_iter().flatten();
         }
         if is_resize_event(&event.event) {
             // Supersede any unsent resize: only the newest size is ever
             // painted.
             self.drag_after_resize = false;
             self.pending_resize = Some(event);
-            return Vec::new();
+            return [None, None, None].into_iter().flatten();
         }
-        let mut out = self.flush();
-        out.push(event);
-        out
+        let mut out = self.take_pending();
+        out[2] = Some(event);
+        out.into_iter().flatten()
     }
 
     /// Emit whatever is still held at the end of a batch, so a trailing
     /// drag/resize lands without waiting for the next batch.
-    fn flush(&mut self) -> Vec<ReadEvent> {
-        let mut out = Vec::with_capacity(3);
+    fn flush(&mut self) -> impl Iterator<Item = ReadEvent> {
+        self.take_pending().into_iter().flatten()
+    }
+
+    // At most two state updates and one ordinary event. Keep this batch on
+    // the stack: typing must not allocate a Vec for every console record.
+    fn take_pending(&mut self) -> [Option<ReadEvent>; 3] {
         let drag = self.pending_drag.take();
         let resize = self.pending_resize.take();
-        let ordered = if self.drag_after_resize {
-            [resize, drag]
+        if self.drag_after_resize {
+            [resize, drag, None]
         } else {
-            [drag, resize]
-        };
-        for event in ordered.into_iter().flatten() {
-            out.push(event);
+            [drag, resize, None]
         }
-        out
     }
 }
 
@@ -408,17 +409,46 @@ mod tests {
         }
     }
 
-    /// P-5 harness: a resize flood (window drag) must collapse to the
-    /// newest size instead of filling the bounded input queue.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn coalescer_preserves_timestamps_and_flushes_before_errors() {
+        let mut coalescer = EventCoalescer::default();
+        let read_at = Instant::now();
+        assert!(
+            coalescer
+                .push(ReadEvent {
+                    read_at,
+                    event: Ok(Event::Resize(100, 40)),
+                })
+                .next()
+                .is_none()
+        );
+        let events: Vec<_> = coalescer
+            .push(ReadEvent {
+                read_at,
+                event: Err(io::Error::other("reader failed")),
+            })
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].read_at, read_at);
+        assert_eq!(events[1].read_at, read_at);
+        assert!(matches!(events[0].event, Ok(Event::Resize(100, 40))));
+        assert!(events[1].event.is_err());
+        assert!(coalescer.flush().next().is_none());
+    }
+
+    /// A resize flood must collapse to the newest size.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn resize_flood_coalesces_to_the_newest_size() {
         let mut coalescer = EventCoalescer::default();
         for i in 0..500u16 {
-            let out = coalescer.push(scripted(Event::Resize(80 + i, 24)));
+            let out: Vec<_> = coalescer
+                .push(scripted(Event::Resize(80 + i, 24)))
+                .collect();
             assert!(out.is_empty(), "resizes are held, not queued per-record");
         }
-        let flushed = coalescer.flush();
+        let flushed: Vec<_> = coalescer.flush().collect();
         assert_eq!(flushed.len(), 1);
         assert!(matches!(flushed[0].event, Ok(Event::Resize(579, 24))));
     }
@@ -444,12 +474,13 @@ mod tests {
             assert!(
                 coalescer
                     .push(scripted(Event::Resize(100 + i, 40)))
-                    .is_empty()
+                    .next()
+                    .is_none()
             );
-            assert!(coalescer.push(scripted(drag(i))).is_empty());
+            assert!(coalescer.push(scripted(drag(i))).next().is_none());
         }
         let key = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
-        let out = coalescer.push(scripted(key.clone()));
+        let out: Vec<_> = coalescer.push(scripted(key.clone())).collect();
         assert_eq!(out.len(), 3, "one drag + one resize + the key");
         assert!(
             matches!(out[0].event, Ok(Event::Resize(149, 40))),
@@ -460,7 +491,7 @@ mod tests {
             "then the latest drag, in reader order"
         );
         assert_eq!(out[2].event.as_ref().unwrap(), &key);
-        assert!(coalescer.flush().is_empty());
+        assert!(coalescer.flush().next().is_none());
     }
 
     /// P-5 harness: plain keys are never held, dropped, or reordered by
@@ -472,11 +503,11 @@ mod tests {
         for i in 0..1_000u32 {
             let ch = char::from_u32('a' as u32 + (i % 26)).unwrap();
             let key = Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-            let out = coalescer.push(scripted(key.clone()));
+            let out: Vec<_> = coalescer.push(scripted(key.clone())).collect();
             assert_eq!(out.len(), 1);
             assert_eq!(out[0].event.as_ref().unwrap(), &key);
         }
-        assert!(coalescer.flush().is_empty());
+        assert!(coalescer.flush().next().is_none());
     }
 
     /// P-5 harness (scripted event source): a 5,000-key burst interleaved

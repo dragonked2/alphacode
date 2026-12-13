@@ -3,6 +3,13 @@ interface SearchMessage {
   content: string;
 }
 
+/** Derive selection in the same render as results, avoiding a stale hit before
+ * an effect resets the cursor. Empty result sets always have index zero. */
+export function searchMatchIndex(selection: { query: string; index: number }, query: string, count: number): number {
+  return selection.query === query && selection.index >= 0 && selection.index < count
+    ? selection.index : 0;
+}
+
 const SEARCH_CACHE_UNITS = 4 * 1024 * 1024;
 
 /** Retain lowercase text only while search is active. Streaming invalidates

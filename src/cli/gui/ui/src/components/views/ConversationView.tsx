@@ -46,7 +46,7 @@ import { usePopupMenu } from '../../utils/usePopupMenu';
 import { useDelayedFlag } from '../../utils/useDelayedFlag';
 import { OutputView } from '../tools/OutputView';
 import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
-import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage } from '../../utils/conversationSearch';
+import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
 import { ScrollFollower } from '../../utils/scrollFollow';
 import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
 import { ToolCallsCard } from '../tools';
@@ -153,7 +153,7 @@ export function ConversationView({
   // Search in conversation state
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [currentMatchIndex, setCurrentMatchIndex] = useState(0);
+  const [searchSelection, setSearchSelection] = useState({ query: '', index: 0 });
   const deferredSearchQuery = useDeferredValue(searchOpen ? searchQuery : '');
   const searchIndex = useMemo(() => new ConversationSearch(), [viewKey, chatId]);
   const searchReturnFocus = useRef<HTMLElement | null>(null);
@@ -329,19 +329,10 @@ export function ConversationView({
     () => searchIndex.find(messages, deferredSearchQuery),
     [messages, deferredSearchQuery, searchIndex],
   );
-  const activeMatchId = matchingMsgIds[currentMatchIndex];
+  const searchPending = searchOpen && searchQuery !== deferredSearchQuery;
+  const currentMatchIndex = searchMatchIndex(searchSelection, deferredSearchQuery, matchingMsgIds.length);
+  const activeMatchId = searchPending ? undefined : matchingMsgIds[currentMatchIndex];
   const matchingMsgSet = useMemo(() => new Set(matchingMsgIds), [matchingMsgIds]);
-
-  useEffect(() => setCurrentMatchIndex(0), [deferredSearchQuery, searchIndex]);
-
-  // Reset or clamp match index when matches change
-  useEffect(() => {
-    if (matchingMsgIds.length > 0) {
-      setCurrentMatchIndex(prev => (prev >= matchingMsgIds.length ? 0 : prev));
-    } else {
-      setCurrentMatchIndex(0);
-    }
-  }, [matchingMsgIds]);
 
   // Search indexes all messages. Mount a bounded page around distant hits
   // before measuring them, and keep that page when the search bar closes.
@@ -389,13 +380,13 @@ export function ConversationView({
 
   // Search navigation handlers
   const handleNextMatch = () => {
-    if (matchingMsgIds.length === 0) return;
-    setCurrentMatchIndex(prev => (prev + 1) % matchingMsgIds.length);
+    if (searchPending || matchingMsgIds.length === 0) return;
+    setSearchSelection({ query: deferredSearchQuery, index: (currentMatchIndex + 1) % matchingMsgIds.length });
   };
 
   const handlePrevMatch = () => {
-    if (matchingMsgIds.length === 0) return;
-    setCurrentMatchIndex(prev => (prev - 1 + matchingMsgIds.length) % matchingMsgIds.length);
+    if (searchPending || matchingMsgIds.length === 0) return;
+    setSearchSelection({ query: deferredSearchQuery, index: (currentMatchIndex - 1 + matchingMsgIds.length) % matchingMsgIds.length });
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -640,7 +631,8 @@ export function ConversationView({
       {/* Ctrl+F In-Conversation Search Bar */}
       {searchOpen && (
         <div
-          className="border-b px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-xs shadow-md z-20 fade-in select-none"
+          className="ac-conversation-search border-b px-4 py-2 flex flex-wrap items-center justify-between gap-3 text-xs z-20 select-none"
+          aria-busy={searchPending}
           style={{
             background: 'var(--ac-bg-elevated)',
             borderColor: 'var(--ac-border)',
@@ -653,7 +645,10 @@ export function ConversationView({
               type="text"
               aria-label={isAr ? 'البحث داخل المحادثة' : 'Find in conversation'}
               value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
+              onChange={e => {
+                setSearchQuery(e.target.value);
+                setSearchSelection({ query: e.target.value, index: 0 });
+              }}
               onKeyDown={handleSearchKeyDown}
               placeholder={isAr ? 'ابحث في محتوى المحادثة… (Enter للتالي)' : 'Find in messages… (Enter for next)'}
               className="w-full bg-[var(--ac-bg-surface)] border border-[var(--ac-border)] rounded-md px-2.5 py-1 text-xs text-[var(--ac-text)] outline-none focus:border-[var(--ac-gold)]"
@@ -663,7 +658,9 @@ export function ConversationView({
           <div className="flex items-center gap-2 shrink-0">
             {/* Match Counter */}
             <span role="status" aria-live="polite" aria-atomic="true" className="text-[11px] font-mono" style={{ color: 'var(--ac-text-muted)' }}>
-              {searchQuery.trim() ? (
+              {searchPending ? (
+                <span>{isAr ? 'جاري البحث…' : 'Searching…'}</span>
+              ) : searchQuery.trim() ? (
                 matchingMsgIds.length > 0 ? (
                   <span>
                     <strong className="text-[var(--ac-gold)]">{currentMatchIndex + 1}</strong>
@@ -685,7 +682,7 @@ export function ConversationView({
             >
               <button
                 onClick={handlePrevMatch}
-                disabled={matchingMsgIds.length === 0}
+                disabled={searchPending || matchingMsgIds.length === 0}
                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] disabled:opacity-30 cursor-pointer"
                 style={{ color: 'var(--ac-text-muted)' }}
                 title={isAr ? 'المطابقة السابقة (Shift+Enter)' : 'Previous match (Shift+Enter)'}
@@ -695,7 +692,7 @@ export function ConversationView({
               </button>
               <button
                 onClick={handleNextMatch}
-                disabled={matchingMsgIds.length === 0}
+                disabled={searchPending || matchingMsgIds.length === 0}
                 className="p-1 rounded hover:bg-[var(--ac-control-hover)] disabled:opacity-30 cursor-pointer"
                 style={{ color: 'var(--ac-text-muted)' }}
                 title={isAr ? 'المطابقة التالية (Enter)' : 'Next match (Enter)'}
@@ -933,9 +930,7 @@ export function ConversationView({
               onOpenProviderSettings={openProviderSettings}
               highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
               isActiveMatch={
-                searchOpen &&
-                matchingMsgIds.length > 0 &&
-                matchingMsgIds[currentMatchIndex] === msg.id
+                searchOpen && activeMatchId === msg.id
               }
               entering={!switching && !settledIds.has(msg.id)}
               onContextMenu={showMessageMenu}

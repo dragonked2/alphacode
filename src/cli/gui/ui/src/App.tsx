@@ -1446,22 +1446,24 @@ export default function App() {
                   </button>
                 </div>
               )}
-              <ConversationView
-                messages={activeChat?.messages ?? []}
-                chatId={activeChat?.id}
-                viewKey={activeChat?.draftKey || activeChat?.id}
-                chatTitle={activeChat?.title}
-                isBookmarked={activeChat?.saved}
-                isLoadingChat={activeChat?.id === loadingChatId || (startupSettling && (activeChat?.messages.length ?? 0) === 0)}
-                hasWorkspace={hasWorkspace}
-                activeWorkspacePath={activeWorkspacePath}
-                onOpenWorkspace={handleSelectWorkspace}
-                onRenameChat={handleRenameChat}
-                onBookmarkChat={handleBookmarkChat}
-                onRunSessionCommand={handleRunSessionCommand}
-                onNewChat={handleNewChat}
-                sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
-              />
+              <PanelBoundary resetKey={activeChat?.draftKey || activeChat?.id || activeChatId} label={isAr ? 'المحادثة' : 'Conversation'}>
+                <ConversationView
+                  messages={activeChat?.messages ?? []}
+                  chatId={activeChat?.id}
+                  viewKey={activeChat?.draftKey || activeChat?.id}
+                  chatTitle={activeChat?.title}
+                  isBookmarked={activeChat?.saved}
+                  isLoadingChat={activeChat?.id === loadingChatId || (startupSettling && (activeChat?.messages.length ?? 0) === 0)}
+                  hasWorkspace={hasWorkspace}
+                  activeWorkspacePath={activeWorkspacePath}
+                  onOpenWorkspace={handleSelectWorkspace}
+                  onRenameChat={handleRenameChat}
+                  onBookmarkChat={handleBookmarkChat}
+                  onRunSessionCommand={handleRunSessionCommand}
+                  onNewChat={handleNewChat}
+                  sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
+                />
+              </PanelBoundary>
               <Composer
                 chatId={activeChat?.draftKey || activeChat?.id || activeChatId}
                 canAttachImages={!activeChat || activeChat.id === '__companion__' || activeChat.id === ownedSessionIdRef.current}
@@ -1479,33 +1481,39 @@ export default function App() {
           <Suspense fallback={<div className="ac-pane-loading" role="status">{isAr ? 'جاري تحميل العرض…' : 'Loading view…'}</div>}>
           {(terminalVisited || activeTab === 'terminal') && (
             <div hidden={activeTab !== 'terminal'} className="ac-workbench-pane">
-              <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={() => setActiveTab('chat')} onOpenFolder={handleSelectWorkspace} />
+              <PanelBoundary label={isAr ? 'الطرفية' : 'Terminal'}>
+                <TerminalPane className="h-full" active={activeTab === 'terminal'} onOpenChat={() => setActiveTab('chat')} onOpenFolder={handleSelectWorkspace} />
+              </PanelBoundary>
             </div>
           )}
 
           {activeTab === 'diff' && (
             <div className="ac-workbench-pane">
-              <DiffViewer key={workingDir} className="h-full" workspaceDir={workingDir} connectionStatus={connectionStatus} />
+              <PanelBoundary key={workingDir} label={isAr ? 'التغييرات' : 'Changes'}>
+                <DiffViewer key={workingDir} className="h-full" workspaceDir={workingDir} connectionStatus={connectionStatus} />
+              </PanelBoundary>
             </div>
           )}
 
           {(filesVisited || activeTab === 'explorer') && (
             <div hidden={activeTab !== 'explorer'} className="ac-workbench-pane">
-              <FileExplorer
-                key={workingDir}
-                className="h-full"
-                active={activeTab === 'explorer'}
-                workingDir={workingDir}
-                connectionStatus={connectionStatus}
-                openRequest={selectedExplorerFile?.workingDir === workingDir ? selectedExplorerFile : undefined}
-                onDirtyChange={setFileDirty}
-                onAskAgent={filePath => {
-                  setActiveTab('chat');
-                  window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
-                    detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true, append: true },
-                  }));
-                }}
-              />
+              <PanelBoundary key={workingDir} label={isAr ? 'الملفات' : 'Files'}>
+                <FileExplorer
+                  key={workingDir}
+                  className="h-full"
+                  active={activeTab === 'explorer'}
+                  workingDir={workingDir}
+                  connectionStatus={connectionStatus}
+                  openRequest={selectedExplorerFile?.workingDir === workingDir ? selectedExplorerFile : undefined}
+                  onDirtyChange={setFileDirty}
+                  onAskAgent={filePath => {
+                    setActiveTab('chat');
+                    window.dispatchEvent(new CustomEvent('alphacode:prefill-prompt', {
+                      detail: { prompt: isAr ? `اشرح الملف @${filePath}` : `Explain @${filePath}`, focus: true, append: true },
+                    }));
+                  }}
+                />
+              </PanelBoundary>
             </div>
           )}
 
@@ -1528,13 +1536,15 @@ export default function App() {
 
           {activeTab === 'swarm' && (
             <div className="ac-workbench-pane">
-              <SwarmVisualizer
-                className="h-full"
-                workflow={workflow}
-                connected={connectionStatus === 'connected'}
-                onPostMessage={text => handleSend(text, modelInfo.model, modelInfo.effort)}
-                onLaunchSwarm={task => handleSend(`/swarm ${task}`, modelInfo.model, modelInfo.effort)}
-              />
+              <PanelBoundary label={isAr ? 'الوكلاء' : 'Agents'}>
+                <SwarmVisualizer
+                  className="h-full"
+                  workflow={workflow}
+                  connected={connectionStatus === 'connected'}
+                  onPostMessage={text => handleSend(text, modelInfo.model, modelInfo.effort)}
+                  onLaunchSwarm={task => handleSend(`/swarm ${task}`, modelInfo.model, modelInfo.effort)}
+                />
+              </PanelBoundary>
             </div>
           )}
           </Suspense>

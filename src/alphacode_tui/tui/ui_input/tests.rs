@@ -690,6 +690,37 @@ fn fit_status_segments_orders_survivors_by_display_not_priority() {
 }
 
 #[test]
+fn fit_status_segments_compacts_existing_readings_before_hiding_model() {
+    let segments = vec![
+        StatusSegment::new(2, "sonnet", user_color()),
+        StatusSegment::new(1, "context 42%", muted_text_color()).short("42%"),
+    ];
+    let line = fit_status_segments(&segments, 12);
+    assert_eq!(joined(&line.spans), "sonnet · 42%");
+    assert!(line.width() <= 12);
+    let area = Rect::new(0, 0, 12, 1);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    ratatui::widgets::Widget::render(Paragraph::new(line), area, &mut buffer);
+    let painted: String = (0..12).map(|x| buffer[(x, 0)].symbol()).collect();
+    assert_eq!(painted, "sonnet · 42%");
+
+    // Do not shorten a reading when reclaiming space cannot rescue the next.
+    let line = fit_status_segments(&segments, 11);
+    assert_eq!(joined(&line.spans), "context 42%");
+}
+
+#[test]
+fn fit_status_segments_compacts_using_unicode_cell_widths() {
+    let segments = vec![
+        StatusSegment::new(1, "context 42%", muted_text_color()).short("42%"),
+        StatusSegment::new(2, "模型", user_color()),
+    ];
+    let line = fit_status_segments(&segments, 11);
+    assert_eq!(joined(&line.spans), "42% · 模型");
+    assert_eq!(line.width(), 10);
+}
+
+#[test]
 fn fit_status_segments_handles_zero_width() {
     let line = fit_status_segments(&[StatusSegment::new(1, "x", dim_color())], 0);
     assert!(line.spans.is_empty());

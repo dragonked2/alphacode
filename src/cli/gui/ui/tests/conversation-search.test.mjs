@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/utils/conversationSearch.ts', impo
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { ConversationSearch, historyRange, promptsForPage } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
+const { ConversationSearch, historyRange, promptsForPage, searchMatchIndex } = await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
 test('streaming preserves match identity until membership changes', () => {
   const search = new ConversationSearch();
@@ -78,4 +78,13 @@ test('recent messages receive cache space before old large replies', () => {
   assert.deepEqual(search.find([old, live], 'hit'), ['old', 'live']);
   assert.equal(search.cache.get('old').lower, undefined);
   assert.equal(search.cache.get('live').lower, live.content.toLowerCase());
+});
+
+
+test('search selection never carries a stale result index into a new query', () => {
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'alpha', 10), 4);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'beta', 10), 0);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 4 }, 'alpha', 2), 0);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: 0 }, 'alpha', 0), 0);
+  assert.equal(searchMatchIndex({ query: 'alpha', index: -1 }, 'alpha', 10), 0);
 });

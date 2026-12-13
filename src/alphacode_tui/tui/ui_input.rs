@@ -502,14 +502,47 @@ fn fit_status_segments(segments: &[StatusSegment], max_width: usize) -> Line<'st
     let mut by_priority: Vec<usize> = (0..segments.len()).collect();
     by_priority.sort_unstable_by_key(|&index| (segments[index].priority, index));
 
-    let mut kept = Vec::with_capacity(segments.len());
+    let mut kept: Vec<(usize, &str)> = Vec::with_capacity(segments.len());
     let mut used = 0usize;
     for index in by_priority {
         let segment = &segments[index];
         let separator = if kept.is_empty() { 0 } else { gap_width };
         let budget = max_width.saturating_sub(used + separator);
-        let Some(text) = segment.fit(budget) else {
-            continue;
+        let text = if let Some(text) = segment.fit(budget) {
+            text
+        } else {
+            // Compact existing readings before hiding another useful fact.
+            // Only commit substitutions when the new segment can actually fit.
+            let savings: usize = kept
+                .iter()
+                .map(|(index, text)| {
+                    segments[*index].short.as_deref().map_or(0, |short| {
+                        UnicodeWidthStr::width(*text).saturating_sub(UnicodeWidthStr::width(short))
+                    })
+                })
+                .sum();
+            let compact_budget = max_width.saturating_sub(used - savings + separator);
+            let Some(text) = segment.fit(compact_budget) else {
+                continue;
+            };
+            let required =
+                (used + separator + UnicodeWidthStr::width(text)).saturating_sub(max_width);
+            let mut reclaimed = 0;
+            for (index, kept_text) in kept.iter_mut().rev() {
+                if reclaimed >= required {
+                    break;
+                }
+                if let Some(short) = segments[*index].short.as_deref() {
+                    let saving = UnicodeWidthStr::width(*kept_text)
+                        .saturating_sub(UnicodeWidthStr::width(short));
+                    if saving > 0 {
+                        *kept_text = short;
+                        reclaimed += saving;
+                    }
+                }
+            }
+            used -= reclaimed;
+            text
         };
         used += separator + UnicodeWidthStr::width(text);
         kept.push((index, text));
