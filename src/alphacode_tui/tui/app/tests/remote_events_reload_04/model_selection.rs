@@ -199,7 +199,7 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        text.contains("request was deferred temporarily"),
+        text.contains("Your task is saved"),
         "{text}"
     );
     assert!(!text.contains("Network appears offline"));
@@ -219,7 +219,7 @@ fn provider_busy_does_not_restart_retry_cycle_or_claim_network_is_offline() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        rendered.contains("request was deferred temporarily"),
+        rendered.contains("Your task is saved"),
         "{rendered}"
     );
     assert!(!rendered.contains("Network appears offline"));
