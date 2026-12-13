@@ -37,7 +37,7 @@ import { OutputView } from './OutputView';
 import { ToolIcon } from './ToolIcon';
 import { useTranslation } from '../../i18n/useTranslation';
 import { cn, copyTextToClipboard } from '../../utils/helpers';
-import { todoItems, todoProgress, editView, fileLabel, codeAction, toolSummary, toolFailure, savedItemPaths, type TodoItem } from '../../utils/toolView';
+import { batchResult, batchRowLabel, todoItems, todoProgress, editView, fileLabel, codeAction, toolSummary, toolFailure, savedItemPaths, type TodoItem } from '../../utils/toolView';
 
 export interface ToolCardProps {
   toolCall: ToolCall;
@@ -62,6 +62,8 @@ export const ToolCard = React.memo(function ToolCard({
   const failure = useMemo(() => toolFailure(toolCall.status === 'error' ? toolCall.result : undefined), [toolCall.status, toolCall.result]);
 
   const toolMeta = useMemo(() => getToolById(toolCall.name), [toolCall.name]);
+  const batch = useMemo(() => toolCall.name.toLowerCase() === 'batch' && toolCall.status !== 'running'
+    ? batchResult(toolCall.result) : null, [toolCall.name, toolCall.status, toolCall.result]);
   const summary = useMemo(() => toolSummary(toolCall.name, toolCall.args, toolCall.result), [toolCall.name, toolCall.args, toolCall.result]);
   const savedPaths = useMemo(() => toolCall.status === 'done' ? savedItemPaths(toolCall.result) : [], [toolCall.status, toolCall.result]);
 
@@ -107,7 +109,11 @@ export const ToolCard = React.memo(function ToolCard({
           aria-label={`${isExpanded ? (isAr ? 'طي مخرجات الأداة' : 'Collapse tool output') : (isAr ? 'توسيع مخرجات الأداة' : 'Expand tool output')}: ${toolCall.name}`}
         >
           {isExpanded ? <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronRight className="w-3.5 h-3.5 rtl:rotate-180" aria-hidden="true" />}
-          <StatusBadge status={toolCall.status} isAr={isAr} />
+          {batch?.failed ? (
+            <span className="shrink-0 font-medium tabular-nums text-[var(--ac-danger)]">
+              {batch.failed} {isAr ? '\u0641\u0634\u0644' : 'failed'} / {batch.rows.length}
+            </span>
+          ) : <StatusBadge status={toolCall.status} isAr={isAr} />}
           <ToolIcon name={toolMeta?.iconName || 'Wrench'} className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ac-text-dim)' }} />
           <span className="shrink-0 font-mono text-xs font-semibold" style={{ color: 'var(--ac-text)' }} dir="ltr">
             {toolCall.name}
@@ -184,7 +190,8 @@ export const ToolCard = React.memo(function ToolCard({
 
           {/* Fallback for other tools */}
           {!isBash && !isCode && !isGrepOrList && !isRecon && !isVuln && !isTodoOrPlan && !isSwarm && (
-            <GenericToolRenderer toolCall={toolCall} isAr={isAr} />
+            batch ? <BatchOutput batch={batch} toolCall={toolCall} isAr={isAr} />
+              : <GenericToolRenderer toolCall={toolCall} isAr={isAr} />
           )}
         </div>
       )}
@@ -759,6 +766,52 @@ function SwarmBadgeRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: bool
 // ----------------------------------------------------
 // Fallback Generic Tool Renderer
 // ----------------------------------------------------
+type BatchData = NonNullable<ReturnType<typeof batchResult>>;
+
+function BatchOutput({ batch, toolCall, isAr }: { batch: BatchData; toolCall: ToolCall; isAr: boolean }) {
+  const [failedOnly, setFailedOnly] = useState(false);
+  const [raw, setRaw] = useState(false);
+  return (
+    <div className="space-y-2">
+      <div className="ac-output-actions">
+        <span>{batch.succeeded} {isAr ? '\u0646\u062c\u062d' : 'succeeded'}</span>
+        {batch.failed > 0 && !raw && (
+          <button type="button" aria-pressed={failedOnly} onClick={() => setFailedOnly(value => !value)}>
+            {isAr ? '\u0627\u0644\u0623\u062e\u0637\u0627\u0621 \u0641\u0642\u0637' : 'Failures only'} ({batch.failed})
+          </button>
+        )}
+        <button type="button" aria-pressed={raw} onClick={() => setRaw(value => !value)}>
+          {isAr ? '\u0627\u0644\u0646\u0635 \u0627\u0644\u0623\u0635\u0644\u064a' : 'Raw output'}
+        </button>
+      </div>
+      {raw ? <GenericToolRenderer toolCall={toolCall} isAr={isAr} /> :
+        batch.rows.map(row => failedOnly && batch.failed > 0 && !row.failed ? null :
+          <BatchRow key={row.index} row={row} label={batchRowLabel(toolCall.args, row.index)} isAr={isAr} />)}
+    </div>
+  );
+}
+
+function BatchRow({ row, label, isAr }: { row: BatchData['rows'][number]; label: string; isAr: boolean }) {
+  const [open, setOpen] = useState(row.failed);
+  const id = useId();
+  return (
+    <div className="rounded-lg border border-[var(--ac-border)] overflow-hidden">
+      <button type="button" aria-expanded={open} aria-controls={open ? id : undefined}
+        className="flex w-full items-center gap-2 px-3 py-2 text-start hover:bg-[var(--ac-control)]"
+        onClick={() => setOpen(value => !value)}>
+        {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+        <span className="tabular-nums text-[var(--ac-text-muted)]">{row.index}</span>
+        <bdi className="font-mono truncate">{row.name}</bdi>
+        {label && <bdi className="truncate text-[var(--ac-text-muted)]" title={label}>{label}</bdi>}
+        <span className="ms-auto shrink-0" style={{ color: row.failed ? 'var(--ac-danger)' : 'var(--ac-success)' }}>
+          {row.failed ? (isAr ? '\u0641\u0634\u0644' : 'Failed') : (isAr ? '\u0646\u062c\u062d' : 'Succeeded')}
+        </span>
+      </button>
+      {open && <div id={id}><OutputView text={row.content || (isAr ? '\u0628\u0644\u0627 \u0645\u062e\u0631\u062c\u0627\u062a' : 'No output')} isAr={isAr} /></div>}
+    </div>
+  );
+}
+
 function GenericToolRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }) {
   return (
     <div className="space-y-2">

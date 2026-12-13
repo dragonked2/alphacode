@@ -249,7 +249,8 @@ struct SessionStartupStub {
     save_label: Option<String>,
 }
 
-const MAX_SESSION_JOURNAL_BYTES: u64 = 512 * 1024;
+const MIN_SESSION_JOURNAL_BYTES: u64 = 512 * 1024;
+const MAX_SESSION_JOURNAL_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Max number of environment snapshots to retain per session
 const MAX_ENV_SNAPSHOTS: usize = 8;
@@ -542,6 +543,7 @@ impl Session {
             memory_injections_mode: PersistVectorMode::Clean,
             replay_events_mode: PersistVectorMode::Clean,
             last_meta: Some(meta),
+            snapshot_bytes: self.persist_state.snapshot_bytes,
             journal_bytes,
         };
     }

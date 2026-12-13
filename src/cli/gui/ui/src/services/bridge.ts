@@ -67,6 +67,7 @@ export interface AgentStatus {
 }
 
 export interface TodoItem {
+  priority?: string;
   waitingFor?: string;
   id: string;
   title: string;
@@ -754,6 +755,9 @@ class BridgeService {
   private lastOwnedSnapshot = 0;
   private liveUpdatesSupported = false;
   private submittedPromptId?: string;
+  // Only a matching server prompt ID can reclaim a disconnected bubble.
+  private interruptedPromptId?: string;
+  private snapshotPromptId?: string;
 
   connect(url?: string) {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -824,7 +828,7 @@ class BridgeService {
         this.setStatus('disconnected');
         this.stopPolling();
         this.activeStatusRequest = undefined;
-        if (this.isBusy) this.failStreamingTurn('Connection interrupted. Check the chat before retrying.');
+        if (this.isBusy) this.interruptStreamingTurn();
         this.rejectAllPending(new Error('WebSocket disconnected'));
         this.scheduleReconnect(url);
       };
@@ -994,6 +998,8 @@ class BridgeService {
   }
 
   private resetAssistantSnapshot() {
+    this.interruptedPromptId = undefined;
+    this.snapshotPromptId = undefined;
     this.activeAssistantMsgId = null;
     this.lastAssistantSignature = '';
     this.lastAssistantText = '';
@@ -1101,6 +1107,13 @@ class BridgeService {
       clearTimeout(this.pollingTimer);
       this.pollingTimer = null;
     }
+  }
+
+  private interruptStreamingTurn() {
+    const promptId = this.submittedPromptId ?? this.snapshotPromptId;
+    this.failStreamingTurn('Connection interrupted. Reconnecting to check progress. Your prompt will not be resent.');
+    if (promptId) this.interruptedPromptId = promptId;
+    else this.resetAssistantSnapshot();
   }
 
   private failStreamingTurn(message: string) {
@@ -1226,12 +1239,34 @@ class BridgeService {
   private acceptOwnedTurnSnapshot(data: Record<string, unknown>) {
     if (!this.matchesOwnedSession(data.owned_session_id)) return false;
     const seq = data.owned_snapshot_seq;
-    if (typeof seq !== 'number') return true;
-    this.liveUpdatesSupported = true;
-    if (seq <= this.lastOwnedSnapshot) return false;
-    if (this.submittedPromptId && data.client_prompt_id !== this.submittedPromptId) return false;
-    this.lastOwnedSnapshot = seq;
-    if (data.owned_busy === false) this.submittedPromptId = undefined;
+    const promptId = typeof data.client_prompt_id === 'string' && data.client_prompt_id
+      ? data.client_prompt_id : undefined;
+    if (typeof seq === 'number') {
+      this.liveUpdatesSupported = true;
+      if (seq <= this.lastOwnedSnapshot) return false;
+      if (this.submittedPromptId && promptId !== this.submittedPromptId) return false;
+      this.lastOwnedSnapshot = seq;
+    } else if (promptId && this.submittedPromptId && promptId !== this.submittedPromptId) {
+      return false;
+    }
+    if (this.interruptedPromptId) {
+      if (promptId === this.interruptedPromptId) {
+        // Replace the temporary connection warning, even if the server
+        // reports the exact same text that was visible before disconnect.
+        this.interruptedPromptId = undefined;
+        this.lastAssistantStreaming = true;
+        this.lastAssistantSignature = '';
+      } else if (promptId || data.owned_busy || data.live_reply || data.reply || data.owned_error) {
+        this.resetAssistantSnapshot();
+      }
+    }
+    if (promptId && this.snapshotPromptId && promptId !== this.snapshotPromptId) {
+      this.resetAssistantSnapshot();
+    }
+    if (promptId) this.snapshotPromptId = promptId;
+    if (data.owned_busy === false && (typeof seq === 'number' || promptId)) {
+      this.submittedPromptId = undefined;
+    }
     return true;
   }
 
@@ -1247,7 +1282,7 @@ class BridgeService {
     // belong to this session now; move their mirror state across so
     // later transitions keep tracking them under the real id.
     const placeholderEntries = this.steerEntriesBySession.get('__companion__');
-    if (placeholderEntries && placeholderEntries.length > 0 && !this.steerEntriesBySession.has(id)) {
+    if (placeholderEntries && !this.steerEntriesBySession.has(id)) {
       this.steerEntriesBySession.set(id, placeholderEntries);
       this.steerEntriesBySession.delete('__companion__');
       const placeholderInjected = this.steerInjectedBySession.get('__companion__');
@@ -1259,9 +1294,10 @@ class BridgeService {
         const message = this.steerMessages.get(entry.id);
         if (message) message.sessionId = id;
       }
-      for (const claim of this.steerClaims) {
-        if (claim.sessionKey === '__companion__') claim.sessionKey = id;
-      }
+    }
+    // The real session ID can arrive before the first queue snapshot.
+    for (const claim of this.steerClaims) {
+      if (claim.sessionKey === '__companion__') claim.sessionKey = id;
     }
     this.notify(this.ownedSessionIdHandlers, handler => handler(id));
     if (this.activeSessionId === id && !this.modelInfo.model) this.pollStatus();
@@ -1593,6 +1629,7 @@ class BridgeService {
               : undefined;
             const status = dependency != null ? 'blocked' : rawStatus;
             return {
+              priority: typeof item.priority === 'string' ? item.priority.toLowerCase() : undefined,
               waitingFor: dependency == null ? undefined : titles.get(String(dependency)) || String(dependency),
               id: String(item.id ?? index),
               title: String(item.content || item.title || ''),
@@ -1704,6 +1741,8 @@ class BridgeService {
         ? data.selected_reply
         : '';
 
+    const sameTurn = isOwnedActive && this.lastAssistantStreaming === true &&
+      !!this.snapshotPromptId && data.client_prompt_id === this.snapshotPromptId;
     // Parse structured live_thinking
     const rawThinking = data.live_thinking as { text?: string; active?: boolean; duration_secs?: number } | undefined;
     const thinkingText =
@@ -1715,7 +1754,9 @@ class BridgeService {
     // Parse structured live_tools
     const rawTools =
       isOwnedActive && Array.isArray(data.live_tools) ? (data.live_tools as Array<Record<string, unknown>>) : [];
-    const toolCalls = reconcileToolCalls(this.lastAssistantTools,
+    const toolCalls = sameTurn && data.live_tools === undefined
+      ? this.lastAssistantTools
+      : reconcileToolCalls(this.lastAssistantTools,
       rawTools.length > 0
         ? rawTools.map((t, idx) => {
             const outputStr = t.output ? String(t.output) : '';
@@ -1744,8 +1785,9 @@ class BridgeService {
     // Extract images if present. Prefer the pixel-bearing `side_pane_images`
     // (base64) so the image renders inline even though the generated-image path
     // lives outside the chat's workspace; fall back to the path when needed.
-    const images =
-      isOwnedActive
+    const images = sameTurn && data.side_pane_images === undefined && data.generated_images === undefined
+      ? this.lastAssistantImages ?? []
+      : isOwnedActive
         ? imageDataToSources(data.side_pane_images, data.generated_images).map(source => source.dataUrl ?? source.path!)
         : [];
 
@@ -1775,7 +1817,11 @@ class BridgeService {
     const turnError = !effectiveBusy ? ownedError || sessionDetailError : '';
     const completed = isOwnedActive && !effectiveBusy && !turnError && data.owned_completed === true;
 
-    let displayContent = assistantText;
+    // Matching snapshots may omit unchanged fields. Explicit empty arrays
+    // are still authoritative, as is an explicitly cleared live reply.
+    let displayContent = sameTurn && !assistantText.trim() &&
+      (turnError || (typeof data.live_reply !== 'string' && typeof data.reply !== 'string'))
+      ? this.lastAssistantText : assistantText;
     if (turnError) {
       if (!displayContent.trim()) {
         displayContent = `⚠️ ${turnError}`;
@@ -1895,10 +1941,9 @@ class BridgeService {
 
     this.notify(this.messageHandlers, h => h(userMsg));
 
+    this.resetAssistantSnapshot();
+    this.submittedPromptId = undefined;
     this.activeAssistantMsgId = crypto.randomUUID();
-    this.lastAssistantSignature = '';
-    this.lastAssistantTools = undefined;
-    this.lastAssistantImages = undefined;
     this.lastAssistantStreaming = true;
     this.minValidStatusSeq = this.statusSeq;
     this.isBusy = true;
@@ -2951,6 +2996,9 @@ class BridgeService {
       steers,
       injected,
       () => crypto.randomUUID(),
+      injected.length > previousInjected.length
+        ? this.steerClaims.filter(claim => claim.sessionKey === key).map(claim => claim.content)
+        : [],
     );
     this.steerEntriesBySession.set(key, result.entries);
     this.steerInjectedBySession.set(key, result.injected);
@@ -2958,12 +3006,14 @@ class BridgeService {
     // conversation the moment it is queued, becomes an ordinary message
     // at the moment the model receives it, and is marked not sent if it
     // leaves the queue unconsumed — it never just vanishes.
-    for (const entry of result.added) this.emitSteerMessage(key, entry, 'queued');
+    // Resolve fast deliveries first so identical sends keep their original images.
     for (const entry of result.consumed) this.emitSteerMessage(key, entry, undefined);
+    for (const entry of result.added) this.emitSteerMessage(key, entry, 'queued');
     for (const entry of result.discarded) this.emitSteerMessage(key, entry, 'discarded');
     // The composer chips mirror the same server queue, so the two
     // representations cannot diverge.
-    if (JSON.stringify(steers) !== JSON.stringify(this.lastQueuedSteers)) {
+    if (steers.length !== this.lastQueuedSteers.length ||
+        steers.some((text, index) => text !== this.lastQueuedSteers[index])) {
       this.lastQueuedSteers = steers;
       this.notify(this.steerHandlers, handler => handler(steers));
     }
@@ -2988,10 +3038,12 @@ class BridgeService {
         timestamp: claim?.timestamp ?? Date.now(),
         images: claim?.images,
       };
-      this.steerMessages.set(entry.id, message);
     }
     const next: ChatMessage = { ...message, delivery };
-    this.steerMessages.set(entry.id, next);
+    // The transcript owns final messages. Retain images here only while
+    // the server can still transition the pending entry.
+    if (delivery === 'queued') this.steerMessages.set(entry.id, next);
+    else this.steerMessages.delete(entry.id);
     this.notify(this.messageHandlers, handler => handler(next));
   }
 

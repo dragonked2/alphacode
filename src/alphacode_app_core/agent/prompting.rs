@@ -972,30 +972,44 @@ fn ensure_hunt_scaffold(session_id: &str, task: &str) {
 pub(super) fn latest_task_text(
     messages: &[crate::alphacode_session_types::StoredMessage],
 ) -> Option<String> {
-    messages
-        .iter()
-        .rev()
-        .filter(|message| message.role == Role::User)
-        .find_map(|message| {
-            let task = message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text, .. } => {
-                        // Drop any harness-injected reminder trailing the user's
-                        // own text before it can influence skill routing.
-                        let text = strip_system_reminder(text).trim();
-                        (!text.is_empty() && !crate::todo::is_auto_poke_message(text))
-                            .then_some(text)
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let continuation = task.trim_end_matches(['.', '!']).to_ascii_lowercase();
-            (!task.is_empty() && !matches!(continuation.as_str(), "continue" | "keep going"))
-                .then_some(task)
-        })
+    let mut resuming = false;
+    for message in messages.iter().rev() {
+        if message.role != Role::User || message.display_role.is_some() {
+            continue;
+        }
+        let mut parts = message.content.iter().filter_map(|block| {
+            let ContentBlock::Text { text, .. } = block else { return None };
+            let text = strip_system_reminder(text).trim();
+            (!text.is_empty() && !crate::todo::is_auto_poke_message(text)).then_some(text)
+        });
+        let Some(first) = parts.next() else {
+            if message.content.iter().any(|block| matches!(block, ContentBlock::Image { .. })) {
+                return None;
+            }
+            continue;
+        };
+        let mut parts = parts.peekable();
+        if parts.peek().is_none()
+            && message.content.iter().all(|block| matches!(block, ContentBlock::Text { .. }))
+        {
+            if super::work_checkpoint::resume_cue(first) {
+                resuming = true;
+                continue;
+            }
+            if resuming && super::work_checkpoint::standalone_reply(first) {
+                continue;
+            }
+        }
+        // Retain all content blocks for a real request. No full lowercase
+        // copy of a potentially large paste is needed to match a short cue.
+        let mut task = first.to_owned();
+        for part in parts {
+            task.push('\n');
+            task.push_str(part);
+        }
+        return Some(task);
+    }
+    None
 }
 
 impl Agent {
@@ -1297,9 +1311,13 @@ impl Agent {
 
         // The per-turn snapshot is rehydrated from disk once and updated by
         // todo writes. Compaction can drop old messages without losing it.
-        split
-            .dynamic_part
-            .push_str(self.budget_enforcer.checkpoint.reminder(&self.session.id));
+        let saved_work = self.budget_enforcer.checkpoint.reminder(&self.session.id);
+        split.dynamic_part.push_str(saved_work);
+        if !saved_work.is_empty() && super::work_checkpoint::standalone_turn(&self.session.messages) {
+            split.dynamic_part.push_str(
+                "\nAddress only the latest conversational request. Use saved tasks for context, without resuming the plan or asking whether to continue.\n",
+            );
+        }
         self.append_current_turn_system_reminder(&mut split);
         split.dynamic_part.push_str(&evidence);
         self.detect_verification_loop(&mut split);

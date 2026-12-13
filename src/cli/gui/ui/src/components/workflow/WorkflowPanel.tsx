@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from 'react';
 import { Ban, ChevronDown, ChevronRight, CheckSquare, Loader2, Square, Bot, Cpu, X, XCircle } from 'lucide-react';
 import { useTranslation } from '../../i18n/useTranslation';
 import type { WorkflowState, AgentStatus } from '../../services/bridge';
-import { todoProgress, visibleActivity } from '../../utils/workflowState';
+import { taskFocus, todoProgress, visibleActivity } from '../../utils/workflowState';
 import { cn } from '../../utils/helpers';
 import { useResponsiveDialog } from '../../utils/useResponsiveDialog';
 
@@ -150,7 +150,7 @@ function TodosTab({ todos }: { todos: WorkflowState['todos'] }) {
   const { progress, open, waiting, focus } = useMemo(() => {
     const open = todos.filter(todo => !todo.done && todo.status !== 'cancelled');
     const waiting = open.filter(todo => todo.status === 'blocked' || todo.status === 'failed');
-    const focus = open.find(todo => todo.status === 'in_progress') ?? open.find(todo => todo.status === 'pending');
+    const focus = taskFocus(open);
     return { progress: todoProgress(todos), open, waiting, focus };
   }, [todos]);
   if (todos.length === 0) return <EmptyState label={t('noTodos')} />;

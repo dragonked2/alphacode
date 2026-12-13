@@ -125,10 +125,13 @@ pub(super) struct SessionPersistState {
     pub(super) memory_injections_mode: PersistVectorMode,
     pub(super) replay_events_mode: PersistVectorMode,
     pub(super) last_meta: Option<SessionJournalMeta>,
+    /// Measured once per snapshot. Missing size information selects the
+    /// minimum checkpoint interval.
+    pub(super) snapshot_bytes: u64,
     /// Size of the session journal in bytes, tracked in memory.
     ///
     /// The append path used to `stat` the journal after every append purely
-    /// to compare its size against `MAX_SESSION_JOURNAL_BYTES`. The append
+    /// to compare its size against the checkpoint threshold. The append
     /// already knows how many bytes it wrote, so the size can be maintained
     /// as a counter and the `stat` removed from the hot path. `None` means
     /// "not yet known" — the next save falls back to a `stat` to seed it.

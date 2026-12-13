@@ -513,6 +513,8 @@ Ask Alphacode to group independent work in one turn. For example,
   `{"file_path":"example.json","byte_offset":0,"byte_limit":4096}`.
   Use the returned next byte offset to continue. A page can end early to keep
   a character intact. Byte ranges accept one text file and omit line fields.
+  Line pages also expose `next_line_byte` when more lines remain. For unchanged
+  files, pass that value as `byte_offset` to skip directly to the next raw page.
 - A `batch` accepts up to 20 tool calls. Adjacent read-only operations can overlap.
   Writes, unclassified commands and external effects run in sequence.
   Set `compact` to `true` for short previews of each result. The middle of long

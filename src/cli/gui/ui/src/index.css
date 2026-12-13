@@ -1696,6 +1696,26 @@ kbd {
 .ac-output-actions button:disabled { opacity: .5; cursor: default; }
 .ac-output-actions button:enabled:hover { background: var(--ac-control-hover); color: var(--ac-text); }
 .ac-output-actions button[aria-pressed="true"] { color: var(--ac-gold); background: var(--ac-gold-soft); }
+.ac-output-search {
+  border-block-start: 1px solid var(--ac-control);
+  gap: .375rem;
+}
+.ac-output-search input {
+  min-width: 0;
+  flex: 1 1 10rem;
+  border-radius: .375rem;
+  padding: .375rem .5rem;
+  background: var(--ac-control);
+  color: var(--ac-text);
+  font: .8125rem/1.5 var(--ac-font-code);
+}
+.ac-output-search button { min-width: 2rem; font-size: 1rem; }
+.ac-output-view pre mark {
+  color: inherit;
+  background: var(--ac-gold-soft);
+  outline: 1px solid var(--ac-gold);
+  border-radius: 2px;
+}
 .ac-output-view pre {
   max-height: min(28rem, 55vh);
   min-width: 0;

@@ -1179,16 +1179,16 @@ impl CompactionManager {
             });
         }
 
-        // A single turn can overflow even when there is no safe turn
-        // boundary to compact. Only shorten the outbound copy in that case.
+        // Preserve complete information through exact read reuse before
+        // shortening any results in an oversized single turn.
         let estimate = self.token_estimate_with(all_messages);
-        if estimate > self.token_budget && self.token_budget > 0 {
+        let excess = if estimate > self.token_budget && self.token_budget > 0 {
             let target = self.token_budget.saturating_sub(self.token_budget / 20);
-            let excess = (estimate - target).saturating_mul(CHARS_PER_TOKEN);
-            request_budget::append_reduced(&mut result, active, excess);
+            (estimate - target).saturating_mul(CHARS_PER_TOKEN)
         } else {
-            result.extend(active.iter().cloned());
-        }
+            0
+        };
+        request_budget::append_for_request(&mut result, active, excess);
         result
     }
 

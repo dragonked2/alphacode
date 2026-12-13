@@ -939,6 +939,7 @@ impl Agent {
                         if saw_message_end
                             && !self.is_graceful_shutdown()
                             && !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                            && !super::work_checkpoint::standalone_turn(&self.session.messages)
                             && let Some(notice) = Self::work_remaining_notice(
                                 &text_content,
                                 self.session_work_remaining(),

@@ -287,17 +287,17 @@ impl Tool for ReadTool {
                 budget >= 256,
                 "Path labels exceed the page budget. Use fewer paths."
             );
-            let jobs: Vec<_> = paths
-                .iter()
-                .map(|path| {
-                    let mut args = template.clone();
-                    args["file_path"] = Value::String(path.clone());
-                    read_one(args, ctx.clone(), budget)
-                })
-                .collect();
-            // Poll only a bounded window. Dropping the stream drops queued reads.
-            let mut reads = futures::stream::iter(jobs).buffered(width);
-            let mut output = String::new();
+            // Keep idle slots moving even when the first path is slow. Only
+            // construct inputs on admission, and consume media one at a time.
+            let jobs = (0..paths.len()).map(|index| {
+                let mut args = template.clone();
+                args["file_path"] = Value::String(paths[index].clone());
+                let read = read_one(args, ctx.clone(), budget);
+                async move { (index, read.await) }
+            });
+            let mut reads = futures::stream::iter(jobs).buffer_unordered(width);
+            let mut pending: Vec<Option<_>> = (0..paths.len()).map(|_| None).collect();
+            let mut output = String::with_capacity(TEXT_PAGE_BYTES);
             let mut images = Vec::new();
             let mut image_bytes = 0usize;
             let mut pages = Vec::with_capacity(paths.len());
@@ -306,10 +306,19 @@ impl Tool for ReadTool {
                     output.push_str("\n\n");
                 }
                 let _ = writeln!(output, "===== {path} =====");
-                let read_out = reads
-                    .next()
-                    .await
-                    .ok_or_else(|| anyhow::anyhow!("one read per requested path"))?;
+                let read_out = loop {
+                    if let Some(result) = pending[index].take() {
+                        break result;
+                    }
+                    let (slot, result) = reads
+                        .next()
+                        .await
+                        .ok_or_else(|| anyhow::anyhow!("one read per requested path"))?;
+                    pending[slot] = Some(result);
+                };
+                if ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| signal.is_set()) {
+                    anyhow::bail!("Read interrupted.");
+                }
                 match read_out {
                     Ok(out) => {
                         pages.push(out.metadata);
@@ -339,6 +348,7 @@ impl Tool for ReadTool {
                     }
                 }
             }
+            drop(reads);
             let mut result = ToolOutput::new(output)
                 .with_title(format!("{} files", paths.len()))
                 .with_metadata(json!({ "tool": "read", "paths": paths, "pages": pages }));
@@ -355,6 +365,9 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
     // field `file_path`" for a call that named the file correctly — and
     // `read` is the tool a model reaches for to recover, so a failed read
     // costs the whole turn.
+    if ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| signal.is_set()) {
+        anyhow::bail!("Read interrupted.");
+    }
     let params = ReadInput::from_value(&input)?;
     let byte_range = if input.get("byte_offset").is_some() || input.get("byte_limit").is_some() {
         anyhow::ensure!(
@@ -404,7 +417,16 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
         );
     }
     if metadata.is_dir() {
-        return read_directory(&path, &params.file_path, range).await;
+        let listing = read_directory(&path, &params.file_path, range, budget);
+        return if let Some(signal) = &ctx.graceful_shutdown_signal {
+            tokio::select! {
+                biased;
+                _ = signal.notified() => anyhow::bail!("Read interrupted."),
+                result = listing => result,
+            }
+        } else {
+            listing.await
+        };
     }
     anyhow::ensure!(
         metadata.is_file(),
@@ -469,7 +491,18 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
     } else {
         budget
     };
-    let range_read = read_text_range(&mut reader, range, text_budget).await?;
+    // A deep scan may be awaiting many filesystem reads. Stop promptly
+    // on cancellation without publishing partial content as a successful page.
+    let scan = read_text_range(&mut reader, range, text_budget);
+    let range_read = if let Some(signal) = &ctx.graceful_shutdown_signal {
+        tokio::select! {
+            biased;
+            _ = signal.notified() => anyhow::bail!("Read interrupted."),
+            page = scan => page?,
+        }
+    } else {
+        scan.await?
+    };
     let mut output = range_read.output;
     let total_lines = range_read.lines_observed;
     let truncated_line_count = range_read.truncated_line_count;
@@ -528,6 +561,12 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
         output.push_str(&format!("\n[{continuation_hint} more lines remain]"));
     }
 
+    if budget == TEXT_PAGE_BYTES && range_read.first_clipped_byte.is_none()
+        && let Some(next) = range_read.next_line_byte
+        && next >= 1024 * 1024
+    {
+        output.push_str(&format!("\n[For raw text without line numbers, seek with byte_offset={next}.]"));
+    }
     if let Some(next) = range_read.first_clipped_byte {
         output.push_str(&format!(
             "\n[Clipped line. Read file_path with byte_offset={next} for omitted text.]"
@@ -559,6 +598,7 @@ async fn read_one(input: Value, ctx: ToolContext, budget: usize) -> Result<ToolO
                 "end_line": end,
                 "has_more": more_lines,
                 "next_offset": more_lines.then_some(end),
+                "next_line_byte": range_read.next_line_byte,
                 "total_lines": total_lines,
                 "total_lines_is_lower_bound": more_lines,
                 "truncated_lines": truncated_line_count,
@@ -573,6 +613,7 @@ async fn read_directory(
     path: &Path,
     display_path: &str,
     range: NormalizedReadRange,
+    budget: usize,
 ) -> Result<ToolOutput> {
     const MAX_DIRECTORY_ENTRIES: usize = 1000;
     let limit = range.limit.min(MAX_DIRECTORY_ENTRIES);
@@ -580,6 +621,15 @@ async fn read_directory(
     let mut directory = tokio::fs::read_dir(path)
         .await
         .with_context(|| format!("Cannot list directory {}", path.display()))?;
+    // Select a contiguous prefix in enumeration order before sorting.
+    // Trimming after sorting would skip unseen names on the following page.
+    let mut output = if budget < TEXT_PAGE_BYTES {
+        String::from("Directory:\n")
+    } else {
+        format!("Directory: {display_path}\n")
+    };
+    const FOOTER_BYTES: usize = 128;
+    let mut remaining = budget.saturating_sub(output.len() + FOOTER_BYTES);
     let mut skipped = 0;
     let mut entries = Vec::new();
     let mut more = false;
@@ -616,10 +666,20 @@ async fn read_directory(
         } else {
             ""
         };
+        let row_bytes = name.len() + suffix.len() + 1;
+        if row_bytes > remaining {
+            anyhow::ensure!(
+                !entries.is_empty(),
+                "Directory entry exceeds the page budget. Read this directory separately."
+            );
+            more = true;
+            break;
+        }
+        remaining -= row_bytes;
         entries.push((!kind.is_dir(), name, suffix));
     }
-    entries.sort();
-    let mut output = format!("Directory: {display_path}\n");
+    entries.sort_unstable();
+    let next_offset = range.offset.saturating_add(entries.len());
     for (_, name, suffix) in &entries {
         output.push_str(name);
         output.push_str(suffix);
@@ -633,13 +693,16 @@ async fn read_directory(
         });
     }
     if more {
-        output.push_str(&format!("\n[More entries remain. Use offset={} and limit={} to continue; directory order may change if contents change.]", range.offset.saturating_add(entries.len()), MAX_DIRECTORY_ENTRIES));
+        output.push_str(&format!(
+            "\n[More entries remain. Use offset={next_offset} and limit={limit}. Changes may reorder entries.]"
+        ));
     }
     Ok(ToolOutput::new(output)
         .with_title(display_path)
         .with_metadata(json!({
             "tool": "read", "path": display_path, "type": "directory",
             "entries": entries.len(), "offset": range.offset, "has_more": more,
+            "next_offset": more.then_some(next_offset),
         })))
 }
 
@@ -712,6 +775,8 @@ struct RangeRead {
     /// Number of lines whose content was truncated at `MAX_LINE_LEN`.
     truncated_line_count: usize,
     first_clipped_byte: Option<usize>,
+    /// Start of the first unreturned line, excluding any speculative lookahead.
+    next_line_byte: Option<usize>,
     /// True when the file continues past the requested window.
     ///
     /// The previous implementation scanned the whole file to count lines it
@@ -735,14 +800,31 @@ async fn skip_lines(
         if bytes.is_empty() {
             return Ok((skipped.saturating_add(usize::from(partial)), position));
         }
-        let mut consumed = bytes.len();
-        for pos in memchr::memchr_iter(b'\n', bytes) {
-            skipped += 1;
-            if skipped == target {
-                consumed = pos + 1;
-                break;
+        let needed = target - skipped;
+        // Count complete buffers with memchr's bulk count. Locate individual
+        // separators only near the requested line, or for shallow skips.
+        let consumed = if needed > 128 {
+            let count = memchr::memchr_iter(b'\n', bytes).count();
+            if count < needed {
+                skipped += count;
+                bytes.len()
+            } else {
+                skipped = target;
+                memchr::memchr_iter(b'\n', bytes)
+                    .nth(needed - 1)
+                    .context("Missing line boundary in read buffer")? + 1
             }
-        }
+        } else {
+            let mut consumed = bytes.len();
+            for pos in memchr::memchr_iter(b'\n', bytes) {
+                skipped += 1;
+                if skipped == target {
+                    consumed = pos + 1;
+                    break;
+                }
+            }
+            consumed
+        };
         partial = bytes[consumed - 1] != b'\n';
         position = position.saturating_add(consumed);
         reader.consume(consumed);
@@ -786,6 +868,16 @@ async fn read_text_range(
         }
         reader.consume(len + usize::from(newline.is_some()));
         if newline.is_none() && !at_eof {
+            // Once this line must be clipped, its shortest possible rendering
+            // includes the number, tab, ellipsis and newline. A UTF-8 boundary
+            // can remove at most three bytes. Avoid scanning a giant next line
+            // when even that minimum cannot fit the nonempty current page.
+            if !output.is_empty()
+                && line_len > line_limit.saturating_add(1)
+                && budget.saturating_sub(output.len()) < line_limit.saturating_add(7)
+            {
+                break true;
+            }
             continue;
         }
 
@@ -828,6 +920,7 @@ async fn read_text_range(
     Ok(RangeRead {
         output,
         lines_observed: total_lines,
+        next_line_byte: more_lines.then_some(line_start),
         first_clipped_byte,
         truncated_line_count,
         more_lines,
@@ -931,11 +1024,10 @@ fn is_binary_file(path: &Path) -> bool {
 
 fn find_similar_files(path: &Path) -> Vec<String> {
     let parent = path.parent().unwrap_or(Path::new("."));
-    let filename = path.file_name().map(|s| s.to_string_lossy().to_lowercase());
-    let target_name = match &filename {
-        Some(name) => name.clone(),
-        None => return Vec::new(),
+    let Some(filename) = path.file_name() else {
+        return Vec::new();
     };
+    let target_name = filename.to_string_lossy().to_lowercase();
 
     let mut suggestions = Vec::new();
 
@@ -945,13 +1037,20 @@ fn find_similar_files(path: &Path) -> Vec<String> {
         for entry in entries.filter_map(|e| e.ok()) {
             let name = entry.file_name().to_string_lossy().to_lowercase();
             let score = file_name_similarity_score(&name, &target_name);
-            if score < usize::MAX {
-                let display = entry.path().display().to_string();
-                scored.push((score, display));
+            if score == usize::MAX {
+                continue;
+            }
+            // Keep the best three in stable enumeration order. Build a full
+            // display path only for candidates that make the shortlist.
+            let slot = scored.partition_point(|(prior, _)| *prior <= score);
+            if slot < 3 {
+                if scored.len() == 3 {
+                    scored.pop();
+                }
+                scored.insert(slot, (score, entry.path().display().to_string()));
             }
         }
-        scored.sort_by(|a, b| a.0.cmp(&b.0));
-        suggestions = scored.into_iter().take(3).map(|(_, path)| path).collect();
+        suggestions = scored.into_iter().map(|(_, path)| path).collect();
     }
 
     // Strategy 2: if no sibling matches, try parent's parent (common typo)
@@ -981,35 +1080,25 @@ fn file_name_similarity_score(name: &str, target: &str) -> usize {
         1
     } else {
         // Extension-aware: penalize mismatched extensions (e.g. .rs vs .ts)
-        let target_ext = std::path::Path::new(target)
-            .extension()
-            .map(|e| e.to_ascii_lowercase());
-        let name_ext = std::path::Path::new(name)
-            .extension()
-            .map(|e| e.to_ascii_lowercase());
-        let ext_penalty = if target_ext.is_some() && target_ext != name_ext {
+        // Both names were lowercased before scoring. Borrow UTF-8 slices
+        // for their stems and extensions without allocating per candidate.
+        let target_path = Path::new(target);
+        let name_path = Path::new(name);
+        let target_ext = target_path.extension();
+        let ext_penalty = if target_ext.is_some() && target_ext != name_path.extension() {
             2
         } else {
             0
         };
-
-        // Stem similarity (filename without extension). file_stem() yields
-        // an OsString; convert to String so contains/len/levenshtein work.
-        let target_stem = std::path::Path::new(target)
-            .file_stem()
-            .map(|s| s.to_ascii_lowercase().to_string_lossy().to_string())
-            .unwrap_or_default();
-        let name_stem = std::path::Path::new(name)
-            .file_stem()
-            .map(|s| s.to_ascii_lowercase().to_string_lossy().to_string())
-            .unwrap_or_default();
+        let target_stem = target_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let name_stem = name_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
 
         if !target_stem.is_empty() && !name_stem.is_empty() {
             // Check stem containment first (very fast)
-            if name_stem.contains(&target_stem) || target_stem.contains(&name_stem) {
+            if name_stem.contains(target_stem) || target_stem.contains(name_stem) {
                 return 1 + ext_penalty;
             }
-            let dist = levenshtein_distance(&target_stem, &name_stem);
+            let dist = levenshtein_distance(target_stem, name_stem);
             let max_len = target_stem.len().max(name_stem.len());
             if max_len == 0 {
                 return usize::MAX;

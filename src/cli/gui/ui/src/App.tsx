@@ -520,6 +520,7 @@ export default function App() {
           const toolCalls = reconcileToolCalls(existing.toolCalls, msg.toolCalls);
           if (
             existing.content === msg.content &&
+            existing.failureDetail === msg.failureDetail &&
             existing.isStreaming === msg.isStreaming &&
             existing.completed === msg.completed &&
             existing.workDurationMs === msg.workDurationMs &&
@@ -536,13 +537,27 @@ export default function App() {
           newMessages[existingIdx] = {
             ...msg,
             toolCalls,
-            workDurationMs: msg.workDurationMs ?? existing.workDurationMs,
-            workOutcome: msg.workOutcome ?? existing.workOutcome,
+            workDurationMs: msg.isStreaming ? undefined : msg.workDurationMs ?? existing.workDurationMs,
+            workOutcome: msg.isStreaming ? undefined : msg.workOutcome ?? existing.workOutcome,
             thinking: msg.thinking || existing.thinking,
           };
         } else {
           const lastMsg = chat.messages[chat.messages.length - 1];
-          if (isAssistant && lastMsg?.role === 'assistant' && lastMsg.content === msg.content && !msg.isStreaming) {
+          // Empty captions and repeated progress text are common across
+          // distinct tool runs. Only deduplicate equivalent completed payloads.
+          if (
+            isAssistant && lastMsg?.role === 'assistant' && !msg.isStreaming &&
+            lastMsg.content === msg.content &&
+            lastMsg.thinking === msg.thinking &&
+            lastMsg.failureDetail === msg.failureDetail &&
+            sameImageSources(lastMsg.images, msg.images) &&
+            (lastMsg.toolCalls?.length ?? 0) === (msg.toolCalls?.length ?? 0) &&
+            (!lastMsg.toolCalls?.length || lastMsg.toolCalls.every((call, index) => {
+              const incoming = msg.toolCalls?.[index];
+              return incoming && call.id === incoming.id && call.name === incoming.name &&
+                call.status === incoming.status && call.result === incoming.result;
+            }))
+          ) {
             newMessages = [...chat.messages];
             newMessages[newMessages.length - 1] = msg;
           } else if (isAssistant) {
@@ -821,31 +836,29 @@ export default function App() {
     });
 
     const offTranscript = bridge.onTranscript((t: TranscriptPayload) => {
-      setChats(prev =>
-        prev.map(c => {
-          if (c.id !== t.sessionId) return c;
-          // Merge, never blindly replace: the payload is a truncated
-          // tail window of the history, while the chat may already hold
-          // the full live record (and its in-flight turn). The merge
-          // keeps local messages the window merely echoes, fills in
-          // what completed while the chat was in the background, and
-          // only lets the payload take over when the history shrank.
-          const nextMessages = mergeTranscriptMessages(c.messages, t);
-          if (nextMessages === c.messages) return c;
-          const lastMsg = nextMessages[nextMessages.length - 1];
-          return {
-            ...c,
-            title: resolveReadableChatTitle({
-              existingTitle: c.title,
-              messages: nextMessages,
-              id: c.id,
-              workingDir: c.workingDir,
-            }),
+      setChats(prev => {
+        const index = prev.findIndex(chat => chat.id === t.sessionId);
+        if (index < 0) return prev;
+        const c = prev[index];
+        const nextMessages = mergeTranscriptMessages(c.messages, t);
+        // Preserve the outer list as well, so unchanged history polls do
+        // not invalidate the sidebar and active conversation together.
+        if (nextMessages === c.messages) return prev;
+        const lastMsg = nextMessages[nextMessages.length - 1];
+        const next = prev.slice();
+        next[index] = {
+          ...c,
+          title: resolveReadableChatTitle({
+            existingTitle: c.title,
             messages: nextMessages,
-            preview: lastMsg?.content.slice(0, 60) || c.preview,
-          };
-        }),
-      );
+            id: c.id,
+            workingDir: c.workingDir,
+          }),
+          messages: nextMessages,
+          preview: lastMsg?.content.slice(0, 60) || c.preview,
+        };
+        return next;
+      });
     });
 
     const offInputReq = bridge.onInputRequest(setCommandInput);

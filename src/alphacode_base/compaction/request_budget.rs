@@ -1,13 +1,159 @@
-//! Last-resort request sizing for turns with many tool results.
+//! Request sizing and exact read reuse for turns with many tool results.
 //! Never mutate session history, pairing IDs, or the compaction cursor.
 use super::{ContentBlock, Message};
 use crate::alphacode_compaction_core::emergency_truncated_tool_result;
 
 const MIN_EXCERPT: usize = 512;
 
+/// Reuse only exact, successful read results in this request. A marker
+/// must never point into another session or a compacted prefix.
+pub(super) fn append_for_request(out: &mut Vec<Message>, active: &[Message], excess: usize) {
+    use std::collections::{HashMap, HashSet};
+
+    const MIN_REPEAT: usize = 2048;
+    let mut reads = HashSet::new();
+    let mut bodies = HashMap::new();
+    let mut variants = HashMap::new();
+    let mut protected = HashSet::new();
+    let mut replacements = Vec::new();
+    let mut savings = 0usize;
+    let mut available = 0usize;
+    for (message_index, message) in active.iter().enumerate() {
+        for (block_index, block) in message.content.iter().enumerate() {
+            if excess > 0
+                && let ContentBlock::ToolResult { content, is_error, .. } = block
+                && *is_error != Some(true)
+            {
+                available = available.saturating_add(content.len().saturating_sub(MIN_EXCERPT));
+            }
+            match block {
+                ContentBlock::ToolUse { id, name, .. } => {
+                    if name == "read" && !id.is_empty() && id.len() <= 128 {
+                        reads.insert(id.as_str());
+                    } else {
+                        reads.remove(id.as_str());
+                    }
+                }
+                ContentBlock::ToolResult { tool_use_id, content, is_error }
+                    if reads.remove(tool_use_id.as_str())
+                        && *is_error != Some(true)
+                        && content.len() >= MIN_REPEAT =>
+                {
+                    // Hash only a small sample. Compare the complete strings
+                    // on a candidate hit. Same-size edits outside the sample
+                    // get a full-text lookup only on collision.
+                    let bytes = content.as_bytes();
+                    let mid = bytes.len() / 2;
+                    let sample = (
+                        bytes.len(),
+                        &bytes[..32],
+                        &bytes[mid..mid + 32],
+                        &bytes[bytes.len() - 32..],
+                    );
+                    let location = (message_index, block_index);
+                    let current = (tool_use_id.as_str(), location);
+                    let (original, source) = *bodies
+                        .entry(sample)
+                        .or_insert((content.as_str(), current));
+                    let (first, anchor) = if original == content.as_str() {
+                        source
+                    } else {
+                        *variants.entry(content.as_str()).or_insert(current)
+                    };
+                    if first == tool_use_id.as_str() {
+                        continue;
+                    }
+                    if excess > 0 {
+                        // Each reference replaces one result. Reserve the
+                        // original exactly once, even for many duplicates.
+                        let capacity = content.len() - MIN_EXCERPT;
+                        if protected.insert(anchor) {
+                            available = available.saturating_sub(capacity);
+                        }
+                        protected.insert(location);
+                        available = available.saturating_sub(capacity);
+                    }
+                    let marker = format!(
+                        "[Read succeeded. Identical to earlier read {:?} in this request ({} bytes).]",
+                        first, content.len()
+                    );
+                    savings = savings.saturating_add(content.len() - marker.len());
+                    replacements.push(((message_index, block_index), marker));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Keep exact reuse when a small additional excerpt can fit the request.
+    // Protect both ends of every reference. If the remaining successes
+    // cannot cover the deficit, fall back before shortening any failures.
+    if excess > savings {
+        let mut remaining = excess - savings;
+        if remaining <= available && !replacements.is_empty() {
+            'messages: for (mi, message) in active.iter().enumerate() {
+                for (bi, block) in message.content.iter().enumerate() {
+                    let ContentBlock::ToolResult { content, is_error, .. } = block else {
+                        continue;
+                    };
+                    if *is_error == Some(true) || content.len() <= MIN_EXCERPT
+                        || protected.contains(&(mi, bi))
+                    {
+                        continue;
+                    }
+                    let limit = content.len().saturating_sub(remaining).max(MIN_EXCERPT);
+                    let excerpt = emergency_truncated_tool_result(content, limit);
+                    remaining = remaining.saturating_sub(content.len() - excerpt.len());
+                    replacements.push(((mi, bi), excerpt));
+                    if remaining == 0 {
+                        break 'messages;
+                    }
+                }
+            }
+        }
+        if remaining > 0 {
+            append_reduced(out, active, excess);
+            return;
+        }
+        replacements.sort_unstable_by_key(|(position, _)| *position);
+    }
+    if replacements.is_empty() {
+        out.extend_from_slice(active);
+        return;
+    }
+
+    let mut pending = replacements.into_iter().peekable();
+    for (message_index, message) in active.iter().enumerate() {
+        if pending.peek().is_none_or(|((index, _), _)| *index != message_index) {
+            out.push(message.clone());
+            continue;
+        }
+        let mut content = Vec::with_capacity(message.content.len());
+        for (block_index, block) in message.content.iter().enumerate() {
+            if let ContentBlock::ToolResult { tool_use_id, is_error, .. } = block
+                && let Some((_, marker)) = pending.next_if(|(key, _)| *key == (message_index, block_index))
+            {
+                content.push(ContentBlock::ToolResult {
+                    tool_use_id: tool_use_id.clone(),
+                    is_error: *is_error,
+                    content: marker,
+                });
+            } else {
+                content.push(block.clone());
+            }
+        }
+        out.push(Message {
+            role: message.role.clone(),
+            content,
+            timestamp: message.timestamp,
+            tool_duration_ms: message.tool_duration_ms,
+        });
+    }
+}
+
 /// Allocate reductions oldest first within each class. A failure can be
 /// the only record of why a step needs to be retried, so shrink it last.
-pub(super) fn append_reduced(out: &mut Vec<Message>, active: &[Message], excess: usize) {
+fn append_reduced(out: &mut Vec<Message>, active: &[Message], excess: usize) {
     let success_capacity = active
         .iter()
         .flat_map(|msg| &msg.content)
@@ -76,6 +222,111 @@ mod tests {
             panic!("lost tool result");
         };
         (tool_use_id, content, *is_error)
+    }
+
+    fn call(id: &str, name: &str) -> Message {
+        Message {
+            role: super::super::Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input: serde_json::json!({"file_path": "notes.txt"}),
+                thought_signature: None,
+            }],
+            timestamp: None,
+            tool_duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_reads_reference_only_a_complete_active_body() {
+        let body = "long source\n".repeat(400);
+        let history = [
+            call("a", "read"),
+            Message::tool_result("a", &body, false),
+            call("b", "read"),
+            Message::tool_result("b", &body, false),
+            call("c", "read"),
+            Message::tool_result("c", &body, true),
+            call("d", "write"),
+            Message::tool_result("d", &body, false),
+        ];
+        let mut out = Vec::new();
+        append_for_request(&mut out, &history, 1000);
+        assert_eq!(out.len(), history.len());
+        assert_eq!(result(&out[1]).1, body);
+        assert_eq!(result(&out[3]).0, "b");
+        assert!(result(&out[3]).1.contains("earlier read \"a\""));
+        assert_eq!(result(&out[5]), result(&history[5]));
+        assert_eq!(result(&out[7]), result(&history[7]));
+        assert_eq!(result(&history[3]).1, body);
+
+        out.clear();
+        append_for_request(&mut out, &history[2..], 0);
+        assert_eq!(result(&out[1]).1, body);
+        out.clear();
+        append_for_request(&mut out, &history, usize::MAX);
+        assert!(!result(&out[3]).1.contains("earlier read"));
+    }
+
+    #[test]
+    fn reuse_survives_extra_pressure_without_shortening_the_reference() {
+        let body = "a".repeat(4096);
+        let history = [
+            call("a", "read"),
+            Message::tool_result("a", &body, false),
+            Message::tool_result("error", &body, true),
+            Message::tool_result("log", &body, false),
+            call("b", "read"),
+            Message::tool_result("b", &body, false),
+        ];
+        let mut out = Vec::new();
+        append_for_request(&mut out, &history, 5000);
+        assert_eq!(result(&out[1]), result(&history[1]));
+        assert_eq!(result(&out[2]), result(&history[2]));
+        assert!(result(&out[5]).1.contains("earlier read"));
+        let projected = result(&out[3]).1.len() + result(&out[5]).1.len();
+        assert!(projected <= 2 * body.len() - 5000);
+        assert_eq!(result(&history[3]).1, body);
+    }
+
+    #[test]
+    fn repeated_same_size_edit_references_the_correct_revision() {
+        let original = "a".repeat(4096);
+        let mut edited = original.clone();
+        edited.replace_range(150..151, "z");
+        let history = [
+            call("original", "read"),
+            Message::tool_result("original", &original, false),
+            call("edited", "read"),
+            Message::tool_result("edited", &edited, false),
+            call("again", "read"),
+            Message::tool_result("again", &edited, false),
+        ];
+        let mut out = Vec::new();
+        append_for_request(&mut out, &history, 0);
+        assert_eq!(result(&out[1]).1, original);
+        assert_eq!(result(&out[3]).1, edited);
+        assert!(result(&out[5]).1.contains(r#"earlier read "edited""#));
+    }
+
+    #[test]
+    fn same_size_edits_and_short_results_remain_visible() {
+        for len in [3, 3000] {
+            let body = "x".repeat(len);
+            let mut other = body.clone();
+            if len > 3 {
+                // Same size and identical samples, different actual body.
+                other.replace_range(100..101, "y");
+            }
+            let active = [
+                call("a", "read"), Message::tool_result("a", &body, false),
+                call("b", "read"), Message::tool_result("b", &other, false),
+            ];
+            let mut out = Vec::new();
+            append_for_request(&mut out, &active, 0);
+            assert_eq!(result(&out[3]).1, other);
+        }
     }
 
     #[test]

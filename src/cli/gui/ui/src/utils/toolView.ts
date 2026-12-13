@@ -206,3 +206,46 @@ export function toolSummary(name: string, args: Record<string, unknown> | undefi
   }
   return { text: clip(firstString(args, ['pattern', 'query', 'url', 'path', 'file_path', 'command', 'target', 'domain', 'prompt', 'input'])) };
 }
+
+/** Parse only complete, ordered batch results. Output can itself contain
+ * header-like lines, so ambiguous or partial logs stay in the raw viewer. */
+export function batchResult(text: string | undefined) {
+  if (!text) return null;
+  text = text.replace(/^\[tool timing: [^\]\r\n]*\][ \t]*(?:\r?\n)?/, '');
+  const footer = /\nCompleted: (\d+) succeeded, (\d+) failed\s*$/.exec(text);
+  if (!footer) return null;
+  const succeeded = Number(footer[1]);
+  const failed = Number(footer[2]);
+  const count = succeeded + failed;
+  if (count < 1 || count > 20) return null;
+  const headers = /^--- \[(\d+)\] ([^\r\n]+) ---\r?\n/gm;
+  const rows: { index: number; name: string; content: string; failed: boolean }[] = [];
+  let previousEnd = 0;
+  let failures = 0;
+  for (const match of text.matchAll(headers)) {
+    if (rows.length >= count || Number(match[1]) !== rows.length + 1) return null;
+    if (!rows.length && match.index !== 0) return null;
+    if (rows.length) rows[rows.length - 1].content = text.slice(previousEnd, match.index).trimEnd();
+    previousEnd = match.index! + match[0].length;
+    const error = failed > 0 && text.startsWith('Error:', previousEnd);
+    if (error) failures++;
+    rows.push({ index: rows.length + 1, name: match[2], content: '', failed: error });
+  }
+  if (rows.length !== count || failures !== failed || previousEnd > footer.index) return null;
+  rows[rows.length - 1].content = text.slice(previousEnd, footer.index).trimEnd();
+  return { rows, succeeded, failed };
+}
+
+export function batchRowLabel(args: Record<string, unknown>, index: number): string {
+  const calls = args.tool_calls;
+  if (!Array.isArray(calls)) return '';
+  const call = calls[index - 1];
+  if (!call || typeof call !== 'object') return '';
+  const params = call.parameters ?? call.arguments ?? call.input ?? call.args ?? call;
+  for (const field of [call.intent, params?.intent, params?.file_path, params?.path, params?.command]) {
+    if (typeof field !== 'string') continue;
+    const label = field.slice(0, 160).split(/\r?\n/, 1)[0].trim();
+    if (label) return label;
+  }
+  return '';
+}

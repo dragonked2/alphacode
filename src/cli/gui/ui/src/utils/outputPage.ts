@@ -22,3 +22,28 @@ export function outputPage(text: string, requested: number | 'last') {
   const end = boundary(text, (index + 1) * OUTPUT_PAGE_SIZE);
   return { count, index, content: text.slice(start, end) };
 }
+
+/** Search on demand. Keep only the current offset, even for common strings
+ * in very large logs. The previous/next buttons wrap at the document ends. */
+export function findOutput(text: string, query: string, current: number | null, backwards: boolean) {
+  if (!query) return null;
+  let offset = backwards
+    ? current === 0 ? -1 : text.lastIndexOf(query, current === null ? text.length : current - 1)
+    : text.indexOf(query, current === null ? 0 : current + 1);
+  const wrapped = offset < 0 && current !== null;
+  if (wrapped) offset = backwards ? text.lastIndexOf(query) : text.indexOf(query);
+  if (offset < 0) return null;
+  let page = Math.floor(offset / OUTPUT_PAGE_SIZE);
+  // A preceding newline can move the next page's start up to 511 units left.
+  if (offset >= boundary(text, (page + 1) * OUTPUT_PAGE_SIZE)) page++;
+  return { offset, page, wrapped };
+}
+
+export function outputHighlight(text: string, page: number, offset: number, query: string) {
+  const start = boundary(text, page * OUTPUT_PAGE_SIZE);
+  const end = boundary(text, (page + 1) * OUTPUT_PAGE_SIZE);
+  if (!query || offset < start || offset >= end || !text.startsWith(query, offset)) return null;
+  // A hit can straddle a page break. Extend this view just far enough
+  // to show the full hit without shifting the regular paging boundaries.
+  return { before: text.slice(start, offset), after: text.slice(offset + query.length, end) };
+}

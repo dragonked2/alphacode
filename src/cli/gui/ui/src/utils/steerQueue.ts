@@ -44,47 +44,70 @@ export function reconcileSteers(
   serverQueued: string[],
   serverInjected: string[],
   makeId: () => string,
+  pendingLocal: readonly string[] = [],
 ): SteerReconciliation {
   // Newly injected contents since the previous snapshot. The injected
   // list only grows during a turn and resets when the next prompt folds
   // the steers into the record; a reset carries no new consumption (any
   // injection was already reported by the snapshot that first showed it),
   // so a non-extending list diffs to nothing.
-  const newlyInjected = startsWithList(serverInjected, previousInjected)
-    ? serverInjected.slice(previousInjected.length)
-    : previousInjected.length === 0
-      ? [...serverInjected]
-      : [];
-
-  const pool = [...previous];
-  const consumed: SteerEntry[] = [];
-  for (const content of newlyInjected) {
-    const index = pool.findIndex(entry => entry.content === content);
-    if (index >= 0) consumed.push(pool.splice(index, 1)[0]);
+  const extendsPrevious = startsWithList(serverInjected, previousInjected);
+  if (extendsPrevious && serverInjected.length === previousInjected.length &&
+      serverQueued.length === previous.length &&
+      previous.every((entry, index) => entry.content === serverQueued[index])) {
+    return { entries: previous, added: [], consumed: [], discarded: [], injected: previousInjected };
   }
 
-  // Align the survivors to the server's queue, oldest match first. Any
-  // server item with no surviving entry is a steer we have not mirrored
-  // yet (queued before this client attached, or by another client); any
-  // survivor the server no longer lists left without being injected.
-  const entries: SteerEntry[] = [];
-  const added: SteerEntry[] = [];
-  for (const content of serverQueued) {
-    const index = pool.findIndex(entry => entry.content === content);
-    if (index >= 0) {
-      entries.push(pool.splice(index, 1)[0]);
-    } else {
-      const entry: SteerEntry = { id: makeId(), content };
-      entries.push(entry);
-      added.push(entry);
+  // FIFO buckets avoid repeated scans and splices on long queues. Track
+  // original positions to preserve discard order across different texts.
+  const buckets = new Map<string, { indices: number[]; cursor: number }>();
+  previous.forEach((entry, index) => {
+    const bucket = buckets.get(entry.content);
+    if (bucket) bucket.indices.push(index);
+    else buckets.set(entry.content, { indices: [index], cursor: 0 });
+  });
+  const taken = new Set<number>();
+  const take = (content: string) => {
+    const bucket = buckets.get(content);
+    if (!bucket || bucket.cursor === bucket.indices.length) return undefined;
+    const index = bucket.indices[bucket.cursor++];
+    taken.add(index);
+    return previous[index];
+  };
+
+  const consumed: SteerEntry[] = [];
+  if (extendsPrevious && serverInjected.length > previousInjected.length) {
+    // A fast delivery may skip the queued snapshot entirely. Reconstruct
+    // only sends still awaiting a local echo, never remote history.
+    const local = new Map<string, number>();
+    for (const text of pendingLocal) local.set(text, (local.get(text) ?? 0) + 1);
+    for (let i = previousInjected.length; i < serverInjected.length; i++) {
+      const content = serverInjected[i];
+      const entry = take(content);
+      if (entry) {
+        consumed.push(entry);
+      } else {
+        const count = local.get(content) ?? 0;
+        if (count === 0) continue;
+        local.set(content, count - 1);
+        consumed.push({ id: makeId(), content });
+      }
     }
   }
 
+  const added: SteerEntry[] = [];
+  const entries = serverQueued.map(content => {
+    const existing = take(content);
+    if (existing) return existing;
+    const entry = { id: makeId(), content };
+    added.push(entry);
+    return entry;
+  });
   return {
     entries,
     added,
     consumed,
-    discarded: pool,
+    discarded: previous.filter((_, index) => !taken.has(index)),
     injected: [...serverInjected],
   };
 }

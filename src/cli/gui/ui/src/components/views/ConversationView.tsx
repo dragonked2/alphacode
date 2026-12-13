@@ -1025,10 +1025,15 @@ function extractThinking(content: string, streaming = false) {
   const opening = /^\s*<(think|thinking|thought)>/i.exec(content);
   if (!opening) return { thinking: null, cleanContent: content, active: false };
   const remainder = content.slice(opening[0].length);
-  const closing = '</' + opening[1].toLowerCase() + '>';
-  const end = remainder.toLowerCase().indexOf(closing);
-  if (end >= 0) {
-    return { thinking: remainder.slice(0, end).trim(), cleanContent: remainder.slice(end + closing.length).trimStart(), active: false };
+  // Case folding can change string length before the delimiter (e.g. U+0130).
+  // Match on the original text so slicing uses the same UTF-16 offsets.
+  const closing = new RegExp('</' + opening[1] + '>', 'i').exec(remainder);
+  if (closing) {
+    return {
+      thinking: remainder.slice(0, closing.index).trim(),
+      cleanContent: remainder.slice(closing.index + closing[0].length).trimStart(),
+      active: false,
+    };
   }
   return streaming
     ? { thinking: remainder.trim(), cleanContent: '', active: true }
@@ -1270,9 +1275,11 @@ const MessageBubble = React.memo(function MessageBubble({
   const isAr = lang === 'ar';
   const [copiedMsg, setCopiedMsg] = useState(false);
   const isUser = message.role === 'user';
-  const extracted = isUser || message.thinking
+  const hasThinking = Boolean(message.thinking);
+  const extracted = useMemo(() => isUser || hasThinking
     ? { thinking: null, cleanContent: message.content, active: false }
-    : extractThinking(message.content, message.isStreaming);
+    : extractThinking(message.content, message.isStreaming),
+    [isUser, hasThinking, message.content, message.isStreaming]);
   const structuredThinking = !isUser && message.thinking ? message.thinking : extracted.thinking;
   // Only split a failure supplied by the bridge. A warning in ordinary
   // Markdown can be part of an answer.
@@ -1399,7 +1406,11 @@ const MessageBubble = React.memo(function MessageBubble({
               {bubbleText.trim().length > 0 ? (
                 <>
                   <ClampedBody enabled={isUser && isLongMessage(bubbleText)} isAr={isAr}>
-                    <MarkdownContent content={bubbleText} highlightQuery={highlightQuery} />
+                    <MarkdownContent
+                      content={bubbleText}
+                      streaming={message.isStreaming}
+                      highlightQuery={highlightQuery}
+                    />
                   </ClampedBody>
                   {message.isStreaming && (
                     <span
@@ -1584,7 +1595,49 @@ function SentAttachments({ files, isAr }: { files: SentAttachment[]; isAr: boole
   );
 }
 
-const MarkdownContent = React.memo(function MarkdownContent({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
+// Coalesce only the expensive Markdown render. The transcript, clipboard,
+// search and final response always use the latest bridge data.
+function useMarkdownFrame(content: string, streaming: boolean) {
+  const delay = !streaming || content.length < 2048 ? 0
+    : content.length < 16384 ? 50 : content.length < 65536 ? 100 : 160;
+  const [frame, setFrame] = useState<string | null>(null);
+  const latest = useRef(content);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useLayoutEffect(() => {
+    latest.current = content;
+    if (!delay) {
+      if (timer.current !== null) clearTimeout(timer.current);
+      timer.current = null;
+      if (frame !== null) setFrame(null);
+      return;
+    }
+    if (frame === null || content.length < frame.length) {
+      setFrame(content);
+    } else if (frame !== content && timer.current === null) {
+      // Do not restart on each delta. Continuous streams must keep painting.
+      timer.current = setTimeout(() => {
+        timer.current = null;
+        setFrame(latest.current);
+      }, delay);
+    }
+  }, [content, delay, frame]);
+
+  useLayoutEffect(() => () => {
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+  }, []);
+  return delay && frame !== null && content.length >= frame.length ? frame : content;
+}
+
+const MarkdownContent = React.memo(function MarkdownContent({
+  content, highlightQuery, streaming = false,
+}: { content: string; highlightQuery?: string; streaming?: boolean }) {
+  const frame = useMarkdownFrame(content, streaming && !highlightQuery);
+  return <MarkdownFrame content={frame} highlightQuery={highlightQuery} />;
+});
+
+const MarkdownFrame = React.memo(function MarkdownFrame({ content, highlightQuery }: { content: string; highlightQuery?: string }) {
   const parts = useMemo(() => parseMarkdownParts(content), [content]);
   return (
     <div className="ac-markdown min-w-0 w-full">

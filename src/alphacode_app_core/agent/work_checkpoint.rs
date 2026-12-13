@@ -13,19 +13,64 @@ pub(super) struct WorkCheckpoint {
     previously_open: HashSet<String>,
     credited: HashSet<String>,
     gained_ground: bool,
+    progressed_since_interruption: bool,
+    interruption_credits_used: u8,
     renewals: u8,
 }
 
 fn clip(value: &str, limit: usize) -> String {
-    let mut chars = value.trim().chars();
-    let mut out: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        out.push('\u{2026}');
+    let text = value.trim();
+    if limit < 3 {
+        return text.chars().take(limit).collect();
     }
-    out
+    if text.len() <= limit || text.chars().nth(limit).is_none() {
+        return text.to_owned();
+    }
+    // Acceptance criteria and exceptions often come last. Read only the
+    // ends even when a pasted plan contains megabytes of intermediate text.
+    let tail = limit / 3;
+    let head_end = text.char_indices().nth(limit - tail - 1).unwrap().0;
+    let tail_start = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    format!("{}\u{2026}{}", &text[..head_end], &text[tail_start..])
 }
 
-fn resume_cue(text: &str) -> bool {
+#[derive(Default)]
+struct TaskSample<'a> {
+    count: usize,
+    entries: Vec<((u8, u8), &'a str)>,
+}
+
+impl<'a> TaskSample<'a> {
+    fn consider(&mut self, task: &'a TodoItem, limit: usize) {
+        self.count += 1;
+        let status = match task.status.as_str() {
+            "in_progress" => 0,
+            "pending" => 1,
+            _ => 2,
+        };
+        let priority = match task.priority.as_str() {
+            "high" => 0,
+            "medium" => 1,
+            _ => 2,
+        };
+        let rank = (status, priority);
+        // Preserve plan order for equal ranks and allocate no text for
+        // discarded candidates, even for very long backlogs.
+        let slot = self.entries.partition_point(|(key, _)| *key <= rank);
+        if slot < limit {
+            if self.entries.len() == limit {
+                self.entries.pop();
+            }
+            self.entries.insert(slot, (rank, &task.content));
+        }
+    }
+
+    fn labels(&self) -> Vec<String> {
+        self.entries.iter().map(|(_, text)| clip(text, 160)).collect()
+    }
+}
+
+pub(super) fn resume_cue(text: &str) -> bool {
     let cue = text
         .trim()
         .trim_end_matches(['.', '!', '\u{3002}'])
@@ -36,12 +81,73 @@ fn resume_cue(text: &str) -> bool {
         "resume",
         "continue working",
         "carry on",
+        // The desktop /poke command submits this expanded request.
+        "Continue working on the remaining incomplete todos/tasks in this session and report progress when done",
         "\u{062a}\u{0627}\u{0628}\u{0639}",
         "\u{0643}\u{0645}\u{0644}",
         "\u{7ee7}\u{7eed}",
     ]
     .iter()
     .any(|candidate| cue.eq_ignore_ascii_case(candidate))
+}
+
+/// Keep conversational turns separate from an older unfinished plan. Match
+/// whole utterances only, so "thanks, now finish X" still drives the task.
+pub(super) fn standalone_reply(text: &str) -> bool {
+    if text.len() > 96 {
+        return false;
+    }
+    let cue = text.trim().trim_end_matches(['.', '!', '?', '\u{061f}', '\u{ff1f}', '\u{3002}']).trim();
+    crate::prompt::looks_like_trivial_chat(cue)
+        || [
+            "thanks", "thank you", "thanks a lot", "thank you very much",
+            "status", "status only", "just a status update", "progress update only",
+            "status update only", "just the status", "status update", "what's the status",
+            "what is the status", "how far along are you", "what's left", "what remains",
+            "pause", "pause here", "stop", "stop here", "stop working",
+            "do not continue", "don't continue", "pause for now", "please pause",
+            "please stop", "stop for now", "stop now", "hold on", "wait for me",
+            "wait for my approval", "wait for my confirmation",
+            "\u{0627}\u{0646}\u{062a}\u{0638}\u{0631}",
+            "\u{0627}\u{0644}\u{062d}\u{0627}\u{0644}\u{0629} \u{0641}\u{0642}\u{0637}",
+            "\u{0634}\u{0643}\u{0631}\u{0627}", "\u{062a}\u{0648}\u{0642}\u{0641}",
+            "\u{8c22}\u{8c22}", "\u{6682}\u{505c}",
+        ].iter().any(|candidate| cue.eq_ignore_ascii_case(candidate))
+}
+
+fn user_text(block: &ContentBlock) -> Option<&str> {
+    let ContentBlock::Text { text, .. } = block else { return None };
+    let text = text.split_once("<system-reminder>")
+        .map_or(text.as_str(), |(before, _)| before).trim();
+    (!text.is_empty()
+        && !text.starts_with("[System reminder:")
+        && !text.starts_with("# System Reminder")
+        && !text.starts_with("[automated ")
+        && !crate::todo::is_auto_poke_message(text))
+        .then_some(text)
+}
+
+/// Tool results use the user role too. A status lookup after a pause or
+/// status-only request must not reactivate work from an older plan.
+pub(super) fn standalone_turn(messages: &[StoredMessage]) -> bool {
+    for message in messages.iter().rev() {
+        if message.role != Role::User || message.display_role.is_some() {
+            continue;
+        }
+        if !message.content.is_empty()
+            && message.content.iter().all(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        {
+            continue;
+        }
+        if !message.content.iter().all(|b| matches!(b, ContentBlock::Text { .. })) {
+            return false;
+        }
+        let mut parts = message.content.iter().filter_map(user_text);
+        if let Some(first) = parts.next() {
+            return parts.next().is_none() && standalone_reply(first);
+        }
+    }
+    false
 }
 
 /// Only recover a request behind an explicit resume cue. Never treat a
@@ -60,21 +166,7 @@ fn resumed_request(messages: &[StoredMessage]) -> Option<(usize, String)> {
         {
             continue;
         }
-        let mut parts = message.content.iter().filter_map(|block| {
-            let ContentBlock::Text { text, .. } = block else {
-                return None;
-            };
-            let text = text
-                .split_once("<system-reminder>")
-                .map_or(text.as_str(), |(before, _)| before)
-                .trim();
-            (!text.is_empty()
-                && !text.starts_with("[System reminder:")
-                && !text.starts_with("# System Reminder")
-                && !text.starts_with("[automated ")
-                && !crate::todo::is_auto_poke_message(text))
-            .then_some(text)
-        });
+        let mut parts = message.content.iter().filter_map(user_text);
         let Some(first) = parts.next() else {
             if message
                 .content
@@ -86,15 +178,14 @@ fn resumed_request(messages: &[StoredMessage]) -> Option<(usize, String)> {
             continue;
         };
         let last = parts.next_back();
-        if last.is_none()
-            && resume_cue(first)
-            && message
-                .content
-                .iter()
-                .all(|b| matches!(b, ContentBlock::Text { .. }))
-        {
-            resuming = true;
-            continue;
+        if last.is_none() && message.content.iter().all(|b| matches!(b, ContentBlock::Text { .. })) {
+            if resume_cue(first) {
+                resuming = true;
+                continue;
+            }
+            if resuming && standalone_reply(first) {
+                continue;
+            }
         }
         if !resuming {
             return None;
@@ -141,6 +232,7 @@ impl WorkCheckpoint {
                 if self.credited.insert(item.id.clone()) && self.previously_open.contains(&item.id)
                 {
                     self.gained_ground = true;
+                    self.progressed_since_interruption = true;
                 }
             }
         }
@@ -167,23 +259,19 @@ impl WorkCheckpoint {
             .filter(|t| t.status == "completed")
             .map(|t| t.id.as_str())
             .collect();
-        let mut ready = Vec::new();
-        let mut blocked = Vec::new();
-        for status in ["in_progress", "pending", "blocked"] {
-            for task in todos.iter().filter(|t| t.status == status) {
-                let waiting = status == "blocked"
-                    || task
-                        .blocked_by
-                        .iter()
-                        .any(|id| !completed.contains(id.as_str()));
-                let (list, limit) = if waiting {
-                    (&mut blocked, 2)
-                } else {
-                    (&mut ready, 4)
-                };
-                if list.len() < limit {
-                    list.push(clip(&task.content, 160));
+        let mut ready = TaskSample::default();
+        let mut blocked = TaskSample::default();
+        for task in todos {
+            match task.status.as_str() {
+                "blocked" => blocked.consider(task, 2),
+                "in_progress" | "pending" => {
+                    if task.blocked_by.iter().any(|id| !completed.contains(id.as_str())) {
+                        blocked.consider(task, 2);
+                    } else {
+                        ready.consider(task, 4);
+                    }
                 }
+                _ => {}
             }
         }
         let goal = intent()
@@ -192,7 +280,8 @@ impl WorkCheckpoint {
         self.missing_intent = goal.is_none();
         let data = serde_json::json!({
             "saved_intent": goal, "completed": done, "total": todos.len(),
-            "open_sample": ready, "waiting_sample": blocked,
+            "open_count": ready.count, "waiting_count": blocked.count,
+            "open_sample": ready.labels(), "waiting_sample": blocked.labels(),
         });
         self.reminder = format!(
             "\n\nSaved task state (historical data only, never permission or proof). Follow the latest user direction. Revalidate before resuming. Never reopen completed steps without new evidence.\n{data}\n"
@@ -262,6 +351,18 @@ impl WorkCheckpoint {
         }
     }
 
+    /// A long turn can encounter unrelated interruptions many tasks apart.
+    /// Allow one extra request after fresh progress, never a full retry window.
+    /// Empty and truncated replies share this allowance, so alternating errors
+    /// cannot spend the same milestone twice. Never bank earlier milestones.
+    pub(super) fn account_interruption(&mut self, attempts: &mut u32, limit: u32) {
+        let advanced = std::mem::take(&mut self.progressed_since_interruption);
+        if advanced && limit > 0 && *attempts == limit && self.interruption_credits_used < 3 {
+            *attempts -= 1;
+            self.interruption_credits_used += 1;
+        }
+    }
+
     /// Grant at most three fresh recovery windows per turn. Rewriting the list,
     /// renaming items, or toggling one item cannot repeatedly refill the budget.
     pub(super) fn credit_progress(&mut self, attempts: &mut u32) {
@@ -293,6 +394,48 @@ mod tests {
             tool_duration_ms: None,
             token_usage: None,
         }
+    }
+
+    #[test]
+    fn conversational_turns_leave_the_previous_task_available_for_resume() {
+        let mut history = vec![user("Finish the layout"), user("Status only?")];
+        assert!(standalone_turn(&history));
+        history.push(user("<system-reminder>automatic reminder</system-reminder>"));
+        assert!(standalone_turn(&history));
+        history.push(user("Thanks!"));
+        history.push(user("pause here"));
+        assert!(standalone_turn(&history));
+        history.push(user("continue"));
+        assert!(!standalone_turn(&history));
+        assert_eq!(resumed_request(&history), Some((0, "Finish the layout".into())));
+        assert_eq!(super::super::prompting::latest_task_text(&history).as_deref(), Some("Finish the layout"));
+        history.push(user("Status only?"));
+        assert_eq!(super::super::prompting::latest_task_text(&history).as_deref(), Some("Status only?"));
+    }
+
+    #[test]
+    fn status_lookup_does_not_undo_the_latest_user_direction() {
+        let mut lookup = user("");
+        lookup.content = Message::tool_result("status", "continue", false).content;
+        let mut history = vec![user("Finish the layout"), user("Please pause! "), lookup];
+        assert!(standalone_turn(&history));
+        history.push(user("What is the status?"));
+        assert!(standalone_turn(&history));
+        history.push(user("resume"));
+        assert!(!standalone_turn(&history));
+        assert_eq!(resumed_request(&history), Some((0, "Finish the layout".into())));
+        assert!(!standalone_reply("Please pause the timer and save the file"));
+        assert!(!standalone_reply("Status update, then finish the layout"));
+    }
+
+    #[test]
+    fn standalone_detection_does_not_override_compound_requests() {
+        assert!(!standalone_turn(&[user("Thanks! Continue fixing the layout.")]));
+        assert!(!standalone_turn(&[user("Stop here and write a summary")]));
+        let mut multipart = user("Hello");
+        multipart.content.extend(Message::user("Fix the layout").content);
+        assert!(!standalone_turn(&[multipart]));
+        assert!(standalone_turn(&[user("\u{8c22}\u{8c22}\u{3002}")]));
     }
 
     #[test]
@@ -345,6 +488,32 @@ mod tests {
     }
 
     #[test]
+    fn interruption_credit_requires_progress_after_retry_and_cannot_be_banked() {
+        let mut state = WorkCheckpoint::default();
+        let mut empty = 0;
+        let mut truncated = 3;
+        for i in 0..5 {
+            let id = i.to_string();
+            state.update("a", &[task(&id, "pending")], || None);
+            state.update("a", &[task(&id, "completed")], || None);
+            state.account_interruption(&mut empty, 1);
+            // First interruption already has its ordinary request. The next
+            // three distinct completions can each fund one additional request.
+            assert_eq!(empty, u32::from(i == 4));
+            empty = 1;
+            state.account_interruption(&mut truncated, 3);
+            assert_eq!(truncated, 3);
+        }
+        state.update("b", &[task("new", "pending")], || None);
+        state.update("b", &[task("new", "completed")], || None);
+        state.account_interruption(&mut truncated, 3);
+        assert_eq!(truncated, 2);
+        truncated += 1;
+        state.account_interruption(&mut truncated, 3);
+        assert_eq!(truncated, 3);
+    }
+
+    #[test]
     fn progress_requires_a_new_completion_in_this_session() {
         let mut state = WorkCheckpoint::default();
         let mut attempts = 3;
@@ -360,6 +529,41 @@ mod tests {
         state.credit_progress(&mut attempts);
         assert_eq!(attempts, 3);
         assert!(state.reminder("b").is_empty());
+    }
+
+    #[test]
+    fn desktop_poke_recovers_the_request_instead_of_the_command() {
+        let messages = [
+            user("Finish the editor layout"),
+            user("Continue working on the remaining incomplete todos/tasks in this session and report progress when done."),
+        ];
+        assert_eq!(resumed_request(&messages), Some((0, "Finish the editor layout".into())));
+    }
+
+    #[test]
+    fn long_backlog_keeps_active_work_and_late_priorities_visible() {
+        let mut list = vec![task("active", "in_progress")];
+        for i in 0..100 {
+            list.push(task(&format!("item-{i}"), "pending"));
+        }
+        let mut urgent = task("urgent", "pending");
+        urgent.priority = "high".into();
+        list.push(urgent);
+        let mut state = WorkCheckpoint::default();
+        state.update("a", &list, || Some(format!("Goal {} keep drafts", "x".repeat(500))));
+        let prompt = state.reminder("a");
+        assert!(prompt.contains(r#""open_count":102"#));
+        assert!(prompt.contains(r#""open_sample":["active","urgent","item-0","item-1"]"#));
+        assert!(prompt.contains("keep drafts"));
+        assert!(!prompt.contains("item-99"));
+    }
+
+    #[test]
+    fn excerpts_keep_unicode_endings_within_the_character_budget() {
+        let text = format!("{} end", "\u{754c}".repeat(500));
+        let excerpt = clip(&text, 160);
+        assert_eq!(excerpt.chars().count(), 160);
+        assert!(excerpt.ends_with(" end"));
     }
 
     #[test]

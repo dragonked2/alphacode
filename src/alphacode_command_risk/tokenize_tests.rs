@@ -177,7 +177,6 @@ fn nested_substitution_balances() {
     assert_eq!(tokens[1].text, "$(echo $(date +%s))");
     assert_eq!(tokens[2].text, "done");
 }
-
 // --- Heredoc handling -------------------------------------------------------
 //
 // A heredoc body is stdin data, not shell. Before this was parsed, a
@@ -187,7 +186,11 @@ fn nested_substitution_balances() {
 
 #[test]
 fn heredoc_body_is_not_shell() {
-    let command = "cat > poc.html << 'EOF'\n<html>\n> \\html\nEOF\n";
+    let command = r#"cat > poc.html << 'EOF'
+<html>
+> \html
+EOF
+"#;
     let tokens: Vec<_> = tokenize(command)
         .into_iter()
         .filter(|t| !t.is_operator)
@@ -217,7 +220,10 @@ fn heredoc_unquoted_and_dash_forms_terminate() {
         "cat <<EOF\nbody\nEOF\nrm -rf build",
         "cat <<-EOF\n\tbody\n\tEOF\nrm -rf build",
         "cat <<\"EOF\"\nbody\nEOF\nrm -rf build",
-        "cat <<\\EOF\nbody\nEOF\nrm -rf build",
+        r"cat <<\EOF
+body
+EOF
+rm -rf build",
     ] {
         let segments = split_segments(command);
         let last = segments.last().expect("a segment after the heredoc");

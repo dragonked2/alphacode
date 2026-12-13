@@ -129,3 +129,28 @@ test('local-only messages (steers, echoes) survive inside the merged history', (
   assert.deepEqual(merged.map(m => m.id), ['uuid-u0', 'uuid-a0', 'uuid-steer']);
   assert.equal(merged[2], steer);
 });
+
+test('an earlier identical answer does not retire a live reply', () => {
+  const local = [
+    msg('u0', 'user', 'first'), msg('a0', 'assistant', 'Done'),
+    msg('u1', 'user', 'second'), msg('live', 'assistant', 'Done', { isStreaming: true }),
+  ];
+  assert.equal(mergeTranscriptMessages(local, payload(3, local.slice(0, 3))), local);
+  const missed = msg('missing', 'assistant', 'other detail');
+  const merged = mergeTranscriptMessages(local, payload(4, [local[0], missed, local[1], local[2]]));
+  assert.deepEqual(merged.map(m => m.id), ['u0', 'missing', 'a0', 'u1', 'live']);
+});
+
+test('discarded follow-up cannot stand in for a later delivered prompt', () => {
+  const local = [msg('first', 'user', 'start'), msg('discard', 'user', 'again', { delivery: 'discarded' })];
+  const delivered = msg('sent', 'user', 'again');
+  const merged = mergeTranscriptMessages(local, payload(2, [local[0], delivered]));
+  assert.deepEqual(merged.map(m => m.id), ['first', 'discard', 'sent']);
+});
+
+test('unchanged tail can merge without touching older history', () => {
+  const earlier = msg('older', 'user', 'old text');
+  Object.defineProperty(earlier, 'isStreaming', { get() { throw new Error('scanned earlier history'); } });
+  const local = [earlier, msg('a', 'assistant', 'last completed'), msg('live', 'assistant', 'partial', { isStreaming: true })];
+  assert.equal(mergeTranscriptMessages(local, payload(2, [local[1]])), local);
+});

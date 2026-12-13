@@ -93,3 +93,21 @@ test('a no-change snapshot is a no-op', () => {
   assert.deepEqual(again.discarded, []);
   assert.equal(again.entries[0], queued.entries[0]);
 });
+
+test('a missed queue snapshot consumes only unclaimed local sends once', () => {
+  const gen = idGen();
+  const first = reconcileSteers([], [], [], ['same', 'same', 'external'], gen, ['same']);
+  assert.deepEqual(first.consumed.map(item => item.content), ['same']);
+  const repeat = reconcileSteers([], first.injected, [], first.injected, gen, ['same']);
+  assert.deepEqual(repeat.consumed, []);
+});
+
+test('mixed duplicate queues preserve FIFO delivery and original discard order', () => {
+  const gen = idGen();
+  const start = reconcileSteers([], [], ['a', 'b', 'a', 'c', 'b'], [], gen);
+  const next = reconcileSteers(start.entries, [], ['a'], ['a', 'a'], gen, ['a']);
+  assert.deepEqual(next.consumed, [start.entries[0], start.entries[2]]);
+  assert.deepEqual(next.discarded, [start.entries[1], start.entries[3], start.entries[4]]);
+  assert.deepEqual(next.entries, next.added);
+  assert.equal(next.entries.length, 1);
+});

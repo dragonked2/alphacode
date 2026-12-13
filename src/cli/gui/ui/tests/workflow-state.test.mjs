@@ -77,3 +77,16 @@ test('cancelled tasks stay distinct from pending and failed work', () => {
   assert.equal(normalizeTodoStatus({ status: 'blocked' }), 'blocked');
   assert.equal(normalizeTodoStatus({ status: 'failed' }), 'failed');
 });
+
+test('task focus prefers active work, then highest ready priority in plan order', () => {
+  const tasks = [
+    { status: 'blocked', priority: 'high' },
+    { status: 'pending', priority: 'low' },
+    { status: 'pending', priority: 'high' },
+    { status: 'pending', priority: 'high' },
+  ];
+  assert.equal(workflow.taskFocus(tasks), tasks[2]);
+  tasks[1].status = 'in_progress';
+  assert.equal(workflow.taskFocus(tasks), tasks[1]);
+  assert.equal(workflow.taskFocus(tasks.slice(0, 1)), undefined);
+});

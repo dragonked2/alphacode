@@ -446,11 +446,15 @@ fn todo_card_payload_json(
     plan: &crate::todo::TodoPlan,
     goals: &[crate::todo::TodoGoal],
 ) -> String {
-    serde_json::to_string(&serde_json::json!({
-        "todos": todos,
-        "plan": plan,
-        "goals": goals,
-    }))
+    // Serialize directly from the plan. Building an intermediate JSON tree
+    // duplicates every task, dependency and confidence history.
+    #[derive(serde::Serialize)]
+    struct Card<'a> {
+        todos: &'a [TodoItem],
+        plan: &'a crate::todo::TodoPlan,
+        goals: &'a [crate::todo::TodoGoal],
+    }
+    serde_json::to_string(&Card { todos, plan, goals })
     .unwrap_or_else(|_| r#"{"todos":[],"goals":[]}"#.to_string())
 }
 
@@ -490,7 +494,8 @@ fn build_todos_view_markdown(
     let next = ["in_progress", "pending"].into_iter().find_map(|status| {
         todos
             .iter()
-            .find(|todo| todo.status == status && !waiting(todo))
+            .filter(|todo| todo.status == status && !waiting(todo))
+            .min_by_key(|todo| priority_rank(&todo.priority))
     });
     let total = todos.len();
     let mut completed = 0usize;
@@ -859,11 +864,13 @@ fn hash_todos_payload(
         todo.group.hash(&mut hasher);
         todo.confidence.hash(&mut hasher);
         todo.completion_confidence.hash(&mut hasher);
+        todo.confidence_history.hash(&mut hasher);
         todo.blocked_by.hash(&mut hasher);
         todo.assigned_to.hash(&mut hasher);
     }
     plan.user_intention.hash(&mut hasher);
     plan.understands_user_intent.hash(&mut hasher);
+    plan.understands_user_intent_history.hash(&mut hasher);
     for goal in goals {
         goal.group.hash(&mut hasher);
         goal.closed_feedback_loop.hash(&mut hasher);
@@ -895,6 +902,36 @@ mod tests {
             understands_user_intent: Some(96),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn card_preserves_history_and_invalidates_when_only_history_changes() {
+        let mut tasks = [todo("a", "Layout", "pending", "high", Some(80), None)];
+        let mut plan = plan();
+        let before = hash_todos_payload(None, &tasks, &plan, &[]);
+        tasks[0].confidence_history = vec![60, 80];
+        let after = hash_todos_payload(None, &tasks, &plan, &[]);
+        assert_ne!(before, after);
+        plan.understands_user_intent_history = vec![75, 96];
+        assert_ne!(after, hash_todos_payload(None, &tasks, &plan, &[]));
+        let payload = todo_card_payload_json(&tasks, &plan, &[]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
+            serde_json::json!({"todos": tasks, "plan": plan, "goals": []})
+        );
+    }
+
+    #[test]
+    fn focus_prefers_ready_priority_and_preserves_plan_order() {
+        let mut tasks = [
+            todo("a", "Later", "pending", "low", None, None),
+            todo("b", "Waiting", "in_progress", "high", None, None),
+            todo("c", "First urgent", "pending", "high", None, None),
+            todo("d", "Another urgent", "pending", "high", None, None),
+        ];
+        tasks[1].blocked_by.push("a".into());
+        let markdown = build_todos_view_markdown(Some("session_test"), &tasks, &plan(), &[]);
+        assert!(markdown.contains("**Next ready** First urgent"));
     }
 
     fn todo(

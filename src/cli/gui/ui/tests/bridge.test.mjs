@@ -937,3 +937,94 @@ test('legacy transcript rows are folded once without mutating the backend snapsh
   }
   assert.equal(data.transcript.messages[0].tools, undefined);
 });
+
+test('matching reconnect replaces the warning and keeps partial text without resending', async t => {
+  const bridge = await loadBridge('interrupt-same-turn');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  const messages = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.onMessage(message => messages.push(message));
+  bridge.sendMessage('summarize', '', 'Auto');
+  const snapshot = {
+    action: 'live_status', owned_session_id: 'local-session',
+    client_prompt_id: sent[0].request_id, owned_busy: true,
+  };
+  bridge.handleBackendResponse({ ...snapshot, owned_snapshot_seq: 1, live_reply: 'partial' });
+  const id = messages.at(-1).id;
+  bridge.interruptStreamingTurn();
+  assert.match(messages.at(-1).content, /partial[\s\S]*interrupted/i);
+  bridge.submittedPromptId = undefined;
+  bridge.lastOwnedSnapshot = 0;
+  bridge.handleBackendResponse({ ...snapshot, owned_snapshot_seq: 1 });
+  assert.equal(messages.at(-1).id, id);
+  assert.equal(messages.at(-1).content, 'partial');
+  assert.equal(messages.at(-1).isStreaming, true);
+  bridge.handleBackendResponse({ ...snapshot, owned_snapshot_seq: 2, owned_busy: false, live_reply: 'finished' });
+  assert.equal(messages.at(-1).id, id);
+  assert.equal(messages.at(-1).content, 'finished');
+  assert.equal(sent.filter(request => request.action === 'prompt').length, 1);
+});
+
+test('new prompt failures never borrow the preceding answer', async t => {
+  const bridge = await loadBridge('new-prompt-failure');
+  t.after(() => bridge.stopPolling());
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+  bridge.lastAssistantText = 'previous answer';
+  bridge.lastAssistantThinking = 'previous reasoning';
+  bridge.ws = null;
+  bridge.sendMessage('new question', '', 'Auto');
+  assert.doesNotMatch(messages.at(-1).content, /previous answer/);
+  assert.equal(bridge.lastAssistantThinking, undefined);
+  assert.match(messages.at(-1).content, /disconnected/);
+});
+
+test('a different server prompt cannot replace interrupted text', async t => {
+  const bridge = await loadBridge('interrupt-new-turn');
+  t.after(() => bridge.stopPolling());
+  const messages = [];
+  bridge.onMessage(message => messages.push(message));
+  bridge.activeSessionId = 'chat';
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'chat', client_prompt_id: 'a',
+    owned_snapshot_seq: 1, owned_busy: true, live_reply: 'partial',
+  });
+  bridge.interruptStreamingTurn();
+  const interrupted = messages.at(-1);
+  bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'chat', client_prompt_id: 'b',
+    owned_snapshot_seq: 2, owned_busy: false, live_reply: 'other reply',
+  });
+  assert.notEqual(messages.at(-1).id, interrupted.id);
+  assert.equal(messages.at(-1).content, 'other reply');
+});
+
+test('fast steer delivery keeps attachment order across session binding and releases the mirror', async t => {
+  const bridge = await loadBridge('steer-fast-delivery');
+  t.after(() => bridge.stopPolling());
+  const messages = [];
+  bridge.onMessage(message => { if (message.role === 'user') messages.push(message); });
+  bridge.activeSessionId = '__companion__';
+  bridge.request = async () => ({ ok: true });
+  await bridge.queueSteer('same', [['image/png', 'YQ==']]);
+  await bridge.queueSteer('same', [['image/png', 'Yg==']]);
+  const live = (seq, queued_steers, injected_steers) => bridge.handleBackendResponse({
+    action: 'live_status', owned_session_id: 'owned', owned_snapshot_seq: seq,
+    owned_busy: true, queued_steers, injected_steers,
+  });
+  live(1, ['same'], ['same']);
+  assert.equal(messages.length, 2);
+  assert.equal(messages[0].sessionId, 'owned');
+  assert.equal(messages[0].delivery, undefined);
+  assert.deepEqual(messages[0].images, ['data:image/png;base64,YQ==']);
+  assert.equal(messages[1].delivery, 'queued');
+  assert.deepEqual(messages[1].images, ['data:image/png;base64,Yg==']);
+  assert.equal(bridge.steerClaims.length, 0);
+  assert.equal(bridge.steerMessages.size, 1);
+  live(2, [], ['same', 'same']);
+  live(3, [], ['same', 'same']);
+  assert.equal(messages.length, 3);
+  assert.equal(messages[2].id, messages[1].id);
+  assert.equal(bridge.steerMessages.size, 0);
+});

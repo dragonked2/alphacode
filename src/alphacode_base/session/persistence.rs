@@ -9,8 +9,18 @@ use super::journal::{
     metadata_requires_snapshot,
 };
 use super::storage_paths::{file_len_or_zero, session_journal_path_from_snapshot, session_path};
-use super::{MAX_SESSION_JOURNAL_BYTES, RemoteStartupSessionSnapshot, Session, SessionStartupStub};
+use super::{
+    MAX_SESSION_JOURNAL_BYTES, MIN_SESSION_JOURNAL_BYTES, RemoteStartupSessionSnapshot, Session,
+    SessionStartupStub,
+};
 use crate::storage;
+
+// Each checkpoint rewrites the entire transcript. Scale the interval with
+// that cost while keeping startup replay bounded for multi-day sessions.
+// Every save still writes its delta immediately.
+fn checkpoint_threshold(snapshot_bytes: u64) -> u64 {
+    (snapshot_bytes / 8).clamp(MIN_SESSION_JOURNAL_BYTES, MAX_SESSION_JOURNAL_BYTES)
+}
 
 /// Outcome of replaying one session journal file.
 #[derive(Debug, Default)]
@@ -175,6 +185,7 @@ impl Session {
             }
         }
         self.reset_persist_state(true);
+        self.persist_state.snapshot_bytes = file_len_or_zero(snapshot_path);
         // The journal was just truncated away, so the tracked size is zero.
         self.persist_state.journal_bytes = Some(0);
         Ok(())
@@ -208,7 +219,13 @@ impl Session {
         let load_start = Instant::now();
         let snapshot_bytes = file_len_or_zero(path);
         let snapshot_start = Instant::now();
-        let mut session: Session = storage::read_json(path)?;
+        // Slice decoding is faster for small snapshots. For large sessions,
+        // avoid retaining the encoded transcript alongside the restored one.
+        let mut session: Session = if snapshot_bytes >= 16 * 1024 * 1024 {
+            storage::read_json_streamed(path, true)?
+        } else {
+            storage::read_json(path)?
+        };
         let snapshot_ms = snapshot_start.elapsed().as_millis();
         let journal_path = session_journal_path_from_snapshot(path);
         let journal_bytes = file_len_or_zero(&journal_path);
@@ -222,6 +239,7 @@ impl Session {
         session.reset_persist_state(path.exists());
         // Seed the in-memory journal size from the file we just replayed, so
         // the first append after a load does not need to `stat` the journal.
+        session.persist_state.snapshot_bytes = snapshot_bytes;
         session.persist_state.journal_bytes = Some(journal_bytes);
         session.reset_provider_messages_cache();
         session.mark_memory_profile_dirty();
@@ -287,8 +305,7 @@ impl Session {
     /// session restore + history bootstrap.
     pub fn load_startup_stub(session_id: &str) -> Result<Self> {
         let path = session_path(session_id)?;
-        let reader = BufReader::new(std::fs::File::open(&path)?);
-        let stub: SessionStartupStub = serde_json::from_reader(reader)?;
+        let stub: SessionStartupStub = storage::read_json_streamed(&path, false)?;
         Ok(Self::session_from_startup_stub(stub))
     }
 
@@ -297,8 +314,7 @@ impl Session {
         let load_start = Instant::now();
         let snapshot_bytes = file_len_or_zero(&path);
         let snapshot_start = Instant::now();
-        let reader = BufReader::new(std::fs::File::open(&path)?);
-        let snapshot: RemoteStartupSessionSnapshot = serde_json::from_reader(reader)?;
+        let snapshot: RemoteStartupSessionSnapshot = storage::read_json_streamed(&path, false)?;
         let snapshot_ms = snapshot_start.elapsed().as_millis();
         let mut session = Self::session_from_remote_startup_snapshot(snapshot);
         let journal_path = session_journal_path_from_snapshot(&path);
@@ -316,6 +332,7 @@ impl Session {
         session.reset_persist_state(path.exists());
         // Seed the in-memory journal size from the file we just replayed, so
         // the first append after a load does not need to `stat` the journal.
+        session.persist_state.snapshot_bytes = snapshot_bytes;
         session.persist_state.journal_bytes = Some(journal_bytes);
         session.reset_provider_messages_cache();
         session.mark_memory_profile_dirty();
@@ -359,8 +376,8 @@ impl Session {
         let start = std::time::Instant::now();
         // Defer stat calls until the telemetry slow path needs them;
         // saves are called on every tool result and stat() is not free.
-        let mut snapshot_bytes_before: Option<u64> = None;
-        let mut journal_bytes_before: Option<u64> = None;
+        let snapshot_bytes_before = self.persist_state.snapshot_bytes;
+        let journal_bytes_before = self.persist_state.journal_bytes;
         let current_meta = self.journal_meta();
         // `metadata_needs_snapshot` is intentionally NOT a snapshot trigger.
         //
@@ -417,7 +434,11 @@ impl Session {
             let checkpoint_start = Instant::now();
             let result = self.checkpoint_snapshot(&path, &journal_path);
             let checkpoint_ms = checkpoint_start.elapsed().as_millis();
-            let journal_bytes_after = file_len_or_zero(&journal_path);
+            let journal_bytes_after = if result.is_ok() {
+                0
+            } else {
+                file_len_or_zero(&journal_path)
+            };
             (
                 result,
                 "snapshot",
@@ -462,11 +483,15 @@ impl Session {
                         };
                     self.persist_state.journal_bytes = Some(journal_bytes_after);
                     let journal_stat_ms = journal_stat_start.elapsed().as_millis();
-                    if journal_bytes_after > MAX_SESSION_JOURNAL_BYTES {
+                    if journal_bytes_after > checkpoint_threshold(snapshot_bytes_before) {
                         let checkpoint_start = Instant::now();
                         let result = self.checkpoint_snapshot(&path, &journal_path);
                         let checkpoint_ms = checkpoint_start.elapsed().as_millis();
-                        let journal_bytes_after = file_len_or_zero(&journal_path);
+                        let journal_bytes_after = if result.is_ok() {
+                            0
+                        } else {
+                            file_len_or_zero(&journal_path)
+                        };
                         (
                             result,
                             "append+checkpoint",
@@ -496,7 +521,11 @@ impl Session {
                     let checkpoint_start = Instant::now();
                     let result = self.checkpoint_snapshot(&path, &journal_path);
                     let checkpoint_ms = checkpoint_start.elapsed().as_millis();
-                    let journal_bytes_after = file_len_or_zero(&journal_path);
+                    let journal_bytes_after = if result.is_ok() {
+                        0
+                    } else {
+                        file_len_or_zero(&journal_path)
+                    };
                     (
                         result,
                         "append_failed_fallback_snapshot",
@@ -518,10 +547,13 @@ impl Session {
         // the actual I/O on fast paths, adding measurable latency to every tool
         // result save.
         if elapsed_ms > 10 {
-            // Only stat files when the slow path actually needs the sizes
-            let snapshot_bytes_after = file_len_or_zero(&path);
-            let sb = *snapshot_bytes_before.get_or_insert_with(|| file_len_or_zero(&path));
-            let jb = *journal_bytes_before.get_or_insert_with(|| file_len_or_zero(&journal_path));
+            let snapshot_bytes_after = if result.is_ok() {
+                self.persist_state.snapshot_bytes
+            } else {
+                file_len_or_zero(&path)
+            };
+            let sb = snapshot_bytes_before;
+            let jb = journal_bytes_before.unwrap_or_default();
             if elapsed_ms > 50 {
                 crate::logging::info(&format!(
                     "Session save slow: total={:.0}ms mode={} metadata_snapshot={} vectors_snapshot={} entry_build={}ms append={}ms journal_stat={}ms checkpoint={}ms messages={} delta_messages={} delta_env_snapshots={} delta_memory_injections={} delta_replay_events={} snapshot_bytes_before={} journal_bytes_before={} journal_bytes_after={}",
@@ -578,5 +610,20 @@ impl Session {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_interval_scales_with_snapshot_and_caps_replay_cost() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(checkpoint_threshold(0), MIB / 2);
+        assert_eq!(checkpoint_threshold(4 * MIB), MIB / 2);
+        assert_eq!(checkpoint_threshold(16 * MIB), 2 * MIB);
+        assert_eq!(checkpoint_threshold(64 * MIB), 8 * MIB);
+        assert_eq!(checkpoint_threshold(u64::MAX), 8 * MIB);
     }
 }

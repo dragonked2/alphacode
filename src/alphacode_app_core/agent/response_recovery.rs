@@ -252,6 +252,11 @@ impl Agent {
         if Self::is_guardrail_stop_reason(stop_reason) {
             return Ok(false);
         }
+        if self.hunt_continuation_context().is_none() {
+            self.budget_enforcer
+                .checkpoint
+                .account_interruption(attempts, Self::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS);
+        }
         if *attempts >= Self::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS {
             return Ok(false);
         }
@@ -265,7 +270,7 @@ impl Agent {
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
-                text: "<system-reminder>The previous provider response was empty after tool results. Answer the user's last request using the results above. Call another tool only if essential.</system-reminder>".to_string(),
+                text: "<system-reminder>The previous provider response was empty after tool results. Use the results above. If work remains, take the next authorized step. Otherwise answer concisely. Do not repeat completed actions.</system-reminder>".to_string(),
                 cache_control: None,
             }],
             Some(StoredDisplayRole::System),
@@ -541,10 +546,16 @@ impl Agent {
         Ok(Some(delay))
     }
 
-    fn continuation_prompt_for_stop_reason(stop_reason: &str) -> String {
+    fn continuation_prompt_for_stop_reason(attempt: u32) -> String {
+        // Provider stop strings may include verbose diagnostics. Keep those
+        // in logs and send only the recovery instruction to the model.
+        let guidance = if attempt <= 1 {
+            "Continue exactly where you left off. Skip recaps and completed actions."
+        } else {
+            "Resume at the cutoff. Use shorter sections and omit recaps. Split remaining large operations into independently useful steps."
+        };
         format!(
-            "<system-reminder>your previous response ended before completion (stop_reason: {}). Continue exactly where you left off, do not repeat completed content, and if the next step is a tool call, emit the tool call now.</system-reminder>",
-            stop_reason
+            "<system-reminder>your previous response ended before completion. {guidance} If a tool action was interrupted, confirm its state before repeating it.</system-reminder>"
         )
     }
 
@@ -567,6 +578,11 @@ impl Agent {
             return Ok(false);
         }
 
+        if self.hunt_continuation_context().is_none() {
+            self.budget_enforcer
+                .checkpoint
+                .account_interruption(attempts, Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS);
+        }
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
             logging::warn(&format!(
                 "Response ended with stop_reason='{}' after {} continuation attempts; returning partial output",
@@ -586,7 +602,7 @@ impl Agent {
         self.add_message_with_display_role(
             Role::User,
             vec![ContentBlock::Text {
-                text: Self::continuation_prompt_for_stop_reason(stop_reason),
+                text: Self::continuation_prompt_for_stop_reason(*attempts),
                 cache_control: None,
             }],
             Some(StoredDisplayRole::System),
@@ -751,6 +767,9 @@ impl Agent {
         visible_text: &str,
         attempts: &mut u32,
     ) -> Result<bool> {
+        if super::work_checkpoint::standalone_turn(&self.session.messages) {
+            return Ok(false);
+        }
         let hunt_stop = self.hunt_stop(visible_text);
         if self.is_graceful_shutdown()
             || (hunt_stop.is_none()
@@ -781,9 +800,14 @@ impl Agent {
                 crate::todo::build_hunt_continuation_message(reason, &context)
             }
             None if crate::todo::text_ends_with_question(visible_text) => {
-                // A question is not a checkpoint. Naming the shape is what
-                // stopped the model from re-asking after a generic nudge.
-                "<system-reminder>your last message ended with a question and the turn stopped without a tool call, while open todo items still need work. Do not ask permission, offer options, or request a choice: the decision is either already delegated to you or recordable as a blocked item. Pick the reasonable low-risk default, do the work with a tool call now, and if a genuine operator decision is required, record it as a blocked todo naming the one specific question, then continue the remaining independent items.</system-reminder>".to_string()
+                let guidance = if *attempts == 1 {
+                    "Use the user's existing directions and a reversible default for routine choices. Continue the next authorized step without asking whether to proceed."
+                } else {
+                    "Do not repeat the question. Check the existing instructions and results for an answer. If a decision is still missing, mark only dependent tasks blocked and advance an independent step."
+                };
+                format!(
+                    "<system-reminder>your last message ended with a question while work remains. {guidance} Never infer approval for costs, scope changes or irreversible actions. If nothing else can proceed, state the blocker and the one decision needed.</system-reminder>"
+                )
             }
             None if *attempts > 1 => "<system-reminder>the last approach did not finish the task. Identify the exact obstacle, try a different authorized approach or advance an independent open item. Do not restart existing jobs. Ask only for a missing decision, required permission or unavailable input. If blocked, state what is needed and what remains.</system-reminder>".to_string(),
             None => "<system-reminder>your last message deferred work or promised continued monitoring, but the turn ended without a tool call. Continue authorized work now. If the user asked you to watch an existing job to a result, wait or poll that job in this turn, using its existing ID or source. For an explicit unattended monitoring request, register a supported wake if one does not already exist and report the actual ID, target, and next wake. Do not duplicate an existing job or claim a wake has fired before verifying it. Report the verified outcome or the specific blocker.</system-reminder>"

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use tokio::sync::Mutex;
 
+const BATCH_IMAGE_BYTES: usize = 28 * 1024 * 1024;
 const MAX_PARALLEL: usize = 20;
 const BATCH_TEXT_BYTES: usize = super::MAX_TOOL_OUTPUT_CHARS - 2_000;
 const COMPACT_SUCCESS_BYTES: usize = 768;
@@ -46,6 +47,7 @@ pub(crate) fn generic_batch_schema() -> Value {
 
 #[derive(Debug)]
 struct BatchExecutionProgress {
+    start_epoch: u64,
     states: Vec<BatchSubcallState>,
     running: HashSet<usize>,
     completed: usize,
@@ -55,6 +57,7 @@ struct BatchExecutionProgress {
 impl BatchExecutionProgress {
     fn new(total: usize) -> Self {
         Self {
+            start_epoch: 0,
             states: vec![BatchSubcallState::Pending; total],
             running: HashSet::new(),
             completed: 0,
@@ -143,13 +146,21 @@ async fn record_batch_start(
     subcalls: &[(usize, String, Value)],
     progress: &Mutex<BatchExecutionProgress>,
     index: usize,
-) {
+) -> bool {
     let mut progress = progress.lock().await;
+    // A stop can be reset while earlier calls drain. A changed epoch
+    // still cancels admission for this batch, including later writes.
+    if ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| {
+        signal.is_set() || signal.epoch() != progress.start_epoch
+    }) {
+        return false;
+    }
     if let Some(state) = progress.states.get_mut(index) {
         *state = BatchSubcallState::Running;
     }
     progress.running.insert(index);
     publish_batch_progress(ctx, subcalls, &progress);
+    true
 }
 
 async fn record_batch_completion(
@@ -273,6 +284,34 @@ struct BatchResult {
     index: usize,
     failed: bool,
     output: ToolOutput,
+    omitted_images: usize,
+}
+
+// Keep a prefix in request order. Earlier calls can displace later images,
+// so a slow first call cannot change which attachments reach the model.
+fn collect_result(results: &mut Vec<BatchResult>, result: BatchResult, limit: usize) {
+    let has_images = !result.output.images.is_empty();
+    let at = results.partition_point(|prior| prior.index < result.index);
+    results.insert(at, result);
+    if !has_images {
+        return;
+    }
+    let mut remaining = limit;
+    for item in results {
+        let before = item.output.images.len();
+        item.output.images.retain(|image| {
+            if image.data.len() > remaining {
+                remaining = 0;
+                return false;
+            }
+            remaining -= image.data.len();
+            true
+        });
+        item.omitted_images += before - item.output.images.len();
+        if item.omitted_images > 0 {
+            remaining = 0;
+        }
+    }
 }
 
 /// Give small results their full size before sharing the rest among large
@@ -306,10 +345,12 @@ impl BatchTool {
         progress: &Mutex<BatchExecutionProgress>,
         index: usize,
         compact: bool,
-    ) -> BatchResult {
+    ) -> Option<BatchResult> {
+        if !record_batch_start(ctx, subcalls, progress, index).await {
+            return None;
+        }
         let (_, name, input) = &subcalls[index];
         let sub_ctx = ctx.for_subcall(subcall_id(&ctx.tool_call_id, index, name));
-        record_batch_start(ctx, subcalls, progress, index).await;
         let result = self.registry.execute(name, input.clone(), sub_ctx).await;
         let failed = result.is_err();
         record_batch_completion(ctx, subcalls, progress, index, name, failed).await;
@@ -327,11 +368,12 @@ impl BatchTool {
             output.output = batch_preview(&output.output, limit);
         }
         output.metadata = None;
-        BatchResult {
+        Some(BatchResult {
             index,
             failed,
             output,
-        }
+            omitted_images: 0,
+        })
     }
 }
 
@@ -350,6 +392,11 @@ impl Tool for BatchTool {
     }
 
     async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
+        let start_epoch = ctx.graceful_shutdown_signal.as_ref().map_or(0, |signal| signal.epoch());
+        anyhow::ensure!(
+            !ctx.graceful_shutdown_signal.as_ref().is_some_and(|signal| signal.is_set()),
+            "Batch interrupted before dispatch. No calls started."
+        );
         let input = normalize_batch_input(input);
         let params: BatchInput = serde_json::from_value(input)?;
 
@@ -385,7 +432,8 @@ impl Tool for BatchTool {
             .collect();
         let progress = Mutex::new(BatchExecutionProgress::new(num_tools));
         {
-            let initial = progress.lock().await;
+            let mut initial = progress.lock().await;
+            initial.start_epoch = start_epoch;
             publish_batch_progress(&ctx, &subcalls, &initial);
         }
 
@@ -408,21 +456,48 @@ impl Tool for BatchTool {
                 }
                 let mut running = futures::stream::iter(jobs).buffer_unordered(cap);
                 while let Some(result) = running.next().await {
-                    results.push(result);
+                    if let Some(result) = result {
+                        collect_result(&mut results, result, BATCH_IMAGE_BYTES);
+                    }
+                }
+                if results.len() < index {
+                    break;
                 }
             }
             if index < num_tools {
-                results.push(
-                    self.run_subcall(&ctx, &subcalls, &progress, index, params.compact)
-                        .await,
-                );
+                let Some(result) = self.run_subcall(&ctx, &subcalls, &progress, index, params.compact)
+                    .await else {
+                    break;
+                };
+                collect_result(&mut results, result, BATCH_IMAGE_BYTES);
             }
             start = index + 1;
         }
 
-        results.sort_unstable_by_key(|result| result.index);
+        if results.len() < num_tools {
+            // Report outcomes in request order without replaying a partially
+            // executed batch or presenting skipped calls as successful.
+            let mut summary = format!(
+                "Batch interrupted. {} of {} calls started. Check effects before retrying.",
+                results.len(), num_tools
+            );
+            let progress = progress.lock().await;
+            for (index, name, _) in &subcalls {
+                use std::fmt::Write as _;
+                let state = match progress.states[*index] {
+                    BatchSubcallState::Pending => "skipped",
+                    BatchSubcallState::Succeeded => "succeeded",
+                    BatchSubcallState::Failed => "failed",
+                    BatchSubcallState::Running => "outcome unknown",
+                };
+                let _ = write!(summary, "\n[{}] {name} {state}", index + 1);
+            }
+            anyhow::bail!(summary);
+        }
+
         let sizes: Vec<_> = results.iter().map(|r| r.output.output.len()).collect();
-        let budgets = result_budgets(&sizes, BATCH_TEXT_BYTES);
+        let notices = results.iter().filter(|r| r.omitted_images > 0).count();
+        let budgets = result_budgets(&sizes, BATCH_TEXT_BYTES.saturating_sub(notices * 64));
         let mut output = String::with_capacity(budgets.iter().sum::<usize>() + num_tools * 48);
         let mut images = Vec::new();
         let mut failed_tools = Vec::new();
@@ -432,6 +507,13 @@ impl Tool for BatchTool {
             let _ = writeln!(output, "--- [{}] {} ---", result.index + 1, name);
             if result.failed {
                 failed_tools.push(name.as_str());
+            }
+            if result.omitted_images > 0 {
+                let _ = writeln!(
+                    output,
+                    "[{} attachment(s) omitted. Request separately.]",
+                    result.omitted_images
+                );
             }
             images.extend(result.output.images);
             let text = result.output.output;
@@ -514,7 +596,7 @@ mod tests {
             self.class
         }
 
-        async fn execute(&self, input: Value, _ctx: ToolContext) -> Result<ToolOutput> {
+        async fn execute(&self, input: Value, ctx: ToolContext) -> Result<ToolOutput> {
             let id = input
                 .get("id")
                 .and_then(Value::as_str)
@@ -524,6 +606,11 @@ mod tests {
                 ToolExecutionClass::ReadOnly => (&self.state.read_active, &self.state.read_max),
                 _ => (&self.state.write_active, &self.state.write_max),
             };
+            if id == "stop-and-reset" {
+                let signal = ctx.graceful_shutdown_signal.as_ref().unwrap();
+                signal.fire();
+                signal.reset();
+            }
             let now = active.fetch_add(1, Ordering::SeqCst) + 1;
             max.fetch_max(now, Ordering::SeqCst);
             if !matches!(self.class, ToolExecutionClass::ReadOnly) {
@@ -532,6 +619,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             active.fetch_sub(1, Ordering::SeqCst);
             Ok(ToolOutput::new(id.clone()).with_labeled_image("image/png", id.clone(), id))
+        }
+    }
+
+    #[test]
+    fn image_limit_preserves_request_order_when_first_call_finishes_last() {
+        let mut results = Vec::new();
+        for index in [2, 1, 0] {
+            let result = BatchResult {
+                index,
+                failed: false,
+                output: ToolOutput::new(String::new())
+                    .with_labeled_image("image/png", "abcd".to_owned(), index.to_string()),
+                omitted_images: 0,
+            };
+            collect_result(&mut results, result, 6);
+        }
+        for (index, item) in results.iter().enumerate() {
+            assert_eq!(item.index, index);
+            assert_eq!(item.output.images.len(), usize::from(index == 0));
+            assert_eq!(item.omitted_images, usize::from(index != 0));
         }
     }
 
@@ -545,6 +652,48 @@ mod tests {
             graceful_shutdown_signal: None,
             execution_mode: ToolExecutionMode::Direct,
         }
+    }
+
+    #[tokio::test]
+    async fn stop_during_read_prevents_a_later_write_even_after_reset() {
+        let _env_guard = crate::storage::lock_test_env();
+        let registry = Registry::empty();
+        let state = Arc::new(ProbeState::default());
+        {
+            let mut tools = registry.tools.write().await;
+            for (name, class) in [
+                ("probe_read", ToolExecutionClass::ReadOnly),
+                ("probe_write", ToolExecutionClass::Mutating),
+            ] {
+                tools.insert(name.into(), Arc::new(ProbeTool {
+                    class,
+                    state: Arc::clone(&state),
+                }));
+            }
+        }
+        let batch = BatchTool::new(registry);
+        let mut ctx = probe_context();
+        ctx.graceful_shutdown_signal = Some(crate::alphacode_agent_runtime::InterruptSignal::new());
+        let calls = json!({"tool_calls": [
+            {"tool": "probe_read", "parameters": {"id": "stop-and-reset"}},
+            {"tool": "probe_write", "parameters": {"id": "must-not-start"}}
+        ]});
+        let error = batch.execute(calls, ctx).await.err().unwrap().to_string();
+        assert!(error.contains("[1] probe_read succeeded"));
+        assert!(error.contains("[2] probe_write skipped"));
+        assert_eq!(state.write_max.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_batch_never_dispatches() {
+        let batch = BatchTool::new(Registry::empty());
+        let mut ctx = probe_context();
+        let stop = crate::alphacode_agent_runtime::InterruptSignal::new();
+        stop.fire();
+        ctx.graceful_shutdown_signal = Some(stop);
+        let calls = json!({"tool_calls": [{"tool": "probe_read"}]});
+        let error = batch.execute(calls, ctx).await.err().unwrap().to_string();
+        assert!(error.contains("No calls started"));
     }
 
     #[test]

@@ -737,6 +737,7 @@ impl Agent {
                 // describes unfinished work, the budget ran out — say so in
                 // the returned text instead of ending silently.
                 if !Self::is_guardrail_stop_reason(stop_reason.as_deref())
+                    && !super::work_checkpoint::standalone_turn(&self.session.messages)
                     && let Some(notice) =
                         Self::work_remaining_notice(&text_content, self.session_work_remaining())
                 {

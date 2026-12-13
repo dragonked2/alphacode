@@ -342,11 +342,12 @@ pub(super) fn draw_messages(
     let viewport_height = render_area.height as usize;
     // Pinned todo band (display.pin_todos): the full todo card rendered at the
     // very top of the viewport while the transcript is scrolled.
-    let pinned_todo_band = pinned_todo_band_lines(app, text_render_area.width, render_area.height);
+    let pinned_todo_band = cached_pinned_todo_band(app, text_render_area.width, render_area.height);
+    let band_height = pinned_todo_band.as_ref().map_or(0, |band| band.height);
     let max_scroll = compute_max_scroll_with_top_band(
         total_lines,
         text_render_area,
-        pinned_todo_band.len() as u16,
+        band_height,
     );
 
     super::set_last_max_scroll(max_scroll);
@@ -397,7 +398,7 @@ pub(super) fn draw_messages(
     // Total synthetic rows reserved at the top of the viewport (the
     // pinned todo band; the previous-prompt preview was removed).
     let pinned_todo_lines = if scroll > 0 {
-        pinned_todo_band.len() as u16
+        band_height
     } else {
         0u16
     };
@@ -1199,7 +1200,7 @@ pub(super) fn draw_messages(
         }
     }
 
-    if pinned_todo_lines > 0 {
+    if pinned_todo_lines > 0 && let Some(band) = pinned_todo_band {
         let band_area = Rect {
             x: content_area.x,
             y: render_area.y,
@@ -1207,7 +1208,10 @@ pub(super) fn draw_messages(
             height: pinned_todo_lines.min(render_area.height),
         };
         clear_area(frame, band_area);
-        frame.render_widget(Paragraph::new(pinned_todo_band), band_area);
+        frame.render_widget(&band.paragraph, band_area);
+        // Visibility resets every frame. Measuring the band for scroll
+        // geometry must never hide the sidebar list on its own.
+        crate::alphacode_tui::tui::ui_todo_suppress::note_todo_card_visible();
     }
 
     if let Some(scrollbar_area) = scrollbar_area {
@@ -1310,19 +1314,17 @@ fn is_decorative_rule(line: &Line<'static>) -> bool {
 /// card rendered at the top of the viewport while scrolled, capped to roughly
 /// a third of the viewport so the transcript stays usable. Empty when the
 /// feature is off, the session has no todos, or the viewport is too small.
-fn pinned_todo_band_lines(
+fn cached_pinned_todo_band(
     app: &dyn TuiState,
     width: u16,
     viewport_height: u16,
-) -> Vec<Line<'static>> {
+) -> Option<std::sync::Arc<PinnedTodoBandCache>> {
     if !crate::config::config().display.pin_todos {
-        return Vec::new();
+        return None;
     }
-    let Some(payload) = app.pinned_todos_payload() else {
-        return Vec::new();
-    };
+    let payload = app.pinned_todos_payload()?;
     if width < 8 || viewport_height < 9 {
-        return Vec::new();
+        return None;
     }
 
     // The band is rebuilt every frame, but its content only changes when the
@@ -1336,9 +1338,10 @@ fn pinned_todo_band_lines(
         if let Some(entry) = cache.as_ref()
             && entry.width == width
             && entry.viewport_height == viewport_height
+            && entry.dim == dim_color()
             && entry.payload == payload
         {
-            return entry.lines.clone();
+            return Some(std::sync::Arc::clone(entry));
         }
     }
 
@@ -1352,12 +1355,8 @@ fn pinned_todo_band_lines(
         super::messages::render_todos_message,
     );
     if card_lines.is_empty() {
-        return Vec::new();
+        return None;
     }
-    // The band is a todo card visible in the viewport this frame, so the
-    // side-panel Todos widget must step aside instead of showing the same
-    // todos twice.
-    crate::alphacode_tui::tui::ui_todo_suppress::note_todo_card_visible();
     // Band budget: compact summary, max 6 lines so it never blocks the view.
     //
     // The minimum is 4, not 2, and the distinction is load-bearing. The budget
@@ -1396,15 +1395,17 @@ fn pinned_todo_band_lines(
         Style::default().fg(dim_color()),
     )));
 
-    if let Ok(mut cache) = pinned_todo_band_cache().lock() {
-        *cache = Some(PinnedTodoBandCache {
-            payload: payload.to_string(),
-            width,
-            viewport_height,
-            lines: lines.clone(),
-        });
-    }
-    lines
+    let band = std::sync::Arc::new(PinnedTodoBandCache {
+        payload: payload.to_string(),
+        width,
+        viewport_height,
+        dim: dim_color(),
+        height: lines.len() as u16,
+        paragraph: Paragraph::new(lines),
+    });
+    *pinned_todo_band_cache().lock().unwrap_or_else(|err| err.into_inner()) =
+        Some(std::sync::Arc::clone(&band));
+    Some(band)
 }
 
 /// Memoized pinned-todo band.
@@ -1417,12 +1418,15 @@ struct PinnedTodoBandCache {
     payload: String,
     width: u16,
     viewport_height: u16,
-    lines: Vec<Line<'static>>,
+    dim: ratatui::style::Color,
+    height: u16,
+    paragraph: Paragraph<'static>,
 }
 
-fn pinned_todo_band_cache() -> &'static std::sync::Mutex<Option<PinnedTodoBandCache>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<PinnedTodoBandCache>>> =
-        std::sync::OnceLock::new();
+type PinnedBandSlot = std::sync::Mutex<Option<std::sync::Arc<PinnedTodoBandCache>>>;
+
+fn pinned_todo_band_cache() -> &'static PinnedBandSlot {
+    static CACHE: std::sync::OnceLock<PinnedBandSlot> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(None))
 }
 

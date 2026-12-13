@@ -701,7 +701,12 @@ async fn multi_read_preserves_all_twenty_sections_with_long_lines() {
     assert!(out.output.len() <= super::super::MAX_TOOL_OUTPUT_CHARS);
     let meta = out.metadata.unwrap();
     for i in 0..MAX_MULTI_READ_PATHS {
-        assert!(out.output.contains(&format!("===== {i}.txt =====")));
+        let header = format!("===== {i}.txt =====");
+        let position = out.output.find(&header).unwrap();
+        if i > 0 {
+            let previous = format!("===== {}.txt =====", i - 1);
+            assert!(position > out.output.find(&previous).unwrap());
+        }
         assert_eq!(meta["pages"][i]["next_offset"], 1);
     }
 }
@@ -768,4 +773,99 @@ async fn byte_page_avoids_partial_characters_and_rejects_mixed_coordinates() {
     ] {
         assert!(tool.execute(args, ctx.clone()).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn large_line_page_resumes_at_next_utf8_line_without_rescanning() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = "0123456789\r\n".repeat(90_000);
+    let next = "\u{754c}tail";
+    std::fs::write(dir.path().join("large.log"), format!("{prefix}{next}")).unwrap();
+    let ctx = make_ctx(dir.path().to_path_buf());
+    let tool = ReadTool::new();
+    let page = tool.execute(
+        json!({"file_path": "large.log", "offset": 89999, "limit": 1}),
+        ctx.clone(),
+    ).await.unwrap();
+    assert_eq!(page.metadata.unwrap()["next_line_byte"], prefix.len());
+    assert!(page.output.contains(&format!("byte_offset={}", prefix.len())));
+    let tail = tool.execute(
+        json!({"file_path": "large.log", "byte_offset": prefix.len()}),
+        ctx,
+    ).await.unwrap();
+    assert_eq!(tail.output, next);
+}
+
+#[tokio::test]
+async fn page_lookahead_stops_before_consuming_a_giant_unreturned_line() {
+    use tokio::io::AsyncSeekExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("giant.log");
+    let prefix = format!("{}\n", "a".repeat(120));
+    std::fs::write(&path, format!("{prefix}{}", "b".repeat(128 * 1024))).unwrap();
+    let file = tokio::fs::File::open(&path).await.unwrap();
+    let mut reader = tokio::io::BufReader::with_capacity(1024, file);
+    let range = NormalizedReadRange { offset: 0, limit: 2, style: ReadRangeStyle::OffsetLimit };
+    let page = read_text_range(&mut reader, range, 256).await.unwrap();
+    assert_eq!(page.lines_observed, 1);
+    assert_eq!(page.next_line_byte, Some(prefix.len()));
+    assert!(reader.stream_position().await.unwrap() <= 1024);
+}
+
+#[tokio::test]
+async fn cancelled_multi_read_does_not_return_inline_failures_as_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = make_ctx(dir.path().to_path_buf());
+    let signal = crate::alphacode_agent_runtime::InterruptSignal::new();
+    signal.fire();
+    ctx.graceful_shutdown_signal = Some(signal);
+    let result = ReadTool::new().execute(json!({"paths":["a.log", "b.log"]}), ctx).await;
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn directory_byte_budget_keeps_complete_names_and_contiguous_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut expected = std::collections::BTreeSet::new();
+    for i in 0..17 {
+        let name = format!("entry-{i:02}-{}.txt", "x".repeat(55));
+        std::fs::write(dir.path().join(&name), "").unwrap();
+        expected.insert(name);
+    }
+    let mut offset = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let range = NormalizedReadRange {
+            offset,
+            limit: 10,
+            style: ReadRangeStyle::OffsetLimit,
+        };
+        let page = read_directory(dir.path(), "folder", range, 360).await.unwrap();
+        assert!(page.output.len() <= 360);
+        let meta = page.metadata.unwrap();
+        let count = meta["entries"].as_u64().unwrap() as usize;
+        assert!((1..10).contains(&count));
+        for name in page.output.lines().skip(1).take(count) {
+            assert!(seen.insert(name.to_owned()));
+        }
+        offset += count;
+        if meta["has_more"] == false {
+            assert!(meta["next_offset"].is_null());
+            break;
+        }
+        assert_eq!(meta["next_offset"], offset);
+        assert!(page.output.contains(&format!("offset={offset} and limit=10")));
+    }
+    assert_eq!(expected, seen);
+}
+
+#[test]
+fn filename_suggestions_keep_the_best_three_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["notes1.txt", "notes2.txt", "notes3.txt", "notes4.txt", "notes.txt"] {
+        std::fs::write(dir.path().join(name), "").unwrap();
+    }
+    let suggestions = find_similar_files(&dir.path().join("NOTES.txt"));
+    assert_eq!(suggestions.len(), 3);
+    assert!(suggestions[0].ends_with("notes.txt"));
 }

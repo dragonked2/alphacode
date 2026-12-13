@@ -572,7 +572,12 @@ pub fn write_json_secret<T: Serialize + ?Sized>(path: &Path, value: &T) -> Resul
 /// durability on power loss is not critical (e.g., session saves during tool execution).
 /// Data is still safe against process crashes (atomic rename protects against partial writes).
 pub fn write_json_fast<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()> {
-    write_json_inner(path, value, false, false)
+    // Stream snapshots straight into the staged file. A second contiguous
+    // allocation the size of a long session can exhaust memory at save time.
+    write_staged(path, false, false, 64 * 1024, |writer| {
+        serde_json::to_writer(writer, value)?;
+        Ok(())
+    })
 }
 
 /// Atomically write raw bytes to `path` (temp file + rename), fsync'd for
@@ -633,6 +638,19 @@ fn write_json_inner<T: Serialize + ?Sized>(
 }
 
 fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> Result<()> {
+    write_staged(path, durable, secret, 8192, |writer| {
+        writer.write_all(bytes)?;
+        Ok(())
+    })
+}
+
+fn write_staged(
+    path: &Path,
+    durable: bool,
+    secret: bool,
+    capacity: usize,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent)?;
         if secret {
@@ -656,8 +674,8 @@ fn write_bytes_inner(path: &Path, bytes: &[u8], durable: bool, secret: bool) -> 
         if secret {
             crate::alphacode_core::fs::set_permissions_owner_only(&tmp_path)?;
         }
-        let mut writer = std::io::BufWriter::new(file);
-        writer.write_all(bytes)?;
+        let mut writer = std::io::BufWriter::with_capacity(capacity, file);
+        write(&mut writer)?;
         let file = writer
             .into_inner()
             .map_err(|e| anyhow::anyhow!("flush failed: {}", e))?;
@@ -720,7 +738,11 @@ pub enum StorageRecoveryEvent<'a> {
 }
 
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    read_json_with_recovery_handler(path, |event| match event {
+    read_json_with_recovery_handler(path, log_json_recovery)
+}
+
+fn log_json_recovery(event: StorageRecoveryEvent<'_>) {
+    match event {
         StorageRecoveryEvent::CorruptPrimary { path, error } => {
             eprintln!(
                 "Corrupt JSON at {}, trying backup: {}",
@@ -731,30 +753,56 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
         StorageRecoveryEvent::RecoveredFromBackup { backup_path } => {
             eprintln!("Recovered from backup: {}", backup_path.display());
         }
+    }
+}
+
+/// Deserialize large snapshots without retaining the complete encoded file.
+/// A projected view can read a backup but must never replace the primary
+/// based on validation of only a subset of the fields.
+pub fn read_json_streamed<T: DeserializeOwned>(path: &Path, repair: bool) -> Result<T> {
+    read_json_recovering(path, log_json_recovery, repair, |source| {
+        let file = std::fs::File::open(source)?;
+        let reader = std::io::BufReader::with_capacity(128 * 1024, file);
+        Ok(serde_json::from_reader(reader))
     })
 }
 
-pub fn read_json_with_recovery_handler<T, F>(path: &Path, mut on_recovery: F) -> Result<T>
+pub fn read_json_with_recovery_handler<T, F>(path: &Path, on_recovery: F) -> Result<T>
 where
     T: DeserializeOwned,
     F: FnMut(StorageRecoveryEvent<'_>),
 {
-    let data = std::fs::read_to_string(path)?;
-    match serde_json::from_str(&data) {
+    read_json_recovering(path, on_recovery, true, |source| {
+        let data = std::fs::read_to_string(source)?;
+        Ok(serde_json::from_str(&data))
+    })
+}
+
+fn read_json_recovering<T>(
+    path: &Path,
+    mut on_recovery: impl FnMut(StorageRecoveryEvent<'_>),
+    repair: bool,
+    decode: impl Fn(&Path) -> Result<serde_json::Result<T>>,
+) -> Result<T> {
+    match decode(path)? {
         Ok(val) => Ok(val),
+        // An interrupted device read does not establish file corruption.
+        Err(e) if e.is_io() => Err(e.into()),
         Err(e) => {
             let bak_path = path.with_extension("bak");
             if bak_path.exists() {
                 on_recovery(StorageRecoveryEvent::CorruptPrimary { path, error: &e });
-                let bak_data = std::fs::read_to_string(&bak_path)?;
-                match serde_json::from_str(&bak_data) {
+                match decode(&bak_path)? {
                     Ok(val) => {
                         on_recovery(StorageRecoveryEvent::RecoveredFromBackup {
                             backup_path: &bak_path,
                         });
-                        let _ = std::fs::copy(&bak_path, path);
+                        if repair {
+                            let _ = std::fs::copy(&bak_path, path);
+                        }
                         Ok(val)
                     }
+                    Err(bak_err) if bak_err.is_io() => Err(bak_err.into()),
                     Err(bak_err) => Err(anyhow::anyhow!(
                         "Corrupt JSON at {} ({}), backup also corrupt ({})",
                         path.display(),
@@ -811,6 +859,59 @@ pub fn append_json_line_fast_no_dir<T: Serialize + ?Sized>(path: &Path, value: &
         .open(path)?;
     file.write_all(&line)?;
     Ok(line.len() as u64)
+}
+
+#[cfg(test)]
+#[test]
+fn streamed_recovery_repairs_only_after_a_full_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let backup = path.with_extension("bak");
+    let original = vec!["line\n\u{754c}".repeat(40_000), "end".to_string()];
+    let bytes = serde_json::to_vec(&original).unwrap();
+    std::fs::write(&backup, &bytes).unwrap();
+    let partial = &bytes[..bytes.len() - 1];
+    std::fs::write(&path, partial).unwrap();
+
+    let preview: Vec<String> = read_json_streamed(&path, false).unwrap();
+    assert_eq!(preview, original);
+    assert_eq!(std::fs::read(&path).unwrap(), partial);
+
+    let restored: Vec<String> = read_json_streamed(&path, true).unwrap();
+    assert_eq!(restored, original);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::read(&backup).unwrap(), bytes);
+}
+
+#[cfg(test)]
+#[test]
+fn interrupted_snapshot_read_does_not_replace_primary_or_consult_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    std::fs::write(&path, "42").unwrap();
+    std::fs::write(path.with_extension("bak"), "1").unwrap();
+    let result = read_json_recovering::<u32>(
+        &path,
+        |_| panic!("unexpected recovery"),
+        true,
+        |_| Ok(Err(serde_json::Error::io(std::io::Error::other("interrupted read")))),
+    );
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "42");
+}
+
+#[cfg(test)]
+#[test]
+fn streamed_snapshot_preserves_primary_on_late_serialization_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.json");
+    let original = "saved".repeat(32_768);
+    write_json_fast(&path, &original).unwrap();
+    let invalid_keys = std::collections::BTreeMap::from([((1, 2), "invalid")]);
+    // Force the first field through the buffer before the bad map key.
+    assert!(write_json_fast(&path, &("pending".repeat(32_768), invalid_keys)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), serde_json::to_vec(&original).unwrap());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[cfg(test)]

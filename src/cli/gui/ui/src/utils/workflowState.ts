@@ -65,6 +65,24 @@ export function normalizeTodoStatus(todo: TodoProgressInput): TodoDisplayStatus 
   return 'pending';
 }
 
+/** Pick the next actionable task without rearranging the saved plan. */
+export function taskFocus<T extends TodoProgressInput & { priority?: string }>(todos: readonly T[]): T | undefined {
+  let best: T | undefined;
+  let bestRank = Infinity;
+  for (const item of todos) {
+    const status = normalizeTodoStatus(item);
+    if (status !== 'in_progress' && status !== 'pending') continue;
+    const priority = item.priority === 'high' ? 0 : item.priority === 'medium' ? 1 : 2;
+    const rank = (status === 'in_progress' ? 0 : 3) + priority;
+    if (rank < bestRank) {
+      best = item;
+      bestRank = rank;
+      if (rank === 0) break;
+    }
+  }
+  return best;
+}
+
 export interface TodoProgress {
   total: number;
   done: number;

@@ -33,3 +33,19 @@ test('chat renders nested collapsible Markdown, code, and highlighted prose', ()
   assert.match(html, /<p data-query="needle">needle<\/p>/);
   assert.match(html, /<details><summary dir="auto">Nested<\/summary><pre>console.log\(1\)<\/pre><\/details>/);
 });
+
+test('thinking delimiters keep original Unicode offsets and exact tag names', async () => {
+  const start = source.indexOf('function extractThinking(');
+  const end = source.indexOf('\nfunction ThinkingProcessCard(', start);
+  assert.ok(start >= 0 && end > start);
+  const code = ts.transpileModule('export ' + source.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText;
+  const { extractThinking } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  assert.deepEqual(extractThinking('<THINK>\u0130\u0130</think>Answer', true), {
+    thinking: '\u0130\u0130', cleanContent: 'Answer', active: false,
+  });
+  assert.deepEqual(extractThinking('<thought>partial</think>', true), {
+    thinking: 'partial</think>', cleanContent: '', active: true,
+  });
+});

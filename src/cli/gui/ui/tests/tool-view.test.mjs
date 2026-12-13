@@ -90,3 +90,23 @@ test('collapsed summaries say what each call did', () => {
   assert.equal(m.toolSummary('whatever', {}, '').text, '');
   assert.ok(m.toolSummary('bash', { command: 'x'.repeat(300) }, '').text.length <= 90);
 });
+
+test('batch sections preserve call order and identify mixed results', () => {
+  const result = m.batchResult('[tool timing: duration=5ms] --- [1] read ---\nhello\n\n--- [2] read ---\nError: missing\nHint: retry\n\nCompleted: 1 succeeded, 1 failed');
+  assert.equal(result.succeeded, 1);
+  assert.equal(result.failed, 1);
+  assert.deepEqual(result.rows, [
+    { index: 1, name: 'read', content: 'hello', failed: false },
+    { index: 2, name: 'read', content: 'Error: missing\nHint: retry', failed: true },
+  ]);
+  assert.equal(m.batchRowLabel({ tool_calls: [{ parameters: { file_path: 'notes.txt' } }] }, 1), 'notes.txt');
+});
+
+test('partial and ambiguous batches stay in the raw viewer', () => {
+  const row = '--- [1] read ---\ncontent\n\n';
+  assert.equal(m.batchResult(row), null);
+  assert.equal(m.batchResult(row + 'Completed: 0 succeeded, 1 failed'), null);
+  assert.equal(m.batchResult(row + row + 'Completed: 2 succeeded, 0 failed'), null);
+  const sample = '--- [1] read ---\nError: quoted text\n\nCompleted: 1 succeeded, 0 failed';
+  assert.equal(m.batchResult(sample).rows[0].failed, false);
+});
