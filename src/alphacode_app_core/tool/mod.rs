@@ -84,6 +84,7 @@ mod qsreplace;
 mod rawhttp;
 mod read;
 pub mod recon_common;
+mod recon_js;
 mod repeat_guard;
 mod schema_preflight;
 pub mod scope;
@@ -1219,6 +1220,9 @@ impl Registry {
                 httprobe::HttprobeTool::new,
             );
             Self::insert_tool_timed(&mut m, &mut timings, "anew", anew::AnewTool::new);
+            Self::insert_tool_timed(&mut m, &mut timings, "recon_js", || {
+                recon_js::ReconJsTool
+            });
             Self::insert_tool_timed(
                 &mut m,
                 &mut timings,

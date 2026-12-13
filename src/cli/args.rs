@@ -1274,6 +1274,39 @@ pub(crate) enum BugBountyCommand {
         #[command(subcommand)]
         action: SubmissionCommand,
     },
+    /// Issue an engagement grant the agent can install from inside a session.
+    ///
+    /// Writes `~/.alphacode/engagement.token` (owner-only) recording exactly
+    /// what is authorized, and prints the token. The agent then calls
+    /// `investigation` with `action: "authorize"` and that token. This is the
+    /// operator channel: the agent's own write tools refuse `~/.alphacode`, so a
+    /// grant cannot be manufactured from tool input.
+    PrintToken {
+        /// In-scope rule: a host, domain (`example.com`, `*.example.com`),
+        /// IP, CIDR, or URL prefix. Repeat for multiple rules.
+        #[arg(long = "scope", value_name = "RULE", required = true)]
+        scope: Vec<String>,
+
+        /// Explicit exclusion. Repeatable. Exclusions always win.
+        #[arg(long = "exclude", value_name = "RULE")]
+        exclude: Vec<String>,
+
+        /// Maximum requests per second the grant allows.
+        #[arg(long = "rate", value_name = "RPS", default_value_t = 5)]
+        rate: u32,
+
+        /// Maximum concurrent network operations the grant allows.
+        #[arg(long = "concurrency", value_name = "N", default_value_t = 4)]
+        concurrency: u32,
+
+        /// How long the grant stays valid, in hours.
+        #[arg(long = "valid-hours", value_name = "HOURS", default_value_t = 12)]
+        valid_hours: i64,
+
+        /// Print the grant JSON (including the token) instead of a short summary.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

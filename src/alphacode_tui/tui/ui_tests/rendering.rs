@@ -482,8 +482,7 @@ fn test_render_swarm_await_wake_message_as_compact_rail_free_summary() {
 
 #[test]
 fn test_render_swarm_message_shows_one_resume_prompt() {
-    let notice =
-        "Work remains unfinished. This turn is idle. Send Continue to resume from this checkpoint.";
+    let notice = "Work remains unfinished. The checkpoint is saved. Use /poke or Continue to resume from the saved task state.";
     let msg = DisplayMessage::swarm("agent", notice);
     let lines = render_swarm_message(&msg, 120, crate::config::DiffDisplayMode::Off);
     let rendered = lines
@@ -491,7 +490,16 @@ fn test_render_swarm_message_shows_one_resume_prompt() {
         .map(extract_line_text)
         .collect::<Vec<_>>()
         .join(" ");
-    assert_eq!(rendered.matches(notice).count(), 1);
+    assert_eq!(
+        rendered.matches("Work remains unfinished.").count(),
+        1,
+        "{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("Use /poke or Continue").count(),
+        1,
+        "{rendered}"
+    );
 }
 
 #[test]

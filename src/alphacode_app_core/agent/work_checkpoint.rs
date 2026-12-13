@@ -29,8 +29,15 @@ fn clip(value: &str, limit: usize) -> String {
     // Acceptance criteria and exceptions often come last. Read only the
     // ends even when a pasted plan contains megabytes of intermediate text.
     let tail = limit / 3;
-    let head_end = text.char_indices().nth(limit - tail - 1).unwrap().0;
-    let tail_start = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    let head_end = text
+        .char_indices()
+        .nth(limit - tail - 1)
+        .map_or(text.len(), |(index, _)| index);
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(tail - 1)
+        .map_or(0, |(index, _)| index);
     format!("{}\u{2026}{}", &text[..head_end], &text[tail_start..])
 }
 

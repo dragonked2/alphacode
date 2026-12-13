@@ -6,6 +6,10 @@ use super::*;
 /// engagement record and ledger.
 const MAX_FINDINGS_PER_CLAIM_CHECK: usize = 512;
 
+/// Cap on language violations named in one correction message. A handful is
+/// enough to show the drift; a full list would bury the instruction.
+const MAX_LANGUAGE_VIOLATIONS: usize = 8;
+
 impl Agent {
     /// Build the hunt-persistence context from the durable engagement
     /// record: open leads, untested coverage, accounted dead ends, and
@@ -168,6 +172,92 @@ impl Agent {
             evidence.findings.drain(..excess);
         }
         let cwd = self.working_dir().map(PathBuf::from).unwrap_or_default();
+        // Structural problems first. A findings section with no `FINDING:` line
+        // is a typography mistake, and the claim gate would report it only as
+        // "label claims 1 finding but 0 pass is_reportable" after rejecting the
+        // whole report. Saying what to add is cheaper than making the model
+        // decode a rejection, and it targets the exact failure the report
+        // contract exists to prevent: dead ends laundered into findings by
+        // heading placement.
+        // Language drift is a deliverable defect the operator has to clean up by
+        // hand, so it is checked before the claim gate for the same reason shape
+        // is: the correction is cheap, and the message can say exactly which
+        // tokens to rewrite. The declaration is the same one the system prompt
+        // pins, so prompt and enforcement can never disagree.
+        let declared_language = crate::output_language::declared_output_language();
+        let language_violations = crate::output_language::language_violations(
+            &report,
+            declared_language.as_deref(),
+            MAX_LANGUAGE_VIOLATIONS,
+        );
+        if !language_violations.is_empty() {
+            if *attempts >= 2 {
+                self.flush_hunt_gate_state();
+                // A drifting deliverable is unverified, not a hard stop: the hunt
+                // keeps its evidence and the next turn can repair the wording.
+                crate::logging::warn(&format!(
+                    "Security report language remains unpinned after two corrections; continuing engagement: {}",
+                    language_violations
+                        .iter()
+                        .map(|violation| format!("{} ({})", violation.token, violation.script))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                return Ok(false);
+            }
+            *attempts += 1;
+            let language = language_violations[0].declared.clone();
+            let tokens = language_violations
+                .iter()
+                .map(|violation| format!("`{}` ({})", violation.token, violation.script))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: format!(
+                        "<system-reminder>This session writes in `{language}`, and the last \
+                         reply contains text from another script: {tokens}. Rewrite those \
+                         passages in `{language}`. Keep every quoted artifact (code fences, \
+                         inline code, verbatim server messages, URLs, paths) exactly as it \
+                         is: those are source material, not prose.</system-reminder>"
+                    ),
+                    cache_control: None,
+                }],
+            );
+            return Ok(true);
+        }
+
+        let shape_problems = super::claim_checker::report_shape_problems(&report);
+        if !shape_problems.is_empty() {
+            if *attempts >= 2 {
+                self.flush_hunt_gate_state();
+                // A report-shape issue must not terminate an otherwise live
+                // engagement. Preserve the evidence and let the next turn
+                // continue investigation; the report remains explicitly
+                // unverified until its structure is repaired.
+                crate::logging::warn(&format!(
+                    "Security report shape remains unverified after two corrections; continuing engagement: {}",
+                    shape_problems.join("; ")
+                ));
+                return Ok(false);
+            }
+            *attempts += 1;
+            self.add_message(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: format!(
+                        "<system-reminder>Security report structure needs one correction before \
+                     it can be accepted. {}\nThis is about section shape, not about \
+                     confidence: keep every observed result and every blocker, just put each \
+                     under a heading that says what it is.</system-reminder>",
+                        shape_problems.join("\n")
+                    ),
+                    cache_control: None,
+                }],
+            );
+            return Ok(true);
+        }
         let results = super::claim_checker::check_all_claims(&report, &cwd, &evidence);
         let failures: Vec<_> = results
             .into_iter()
@@ -185,9 +275,14 @@ impl Agent {
         if !failures.is_empty() {
             if *attempts >= 2 {
                 self.flush_hunt_gate_state();
-                anyhow::bail!(
-                    "Security report rejected: unsupported vulnerability, finding-label, or class-wide absence claims remain after two correction attempts. Findings are not verified; inspect the engagement evidence."
+                // Do not convert claim validation into a hard stop. Unsupported
+                // claims remain unverified and are never promoted to findings,
+                // but the operator/model must still be able to continue the
+                // authorized hunt and gather better evidence.
+                crate::logging::warn(
+                    "Security report claims remain unverified after two corrections; continuing engagement without accepting them",
                 );
+                return Ok(false);
             }
             *attempts += 1;
             let details = failures

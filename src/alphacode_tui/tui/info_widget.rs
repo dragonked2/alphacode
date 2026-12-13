@@ -63,7 +63,7 @@ use todos_render::{render_todos_compact, render_todos_expanded, render_todos_wid
 use usage_render::{render_context_usage_line, render_usage_widget};
 
 /// Types of info widgets that can be displayed
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WidgetKind {
     /// Combined overview to reduce scattered widgets
     Overview,
@@ -932,6 +932,13 @@ struct WidgetsState {
     /// of popping back for a few frames (which resizes the bottom chrome and
     /// bounces the transcript).
     swarm_dock_last_engaged: Option<Instant>,
+    /// Pinned-mode slots held for a widget whose data is momentarily absent,
+    /// with the number of consecutive frames it has been absent. The pinned panel
+    /// is a stack: dropping a gapped widget shifts everything below it up and
+    /// back down, which is the disappear/reappear users report. Bounded by
+    /// [`super::info_widget_layout::MAX_HIDDEN_FRAMES`] so a finished widget still
+    /// frees its rows.
+    pinned_hidden: std::collections::BTreeMap<WidgetKind, u16>,
 }
 
 impl Default for WidgetsState {
@@ -945,6 +952,7 @@ impl Default for WidgetsState {
             settlement: super::info_widget_settle::SettlementTracker::default(),
             anchors_area_width: 0,
             swarm_dock_last_engaged: None,
+            pinned_hidden: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1183,13 +1191,25 @@ pub fn calculate_pinned_placements(column: Rect, data: &InfoWidgetData) -> Vec<W
         return Vec::new();
     };
     let placements = if state.enabled {
-        stack_pinned(column, data)
+        stack_pinned(column, data, &state.pinned_hidden)
     } else {
         Vec::new()
     };
     // Flow-mode anchors are keyed to transcript lines; they mean nothing here
     // and would be stale if the user switches back.
     state.anchors.clear();
+    // Age the reserved slots: a kind that is drawn again is no longer absent, and
+    // one that stays absent past the allowance releases its rows.
+    for (kind, frames) in state.pinned_hidden.iter_mut() {
+        if placements.iter().any(|p| p.kind == *kind) {
+            *frames = 0;
+        } else {
+            *frames = frames.saturating_add(1);
+        }
+    }
+    state
+        .pinned_hidden
+        .retain(|_, frames| *frames <= super::info_widget_layout::MAX_HIDDEN_FRAMES);
     state.placements = placements.clone();
     if swarm_dock_engaged(state) {
         state.swarm_dock_last_engaged = Some(Instant::now());
@@ -1197,7 +1217,11 @@ pub fn calculate_pinned_placements(column: Rect, data: &InfoWidgetData) -> Vec<W
     placements
 }
 
-fn stack_pinned(column: Rect, data: &InfoWidgetData) -> Vec<WidgetPlacement> {
+fn stack_pinned(
+    column: Rect,
+    data: &InfoWidgetData,
+    retained: &std::collections::BTreeMap<WidgetKind, u16>,
+) -> Vec<WidgetPlacement> {
     let inner = Rect {
         x: column.x.saturating_add(1),
         width: column.width.saturating_sub(1),
@@ -1220,6 +1244,22 @@ fn stack_pinned(column: Rect, data: &InfoWidgetData) -> Vec<WidgetPlacement> {
         };
         if room < min_height {
             continue;
+        }
+        if !data.has_data_for(kind) {
+            // The Overview card is not gated on data: it is the panel's fixed
+            // identity section and renders "Waiting" when telemetry is missing.
+            // Reserving a blank slot for it would hide the panel entirely.
+            if kind == WidgetKind::Overview {
+                // fall through and place it as the always-present card
+            } else if retained.contains_key(&kind) {
+                // A `Dock`-style widget that held a slot last frame keeps its rows
+                // reserved while its data is briefly absent, so the stack below it
+                // does not jump up and back down.
+                top = top.saturating_add(min_height + 1);
+                continue;
+            } else {
+                continue;
+            }
         }
         let height = calculate_widget_height(kind, data, inner.width, room).min(room);
         if height <= 2 {

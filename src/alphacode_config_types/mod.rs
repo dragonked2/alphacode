@@ -619,6 +619,18 @@ pub struct AgentsConfig {
     /// `0` disables the cap. Env override: `ALPHACODE_PLAN_MAX_NODES`.
     #[serde(default = "default_plan_max_nodes")]
     pub plan_max_nodes: usize,
+    /// Language the assistant writes prose in, as a BCP-47 tag (`en-US`,
+    /// `ar-EG`, `zh-CN`). Unset (or `"auto"`) follows the operator's own
+    /// language, which is the shipped default.
+    ///
+    /// This is pinned into the system prompt and checked against completed
+    /// prose: a token written in a script the declared language does not use is
+    /// reported and must be rewritten. Quoted material, code fences, inline
+    /// code, URLs and paths are exempt. Latin is always allowed, because every
+    /// language's technical prose is full of Latin identifiers.
+    /// Env override: `ALPHACODE_OUTPUT_LANGUAGE`.
+    #[serde(default)]
+    pub output_language: Option<String>,
 }
 
 fn default_plan_max_nodes() -> usize {
@@ -667,6 +679,7 @@ impl Default for AgentsConfig {
             memory_embedding_dim: None,
             swarm_max_concurrent_agents: default_swarm_max_concurrent_agents(),
             plan_max_nodes: default_plan_max_nodes(),
+            output_language: None,
         }
     }
 }
@@ -1362,7 +1375,9 @@ impl Default for ProviderConfig {
             model_picker_providers: None,
             stream_idle_timeout_secs: 300,
             stream_response_header_timeout_secs: 600,
-            stream_max_attempts: 3,
+            // Give transient streaming provider failures more recovery room;
+            // the value is still clamped by the provider retry policy.
+            stream_max_attempts: 5,
         }
     }
 }

@@ -60,7 +60,7 @@ fn pinned_todos_budget_includes_the_progress_bar_row() {
         });
     }
     let column = Rect::new(0, 0, PINNED_COLUMN_WIDTH, 30);
-    let placements = stack_pinned(column, &data);
+    let placements = stack_pinned(column, &data, &Default::default());
     let first = placements.first().expect("overview placed");
     let mut terminal = Terminal::new(TestBackend::new(column.width, column.height)).unwrap();
     terminal
@@ -86,7 +86,7 @@ fn wide_pinned_panel_shows_the_whole_todo_title() {
         ..Default::default()
     });
     let column = Rect::new(0, 0, PINNED_COLUMN_MAX_WIDTH, 20);
-    let placements = stack_pinned(column, &data);
+    let placements = stack_pinned(column, &data, &Default::default());
     let first = placements.first().expect("overview placed");
     let mut terminal = Terminal::new(TestBackend::new(column.width, column.height)).unwrap();
     terminal
@@ -103,7 +103,7 @@ fn wide_pinned_panel_shows_the_whole_todo_title() {
 #[test]
 fn pinned_widgets_stack_from_the_top_of_the_column() {
     let column = Rect::new(80, 2, PINNED_COLUMN_WIDTH, 30);
-    let placements = stack_pinned(column, &session_data());
+    let placements = stack_pinned(column, &session_data(), &Default::default());
 
     let first = placements.first().expect("overview placed");
     assert_eq!(first.kind, WidgetKind::Overview);
@@ -130,14 +130,14 @@ fn pinned_widgets_stack_from_the_top_of_the_column() {
 #[test]
 fn pinned_column_too_short_places_nothing() {
     let column = Rect::new(0, 0, PINNED_COLUMN_WIDTH, 2);
-    assert!(stack_pinned(column, &session_data()).is_empty());
+    assert!(stack_pinned(column, &session_data(), &Default::default()).is_empty());
 }
 
 #[test]
 fn pinned_session_survives_missing_telemetry_and_a_short_viewport() {
     let data = InfoWidgetData::default();
     let column = Rect::new(0, 0, PINNED_MIN_COLUMN_WIDTH, 3);
-    let placements = stack_pinned(column, &data);
+    let placements = stack_pinned(column, &data, &Default::default());
     let placement = placements.first().expect("fixed Session placement");
     assert_eq!(placement.kind, WidgetKind::Overview);
     let mut terminal = Terminal::new(TestBackend::new(column.width, column.height)).unwrap();
@@ -171,7 +171,7 @@ fn close_button_sits_inside_the_top_right_corner() {
 fn rendered_widget_draws_the_close_button_where_it_is_hit_tested() {
     let mut data = session_data();
     data.session_version = Some("v1.2.3-dev".into());
-    let placements = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 20), &data);
+    let placements = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 20), &data, &Default::default());
     let first = placements.first().expect("overview placed").rect;
     let button = close_button_rect(first).expect("wide enough for [x]");
 
@@ -234,7 +234,7 @@ fn session_widget_draws_named_tabs_on_the_footer_at_pinned_width() {
         total_count: 3,
         ..Default::default()
     });
-    let placement = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 6), &data)
+    let placement = stack_pinned(Rect::new(0, 0, PINNED_COLUMN_WIDTH, 6), &data, &Default::default())
         .into_iter()
         .next()
         .unwrap();
@@ -286,4 +286,82 @@ fn short_session_summary_keeps_reported_context_visible_during_snapshot_refresh(
     });
     let lines = render_sections(&data, Rect::new(0, 0, 23, 2));
     assert!(lines[1].spans[0].content.starts_with("Context ≈"));
+}
+
+/// The pinned panel is a stack: a widget whose data blinks out must not let
+/// everything below it shift up and back down. That shift is the
+/// disappear/reappear users report, because the whole panel is redrawn one row
+/// higher for a frame.
+/// A diagram belongs to one message, so its data appearing and disappearing as
+/// the transcript scrolls is exactly the churn the pinned stack must absorb.
+fn data_with_diagram() -> InfoWidgetData {
+    InfoWidgetData {
+        diagrams: vec![crate::alphacode_tui_mermaid::DiagramInfo {
+            hash: 7,
+            width: 120,
+            height: 60,
+            label: Some("flow".to_string()),
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_pinned_widget_keeps_its_slot_when_its_data_blinks_out() {
+    reset_widget_state_for_tests();
+    // Tall enough that both the Session card and the stacked diagram fit.
+    let column = ratatui::layout::Rect::new(80, 0, PINNED_COLUMN_WIDTH, 40);
+
+    let first = calculate_pinned_placements(column, &data_with_diagram());
+    let before = first
+        .iter()
+        .find(|p| p.kind == WidgetKind::Diagrams)
+        .expect("diagram widget placed")
+        .rect;
+
+    // One frame with the diagram data absent (the transcript scrolled past it).
+    let blink = calculate_pinned_placements(column, &InfoWidgetData::default());
+    assert!(
+        blink.iter().all(|p| p.kind != WidgetKind::Diagrams),
+        "nothing should paint while the data is gone: {blink:?}"
+    );
+    // The always-present Session card is unaffected by a data gap.
+    assert!(
+        blink.iter().any(|p| p.kind == WidgetKind::Overview),
+        "the Session card must keep rendering: {blink:?}"
+    );
+
+    // The widget must return to the same row, not a re-stacked one.
+    let again = calculate_pinned_placements(column, &data_with_diagram());
+    let after = again
+        .iter()
+        .find(|p| p.kind == WidgetKind::Diagrams)
+        .expect("diagram widget returns")
+        .rect;
+    assert_eq!(
+        after.y, before.y,
+        "returning widget must reclaim its row instead of shifting the stack"
+    );
+    reset_widget_state_for_tests();
+}
+
+/// The reservation is bounded: a widget that never comes back releases its rows
+/// so the panel is not permanently padded with dead slots.
+#[test]
+fn a_pinned_widget_that_never_returns_releases_its_rows() {
+    reset_widget_state_for_tests();
+    let column = ratatui::layout::Rect::new(80, 0, PINNED_COLUMN_WIDTH, 40);
+    let _ = calculate_pinned_placements(column, &data_with_diagram());
+    for _ in 0..=(crate::tui::info_widget_layout::MAX_HIDDEN_FRAMES + 1) {
+        let _ = calculate_pinned_placements(column, &InfoWidgetData::default());
+    }
+    let guard = get_or_init_state();
+    let state = guard.as_ref().expect("widget state");
+    assert!(
+        state.pinned_hidden.is_empty(),
+        "expired reservations must be dropped, kept {:?}",
+        state.pinned_hidden
+    );
+    drop(guard);
+    reset_widget_state_for_tests();
 }

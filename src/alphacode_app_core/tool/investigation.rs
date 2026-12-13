@@ -172,6 +172,9 @@ struct Input {
     artifact: Value,
     finding: Option<crate::alphacode_security_core::Finding>,
     edge: Option<crate::alphacode_security_core::investigation::VerifiedTransition>,
+    /// Operator engagement token. Consulted only to *match* the installed grant;
+    /// it cannot create one, and the tool input never becomes policy on its own.
+    engagement_token: Option<String>,
 }
 
 impl InvestigationTool {
@@ -383,7 +386,8 @@ impl Tool for InvestigationTool {
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","enum":["start","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","export"]},
+            "action":{"type":"string","enum":["start","authorize","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","export"]},
+            "engagement_token":{"type":"string","description":"authorize: operator-issued engagement token. It matches an already-installed grant; it cannot create or widen one. Install a grant out-of-band with `alphacode bugbounty --print-token`."},
             "finding":{"type":"object","description":"finalize_finding: complete Finding tied to a proof-checked lead. Seven validation gates and class-proof apply. Tag proof artifacts (e.g. proof_artifact:cross_actor_object); missing required proof downgrades to an observation. Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified."},
             "edge":{"type":"object","description":"chain: VerifiedTransition with distinct validated endpoints, independent proof and evidence receipts"},
             "artifact_name":{"type":"string","description":"hunt_artifact: declared exit artifact for the current phase"},
@@ -417,7 +421,9 @@ impl Tool for InvestigationTool {
             "attempt":{"type":"object","description":"Action=record_attempt: interpretation of a completed experiment, not independent proof. Evidence IDs must already be attached from real completed receipts.","required":["id","request_fingerprint","outcome","observation","evidence_ids","at"],"properties":{
                 "id":{"type":"string"},"request_fingerprint":{"type":"string","description":"SHA-256 of the redacted request capture; does not authenticate supplied interpretations."},
                 "outcome":{"type":"string","enum":["supports","contradicts","inconclusive","blocked","paused"]},"observation":{"type":"string"},
-                "evidence_ids":{"type":"array","items":{"type":"string"}},"negative_cause":{"type":["string","null"],"enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other",null]},"at":{"type":"string"}
+                "evidence_ids":{"type":"array","items":{"type":"string"}},"negative_cause":{"type":["string","null"],"enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other",null]},
+                "positive_control_evidence":{"type":["string","null"],"description":"The exchange ID proving the tested path was reachable. Required when outcome=contradicts: a negative about a route that returned 404, an expired session, or a WAF interstitial is not evidence that a boundary held. Record inconclusive with a cause instead when the control is missing."},
+                "at":{"type":"string"}
             }},
             "reviewed_attempts":{"type":"array","items":{"type":"string"}},
             "cause":{"type":"string","enum":["expected_behavior","control_not_reached","authentication_unavailable","rate_limited","tool_failure","cache_or_routing","other"]},
@@ -463,10 +469,13 @@ impl Tool for InvestigationTool {
                 ensure!(
                     installed.is_some(),
                     "no engagement scope is installed for this session, so `in_scope` cannot \
-                     grant one. Scope comes from the operator (for example an explicit \
-                     `alphacode bugbounty` target, or ALPHACODE_RUN_SCOPE for `alphacode run`) \
-                     or from a saved engagement. Continue with \
-                     offline analysis, or ask the operator to start an authorized engagement."
+                     grant one. Scope comes from the operator: an explicit `alphacode \
+                     bugbounty` target, ALPHACODE_RUN_SCOPE for `alphacode run`, a saved \
+                     engagement, or an in-session grant installed with `alphacode bugbounty \
+                     --print-token` followed by `investigation` action=\"authorize\" and the \
+                     token it prints. Continue with offline analysis while you ask the \
+                     operator which channel they prefer; no `in_scope` argument can create \
+                     the policy."
                 );
                 // Recording the operator-visible asset list is still useful, and
                 // is checked against the installed policy below rather than
@@ -498,6 +507,92 @@ impl Tool for InvestigationTool {
                     )?;
                 }
                 state.summary()
+            }
+            // Operator-authorized scope installation. This is the in-session
+            // channel that was missing: an operator who authorized the hunt in
+            // conversation can install the grant without restarting Alphacode.
+            // The authorization decision still does not come from the model — it
+            // comes from a grant file the model's own write tools refuse to
+            // create, whose token must match, and whose recorded rules must cover
+            // what is being installed.
+            "authorize" => {
+                use crate::alphacode_security_core::engagement_grant::{
+                    self, GrantRefusal,
+                };
+                let grant = match engagement_grant::read_installed() {
+                    Some(Ok(grant)) => grant,
+                    Some(Err(refusal)) => anyhow::bail!(refusal.message()),
+                    None => anyhow::bail!(
+                        GrantRefusal::NoGrant {
+                            path: engagement_grant::grant_path()
+                                .map(|path| path.display().to_string())
+                                .unwrap_or_else(|| {
+                                    "~/.alphacode/engagement.token".to_string()
+                                }),
+                        }
+                        .message()
+                    ),
+                };
+                // The token is the operator-channel proof. Comparing it is the
+                // only thing that distinguishes "the operator installed a grant"
+                // from "a grant file happens to exist on this machine".
+                match params.engagement_token.as_deref().map(str::trim) {
+                    Some(supplied) if !supplied.is_empty() => {
+                        ensure!(
+                            supplied == grant.token,
+                            GrantRefusal::TokenMismatch.message()
+                        );
+                    }
+                    _ => anyhow::bail!(
+                        "authorize requires the operator-issued `engagement_token`. The token \
+                         is printed by `alphacode bugbounty --print-token` and is never \
+                         derivable from tool input; without it, an installed grant cannot be \
+                         proven to belong to this call."
+                    ),
+                }
+                let installed_rate = installed_policy
+                    .as_ref()
+                    .map(|policy| policy.max_rate_rps)
+                    .unwrap_or(0);
+                let installed_concurrency = installed_policy
+                    .as_ref()
+                    .map(|policy| policy.max_concurrent)
+                    .unwrap_or(0);
+                let authorized = engagement_grant::authorize(
+                    &grant,
+                    &params.in_scope,
+                    installed_rate,
+                    installed_concurrency,
+                    chrono::Utc::now(),
+                )
+                .map_err(|refusal| anyhow::anyhow!(refusal.message()))?;
+                let summary = authorized.summary();
+                let grant_record = crate::tool::scope::ScopeGrant::new(
+                    format!("operator_engagement_token:{}", grant.issued_by),
+                    &authorized,
+                );
+                let source = grant.describe();
+                crate::tool::scope::set_session_scope_with_grant(
+                    &ctx.session_id,
+                    authorized,
+                    grant_record.clone(),
+                );
+                runtime::update(&ctx.session_id, |state| {
+                    state.policy = crate::tool::scope::session_scope_policy(&ctx.session_id);
+                    state.scope_grant = Some(grant_record.clone());
+                    Ok(())
+                })?;
+                crate::logging::info(&format!(
+                    "EVENT event=ENGAGEMENT_AUTHORIZED session={} source={} scope={}",
+                    ctx.session_id, grant.issued_by, summary
+                ));
+                json!({
+                    "authorized": true,
+                    "scope": summary,
+                    "grant": grant_record,
+                    "source": source,
+                    "note": "Scope is installed for this session from the operator grant. The grant's rules decide what is authorized; a request may narrow them but never widen them, and the grant's exclusions and pacing still apply.",
+                })
             }
             "rank" => {
                 runtime::refresh_hunt_queue(&ctx.session_id, &policy)?;
@@ -1064,7 +1159,7 @@ impl Tool for InvestigationTool {
                             ),
                             crate::alphacode_security_core::ScopeDecision::Allowed { .. }
                         ),
-                        "lead cannot dispatch: it is outside the installed operator scope, or no operator scope is installed for this session (declare one via the operator channel, e.g. ALPHACODE_RUN_SCOPE, before dispatch)"
+                        "lead cannot dispatch: it is outside the installed operator scope, or no operator scope is installed for this session (declare one via an operator channel — `alphacode bugbounty --print-token` + action=\"authorize\", ALPHACODE_RUN_SCOPE, or a CLI target — before dispatch)"
                     );
                     let plan = state
                         .plans

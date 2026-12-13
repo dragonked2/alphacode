@@ -467,7 +467,7 @@ async fn guard_target(raw_url: &str) -> Result<String> {
 /// with the exception, only loopback passes — a name that resolves to
 /// a mix of loopback and private addresses is refused, and every
 /// non-loopback non-public range stays blocked.
-async fn guard_target_with_policy(raw_url: &str, allow_loopback: bool) -> Result<String> {
+pub(crate) async fn guard_target_with_policy(raw_url: &str, allow_loopback: bool) -> Result<String> {
     let host = checked_url_host_with_policy(raw_url, allow_loopback)?;
 
     // Resolve the name and check every address it maps to. The literal check
@@ -1865,7 +1865,7 @@ fn extract_selector(html: &str, selector: &str) -> Option<String> {
         // Found the element; take its outer HTML by counting same-name
         // open/close tags so a nested `<div>` does not end it early.
         let start = mat.start();
-        let end = element_end(html, start, &name, &opening)?;
+        let end = element_end(html, start, &name, opening)?;
         return Some(html[start..end].to_string());
     }
     None
@@ -1878,16 +1878,14 @@ fn extract_selector(html: &str, selector: &str) -> Option<String> {
 fn parse_simple_selector(sel: &str) -> Option<(Option<String>, Option<String>, Option<String>)> {
     let mut rest = sel.trim();
     // A tag is a leading run of name characters.
-    let tag_len = rest.find(|c| c == '#' || c == '.').unwrap_or(rest.len());
+    let tag_len = rest.find(['#', '.']).unwrap_or(rest.len());
     let (tag, tail) = rest.split_at(tag_len);
     rest = tail;
     let mut id = None;
     let mut class = None;
     while !rest.is_empty() {
         let (kind, remainder) = rest.split_at(1);
-        let name_len = remainder
-            .find(|c| c == '#' || c == '.')
-            .unwrap_or(remainder.len());
+        let name_len = remainder.find(['#', '.']).unwrap_or(remainder.len());
         let (name, remainder) = remainder.split_at(name_len);
         if name.is_empty() || !name.chars().all(is_css_name_char) {
             return None;
@@ -1920,7 +1918,7 @@ fn tag_name(raw: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
-    (!name.is_empty()).then(|| name)
+    (!name.is_empty()).then_some(name)
 }
 
 /// Value of a (double- or single-quoted, or bare) attribute in a tag's text.

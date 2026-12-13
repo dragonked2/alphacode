@@ -23,54 +23,51 @@ Never skip to step 5. A 10-minute bundle pass beats an hour of 404s.
 
 ---
 
-## 2. DOWNLOAD THE BUNDLES
+## 2. USE THE `recon_js` TOOL — DO NOT GREP THE BUNDLE
 
-```bash
-# List chunk URLs from the page (works for Next.js / Nuxt / generic SPAs)
-curl -s --max-time 20 "https://TARGET/" | grep -oE 'src="[^"]+\.js[^"]*"' | head -50
-
-# Next.js: chunks live under /_next/static/chunks/ — fetch each one
-curl -s --max-time 20 -o chunk.js "https://TARGET/_next/static/chunks/<file>.js"
-
-# Embedded data: Next.js serializes page props into the HTML itself
-curl -s --max-time 20 "https://TARGET/" | grep -oE '__NEXT_DATA__.*' | head -c 4000
-```
-
-Keep every response small: `head -c`, `head -50`, `--max-time 20`.
-A 170KB header dump teaches nothing — filter at fetch time.
-
----
-
-## 3. EXTRACTION PATTERNS
-
-Run these against each downloaded chunk (and the HTML):
+**Call the tool. Do not write a regex.**
 
 ```
-# API routes and fetch calls
-/api/[a-zA-Z0-9/_${}.-]+
-fetch\(["'`]/[^"'`]+
-axios\.(get|post|put|delete|patch)\(["'`]/[^"'`]+
-
-# GraphQL: operation names, mutations, schema hints
-(mutation|query)\s+[A-Za-z0-9_]+
-graphql|/graphql|__schema|__typename
-
-# Next.js data routes (directly fetchable JSON)
-/_next/data/<build-id>/<page>.json
-
-# Secrets and keys (flag for hunt-apikey-leak, do not exfiltrate)
-api[_-]?key|secret|token|password|client_secret
-AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]+|xox[bap]-|sk_live_
-
-# Source maps (full original source when left deployed)
-\.js\.map
+recon_js(url: "https://TARGET/_next/static/chunks/main.js", follow_chunks: true)
 ```
 
-One pattern per pass, capped output (`sort -u | head -100`). Record
-hits in the assessment notes with the chunk they came from.
+It fetches the bundle, lexes it properly (comments, regex literals and template
+substitutions are handled as code, not as string content), and returns the
+inventory:
 
----
+- `endpoints` — paths the client code references. Probe these before any wordlist.
+- `placeholder_routes` — literal prefixes whose next segment is computed
+  (`/v1/items/${id}` → `/v1/items/`). These are route *shapes*; the parameters
+  section names what fills them. They are not fetchable as written.
+- `hosts`, `parameters`, `feature_flags`, `state_bearing_verbs`.
+- `unterminated_constructs` — non-zero means the bundle was truncated and the
+  inventory is incomplete. Say so; do not report it as a complete negative.
 
+`follow_chunks: true` walks the chunk files the entry bundle references, which is
+where a lazily-loaded page's endpoints usually live. Point `url` at the page and
+leave `follow_chunks` on to discover the script set from the HTML.
+
+Scope the output with `includes: ["/api/v2/"]` when you only care about one API
+prefix.
+
+### Why not `grep -oE`
+
+A hand-written character class on minified JavaScript fails *silently*: a stray
+apostrophe in a comment opens a phantom string that swallows the rest of the
+file, a `/` that starts a regex is read as division, and a broken range returns
+zero matches. Zero matches is indistinguishable from "the bundle has no
+endpoints", which is how a real API surface gets reported as absent.
+
+Section 6.5 below documents that trap. The tool exists so you never have to walk
+into it.
+
+### When `recon_js` cannot be used
+
+Only if the bundle is behind an authenticated session the tool cannot reach. In
+that case fetch it with `httpflow` (which carries the cookie jar) and write the
+body to a file, then analyze that file rather than grepping the live URL. If you
+find yourself writing a fifth regex, stop: the inventory tool is the answer, and
+"try another pattern" is the failure mode this skill exists to prevent.
 ## 4. TURN HITS INTO TARGETS
 
 | Hit | Next step |
@@ -115,19 +112,20 @@ A 10-minute bundle pass beats an hour of 404s.
 SPAs ship as a main bundle plus many lazy-loaded chunks. The entry bundle
 often only references the chunk filenames. Extract those too:
 
-```bash
-# Chunks referenced from the entry bundle
-grep -oE '[a-zA-Z0-9_/.-]+\.js' entry.js | sort -u
+Chunk chaining is what `follow_chunks: true` does — it walks the chunk
+references the entry bundle names and analyzes each one, in the same call:
 
-# Next.js: the chunks directory is predictable
-curl -s "https://TARGET/_next/static/chunks/" 2>/dev/null
-# or fetch each chunk path found in the HTML's script tags
+```
+recon_js(url: "https://TARGET/_next/static/chunks/main.js", follow_chunks: true)
 ```
 
-A single endpoint may live in a chunk loaded only on a specific page.
-**Run the extraction patterns from section 3 against every chunk, not
-just the main one.** Missing a chunk is the most common way to miss the
-finding.
+The report lists every bundle it analyzed and every bundle it could not
+(`Bundles not analyzed: ... <reason>`), so a chunk behind a redirect or a 404 is
+visible rather than silently skipped by a regex that matched nothing.
+
+A single endpoint may live in a chunk loaded only on a specific page. **Analyze
+every chunk, not just the main one.** Missing a chunk is the most common way to
+miss the finding.
 
 ### 6.3 Parse `__NEXT_DATA__` properly
 

@@ -46,12 +46,18 @@ fn flush_stream_output(pending: &mut String, last_flush: &mut Instant) -> Result
 impl Agent {
     /// Run turns until no more tool calls
     /// Maximum number of context-limit compaction retries before giving up.
-    pub(super) const MAX_CONTEXT_LIMIT_RETRIES: u32 = 5;
-    pub(super) const MAX_INCOMPLETE_CONTINUATION_ATTEMPTS: u32 = 3;
+    /// Long-lived sessions may cross several context windows as their saved
+    /// task state grows, so keep recovery aligned with the continuation budget.
+    pub(super) const MAX_CONTEXT_LIMIT_RETRIES: u32 = 8;
+    // Preserve the task across several transient stream interruptions. The
+    // checkpoint and progress accounting prevent this from becoming an
+    // unbounded loop, while three attempts was too eager to surrender on
+    // long-running work.
+    pub(super) const MAX_INCOMPLETE_CONTINUATION_ATTEMPTS: u32 = 8;
     /// Retries allowed when the provider returns an empty response right after
     /// tool results. The counter is per turn-loop, so a genuinely finished
     /// agent still exits promptly.
-    pub(crate) const MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS: u32 = 1;
+    pub(crate) const MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS: u32 = 3;
     /// Interval (in tool iterations) between periodic session auto-saves.
     /// During long-running turns with many tool calls, this ensures progress
     /// is periodically persisted to disk so a crash loses at most this many

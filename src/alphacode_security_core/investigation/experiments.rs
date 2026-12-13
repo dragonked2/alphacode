@@ -125,6 +125,17 @@ pub struct ExperimentAttempt {
     pub outcome: AttemptOutcome,
     pub observation: String,
     pub evidence_ids: BTreeSet<String>,
+    /// The exchange that proves the tested path was actually reachable.
+    ///
+    /// A `contradicts` result is a claim that a security boundary held, and
+    /// that claim is only meaningful if the request reached the code being
+    /// judged. Without this, "403 on my own object" and "403 because the route
+    /// does not exist, the session was expired, or a WAF answered" are the same
+    /// record. One live session recorded exactly that: a negative was banked
+    /// while the request had never reached the handler, which is the mistake
+    /// this field exists to make visible.
+    #[serde(default)]
+    pub positive_control_evidence: Option<String>,
     pub negative_cause: Option<NegativeCause>,
     pub at: String,
 }
@@ -139,6 +150,20 @@ impl ExperimentAttempt {
             || (self.outcome.requires_cause() && self.negative_cause.is_none())
         {
             return Err("experiment attempt is missing a valid observation or provenance".into());
+        }
+        // A `contradicts` outcome is a positive claim that a boundary held, so
+        // it needs the same discipline a finding does: proof the request
+        // reached the tested path. `inconclusive`/`blocked`/`paused` are the
+        // honest answer when that proof is missing, and require a cause
+        // instead — so nothing is silently lost by refusing the upgrade.
+        if self.outcome == AttemptOutcome::Contradicts && self.positive_control_evidence.is_none() {
+            return Err(
+                "a negative result needs `positive_control_evidence`: the exchange showing \
+                 the tested path was reachable (not a 404 route, an expired session, or a \
+                 WAF page). Record the outcome as `inconclusive` with a cause until you have \
+                 it, or a negative about a path the request never reached is not evidence."
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -400,6 +425,7 @@ mod tests {
             outcome: AttemptOutcome::Inconclusive,
             observation: "The request was rate-limited before the handler ran".into(),
             evidence_ids,
+            positive_control_evidence: None,
             negative_cause: Some(NegativeCause::RateLimited),
             at: "2026-11-13T00:00:00Z".into(),
         }
@@ -462,6 +488,41 @@ mod tests {
         research
             .check_integrity(&BTreeSet::new())
             .expect("valid research history should round-trip");
+    }
+
+    #[test]
+    fn negative_attempts_require_positive_control_evidence() {
+        // A negative ("the boundary held") without a positive control is the
+        // mistake this rule exists to catch: the request may never have reached
+        // the tested path at all.
+        let mut research = LeadResearch::default();
+        research.set_plan(plan()).unwrap();
+        let mut negative = attempt("a1", BTreeSet::from(["capture".into()]));
+        negative.outcome = AttemptOutcome::Contradicts;
+        negative.negative_cause = None;
+        assert!(
+            research.record_attempt(negative.clone()).is_err(),
+            "a negative without positive control evidence must not be recordable"
+        );
+        negative.positive_control_evidence = Some("control".into());
+        research
+            .record_attempt(negative)
+            .expect("a controlled negative is recordable");
+        assert_eq!(research.attempts.len(), 1);
+    }
+
+    #[test]
+    fn missing_control_evidence_downgrades_to_inconclusive_not_the_reverse() {
+        // The escape hatch must stay open: without a control the honest record
+        // is `inconclusive` with a cause, which is what the error message
+        // tells the caller to do.
+        let mut research = LeadResearch::default();
+        research.set_plan(plan()).unwrap();
+        let mut inconclusive = attempt("a1", BTreeSet::from(["capture".into()]));
+        inconclusive.positive_control_evidence = None;
+        research
+            .record_attempt(inconclusive)
+            .expect("inconclusive with a cause needs no control");
     }
 
     #[test]

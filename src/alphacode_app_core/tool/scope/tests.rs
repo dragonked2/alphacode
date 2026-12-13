@@ -175,6 +175,43 @@ fn non_network_tool_not_blocked() {
     );
 }
 
+/// `recon_js` puts bytes on the wire, so a fail-closed engagement must gate it.
+///
+/// It was absent from the network-tool list while `webfetch` was gated, which
+/// meant the bundle miner could reach any host: the gate taxed the honest fetch
+/// path and left the newer one open.
+#[test]
+fn recon_js_is_scope_gated_like_any_other_fetch() {
+    let id = "recon-js-scope-test";
+    set_session_scope(id, Some(policy(&["example.com"], &[], true)));
+    assert!(
+        enforce_call(
+            &ctx_for(id),
+            "recon_js",
+            &serde_json::json!({"url": "https://app.example.com/static/main.js"}),
+        )
+        .is_ok(),
+        "an in-scope bundle must be allowed"
+    );
+    let err = enforce_call(
+        &ctx_for(id),
+        "recon_js",
+        &serde_json::json!({"url": "https://evil.com/static/main.js"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("Engagement scope block"), "{err}");
+    assert!(err.contains("evil.com"), "{err}");
+    // A page URL (follow_chunks) is the same egress and must be gated too.
+    let err = enforce_call(
+        &ctx_for(id),
+        "recon_js",
+        &serde_json::json!({"url": "https://evil.com/app"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("evil.com"), "{err}");
+    clear_session_scope(id);
+}
+
 #[test]
 fn a_list_file_whose_contents_are_out_of_scope_blocks_the_call() {
     // This used to assert the opposite. A recon list file is the most

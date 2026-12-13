@@ -276,7 +276,6 @@ const TodosTab = memo(function TodosTab({ todos }: { todos: WorkflowState['todos
           {isAr ? '\u0627\u0644\u0639\u0648\u062f\u0629 \u0644\u0644\u0642\u0627\u0626\u0645\u0629' : 'Back to previous list'}
         </button>
       )}
-      {pager}
       {visible.length === 0 && <p role="status" className="p-2 text-xs text-[var(--ac-text-muted)]">
         {needle ? (isAr ? 'لا توجد نتائج' : 'No matching tasks.') : filter === 'waiting' ? (isAr ? 'لا توجد مهام متعطلة أو فاشلة' : 'No blocked or failed tasks.') :
           (isAr ? 'لا توجد مهام مفتوحة' : 'No open tasks.')}

@@ -48,6 +48,14 @@ pub async fn run(args: &crate::cli::args::BugBountyCommand) -> anyhow::Result<()
             )
             .await
         }
+        crate::cli::args::BugBountyCommand::PrintToken {
+            scope,
+            exclude,
+            rate,
+            concurrency,
+            valid_hours,
+            json,
+        } => print_token(scope, exclude, *rate, *concurrency, *valid_hours, *json),
         crate::cli::args::BugBountyCommand::List { json } => list(*json),
         crate::cli::args::BugBountyCommand::Doctor { tools, json } => {
             doctor(tools, *json).await;
@@ -545,6 +553,65 @@ use serde_json::Value;
 /// [`crate::alphacode_app_core::bugbounty_submission::SubmissionLedger`],
 /// and saves it back — so the CLI, the agent, and a resumed session all
 /// see the same authoritative submission state.
+/// Issue and install an engagement grant, then print the token.
+///
+/// The token is the operator's own proof-of-intent for an in-session
+/// authorization. It is written owner-only and echoed once, because the agent
+/// needs to be handed it deliberately; it is never derived from anything the
+/// agent controls.
+fn print_token(
+    scope: &[String],
+    exclude: &[String],
+    rate: u32,
+    concurrency: u32,
+    valid_hours: i64,
+    json: bool,
+) -> anyhow::Result<()> {
+    use crate::alphacode_security_core::engagement_grant::{self, EngagementGrant};
+
+    let Some(path) = engagement_grant::grant_path() else {
+        anyhow::bail!("could not resolve the Alphacode config directory; no grant was written");
+    };
+    let token = engagement_grant::fresh_token();
+    let grant = EngagementGrant::issue(
+        token.clone(),
+        "cli:bugbounty --print-token",
+        scope,
+        exclude,
+        rate,
+        concurrency,
+        valid_hours.saturating_mul(3600),
+    )?;
+    engagement_grant::write_to(&path, &grant)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&grant)?);
+        return Ok(());
+    }
+    println!("Engagement grant written to {}", path.display());
+    println!("  scope:       {}", grant.in_scope.join(", "));
+    if !grant.out_of_scope.is_empty() {
+        println!(
+            "  exclusions:  {}",
+            grant.out_of_scope.join(", ")
+        );
+    }
+    println!(
+        "  rate:        {} req/s, {} concurrent",
+        grant.max_rate_rps, grant.max_concurrent
+    );
+    println!("  expires:     {}", grant.expires_at);
+    println!();
+    println!("Token (give this to the agent for `investigation` action=authorize):");
+    println!("{token}");
+    println!();
+    println!(
+        "The agent cannot create or widen this grant: its write tools refuse the config \
+         directory, and the token must match the installed file."
+    );
+    Ok(())
+}
+
 fn submissions(
     dir: &str,
     as_json: bool,

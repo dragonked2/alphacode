@@ -154,6 +154,13 @@ pub(crate) fn is_network_tool(tool: &str) -> bool {
     matches!(
         tool,
         "webfetch"
+            // `recon_js` fetches bundles and follows chunk references, so it puts
+            // bytes on the wire like any other fetch tool. It was missing from
+            // this list, which meant a fail-closed engagement gated `webfetch`
+            // while the bundle miner could reach any host it liked — the same
+            // "the gate taxed the honest path, not the bypass" shape as the
+            // raw-wire omission above.
+            | "recon_js"
             | "ctf_web_recon"
             | "httpflow"
             // The raw-wire tool was absent here, so in a fail-closed

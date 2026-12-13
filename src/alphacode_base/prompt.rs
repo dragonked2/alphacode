@@ -34,6 +34,12 @@ fn base_system_prompt_parts(base: &str, capabilities: PromptCapabilities) -> Vec
     if capabilities.mermaid {
         parts.push(MERMAID_PROMPT.to_string());
     }
+    // Language is a session property, so the pin belongs in the static prefix:
+    // it must not appear and disappear across turns, and the check that enforces
+    // it reads the same declaration (see `output_language`).
+    parts.push(crate::output_language::output_language_directive(
+        crate::output_language::declared_output_language().as_deref(),
+    ));
     parts
 }
 

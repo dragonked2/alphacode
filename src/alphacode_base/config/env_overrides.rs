@@ -377,6 +377,10 @@ impl Config {
                 self.agents.plan_max_nodes = parsed;
             }
         }
+        if let Ok(v) = std::env::var("ALPHACODE_OUTPUT_LANGUAGE") {
+            let trimmed = v.trim();
+            self.agents.output_language = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
         if let Ok(v) = std::env::var("ALPHACODE_MEMORY_MODEL") {
             let trimmed = v.trim();
             self.agents.memory_model = if trimmed.is_empty() {

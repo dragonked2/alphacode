@@ -70,3 +70,12 @@ test('large results remain searchable without retaining a second full copy', () 
   assert.equal(search.cache.get('file').lower, undefined);
   assert.deepEqual(search.find(messages, 'missing'), []);
 });
+
+test('recent messages receive cache space before old large replies', () => {
+  const search = new ConversationSearch();
+  const old = { id: 'old', content: 'A'.repeat(4 * 1024 * 1024 - 4) + 'hit' };
+  const live = { id: 'live', content: 'HIT in the live reply' };
+  assert.deepEqual(search.find([old, live], 'hit'), ['old', 'live']);
+  assert.equal(search.cache.get('old').lower, undefined);
+  assert.equal(search.cache.get('live').lower, live.content.toLowerCase());
+});

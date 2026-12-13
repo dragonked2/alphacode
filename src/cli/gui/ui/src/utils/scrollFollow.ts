@@ -64,9 +64,13 @@ export class ScrollFollower {
   handleScroll(metrics: ScrollMetrics): boolean {
     if (this.programmaticHeight !== null) {
       if (metrics.scrollHeight !== this.programmaticHeight) {
-        // The content changed height while our scroll was settling, so
-        // this event cannot be judged against the recorded target: fall
-        // through and judge it on the real metrics.
+        // Streaming can grow the content while the jump is still in flight
+        // or just after it lands. The resize observer will finish the jump;
+        // explicit upward input calls pause() and wins over this event.
+        if (this.following) {
+          this.programmaticHeight = metrics.scrollHeight;
+          return true;
+        }
         this.programmaticHeight = null;
       } else {
         const expectedTop = Math.max(0, this.programmaticHeight - metrics.clientHeight);

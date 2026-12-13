@@ -186,6 +186,9 @@ pub fn tier_for(name: &str) -> ToolTier {
         "httpflow",
         "http",
         "scrapling",
+        // Bundle inventory: pairs with the recon family above and is only
+        // needed on an SPA target, so it stays off the everyday surface.
+        "recon_js",
         "unfurl",
         "jwt",
         // CTF / forensics / reverse engineering.

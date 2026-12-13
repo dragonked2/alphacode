@@ -6,6 +6,45 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [1.1.43]
 
+### Added
+
+- `recon_js` tool: fetch a client bundle and inventory its API paths, hosts,
+  query parameters, feature flags and state-changing verbs in one call, with
+  `follow_chunks` to walk the chunk set an SPA references. Backed by a real
+  JavaScript lexer, so comments, regex literals and template substitutions are
+  no longer read as string content. Routes built from variables are reported as
+  placeholder prefixes rather than as fetchable paths.
+- `investigation` `action: "authorize"`: install engagement scope from inside a
+  session using an operator-issued grant (`alphacode bugbounty --print-token`).
+  The grant records exactly what is authorized; a request may narrow it but
+  never widen it, and the token must match. This is the in-session operator
+  channel that was missing — previously a hunt started from a bare session could
+  not install scope at all.
+- `agents.output_language` / `ALPHACODE_OUTPUT_LANGUAGE`: pin the language the
+  assistant writes in. The pin is in the system prompt and is checked against
+  completed reports; text in a script the declared language does not use is
+  reported with the tokens to rewrite. Code fences, inline code, quotes, URLs
+  and paths are exempt. Unset follows the operator's own language.
+- Report shape check: a section headed as findings that contains no `FINDING:`
+  line is rejected before the claim gate with a message naming what to add,
+  including the `## Blocked / negative results` alternative.
+- `positive_control_evidence` on recorded experiment attempts. A `contradicts`
+  outcome now requires the exchange that proves the tested path was reachable;
+  without it the attempt is recorded `inconclusive` with a cause, so a negative
+  about a 404, an expired session or a WAF page is never counted as a boundary
+  that held.
+- GUI: provider auth/banner state is handled by one shared module
+  (`utils/providerAuth.ts`) used by both the app banner and the settings modal.
+  The provider connection backend now emits a real `waiting_input` phase for
+  manual-paste, `--no-browser`, numbered-menu and Enter prompts, with a
+  running-flag guard so buffered output cannot leave a stale prompt.
+- Structured hunt methodology: recon pipeline, OWASP WSTG coverage rows, auth
+  matrices, oracle fuzzing, and the coverage-checklist and hunt-artifact
+  persistence that make a hunt resumable.
+- Bash command risk: detect unquoted relative-path query strings (for example a
+  loop over `path?a=1&b=2`), not only absolute `http(s)://` URLs. The URL safety
+  gate was missing the most common way a shell loop builds a query.
+
 ### Performance
 
 - Overlap independent text reads, skip deep file offsets in chunks and
@@ -38,6 +77,22 @@ adheres to [Semantic Versioning](https://semver.org/).
   IDs in the info screen and preserve Unicode worker output across commits.
 - Enter in the command palette follows the highlighted result. Exact slash
   commands appear first within the selected category.
+- Info widgets no longer blink out and reappear. A widget whose data dropped
+  for a frame or two lost its slot, so the next frame docked a fresh instance —
+  visible as the panel disappearing and coming back. Anchored (flow) widgets now
+  hold their slot for the same bounded window a squeezed slot gets, and the
+  pinned panel reserves the rows of a momentarily-absent widget so the stack
+  below it does not jump. A widget that really is finished still frees its space.
+- The bash URL-safety gate now catches the shape a recon sweep actually writes:
+  an unquoted path with a multi-parameter query, for example a loop over
+  `/api/usage?start=2&end=3`. `&` is a control operator, so the tokenizer split
+  the query apart and no token contained the defect; the command still reached
+  the shell and died with `syntax error near unexpected token '&'`. The raw
+  command text is now scanned for that split, while quoting, `&&`, background
+  jobs and shell arithmetic stay unaffected.
+- `recon_js` is registered with the scope gate, so a fail-closed engagement
+  applies the same allowlist and pacing to the bundle miner that it applies to
+  `webfetch`. It was previously able to egress to any host.
 
 ## [1.1.42]
 

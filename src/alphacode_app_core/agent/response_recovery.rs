@@ -212,7 +212,9 @@ impl Agent {
     // reference it through `Self::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS`
     // from this file, so a future change to the value lives in one place.
     /// Turn-level recovery budget for errors that the provider did not retry.
-    pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 = 2;
+    // Provider hiccups should not terminate a legitimate long task. Retries
+    // remain bounded and use the existing backoff/checkpoint path.
+    pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 = 5;
 
     /// A clean, empty first reply can be a transient upstream failure.
     /// Repeat the unmodified prompt once, without writing a synthetic user
@@ -840,7 +842,7 @@ impl Agent {
     ) -> Option<String> {
         if crate::todo::turn_needs_continuation(visible_text, work_remaining) {
             Some(
-                "Work remains unfinished. This turn is idle. Send Continue to resume from this checkpoint."
+                "Work remains unfinished. The checkpoint is saved. Use /poke or Continue to resume from the saved task state."
                     .to_string(),
             )
         } else {
@@ -862,6 +864,11 @@ impl Agent {
     ) -> Result<bool> {
         if self.is_graceful_shutdown() || !Self::is_stranded_tool_use_stop(stop_reason) {
             return Ok(false);
+        }
+        if self.hunt_continuation_context().is_none() {
+            self.budget_enforcer
+                .checkpoint
+                .account_interruption(attempts, Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS);
         }
         if *attempts >= Self::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS {
             logging::warn(&format!(

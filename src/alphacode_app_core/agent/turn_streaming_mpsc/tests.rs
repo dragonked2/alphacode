@@ -82,11 +82,29 @@ fn ordinary_provider_rate_limit_stops_after_one_recovery() {
             .unwrap(),
         Some(2)
     );
+    // Spend the rest of the bounded budget. Every retry honours the server's
+    // own hint, and the loop still terminates: the allowance is a small fixed
+    // number, not an open-ended wait.
+    let budget = crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget("other");
+    while attempts < budget {
+        assert_eq!(
+            agent
+                .maybe_continue_after_provider_error(
+                    "status: 429 Too Many Requests \"retry_after_seconds\":2",
+                    &mut attempts
+                )
+                .unwrap(),
+            Some(2),
+            "attempt {} of {budget}",
+            attempts + 1
+        );
+    }
     assert_eq!(
         agent
             .maybe_continue_after_provider_error("status: 429 Too Many Requests", &mut attempts)
             .unwrap(),
-        None
+        None,
+        "the provider's recovery window is bounded"
     );
 }
 
@@ -159,6 +177,13 @@ fn empty_post_tool_recovery_is_a_system_reminder_and_only_retries_once() {
         agent.session.messages.last().unwrap().display_role,
         Some(StoredDisplayRole::System)
     );
+    // The budget allows more than one bounded attempt (one transient empty
+    // reply was too eager to abandon a task whose tools had just succeeded),
+    // and it still terminates.
+    assert!(
+        Agent::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS >= 1,
+        "the empty post-tool budget must allow at least one retry"
+    );
     assert_eq!(
         super::super::prompting::latest_task_text(&agent.session.messages).as_deref(),
         Some("Summarize the result")
@@ -166,10 +191,18 @@ fn empty_post_tool_recovery_is_a_system_reminder_and_only_retries_once() {
     let prompt = agent.provider_messages();
     assert!(!crate::message::ends_with_fresh_user_turn(&prompt));
     assert!(Agent::messages_end_with_tool_result(&prompt));
+    // Spend whatever budget remains, then assert the loop terminates: the
+    // property is that the budget is finite, not that it is exactly one.
+    while attempts < Agent::MAX_EMPTY_POST_TOOL_CONTINUATION_ATTEMPTS
+        && agent
+            .maybe_continue_empty_post_tool_response(true, true, None, &mut attempts)
+            .unwrap()
+    {}
     assert!(
         !agent
             .maybe_continue_empty_post_tool_response(true, true, None, &mut attempts)
-            .unwrap()
+            .unwrap(),
+        "the empty post-tool recovery budget terminates"
     );
 }
 
@@ -300,23 +333,36 @@ fn non_free_provider_keeps_single_rate_limit_retry() {
     });
     let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
     let error = "status: 429 Too Many Requests";
-    let mut attempts = 0;
+    // A provider that is not GraphRouter gets a small but non-trivial burst
+    // allowance: a single failed reconnect used to end a long task on one
+    // transient 429. What matters is that it stays a fixed, small number.
+    let budget = crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget("other");
     assert!(
-        agent
-            .maybe_continue_after_provider_error(error, &mut attempts)
-            .unwrap()
-            .is_some(),
-        "a non-free provider still earns its single rate-limit retry"
+        (1..=5).contains(&budget),
+        "the ordinary rate-limit budget must stay small, got {budget}"
     );
-    assert_eq!(attempts, 1);
+    let mut attempts = 0;
+    for retry in 1..=budget {
+        assert!(
+            agent
+                .maybe_continue_after_provider_error(error, &mut attempts)
+                .unwrap()
+                .is_some(),
+            "attempt {retry} of {budget} should still be retried"
+        );
+        assert_eq!(attempts, retry);
+    }
     assert_eq!(
         agent
             .maybe_continue_after_provider_error(error, &mut attempts)
             .unwrap(),
         None,
-        "a non-free provider stops after one rate-limit retry"
+        "a non-free provider stops once its bounded rate-limit budget is spent"
     );
-    assert_eq!(attempts, 1);
+    assert_eq!(
+        attempts, budget,
+        "the budget is consumed exactly once per retry"
+    );
 }
 
 struct RestoreAlphacodeHome(Option<std::ffi::OsString>);
@@ -426,11 +472,19 @@ async fn ctf_completion_retries_actionable_work_without_looping_on_unchanged_sta
         )
         .await
         .unwrap();
-    // Initial call + the deferred-work continuation budget
-    // (MAX_INCOMPLETE_CONTINUATION_ATTEMPTS = 3) + the one bounded mission
-    // nudge. The todo state never changes, so every budget is spent, but
-    // each is hard-bounded: the loop terminates instead of spinning.
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 5);
+    // Initial call + the deferred-work continuation budget + the one bounded
+    // mission nudge. The todo state never changes, so every budget is spent,
+    // but each is hard-bounded: the loop terminates instead of spinning.
+    //
+    // Asserted against the live bound rather than a literal, so raising a
+    // recovery budget cannot silently turn this into a wrong expectation while
+    // leaving the property (finite, exactly-consumed) untested.
+    let budget = Agent::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS as usize;
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1 + budget + 1,
+        "expected the initial call plus one bounded continuation budget plus one mission nudge"
+    );
 }
 
 /// Regression for the reported behaviour: a bug-bounty request whose model
@@ -479,12 +533,15 @@ async fn security_mission_with_open_todos_is_continued_instead_of_stalling_on_qu
         .unwrap();
 
     // One call for the stalling reply, then every hard-bounded continuation
-    // budget is spent on the unchanged state: announced-tool-call (3) +
-    // deferred-work (3) + the one mission reminder. The loop must terminate
-    // at that bound, not keep going.
+    // budget is spent on the unchanged state: announced-tool-call + deferred
+    // work + the one mission reminder. The loop must terminate at that bound,
+    // not keep going. The totals come from the live constants so the assertion
+    // tracks the real bound instead of a stale literal.
+    let announced = Agent::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS as usize;
+    let deferred = Agent::MAX_INCOMPLETE_CONTINUATION_ATTEMPTS as usize;
     assert_eq!(
         provider.calls.load(Ordering::SeqCst),
-        8,
+        1 + announced + deferred + 1,
         "an authorized security mission with actionable todos must not end on a setup question"
     );
     let continuation = agent

@@ -19,7 +19,7 @@ const WIDGET_GAP: u16 = 1;
 /// only happens while the content beneath re-renders (streaming, collapse,
 /// markdown refresh). This is a backstop for content that permanently grew
 /// over the slot.
-const MAX_HIDDEN_FRAMES: u16 = 120;
+pub(super) const MAX_HIDDEN_FRAMES: u16 = 120;
 /// Frames a wider slot must be continuously available before a previously
 /// shrunken widget grows back toward its preferred width. Shrinking is
 /// immediate; growing is delayed so the left edge never jitters.
@@ -391,10 +391,44 @@ impl<'a> Placer<'a> {
     fn hold(&mut self, available: &[WidgetKind], anchor: &WidgetAnchor) {
         let prev = &anchor.placement;
         let kind = prev.kind;
-        if !available.contains(&kind) || prev.rect.height <= 2 {
+        if prev.rect.height <= 2 {
             return;
         }
         if self.anchored.contains(&kind) || (self.overview_active && is_overview_mergeable(kind)) {
+            return;
+        }
+        // A resident whose *data* dropped out for a frame or two (a provider
+        // retry clearing the model, usage counters refreshing, a todo list being
+        // rewritten) must not lose its slot. Without this the anchor was
+        // discarded immediately, the widget vanished, and the next frame placed
+        // it again as a brand-new widget — which is exactly the appear/disappear
+        // blink users reported. Hold the slot hidden for the same bounded window
+        // a squeezed slot gets, so transient data gaps are invisible while a
+        // genuinely finished widget still frees its space.
+        if !available.contains(&kind) {
+            let hidden_frames = anchor.hidden_frames.saturating_add(1);
+            if hidden_frames <= MAX_HIDDEN_FRAMES {
+                let Some(row_start) = anchor.content_top.checked_sub(self.margins.scroll_top)
+                else {
+                    return;
+                };
+                let row_end = row_start + prev.rect.height as usize;
+                if row_end > self.area.height as usize {
+                    return;
+                }
+                self.anchors.push(WidgetAnchor {
+                    placement: prev.clone(),
+                    hidden_frames,
+                    content_top: anchor.content_top,
+                    preferred_width: anchor.preferred_width,
+                    wider_frames: anchor.wider_frames,
+                });
+                if kind == WidgetKind::Overview {
+                    self.overview_active = true;
+                }
+                // Keep Phase 2 out of the slot the widget will reclaim.
+                self.reserve(prev.side, row_start, row_end);
+            }
             return;
         }
 
@@ -568,9 +602,13 @@ pub(crate) fn calculate_placements_anchored(
         return PlacementOutcome::empty();
     }
     let available = data.available_widgets();
-    if available.is_empty() {
-        return PlacementOutcome::empty();
-    }
+    // No widget currently has data. That is not the same as "no widgets exist":
+    // an anchored widget whose data blinked out must keep its slot so it can
+    // return to the same place, and clearing the anchor list is exactly what
+    // turns a one-frame data gap into the disappear/reappear flicker. Phase 1
+    // still runs to age the retained anchors; Phase 2 has nothing to place,
+    // which is correct. With no prior anchors this behaves as the previous
+    // early return did.
     let available: Vec<WidgetKind> = available.to_vec();
 
     let mut placer = Placer::new(messages_area, margins);
@@ -585,6 +623,12 @@ pub(crate) fn calculate_placements_anchored(
 
     // Phase 2: new widgets, Overview first so smaller widgets are not placed
     // and then immediately retracted.
+    //
+    // Only new placements are skipped when nothing has data. Phase 1 above still
+    // ran, so an anchored widget whose data blinked out keeps its slot reserved
+    // and returns to the same place; without that, a one-frame data gap dropped
+    // the anchor and the next frame docked a brand-new widget at a fresh
+    // position, which is the disappear/reappear blink users reported.
     let mut order = available;
     order.sort_by_key(|k| *k != WidgetKind::Overview);
     for kind in order {
@@ -604,6 +648,109 @@ mod tests {
             widths,
             x_offset: 100,
         }
+    }
+
+    fn wide_right_margins(rows: usize) -> Margins {
+        Margins {
+            right_widths: vec![50; rows],
+            left_widths: vec![0; rows],
+            centered: false,
+            right_reliable: vec![50; rows],
+            left_reliable: Vec::new(),
+            scroll_top: 0,
+        }
+    }
+
+    fn data_with_model(model: &str) -> InfoWidgetData {
+        InfoWidgetData {
+            model: Some(model.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A widget whose data blinks out for a frame must keep its slot.
+    ///
+    /// This is the reported symptom: the session/model widget disappears and
+    /// then reappears in the same place a frame later. The mechanism was that a
+    /// dropped anchor was not merely skipped — it was discarded, so the next
+    /// frame docked a brand-new widget, which reads as a flicker rather than as
+    /// a repaint.
+    #[test]
+    fn a_transient_data_gap_does_not_discard_the_anchor() {
+        let area = Rect::new(0, 0, 120, 30);
+        let margins = wide_right_margins(30);
+        let data = data_with_model("gpt-5");
+
+        // Frame 1: the widget docks somewhere.
+        let first = calculate_placements_anchored(area, &margins, &data, true, &[]);
+        assert!(
+            first.visible.iter().any(|p| p.kind == WidgetKind::ModelInfo),
+            "widget should be placed on the first frame: {:?}",
+            first.visible
+        );
+        assert!(!first.anchors.is_empty());
+
+        // Frame 2: the provider data is momentarily absent.
+        let blink = calculate_placements_anchored(
+            area,
+            &margins,
+            &InfoWidgetData::default(),
+            true,
+            &first.anchors,
+        );
+        assert!(
+            blink.visible.is_empty(),
+            "no widget should paint while its data is gone: {:?}",
+            blink.visible
+        );
+        assert!(
+            !blink.anchors.is_empty(),
+            "the slot must be remembered so the widget can reuse it"
+        );
+
+        // Frame 3: the data is back.
+        let again =
+            calculate_placements_anchored(area, &margins, &data, true, &blink.anchors);
+        let restored = again
+            .visible
+            .iter()
+            .find(|p| p.kind == WidgetKind::ModelInfo)
+            .expect("widget returns");
+        let original = first
+            .visible
+            .iter()
+            .find(|p| p.kind == WidgetKind::ModelInfo)
+            .expect("original placement");
+        assert_eq!(
+            restored.rect, original.rect,
+            "the widget must return to the same slot, not re-home to a new one"
+        );
+    }
+
+    /// A widget that is genuinely finished still frees its space.
+    ///
+    /// The gap allowance must not become a leak: after the bounded window, a
+    /// widget with no data must stop reserving room.
+    #[test]
+    fn a_finished_widget_releases_its_slot_after_the_bounded_window() {
+        let area = Rect::new(0, 0, 120, 30);
+        let margins = wide_right_margins(30);
+        let data = data_with_model("gpt-5");
+
+        let mut outcome = calculate_placements_anchored(area, &margins, &data, true, &[]);
+        assert!(!outcome.anchors.is_empty());
+
+        let empty = InfoWidgetData::default();
+        // Every frame reports no data for longer than the allowance.
+        for _ in 0..=MAX_HIDDEN_FRAMES {
+            outcome = calculate_placements_anchored(area, &margins, &empty, true, &outcome.anchors);
+            assert!(outcome.visible.is_empty(), "nothing should paint");
+        }
+        assert!(
+            outcome.anchors.is_empty(),
+            "past the allowance the slot must be released, got {} anchor(s)",
+            outcome.anchors.len()
+        );
     }
 
     #[test]

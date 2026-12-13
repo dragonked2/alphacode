@@ -273,7 +273,10 @@ impl Provider for InertRuntimeProvider {
 
 impl App {
     const AUTO_RETRY_BASE_DELAY_SECS: u64 = 2;
-    const AUTO_RETRY_MAX_ATTEMPTS: u8 = 3;
+    // Transient disconnects are common during long reasoning and streaming
+    // turns. Keep retries bounded, but do not abandon a saved task after only
+    // three scheduler ticks.
+    const AUTO_RETRY_MAX_ATTEMPTS: u8 = 8;
 
     /// Budget for completion-confidence gate nudges per auto-poke cycle.
     /// Observed live: a session that stopped updating its todos was re-nudged
@@ -286,7 +289,10 @@ impl App {
     /// actually complete any todo; progress (an open todo disappearing from
     /// the plan between pokes) resets the count so steadily-shrinking work
     /// is never abandoned mid-flight.
-    const MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS: u8 = 3;
+    // A long task may need several continuation turns before a todo changes
+    // (for example while inspecting a large repository). The budget is still
+    // finite and resets whenever progress is observed.
+    const MAX_AUTO_POKE_INCOMPLETE_ATTEMPTS: u8 = 8;
     /// Consecutive guardrail/refusal-stopped turns tolerated before automatic
     /// continuation paths (auto-poke, overnight poke) are stopped. Guardrail
     /// refusals are deterministic for the same request, so re-poking the same

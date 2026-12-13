@@ -167,18 +167,20 @@ fn run_poke_progress_tracker_counts_session_movement_as_progress() {
             "token growth to {tokens} must reset the no-progress streak"
         );
     }
-    // Once the session also stops moving, the budget runs down.
+    // Once the session also stops moving, the budget runs down. The number of
+    // pokes is the tracker's own threshold, not a literal: raising the budget
+    // must not leave this test asserting a number the tracker no longer uses.
+    for poke in 1..super::MAX_RUN_AUTO_POKE_NO_PROGRESS_POKES {
+        assert_eq!(
+            tracker.record_incomplete_poke(&stuck, 5000),
+            RunPokeVerdict::KeepPoking,
+            "poke {poke} is still inside the no-progress budget"
+        );
+    }
     assert_eq!(
         tracker.record_incomplete_poke(&stuck, 5000),
-        RunPokeVerdict::KeepPoking
-    );
-    assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 5000),
-        RunPokeVerdict::KeepPoking
-    );
-    assert_eq!(
-        tracker.record_incomplete_poke(&stuck, 5000),
-        RunPokeVerdict::Rotate
+        RunPokeVerdict::Rotate,
+        "the final poke in the budget rotates"
     );
 }
 
