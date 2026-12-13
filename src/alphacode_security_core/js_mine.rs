@@ -142,16 +142,26 @@ pub fn record_string_reference(
     placeholders: &[String],
     out: &mut BundleInventory,
 ) {
-    let candidate = if placeholders.is_empty() {
-        value
+    if placeholders.is_empty() {
+        record_reference(value, false, out);
     } else {
-        // `/v1/items//detail` -> `/v1/items/`
-        match value.find("//") {
-            Some(idx) => &value[..idx + 1],
-            None => value,
+        // A template literal decodes to its literal text with the
+        // interpolations removed, so `/a/${x}/b/${y}` becomes `/a//b/`. Each
+        // literal run between interpolations is a real route shape, and every
+        // one is reported: taking only the leading run dropped `/b/` for a route
+        // with two parameters, which under-reported exactly the routes worth
+        // testing.
+        //
+        // The gap marker is the empty string between two `/`. Splitting on `//`
+        // would consume both slashes and lose the trailing `/` that makes the
+        // run a *prefix* (`/v1/items` instead of `/v1/items/`), so the marker is
+        // matched explicitly instead.
+        for run in literal_runs(value) {
+            record_reference(&run, true, out);
         }
-    };
-    record_reference(candidate, !placeholders.is_empty(), out);
+        // A template with no literal text (`${a}${b}`) carries no route, so
+        // nothing is recorded for it, which is correct.
+    }
     for placeholder in placeholders {
         if let Some(name) = placeholder
             .rsplit(['.', '?', '[', ']', '(', ')', ' '])
@@ -161,6 +171,43 @@ pub fn record_string_reference(
             out.parameters.insert(name.to_string());
         }
     }
+}
+
+/// Literal runs of a decoded template literal, as route prefixes.
+///
+/// The lexer removes each `${...}` interpolation, so the runs are separated by
+/// the empty segment between the two slashes that surrounded it. Each run keeps
+/// the slash that preceded its interpolation, because that slash is what makes
+/// it a prefix rather than a complete path.
+fn literal_runs(decoded: &str) -> Vec<String> {
+    let mut runs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = decoded.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '/' {
+            current.push(c);
+            continue;
+        }
+        // `//` marks an interpolation gap. The slash that *ends* the run is the
+        // first of the pair, so it has to be re-attached: without it the run
+        // reads as a complete path (`/v1/items`) instead of the prefix it
+        // actually is (`/v1/items/`), and the model would probe a route that
+        // does not exist. The second slash opens the next run.
+        if chars.peek() == Some(&'/') {
+            chars.next();
+            let run = current.trim();
+            if !run.is_empty() {
+                runs.push(format!("{run}/"));
+            }
+            current = String::from("/");
+            continue;
+        }
+        current.push(c);
+    }
+    if !current.trim().is_empty() {
+        runs.push(current.trim().to_string());
+    }
+    runs.into_iter().filter(|run| run.starts_with('/')).collect()
 }
 
 /// Record one candidate reference.
@@ -295,6 +342,30 @@ mod tests {
             "{result:?}"
         );
         assert!(result.parameters.contains("itemId"), "{result:?}");
+    }
+
+    #[test]
+    fn every_literal_run_of_a_multi_interpolation_template_is_reported() {
+        // `/a/${x}/b/${y}` has two literal runs. Reporting only the first lost
+        // `/b/`, so a route with two parameters looked like a bare prefix.
+        let result = mine("const u = `/api/v2/org/${orgId}/items/${itemId}`;");
+        assert!(
+            result.placeholder_routes.contains("/api/v2/org/"),
+            "leading run missing: {result:?}"
+        );
+        assert!(
+            result.placeholder_routes.contains("/items/"),
+            "trailing run was dropped: {result:?}"
+        );
+        assert!(result.parameters.contains("orgId"), "{result:?}");
+        assert!(result.parameters.contains("itemId"), "{result:?}");
+    }
+
+    #[test]
+    fn a_template_of_only_interpolations_reports_no_route() {
+        let result = mine("const u = `${a}${b}`;");
+        assert!(result.placeholder_routes.is_empty(), "{result:?}");
+        assert!(result.endpoints.is_empty(), "{result:?}");
     }
 
     #[test]
