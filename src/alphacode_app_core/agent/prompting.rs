@@ -64,7 +64,8 @@ const HUNT_PERSISTENCE_RULES: &str = "\
 - Pivot, don't stop: a dead lead, a blocked prerequisite, or a tool failure routes to the next ranked hypothesis or an untried class. Blocked = record the blocker and its reopen condition, then route around it.\n\
 - A dead-end is never a finding. Blocked, negative, and inconclusive results are reported under those labels with their controls; only proof-backed boundary crossings are findings.\n\
 - Drive autonomously: form hypotheses, spawn sub-investigations for independent surfaces, switch tools when one cannot express the test (httpflow → http → browser → bash), and load the class reference for each surface before testing it.\n\
-- Proof discipline is unchanged: hypothesis ≠ fact, positive control before any negative claim, demonstrated impact only, scope and destructive-action gates always apply.\n";
+- Proof discipline is unchanged: hypothesis ≠ fact, positive control before any negative claim, demonstrated impact only, scope and destructive-action gates always apply.\n\
+- Seed coverage-ledger rows from `wstg-coverage` (Passed/Failed/Blocked/N-A; never silent).\n";
 
 /// Operational sections extracted from the live `bugbounty` body into the
 /// brief, each with a byte cap. Extraction (not a copied const) keeps the
@@ -156,6 +157,77 @@ fn cap_text(text: &str, cap: usize) -> String {
 /// plus control verification load unless the task names a sharper class.
 fn select_auto_references(task: &str, skill: &crate::skill::Skill) -> Vec<String> {
     const SURFACE_REFERENCES: &[(&[&str], &str)] = &[
+        // Procedure references first: their trigger phrases are more
+        // specific than the generic class rows below (e.g. "upload
+        // matrix" must beat hunt-upload's bare "upload", "permission
+        // matrix" must beat hunt-session's "session"), and the cap
+        // means a generic row matched earlier would crowd them out.
+        (
+            &[
+                "permission matrix",
+                "replay matrix",
+                "authorization replay",
+                "alternative channel",
+                "alternative authentication",
+                "session death matrix",
+                "enumeration oracle",
+                "lockout scope",
+            ],
+            "auth-session-playbook",
+        ),
+        (
+            &["upload matrix", "bypass matrix", "upload bypass"],
+            "upload-bypass-matrix",
+        ),
+        (
+            &[
+                "workflow map",
+                "abuse case",
+                "step-skip",
+                "step skip",
+                "use-limit",
+            ],
+            "business-logic-workflows",
+        ),
+        (
+            &["wstg", "coverage checklist", "owasp testing guide"],
+            "wstg-coverage",
+        ),
+        (
+            &[
+                "recon plan",
+                "recon workflow",
+                "reconnaissance plan",
+                "asset discovery",
+                "scope verdict",
+                "entity graph",
+            ],
+            "recon-workflow",
+        ),
+        (
+            &[
+                "oracle-fuzzing",
+                "oracle fuzzing",
+                "oracle-first",
+                "fuzzing calibration",
+                "known-bad baseline",
+                "failure-string oracle",
+            ],
+            "oracle-fuzzing",
+        ),
+        (
+            &[
+                "report standard",
+                "program selection",
+                "triageable report",
+                "report lifecycle",
+            ],
+            "report-standard",
+        ),
+        (
+            &["informatives", "chain fuel", "informative log"],
+            "chaining-informatives",
+        ),
         (&["graphql"], "hunt-graphql"),
         (&["upload", "file import", "attachment"], "hunt-upload"),
         (&["jwt", "json web token"], "hunt-jwt"),
@@ -1561,6 +1633,50 @@ mod automatic_routing_tests {
         assert_eq!(upload.first().map(String::as_str), Some("hunt-upload"));
         let generic = select_auto_references("security assessment of the web app", &skill);
         assert_eq!(generic, vec!["hunt-idor", "control-verification"]);
+        // Procedure references beat the generic class rows their
+        // phrases also match ("upload", "session", "business logic").
+        for (task, expected) in [
+            (
+                "build a permission matrix and replay matrix for the session handling",
+                "auth-session-playbook",
+            ),
+            (
+                "walk the upload bypass matrix for this endpoint",
+                "upload-bypass-matrix",
+            ),
+            (
+                "draw the workflow map and abuse cases for checkout business logic",
+                "business-logic-workflows",
+            ),
+            (
+                "plan the hunt from the WSTG coverage checklist",
+                "wstg-coverage",
+            ),
+            (
+                "make a recon plan with asset discovery and a scope verdict per host",
+                "recon-workflow",
+            ),
+            (
+                "set the known-bad baseline oracle before fuzzing calibration",
+                "oracle-fuzzing",
+            ),
+            (
+                "apply the report standard and program selection scoring",
+                "report-standard",
+            ),
+            (
+                "bank these informatives as chain fuel",
+                "chaining-informatives",
+            ),
+        ] {
+            let selected = select_auto_references(task, &skill);
+            assert_eq!(
+                selected.first().map(String::as_str),
+                Some(expected),
+                "task {task:?} routed to {selected:?}"
+            );
+            assert!(selected.len() <= 3, "auto-load cap exceeded: {selected:?}");
+        }
     }
 
     #[test]

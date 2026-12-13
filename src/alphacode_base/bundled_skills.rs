@@ -647,6 +647,66 @@ mod tests {
         }
     }
 
+    /// The eight structured-methodology references must be present in
+    /// the *served* bugbounty corpus under their exact keys, with
+    /// their title markers intact. A manifest or packing slip that
+    /// dropped one would otherwise fail silently: the reference
+    /// index is generated from what shipped, so an absent reference
+    /// is simply undiscoverable rather than an error.
+    #[test]
+    fn bugbounty_methodology_references_are_registered_with_titles() {
+        let bugbounty = bundled_skill("bugbounty").expect("bundled bugbounty skill");
+        for (key, title) in [
+            (
+                "recon-workflow",
+                "# RECON WORKFLOW — EIGHT PHASES, ONE ENTITY GRAPH",
+            ),
+            (
+                "wstg-coverage",
+                "# WSTG COVERAGE — EVERY ROW ENDS IN A NAMED STATE",
+            ),
+            (
+                "auth-session-playbook",
+                "# AUTH/SESSION PLAYBOOK — MATRICES, NOT IMPRESSIONS",
+            ),
+            (
+                "business-logic-workflows",
+                "# BUSINESS-LOGIC WORKFLOWS — MAP THE INTENT, THEN VIOLATE IT",
+            ),
+            (
+                "upload-bypass-matrix",
+                "# UPLOAD BYPASS MATRIX — WALK THE ROWS, DON'T IMPROVISE",
+            ),
+            (
+                "oracle-fuzzing",
+                "# ORACLE-FIRST FUZZING — LEARN FAILURE BEFORE SEARCHING FOR SUCCESS",
+            ),
+            (
+                "report-standard",
+                "# REPORT STANDARD — TRIAGEABLE OR IT DIDN'T HAPPEN",
+            ),
+            (
+                "chaining-informatives",
+                "# CHAINING & INFORMATIVES — MINOR BUGS ARE PARTS, NOT PRODUCTS",
+            ),
+        ] {
+            let body = bugbounty
+                .references
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, body)| *body)
+                .unwrap_or_else(|| panic!("bugbounty reference {key} is not registered"));
+            assert!(
+                !body.trim().is_empty(),
+                "bugbounty reference {key} has an empty body"
+            );
+            assert!(
+                body.contains(title),
+                "bugbounty reference {key} lost its title marker: {title}"
+            );
+        }
+    }
+
     #[test]
     fn vulnerability_hunting_skill_does_not_confirm_a_finding_from_missing_validation_alone() {
         let hunter = bundled_skill("vuln-hunter").expect("bundled vulnerability hunter");

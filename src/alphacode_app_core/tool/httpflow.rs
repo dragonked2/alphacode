@@ -178,6 +178,37 @@ struct HttpFlowInput {
         deserialize_with = "super::serde_coerce::opt_u64_from_string_or_number"
     )]
     max_body_chars: Option<u64>,
+    /// Oracle metadata (see the `oracle-fuzzing` reference): the
+    /// known-bad baseline signature — what failure looks like
+    /// (status / size / error string) — recorded before mutating.
+    /// Echoed back in race output so the anomaly call is auditable
+    /// against the baseline that was declared up front, not one
+    /// reconstructed after the fact. Metadata only; never sent.
+    #[serde(default)]
+    oracle_baseline: Option<String>,
+    /// Oracle metadata: what distinguishes an anomaly from the
+    /// baseline (e.g. "status", "size", "words", "regex:<pattern>",
+    /// "timing"). Echoed with `oracle_baseline`; never sent.
+    #[serde(default)]
+    oracle_discriminator: Option<String>,
+}
+
+impl HttpFlowInput {
+    /// The declared oracle as an output object, or `None` when the
+    /// caller declared neither half — absent metadata stays absent
+    /// from the output rather than appearing as nulls. A half-
+    /// declared oracle echoes with the missing half as null, so
+    /// the gap is visible instead of silently completed.
+    fn oracle_metadata(&self, request_count: usize) -> Option<Value> {
+        if self.oracle_baseline.is_none() && self.oracle_discriminator.is_none() {
+            return None;
+        }
+        Some(json!({
+            "baseline": self.oracle_baseline,
+            "discriminator": self.oracle_discriminator,
+            "request_count": request_count,
+        }))
+    }
 }
 
 /// One `multipart/form-data` part: a plain field (`value`), or a
@@ -477,6 +508,14 @@ impl Tool for HttpFlowTool {
                     "minimum": 2,
                     "maximum": 32,
                     "description": "race: identical concurrent requests to fire (default 10). The batch is scope-checked once and explicitly exempt from per-host pacing; redirects are not followed."
+                },
+                "oracle_baseline": {
+                    "type": "string",
+                    "description": "Oracle metadata, never sent: the known-bad baseline signature recorded before mutating (what failure looks like — status, size, error string). Declare it up front; race output echoes it as oracle.baseline with the request count so anomaly calls stay auditable."
+                },
+                "oracle_discriminator": {
+                    "type": "string",
+                    "description": "Oracle metadata, never sent: what distinguishes an anomaly from the baseline — status, size, words, regex:<pattern>, or timing. Echoed as oracle.discriminator in race output."
                 },
                 "follow_redirects": {
                     "type": "boolean",
@@ -983,7 +1022,7 @@ impl HttpFlowTool {
                 .unwrap_or_else(|| "error".to_string());
             *status_counts.entry(key).or_default() += 1;
         }
-        Ok(ToolOutput::new(serde_json::to_string_pretty(&json!({
+        let mut output = json!({
             "action": "race",
             "url": url,
             "method": method,
@@ -992,7 +1031,15 @@ impl HttpFlowTool {
             "status_counts": status_counts,
             "responses": responses,
             "interpretation": "Per-response evidence only: a race finding needs the state change read back from the application (balance, redemption count, object state), not merely multiple 2xx responses.",
-        }))?))
+        });
+        // Echo the declared oracle only when one was declared;
+        // absent metadata leaves the output byte-identical.
+        if let Some(oracle) = params.oracle_metadata(count)
+            && let Some(object) = output.as_object_mut()
+        {
+            object.insert("oracle".to_string(), oracle);
+        }
+        Ok(ToolOutput::new(serde_json::to_string_pretty(&output)?))
     }
 
     async fn get_session_cookies(
@@ -1946,6 +1993,40 @@ mod audit_fix_tests {
         let (boundary, body) =
             multipart_boundary(&[part(json!({"name": "f", "value": "x"}))]).unwrap();
         assert!(String::from_utf8_lossy(&body).contains(&boundary));
+    }
+
+    #[test]
+    fn oracle_metadata_is_echoed_only_when_declared() {
+        let absent: HttpFlowInput =
+            serde_json::from_value(json!({"action": "race", "url": "https://lab.example"}))
+                .unwrap();
+        assert_eq!(absent.oracle_metadata(10), None);
+
+        let declared: HttpFlowInput = serde_json::from_value(json!({
+            "action": "race",
+            "url": "https://lab.example",
+            "oracle_baseline": "403 / 512 bytes / 'not found'",
+            "oracle_discriminator": "status",
+        }))
+        .unwrap();
+        assert_eq!(
+            declared.oracle_metadata(10),
+            Some(json!({
+                "baseline": "403 / 512 bytes / 'not found'",
+                "discriminator": "status",
+                "request_count": 10,
+            }))
+        );
+
+        // Half-declared stays visible as a null, not silently completed.
+        let half: HttpFlowInput = serde_json::from_value(json!({
+            "oracle_discriminator": "size",
+        }))
+        .unwrap();
+        assert_eq!(
+            half.oracle_metadata(2),
+            Some(json!({"baseline": null, "discriminator": "size", "request_count": 2}))
+        );
     }
 
     #[test]

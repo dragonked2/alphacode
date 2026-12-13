@@ -424,6 +424,38 @@
    {
     "key": "hunt-crypto",
     "path": "bundled_skills/bugbounty/hunt-crypto/SKILL.md"
+   },
+   {
+    "key": "recon-workflow",
+    "path": "bundled_skills/bugbounty/recon-workflow/SKILL.md"
+   },
+   {
+    "key": "wstg-coverage",
+    "path": "bundled_skills/bugbounty/wstg-coverage/SKILL.md"
+   },
+   {
+    "key": "auth-session-playbook",
+    "path": "bundled_skills/bugbounty/auth-session-playbook/SKILL.md"
+   },
+   {
+    "key": "business-logic-workflows",
+    "path": "bundled_skills/bugbounty/business-logic-workflows/SKILL.md"
+   },
+   {
+    "key": "upload-bypass-matrix",
+    "path": "bundled_skills/bugbounty/upload-bypass-matrix/SKILL.md"
+   },
+   {
+    "key": "oracle-fuzzing",
+    "path": "bundled_skills/bugbounty/oracle-fuzzing/SKILL.md"
+   },
+   {
+    "key": "report-standard",
+    "path": "bundled_skills/bugbounty/report-standard/SKILL.md"
+   },
+   {
+    "key": "chaining-informatives",
+    "path": "bundled_skills/bugbounty/chaining-informatives/SKILL.md"
    }
   ]
  },
