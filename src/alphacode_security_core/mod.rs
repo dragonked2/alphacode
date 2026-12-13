@@ -22,6 +22,7 @@ pub mod evidence;
 pub mod finding;
 pub mod flag_provenance;
 pub mod gap_audit;
+pub mod hunt_artifacts;
 pub mod hunt_strategy;
 pub mod hypothesis;
 pub mod hypothesis_set;
