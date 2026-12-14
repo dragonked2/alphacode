@@ -1285,6 +1285,15 @@ pub enum ServerEvent {
     #[serde(rename = "side_panel_state")]
     SidePanelState { snapshot: SidePanelSnapshot },
 
+    /// The session's todo list changed. Remote clients render todos from this
+    /// event because a client session does not own the server session's todo
+    /// file on disk: without it a remote todo panel could never update.
+    #[serde(rename = "todos_updated")]
+    TodosUpdated {
+        session_id: String,
+        todos: Vec<crate::alphacode_task_types::TodoItem>,
+    },
+
     /// Server is reloading (clients should reconnect)
     #[serde(rename = "reloading")]
     Reloading {

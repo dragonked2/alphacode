@@ -783,16 +783,41 @@ impl App {
         system_dynamic: &str,
     ) -> KvCacheRequestSignature {
         let dynamic_trimmed = system_dynamic.trim();
+        // One projection and one encoding per message. The signature needs the
+        // per-message hashes, the whole-transcript hash and the transcript
+        // length, and the earlier version recomputed the projection twice and
+        // the encoding three times over the entire conversation on every API
+        // call. Building the encoded array once yields byte-identical values
+        // for all three.
+        let mut encoded_messages = String::new();
+        encoded_messages.push('[');
+        let mut message_hashes = Vec::with_capacity(messages.len());
+        for (index, message) in messages.iter().enumerate() {
+            if index > 0 {
+                encoded_messages.push(',');
+            }
+            let encoded =
+                serde_json::to_string(&cache_relevant_message_value(message)).unwrap_or_default();
+            message_hashes.push(stable_hash_str(&encoded));
+            encoded_messages.push_str(&encoded);
+        }
+        encoded_messages.push(']');
+        // The logged size is the raw transcript, timestamps included, so keep
+        // counting those bytes — but stream them through a counter instead of
+        // materializing a second full copy.
+        let mut raw_counter = ByteCounter(0);
+        let _ = serde_json::to_writer(&mut raw_counter, messages);
+        let tools_encoded = serde_json::to_string(tools).unwrap_or_default();
         KvCacheRequestSignature {
             system_static_hash: stable_hash_str(system_static),
-            tools_hash: stable_hash_json(tools),
-            messages_hash: stable_hash_json(&cache_relevant_messages(messages)),
-            message_hashes: message_hashes(messages),
+            tools_hash: stable_hash_str(&tools_encoded),
+            messages_hash: stable_hash_str(&encoded_messages),
+            message_hashes,
             message_count: messages.len(),
             tool_count: tools.len(),
             system_static_chars: system_static.chars().count(),
-            tools_json_chars: stable_json_len(tools),
-            messages_json_chars: stable_json_len(messages),
+            tools_json_chars: tools_encoded.len(),
+            messages_json_chars: raw_counter.0,
             ephemeral_hash: if dynamic_trimmed.is_empty() {
                 None
             } else {
@@ -839,28 +864,24 @@ impl App {
     }
 }
 
+/// Counts serialized bytes without retaining them.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buffer.len());
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn stable_hash_str(value: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
-}
-
-pub(super) fn stable_hash_json<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
-    let encoded = serde_json::to_string(value).unwrap_or_default();
-    stable_hash_str(&encoded)
-}
-
-pub(super) fn stable_json_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    serde_json::to_string(value)
-        .map(|encoded| encoded.len())
-        .unwrap_or_default()
-}
-
-pub(super) fn message_hashes(messages: &[Message]) -> Vec<u64> {
-    messages
-        .iter()
-        .map(|message| stable_hash_json(&cache_relevant_message_value(message)))
-        .collect()
 }
 
 pub(super) fn ratio_pct(numerator: u64, denominator: u64) -> u8 {
@@ -870,5 +891,66 @@ pub(super) fn ratio_pct(numerator: u64, denominator: u64) -> u8 {
         ((numerator as f32 / denominator as f32) * 100.0)
             .round()
             .clamp(0.0, 100.0) as u8
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+    use crate::alphacode_tui::message::cache_relevant_messages;
+
+    fn messages(count: usize) -> Vec<Message> {
+        (0..count)
+            .map(|index| {
+                if index % 2 == 0 {
+                    Message::user(&format!("question {index} with some payload text"))
+                } else {
+                    Message::assistant_text(&format!("answer {index} with some payload text"))
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_pass_signature_matches_the_naive_computation() {
+        let messages = messages(40);
+        let tools: Vec<ToolDefinition> = Vec::new();
+        let signature =
+            App::kv_cache_request_signature(&messages, &tools, "static prompt", "dynamic");
+
+        // The values this signature exposes to cache diagnostics must stay
+        // byte-identical to the straightforward computation.
+        let naive_messages_hash =
+            stable_hash_str(&serde_json::to_string(&cache_relevant_messages(&messages)).unwrap());
+        let naive_message_hashes: Vec<u64> = messages
+            .iter()
+            .map(|message| {
+                stable_hash_str(
+                    &serde_json::to_string(&cache_relevant_message_value(message)).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(signature.messages_hash, naive_messages_hash);
+        assert_eq!(signature.message_hashes, naive_message_hashes);
+        assert_eq!(
+            signature.messages_json_chars,
+            serde_json::to_string(&messages).unwrap().len()
+        );
+        assert_eq!(signature.message_count, messages.len());
+    }
+
+    #[test]
+    fn appended_messages_keep_the_prefix_match() {
+        let base = messages(10);
+        let tools: Vec<ToolDefinition> = Vec::new();
+        let previous = App::kv_cache_request_signature(&base, &tools, "static", "dynamic");
+        let mut grown = base.clone();
+        grown.push(Message::user("one more question"));
+        let current = App::kv_cache_request_signature(&grown, &tools, "static", "dynamic");
+        assert!(App::kv_cache_signatures_prefix_match(&current, &previous));
+        assert_eq!(
+            App::kv_cache_common_prefix_messages(&current, &previous),
+            base.len()
+        );
     }
 }

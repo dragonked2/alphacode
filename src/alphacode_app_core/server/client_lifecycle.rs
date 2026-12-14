@@ -976,6 +976,18 @@ pub(super) async fn handle_client(
                             });
                         }
                     }
+                    // A remote client renders todos from the server, not from a
+                    // local file it does not own. Previously the only consumer
+                    // of this bus event was the swarm strip, so a client's todo
+                    // panel only ever reflected the session's first snapshot.
+                    Ok(BusEvent::TodoUpdated(event)) => {
+                        if event.session_id == client_session_id {
+                            let _ = client_event_tx.send(ServerEvent::TodosUpdated {
+                                session_id: event.session_id,
+                                todos: event.todos,
+                            });
+                        }
+                    }
                     Ok(BusEvent::CompactionFinished) => {
                         let agent = Arc::clone(&agent);
                         let tx = client_event_tx.clone();

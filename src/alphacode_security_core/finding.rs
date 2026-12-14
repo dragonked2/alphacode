@@ -4,9 +4,9 @@ use std::borrow::Cow;
 use super::proof::{ProofObject, ProofVerdict};
 
 /// Cap on a dead-end reason; rendered into ledgers and compaction pins.
-pub const MAX_TERMINAL_REASON_CHARS: usize = 512;
+pub const MAX_TERMINAL_REASON_CHARS: usize = 4096;
 /// Cap on retained notes per finding (most recent kept).
-pub const MAX_FINDING_NOTES: usize = 256;
+pub const MAX_FINDING_NOTES: usize = 1024;
 
 /// Finding lifecycle stages.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -311,9 +311,10 @@ impl VulnerabilityClass {
 }
 
 /// Confidence level in a finding.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Confidence {
+    #[default]
     Low,
     Medium,
     High,
@@ -351,11 +352,19 @@ pub struct BoundaryViolation {
 /// Impact description for a finding.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ImpactDescription {
+    // Every dimension is independently optional: an impact that names only
+    // confidentiality is complete, and serde must not demand the rest.
+    #[serde(default)]
     pub confidentiality: Option<String>,
+    #[serde(default)]
     pub integrity: Option<String>,
+    #[serde(default)]
     pub availability: Option<String>,
+    #[serde(default)]
     pub business_impact: Option<String>,
+    #[serde(default)]
     pub affected_users: Option<String>,
+    #[serde(default)]
     pub data_sensitivity: Option<String>,
 }
 
@@ -396,6 +405,11 @@ pub struct ScopeStatus {
     pub requires_approval: bool,
 }
 
+/// The auth context recorded when a caller does not state one.
+fn unknown_auth_context() -> String {
+    "unknown".to_string()
+}
+
 /// A security finding with full lifecycle tracking.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Finding {
@@ -404,21 +418,42 @@ pub struct Finding {
     pub title: String,
     pub vuln_class: VulnerabilityClass,
     pub target: String,
+    #[serde(default)]
     pub method: Option<String>,
+    /// The endpoint the finding is about. Optional at the serde layer so
+    /// the error for a missing endpoint is the validation gate's explicit
+    /// "finding endpoint required", not a bare "missing field" from a
+    /// nested parse; `finalize_finding` also requires it to equal the
+    /// proof-checked lead's asset.
+    #[serde(default)]
     pub endpoint: Option<String>,
+    #[serde(default)]
     pub parameter: Option<String>,
+    #[serde(default)]
     pub severity: Severity,
+    #[serde(default)]
     pub confidence: Confidence,
+    #[serde(default = "unknown_auth_context")]
     pub auth_context: String,
+    #[serde(default)]
     pub boundary_violations: Vec<BoundaryViolation>,
+    #[serde(default)]
     pub impact: Option<ImpactDescription>,
+    #[serde(default)]
     pub reproduction: Option<ReproductionSteps>,
+    #[serde(default)]
     pub related_findings: Vec<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
     pub discovered_by: Option<String>,
+    #[serde(default)]
     pub stage_history: Vec<StageTransition>,
+    #[serde(default)]
     pub duplicate_status: Option<DuplicateStatus>,
+    #[serde(default)]
     pub scope_status: Option<ScopeStatus>,
     /// The structured proof backing this finding.
     ///

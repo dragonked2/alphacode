@@ -921,9 +921,22 @@ fn configure_shell_process(command: &mut TokioCommand) {
     crate::alphacode_base::platform::hide_helper_console(command.as_std_mut());
     // Captured Python output must not inherit the Windows ANSI code page.
     // Apply to both Git Bash and cmd.exe, including background commands.
+    //
+    // MSYS path conversion is disabled by default. Git Bash's MSYS runtime
+    // rewrites arguments that look like POSIX paths before handing them to
+    // native Windows programs: `/e/8718475559313` became `E:/8718…` and a
+    // query string `/?q=stoel` became `C:/Program Files/Git/?q=…`, so HTTP
+    // probes silently hit the wrong URL and returned bogus 400s until the
+    // session happened to set these variables by hand. The variables are
+    // honoured by both the MSYS and MSYS2 runtimes; cmd.exe ignores them.
+    // Native programs that need Windows paths get them written as
+    // `C:/…` (which conversion never touched anyway), and POSIX tools
+    // keep the `/c/…` spelling they understand.
     command
         .env("PYTHONIOENCODING", "utf-8")
-        .env("PYTHONUTF8", "1");
+        .env("PYTHONUTF8", "1")
+        .env("MSYS_NO_PATHCONV", "1")
+        .env("MSYS2_ARG_CONV_EXCL", "*");
 }
 
 fn build_shell_command(cmd_str: &str) -> TokioCommand {

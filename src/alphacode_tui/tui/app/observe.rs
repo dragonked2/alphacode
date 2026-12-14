@@ -131,6 +131,27 @@ impl App {
         self.refresh_todo_card_if_needed();
     }
 
+    /// Refresh the todo widgets after the cache was seeded from a bus event.
+    pub(super) fn refresh_after_todo_write_from_cache(&mut self, _session_id: &str) {
+        self.update_terminal_title();
+        self.refresh_todos_view_now();
+        self.refresh_pinned_todos_now();
+        self.todo_card_probed_at = None;
+        self.refresh_todo_card_if_needed();
+    }
+
+    /// Refresh the todo widgets after a server push for a remote session.
+    ///
+    /// The remote cache was just updated from the event, so this only rebuilds
+    /// the rendered views; it must not reload from the local (absent) file.
+    pub(super) fn refresh_after_remote_todo_push(&mut self, _session_id: &str) {
+        self.update_terminal_title();
+        self.refresh_todos_view_now();
+        self.refresh_pinned_todos_now();
+        self.todo_card_probed_at = None;
+        self.refresh_todo_card_if_needed();
+    }
+
     /// Surface private todo quality-gate decisions to the user without exposing
     /// their numeric thresholds to the model or the transcript.
     pub(super) fn note_todo_gate_result(

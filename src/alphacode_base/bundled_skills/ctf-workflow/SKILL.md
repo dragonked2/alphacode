@@ -25,6 +25,9 @@ authorized origins; observed headers and stack evidence; known credentials with
 their source (never publish them); endpoint/status map; open hypotheses with a
 discriminating next experiment and attempt budget; closed hypotheses and the
 evidence needed to reopen them; verified flags and platform confirmation.
+Supplied hints are allowed and recorded. External writeups and solution pages
+are off by default; use them only with explicit user authorization, record
+`external_solution_used: <source>`, and label the result as assisted.
 Checkpoint after every material finding and before changing hypotheses.
 
 Read server headers first. `X-Powered-By: Express` is evidence to investigate,

@@ -67,6 +67,24 @@ mod tests {
     }
 
     #[test]
+    fn verify_bug_bounty_spelling_and_token_aliases() {
+        // `bugbounty` was the spelling used in prompts and docs while clap
+        // only registered `bug-bounty`, so the documented command failed.
+        let args = Args::try_parse_from(["alphacode", "bugbounty", "list"]).unwrap();
+        assert!(matches!(args.command, Some(Command::BugBounty { .. })));
+
+        let args =
+            Args::try_parse_from(["alphacode", "bug-bounty", "token", "--scope", "example.com"])
+                .unwrap();
+        match args.command {
+            Some(Command::BugBounty {
+                command: BugBountyCommand::PrintToken { scope, .. },
+            }) => assert_eq!(scope, vec!["example.com".to_string()]),
+            other => panic!("unexpected parse: {other:?}"),
+        }
+    }
+
+    #[test]
     fn verify_update_command() {
         let args = Args::try_parse_from(["alphacode", "update"]).unwrap();
         assert!(matches!(args.command, Some(Command::Update)));

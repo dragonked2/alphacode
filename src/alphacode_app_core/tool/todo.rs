@@ -772,7 +772,9 @@ impl Tool for TodoTool {
         // deliberately handwritten. Never generate it from gate constants or
         // interpolate private thresholds, because that would teach the model
         // how to target the evaluator instead of reporting an honest assessment.
-        "Read or update structured todo items and optional goal-level assessments. For writes, each todo item must include id, content, status, priority, and confidence (0-100); include completion_confidence only when completed. Omit todos/plan/goals for a read."
+        "Read or update structured todo items and optional goal-level assessments. For writes, each todo item must include id, content, status, priority, and confidence (0-100); include completion_confidence only when completed. Omit todos/plan/goals for a read.
+
+Calibrate scores to evidence, not to mood: `confidence` is the probability, given the evidence you hold now, that this item will be completed correctly. Raise it as checks pass and lower it when a check fails; do not park it at a safe middle. A number that does not move while work progresses is not an assessment."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -811,13 +813,13 @@ impl Tool for TodoTool {
                                 "type": ["integer", "null"],
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "Confidence 0-100 that this todo can be completed correctly; null when unassessed. Reassess as evidence accumulates."
+                                "description": "Probability, 0-100, that this item will be completed correctly given the evidence you hold now; null when unassessed. Raise it only as concrete checks pass, lower it when one fails, and reassess every time evidence changes rather than leaving a stale mid-range value."
                             },
                             "completion_confidence": {
                                 "type": "integer",
                                 "minimum": 0,
                                 "maximum": 100,
-                                "description": "Self-assessed confidence, 0-100, that this todo was completed correctly. Use only for completed items."
+                                "description": "Probability, 0-100, that this completed item is actually correct, judged against the checks or observations you ran (not against how finished it feels). Use only for completed items; it should track the specific validation performed."
                             }
                         }
                     }

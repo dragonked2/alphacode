@@ -116,6 +116,7 @@
 //! 17. **A long `MAX_RETRIES` comment claimed 2 attempts** for a loop that
 //!     runs 3; the comment now matches the code.
 
+use super::readable;
 use super::{Tool, ToolContext, ToolOutput};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -682,7 +683,7 @@ impl Tool for BrowserTool {
             ("all_frames", json!({"type": "boolean"})),
             (
                 "selector",
-                json!({"type": "string", "description": "CSS selector for the target element. Used by click, hover, type, select, scroll, and as the drag source for drag_and_drop."}),
+                json!({"type": "string", "description": "CSS selector for the target element. Used by click, hover, type, select, scroll, and as the drag source for drag_and_drop. For get_content with text/markdown, a simple selector (tag, tag#id, tag.class) limits extraction to that subtree."}),
             ),
             (
                 "text",
@@ -789,7 +790,7 @@ impl Tool for BrowserTool {
             json!({
                 "type": "string",
                 "enum": ["annotated", "text", "html", "title", "markdown", "md"],
-                "description": "Output format for get_content. markdown/md are compatibility aliases for readable annotated content, not a Markdown conversion."
+                "description": "Output format for get_content. text returns readable plain text, markdown/md add heading, list, and link structure, html returns the raw document, annotated keeps element references."
             }),
         );
         properties.insert(
@@ -1556,6 +1557,9 @@ async fn execute_firefox_action(
         if action == "get_content" && input.format.as_deref() == Some("title") {
             retain_content_titles(&mut result);
         } else {
+            if action == "get_content" {
+                extract_readable_content(&mut result, input);
+            }
             cap_browser_page_content(&mut result, content_limit(input));
         }
     }
@@ -2537,21 +2541,16 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             params.insert("textMaxChars".into(), json!(max_length));
         }
         "get_content" => {
-            let requested = input.format.as_deref().unwrap_or_else(|| {
-                if input.action.trim() == "html" {
-                    "html"
-                } else {
-                    "text"
-                }
-            });
+            let requested = requested_content_format(input);
             let format = match requested {
-                "annotated" | "html" | "text" => requested,
-                // Older clients request markdown. Annotated content preserves
-                // readable structure and element references without executing JS.
-                "markdown" | "md" => "annotated",
+                "annotated" => "annotated",
+                // Text is extracted in Rust from the raw document: the content
+                // script's own text is CSS-dominated on script-heavy pages.
+                "text" | "markdown" | "md" => "html",
+                "html" => "html",
                 "textFast" | "title" => "text",
                 other => anyhow::bail!(
-                    "Unsupported get_content format '{other}'. Use annotated, text, html, or title."
+                    "Unsupported get_content format '{other}'. Use annotated, text, markdown, html, or title."
                 ),
             };
             params.insert("format".into(), json!(format));
@@ -3951,6 +3950,95 @@ fn retain_content_titles(value: &mut Value) {
 /// Cap page-body fields locally as a fallback for bridge versions that do not
 /// honor `maxChars`. This keeps the rendered text and the attached metadata
 /// bounded by the same limit.
+/// Which content shape the caller asked `get_content` for.
+fn requested_content_format(input: &BrowserInput) -> &str {
+    input.format.as_deref().unwrap_or_else(|| {
+        if input.action.trim() == "html" {
+            "html"
+        } else {
+            "text"
+        }
+    })
+}
+
+/// Turn a raw HTML document from `get_content` into readable text.
+///
+/// `text` and `markdown` both request the raw document from the bridge and are
+/// extracted here, because the content script's own `text` still carries
+/// stylesheet and markup noise on script-heavy pages. `html` is the escape
+/// hatch and is returned untouched, and `annotated` keeps its element
+/// references, so neither is rewritten.
+fn extract_readable_content(result: &mut Value, input: &BrowserInput) {
+    let (markdown, raw) = match requested_content_format(input) {
+        "markdown" | "md" => (true, false),
+        "text" | "textFast" => (false, false),
+        "html" => (false, true),
+        _ => return,
+    };
+    if raw {
+        return;
+    }
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let Some(html) = object
+        .get("content")
+        .or_else(|| object.get("html"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    if !readable::looks_like_html(&html) {
+        return;
+    }
+
+    let mut note = String::new();
+    let selector = input
+        .selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|selector| !selector.is_empty());
+    let source = match selector {
+        Some(selector) => match readable::select_fragment(&html, selector) {
+            Some(fragment) => fragment,
+            None => {
+                note.push_str(&format!(
+                    "\n\n[selector '{selector}' is not supported for local extraction; showing the whole page]"
+                ));
+                html.as_str()
+            }
+        },
+        None => html.as_str(),
+    };
+
+    let text = if markdown {
+        readable::html_to_markdown(source)
+    } else {
+        readable::html_to_text(source)
+    };
+    if text.trim().is_empty() {
+        // An empty extraction is worse than the document: the page is either a
+        // client-rendered shell or markup this parser does not understand.
+        note.push_str(
+            "\n\n[no readable text extracted from the document; the page may render client-side — use action='snapshot']",
+        );
+        object.insert("content".into(), Value::String(format!("{html}{note}")));
+        return;
+    }
+    if readable::is_spa_shell(&html, &text) {
+        note.push_str(&format!(
+            "\n\n[client-rendered page: {} script tags and little static text; action='snapshot' shows the rendered DOM]",
+            readable::script_count(&html)
+        ));
+    }
+
+    for key in ["content", "html", "text", "body"] {
+        object.remove(key);
+    }
+    object.insert("content".into(), Value::String(format!("{text}{note}")));
+}
+
 fn cap_browser_page_content(value: &mut Value, limit: usize) {
     const CONTENT_KEYS: &[&str] = &["content", "text", "html", "body"];
     match value {

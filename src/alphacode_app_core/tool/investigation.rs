@@ -170,7 +170,17 @@ struct Input {
     artifact_name: String,
     #[serde(default)]
     artifact: Value,
-    finding: Option<crate::alphacode_security_core::Finding>,
+    /// Kept as a raw value so a shape error can be answered with the
+    /// complete template instead of serde's one-field-at-a-time report;
+    /// the `finalize_finding` arm does the typed parse.
+    finding: Option<Value>,
+    /// finding_template: class to put in the template. Falls back to the
+    /// lead's category, then to a generic class.
+    #[serde(default)]
+    vuln_class: Option<String>,
+    /// finding_template: parameter to put in the template.
+    #[serde(default)]
+    parameter: Option<String>,
     edge: Option<crate::alphacode_security_core::investigation::VerifiedTransition>,
     /// Operator engagement token. Consulted only to *match* the installed grant;
     /// it cannot create one, and the tool input never becomes policy on its own.
@@ -375,6 +385,379 @@ impl InvestigationTool {
     }
 }
 
+/// Canonical vulnerability classes accepted by `VulnerabilityClass`.
+fn vuln_class_schema() -> Value {
+    json!({
+        "description": "Canonical snake_case class. Anything else must be {\"custom\": \"name\"}.",
+        "oneOf": [
+            {"type": "string", "enum": [
+                "sql_injection", "nosql_injection", "command_injection", "ldap_injection",
+                "xss", "dom_xss", "xxe", "ssti", "authentication_bypass", "session_fixation",
+                "weak_password_policy", "mfa_bypass", "idor_bola", "bfla", "privilege_escalation",
+                "cross_tenant_access", "business_logic_flaw", "race_condition",
+                "payment_manipulation", "workflow_bypass", "sensitive_data_exposure",
+                "information_disclosure", "misconfiguration", "insecure_deserialization",
+                "open_redirect", "csrf", "cors_misconfiguration", "clickjacking", "ssrf",
+                "file_upload", "path_traversal", "lfi", "cryptographic_weakness",
+                "insecure_storage", "prototype_pollution", "graphql_injection", "jwt_attack",
+                "websocket_hijacking", "subdomain_takeover", "cache_poisoning",
+                "http_request_smuggling", "oauth_misconfiguration", "saml_injection",
+                "ldap_injection_advanced", "template_injection", "esi_injection",
+                "http_response_splitting", "session_race_condition", "mass_assignment",
+                "insecure_direct_object_reference", "server_side_request_forgery",
+                "client_side_request_forgery", "dom_clobbering", "post_message_vulnerability",
+                "web_cache_deception", "host_header_injection", "password_reset_poisoning",
+                "email_header_injection", "unicode_normalization", "buffer_overflow",
+                "integer_overflow", "format_string", "use_after_free", "double_free",
+                "race_condition_file", "symlink_attack", "hardcoded_credentials",
+                "weak_cryptography", "insufficient_logging", "excessive_data_exposure",
+                "improper_input_validation", "missing_authorization", "broken_access_control",
+                "security_misconfiguration", "vulnerable_components", "insufficient_monitoring",
+                "api_abuse", "rate_limit_bypass", "pagination_abuse", "filter_bypass",
+                "encoding_bypass", "waf_bypass"
+            ]},
+            {
+                "type": "object",
+                "required": ["custom"],
+                "properties": {"custom": {"type": "string"}}
+            }
+        ]
+    })
+}
+
+fn finding_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "finalize_finding: complete Finding tied to a proof-checked lead. Seven validation gates and class-proof apply. Tag proof artifacts (e.g. proof_artifact:cross_actor_object); missing required proof downgrades to an observation. Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified.",
+        "required": ["id", "stage", "title", "vuln_class", "target"],
+        "properties": {
+            "id": {"type": "string"},
+            "stage": {"type": "string", "enum": [
+                "observation", "hypothesis", "candidate", "reproduction", "validation",
+                "impact_confirmation", "duplicate_analysis", "program_check",
+                "confirmed_finding", "report", "blocked", "rejected"
+            ]},
+            "title": {"type": "string"},
+            "vuln_class": vuln_class_schema(),
+            "target": {"type": "string"},
+            "method": {"type": ["string", "null"]},
+            "endpoint": {"type": ["string", "null"]},
+            "parameter": {"type": ["string", "null"]},
+            "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
+            "confidence": {"type": "string", "enum": ["low", "medium", "high", "certain"]},
+            "auth_context": {"type": "string", "description": "Who the request spoke as; defaults to `unknown`."},
+            "boundary_violations": {"type": "array", "items": {
+                "type": "object",
+                "required": ["boundary_type", "description", "evidence"],
+                "properties": {
+                    "boundary_type": {"type": "string"},
+                    "description": {"type": "string"},
+                    "evidence": {"type": "string"}
+                }
+            }},
+            "impact": {"type": "object", "properties": {
+                "confidentiality": {"type": ["string", "null"]},
+                "integrity": {"type": ["string", "null"]},
+                "availability": {"type": ["string", "null"]},
+                "business_impact": {"type": ["string", "null"]},
+                "affected_users": {"type": ["string", "null"]},
+                "data_sensitivity": {"type": ["string", "null"]}
+            }},
+            "reproduction": {"type": "object", "required": [
+                "preconditions", "steps", "expected_behavior", "actual_behavior", "success_indicator"
+            ], "properties": {
+                "preconditions": {"type": "array", "items": {"type": "string"}},
+                "steps": {"type": "array", "items": {"type": "string"}},
+                "expected_behavior": {"type": "string"},
+                "actual_behavior": {"type": "string"},
+                "success_indicator": {"type": "string"}
+            }},
+            "related_findings": {"type": "array", "items": {"type": "string"}},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "notes": {"type": "array", "items": {"type": "string"}},
+            "discovered_by": {"type": ["string", "null"]},
+            "stage_history": {"type": "array", "items": {"type": "object"}},
+            "duplicate_status": {"type": "object"},
+            "scope_status": {"type": "object"},
+            "proof": proof_schema(),
+            "terminal_reason": {"type": ["string", "null"]}
+        }
+    })
+}
+
+fn proof_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "ProofObject referencing exchanges captured by this engagement; assertions alone cannot pass.",
+        "required": ["finding_id", "expected_behavior", "observed_behavior"],
+        "properties": {
+            "finding_id": {"type": "string"},
+            "expected_behavior": {"type": "string"},
+            "observed_behavior": {"type": "string"},
+            "reproduction": {"type": "array", "items": {
+                "type": "object",
+                "required": ["action", "expected_observation"],
+                "properties": {
+                    "action": {"type": "string"},
+                    "expected_observation": {"type": "string"},
+                    "tool": {"type": ["string", "null"]}
+                }
+            }},
+            "test_exchange": {"type": "object", "description": "HttpExchange captured by this engagement."},
+            "baseline": {"type": "object", "description": "BaselineComparison: label, baseline and treatment exchanges, difference."},
+            "effect": {"type": "object", "description": "ProofEffect: json_field, header, or body_marker."}
+        }
+    })
+}
+
+fn root_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "DedupCandidate; finding_id must be a proof-checked lead ID.",
+        "required": ["finding_id", "root_cause", "vuln_class", "title"],
+        "properties": {
+            "finding_id": {"type": "string"},
+            "root_cause": {
+                "type": "object",
+                "required": ["invariant", "boundary", "operation", "code_path"],
+                "properties": {
+                    "invariant": {"type": "string", "enum": [
+                        "object_ownership", "role_privilege", "tenant_isolation", "authentication",
+                        "code_execution", "injection_resistance", "confidentiality_boundary",
+                        "integrity_boundary", "availability", "information_disclosure",
+                        "session_integrity", "other"
+                    ]},
+                    "boundary": {"type": "string", "description": "Boundary crossed, e.g. tenant, user, admin."},
+                    "operation": {
+                        "description": "read, write, delete, or {\"named\": \"export\"} for a specific sub-operation.",
+                        "oneOf": [
+                            {"type": "string", "enum": ["read", "write", "delete"]},
+                            {"type": "object", "required": ["named"], "properties": {"named": {"type": "string"}}}
+                        ]
+                    },
+                    "code_path": {"type": "string"}
+                }
+            },
+            "vuln_class": vuln_class_schema(),
+            "title": {"type": "string"},
+            "endpoint": {"type": ["string", "null"]},
+            "code_path_shared_confirmed": {"type": "boolean", "description": "Defaults to false; merge is refused while unconfirmed."}
+        }
+    })
+}
+
+fn edge_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "chain: VerifiedTransition with distinct validated endpoints, independent proof and evidence receipts",
+        "required": ["from", "to", "prerequisite", "capability", "evidence", "verified_at"],
+        "properties": {
+            "from": {"type": "string"},
+            "to": {"type": "string"},
+            "prerequisite": {"type": "string"},
+            "capability": {"type": "string"},
+            "evidence": {"type": "array", "items": {"type": "string"}},
+            "verified_at": {"type": "string"}
+        }
+    })
+}
+
+/// Strictly required top-level keys of a serialized `Finding`.
+///
+/// Kept next to [`finding_template`] so the hint, the template and the
+/// struct's own `required` schema cannot drift apart: the template is
+/// round-tripped through serde in a unit test, which fails the moment a
+/// new non-defaulted field is added to `Finding` without teaching the
+/// template about it.
+const REQUIRED_FINDING_FIELDS: &[&str] = &["id", "stage", "title", "vuln_class", "target"];
+
+/// Parse a model-supplied class name into the canonical enum.
+///
+/// Unknown names stay explicit (`Custom`) instead of silently becoming
+/// a different class: the class decides which proof artifact the
+/// class-proof gate demands, so guessing here would demand the wrong
+/// evidence.
+fn vulnerability_class_from(name: &str) -> crate::alphacode_security_core::VulnerabilityClass {
+    use crate::alphacode_security_core::VulnerabilityClass;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return VulnerabilityClass::Custom("unspecified".to_string());
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace([' ', '-'], "_");
+    serde_json::from_value::<VulnerabilityClass>(Value::String(normalized.clone()))
+        .unwrap_or(VulnerabilityClass::Custom(normalized))
+}
+
+/// A complete, serde-valid `Finding` skeleton.
+///
+/// Every field is present with a usable placeholder, so a caller never
+/// has to discover the shape one "missing field" error at a time. When
+/// `lead` is supplied the identity-bearing fields (`id`, `target`,
+/// `endpoint`) are already bound to the proof-checked lead, which is
+/// what `finalize_finding` requires them to match.
+fn finding_template(
+    lead: Option<&InvestigationLead>,
+    class_name: &str,
+    parameter: Option<&str>,
+) -> crate::alphacode_security_core::Finding {
+    use crate::alphacode_security_core::{
+        BoundaryViolation, Confidence, Finding, FindingStage, ImpactDescription, ReproductionSteps,
+        Severity, StageTransition,
+    };
+    let class = vulnerability_class_from(class_name);
+    let (id, target, endpoint) = match lead {
+        Some(lead) => (
+            lead.id.clone(),
+            lead.asset.clone(),
+            Some(lead.asset.clone()),
+        ),
+        None => (
+            "<lead_id from propose>".to_string(),
+            "<asset or endpoint URL>".to_string(),
+            Some("<asset or endpoint URL>".to_string()),
+        ),
+    };
+    let mut finding = Finding::new(
+        id,
+        format!("<one-line {} claim>", class.as_str()),
+        class,
+        target,
+    );
+    let now = chrono::Utc::now().to_rfc3339();
+    finding.stage = FindingStage::Validation;
+    finding.stage_history = vec![StageTransition {
+        from: None,
+        to: FindingStage::Validation,
+        timestamp: now,
+        reason: "canonical finding template".to_string(),
+    }];
+    finding.method = Some("GET".to_string());
+    finding.endpoint = endpoint;
+    finding.parameter = Some(
+        parameter
+            .map(str::to_string)
+            .unwrap_or_else(|| "<parameter, or null>".to_string()),
+    );
+    finding.severity = Severity::High;
+    finding.confidence = Confidence::High;
+    finding.auth_context = "<who the request spoke as>".to_string();
+    finding.boundary_violations = vec![BoundaryViolation {
+        boundary_type: "<object_ownership | tenant | role | ...>".to_string(),
+        description: "<which security boundary was crossed>".to_string(),
+        evidence: "<receipt id or proof exchange>".to_string(),
+    }];
+    finding.impact = Some(ImpactDescription {
+        confidentiality: Some("<what was disclosed>".to_string()),
+        integrity: None,
+        availability: None,
+        business_impact: Some("<why it matters>".to_string()),
+        affected_users: Some("<who is affected>".to_string()),
+        data_sensitivity: Some("<public | internal | pii | secret>".to_string()),
+    });
+    finding.reproduction = Some(ReproductionSteps {
+        preconditions: vec!["<owned fixture or named httpflow session>".to_string()],
+        steps: vec![
+            "<first request>".to_string(),
+            "<second request that should be denied>".to_string(),
+        ],
+        expected_behavior: "<what a secure system does>".to_string(),
+        actual_behavior: "<what was observed>".to_string(),
+        success_indicator: "<the discriminating marker>".to_string(),
+    });
+    finding.discovered_by = Some("alphacode".to_string());
+    finding.tags = vec!["<proof_artifact:kind when the class requires one>".to_string()];
+    finding
+}
+
+/// Full-shape explanation for a `finding` that failed to deserialize.
+///
+/// Serde names exactly one defect per attempt, so a caller that only sees
+/// the serde error needs seven more calls to learn the shape. This prints
+/// the complete template (valid by construction) alongside the required
+/// keys and the fields that have defaults.
+fn finding_shape_hint(lead: Option<&InvestigationLead>) -> String {
+    let template = finding_template(lead, "security_misconfiguration", None);
+    let rendered = serde_json::to_string_pretty(&template)
+        .unwrap_or_else(|_| "{\"id\":\"...\",\"stage\":\"validation\"}".to_string());
+    let lead_note = lead
+        .map(|lead| {
+            format!(
+                "\nThis lead is `{}` on `{}`: `id` must equal the lead id and `endpoint` must equal its asset.",
+                lead.id, lead.asset
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "The `finding` object is a struct-of-structs, not free-form prose. Required top-level \
+         fields: {}. Fields with defaults may be omitted: severity, confidence, auth_context, \
+         boundary_violations, related_findings, tags, notes, proof, terminal_reason. Optional but \
+         shaped: method/endpoint/parameter (string or null), impact (object or null), reproduction \
+         (object or null), discovered_by (string or null), stage_history (array), \
+         duplicate_status/scope_status (object or null). `finalize_finding` overwrites `proof` \
+         with the recorded proof of the lead, so `proof` may be omitted.{lead_note}\n\n\
+         Canonical template (replace every <...> placeholder):\n{rendered}\n\n\
+         Call `investigation` action=\"finding_template\" with lead_id=\"...\" to get this bound \
+         to a real lead.",
+        REQUIRED_FINDING_FIELDS.join(", ")
+    )
+}
+
+/// Receipts that best explain an unknown `evidence_id`.
+///
+/// Preference order: receipts belonging to the named lead, then receipts
+/// whose id shares a prefix with what was supplied, then the most
+/// recently completed receipts. Bounded, because the full ledger can be
+/// thousands of entries.
+fn closest_receipts(
+    calls: &std::collections::BTreeMap<String, runtime::CallReceipt>,
+    evidence_id: &str,
+    lead_id: &str,
+    limit: usize,
+) -> Vec<String> {
+    let lead_suffix = format!(":{lead_id}:experiment");
+    let mut scored: Vec<(u8, Option<&String>, &String)> = calls
+        .iter()
+        .map(|(id, receipt)| {
+            let same_lead = !lead_id.is_empty() && id.ends_with(&lead_suffix);
+            let shares = !evidence_id.is_empty()
+                && (id.contains(evidence_id) || evidence_id.contains(id.as_str()));
+            let score = u8::from(same_lead) * 2 + u8::from(shares);
+            (score, receipt.completed_at.as_ref(), id)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, id)| id.clone())
+        .collect()
+}
+
+/// Human-readable receipt suggestions for a refused evidence id.
+fn receipt_listing(
+    calls: &std::collections::BTreeMap<String, runtime::CallReceipt>,
+    evidence_id: &str,
+    lead_id: &str,
+) -> String {
+    let candidates = closest_receipts(calls, evidence_id, lead_id, 8);
+    if candidates.is_empty() {
+        "No receipt has been recorded in this engagement yet.".to_string()
+    } else {
+        format!(
+            "Closest recorded receipts:\n{}",
+            candidates
+                .iter()
+                .map(|id| format!("  - {id}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    }
+}
+
 #[async_trait]
 impl Tool for InvestigationTool {
     fn name(&self) -> &str {
@@ -386,10 +769,10 @@ impl Tool for InvestigationTool {
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","enum":["start","authorize","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","export"]},
+            "action":{"type":"string","enum":["start","authorize","scope","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","finding_template","export"]},
             "engagement_token":{"type":"string","description":"authorize: operator-issued engagement token. It matches an already-installed grant; it cannot create or widen one. Install a grant out-of-band with `alphacode bugbounty --print-token`."},
-            "finding":{"type":"object","description":"finalize_finding: complete Finding tied to a proof-checked lead. Seven validation gates and class-proof apply. Tag proof artifacts (e.g. proof_artifact:cross_actor_object); missing required proof downgrades to an observation. Installed scope rejects out-of-scope endpoints; absent policy records scope-unverified."},
-            "edge":{"type":"object","description":"chain: VerifiedTransition with distinct validated endpoints, independent proof and evidence receipts"},
+            "finding":finding_schema(),
+            "edge":edge_schema(),
             "artifact_name":{"type":"string","description":"hunt_artifact: declared exit artifact for the current phase"},
             "artifact":{"description":"JSON value or Markdown text for hunt_artifact"},
             "outcome":{"type":"string","enum":["control_works","control_bypassed","finding","invalid","observation"]},
@@ -398,12 +781,14 @@ impl Tool for InvestigationTool {
             "in_scope":{"type":"array","items":{"type":"string"},"description":"Assets to record for this engagement. This never installs or widens scope: it is accepted only when the session already has an operator-installed engagement scope, and the installed policy alone decides what is authorized."},
             "out_of_scope":{"type":"array","items":{"type":"string"}},
             "category":{"type":"string"},"claim":{"type":"string"},"expected":{"type":"string"},
-            "steps":{"type":"array","items":{"type":"string"}},"tool":{"type":"string"},"input":{"type":"object"},
-            "evidence_id":{"type":"string","description":"Actual tool-call receipt ID, returned by execute."},
+            "steps":{"type":"array","items":{"type":"string"}},"tool":{"type":"string","description":"Action=plan: required. The one direct tool this plan will execute, by registry name (e.g. rawhttp, httpflow, browser, bash). investigation, batch, bg, and swarm are orchestration and are rejected."},"input":{"type":"object"},
+            "evidence_id":{"type":"string","description":"Actual tool-call receipt ID, returned by execute and listed by action=receipts. Exact ID, never a label."},
+            "vuln_class":{"type":"string","description":"finding_template: canonical class for the template (defaults to the lead's category)."},
+            "parameter":{"type":"string","description":"finding_template: parameter to put in the template."},
             "supports":{"type":"boolean"},"reason":{"type":"string"},
             "status":{"type":"string","enum":["hypothesized","investigating","blocked","rejected","inconclusive","paused","supported"]},
-            "proof":{"type":"object","description":"ProofObject referencing exchanges captured by this engagement; assertions alone cannot pass."},
-            "root":{"type":"object","description":"DedupCandidate; finding_id must be a proof-checked lead ID."},
+            "proof":proof_schema(),
+            "root":root_schema(),
             "max_cost":{"type":"integer","minimum":0,"description":"Optional next-selection utility-cost ceiling; does not alter authorization or engagement budgets."},
             "max_risk":{"type":"integer","minimum":0,"description":"Optional next-selection risk ceiling."},
             "priority":{"type":"object","description":"Action=prioritize: relative planning estimates only, never evidence confidence or authorization.","required":["information_gain","impact_potential","cost","risk"],"properties":{
@@ -412,7 +797,7 @@ impl Tool for InvestigationTool {
             }},
             "experiment":{"type":"object","description":"Optional structured plan on action=plan. Records controls and caps actual planned dispatches before execution; keep expected identical to expected_secure_behavior.","required":["expected_secure_behavior","positive_control","negative_control","success_oracle","reopen_condition","request","attempt_budget"],"properties":{
                 "expected_secure_behavior":{"type":"string"},"positive_control":{"type":"string"},"negative_control":{"type":"string"},"success_oracle":{"type":"string"},"reopen_condition":{"type":"string"},
-                "attempt_budget":{"type":"integer","minimum":1,"maximum":32},
+                "attempt_budget":{"type":"integer","minimum":1,"maximum":254,"description":"Plan-local dispatch cap. Deep IDOR/SSRF/race matrices legitimately need 100+ attempts; the core ceiling is 254."},
                 "request":{"type":"object","required":["method","workflow_state","dimension"],"properties":{
                     "method":{"type":"string"},"actor_label":{"type":["string","null"]},"object_owner_label":{"type":["string","null"]},"workflow_state":{"type":"string"},
                     "dimension":{"type":"string","enum":["identity","ownership","tenant","method","api_version","workflow_state","content_type","cache"]}
@@ -561,7 +946,21 @@ impl Tool for InvestigationTool {
                     installed_concurrency,
                     chrono::Utc::now(),
                 )
-                .map_err(|refusal| anyhow::anyhow!(refusal.message()))?;
+                .map_err(|refusal| {
+                    // Echo the grant's actual limits: a pacing refusal used
+                    // to name only the number in the refusal, leaving the
+                    // grant's rate/concurrency/expiry invisible unless the
+                    // caller read the token file off disk.
+                    anyhow::anyhow!(
+                        "{}\nInstalled grant: {}, {} rps, {} concurrent, expires {}. \
+                         Inspect the active policy with `investigation` action=\"scope\".",
+                        refusal.message(),
+                        grant.describe(),
+                        grant.max_rate_rps,
+                        grant.max_concurrent,
+                        grant.expires_at
+                    )
+                })?;
                 let summary = authorized.summary();
                 let grant_record = crate::tool::scope::ScopeGrant::new(
                     format!("operator_engagement_token:{}", grant.issued_by),
@@ -599,7 +998,133 @@ impl Tool for InvestigationTool {
             "hunt_status" => {
                 let phase = runtime::hunt_phase(&ctx.session_id)?;
                 let state = runtime::read(&ctx.session_id)?;
-                json!({"phase":phase.phase(),"required_exit_artifacts":phase.phase().artifacts(),"time_cap_seconds":phase.phase().time_cap_seconds(state.as_ref().and_then(|state| state.session_guard.as_ref().map(|guard| guard.time_budget_seconds)).unwrap_or(10800)),"operator_decision":state.as_ref().and_then(|state| state.last_operator_decision.clone()),"scope_grant":state.as_ref().and_then(|state| state.scope_grant.clone()),"evidence_unrecorded_network_calls":state.as_ref().map(|state| state.unrecorded_network_calls).unwrap_or(0)})
+                let guard_budget = state
+                    .as_ref()
+                    .and_then(|state| state.session_guard.as_ref())
+                    .map(|guard| guard.time_budget_seconds)
+                    .unwrap_or(10800);
+                let time_cap = phase.phase().time_cap_seconds(guard_budget);
+                let elapsed = state
+                    .as_ref()
+                    .and_then(|state| state.phase_started_at)
+                    .map(|at| {
+                        chrono::Utc::now()
+                            .signed_duration_since(at)
+                            .num_seconds()
+                            .max(0) as u64
+                    })
+                    .unwrap_or(0);
+                let remaining = time_cap.saturating_sub(elapsed);
+                // Budgets were tracked but only visible after they ran out:
+                // the hunt discovered its ceiling by failing at it. Surface
+                // every dimension with its limit, plus a wrap-up instruction
+                // once the ceiling is near, so the last calls go to
+                // recording and reporting instead of a fresh probe.
+                let budget = state.as_ref().map(|state| {
+                    json!({
+                        "exhausted": state.ledger.exhausted(),
+                        "pressure": state.ledger.pressure(),
+                        "tool_calls": {"used": state.ledger.tool_calls, "limit": state.ledger.tool_call_budget},
+                        "network_requests": {"used": state.ledger.network_requests, "limit": state.ledger.network_budget},
+                        "model_calls": {"used": state.ledger.model_calls, "limit": state.ledger.model_call_budget},
+                        "tokens": {"used": state.ledger.tokens_used, "limit": state.ledger.tokens_budget},
+                        "wall_clock_seconds": {"used": state.ledger.wall_clock_secs, "limit": state.ledger.wall_clock_budget_secs},
+                    })
+                });
+                let wrap_up = if remaining == 0
+                    || budget
+                        .as_ref()
+                        .is_some_and(|budget| budget["exhausted"] == true)
+                {
+                    "Budget exhausted: stop starting probes, record each dead end with its reason, advance the phase, and export the engagement."
+                } else if remaining <= time_cap / 10
+                    || state
+                        .as_ref()
+                        .is_some_and(|state| state.ledger.pressure() >= 0.8)
+                {
+                    "Budget nearly spent: prefer the next ranked hypothesis, record outcomes as you go, and prepare the report."
+                } else {
+                    ""
+                };
+                json!({"phase":phase.phase(),"required_exit_artifacts":phase.phase().artifacts(),"time_cap_seconds":time_cap,"phase_elapsed_seconds":elapsed,"phase_time_remaining_seconds":remaining,"budget":budget,"wrap_up":wrap_up,"operator_decision":state.as_ref().and_then(|state| state.last_operator_decision.clone()),"scope_grant":state.as_ref().and_then(|state| state.scope_grant.clone()),"evidence_unrecorded_network_calls":state.as_ref().map(|state| state.unrecorded_network_calls).unwrap_or(0)})
+            }
+            // What this session is actually authorized to touch, and how it
+            // is paced. The grant used to be visible only by reading the
+            // token file from disk, so a pacing refusal ("requested pacing
+            // exceeds grant") named a number the caller could not inspect.
+            "scope" => {
+                let grant = super::scope::session_scope_grant(&ctx.session_id);
+                let policy_view = installed_policy.as_ref().map(|policy| {
+                    json!({
+                        "summary": policy.summary(),
+                        "fail_closed": policy.fail_closed,
+                        "in_scope": policy.in_scope.iter().map(|pattern| pattern.describe()).collect::<Vec<_>>(),
+                        "out_of_scope": policy.out_of_scope.iter().map(|pattern| pattern.describe()).collect::<Vec<_>>(),
+                        "excluded_vuln_classes": policy.excluded_vuln_classes,
+                        "max_rate_rps": policy.max_rate_rps,
+                        "max_concurrent": policy.max_concurrent,
+                        "host_pacing": policy.host_pacing,
+                    })
+                });
+                json!({
+                    "installed": installed_policy.is_some(),
+                    "policy": policy_view,
+                    "grant": grant,
+                    "grant_file": crate::alphacode_security_core::engagement_grant::grant_path()
+                        .map(|path| path.display().to_string()),
+                    "how_to_install": "Operator: `alphacode bug-bounty --print-token --scope <host-or-url> [--rate N] [--concurrency N]` (alias: `alphacode bugbounty ...`). Agent: `investigation` action=\"authorize\" with engagement_token, optionally narrowing with in_scope.",
+                    "rules": "The installed policy alone decides authorization. A request may narrow it but never widen it. Exclusions always win, and pacing is part of the authorization.",
+                })
+            }
+            // Receipt discovery. `attach` used to fail with a bare "unknown
+            // tool receipt" and no way to learn the runtime's exact IDs,
+            // which made a verified finding impossible to record.
+            "receipts" => {
+                let state = runtime::read(&ctx.session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                let lead_filter = params.lead_id.trim();
+                let mut rows: Vec<(Option<String>, String, Value)> = state
+                    .calls
+                    .iter()
+                    .filter(|(id, _)| lead_filter.is_empty() || id.contains(lead_filter))
+                    .map(|(id, receipt)| {
+                        let invalid = state.invalid_measurements.contains(id);
+                        (
+                            receipt.completed_at.clone(),
+                            id.clone(),
+                            json!({
+                                "receipt_id": id,
+                                "tool": receipt.tool,
+                                "finished": receipt.finished,
+                                "failed": receipt.failed,
+                                "invalid_measurement": invalid,
+                                "usable_as_evidence": receipt.finished && !receipt.failed && !invalid,
+                                "completed_at": receipt.completed_at,
+                                "sha256": receipt.sha256,
+                                "elapsed_ms": receipt.elapsed_ms,
+                            }),
+                        )
+                    })
+                    .collect();
+                // Newest completed first; unfinished receipts last.
+                rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let receipts: Vec<Value> = rows.into_iter().map(|(_, _, row)| row).collect();
+                let requested = if params.evidence_id.trim().is_empty() {
+                    Value::Null
+                } else {
+                    json!({
+                        "receipt_id": params.evidence_id,
+                        "receipt": state.calls.get(&params.evidence_id),
+                    })
+                };
+                json!({
+                    "count": receipts.len(),
+                    "receipts": receipts,
+                    "in_flight": state.in_flight,
+                    "requested": requested,
+                    "archive": "finished receipts drained past the cap live in hunt/receipts-archive.jsonl",
+                    "note": "Use `receipt_id` verbatim as `evidence_id` in attach, record_attempt, classify_control or verify. Only usable_as_evidence=true receipts can support a finding.",
+                })
             }
             "hunt_artifact" => {
                 let phase = runtime::hunt_phase(&ctx.session_id)?;
@@ -764,11 +1289,60 @@ impl Tool for InvestigationTool {
                     json!({"chain":"controlled transition verified; impact interpretation still requires review"}),
                 )
             })?,
+            // Print the complete object `finalize_finding` expects, bound
+            // to a real lead when one is named. Replaces learning the
+            // shape one serde error at a time.
+            "finding_template" => {
+                let state = runtime::read(&ctx.session_id)?;
+                let lead = state
+                    .as_ref()
+                    .and_then(|state| state.research.investigation.leads().get(&params.lead_id));
+                let class_name = params
+                    .vuln_class
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| lead.map(|lead| lead.category.as_str()))
+                    .unwrap_or("security_misconfiguration");
+                let template = finding_template(lead, class_name, params.parameter.as_deref());
+                let serialized = serde_json::to_value(&template)?;
+                // Round-trip through the exact parse finalize uses, so a
+                // template that finalize would reject on shape can never
+                // be printed as canonical.
+                serde_json::from_value::<crate::alphacode_security_core::Finding>(
+                    serialized.clone(),
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("internal finding template does not round-trip: {error}")
+                })?;
+                json!({
+                    "lead_id": lead.map(|lead| lead.id.clone()),
+                    "endpoint": template.endpoint,
+                    "required_top_level": REQUIRED_FINDING_FIELDS,
+                    "template": serialized,
+                    "usage": "Replace every <...> placeholder. finalize_finding requires id == lead_id and endpoint == the lead's asset, and overwrites proof with the lead's recorded proof.",
+                    "next": "investigation action=\"finalize_finding\" with lead_id and finding=<template>",
+                })
+            }
             "finalize_finding" => runtime::update(&ctx.session_id, |state| {
-                let mut finding = params
-                    .finding
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("finding required"))?;
+                // Parse the raw value here rather than in `Input`: serde
+                // reports one missing field per attempt, which turned a
+                // single malformed finding into eight failed calls. A
+                // shape error now answers with the complete, valid
+                // template instead of the next field name.
+                let raw = params.finding.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "finding required; call `investigation` action=\"finding_template\" \
+                         for a complete lead-bound object"
+                    )
+                })?;
+                let mut finding: crate::alphacode_security_core::Finding =
+                    serde_json::from_value(raw).map_err(|error| {
+                        let lead = state.research.investigation.leads().get(&params.lead_id);
+                        anyhow::anyhow!(
+                            "invalid `finding`: {error}\n\n{}",
+                            finding_shape_hint(lead)
+                        )
+                    })?;
                 let proof = state
                     .proofs
                     .get(&params.lead_id)
@@ -848,11 +1422,15 @@ impl Tool for InvestigationTool {
                         runtime::ScopeVerification::UnverifiedNoPolicy
                     ),
                 });
+                // Emit the machine-parseable line from the tool that owns
+                // the finding, not by asking the model to reformat it:
+                // report consumers parse this exact shape.
+                let finding_line = finding.structured_line();
                 state.research.findings.retain(|old| old.id != finding.id);
                 state.research.findings.push(finding);
                 let scope_label = decision.scope_verification.label();
                 Ok(
-                    json!({"validation":decision.validation,"arbitration":decision.arbitration,"severity_assessment":decision.severity_assessment,"scope_verification":decision.scope_verification,"scope":scope_label,"report":"requires one independently evidenced impact edge and gap audit"}),
+                    json!({"validation":decision.validation,"arbitration":decision.arbitration,"severity_assessment":decision.severity_assessment,"scope_verification":decision.scope_verification,"scope":scope_label,"finding_line":finding_line,"report":"paste finding_line verbatim into the findings section; the report still requires one independently evidenced impact edge and the gap audit"}),
                 )
             })?,
             // Dead ends are recorded, not reported: a blocked or
@@ -1016,12 +1594,20 @@ impl Tool for InvestigationTool {
                         "a dispatched structured experiment is immutable; propose a distinct lead for a changed experiment"
                     );
                 }
+                let planned_tool = params.tool.trim().to_ascii_lowercase();
+                ensure!(
+                    !planned_tool.is_empty(),
+                    "plan needs the direct tool it will execute: set `tool` to a single executable \
+                     tool name (for example `rawhttp`, `httpflow`, `browser`, or `bash`)"
+                );
                 ensure!(
                     !matches!(
-                        params.tool.as_str(),
+                        planned_tool.as_str(),
                         "investigation" | "batch" | "bg" | "swarm"
-                    ) && !params.tool.is_empty(),
-                    "plan needs one direct tool, not recursive/background orchestration"
+                    ),
+                    "`{planned_tool}` is recursive/background orchestration, not one direct tool; \
+                     name the single executable tool this plan runs (for example `rawhttp`, \
+                     `httpflow`, `browser`, or `bash`)"
                 );
                 if let Some(experiment) = &params.experiment {
                     ensure!(
@@ -1101,12 +1687,38 @@ impl Tool for InvestigationTool {
                     params.max_risk.unwrap_or(u32::MAX),
                     |lead| dispatch_readiness(state, lead).is_ok(),
                 );
-                let planning_lead = state.research.investigation.next_matching(
-                    &policy,
-                    params.max_cost.unwrap_or(u32::MAX),
-                    params.max_risk.unwrap_or(u32::MAX),
-                    |lead| !state.plans.contains_key(&lead.id),
-                );
+                // A blocked or inconclusive lead is not dead: `plan` and
+                // `dispatch_readiness` both accept it, because new evidence or
+                // a corrected experiment is exactly how it recovers. The
+                // default selector only ranks Discovered/Hypothesized/
+                // Supported/Investigating, so those leads used to vanish from
+                // `planning_lead` — the agent saw `null`, assumed the hunt was
+                // out of leads, and stopped with recoverable work left.
+                let recoverable = state
+                    .research
+                    .investigation
+                    .next_matching(
+                        &policy,
+                        params.max_cost.unwrap_or(u32::MAX),
+                        params.max_risk.unwrap_or(u32::MAX),
+                        |lead| {
+                            !state.plans.contains_key(&lead.id)
+                                && matches!(
+                                    lead.status,
+                                    crate::alphacode_security_core::investigation::InvestigationStatus::Blocked
+                                        | crate::alphacode_security_core::investigation::InvestigationStatus::Inconclusive
+                                        | crate::alphacode_security_core::investigation::InvestigationStatus::Paused
+                                )
+                        },
+                    );
+                let planning_lead = recoverable.or_else(|| {
+                    state.research.investigation.next_matching(
+                        &policy,
+                        params.max_cost.unwrap_or(u32::MAX),
+                        params.max_risk.unwrap_or(u32::MAX),
+                        |lead| !state.plans.contains_key(&lead.id),
+                    )
+                });
                 let gaps: Vec<_> = state
                     .research
                     .investigation
@@ -1381,7 +1993,7 @@ impl Tool for InvestigationTool {
                 })?;
                 match result {
                     Ok(output) => {
-                        json!({"lead_id":params.lead_id,"evidence_id":call_id,"observation":output.output,"disposition":"uninterpreted; attach evidence only after assessing the controls"})
+                        json!({"lead_id":params.lead_id,"receipt_id":call_id,"evidence_id":call_id,"observation":output.output,"disposition":"uninterpreted; attach evidence only after assessing the controls"})
                     }
                     Err(error) => {
                         runtime::update(&ctx.session_id, |state| {
@@ -1392,18 +2004,36 @@ impl Tool for InvestigationTool {
                 }
             }
             "attach" => runtime::update(&ctx.session_id, |state| {
+                ensure!(
+                    !params.evidence_id.trim().is_empty(),
+                    "attach requires evidence_id: the exact receipt id returned by execute \
+                     (or listed by action=\"receipts\")"
+                );
                 if state.session_guard.is_some() {
+                    let expected = format!(":{}:experiment", params.lead_id);
                     ensure!(
-                        params
-                            .evidence_id
-                            .ends_with(&format!(":{}:experiment", params.lead_id)),
-                        "canary/refresh traffic is diagnostic, not experiment evidence"
+                        params.evidence_id.ends_with(&expected),
+                        "canary/refresh traffic is diagnostic, not experiment evidence: `{}` \
+                         does not end with `{expected}`. Use the receipt_id returned by execute. {}",
+                        params.evidence_id,
+                        receipt_listing(&state.calls, &params.evidence_id, &params.lead_id)
                     );
                 }
-                let receipt = state
-                    .calls
-                    .get(&params.evidence_id)
-                    .ok_or_else(|| anyhow::anyhow!("unknown tool receipt"))?;
+                let receipt = state.calls.get(&params.evidence_id).ok_or_else(|| {
+                    let listing =
+                        receipt_listing(&state.calls, &params.evidence_id, &params.lead_id);
+                    anyhow::anyhow!(
+                        "unknown tool receipt `{}`. Evidence IDs are exact runtime receipt \
+                         IDs, not labels. Call `investigation` action=\"receipts\"{} to list \
+                         every receipt with its usability. {listing}",
+                        params.evidence_id,
+                        if params.lead_id.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (lead_id=\"{}\")", params.lead_id)
+                        }
+                    )
+                })?;
                 ensure!(
                     receipt.finished
                         && !receipt.failed

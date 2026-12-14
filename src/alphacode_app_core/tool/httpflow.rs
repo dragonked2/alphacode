@@ -956,6 +956,15 @@ impl HttpFlowTool {
             request.method = Some("GET".to_string());
             request.follow_redirects = Some(false);
             request.extract_csrf = Some(false);
+            // Read the whole body for the differential. The default display
+            // cap (8 KB) is what the agent sees, but the oracle is a *marker
+            // search*: a canary past 8 KB used to read as "absent" whenever
+            // the request was the sole writer of the display cap, and a
+            // stripped `<script>` broke byte-level reasoning. `raw` keeps the
+            // bytes untouched; the cap matches the transport's own limit, so
+            // every read that is possible is also compared.
+            request.raw = Some(true);
+            request.max_body_chars = Some(super::httpflow::MAX_RESPONSE_SIZE as u64);
             let output = self
                 .send_request(&request, actor, ctx)
                 .await
@@ -972,8 +981,15 @@ impl HttpFlowTool {
                 .split_once("\n\n")
                 .map(|(_, body)| body)
                 .unwrap_or("");
-            let truncated = body.contains("\n\n[truncated, ");
-            let marker_present = params.marker.as_ref().and_then(|marker| {
+            // Absence is only evidence over the *whole* body. If the
+            // displayed body was cut — by the display cap, by the
+            // transport's own size limit, or by any other truncation —
+            // "not found" is unknown, never `false`. Reporting `false`
+            // here is how a marker past the cap becomes a false negative
+            // in a differential the agent then treats as a control.
+            let truncated =
+                body.contains("\n\n[truncated, ") || body.contains("...\n\n[truncated, ");
+            let marker_present = params.marker.as_ref().map(|marker| {
                 if body.contains(marker) {
                     Some(true)
                 } else if truncated {
@@ -989,7 +1005,7 @@ impl HttpFlowTool {
             }
         }
         Ok(ToolOutput::new(serde_json::to_string_pretty(
-            &json!({"complete":rows.len() == 3 && !rate_limited,"rate_limited":rate_limited,"observations":rows,"interpretation":"Signals only: confirm session validity, owned fixtures, intended policy, response semantics and independent reproduction before claiming a vulnerability. Redirects were not followed; bodies may be truncated by the request output limit."}),
+            &json!({"complete":rows.len() == 3 && !rate_limited,"rate_limited":rate_limited,"observations":rows,"interpretation":"Signals only: confirm session validity, owned fixtures, intended policy, response semantics and independent reproduction before claiming a vulnerability. Redirects were not followed. Bodies were read raw and untruncated up to the transport's 5 MB limit, so a null marker_present means the body was cut and absence is unknown, not confirmed."}),
         )?))
     }
 

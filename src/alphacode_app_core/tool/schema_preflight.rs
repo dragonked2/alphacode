@@ -273,8 +273,20 @@ fn check(schema: &Value, input: &Value, path: &str, depth: usize) -> Result<(), 
             } else {
                 format!("Received arguments: {}.", received.join(", "))
             };
+            // A schema-derived skeleton of the smallest valid call. It is
+            // built only from `required`/`properties`/`enum`/`type`, so it
+            // can never echo argument values — the caller sees the shape it
+            // must produce without the model having to re-read the schema.
+            let shape_note = minimal_shape(schema, 0)
+                .map(|shape| {
+                    format!(
+                        " Minimal shape at {path}: {}.",
+                        serde_json::to_string(&shape).unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
             return Err(format!(
-                "Missing required arguments at {path}: {}. {received_note} Correct the arguments before retrying.",
+                "Missing required arguments at {path}: {}. {received_note}{shape_note} Correct the arguments before retrying.",
                 missing.join(", ")
             ));
         }
@@ -304,6 +316,48 @@ fn check(schema: &Value, input: &Value, path: &str, depth: usize) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Build the smallest JSON value that satisfies a schema's required keys.
+///
+/// Only structure is read (`required`, `properties`, `enum`, `type`, `items`),
+/// never caller input, so the rendered hint cannot leak an argument value.
+/// Nested `required` keys are filled one level at a time; a schema with no
+/// required keys renders as `{}` so the caller still sees the container.
+fn minimal_shape(schema: &Value, depth: usize) -> Option<Value> {
+    if depth >= 8 {
+        return None;
+    }
+    match schema["type"].as_str() {
+        Some("array") => Some(Value::Array(Vec::new())),
+        Some("boolean") => Some(Value::Bool(false)),
+        Some("integer" | "number") => Some(Value::from(0)),
+        Some("string") => Some(Value::String(
+            schema["enum"]
+                .as_array()
+                .and_then(|values| values.first())
+                .and_then(Value::as_str)
+                .unwrap_or("<string>")
+                .to_owned(),
+        )),
+        // Objects, and schemas whose type is unstated but which carry keys.
+        _ => {
+            let required = schema["required"].as_array();
+            let properties = schema["properties"].as_object();
+            if required.is_none() && properties.is_none() {
+                return None;
+            }
+            let mut object = serde_json::Map::new();
+            for key in required.into_iter().flatten().filter_map(Value::as_str) {
+                let child = properties.and_then(|properties| properties.get(key));
+                let value = child
+                    .and_then(|child| minimal_shape(child, depth + 1))
+                    .unwrap_or_else(|| Value::String("<value>".to_owned()));
+                object.insert(key.to_owned(), value);
+            }
+            Some(Value::Object(object))
+        }
+    }
 }
 
 fn validate_structured_types(
@@ -538,6 +592,34 @@ mod tests {
         let error = validate_required(&schema, &json!({"token": "secret"})).unwrap_err();
         assert!(error.contains("url, action"));
         assert!(!error.contains("secret"));
+    }
+
+    #[test]
+    fn missing_required_error_includes_a_schema_derived_minimal_shape() {
+        let schema = json!({
+            "type": "object",
+            "required": ["target", "action", "request"],
+            "properties": {
+                "target": {"type": "string"},
+                "action": {"type": "string", "enum": ["start", "status"]},
+                "request": {
+                    "type": "object",
+                    "required": ["method", "workflow_state"],
+                    "properties": {
+                        "method": {"type": "string"},
+                        "workflow_state": {"type": "string"},
+                        "optional": {"type": "string"}
+                    }
+                }
+            }
+        });
+        let error = validate_required(&schema, &json!({"secret_hint": "do not echo"})).unwrap_err();
+        assert!(error.contains("Minimal shape at $"), "{error}");
+        assert!(error.contains("\"target\":\"<string>\""), "{error}");
+        assert!(error.contains("\"action\":\"start\""), "{error}");
+        assert!(error.contains("\"workflow_state\":\"<string>\""), "{error}");
+        assert!(!error.contains("optional"), "{error}");
+        assert!(!error.contains("do not echo"), "{error}");
     }
 
     #[test]

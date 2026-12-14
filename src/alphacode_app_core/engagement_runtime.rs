@@ -2107,9 +2107,21 @@ impl EngagementRuntime {
             .values()
             .filter(|l| l.research.reassessment_pending())
             .count();
+        // Blind classes cannot be confirmed from the target's own reply: an
+        // SSRF fetch, an XXE entity, or a command-injection execution either
+        // reaches a listener the engagement controls or it is unobservable.
+        // This runtime registers no out-of-band receiver, so those classes
+        // top out at "inconclusive: no receiver" — say so here instead of
+        // letting the model record their absence as a negative.
+        let out_of_band_blind_classes = json!({
+            "available": false,
+            "classes": ["ssrf", "xxe", "command_injection"],
+            "effect": "In-band effects are still testable. Blind/time-based confirmation needs an out-of-band receiver this runtime does not provide; record those attempts as `inconclusive` with cause `control_not_reached`, never `contradicts`."
+        });
         json!({
             "session_id": self.research.session_id,
             "objective": self.research.objective,
+            "out_of_band_blind_classes": out_of_band_blind_classes,
             "assets": investigation.assets().len(),
             "leads": investigation.leads().len(),
             "lead_states": lead_states,

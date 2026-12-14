@@ -18,3 +18,6 @@ mod readiness_and_cookies;
 
 #[path = "tests/media_transfer.rs"]
 mod media_transfer;
+
+#[path = "tests/readable_content.rs"]
+mod readable_content;

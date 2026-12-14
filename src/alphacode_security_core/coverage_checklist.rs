@@ -293,6 +293,17 @@ impl CoverageChecklist {
                 ));
             }
         }
+        // Class accounting is coarser than WSTG row accounting: one class can
+        // span several rows, so a class list can hide individual untested rows.
+        // State the row count explicitly rather than implying the class list
+        // is the whole ledger.
+        md.push_str(&format!(
+            "\nWSTG row accounting: this hunt records class-level results, not the \
+             per-row statuses for the {} tracked WSTG test rows. Rows not covered \
+             by a confirmed or tried class above are unexamined (silent), not \
+             passing.\n",
+            WSTG_ROW_IDS.len()
+        ));
         md
     }
 }
@@ -783,6 +794,18 @@ mod tests {
         assert!(
             md.contains("Next class to attempt:"),
             "gaps section names the next class to attempt"
+        );
+    }
+
+    #[test]
+    fn render_states_the_wstg_row_accounting_honestly() {
+        // Class-level accounting must not read as full WSTG row coverage.
+        let md = CoverageChecklist::all().render_markdown();
+        assert!(md.contains("WSTG row accounting"), "{md}");
+        assert!(md.contains("silent"), "{md}");
+        assert!(
+            md.contains(&WSTG_ROW_IDS.len().to_string()),
+            "the row count must be named, not implied"
         );
     }
 

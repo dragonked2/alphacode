@@ -2289,6 +2289,165 @@ async fn guarded_hunt_never_attaches_stale_401_as_evidence() {
 }
 
 #[tokio::test]
+async fn guarded_hunt_lists_receipts_and_attaches_the_executed_one_first_try() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, lead, _) = configured_hunt_fixture().await;
+    let executed = registry
+        .execute(
+            "investigation",
+            json!({"action":"execute","lead_id":lead}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let executed: Value = serde_json::from_str(&executed.output).unwrap();
+    let receipt = executed["receipt_id"].as_str().unwrap();
+    assert_eq!(receipt, executed["evidence_id"].as_str().unwrap());
+
+    // The receipt is discoverable without guessing the runtime id.
+    let listed = registry
+        .execute(
+            "investigation",
+            json!({"action":"receipts","lead_id":lead}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let listed: Value = serde_json::from_str(&listed.output).unwrap();
+    let row = listed["receipts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["receipt_id"] == receipt)
+        .expect("executed receipt must be listed");
+    assert_eq!(row["usable_as_evidence"], true);
+
+    // A near-miss id is answered with the real receipt, not a bare refusal.
+    let typo = format!("{}x", &receipt[..receipt.len() - 1]);
+    let error = registry
+        .execute(
+            "investigation",
+            json!({"action":"attach","lead_id":lead,"evidence_id":typo,"supports":true}),
+            ctx.clone(),
+        )
+        .await
+        .expect_err("a typo is not a receipt");
+    assert!(error.to_string().contains(receipt), "{error}");
+
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"attach","lead_id":lead,"evidence_id":receipt,"supports":true}),
+            ctx.clone(),
+        )
+        .await
+        .expect("the executed receipt attaches first try");
+}
+
+#[tokio::test]
+async fn hunt_status_reports_remaining_budget_before_it_runs_out() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, _, _) = configured_hunt_fixture().await;
+    let output = registry
+        .execute(
+            "investigation",
+            json!({"action":"hunt_status"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let output: Value = serde_json::from_str(&output.output).unwrap();
+    assert!(
+        output["phase_time_remaining_seconds"].as_u64().unwrap() > 0,
+        "{output}"
+    );
+    assert_eq!(output["budget"]["exhausted"], false);
+    assert!(output["budget"]["tool_calls"]["used"].as_u64().unwrap() >= 1);
+    assert_eq!(output["budget"]["tool_calls"]["limit"], 0);
+    assert_eq!(output["wrap_up"], "");
+}
+
+#[tokio::test]
+async fn finding_template_is_complete_and_bound_to_the_lead() {
+    let _guard = isolate_process_env();
+    let (registry, ctx, lead, _) = configured_hunt_fixture().await;
+    let output = registry
+        .execute(
+            "investigation",
+            json!({"action":"finding_template","lead_id":lead,"vuln_class":"idor_bola","parameter":"id"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    let output: Value = serde_json::from_str(&output.output).unwrap();
+    let template = output["template"].clone();
+    assert_eq!(template["id"], lead);
+    assert_eq!(template["endpoint"], "https://fixture.test/object");
+    assert_eq!(template["parameter"], "id");
+    // The template is the exact object `finalize_finding` parses.
+    let finding: crate::alphacode_security_core::Finding =
+        serde_json::from_value(template).expect("template must round-trip through Finding");
+    assert!(finding.impact.is_some());
+    assert!(finding.reproduction.is_some());
+}
+
+#[tokio::test]
+async fn finalize_finding_shape_error_prints_the_complete_template() {
+    let _guard = isolate_process_env();
+    let registry = Registry::empty();
+    registry
+        .register(
+            "investigation".into(),
+            Arc::new(super::investigation::InvestigationTool::for_registry(
+                &registry,
+            )),
+        )
+        .await;
+    let ctx = ToolContext {
+        session_id: format!("finding-shape-{}", uuid::Uuid::new_v4()),
+        message_id: "test".into(),
+        tool_call_id: "shape".into(),
+        working_dir: None,
+        stdin_request_tx: None,
+        graceful_shutdown_signal: None,
+        execution_mode: ToolExecutionMode::Direct,
+    };
+    registry
+        .execute(
+            "investigation",
+            json!({"action":"start","objective":"shape error"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+    // Passes the JSON-schema preflight (all five required keys are present)
+    // but fails the typed parse: `duplicate_status` is an object whose own
+    // fields are required. The hint must describe the whole object, not
+    // just the next missing field.
+    let error = registry
+        .execute(
+            "investigation",
+            json!({
+                "action":"finalize_finding",
+                "lead_id":"missing-lead",
+                "finding":{
+                    "id":"missing-lead","stage":"validation","title":"t",
+                    "vuln_class":"idor_bola","target":"https://fixture.test/",
+                    "duplicate_status":{}
+                }
+            }),
+            ctx,
+        )
+        .await
+        .expect_err("the typed parse must fail");
+    let message = error.to_string();
+    assert!(message.contains("invalid `finding`"), "{message}");
+    assert!(message.contains("Required top-level fields"), "{message}");
+    assert!(message.contains("stage_history"), "{message}");
+    assert!(message.contains("reproduction"), "{message}");
+}
+
+#[tokio::test]
 async fn guarded_hunt_quarantines_browser_scripts_and_repeated_setup() {
     let _guard = isolate_process_env();
     let (_, ctx, _, _) = configured_hunt_fixture().await;

@@ -109,6 +109,33 @@ pub(crate) fn refresh_todos_cache_now(session_id: &str) {
     }
 }
 
+/// Populate the todo cache from a server-pushed snapshot.
+///
+/// A remote client's `active_client_session_id()` is the server session id, so
+/// every todo widget reads this cache under that key. The cache would otherwise
+/// be filled by `SessionTodoSnapshot::load`, which reads the *local* todo file
+/// for a session this client does not own — always empty for a remote session.
+pub(crate) fn set_todos_cache_from_remote(session_id: &str, todos: Vec<TodoItem>) {
+    if let Ok(mut cache) = TODOS_CACHE.lock() {
+        let (goals, title) = cache
+            .get(session_id)
+            .map(|(_, snapshot, _)| (snapshot.goals.clone(), snapshot.title.clone()))
+            .unwrap_or_default();
+        cache.insert(
+            session_id.to_string(),
+            (
+                std::time::Instant::now(),
+                SessionTodoSnapshot {
+                    todos,
+                    goals,
+                    title,
+                },
+                false,
+            ),
+        );
+    }
+}
+
 /// Force the ambient widget cache to refetch on its next read.
 ///
 /// Call this after the app changes ambient state (e.g. the `schedule` tool

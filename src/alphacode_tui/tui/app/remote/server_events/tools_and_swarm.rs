@@ -121,6 +121,19 @@ pub(super) fn apply(
             app.set_side_panel_snapshot(snapshot);
             false
         }
+        ServerEvent::TodosUpdated { session_id, todos } => {
+            // The todo panel and pinned band read from the local cache, which
+            // is populated from a file this client does not own for a remote
+            // session. Refresh straight from the pushed snapshot instead so a
+            // remote session's todos update as the turn runs.
+            if app.is_remote && app.remote_session_id.as_deref() == Some(session_id.as_str()) {
+                super::super::super::helpers::set_todos_cache_from_remote(&session_id, todos);
+                app.refresh_after_remote_todo_push(&session_id);
+                true
+            } else {
+                false
+            }
+        }
         ServerEvent::SwarmStatus { members } => {
             if app.swarm_enabled {
                 // Surface member lifecycle transitions (done/failed/blocked/

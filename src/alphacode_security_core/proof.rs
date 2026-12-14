@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 /// A proof only needs enough of the body to show what the reader is being
 /// pointed at. Capping keeps a single 5 MB response from being copied into
 /// every downstream report and checkpoint.
-const MAX_BODY_CHARS: usize = 8_192;
+const MAX_BODY_CHARS: usize = 65_536;
 
 // Never let an omitted suffix masquerade as an observed absence. In particular,
 // a canary missing from a retained prefix is not a negative control.

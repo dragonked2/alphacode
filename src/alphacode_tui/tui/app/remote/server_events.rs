@@ -770,6 +770,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_server_event(
         | ServerEvent::BatchProgress { .. }
         | ServerEvent::SidePaneImages { .. }
         | ServerEvent::SidePanelState { .. }
+        | ServerEvent::TodosUpdated { .. }
         | ServerEvent::SwarmStatus { .. }
         | ServerEvent::SwarmPlan { .. }
         | ServerEvent::SwarmPlanProposal { .. }

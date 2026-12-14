@@ -284,7 +284,11 @@ pub(super) fn handle_bus_event(
         }
         Ok(BusEvent::TodoUpdated(event)) => {
             if event.session_id == app.session.id {
-                app.refresh_after_todo_write(&event.session_id);
+                // Seed the cache from the event itself: the write already
+                // happened, and a disk read here can lose the race with the
+                // next write or serve a stale snapshot for up to a TTL.
+                super::helpers::set_todos_cache_from_remote(&event.session_id, event.todos.clone());
+                app.refresh_after_todo_write_from_cache(&event.session_id);
                 true
             } else {
                 false

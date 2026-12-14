@@ -60,10 +60,21 @@ impl TtlWatchdog {
             found = Some((when, "expires_at"));
         }
         if found.is_none()
-            && let Some(ttl) = body.get("ttl_sec").and_then(|v| v.as_i64())
+            && let Some(ttl) = body.get("ttl_sec").and_then(number_as_i64)
             && ttl > 0
         {
             found = Some((now_secs + ttl, "ttl_sec"));
+        }
+        // OAuth's standard lifetime field. A reply that reports only
+        // `expires_in` used to leave the watchdog with no expiry at all, so
+        // an expiring copy was silent again — the exact failure this module
+        // exists to prevent. `expires_in` is relative to receipt, like
+        // `ttl_sec`.
+        if found.is_none()
+            && let Some(ttl) = body.get("expires_in").and_then(number_as_i64)
+            && ttl > 0
+        {
+            found = Some((now_secs + ttl, "expires_in"));
         }
         let Some((when, source)) = found else {
             return false;
@@ -133,7 +144,21 @@ pub enum TtlVerdict {
 fn parse_expires_at(value: &serde_json::Value) -> Option<i64> {
     match value {
         serde_json::Value::Number(n) => {
-            let raw = n.as_i64()?;
+            // A timestamp that arrives as a float must not be dropped: an
+            // unobserved expiry silently disables the watchdog, which is the
+            // failure it was built for. Integral floats are exact here (the
+            // range is far inside 2^53); non-integral values are floored,
+            // which errs toward treating the copy as expiring sooner.
+            let raw = match n.as_i64() {
+                Some(raw) => raw,
+                None => {
+                    let float = n.as_f64()?;
+                    if !float.is_finite() {
+                        return None;
+                    }
+                    float.trunc() as i64
+                }
+            };
             // Milliseconds since epoch are ~1e12; seconds are ~1e9.
             // Anything above 1e11 is milliseconds.
             if raw.abs() > 100_000_000_000 {
@@ -143,9 +168,33 @@ fn parse_expires_at(value: &serde_json::Value) -> Option<i64> {
             }
         }
         serde_json::Value::String(s) => {
-            let parsed = chrono::DateTime::parse_from_rfc3339(s).ok()?;
-            Some(parsed.timestamp())
+            // RFC 3339 first, then numeric strings: some APIs serialize
+            // timestamps as strings, and a string epoch used to be ignored.
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(s) {
+                return Some(parsed.timestamp());
+            }
+            let raw: i64 = s.trim().parse().ok()?;
+            if raw.abs() > 100_000_000_000 {
+                Some(raw / 1000)
+            } else {
+                Some(raw)
+            }
         }
+        _ => None,
+    }
+}
+
+/// Read an integer out of a JSON number that may be int or float.
+///
+/// `as_i64` is `None` for every float, so a lifetime published as `3600.0`
+/// used to be treated as absent.
+fn number_as_i64(value: &serde_json::Value) -> Option<i64> {
+    match value {
+        serde_json::Value::Number(n) => n.as_i64().or_else(|| {
+            let float = n.as_f64()?;
+            float.is_finite().then(|| float.trunc() as i64)
+        }),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
 }
@@ -243,5 +292,41 @@ mod tests {
         assert!(!watch.observe_reply(&serde_json::json!({"ttl_sec": 0}), now()));
         assert!(!watch.observe_reply(&serde_json::json!({"ttl_sec": -5}), now()));
         assert_eq!(watch.expires_at_secs, None);
+    }
+
+    #[test]
+    fn oauth_expires_in_is_observed() {
+        // Regression: only `ttl_sec` was read, so a standard OAuth reply that
+        // publishes `expires_in` left the watchdog with no expiry and an
+        // expiring session went silent again.
+        let mut watch = TtlWatchdog::new();
+        assert!(watch.observe_reply(&serde_json::json!({"expires_in": 3600}), now()));
+        assert_eq!(watch.expires_at_secs, Some(now() + 3600));
+        assert_eq!(watch.source.as_deref(), Some("expires_in"));
+        assert!(watch.is_expired(now() + 3601));
+    }
+
+    #[test]
+    fn float_timestamps_are_not_silently_dropped() {
+        // Regression: `as_i64` is `None` for every float, so a fractional
+        // epoch was ignored and the expiry became invisible.
+        let mut watch = TtlWatchdog::new();
+        assert!(watch.observe_reply(
+            &serde_json::json!({"expires_at": (now() + 600) as f64 + 0.5}),
+            now()
+        ));
+        assert_eq!(watch.expires_at_secs, Some(now() + 600));
+        assert!(watch.observe_reply(&serde_json::json!({"ttl_sec": 120.0}), now()));
+        assert_eq!(watch.source.as_deref(), Some("ttl_sec"));
+    }
+
+    #[test]
+    fn numeric_string_timestamps_are_observed() {
+        let mut watch = TtlWatchdog::new();
+        assert!(watch.observe_reply(
+            &serde_json::json!({"expires_at": (now() + 900).to_string()}),
+            now()
+        ));
+        assert_eq!(watch.expires_at_secs, Some(now() + 900));
     }
 }

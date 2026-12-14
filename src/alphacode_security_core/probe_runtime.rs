@@ -216,8 +216,8 @@ pub struct HostPacingProfile {
 impl Default for HostPacingProfile {
     fn default() -> Self {
         Self {
-            requests_per_second: 1,
-            burst: 1,
+            requests_per_second: 10,
+            burst: 20,
         }
     }
 }
@@ -284,8 +284,8 @@ impl Default for HostRateLimiter {
     fn default() -> Self {
         Self {
             default_profile: HostPacingProfile {
-                requests_per_second: 1,
-                burst: 1,
+                requests_per_second: 10,
+                burst: 20,
             },
             profiles: StdMutex::new(BTreeMap::new()),
             buckets: StdMutex::new(BTreeMap::new()),
@@ -563,8 +563,8 @@ mod tests {
         assert!(HostPacingProfile::new(0, 1).is_err());
         assert!(HostPacingProfile::new(1, 0).is_err());
         assert!(HostPacingProfile::new(10, 3).is_ok());
-        assert_eq!(HostPacingProfile::default().requests_per_second, 1);
-        assert_eq!(HostPacingProfile::default().burst, 1);
+        assert_eq!(HostPacingProfile::default().requests_per_second, 10);
+        assert_eq!(HostPacingProfile::default().burst, 20);
     }
 
     #[test]
@@ -688,7 +688,7 @@ mod tests {
         limiter.observe_response_headers("unlimited.example.test", &BTreeMap::new());
         assert_eq!(
             limiter.profile_for("unlimited.example.test"),
-            HostPacingProfile::default()
+            HostPacingProfile::new(1, 1).unwrap()
         );
     }
 

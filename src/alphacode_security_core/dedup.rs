@@ -263,6 +263,7 @@ pub struct DedupCandidate {
     pub title: String,
     /// Whether the code path is known to be shared with another candidate. When
     /// this is unknown, the deduplicator refuses to merge and flags instead.
+    #[serde(default)]
     pub code_path_shared_confirmed: bool,
 }
 

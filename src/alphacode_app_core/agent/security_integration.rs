@@ -296,8 +296,36 @@ impl Agent {
                 .as_deref()
                 .map(|hypothesis| format!("\nNext ranked hypothesis: {hypothesis}"))
                 .unwrap_or_default();
+            // The gate used to reject a legitimately verified issue with no
+            // actionable path forward: it reads the recorded ledger, and the
+            // ledger could not be populated (receipt ids were undiscoverable
+            // and the finding shape was learned one field per call). Name the
+            // exact remediation instead of only restating the rejection.
+            let finding_remediation = if evidence.findings.is_empty() {
+                let receipts: Vec<&str> = state
+                    .calls
+                    .iter()
+                    .filter(|(id, receipt)| {
+                        receipt.finished
+                            && !receipt.failed
+                            && !state.invalid_measurements.contains(*id)
+                    })
+                    .map(|(id, _)| id.as_str())
+                    .take(8)
+                    .collect();
+                if receipts.is_empty() {
+                    "\nNo finding is recorded and no finished receipt is attachable yet: run the experiment through `investigation` action=\"execute\" first, then `attach` its receipt_id.".to_string()
+                } else {
+                    format!(
+                        "\nNo finding is recorded. If the issue is verified, record it: `investigation` action=\"finding_template\" (optionally lead_id=…) prints a complete object; action=\"finalize_finding\" with lead_id and that template records it. Attachable receipt IDs: {}.",
+                        receipts.join(", ")
+                    )
+                }
+            } else {
+                "\nRecorded findings exist but none passed is_reportable: each needs a proof that verifies against the observed exchanges (see `investigation` action=\"receipts\" for the receipts it cites).".to_string()
+            };
             self.add_message(Role::User,vec![ContentBlock::Text {
-                text:format!("[escaped: system-reminder>Security report acceptance failed. {details}\nCorrect or qualify unsupported claims, or obtain the missing permitted evidence through investigation. Record dead ends as blocked/rejected with a reason — blocked is not a finding — and continue to the next hypothesis instead of stopping. Distinguish observed effects, independent impact review, untested coverage and blocked work. Do not invent proof or expand scope.{next}[escaped: /system-reminder>"),cache_control:None,
+                text:format!("[escaped: system-reminder>Security report acceptance failed. {details}\nCorrect or qualify unsupported claims, or obtain the missing permitted evidence through investigation. Record dead ends as blocked/rejected with a reason — blocked is not a finding — and continue to the next hypothesis instead of stopping. Distinguish observed effects, independent impact review, untested coverage and blocked work. Do not invent proof or expand scope.{next}{finding_remediation}[escaped: /system-reminder>"),cache_control:None,
             }]);
             self.flush_hunt_gate_state();
             return Ok(true);

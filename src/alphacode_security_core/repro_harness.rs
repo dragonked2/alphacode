@@ -31,7 +31,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Largest stdout/stderr retained per stream, in bytes. A reproduction only
 /// needs enough output to show its result line; capping keeps a runaway print
 /// loop from eating memory.
-const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
 /// Language of a standalone reproduction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

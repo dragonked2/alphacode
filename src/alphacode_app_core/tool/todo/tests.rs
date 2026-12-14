@@ -40,9 +40,16 @@ fn schema_advertises_intent_and_todos() {
     assert!(item_props.contains_key("confidence"));
     assert!(item_props.contains_key("completion_confidence"));
     assert!(!item_props.contains_key("closed_feedback_loop"));
-    assert_eq!(
-        item_props["confidence"]["description"],
-        "Confidence 0-100 that this todo can be completed correctly; null when unassessed. Reassess as evidence accumulates."
+    // The description must define what the number means and forbid a stale
+    // mid-range value; it must not leak the private pass threshold.
+    let confidence = item_props["confidence"]["description"]
+        .as_str()
+        .expect("confidence description");
+    assert!(confidence.contains("Probability"), "{confidence}");
+    assert!(confidence.contains("evidence"), "{confidence}");
+    assert!(
+        !confidence.contains("96") && !confidence.contains("threshold"),
+        "{confidence}"
     );
 
     let plan_props = props["plan"]

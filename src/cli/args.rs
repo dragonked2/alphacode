@@ -546,6 +546,12 @@ pub(crate) enum Command {
 
     /// Inspect and install the bug-bounty / recon toolchain (subfinder, httpx,
     /// katana, ffuf, dnsx, gau, waybackurls, nuclei, ...).
+    ///
+    /// `bugbounty` is accepted as an alias of `bug-bounty`: both spellings
+    /// appeared in prompts and docs, and the unaliased form made the
+    /// documented `alphacode bugbounty --print-token` fail as an unknown
+    /// subcommand.
+    #[command(name = "bug-bounty", alias = "bugbounty")]
     BugBounty {
         #[command(subcommand)]
         command: BugBountyCommand,
@@ -1281,6 +1287,10 @@ pub(crate) enum BugBountyCommand {
     /// `investigation` with `action: "authorize"` and that token. This is the
     /// operator channel: the agent's own write tools refuse `~/.alphacode`, so a
     /// grant cannot be manufactured from tool input.
+    ///
+    /// `token` is accepted as an alias because the grant is what the command
+    /// prints and what the in-session `authorize` action consumes.
+    #[command(alias = "token")]
     PrintToken {
         /// In-scope rule: a host, domain (`example.com`, `*.example.com`),
         /// IP, CIDR, or URL prefix. Repeat for multiple rules.

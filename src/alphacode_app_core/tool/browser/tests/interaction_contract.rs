@@ -14,34 +14,51 @@ fn navigation_url_alias_preserves_explicit_target() {
 }
 
 #[test]
-fn markdown_content_alias_uses_bounded_annotated_content() {
+fn markdown_content_alias_uses_bounded_document_extraction() {
+    // `markdown`/`md` request the raw document from the bridge; the readable
+    // Markdown is then produced in Rust by `readable::html_to_markdown`. The
+    // previous contract forwarded `annotated` and relied on the content
+    // script's text section, which stayed CSS-dominated on script-heavy
+    // pages. The cap is unchanged: `maxChars` bounds the document both ends.
     for format in ["markdown", "md"] {
         let input = browser_input(json!({
             "action": "get_content", "format": format, "tab_id": 14, "max_length": 1500
         }));
         let (wire, params, _) = bridge_request("get_content", &input).unwrap();
         assert_eq!(wire, "getContent");
-        assert_eq!(params["format"], "annotated");
+        assert_eq!(params["format"], "html");
         assert_eq!(params["tabId"], 14);
         assert_eq!(params["maxChars"], 1500);
-        assert_eq!(params["textMaxChars"], 1500);
+        assert!(params.get("textMaxChars").is_none());
     }
 }
 
 #[test]
 fn model_content_aliases_use_the_browser_content_contract() {
     for (alias, expected) in [
-        ("get_page_content", "text"),
-        ("getPageContent", "text"),
-        (" getContent ", "text"),
+        // Plain text is extracted in Rust from the raw document, so the
+        // bridge is asked for `html` and the caller still receives text.
+        ("get_page_content", "html"),
+        ("getPageContent", "html"),
+        (" getContent ", "html"),
         ("html", "html"),
+        // Explicit `text` also round-trips through the document extraction.
+        ("text", "html"),
     ] {
         let input = browser_input(json!({"action":alias,"max_length":1500}));
         let (wire, params, _) = bridge_request(normalize_action(&input.action), &input).unwrap();
         assert_eq!(wire, "getContent");
-        assert_eq!(params["format"], expected);
+        assert_eq!(params["format"], expected, "alias {alias}");
         assert_eq!(params["maxChars"], 1500);
     }
+    // `annotated` is a format, not an action alias: it keeps element
+    // references and must be forwarded unchanged.
+    let input = browser_input(json!({
+        "action": "get_content", "format": "annotated", "max_length": 1500
+    }));
+    let (wire, params, _) = bridge_request("get_content", &input).unwrap();
+    assert_eq!(wire, "getContent");
+    assert_eq!(params["format"], "annotated");
 }
 
 #[test]
