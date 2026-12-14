@@ -51,7 +51,7 @@ claim the deployed gateway was tested. Existing fallback behavior is preserved.
 The November 14 local log contained 635 OpenAI-compatible stream-attempt entries
 across 225 active calendar minutes when inspected. Median: 2 attempts per active
 minute; mean: 2.82; peak calendar minute: 12; peak rolling 60 seconds: 14.
-Recent active calendar minutes had 1–2 entries. Timestamps use Egypt Standard Time.
+Recent active calendar minutes had 1â€“2 entries. Timestamps use Egypt Standard Time.
 These are aggregate logged attempts, not a per-task or provider-side HTTP count:
 the entries had no session attribution, attempts log before send, and protocol or
 compatibility fallbacks may send additional requests. Other runtimes and model

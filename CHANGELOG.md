@@ -4,6 +4,122 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.44]
+
+### Added
+
+- `investigation` action `audit`: re-reads the durable engagement record (the
+  checkpoint, the exported `FINDINGS.md`, the recorded receipts and the
+  installed policy) and reports where they contradict each other — a stale
+  ledger, a confirmed finding that no longer passes the production
+  finalization gate, a negative without a live positive control, an unusable
+  evidence receipt, or traffic observed outside the operator's scope. The
+  audit reuses the real gate rather than a copy of it, never upgrades or
+  downgrades a claim, and writes `audit.json`/`audit.md` beside the ledger so
+  the integrity state survives the session. `export` runs the same audit.
+- `investigation` action `finding_template`: prints a complete, serde-valid
+  `Finding` bound to a lead, so the shape is learned once instead of one
+  "missing field" error per call. A malformed `finding` now answers with that
+  same template instead of the next field name.
+- `investigation` action `receipts`: lists every recorded tool receipt with its
+  usability, so an executed receipt is attachable on the first try. A refused
+  `attach` names the closest receipts instead of failing with a bare "unknown
+  tool receipt".
+- `investigation` action `scope`: prints what the session is authorized to
+  touch and how it is paced, so a pacing refusal can state the grant's actual
+  rate, concurrency and expiry.
+- `todos_updated` server event: a remote client's todo panel updates as the
+  turn runs. It previously showed only the session's first snapshot because a
+  client does not own the server session's todo file.
+- Engagement audit of the durable record before reporting, and an explicit
+  `refresh_findings_ledger` repair path that only ever rewrites the canonical
+  rendering of the state being audited.
+
+### Performance
+
+- TUI KV-cache request signature: one projection and one encoding per message
+  instead of two projections and three encodings of the whole transcript on
+  every API call. The exposed hashes and lengths stay byte-identical to the
+  previous computation.
+- `rawhttp` no longer clones and walks a large tool input just to re-check that
+  it is already an object.
+
+### Changed
+
+- Probe pacing defaults to 10 requests/second with a burst of 20, and the probe
+  pool default grows from 6 to 32 slots. An operator's declared `max_rate_rps`
+  still caps pacing exactly; this only raises the default for a host with no
+  declared rate.
+- Proof retention keeps 64 KB of a body (was 8 KB) and standalone reproduction
+  capture keeps 1 MB per stream (was 256 KB).
+- An experiment plan's `attempt_budget` may reach 254 through the tool schema
+  (was capped at 32). The core already accepted 254; `255` stays reserved as the
+  rejected "unbounded plan" sentinel.
+
+### Fixed
+
+- `get_content` text/markdown extraction panicked on any page that placed a
+  multi-byte character across the 4 KB head boundary — every CJK or emoji page
+  aborted the call. The head is now cut on character boundaries.
+- `httpflow` `compare_actors` compared the display-capped, script-stripped body
+  and treated a missing marker as `false`. A canary past the 8 KB display cap
+  therefore read as absent inside the very control that proves a boundary. The
+  differential now reads the full raw body and reports `null` when it was cut,
+  so incompleteness is never mistaken for absence.
+- The TTL watchdog ignored float lifetimes, OAuth `expires_in`, and numeric
+  string epochs, so an expiring session copy could go invisible — the exact
+  failure the watchdog exists to prevent. Accepted forms now include integral
+  floats and numeric strings.
+- `investigation` `next` ranked only discovered/hypothesized/supported/
+  investigating leads, so a blocked or inconclusive lead vanished from
+  selection even though `plan` and dispatch both accept it. The agent saw
+  `null`, concluded it was out of leads, and stopped with recoverable work
+  left. Recoverable leads now rank ahead of the default selector.
+- Malformed provider tool streams (arguments that are not a complete JSON
+  object, a message that ends mid-tool-call, or tool markup leaked into
+  reasoning) are classified as recoverable and retried with a reminder that
+  names the defect, instead of being silently dropped. Detection works across
+  arbitrarily split reasoning deltas.
+- A provider cooldown longer than the transport's short wait no longer ends the
+  turn. The turn waits on a cancellable sleep that keeps the stream alive and
+  surfaces "Provider cooldown: waiting Ns", so a remote stall guard stays quiet
+  and the user can still cancel.
+- `rawhttp` accepts headers as an ordered `[[name, value], ...]` list or as a
+  `{name: value}` object, and rejects malformed headers without coercion.
+- The bash tool disables MSYS path conversion for the shell it starts. Git
+  Bash rewrote arguments that looked like POSIX paths (`/e/…/id` became
+  `E:/…`, a query string became a `C:/Program Files/Git/…` path), so HTTP
+  probes silently hit the wrong URL and returned bogus 400s.
+- `background` recreates its task directory and restores its privacy when the
+  directory is removed underneath a live manager, instead of losing a finished
+  task's only readable state.
+- The findings ledger writes the machine-parseable `FINDING:` line for each
+  promoted finding. Scorers and downstream tools read `FINDINGS.md`, and a line
+  that existed only in memory was never emitted.
+- `bugbounty` is accepted as an alias of `bug-bounty`, and `token` as an alias
+  of `print-token`; the documented spelling previously failed to parse.
+- Tool-argument errors report a schema-derived minimal shape (never a caller
+  value), and an unknown enum value is reported with a bounded, escaped preview
+  instead of echoing an unbounded document into the transcript.
+- `ImpactDescription` fields are individually optional, `auth_context` defaults
+  to `unknown`, and `DedupCandidate::code_path_shared_confirmed` defaults to
+  false, so a partial payload no longer fails the nested parse for a defaulted
+  field.
+- The coverage ledger states its WSTG row accounting: a hunt that records
+  class-level results no longer reads as full per-row coverage, and untested
+  rows are named silent rather than passing.
+- `scripts/check-source-hygiene.py` reported two problems on an otherwise clean
+  tree: a stray Windows-1252 byte made
+  `docs/engineering/adaptive-hunting-harness-2026-11-14.md` invalid UTF-8, and
+  the DOMPurify-sanitized Markdown serializer in the desktop UI was flagged as
+  an unsanitized `innerHTML` sink. Both are fixed, so the repository preflight
+  exits clean.
+
+### Release validation
+
+- Publication is gated on CI for the exact tagged revision, signed Windows
+  artifacts, archive/checksum verification, and clean-install checks.
+
 ## [1.1.43]
 
 ### Added

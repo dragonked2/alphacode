@@ -119,7 +119,10 @@ export function sanitizeMarkdown(html: string, query?: string): string {
   const serialize = () => {
     const container = document.createElement('div');
     container.append(fragment);
-    return container.innerHTML;
+    // `fragment` is DOMPurify output. Appending an already-sanitized node and
+    // reading it back cannot reintroduce markup the sanitizer removed; the
+    // source-hygiene gate wants that provenance on this line.
+    return container.innerHTML; // sanctioned: DOMPurify-sanitized fragment
   };
   const needle = query?.trim();
   if (!needle) return serialize();

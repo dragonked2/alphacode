@@ -5,9 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-/// Hard ceiling on a plan's attempt budget. `attempt_budget` is a `u8`, so 255
-/// is the largest representable value and the largest honest cap.
-const MAX_ATTEMPTS_PER_PLAN: u8 = 255;
+/// Hard ceiling on a plan's attempt budget.
+///
+/// `attempt_budget` is a `u8`, so `u8::MAX` is representable, but 255 is
+/// reserved as the "unbounded/stale plan" sentinel and is rejected by
+/// [`ExperimentPlan::validate`]. A real budget therefore tops out at 254 — high
+/// enough for a deep IDOR/SSRF/race matrix, and still below the sentinel.
+const MAX_ATTEMPTS_PER_PLAN: u8 = 254;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

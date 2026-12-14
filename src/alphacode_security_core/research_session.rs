@@ -1113,7 +1113,11 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("FINDING: "))
             .collect();
-        assert_eq!(structured.len(), 1, "one line per promoted finding: {ledger}");
+        assert_eq!(
+            structured.len(),
+            1,
+            "one line per promoted finding: {ledger}"
+        );
         assert!(structured[0].starts_with("FINDING: sql_injection | "));
         assert_eq!(structured[0].matches('|').count(), 4, "{structured:?}");
     }
