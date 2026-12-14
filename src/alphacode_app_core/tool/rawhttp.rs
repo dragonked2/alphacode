@@ -36,8 +36,8 @@ struct HttpInput {
     /// "1.1" (default) or "1.0".
     #[serde(default)]
     version: Option<String>,
-    /// Ordered [name, value] pairs; duplicates are preserved verbatim.
-    #[serde(default)]
+    /// Ordered pairs preserve duplicates; objects are accepted for convenience.
+    #[serde(default, deserialize_with = "deserialize_headers")]
     headers: Vec<(String, String)>,
     /// Explicit Host header value, used when `headers` carries no Host.
     #[serde(default)]
@@ -65,6 +65,24 @@ struct HttpInput {
     framing: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+}
+
+fn deserialize_headers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Headers {
+        Pairs(Vec<(String, String)>),
+        Object(std::collections::BTreeMap<String, String>),
+    }
+    Ok(match Headers::deserialize(deserializer)? {
+        Headers::Pairs(pairs) => pairs,
+        Headers::Object(object) => object.into_iter().collect(),
+    })
 }
 
 struct ParsedUrl {
@@ -241,9 +259,10 @@ impl Tool for HttpTool {
                 "path": { "type": "string", "description": "Request-target override, sent verbatim on the request line." },
                 "version": { "type": "string", "enum": ["1.1", "1.0"], "description": "HTTP version for the request line (default 1.1)." },
                 "headers": {
-                    "type": "array",
-                    "description": "Ordered [name, value] header pairs. Duplicates are preserved and sent in the given order; nothing is normalised.",
-                    "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 }
+                    "type": ["array", "object"],
+                    "description": "Headers as {name: value} with string values, or ordered [[name, value], ...] pairs. Use pairs to preserve order and duplicate headers; objects are sorted by name. Names and values are sent verbatim.",
+                    "items": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2 },
+                    "additionalProperties": { "type": "string" }
                 },
                 "host": { "type": "string", "description": "Explicit Host header value, used when headers carry no Host pair." },
                 "connect_to": { "type": "string", "description": "TCP target override as host:port. The connection goes here; Host and TLS name are unaffected." },
@@ -312,6 +331,46 @@ mod tests {
 
     fn input(value: Value) -> HttpInput {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn header_objects_pass_preflight_and_build_verbatim() {
+        let value = json!({
+            "url": "http://example.test/",
+            "headers": {"Host": "custom.test", "Authorization": "Bearer token"}
+        });
+        super::super::schema_preflight::validate_call(
+            "http",
+            &HttpTool.parameters_schema(),
+            &value,
+        )
+        .unwrap();
+        let req = HttpTool::build_request(&input(value)).unwrap();
+        assert_eq!(
+            req.headers,
+            vec![
+                ("Authorization".into(), "Bearer token".into()),
+                ("Host".into(), "custom.test".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_headers_are_rejected_without_coercion() {
+        for headers in [
+            json!({"X-Test": 123}),
+            json!({"X-Test": ["a", "b"]}),
+            json!([["X-Test"]]),
+            json!([["X-Test", "a", "b"]]),
+            json!("X-Test: a"),
+        ] {
+            assert!(
+                serde_json::from_value::<HttpInput>(json!({
+                    "url": "http://example.test/", "headers": headers
+                }))
+                .is_err()
+            );
+        }
     }
 
     #[test]

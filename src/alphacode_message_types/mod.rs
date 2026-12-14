@@ -807,10 +807,7 @@ impl ToolCall {
                         break;
                     }
                     match serde_json::from_str::<serde_json::Value>(&current) {
-                        Ok(serde_json::Value::Object(_)) => {
-                            return serde_json::from_str(&current)
-                                .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-                        }
+                        Ok(value @ serde_json::Value::Object(_)) => return value,
                         Ok(serde_json::Value::String(inner)) => {
                             let inner_trimmed = inner.trim();
                             // Unwrapped one level and found a bare URL.
@@ -903,6 +900,12 @@ impl ToolCall {
     pub fn validation_error(&self) -> Option<String> {
         if self.name.trim().is_empty() {
             return Some("Invalid tool call: tool name must not be empty.".to_string());
+        }
+
+        // Streamed calls are already normalized. Avoid cloning large write
+        // bodies (and walking every nested value) just to check their type.
+        if self.input.is_object() {
+            return None;
         }
 
         // Be lenient: if the raw input normalizes to an object (stringified

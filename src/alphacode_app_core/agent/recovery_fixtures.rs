@@ -7,6 +7,7 @@ pub(crate) struct FixtureProvider {
     pub(crate) calls: Arc<AtomicUsize>,
     pub(crate) partial: String,
     pub(crate) error: String,
+    tool_stream_end: Option<String>,
 }
 
 pub(crate) fn fixtures() -> Vec<serde_json::Value> {
@@ -23,6 +24,7 @@ impl FixtureProvider {
             calls: Arc::new(AtomicUsize::new(0)),
             partial: case["partial"].as_str().unwrap().into(),
             error: case["error"].as_str().unwrap().into(),
+            tool_stream_end: case["tool_stream_end"].as_str().map(str::to_owned),
         }
     }
 }
@@ -37,14 +39,36 @@ impl Provider for FixtureProvider {
         _resume_session_id: Option<&str>,
     ) -> Result<crate::provider::EventStream> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            if self.partial.is_empty() {
+            if self.partial.is_empty() && self.tool_stream_end.is_none() {
                 anyhow::bail!("{}\n\"retry_after_seconds\":1", self.error);
             }
             let mut events = Vec::new();
             if !self.partial.is_empty() {
                 events.push(Ok(StreamEvent::TextDelta(self.partial.clone())));
             }
-            if self.error.contains("connection reset") {
+            if let Some(tail) = &self.tool_stream_end {
+                if tail == "reasoning" {
+                    events.push(Ok(StreamEvent::ThinkingDelta(
+                        ")<arg_key>command\">\necho fixture\n</rfl:parameter>|".into(),
+                    )));
+                    events.push(Ok(StreamEvent::MessageEnd {
+                        stop_reason: Some("stop".into()),
+                    }));
+                    return Ok(Box::pin(tokio_stream::iter(events)));
+                }
+                events.push(Ok(StreamEvent::ToolUseStart {
+                    id: "unfinished-fixture-call".into(),
+                    name: "write".into(),
+                }));
+                events.push(Ok(StreamEvent::ToolInputDelta(
+                    r#"{"file_path":"fixture.txt","content":"cut off"#.into(),
+                )));
+                events.push(Ok(if tail == "tool" {
+                    StreamEvent::ToolUseEnd
+                } else {
+                    StreamEvent::MessageEnd { stop_reason: None }
+                }));
+            } else if self.error.contains("connection reset") {
                 events.push(Ok(StreamEvent::ToolUseStart {
                     id: "unfinished-fixture-call".into(),
                     name: "write".into(),
@@ -81,6 +105,20 @@ impl Provider for FixtureProvider {
             }),
             "an incomplete call must never enter provider history"
         );
+        if self.tool_stream_end.is_some() {
+            assert_eq!(
+                messages
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter(|block| {
+                        matches!(block, ContentBlock::Text { text, .. }
+                    if text.contains("Reissue the needed call with a complete JSON object"))
+                    })
+                    .count(),
+                1,
+                "a malformed call needs exactly one corrective cue on retry"
+            );
+        }
         Ok(Box::pin(tokio_stream::iter([
             Ok(StreamEvent::TextDelta("Recovered fixture response".into())),
             Ok(StreamEvent::MessageEnd {

@@ -132,7 +132,7 @@ pub struct ProbePermit {
 impl Default for ProbePool {
     fn default() -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(6)),
+            slots: Arc::new(Semaphore::new(32)),
             resources: Mutex::new(BTreeMap::new()),
         }
     }

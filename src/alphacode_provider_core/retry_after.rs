@@ -2,8 +2,8 @@
 //!
 //! Provider runtimes keep their own retry classification and request logic, but
 //! parsing an untrusted server delay and carrying it through an `anyhow::Error`
-//! should be consistent. Preserve long cooldowns: an automatic wait limit is
-//! a reason to stop retrying, never permission to send before the deadline.
+//! should be consistent. Preserve long cooldowns: transport runtimes hand long
+//! waits to the turn layer, which owns cancellation and interactive input.
 
 use anyhow::Error;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -13,10 +13,12 @@ use std::time::{Duration, Instant, SystemTime};
 /// Tracking horizon for malformed/overflowing hints (100 years).
 /// Real provider cooldowns are preserved; automatic waits are bounded separately.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+/// Maximum wait inside a provider transport, before handing recovery to its caller.
 pub const MAX_AUTOMATIC_WAIT: Duration = Duration::from_secs(180);
 
-/// Whether a retry would park a turn too long. Return the error to the user
-/// while retaining the cooldown for subsequent requests and background work.
+/// Whether the transport should return the cooldown to its caller. The turn
+/// layer can wait and resume automatically while remaining cancellable; this
+/// transport decision must not itself mean that the user's task is finished.
 pub fn requires_manual_retry(error: &Error) -> bool {
     retry_after_from_error(error)
         .or_else(|| retry_after_seconds_from_text(&format!("{error:#}")).map(Duration::from_secs))

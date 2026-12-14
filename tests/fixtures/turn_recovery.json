@@ -1,5 +1,32 @@
 [
   {
+    "name": "tool_markup_in_reasoning_is_not_completion",
+    "tool_stream_end": "reasoning",
+    "error": "Invalid provider stream: tool call markup leaked into reasoning without a tool call",
+    "partial": "Let me look at the leave function and relevant logic.",
+    "expected_retries": 5
+  },
+  {
+    "name": "malformed_tool_arguments",
+    "tool_stream_end": "tool",
+    "error": "Invalid provider stream: tool arguments must contain a complete JSON object",
+    "partial": "",
+    "expected_retries": 5
+  },
+  {
+    "name": "unfinished_tool_call",
+    "tool_stream_end": "message",
+    "error": "Invalid provider stream: message ended with an unfinished tool call",
+    "partial": "Preparing the change.",
+    "expected_retries": 5
+  },
+  {
+    "name": "duplicate_tool_id_is_not_retried",
+    "error": "Invalid provider stream: duplicate tool call ID",
+    "partial": "",
+    "expected_retries": 0
+  },
+  {
     "name": "busy_before_output",
     "error": "HTTP 503 service unavailable",
     "partial": "",

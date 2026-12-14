@@ -38,7 +38,7 @@ fn interrupted_response_preserves_completed_history_without_orphans() {
     assert_eq!(app.repair_missing_tool_outputs(), 0);
     assert!(matches!(&app.session.messages.last().unwrap().content[..],
         [ContentBlock::Text { text, .. }] if text == "Partial answer"));
-    app.prepare_partial_response_resume(1, 10).unwrap();
+    app.prepare_partial_response_resume(1, 10, "connection reset").unwrap();
     assert_eq!(app.repair_missing_tool_outputs(), 0);
     let ProcessingStatus::WaitingForNetwork { listener } = &app.status else {
         panic!("missing retry status")
@@ -47,6 +47,11 @@ fn interrupted_response_preserves_completed_history_without_orphans() {
         listener,
         "resuming partial response - attempt 1, expected wait 10s; session saved; Esc to stop"
     );
+}
+
+#[test]
+fn provider_busy_wait_accepts_one_hour_cooldown() {
+    assert_eq!(App::provider_busy_backoff(0, Some(3600)), Some(Duration::from_secs(3600)));
 }
 
 #[test]
@@ -63,6 +68,29 @@ fn interrupted_tool_only_response_never_commits_unexecuted_calls() {
     app.preserve_interrupted_response("", "", "fast-stub", false)
         .unwrap();
     assert_eq!(serde_json::to_vec(&app.session.messages).unwrap(), before);
+    assert_eq!(app.repair_missing_tool_outputs(), 0);
+}
+
+#[test]
+fn malformed_tool_resume_adds_corrective_cue_without_partial_text() {
+    let mut app = create_fast_test_app();
+    app.session.add_message(Role::User, vec![ContentBlock::Text {
+        text: "Write the file".into(), cache_control: None,
+    }]);
+    let before = app.session.messages.len();
+    app.prepare_partial_response_resume(1, 10,
+        "Invalid provider stream: tool arguments must contain a complete JSON object"
+    ).unwrap();
+    assert_eq!(app.session.messages.len(), before + 1);
+    let reminder = app.session.messages.last().unwrap();
+    assert_eq!(reminder.role, Role::User);
+    assert!(matches!(&reminder.content[..], [ContentBlock::Text { text, .. }]
+        if text.contains("Reissue the needed call with a complete JSON object")
+            && text.contains("Split large payloads into smaller calls")));
+    app.prepare_partial_response_resume(2, 10,
+        "Invalid provider stream: tool arguments must contain a complete JSON object"
+    ).unwrap();
+    assert_eq!(app.session.messages.len(), before + 1, "do not accumulate identical corrective cues");
     assert_eq!(app.repair_missing_tool_outputs(), 0);
 }
 

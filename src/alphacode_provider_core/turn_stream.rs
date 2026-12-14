@@ -19,10 +19,71 @@ struct Attempt {
     message: MessageState,
     tool_ids: HashSet<String>,
     native_tool_requested: bool,
+    reasoning_markup: ReasoningToolMarkup,
+}
+
+/// Recognize broken tool serialization across arbitrarily split reasoning
+/// deltas without retaining reasoning or allocating per token.
+#[derive(Default)]
+struct ReasoningToolMarkup {
+    first_byte: Option<u8>,
+    argument_position: usize,
+    closing_position: usize,
+    saw_argument: bool,
+    leaked: bool,
+}
+
+impl ReasoningToolMarkup {
+    fn feed(&mut self, delta: &str) {
+        fn advance(position: &mut usize, pattern: &[u8], byte: u8) -> bool {
+            if byte == pattern[*position] {
+                *position += 1;
+                if *position == pattern.len() {
+                    *position = 0;
+                    return true;
+                }
+            } else {
+                // Neither marker contains another '<', so this preserves
+                // every possible overlapping start.
+                *position = usize::from(byte == b'<');
+            }
+            false
+        }
+        for byte in delta.bytes() {
+            if self.first_byte.is_none() && !byte.is_ascii_whitespace() {
+                self.first_byte = Some(byte);
+            }
+            self.saw_argument |= advance(&mut self.argument_position, b"<arg_key>", byte);
+            if advance(&mut self.closing_position, b"</rfl:parameter>", byte) && self.saw_argument {
+                self.leaked = true;
+            }
+        }
+    }
 }
 
 pub(crate) const INCOMPLETE_STREAM: &str =
     "Unexpected EOF: provider stream ended before a completion marker";
+
+const INVALID_TOOL_ARGUMENTS: &str = "tool arguments must contain a complete JSON object";
+const UNFINISHED_TOOL: &str = "message ended with an unfinished tool call";
+const LEAKED_TOOL_MARKUP: &str = "tool call markup leaked into reasoning without a tool call";
+
+/// These failures happen before ToolUseEnd reaches the consumer. Retry the
+/// response rather than executing a partially decoded, potentially mutating call.
+pub(crate) fn is_recoverable_tool_stream_error(error: &str) -> bool {
+    error.lines().any(|line| {
+        let line = line.trim();
+        [INVALID_TOOL_ARGUMENTS, UNFINISHED_TOOL, LEAKED_TOOL_MARKUP]
+            .iter()
+            .any(|reason| line.strip_prefix("Invalid provider stream: ") == Some(*reason))
+    })
+}
+
+pub(crate) fn tool_argument_recovery_reminder(error: &str) -> Option<&'static str> {
+    is_recoverable_tool_stream_error(error).then_some(
+        "<system-reminder>The previous tool call was not executed because its arguments or tool protocol were malformed. Reissue the needed call with a complete JSON object through the tool-calling interface, not tool markup in text or reasoning. Split large payloads into smaller calls. Continue from saved context without repeating completed work.</system-reminder>",
+    )
+}
 
 /// Each request owns its stream and attempt state. Provider-managed sessions
 /// can send many steps before their single final completion marker.
@@ -91,6 +152,7 @@ impl Attempt {
         }
 
         match event {
+            ThinkingDelta(delta) => self.reasoning_markup.feed(delta),
             ToolUseStart { id, name } => {
                 if !matches!(self.message, Receiving) {
                     return Err("a tool call started before the previous call ended");
@@ -114,7 +176,7 @@ impl Attempt {
                     return Err("tool call ended before it started");
                 };
                 if !valid_arguments(input, 0) {
-                    return Err("tool arguments must contain a complete JSON object");
+                    return Err(INVALID_TOOL_ARGUMENTS);
                 }
                 self.message = Receiving;
             }
@@ -126,7 +188,14 @@ impl Attempt {
             }
             MessageEnd { .. } => {
                 if matches!(self.message, ReceivingTool(_)) {
-                    return Err("message ended with an unfinished tool call");
+                    return Err(UNFINISHED_TOOL);
+                }
+                if !provider_manages_tools
+                    && self.tool_ids.is_empty()
+                    && matches!(self.reasoning_markup.first_byte, Some(b')' | b'<' | b'|'))
+                    && self.reasoning_markup.leaked
+                {
+                    return Err(LEAKED_TOOL_MARKUP);
                 }
                 self.message = Ended;
             }
@@ -173,6 +242,74 @@ mod tests {
 
     fn events(events: Vec<StreamEvent>) -> EventStream {
         Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    #[tokio::test]
+    async fn reasoning_tool_markup_from_recorded_stop_requests_recovery_at_every_split() {
+        let reasoning = ")<arg_key>command\">\necho fixture\n</rfl:parameter>|";
+        for split in 0..=reasoning.len() {
+            let output: Vec<_> = guard_stream(
+                events(vec![
+                    StreamEvent::TextDelta(
+                        "Let me look at the leave function and relevant logic.".into(),
+                    ),
+                    StreamEvent::ThinkingDelta(reasoning[..split].into()),
+                    StreamEvent::ThinkingDelta(reasoning[split..].into()),
+                    end(),
+                ]),
+                false,
+            )
+            .collect()
+            .await;
+            assert!(is_recoverable_tool_stream_error(
+                &output.last().unwrap().as_ref().unwrap_err().to_string()
+            ));
+        }
+        // A visible explanation of protocol markup is ordinary output.
+        let output: Vec<_> = guard_stream(
+            events(vec![StreamEvent::TextDelta(reasoning.into()), end()]),
+            false,
+        )
+        .collect()
+        .await;
+        assert!(output.iter().all(Result::is_ok));
+        let output: Vec<_> = guard_stream(
+            events(vec![
+                StreamEvent::ThinkingDelta(format!(
+                    "I am explaining this malformed example: {reasoning}"
+                )),
+                end(),
+            ]),
+            false,
+        )
+        .collect()
+        .await;
+        assert!(output.iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_arguments_never_reach_execution_and_allow_recovery() {
+        for tail in [StreamEvent::ToolUseEnd, end()] {
+            let output: Vec<_> = guard_stream(
+                events(vec![
+                    start("a"),
+                    StreamEvent::ToolInputDelta(r#"{"file_path":"a","content":"cut off"#.into()),
+                    tail,
+                    end(),
+                ]),
+                false,
+            )
+            .collect()
+            .await;
+            assert_eq!(output.len(), 3);
+            assert!(is_recoverable_tool_stream_error(
+                &output[2].as_ref().unwrap_err().to_string()
+            ));
+            assert!(!output.iter().any(|event| matches!(
+                event,
+                Ok(StreamEvent::ToolUseEnd | StreamEvent::MessageEnd { .. })
+            )));
+        }
     }
 
     #[tokio::test]

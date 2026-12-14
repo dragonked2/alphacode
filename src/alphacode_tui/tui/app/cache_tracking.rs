@@ -7,12 +7,13 @@ impl App {
         retry_after_secs: Option<u64>,
     ) -> Option<Duration> {
         use crate::alphacode_provider_core::retry::{RetryReason, backoff_for};
-        use crate::alphacode_provider_core::retry_after::MAX_AUTOMATIC_WAIT;
 
         let hint = retry_after_secs
             .filter(|secs| *secs > 0)
             .map(Duration::from_secs);
-        if hint.is_some_and(|delay| delay > MAX_AUTOMATIC_WAIT) {
+        if hint.is_some_and(|delay| {
+            delay > crate::alphacode_provider_core::retry_after::MAX_RETRY_AFTER
+        }) {
             return None;
         }
         Some(backoff_for(RetryReason::RateLimited, attempt, hint))

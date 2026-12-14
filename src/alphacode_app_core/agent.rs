@@ -20,7 +20,9 @@ mod provider;
 pub(crate) mod recovery_fixtures;
 mod response_recovery;
 mod work_checkpoint;
-pub(crate) use response_recovery::{is_provider_busy_error, provider_error_continuation_delay};
+pub(crate) use response_recovery::{
+    is_provider_busy_error, provider_error_continuation_delay, provider_error_text_for_recovery,
+};
 mod security_integration;
 pub(crate) use response_recovery::is_content_policy_rejection;
 mod status;

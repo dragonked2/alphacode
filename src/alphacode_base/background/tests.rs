@@ -35,6 +35,33 @@ async fn adopted_process_failure_preserves_exit_code_and_output() -> Result<()> 
 }
 
 #[tokio::test]
+async fn task_storage_recovers_after_runtime_directory_is_removed() -> Result<()> {
+    let tmp = tempdir()?;
+    let directory = tmp.path().join("tasks");
+    let manager = BackgroundTaskManager::with_output_dir(directory.clone());
+    // Remove only this empty, explicitly created fixture directory.
+    std::fs::remove_dir(&directory)?;
+    let task = manager
+        .spawn("fixture", "directory-recovery", |output| async move {
+            tokio::fs::write(output, "completed after directory recovery").await?;
+            Ok(TaskResult::completed(Some(0)))
+        })
+        .await;
+    let result = manager
+        .wait(&task.task_id, Duration::from_secs(5), false)
+        .await
+        .ok_or_else(|| anyhow!("task disappeared after directory removal"))?;
+    assert_eq!(result.task.status, BackgroundTaskStatus::Completed);
+    let persisted: TaskStatusFile = serde_json::from_slice(&std::fs::read(&task.status_file)?)?;
+    assert_eq!(persisted.status, BackgroundTaskStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(&task.output_file)?,
+        "completed after directory recovery"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn spawn_with_notify_emits_started_ui_activity() -> Result<()> {
     let tmp = tempdir()?;
     let manager = BackgroundTaskManager::with_output_dir(tmp.path().to_path_buf());

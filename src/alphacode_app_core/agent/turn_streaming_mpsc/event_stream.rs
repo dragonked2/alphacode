@@ -243,10 +243,7 @@ impl Agent {
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
                                 Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
                             ));
-                            tokio::select! {
-                                _ = self.graceful_shutdown.notified() => return Err(super::super::TurnInterrupted.into()),
-                                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                            }
+                            self.wait_for_provider_retry_mpsc(delay, event_tx).await?;
                         } else if let Some(detail) = self.last_status_detail.clone() {
                             let _ = event_tx.send(ServerEvent::StatusDetail { detail });
                             let _ = event_tx.send(ServerEvent::ModelChanged {
@@ -722,10 +719,7 @@ impl Agent {
                                 "Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})",
                                 Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
                             ));
-                            tokio::select! {
-                                _ = self.graceful_shutdown.notified() => return Err(super::super::TurnInterrupted.into()),
-                                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                            }
+                            self.wait_for_provider_retry_mpsc(delay, event_tx).await?;
                         } else if let Some(detail) = self.last_status_detail.clone() {
                             let _ = event_tx.send(ServerEvent::StatusDetail { detail });
                             let _ = event_tx.send(ServerEvent::ModelChanged {

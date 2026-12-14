@@ -77,6 +77,28 @@ fn reload_interrupted_tool_result(tc: &ToolCall, elapsed_secs: f64) -> (String, 
 }
 
 impl Agent {
+    /// Keep long provider cooldowns cancellable and visible to remote stall
+    /// guards without issuing a request before the provider's deadline.
+    async fn wait_for_provider_retry_mpsc(
+        &self,
+        delay: u64,
+        event_tx: &mpsc::UnboundedSender<ServerEvent>,
+    ) -> Result<()> {
+        let wait = tokio::time::sleep(Duration::from_secs(delay));
+        tokio::pin!(wait);
+        let mut keepalive = stream_keepalive_ticker();
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.graceful_shutdown.notified() => return Err(super::TurnInterrupted.into()),
+                _ = &mut wait => return Ok(()),
+                _ = keepalive.tick() => {
+                    crate::alphacode_app_core::health::heartbeat("agent_loop");
+                    send_stream_keepalive_mpsc(event_tx);
+                }
+            }
+        }
+    }
     pub(super) async fn run_turn_streaming_mpsc(
         &mut self,
         event_tx: mpsc::UnboundedSender<ServerEvent>,
@@ -413,11 +435,11 @@ impl Agent {
                                         &mut provider_error_continuations,
                                     )? {
                                         if delay > 0 {
+                                            let _ = event_tx.send(ServerEvent::StatusDetail {
+                                                detail: format!("Provider cooldown: waiting {delay}s before automatically resuming this task. Cancel to stop."),
+                                            });
                                             logging::info(&format!("Provider retry scheduled in {delay}s (attempt {provider_error_continuations}/{})", Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS));
-                                            tokio::select! {
-                                    _ = self.graceful_shutdown.notified() => return Err(super::TurnInterrupted.into()),
-                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                                }
+                                            self.wait_for_provider_retry_mpsc(delay, &event_tx).await?;
                                         }
                                         // A zero delay means free-pool rotation
                                         // already switched models. Resync the

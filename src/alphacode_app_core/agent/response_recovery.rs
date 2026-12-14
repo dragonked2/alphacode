@@ -401,6 +401,10 @@ impl Agent {
             return false;
         }
 
+        if crate::alphacode_provider_core::turn_stream::is_recoverable_tool_stream_error(error) {
+            return true;
+        }
+
         // Reuse the transport-layer classifier so the two paths agree on
         // what counts as retryable. That covers EOF, "stream error",
         // "connection reset", TLS BadRecordMac, etc.
@@ -529,16 +533,27 @@ impl Agent {
         // The error paths commit any usable partial output before calling
         // recovery. If the prompt or tool result is still the last message,
         // another message would only change the request prefix.
-        if self
-            .session
-            .messages
-            .last()
-            .is_some_and(|message| message.role == Role::Assistant)
+        let tool_reminder =
+            crate::alphacode_provider_core::turn_stream::tool_argument_recovery_reminder(error);
+        let already_reminded = tool_reminder.is_some_and(|reminder| {
+            self.session.messages.last().is_some_and(|message| {
+                message.role == Role::User
+                    && matches!(message.content.as_slice(),
+                    [ContentBlock::Text { text, .. }] if text == reminder)
+            })
+        });
+        if !already_reminded
+            && (tool_reminder.is_some()
+                || self
+                    .session
+                    .messages
+                    .last()
+                    .is_some_and(|message| message.role == Role::Assistant))
         {
             self.add_message_with_display_role(
                 Role::User,
                 vec![ContentBlock::Text {
-                    text: "<system-reminder>The previous response was interrupted. Continue from the partial response without repeating completed work.</system-reminder>".to_string(),
+                    text: tool_reminder.unwrap_or("<system-reminder>The previous response was interrupted. Continue from the partial response without repeating completed work.</system-reminder>").to_string(),
                     cache_control: None,
                 }],
                 Some(StoredDisplayRole::System),
@@ -853,7 +868,9 @@ impl Agent {
     pub(crate) fn is_stranded_tool_use_stop(stop_reason: Option<&str>) -> bool {
         stop_reason
             .map(str::trim)
-            .map(|reason| reason.eq_ignore_ascii_case("tool_use"))
+            .map(|reason| {
+                reason.eq_ignore_ascii_case("tool_use") || reason.eq_ignore_ascii_case("tool_calls")
+            })
             .unwrap_or(false)
     }
 
@@ -1153,7 +1170,8 @@ fn explain_unauthorized(error: &str, lower: &str) -> String {
 /// provider's explicit `retry_after_seconds` hint and falling back to
 /// exponential backoff with jitter.
 ///
-/// The delay is capped at 300 seconds to avoid stalling indefinitely.
+/// Default backoff is capped at 180 seconds. Explicit provider cooldowns are
+/// preserved and waited by the turn's cancellable retry path.
 /// Rate-limit (429) errors get a wider backoff than other transient errors
 /// because retrying too soon is almost guaranteed to fail again and wastes
 /// the rate-limit budget on retries.
@@ -1163,8 +1181,8 @@ fn explain_unauthorized(error: &str, lower: &str) -> String {
 /// - Other transient:  5s, 10s, 20s, 40s, 80s, 160s (capped at 180s)
 pub(crate) fn retry_delay_for_error(error: &str, attempt: u32) -> u64 {
     if let Some(secs) = extract_retry_after_secs(error) {
-        // The caller stops automatic recovery for long hints. Never shorten
-        // an explicit deadline here, including non-429 service cooldowns.
+        // The turn owns cancellable long waits. Never shorten an explicit
+        // deadline here, including non-429 service cooldowns.
         return secs;
     }
     use rand::Rng;
@@ -1212,13 +1230,6 @@ pub(crate) fn provider_error_continuation_delay(
             "Transient provider error retry budget exhausted after {} attempts: {}",
             attempts, error
         ));
-        return None;
-    }
-    let max_wait = crate::alphacode_provider_core::retry_after::MAX_AUTOMATIC_WAIT.as_secs();
-    if extract_retry_after_secs(error).is_some_and(|seconds| seconds > max_wait) {
-        logging::warn(
-            "Provider retry-after exceeds the automatic wait limit; stopping instead of retrying early",
-        );
         return None;
     }
     *attempts += 1;
@@ -1275,6 +1286,18 @@ mod recovery_fixture_tests {
 #[cfg(test)]
 mod provider_error_tests {
     use super::*;
+
+    #[test]
+    fn one_hour_cooldown_keeps_turn_recoverable_without_retrying_early() {
+        let error = "HTTP 429 rate limit exceeded\n\"retry_after_seconds\":3600";
+        let mut attempts = 0;
+        assert_eq!(
+            provider_error_continuation_delay(error, "fixture", &mut attempts),
+            Some(3600)
+        );
+        assert_eq!(attempts, 1);
+        assert!(Agent::is_stranded_tool_use_stop(Some("tool_calls")));
+    }
 
     #[test]
     fn moderation_429_with_timeout_metadata_is_not_retried() {

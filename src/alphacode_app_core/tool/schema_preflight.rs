@@ -125,10 +125,10 @@ pub(super) fn normalize_enum_arguments(schema: &Value, input: &mut Value) -> usi
         let Some(text) = value.as_str() else {
             continue;
         };
-        if members.iter().any(|member| member == text) {
+        if members.iter().any(|member| member.as_str() == Some(text)) {
             continue;
         }
-        if let Some(member) = repair_enum_value(text, &members) {
+        if let Some(member) = repair_enum_value(text, members) {
             *value = Value::String(member.to_string());
             repaired += 1;
         }
@@ -136,47 +136,29 @@ pub(super) fn normalize_enum_arguments(schema: &Value, input: &mut Value) -> usi
     repaired
 }
 
-fn enum_members(property: &Value) -> Option<Vec<String>> {
-    let members: Vec<String> = property["enum"]
-        .as_array()?
-        .iter()
-        .filter_map(|member| member.as_str().map(str::to_string))
-        .collect();
-    (!members.is_empty()).then_some(members)
+fn enum_members(property: &Value) -> Option<&[Value]> {
+    let members = property["enum"].as_array()?;
+    members.iter().any(Value::is_string).then_some(members)
 }
 
-fn repair_enum_value<'a>(text: &str, members: &'a [String]) -> Option<&'a str> {
+fn repair_enum_value<'a>(text: &str, members: &'a [Value]) -> Option<&'a str> {
     let cleaned = text.trim().trim_matches(|c| c == '"' || c == '\'');
-    // A case-only difference from a member.
-    if let Some(member) = members
-        .iter()
-        .find(|member| member.eq_ignore_ascii_case(cleaned))
-    {
-        return Some(member);
-    }
-    // A member followed only by markup junk (`status">`, `wait)`, ...).
-    // `to_ascii_lowercase` preserves byte length, so a prefix match on
-    // the lowered text slices the original at a valid boundary.
-    let lowered = cleaned.to_ascii_lowercase();
+    // Repair case/quote differences or trailing markup only when exactly one
+    // member matches. Borrow members and compare without lowercase allocations.
     let junk = |c: char| {
         matches!(
             c,
             '"' | '\'' | '>' | '<' | '/' | ')' | ']' | '}' | ' ' | '\t'
         )
     };
-    let candidates: Vec<&str> = members
-        .iter()
-        .map(String::as_str)
-        .filter(|member| {
-            lowered.len() > member.len()
-                && lowered.starts_with(&member.to_ascii_lowercase())
-                && cleaned[member.len()..].chars().all(junk)
-        })
-        .collect();
-    if candidates.len() == 1 {
-        return Some(candidates[0]);
-    }
-    None
+    let mut candidates = members.iter().filter_map(Value::as_str).filter(|member| {
+        cleaned
+            .get(..member.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(member))
+            && cleaned[member.len()..].chars().all(junk)
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
 }
 
 /// Reject a string value that is not one of the schema's declared enum
@@ -191,12 +173,21 @@ fn validate_enum_value(schema: &Value, input: &Value, path: &str) -> Result<(), 
     let Some(text) = input.as_str() else {
         return Ok(());
     };
-    let members: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
-    if members.is_empty() || members.contains(&text) {
+    if !members.iter().any(Value::is_string)
+        || members.iter().any(|member| member.as_str() == Some(text))
+    {
         return Ok(());
     }
+    // Bound misrouted documents/commands and escape controls in diagnostics.
+    let end = text
+        .char_indices()
+        .nth(120)
+        .map_or(text.len(), |(index, _)| index);
+    let preview = &text[..end];
+    let omitted = if end < text.len() { "…" } else { "" };
+    let members: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
     Err(format!(
-        "{path}: unknown value \"{text}\". Valid values: {}. Send exactly one of them, with no extra characters.",
+        "{path}: unknown value {preview:?}{omitted}. Valid values: {}. Send exactly one of them, with no extra characters.",
         members.join(", ")
     ))
 }
@@ -625,6 +616,40 @@ mod tests {
         assert!(error.contains("explode"), "{error}");
         assert!(error.contains("list, status, wait"), "{error}");
         assert!(validate_required(&schema, &json!({"action": "wait"})).is_ok());
+    }
+
+    #[test]
+    fn ambiguous_enum_repairs_are_not_guessed() {
+        let schema = json!({"properties": {
+            "action": {"type": "string", "enum": ["list", "LIST"]}
+        }});
+        let mut input = json!({"action": "List"});
+        assert_eq!(normalize_enum_arguments(&schema, &mut input), 0);
+        assert!(validate_required(&schema, &input).is_err());
+        for exact in ["list", "LIST"] {
+            let mut input = json!({"action": exact});
+            assert_eq!(normalize_enum_arguments(&schema, &mut input), 0);
+            assert!(validate_required(&schema, &input).is_ok());
+        }
+    }
+
+    #[test]
+    fn enum_error_previews_are_bounded_and_escape_controls() {
+        let schema = json!({"properties": {
+            "action": {"type": "string", "enum": ["list", "wait"]}
+        }});
+        let error = validate_required(
+            &schema,
+            &json!({
+                "action": format!("\n\u{1b}[31m{}", "🦀".repeat(100_000))
+            }),
+        )
+        .unwrap_err();
+        assert!(error.len() < 1000);
+        assert!(!error.contains('\n'));
+        assert!(!error.contains('\u{1b}'));
+        assert!(error.contains('…'));
+        assert!(error.contains("list, wait"));
     }
 
     #[test]

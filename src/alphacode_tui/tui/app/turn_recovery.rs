@@ -115,17 +115,31 @@ impl App {
     /// Shared by the automatic partial resume below and the one-key manual
     /// resume (P-2), so both paths mark the continuation identically.
     pub(super) fn append_interrupted_continuation_reminder(&mut self) -> Result<bool> {
-        if !self
-            .session
-            .messages
-            .last()
-            .is_some_and(|m| m.role == Role::Assistant)
+        self.append_provider_recovery_reminder(None)
+    }
+
+    fn append_provider_recovery_reminder(&mut self, tool_reminder: Option<&str>) -> Result<bool> {
+        if tool_reminder.is_some_and(|reminder| {
+            self.session.messages.last().is_some_and(|message| {
+                message.role == Role::User
+                    && matches!(message.content.as_slice(),
+                    [ContentBlock::Text { text, .. }] if text == reminder)
+            })
+        }) {
+            return Ok(false);
+        }
+        if tool_reminder.is_none()
+            && !self
+                .session
+                .messages
+                .last()
+                .is_some_and(|m| m.role == Role::Assistant)
         {
             return Ok(false);
         }
         {
             let content = vec![ContentBlock::Text {
-                text: "<system-reminder>The previous response was interrupted. Continue from the partial response without repeating completed work.</system-reminder>".to_string(),
+                text: tool_reminder.unwrap_or("<system-reminder>The previous response was interrupted. Continue from the partial response without repeating completed work.</system-reminder>").to_string(),
                 cache_control: None,
             }];
             self.add_provider_message(Message {
@@ -168,8 +182,11 @@ impl App {
         &mut self,
         attempt: u32,
         delay: u64,
+        error: &str,
     ) -> Result<()> {
-        self.append_interrupted_continuation_reminder()?;
+        self.append_provider_recovery_reminder(
+            crate::alphacode_provider_core::turn_stream::tool_argument_recovery_reminder(error),
+        )?;
         crate::alphacode_app_core::agent::note_provider_error_auto_recovered();
         self.status = ProcessingStatus::WaitingForNetwork {
             listener: format!(

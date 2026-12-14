@@ -1684,7 +1684,17 @@ fn persist_status_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Status path has no parent"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    let mut temporary = match tempfile::NamedTempFile::new_in(parent) {
+        Ok(temporary) => temporary,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Runtime directories can disappear during cleanup while this
+            // manager remains alive. Restore privacy before publishing again;
+            // otherwise pruning a finished task loses its only readable state.
+            ensure_task_dir(parent);
+            tempfile::NamedTempFile::new_in(parent)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     temporary.write_all(bytes)?;
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;

@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-const MAX_ATTEMPTS_PER_PLAN: u8 = 254;
+/// Hard ceiling on a plan's attempt budget. `attempt_budget` is a `u8`, so 255
+/// is the largest representable value and the largest honest cap.
+const MAX_ATTEMPTS_PER_PLAN: u8 = 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

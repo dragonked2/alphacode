@@ -359,7 +359,7 @@ impl App {
                         match result {
                             Ok(stream) => break stream,
                             Err(err) => {
-                                let error = format!("{err:#}");
+                                let error = crate::alphacode_app_core::agent::provider_error_text_for_recovery(&err);
                                 let busy_retry_budget = if crate::alphacode_provider_core::retry::embedded_http_status(&error) == Some(429) {
                                     crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(&self.provider.display_name())
                                 } else { 1 };
@@ -1001,7 +1001,7 @@ impl App {
                                             if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
                                                 &error, &self.provider.display_name(), &mut provider_busy_retries,
                                             ) {
-                                                self.prepare_partial_response_resume(provider_busy_retries, delay)?;
+                                                self.prepare_partial_response_resume(provider_busy_retries, delay, &message)?;
                                                 if !self.wait_for_retry_with_input(
                                                     tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
                                                     bus_receiver.as_deref_mut(), &mut status_spinner_renderer,
@@ -1306,6 +1306,7 @@ impl App {
                                 }
                             }
                             Some(Err(e)) => {
+                                let recovery_error = crate::alphacode_app_core::agent::provider_error_text_for_recovery(&e);
                                 let no_partial_output = text_content.is_empty()
                                     && reasoning_content.is_empty()
                                     && tool_calls.is_empty()
@@ -1318,9 +1319,9 @@ impl App {
                                         store_reasoning_content,
                                     )?;
                                     if let Some(delay) = crate::alphacode_app_core::agent::provider_error_continuation_delay(
-                                        &format!("{e:#}"), &self.provider.display_name(), &mut provider_busy_retries,
+                                        &recovery_error, &self.provider.display_name(), &mut provider_busy_retries,
                                     ) {
-                                        self.prepare_partial_response_resume(provider_busy_retries, delay)?;
+                                        self.prepare_partial_response_resume(provider_busy_retries, delay, &recovery_error)?;
                                         if !self.wait_for_retry_with_input(
                                             tokio::time::sleep(Duration::from_secs(delay)), terminal, event_stream,
                                             bus_receiver.as_deref_mut(), &mut status_spinner_renderer,

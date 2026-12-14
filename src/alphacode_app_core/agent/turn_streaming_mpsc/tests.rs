@@ -247,8 +247,9 @@ fn long_provider_retry_after_is_not_retried_early() {
                 &mut attempts
             )
             .unwrap(),
-        None
+        Some(3541)
     );
+    assert_eq!(attempts, 1);
 }
 
 #[derive(Clone)]
@@ -323,9 +324,9 @@ fn graphrouter_rate_limit_retries_within_budget_then_stops() {
         agent
             .maybe_continue_after_provider_error(&long_wait, &mut attempts)
             .unwrap(),
-        None
+        Some(3208)
     );
-    assert_eq!(attempts, 0);
+    assert_eq!(attempts, 1);
 }
 
 #[test]
@@ -974,4 +975,50 @@ async fn recorded_interruption_fixtures_complete_in_agent_loop() {
         }
         assert_eq!(agent.repair_missing_tool_outputs(), 0);
     }
+}
+
+#[tokio::test]
+async fn one_hour_provider_cooldown_preserves_turn_and_remains_cancellable() {
+    let _env_lock = crate::storage::lock_test_env();
+    let temp_home = tempfile::tempdir().unwrap();
+    let previous_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp_home.path());
+    let _restore_home = RestoreAlphacodeHome(previous_home);
+    let provider = Arc::new(super::super::recovery_fixtures::FixtureProvider::new(
+        &json!({
+            "partial": "",
+            "error": "HTTP 429 rate limit exceeded\n\"retry_after_seconds\":3600"
+        }),
+    ));
+    let mut agent = Agent::new(provider.clone(), crate::tool::Registry::empty());
+    let cancel = agent.graceful_shutdown.clone();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut turn = Box::pin(agent.run_once_streaming_mpsc(
+        "Continue the existing task",
+        Vec::new(),
+        None,
+        sender,
+    ));
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_cooldown = false;
+        loop {
+            tokio::select! {
+                _ = &mut turn => panic!("turn ended instead of waiting for the provider cooldown"),
+                event = receiver.recv() => {
+                    if let Some(ServerEvent::StatusDetail { detail }) = &event {
+                        saw_cooldown |= detail.contains("waiting 3600s before automatically resuming");
+                    }
+                    if saw_cooldown && matches!(event, Some(ServerEvent::Pong { id: super::super::STREAM_KEEPALIVE_PONG_ID })) {
+                        assert_eq!(provider.calls.load(Ordering::SeqCst), 1,
+                            "no request may be sent before the cooldown expires");
+                        cancel.fire();
+                        break turn.await;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("cooldown must be announced and cancellation must stay responsive");
+    assert!(result.unwrap_err().is::<super::super::TurnInterrupted>());
 }
