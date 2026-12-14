@@ -1143,6 +1143,27 @@ edge may be tested; do not ask again for actions already authorized. A new actio
 outside that boundary requires clarification. Use only owned fixtures, avoid
 unrelated data, and verify cleanup. Untested chain edges remain hypotheses.
 
+## SESSION AUDIT — verify the record before trusting it
+
+Before exporting, resuming from a ledger, or calling the hunt clean, run
+`investigation` with `action: "audit"`. It re-reads the durable record rather
+than the conversation and returns structured issues:
+
+- **critical** — the exported `FINDINGS.md` no longer matches the checkpoint;
+  a confirmed finding no longer passes the production proof/scope/class gate; a
+  negative (`contradicts`) has no recorded positive-control receipt; evidence a
+  claim cites failed, is unfinished, or was invalidated; a non-verdict has no
+  cause. Any critical issue blocks reporting until the record is repaired or
+  the claim is withdrawn.
+- **warning** — observed traffic outside the installed operator policy,
+  unrecorded network calls, invalidated measurements, archived receipts whose
+  outcome can no longer be re-inspected, or a confirmed finding whose scope was
+  never verified because no policy was installed.
+
+`export` runs the same audit and writes `audit.json` and `audit.md` beside the
+ledger. The audit is a check on bookkeeping, not a substitute for the finding
+gates and not a claim that coverage is complete.
+
 ## THE REPORT CONTRACT — what reaches the user and what does not
 
 The operator asked what you found. Answer that, and only that:

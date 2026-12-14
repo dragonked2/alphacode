@@ -24,6 +24,19 @@ fn normalized_headers(input: &Value) -> serde_json::Map<String, Value> {
         .collect()
 }
 
+/// Bring the exported ledger in line with the checkpoint before an audit, and
+/// report whether it had to. The audit still detects a stale file if the
+/// refresh itself fails; this is best effort, never a silent claim of success.
+fn refresh_ledger_best_effort(session: &str, state: &EngagementRuntime) -> bool {
+    match runtime::refresh_findings_ledger(session, state) {
+        Ok(repaired) => repaired,
+        Err(error) => {
+            crate::logging::warn(&format!("findings ledger refresh failed: {error}"));
+            false
+        }
+    }
+}
+
 static HUNT_POOL: std::sync::LazyLock<crate::alphacode_security_core::probe_runtime::ProbePool> =
     std::sync::LazyLock::new(|| {
         crate::alphacode_security_core::probe_runtime::ProbePool::default()
@@ -769,7 +782,7 @@ impl Tool for InvestigationTool {
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
             "intent":super::intent_schema_property(),
-            "action":{"type":"string","enum":["start","authorize","scope","status","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","finding_template","export"]},
+            "action":{"type":"string","enum":["start","authorize","scope","status","audit","configure_session","hunt_status","rank","hunt_artifact","hunt_advance","finalize_finding","block_finding","reject_finding","chain","classify_control","propose","plan","prioritize","next","execute","receipts","attach","record_attempt","reassess","resolve_reassessment","transition","verify","group_root","retest","finding_template","export"]},
             "engagement_token":{"type":"string","description":"authorize: operator-issued engagement token. It matches an already-installed grant; it cannot create or widen one. Install a grant out-of-band with `alphacode bugbounty --print-token`."},
             "finding":finding_schema(),
             "edge":edge_schema(),
@@ -883,15 +896,79 @@ impl Tool for InvestigationTool {
             "start" | "status" | "export" => {
                 let state = runtime::read(&ctx.session_id)?
                     .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                let mut summary = state.summary();
                 if params.action == "export" {
                     let root = runtime::hunt_directory(&ctx.session_id)?;
                     state.coverage.write_gaps(&root.join("gaps.md"))?;
                     crate::alphacode_security_core::research_session::write_private_atomic(
                         &root.join("engagement.json"),
-                        &serde_json::to_vec_pretty(&state.summary())?,
+                        &serde_json::to_vec_pretty(&summary)?,
                     )?;
+                    // Session-close audit: the same checks as action=audit,
+                    // written beside the exported ledger so the operator sees
+                    // the integrity state of what was exported, not only the
+                    // claims in it.
+                    let ledger_repaired = refresh_ledger_best_effort(&ctx.session_id, &state);
+                    let ledger = std::fs::read_to_string(root.join("FINDINGS.md")).ok();
+                    let effective_policy = installed_policy.as_ref().or(state.policy.as_ref());
+                    let mut report = crate::alphacode_app_core::engagement_audit::audit(
+                        &state,
+                        effective_policy,
+                        ledger.as_deref(),
+                    );
+                    report.ledger_repaired = ledger_repaired;
+                    crate::alphacode_security_core::research_session::write_private_atomic(
+                        &root.join("audit.json"),
+                        &serde_json::to_vec_pretty(&report)?,
+                    )?;
+                    crate::alphacode_security_core::research_session::write_private_atomic(
+                        &root.join("audit.md"),
+                        report.to_markdown().as_bytes(),
+                    )?;
+                    if let Some(object) = summary.as_object_mut() {
+                        object.insert("audit".into(), serde_json::to_value(&report)?);
+                    }
                 }
-                state.summary()
+                summary
+            }
+            // A full re-read of the durable record: stale ledger, confirmed
+            // findings that no longer pass the production gate, negatives
+            // without a live positive control, invalid evidence receipts, and
+            // observed traffic outside the installed policy. The audit writes
+            // its own artifacts so the operator can inspect the same result
+            // after the session ends. It never upgrades or downgrades a claim.
+            "audit" => {
+                let state = runtime::read(&ctx.session_id)?
+                    .ok_or_else(|| anyhow::anyhow!("start an investigation first"))?;
+                let root = runtime::hunt_directory(&ctx.session_id)?;
+                let ledger_repaired = refresh_ledger_best_effort(&ctx.session_id, &state);
+                let ledger = std::fs::read_to_string(root.join("FINDINGS.md")).ok();
+                let effective_policy = installed_policy.as_ref().or(state.policy.as_ref());
+                let mut report = crate::alphacode_app_core::engagement_audit::audit(
+                    &state,
+                    effective_policy,
+                    ledger.as_deref(),
+                );
+                report.ledger_repaired = ledger_repaired;
+                let audit_json = root.join("audit.json");
+                let audit_markdown = root.join("audit.md");
+                crate::alphacode_security_core::research_session::write_private_atomic(
+                    &audit_json,
+                    &serde_json::to_vec_pretty(&report)?,
+                )?;
+                crate::alphacode_security_core::research_session::write_private_atomic(
+                    &audit_markdown,
+                    report.to_markdown().as_bytes(),
+                )?;
+                let mut value = serde_json::to_value(&report)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("audit_json".into(), json!(audit_json.display().to_string()));
+                    object.insert(
+                        "audit_markdown".into(),
+                        json!(audit_markdown.display().to_string()),
+                    );
+                }
+                value
             }
             // Operator-authorized scope installation. This is the in-session
             // channel that was missing: an operator who authorized the hunt in
@@ -2086,6 +2163,30 @@ impl Tool for InvestigationTool {
                                 && !state.invalid_measurements.contains(id),
                             "failed, invalid or indeterminate work cannot be evidential support"
                         );
+                    }
+                    // A positive control is a receipt reference too. Without
+                    // this check, a negative could cite a plausible-looking
+                    // id that never existed, and the record-time gate would
+                    // accept it because it only sees the field is populated.
+                    // Archived receipts are allowed because the hash proves
+                    // they once existed; their outcome is no longer
+                    // inspectable, so the audit reports that and the archived
+                    // transcript should accompany the report.
+                    if let Some(control) = &attempt.positive_control_evidence {
+                        match state.calls.get(control) {
+                            Some(receipt) => ensure!(
+                                receipt.finished
+                                    && !receipt.failed
+                                    && !state.invalid_measurements.contains(control),
+                                "positive_control_evidence must be a completed, valid receipt"
+                            ),
+                            None => ensure!(
+                                state
+                                    .archived_call_id_hashes
+                                    .contains(&runtime::call_id_hash(control)),
+                                "positive_control_evidence needs an actual tool receipt"
+                            ),
+                        }
                     }
                     if state.session_guard.is_some() && matches!(attempt.outcome, crate::alphacode_security_core::investigation::AttemptOutcome::Inconclusive | crate::alphacode_security_core::investigation::AttemptOutcome::Blocked | crate::alphacode_security_core::investigation::AttemptOutcome::Paused) {
                     state.parked.insert(params.lead_id.clone(), chrono::Utc::now());

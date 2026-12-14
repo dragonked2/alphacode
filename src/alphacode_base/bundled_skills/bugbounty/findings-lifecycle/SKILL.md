@@ -404,6 +404,17 @@ Maintain a tracker across your operation:
 Severity here is the **demonstrated** severity. Do not raise a row's severity
 to reflect a chain you did not execute.
 
+## 5b. AUDIT THE RECORD
+
+Before trusting a tracker, exporting, or resuming from `FINDINGS.md`, run
+`investigation` with `action: "audit"`. It re-reads durable state and returns
+critical issues (stale ledger, confirmed finding that no longer passes the
+proof/scope/class gate, negative without a positive-control receipt, invalid
+evidence) and warnings (out-of-scope observed traffic, unrecorded calls,
+archived receipts). A critical issue blocks reporting until the record is
+repaired or the claim is withdrawn. `export` runs the same audit and writes
+`audit.json` / `audit.md` beside the ledger.
+
 ---
 
 ## 6. FALSE POSITIVE RULES

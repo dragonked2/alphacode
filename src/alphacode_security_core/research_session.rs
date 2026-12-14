@@ -740,6 +740,13 @@ impl ResearchSession {
                 finding.title,
                 finding.severity.as_str()
             ));
+            // The machine-parseable contract lives *in the ledger*, not only
+            // in the structured_line() method: scorers and downstream tools
+            // read FINDINGS.md, and a line that exists only in memory is never
+            // emitted. One line per promoted finding, exactly the documented
+            // five-field shape.
+            out.push_str(&finding.structured_line());
+            out.push_str("\n\n");
             out.push_str(&format!(
                 "- Repository/target: {}\n- Stage: {}\n- Confidence: {}\n",
                 finding.target,
@@ -1088,6 +1095,31 @@ mod tests {
 
         let loaded = ResearchSession::load(&root).expect("load");
         assert_eq!(loaded.confirmed_findings().len(), 1);
+    }
+
+    /// The ledger is a machine-readable surface, not only prose: every
+    /// promoted finding must appear as the documented five-field
+    /// `FINDING:` line, and candidates must not.
+    #[test]
+    fn ledger_emits_a_structured_finding_line_for_confirmed_findings_only() {
+        let mut session = ResearchSession::new("s1", "objective");
+        let mut confirmed = sample_finding("f-confirmed");
+        confirmed.stage = crate::alphacode_security_core::finding::FindingStage::ConfirmedFinding;
+        session.add_finding(confirmed);
+        session.add_finding(sample_finding("f-candidate"));
+
+        let ledger = session.render_findings_ledger();
+        let structured: Vec<&str> = ledger
+            .lines()
+            .filter(|line| line.starts_with("FINDING: "))
+            .collect();
+        assert_eq!(
+            structured.len(),
+            1,
+            "one line per promoted finding: {ledger}"
+        );
+        assert!(structured[0].starts_with("FINDING: sql_injection | "));
+        assert_eq!(structured[0].matches('|').count(), 4, "{structured:?}");
     }
 
     #[test]

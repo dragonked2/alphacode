@@ -3,6 +3,11 @@
 //! deliberately accept provider-generated string forms of numbers and booleans.
 use serde_json::Value;
 
+/// Longest schema-derived example worth putting in an error. Beyond this the
+/// caller is better served by re-reading the schema than by a truncated JSON
+/// fragment that no longer parses.
+const MAX_EXAMPLE_CHARS: usize = 600;
+
 /// Repair unambiguous provider scalar encodings using the live tool contract.
 /// Do not descend into request bodies or coerce unions that also accept strings.
 pub(super) fn normalize_scalar_arguments(schema: &Value, input: &mut Value) {
@@ -277,13 +282,11 @@ fn check(schema: &Value, input: &Value, path: &str, depth: usize) -> Result<(), 
             // built only from `required`/`properties`/`enum`/`type`, so it
             // can never echo argument values — the caller sees the shape it
             // must produce without the model having to re-read the schema.
+            // Omitted when it would be too long to be a useful hint.
             let shape_note = minimal_shape(schema, 0)
-                .map(|shape| {
-                    format!(
-                        " Minimal shape at {path}: {}.",
-                        serde_json::to_string(&shape).unwrap_or_default()
-                    )
-                })
+                .and_then(|shape| serde_json::to_string(&shape).ok())
+                .filter(|text| text.len() <= MAX_EXAMPLE_CHARS)
+                .map(|text| format!(" Minimal shape at {path}: {text}."))
                 .unwrap_or_default();
             return Err(format!(
                 "Missing required arguments at {path}: {}. {received_note}{shape_note} Correct the arguments before retrying.",
@@ -318,45 +321,83 @@ fn check(schema: &Value, input: &Value, path: &str, depth: usize) -> Result<(), 
     Ok(())
 }
 
-/// Build the smallest JSON value that satisfies a schema's required keys.
+/// Build the smallest valid-looking JSON value for a schema, for error hints.
 ///
-/// Only structure is read (`required`, `properties`, `enum`, `type`, `items`),
-/// never caller input, so the rendered hint cannot leak an argument value.
-/// Nested `required` keys are filled one level at a time; a schema with no
-/// required keys renders as `{}` so the caller still sees the container.
+/// This is deliberately shallow: required object members are filled, arrays are
+/// empty, strings are placeholders, and enum/const/default/example values win
+/// when the schema supplies one. It never reads caller input, so an error cannot
+/// leak a token or password through the hint. `None` means the schema is not one
+/// we can describe (for example a `$ref` we do not resolve).
 fn minimal_shape(schema: &Value, depth: usize) -> Option<Value> {
-    if depth >= 8 {
+    if depth > 3 {
         return None;
     }
-    match schema["type"].as_str() {
-        Some("array") => Some(Value::Array(Vec::new())),
-        Some("boolean") => Some(Value::Bool(false)),
-        Some("integer" | "number") => Some(Value::from(0)),
-        Some("string") => Some(Value::String(
-            schema["enum"]
-                .as_array()
-                .and_then(|values| values.first())
-                .and_then(Value::as_str)
-                .unwrap_or("<string>")
-                .to_owned(),
-        )),
-        // Objects, and schemas whose type is unstated but which carry keys.
-        _ => {
-            let required = schema["required"].as_array();
-            let properties = schema["properties"].as_object();
-            if required.is_none() && properties.is_none() {
-                return None;
-            }
+    if let Some(example) = schema.get("example") {
+        return Some(example.clone());
+    }
+    if let Some(constant) = schema.get("const") {
+        return Some(constant.clone());
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return Some(
+            values
+                .first()
+                .cloned()
+                .unwrap_or_else(|| Value::String("<value>".into())),
+        );
+    }
+    if let Some(default) = schema.get("default") {
+        return Some(default.clone());
+    }
+    for branch_key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(branch) = schema
+            .get(branch_key)
+            .and_then(Value::as_array)
+            .and_then(|branches| branches.first())
+        {
+            return minimal_shape(branch, depth);
+        }
+    }
+
+    let type_name = match schema.get("type") {
+        Some(Value::String(name)) => name.as_str(),
+        Some(Value::Array(types)) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|name| *name != "null")?,
+        _ if schema.get("properties").is_some() => "object",
+        _ => return None,
+    };
+
+    match type_name {
+        "object" => {
+            let properties = schema.get("properties")?;
             let mut object = serde_json::Map::new();
-            for key in required.into_iter().flatten().filter_map(Value::as_str) {
-                let child = properties.and_then(|properties| properties.get(key));
-                let value = child
+            for key in schema
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                // A required key the schema does not describe is still a
+                // required key: name it with a placeholder rather than failing
+                // the whole hint.
+                let value = properties
+                    .get(key)
                     .and_then(|child| minimal_shape(child, depth + 1))
-                    .unwrap_or_else(|| Value::String("<value>".to_owned()));
-                object.insert(key.to_owned(), value);
+                    .unwrap_or_else(|| Value::String("<value>".into()));
+                object.insert(key.to_string(), value);
             }
             Some(Value::Object(object))
         }
+        "array" => Some(Value::Array(Vec::new())),
+        "string" => Some(Value::String("<string>".into())),
+        "integer" => Some(Value::from(0)),
+        "number" => Some(Value::from(0.0)),
+        "boolean" => Some(Value::from(false)),
+        "null" => Some(Value::Null),
+        _ => None,
     }
 }
 

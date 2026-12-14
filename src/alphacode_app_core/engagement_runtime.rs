@@ -531,6 +531,26 @@ pub fn findings_ledger_path(session: &str) -> Result<PathBuf> {
     Ok(hunt_directory(session)?.join("FINDINGS.md"))
 }
 
+/// Rewrite the generated ledger from the given checkpoint.
+///
+/// Returns whether the file changed. This is the explicit repair path for the
+/// audit: a resumed session whose ledger was written by an older renderer (or
+/// lost between the checkpoint write and the export) can be brought back into
+/// agreement without fabricating a state change. It only ever writes the
+/// canonical rendering of `state`; it never edits the checkpoint, and taking
+/// the state as an argument keeps the ledger aligned with the exact record
+/// being audited rather than a second disk read that may have moved on.
+pub fn refresh_findings_ledger(session: &str, state: &EngagementRuntime) -> Result<bool> {
+    let path = findings_ledger_path(session)?;
+    let current = std::fs::read_to_string(&path).ok();
+    let rendered = state.research.render_findings_ledger();
+    if current.as_deref() == Some(rendered.as_str()) {
+        return Ok(false);
+    }
+    write_findings_ledger(state, &path)?;
+    Ok(true)
+}
+
 /// Write the session's current findings ledger to `path`.
 fn write_findings_ledger(state: &EngagementRuntime, path: &std::path::Path) -> Result<()> {
     crate::alphacode_security_core::research_session::write_private_atomic(
@@ -710,7 +730,7 @@ fn enforce_class_proof(finding: &crate::alphacode_security_core::Finding) -> Res
     }
 }
 
-fn validate_hunt_finding(
+pub(crate) fn validate_hunt_finding(
     state: &EngagementRuntime,
     finding: &crate::alphacode_security_core::Finding,
     policy: Option<&crate::alphacode_security_core::ScopePolicy>,
@@ -1496,7 +1516,7 @@ const MAX_RECEIPTS_BEFORE_DRAIN: usize = 10_000;
 /// evidence ids stay resolvable for attach/classify).
 const RECEIPTS_KEPT_AFTER_DRAIN: usize = 1_000;
 
-fn call_id_hash(call: &str) -> String {
+pub(crate) fn call_id_hash(call: &str) -> String {
     hex::encode(Sha256::digest(call.as_bytes()))
 }
 
