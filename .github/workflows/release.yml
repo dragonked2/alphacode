@@ -719,6 +719,17 @@ jobs:
     name: publish release
     needs: [build, alpine, clean-install]
     runs-on: ubuntu-24.04
+    # A job-level `permissions` block replaces the workflow-level one rather
+    # than merging with it, so list every scope this job needs. `contents:
+    # write` stages the archives and flips the draft; `actions: write` is what
+    # lets the green-CI gate dispatch `ci.yml` for a commit that exists only as
+    # a release tag (a tag push does not trigger `ci.yml`, which listens for
+    # pushes to `main` and pull requests). The fallback previously ran with
+    # `actions: read` and every tag-only release failed at
+    # `gh workflow run` with "HTTP 403: Resource not accessible by integration".
+    permissions:
+      contents: write
+      actions: write
       # Attach every verified platform artifact here. Non-Windows builds only
       # produce workflow artifacts, so relying on per-build release uploads
       # leaves the release without its glibc Linux downloads.
