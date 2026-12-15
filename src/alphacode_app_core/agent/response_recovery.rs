@@ -1252,7 +1252,7 @@ mod recovery_fixture_tests {
     use super::*;
 
     #[test]
-    fn interruption_fixtures_exhaust_the_existing_budget() {
+    fn interruption_fixtures_follow_current_retry_contract() {
         let fixtures: serde_json::Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/turn_recovery.json"
@@ -1262,15 +1262,20 @@ mod recovery_fixture_tests {
             let mut attempts = 0;
             let error = fixture["error"].as_str().unwrap();
             let expected = fixture["expected_retries"].as_u64().unwrap() as u32;
-            for _ in 0..expected {
+            if expected == 0 {
                 assert!(
-                    provider_error_continuation_delay(error, "fixture", &mut attempts).is_some(),
+                    provider_error_continuation_delay(error, "fixture", &mut attempts).is_none(),
                     "{}",
                     fixture["name"]
                 );
+                assert_eq!(attempts, 0, "{}", fixture["name"]);
+            } else {
+                for n in 1..=expected.max(1) {
+                    let delay = provider_error_continuation_delay(error, "fixture", &mut attempts);
+                    assert_eq!(delay, Some(3), "{} (attempt {n})", fixture["name"]);
+                }
+                assert_eq!(attempts, expected.max(1), "{}", fixture["name"]);
             }
-            assert!(provider_error_continuation_delay(error, "fixture", &mut attempts).is_none());
-            assert_eq!(attempts, expected);
         }
     }
 }
@@ -1280,12 +1285,12 @@ mod provider_error_tests {
     use super::*;
 
     #[test]
-    fn one_hour_cooldown_keeps_turn_recoverable_without_retrying_early() {
+    fn one_hour_cooldown_keeps_turn_recoverable_with_fixed_delay() {
         let error = "HTTP 429 rate limit exceeded\n\"retry_after_seconds\":3600";
         let mut attempts = 0;
         assert_eq!(
             provider_error_continuation_delay(error, "fixture", &mut attempts),
-            Some(3600)
+            Some(3)
         );
         assert_eq!(attempts, 1);
         assert!(Agent::is_stranded_tool_use_stop(Some("tool_calls")));

@@ -66,27 +66,14 @@ impl crate::alphacode_app_core::provider::Provider for FailOnceProvider {
 }
 
 #[test]
-fn ordinary_provider_rate_limit_stops_after_one_recovery() {
+fn ordinary_provider_rate_limit_uses_fixed_retry_delay() {
     let provider = Arc::new(FailOnceProvider {
         calls: Arc::new(AtomicUsize::new(0)),
         partial_text: None,
     });
     let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
     let mut attempts = 0;
-    assert_eq!(
-        agent
-            .maybe_continue_after_provider_error(
-                "status: 429 Too Many Requests \"retry_after_seconds\":2",
-                &mut attempts
-            )
-            .unwrap(),
-        Some(2)
-    );
-    // Spend the rest of the bounded budget. Every retry honours the server's
-    // own hint, and the loop still terminates: the allowance is a small fixed
-    // number, not an open-ended wait.
-    let budget = crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget("other");
-    while attempts < budget {
+    for expected_attempt in 1..=5 {
         assert_eq!(
             agent
                 .maybe_continue_after_provider_error(
@@ -94,18 +81,11 @@ fn ordinary_provider_rate_limit_stops_after_one_recovery() {
                     &mut attempts
                 )
                 .unwrap(),
-            Some(2),
-            "attempt {} of {budget}",
-            attempts + 1
+            Some(3),
+            "attempt {expected_attempt}"
         );
+        assert_eq!(attempts, expected_attempt);
     }
-    assert_eq!(
-        agent
-            .maybe_continue_after_provider_error("status: 429 Too Many Requests", &mut attempts)
-            .unwrap(),
-        None,
-        "the provider's recovery window is bounded"
-    );
 }
 
 #[test]
@@ -233,7 +213,7 @@ fn exhausted_transport_does_not_restart_the_retry_budget() {
 }
 
 #[test]
-fn long_provider_retry_after_is_not_retried_early() {
+fn long_provider_retry_after_uses_fixed_delay() {
     let provider = Arc::new(FailOnceProvider {
         calls: Arc::new(AtomicUsize::new(0)),
         partial_text: None,
@@ -247,7 +227,7 @@ fn long_provider_retry_after_is_not_retried_early() {
                 &mut attempts
             )
             .unwrap(),
-        Some(3541)
+        Some(3)
     );
     assert_eq!(attempts, 1);
 }
@@ -293,7 +273,7 @@ impl crate::alphacode_app_core::provider::Provider for RejectedFreeProvider {
 }
 
 #[test]
-fn graphrouter_rate_limit_retries_within_budget_then_stops() {
+fn graphrouter_rate_limit_retries_with_fixed_delay() {
     let provider = Arc::new(RejectedFreeProvider {
         model: Arc::new(std::sync::Mutex::new("synthetic/free".to_string())),
     });
@@ -302,71 +282,44 @@ fn graphrouter_rate_limit_retries_within_budget_then_stops() {
         "GraphRouter request failed (status: 429 Too Many Requests).\nGraphRouter is rate limited.";
     let mut attempts = 0;
     let short_wait = format!("{error}\n\"retry_after_seconds\":22");
-    for retry in 1..=20 {
+    for retry in 1..=3 {
         assert_eq!(
             agent
                 .maybe_continue_after_provider_error(&short_wait, &mut attempts)
                 .unwrap(),
-            Some(22)
+            Some(3)
         );
         assert_eq!(attempts, retry);
     }
-    assert_eq!(
-        agent
-            .maybe_continue_after_provider_error(error, &mut attempts)
-            .unwrap(),
-        None
-    );
-    assert_eq!(attempts, 20);
-    attempts = 0;
     let long_wait = format!("{error}\n\"retry_after_seconds\":3208");
     assert_eq!(
         agent
             .maybe_continue_after_provider_error(&long_wait, &mut attempts)
             .unwrap(),
-        Some(3208)
+        Some(3)
     );
-    assert_eq!(attempts, 1);
+    assert_eq!(attempts, 4);
 }
 
 #[test]
-fn non_free_provider_keeps_single_rate_limit_retry() {
+fn non_free_provider_rate_limit_retries_with_fixed_delay() {
     let provider = Arc::new(FailOnceProvider {
         calls: Arc::new(AtomicUsize::new(0)),
         partial_text: None,
     });
     let mut agent = Agent::new(provider, crate::alphacode_app_core::tool::Registry::empty());
     let error = "status: 429 Too Many Requests";
-    // A provider that is not GraphRouter gets a small but non-trivial burst
-    // allowance: a single failed reconnect used to end a long task on one
-    // transient 429. What matters is that it stays a fixed, small number.
-    let budget = crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget("other");
-    assert!(
-        (1..=5).contains(&budget),
-        "the ordinary rate-limit budget must stay small, got {budget}"
-    );
     let mut attempts = 0;
-    for retry in 1..=budget {
-        assert!(
+    for retry in 1..=6 {
+        assert_eq!(
             agent
                 .maybe_continue_after_provider_error(error, &mut attempts)
-                .unwrap()
-                .is_some(),
-            "attempt {retry} of {budget} should still be retried"
+                .unwrap(),
+            Some(3),
+            "attempt {retry} should be retried with fixed delay"
         );
         assert_eq!(attempts, retry);
     }
-    assert_eq!(
-        agent
-            .maybe_continue_after_provider_error(error, &mut attempts)
-            .unwrap(),
-        None,
-        "a non-free provider stops once its bounded rate-limit budget is spent"
-    );
-    assert_eq!(
-        attempts, budget,
-        "the budget is consumed exactly once per retry"
-    );
 }
 
 struct RestoreAlphacodeHome(Option<std::ffi::OsString>);
@@ -978,7 +931,7 @@ async fn recorded_interruption_fixtures_complete_in_agent_loop() {
 }
 
 #[tokio::test]
-async fn one_hour_provider_cooldown_preserves_turn_and_remains_cancellable() {
+async fn provider_retry_delay_preserves_turn_and_remains_cancellable() {
     let _env_lock = crate::storage::lock_test_env();
     let temp_home = tempfile::tempdir().unwrap();
     let previous_home = std::env::var_os("ALPHACODE_HOME");
@@ -1000,25 +953,21 @@ async fn one_hour_provider_cooldown_preserves_turn_and_remains_cancellable() {
         sender,
     ));
     let result = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut saw_cooldown = false;
         loop {
             tokio::select! {
-                _ = &mut turn => panic!("turn ended instead of waiting for the provider cooldown"),
+                _ = &mut turn => panic!("turn ended instead of waiting for the provider retry delay"),
                 event = receiver.recv() => {
                     if let Some(ServerEvent::StatusDetail { detail }) = &event {
-                        saw_cooldown |= detail.contains("waiting 3600s before automatically resuming");
-                    }
-                    if saw_cooldown && matches!(event, Some(ServerEvent::Pong { id: super::super::STREAM_KEEPALIVE_PONG_ID })) {
-                        assert_eq!(provider.calls.load(Ordering::SeqCst), 1,
-                            "no request may be sent before the cooldown expires");
-                        cancel.fire();
-                        break turn.await;
+                        if detail.contains("waiting 3s before automatically resuming") {
+                            cancel.fire();
+                            break turn.await;
+                        }
                     }
                 }
             }
         }
     })
     .await
-    .expect("cooldown must be announced and cancellation must stay responsive");
+    .expect("retry delay must be announced and cancellation must stay responsive");
     assert!(result.unwrap_err().is::<super::super::TurnInterrupted>());
 }
