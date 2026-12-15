@@ -126,20 +126,34 @@ impl JwtTool {
             // agent does not retry decoding blindly.
             let (kind, hint) = if parts.len() == 1 {
                 if token.chars().all(|c| c.is_ascii_hexdigit()) {
-                    ("opaque_hex", "This looks like an opaque hexadecimal session token/cookie, not a JWT. Do not JWT-decode it; use it directly as a cookie/session value.")
+                    (
+                        "opaque_hex",
+                        "This looks like an opaque hexadecimal session token/cookie, not a JWT. Do not JWT-decode it; use it directly as a cookie/session value.",
+                    )
                 } else if token.starts_with("eyJ") {
-                    ("maybe_truncated_jwt", "This starts like a JWT (eyJ...) but has only one segment. It may be truncated; verify the full value or treat as opaque.")
+                    (
+                        "maybe_truncated_jwt",
+                        "This starts like a JWT (eyJ...) but has only one segment. It may be truncated; verify the full value or treat as opaque.",
+                    )
                 } else {
-                    ("opaque", "This is an opaque token/cookie, not a JWT. Do not JWT-decode it; use it directly as a session value.")
+                    (
+                        "opaque",
+                        "This is an opaque token/cookie, not a JWT. Do not JWT-decode it; use it directly as a session value.",
+                    )
                 }
             } else if parts.len() == 2 {
-                ("maybe_alg_none", "An unsecured `alg:none` token still has a trailing dot: header.payload. — add the final `.` and retry.")
+                (
+                    "maybe_alg_none",
+                    "An unsecured `alg:none` token still has a trailing dot: header.payload. — add the final `.` and retry.",
+                )
             } else {
                 ("unknown", "Not a JWT (expected 3 dot-separated segments).")
             };
             let output = format!(
                 "=== TOKEN FORMAT ===\nkind: {}\nsegments: {}\n\n{}\n\nNo decoding performed: the value is not a valid JWT.",
-                kind, parts.len(), hint
+                kind,
+                parts.len(),
+                hint
             );
             return Ok(ToolOutput::new(output));
         }
