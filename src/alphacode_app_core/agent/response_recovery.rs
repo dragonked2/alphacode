@@ -503,14 +503,18 @@ impl Agent {
     /// Auto-continue the current turn after a transient provider error.
     ///
     /// Reuses the existing conversation unless partial assistant output was
-    /// committed and the model needs a continuation cue. Bounded by
-    /// [`Self::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS`] so a permanently
-    /// broken provider cannot keep an autonomous session running forever.
+    /// committed and the model needs a continuation cue. Transient errors are
+    /// retried at a fixed 3s interval for as long as the caller keeps the turn
+    /// alive: provider outages and rate-limit windows routinely outlast any
+    /// small attempt budget, and ending the turn early loses the work. The
+    /// turn stays cancellable while waiting, and the autonomous budget still
+    /// bounds total runtime; non-transient errors stop immediately instead of
+    /// consuming that time.
     ///
-    /// Returns `Ok(None)` (i.e. *do not* retry) for non-transient errors
-    /// and once the attempt budget is exhausted. Both cases log a clear
-    /// reason so a future operator can tell "the user hit a hard 4xx" from
-    /// "the provider is broken beyond our budget".
+    /// Returns `Ok(None)` (i.e. *do not* retry) for non-transient errors and
+    /// for an exhausted nested provider retry. Both cases log a clear reason
+    /// so a future operator can tell "the user hit a hard 4xx" from "the
+    /// provider retried internally until it gave up".
     /// Returns `Ok(Some(delay_secs))` when the error is transient and the
     /// caller should sleep `delay_secs` then retry the exact same request.
     /// The delay is computed exactly once here so the system-reminder text,
@@ -1204,7 +1208,9 @@ pub(crate) fn retry_delay_for_error(error: &str, attempt: u32) -> u64 {
 }
 
 /// Shared turn-level recovery decision. Keeps the interactive and agent loops on
-/// the same existing attempt budget, classifier, server hints and delay.
+/// the same classifier and delay. `retry-after` hints are deliberately not
+/// honoured here: a server can advertise a cooldown longer than the turn should
+/// live, and the fixed short interval lets the caller re-check instead.
 pub(crate) fn provider_error_continuation_delay(
     error: &str,
     _provider_name: &str,
@@ -1216,10 +1222,14 @@ pub(crate) fn provider_error_continuation_delay(
     {
         return None;
     }
+    // Saturation guard, not a practical limit: at one retry every 3s this is
+    // ~400 years, so transient errors retry until the turn is cancelled or the
+    // autonomous budget expires. The check also keeps `attempts += 1` from
+    // overflowing in debug builds if the counter is ever reused across turns.
     let budget = u32::MAX;
     if *attempts >= budget {
         logging::warn(&format!(
-            "Transient provider error retry budget exhausted after {} attempts: {}",
+            "Transient provider error retry counter saturated after {} attempts: {}",
             attempts, error
         ));
         return None;
@@ -1229,10 +1239,9 @@ pub(crate) fn provider_error_continuation_delay(
 
     let delay = 3;
     logging::warn(&format!(
-        "Transient provider error; waiting {}s before retrying (attempt {}/{}): {}",
+        "Transient provider error; waiting {}s before retrying (attempt {}): {}",
         delay,
         attempt,
-        budget,
         error.lines().next().unwrap_or(error).trim()
     ));
     Some(delay)

@@ -957,11 +957,11 @@ async fn provider_retry_delay_preserves_turn_and_remains_cancellable() {
             tokio::select! {
                 _ = &mut turn => panic!("turn ended instead of waiting for the provider retry delay"),
                 event = receiver.recv() => {
-                    if let Some(ServerEvent::StatusDetail { detail }) = &event {
-                        if detail.contains("waiting 3s before automatically resuming") {
-                            cancel.fire();
-                            break turn.await;
-                        }
+                    if let Some(ServerEvent::StatusDetail { detail }) = &event
+                        && detail.contains("waiting 3s before automatically resuming")
+                    {
+                        cancel.fire();
+                        break turn.await;
                     }
                 }
             }
