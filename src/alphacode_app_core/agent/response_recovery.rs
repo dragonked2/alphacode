@@ -1220,11 +1220,7 @@ pub(crate) fn provider_error_continuation_delay(
         || lower.contains("rate-limited")
         || lower.contains("too many requests")
         || lower.contains("throttl");
-    let budget = if is_rate_limit {
-        crate::alphacode_provider_core::retry::stream_rate_limit_retry_budget(provider_name)
-    } else {
-        Agent::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS
-    };
+    let budget = u32::MAX;
     if *attempts >= budget {
         logging::warn(&format!(
             "Transient provider error retry budget exhausted after {} attempts: {}",
@@ -1235,7 +1231,7 @@ pub(crate) fn provider_error_continuation_delay(
     *attempts += 1;
     let attempt = *attempts;
 
-    let delay = retry_delay_for_error(error, attempt);
+    let delay = 3;
     logging::warn(&format!(
         "Transient provider error; waiting {}s before retrying (attempt {}/{}): {}",
         delay,

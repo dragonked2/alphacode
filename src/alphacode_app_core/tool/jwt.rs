@@ -119,21 +119,29 @@ impl JwtTool {
 
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
-            // Two parts is the shape people paste from an `alg:none` token that
-            // lost its trailing dot in transit. Name it, because the generic
-            // "expected 3 parts" reads like the token itself is broken and
-            // sends the agent looking for a different problem.
-            let hint = if parts.len() == 2 {
-                " An unsecured `alg:none` token still has a trailing dot: \
-                 header.payload. — add the final `.` and retry."
+            // Classify the token format before reporting. Opaque cookies, random
+            // hex tokens, API keys and other non-JWT credentials are not
+            // "broken JWTs" — they are a different token type entirely. Treat
+            // this as a format mismatch, not an authentication failure, so the
+            // agent does not retry decoding blindly.
+            let (kind, hint) = if parts.len() == 1 {
+                if token.chars().all(|c| c.is_ascii_hexdigit()) {
+                    ("opaque_hex", "This looks like an opaque hexadecimal session token/cookie, not a JWT. Do not JWT-decode it; use it directly as a cookie/session value.")
+                } else if token.starts_with("eyJ") {
+                    ("maybe_truncated_jwt", "This starts like a JWT (eyJ...) but has only one segment. It may be truncated; verify the full value or treat as opaque.")
+                } else {
+                    ("opaque", "This is an opaque token/cookie, not a JWT. Do not JWT-decode it; use it directly as a session value.")
+                }
+            } else if parts.len() == 2 {
+                ("maybe_alg_none", "An unsecured `alg:none` token still has a trailing dot: header.payload. — add the final `.` and retry.")
             } else {
-                ""
+                ("unknown", "Not a JWT (expected 3 dot-separated segments).")
             };
-            return Err(anyhow::anyhow!(
-                "Invalid JWT: expected 3 parts, got {}. Format: header.payload.signature.{}",
-                parts.len(),
-                hint
-            ));
+            let output = format!(
+                "=== TOKEN FORMAT ===\nkind: {}\nsegments: {}\n\n{}\n\nNo decoding performed: the value is not a valid JWT.",
+                kind, parts.len(), hint
+            );
+            return Ok(ToolOutput::new(output));
         }
 
         let header = decode_base64_url(parts[0])?;
