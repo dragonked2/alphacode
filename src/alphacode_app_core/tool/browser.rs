@@ -2539,6 +2539,10 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             let max_length = content_limit(input);
             params.insert("maxChars".into(), json!(max_length));
             params.insert("textMaxChars".into(), json!(max_length));
+            params.insert(
+                "timeoutMs".into(),
+                json!(input.timeout_ms.unwrap_or(45_000).clamp(1_000, 120_000)),
+            );
         }
         "get_content" => {
             let requested = requested_content_format(input);
@@ -2563,6 +2567,10 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
                 content_limit(input)
             };
             params.insert("maxChars".into(), json!(max_length));
+            params.insert(
+                "timeoutMs".into(),
+                json!(input.timeout_ms.unwrap_or(45_000).clamp(1_000, 120_000)),
+            );
             if format == "annotated" {
                 params.insert("textMaxChars".into(), json!(max_length));
             }
@@ -2796,9 +2804,11 @@ fn bridge_request(action: &str, input: &BrowserInput) -> Result<(String, Value, 
             if let Some(page_world) = input.page_world {
                 params.insert("pageWorld".into(), json!(page_world));
             }
+            // Default 30s (was 10s) to avoid premature extension-side timeouts on
+            // slower pages while still bounding runaway scripts.
             params.insert(
                 "timeoutMs".into(),
-                json!(input.timeout_ms.unwrap_or(10_000).clamp(100, 120_000)),
+                json!(input.timeout_ms.unwrap_or(30_000).clamp(100, 120_000)),
             );
         }
         "scroll" => {

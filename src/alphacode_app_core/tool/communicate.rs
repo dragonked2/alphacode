@@ -31,9 +31,9 @@ const LIGHT_MODE_DEFAULT_CONCURRENCY: usize = 4;
 
 /// Minimum delay between consecutive spawn requests to avoid bursting the
 /// provider's rate limit. Most providers allow ~2-5 concurrent requests; a
-/// 400ms stagger keeps the first wave under most rate limits while still
-/// saturating a small pool within 2 seconds.
-const SPAWN_STAGGER_DELAY_MS: u64 = 400;
+/// 120ms stagger keeps the first wave under most rate limits while still
+/// saturating a small pool quickly.
+const SPAWN_STAGGER_DELAY_MS: u64 = 120;
 
 /// Maximum number of consecutive rate-limit (429) failures before the adaptive
 /// concurrency controller backs off. Once this threshold is hit, concurrency
@@ -2933,6 +2933,7 @@ fn canonical_swarm_action(action: &str) -> &str {
         "models" | "model_list" | "list_model" | "list_providers" | "list_routes" => "list_models",
         "plan" | "status_plan" => "plan_status",
         "assign" => "assign_task",
+        "spawn_agent" | "create" | "create_agent" | "new_agent" => "spawn",
         "kill" | "terminate" => "stop",
         _ => action,
     }

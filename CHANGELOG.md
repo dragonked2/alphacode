@@ -4,6 +4,18 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.45]
+
+### Fixed
+
+- Swarm `auto` model selection: defensive fallback treats leaked `auto` sentinel (requested/configured) as coordinator inheritance instead of attempting a nonexistent literal `auto` model, keeping swarm spawning automatic with the configured/active provider.
+- Swarm tool action normalization: added common spawn aliases (`spawn_agent`, `create`, `create_agent`, `new_agent`) to reduce avoidable action dispatch failures.
+- Browser tool timeouts: raised default `evaluate` timeout to 30s (was 10s) and added 45s default `timeoutMs` for `snapshot`/`get_content` to prevent premature bridge-side timeouts on slower pages.
+
+### Performance
+
+- Swarm spawn fan-out: reduced spawn stagger delay from 400ms to 120ms (adaptive rate-limit backoff retained) for faster worker saturation.
+
 ## [1.1.44]
 
 ### Added

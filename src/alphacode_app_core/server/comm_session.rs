@@ -480,6 +480,12 @@ fn resolve_swarm_spawn_selection(
         if is_inherit_sentinel(&requested) {
             return inherit_coordinator_selection(coordinator);
         }
+        // Defensive fallback: callers should pre-resolve `auto` against the live
+        // route catalog, but if it leaks through treat it as inherit rather than
+        // attempting to spawn a nonexistent literal "auto" model.
+        if is_auto_sentinel(&requested) {
+            return inherit_coordinator_selection(coordinator);
+        }
         return selection_for_concrete_model(requested, coordinator);
     }
 
@@ -492,6 +498,7 @@ fn resolve_swarm_spawn_selection(
         .filter(|model| !model.trim().is_empty() && !is_inherit_sentinel(model));
 
     match configured_swarm_model {
+        Some(model) if is_auto_sentinel(&model) => inherit_coordinator_selection(coordinator),
         Some(model) => selection_for_concrete_model(model, coordinator),
         None => inherit_coordinator_selection(coordinator),
     }
