@@ -1004,6 +1004,7 @@ fn contains_429_with_rate_limit(lower: &str) -> bool {
 ///
 /// Returns `None` when no explicit retry-after is found (caller should
 /// use exponential backoff as a fallback).
+#[allow(dead_code)]
 pub(crate) fn extract_retry_after_secs(error: &str) -> Option<u64> {
     crate::alphacode_provider_core::retry_after::retry_after_seconds_from_text(error)
 }
@@ -1179,6 +1180,7 @@ fn explain_unauthorized(error: &str, lower: &str) -> String {
 /// Backoff schedules:
 /// - Rate-limit (429): 10s, 20s, 40s, 80s, 160s, 180s (capped)
 /// - Other transient:  5s, 10s, 20s, 40s, 80s, 160s (capped at 180s)
+#[allow(dead_code)]
 pub(crate) fn retry_delay_for_error(error: &str, attempt: u32) -> u64 {
     if let Some(secs) = extract_retry_after_secs(error) {
         // The turn owns cancellable long waits. Never shorten an explicit
@@ -1205,7 +1207,7 @@ pub(crate) fn retry_delay_for_error(error: &str, attempt: u32) -> u64 {
 /// the same existing attempt budget, classifier, server hints and delay.
 pub(crate) fn provider_error_continuation_delay(
     error: &str,
-    provider_name: &str,
+    _provider_name: &str,
     attempts: &mut u32,
 ) -> Option<u64> {
     if crate::alphacode_provider_core::retry::stream_retry_exhausted(error)
@@ -1214,12 +1216,6 @@ pub(crate) fn provider_error_continuation_delay(
     {
         return None;
     }
-    let lower = error.to_ascii_lowercase();
-    let is_rate_limit = lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("rate-limited")
-        || lower.contains("too many requests")
-        || lower.contains("throttl");
     let budget = u32::MAX;
     if *attempts >= budget {
         logging::warn(&format!(
