@@ -1106,8 +1106,9 @@ test('workflow reuses unchanged tasks across activity and resolves dependency tr
   assert.equal(states.at(-1).todos[1].status, 'blocked');
 });
 
-test('a late new-chat response cannot replace a later selection', async () => {
+test('a late new-chat response cannot replace a later selection', async t => {
   const bridge = await loadBridge('new-chat-selection');
+  t.after(() => bridge.stopPolling());
   let finish;
   bridge.request = () => new Promise(resolve => { finish = resolve; });
   const creating = bridge.newChat();
@@ -1117,8 +1118,9 @@ test('a late new-chat response cannot replace a later selection', async () => {
   assert.equal(bridge.getActiveSessionId(), 'chosen');
 });
 
-test('only a draft promotion transfers the placeholder identity', async () => {
+test('only a draft promotion transfers the placeholder identity', async t => {
   const bridge = await loadBridge('draft-identity');
+  t.after(() => bridge.stopPolling());
   const events = [];
   bridge.onOwnedSessionId((id, promoted) => events.push([id, promoted]));
   bridge.setActiveSessionId('__companion__');
@@ -1128,8 +1130,9 @@ test('only a draft promotion transfers the placeholder identity', async () => {
   assert.deepEqual(events, [['first', true], ['saved', false]]);
 });
 
-test('context usage belongs to the selected session and only changes notify', async () => {
+test('context usage belongs to the selected session and only changes notify', async t => {
   const bridge = await loadBridge('context-ownership');
+  t.after(() => bridge.stopPolling());
   bridge.setActiveSessionId('first');
   const updates = [];
   const off = bridge.onTokenMetrics(value => updates.push(value));
