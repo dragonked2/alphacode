@@ -674,7 +674,17 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         | "business-logic"
         | "race-condition"
         | "payment-manipulation"
-        | "cross_tenant_access" => (Severe, MultiActor, Direct),
+        | "cross_tenant_access"
+        // The classes that are the same wrong-actor boundary in a different
+        // guise, or that cross it at scale.
+        | "idor-write"
+        | "mass-assignment"
+        | "authorization-context-confusion"
+        | "api-versioning-bypass"
+        | "trpc-authorization"
+        | "grpc-misconfig"
+        | "scim-provisioning"
+        | "sso-account-linking" => (Severe, MultiActor, Direct),
         "mfa"
         | "mfa-bypass"
         | "passkeys"
@@ -740,8 +750,20 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         | "misconfiguration"
         | "security-misconfiguration"
         | "hidden-surface"
-        | "information-gathering" => (Limited, Stateless, Direct),
-        "clickjacking" | "cors_misconfiguration" => (Limited, Stateless, Direct),
+        | "information-gathering"
+        // New low/limited-impact and hardening classes keep the ranked gap list
+        // honest: they belong on it, near the bottom, not at the middle default.
+        | "clickjacking"
+        | "csv-injection"
+        | "log-injection"
+        | "security-txt-misconfig"
+        | "source-map-exposure"
+        | "dependency-confusion"
+        | "http-method-tampering"
+        | "presigned-url-abuse"
+        | "insecure-file-permissions"
+        | "environment-bound-web3" => (Limited, Stateless, Direct),
+        "cors_misconfiguration" => (Limited, Stateless, Direct),
         "waf-bypass" | "rate-limit-bypass" | "cache-deception" => (Limited, Stateless, SideChannel),
         "environment-bound" | "coverage-checklist-unavailable" => {
             (Negligible, Lifecycle, OracleStrength::None)

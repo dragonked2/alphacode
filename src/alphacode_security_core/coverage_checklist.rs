@@ -650,6 +650,36 @@ mod tests {
             classes.len() >= 30,
             "checklist should cover the class universe"
         );
+        // The hunt is meant to sweep the *full* WSTG-width universe, not the
+        // historical ~30-class subset. A later edit that quietly trims the list
+        // would re-open the exact gap this file exists to prevent — classes the
+        // hunt can never account for because it never knew to try them — so the
+        // floor is asserted, not just a ">0" sanity check.
+        assert!(
+            classes.len() >= 80,
+            "checklist must name 80+ classes (found {}): the sweep can only close \
+             what it accounts for",
+            classes.len()
+        );
+        // Spot-check that the checklist spans the depth surfaces, not just the
+        // classic web classes: authorization depth, injection families beyond
+        // SQL, realtime, and modern framework surfaces must all be present.
+        for required in [
+            "idor-write",
+            "mass-assignment",
+            "command-injection",
+            "ldap-injection",
+            "websocket-authz",
+            "graphql-introspection",
+            "zip-slip",
+            "scim-provisioning",
+            "session-fixation",
+        ] {
+            assert!(
+                classes.iter().any(|c| c.slug == required),
+                "checklist is missing required class '{required}'"
+            );
+        }
         let mut slugs: Vec<&str> = classes.iter().map(|c| c.slug.as_str()).collect();
         let total = slugs.len();
         slugs.sort_unstable();

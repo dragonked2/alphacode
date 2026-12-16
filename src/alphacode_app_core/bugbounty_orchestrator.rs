@@ -187,6 +187,26 @@ pub const PARTIAL_COVERAGE_MARKER: &str = "[coverage] PARTIAL";
 /// shape. List order breaks position ties.
 fn vuln_class_for_task(task_id: &str) -> Option<String> {
     let id = task_id.to_lowercase();
+    // Class-matrix tasks embed the canonical slug directly
+    // (`matrix_<slug>_<asset-suffix>`), so match the longest shipped slug the id
+    // starts with after the prefix. This is what keeps class accounting whole as
+    // the checklist grows: a class the keyword table below has no alias for
+    // still maps, so its tasks are marked tried and the coverage gate can close
+    // instead of pinning on a cell that can never be resolved. Longest-match
+    // wins so `idor-write` is not read as `idor`.
+    if let Some(rest) = id.strip_prefix("matrix_") {
+        let mut best: Option<&'static str> = None;
+        for class in crate::alphacode_security_core::coverage_checklist::checklist_classes() {
+            if rest.starts_with(&class.slug)
+                && best.is_none_or(|current| class.slug.len() > current.len())
+            {
+                best = Some(class.slug.as_str());
+            }
+        }
+        if let Some(slug) = best {
+            return Some(slug.to_string());
+        }
+    }
     const CLASS_KEYWORDS: &[(&str, &str)] = &[
         ("idor", "idor"),
         ("bola", "idor"),
@@ -601,11 +621,16 @@ const NO_SIGNAL_TURN_LIMIT: u32 = 10;
 /// Upper bound on how many (asset × class) tasks `plan_class_matrix_tasks`
 /// adds per call.
 ///
-/// The class universe is ~37 classes and a hunt can discover hundreds of
-/// assets, so the full cross product is unbounded. This caps one call; repeated
-/// calls keep extending coverage wave by wave, which is the intent — grow
-/// coverage deliberately rather than exploding the graph once.
-const MAX_CLASS_MATRIX_TASKS: usize = 64;
+/// The class universe is ~102 classes (the full OWASP WSTG-width checklist) and
+/// a hunt can discover hundreds of assets, so the full cross product is
+/// unbounded. This caps one call; repeated calls keep extending coverage wave by
+/// wave, which is the intent — grow coverage deliberately rather than exploding
+/// the graph once. It is set above the class count so a single call always
+/// covers every class on the first asset it considers: at 64, two classes
+/// rotated through a multi-asset inventory before the rest of the checklist had
+/// been planned at all, which made breadth-first coverage take many more waves
+/// than the sweep needs.
+const MAX_CLASS_MATRIX_TASKS: usize = 160;
 
 /// Upper bound on how many assets `plan_class_matrix_tasks` considers per call.
 /// Deterministic (sorted) so repeated calls make predictable progress through
@@ -621,7 +646,14 @@ const MAX_CLASS_MATRIX_ASSETS_PER_CALL: usize = 8;
 /// the current sweep, not an inventory of every pair that could ever exist;
 /// once it is full, coverage closes by testing what is listed and re-planning
 /// from the classes that remain.
-const MAX_AGENT_WORKLIST_TASKS: usize = 512;
+///
+/// Sized to hold a breadth-first sweep of the full class universe across a real
+/// program's asset inventory — 102 classes is a single scan of ~5 assets, or a
+/// scan of the primary asset with room for the per-class technique/bypass
+/// follow-ups a hunt generates as it confirms boundaries. Too small a ceiling
+/// silently drops the tail of the inventory (assets sorted after the cap are
+/// never planned), which reads as "swept" when it was truncated.
+const MAX_AGENT_WORKLIST_TASKS: usize = 2048;
 
 /// The tool name that marks a task as *agent-directed* work.
 ///
@@ -2508,7 +2540,7 @@ impl BugBountyOrchestrator {
             // hunt's completeness, and it is the one that covers the classes
             // the task graph never plans. The task graph here plans ~13 classes
             // (recon/surface tooling plus a handful of exploit tasks); the
-            // shipped checklist names 37. Without this gate a hunt reported
+            // shipped checklist names 102 (all of WSTG). Without this gate a hunt reported
             // `surface_exhausted` — and the report said "nothing remains" —
             // while classes like `graphql`, `request-smuggling`,
             // `cache-poisoning`, `race-condition`, `nosniff`/header posture and
@@ -2654,6 +2686,108 @@ impl BugBountyOrchestrator {
                 "ssrf_templates",
                 "nuclei",
                 "SSRF template sweep after a server-side request finding",
+            ),
+            // One confirmed clue widens the sweep to the sibling classes its
+            // mechanism implies. Every rule names a supported scanner binary
+            // and its generated task carries `derived_from` lineage, so the
+            // escalation is auditable and the class it targets can be mapped
+            // back to the checklist. Rules are additive: an existing follow-up
+            // id is never duplicated, so this table can grow safely.
+            (
+                &[
+                    "open redirect",
+                    "open-redirect",
+                    "redirect_uri",
+                    "redirect url",
+                ],
+                "open_redirect_templates",
+                "nuclei",
+                "Redirect/OAuth-template sweep after a redirect finding (redirects chain into SSRF and token theft)",
+            ),
+            (
+                &["crlf", "response splitting", "header injection"],
+                "crlf_deep",
+                "crlfuzz",
+                "CRLF/response-splitting sweep on the surface that reflected a header",
+            ),
+            (
+                &["cors", "cross-origin", "access-control-allow-origin"],
+                "cors_deep",
+                "corsy",
+                "CORS misconfiguration sweep after an origin-reflection signal",
+            ),
+            (
+                &["cache", "web cache", "cache-poison"],
+                "cache_templates",
+                "nuclei",
+                "Cache-poisoning/deception template sweep after a cache signal",
+            ),
+            (
+                &["traversal", "lfi", "file read", "path traversal"],
+                "traversal_templates",
+                "nuclei",
+                "Traversal/LFI template sweep after a file-read finding",
+            ),
+            (
+                &["takeover", "dangling", "cname", "nxdomain"],
+                "takeover_templates",
+                "nuclei",
+                "Subdomain-takeover template sweep after a dangling-DNS finding",
+            ),
+            (
+                &[
+                    "default credential",
+                    "default login",
+                    "exposed admin",
+                    "admin panel",
+                    "login page",
+                    "auth surface",
+                ],
+                "default_login",
+                "nuclei",
+                "Default-login/exposed-panel sweep after an authentication surface is discovered",
+            ),
+            (
+                &["jwt", "bearer token", "id_token", "access_token"],
+                "jwt_templates",
+                "nuclei",
+                "JWT template sweep after a token finding",
+            ),
+            (
+                &["graphql", "introspection", "graphql endpoint"],
+                "graphql_templates",
+                "nuclei",
+                "GraphQL template sweep after a GraphQL surface is found",
+            ),
+            (
+                &["upload", "multipart", "file upload"],
+                "upload_templates",
+                "nuclei",
+                "Upload-abuse template sweep after an upload finding",
+            ),
+            (
+                &["backup", ".env", ".git", "source leak", "config file"],
+                "artifact_bruteforce",
+                "feroxbuster",
+                "Backup/config/source artifact discovery on the surface that leaked a path",
+            ),
+            (
+                &["secret", "api key", "apikey", "credential", "token leak"],
+                "secret_harvest",
+                "katana",
+                "Re-crawl the surface for adjacent secret-bearing endpoints after a secret finding",
+            ),
+            (
+                &["smuggling", "desync", "te.cl", "cl.te"],
+                "smuggling_confirm",
+                "nuclei",
+                "Desync/smuggling template confirm after a framing anomaly",
+            ),
+            (
+                &["kubernetes", "docker", "container", "orchestrator", "k8s"],
+                "container_templates",
+                "nuclei",
+                "Exposed-container/orchestrator template sweep after a container signal",
             ),
         ];
         let vulns = self.vulnerabilities.read().await;
@@ -4245,7 +4379,7 @@ mod tests {
     /// Regression: a drained task graph is not a covered class universe.
     ///
     /// The fixed `initialize` graph plans ~13 classes while the shipped
-    /// checklist names 37, so before this gate a hunt reported
+    /// checklist names 102, so before this gate a hunt reported
     /// `surface_exhausted` with the majority of classes never reached. The
     /// stop decision must stay open while any class is still not-tried.
     #[tokio::test]
@@ -5776,15 +5910,28 @@ mod tests {
             .record_vulnerability("idor_orders", "IDOR in order details")
             .await;
         let created = orchestrator.plan_followup_tasks().await;
-        assert_eq!(created.len(), 1);
-        let task = &created[0];
-        assert_eq!(task.tool, "httpx");
+        // The rule table may emit more than one sibling sweep for a finding whose
+        // text matches several mechanisms; the object-level rule is the one this
+        // asserts, and it must be present with its peer-actor auth matrix.
+        assert!(!created.is_empty(), "an IDOR finding must escalate");
+        let task = created
+            .iter()
+            .find(|t| t.tool == "httpx")
+            .expect("the cross-actor authz retest is the object-level escalation");
         assert_eq!(task.phase, BountyPhase::Exploitation);
         assert_eq!(task.params["actor"], "peer");
         assert_eq!(task.params["auth_matrix"], true);
+        // Every generated follow-up names the finding it came from.
+        assert!(
+            created
+                .iter()
+                .all(|t| t.params["derived_from"] == "idor_orders"),
+            "each follow-up must carry lineage to the finding that spawned it"
+        );
         // Idempotent: planning again creates nothing new.
         assert!(orchestrator.plan_followup_tasks().await.is_empty());
-        // Unrelated findings generate nothing.
+        // Hardening/noise findings never escalate: a TLS posture note is not a
+        // lead, and generating sweeps from it would spend hunt budget on noise.
         let orch2 = BugBountyOrchestrator::new("example.com");
         orch2.initialize().await.unwrap();
         orch2

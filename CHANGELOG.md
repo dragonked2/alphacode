@@ -107,6 +107,37 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **The class sweep now spans the full WSTG-width universe (37 → 102 classes).**
+  A hunt can only close what it accounts for, and the shipped checklist named
+  ~30 classes, so the majority of a program's attack surface — write-side BOLA,
+  mass assignment, command/LDAP/XPath/expression-language injection, the modern
+  framework surfaces (Next.js Server Actions, RSC, tRPC, gRPC, WebSocket/SSE
+  authorization, GraphQL introspection/batching/subscription authz), the
+  auth/session lifecycle (session fixation, token entropy, SAML/SCIM/device-code,
+  step-up and email-verification bypass, WebAuthn origin binding), file/archive
+  handling (zip-slip, PDF SSRF, presigned-URL scope, object storage), and the
+  disclosure classes (debug endpoints, source maps, backup artifacts) — was
+  never on the ledger at all. The checklist is now 102 classes, each carrying its
+  minimum honest probe **and its technique/bypass families**, so the agent's
+  breadth-first first pass covers them. `vuln_class_for_task` matches a
+  class-matrix task id (`matrix_<slug>_<asset>`) against the shipped slugs by
+  longest prefix, so a newly added class maps without a hand-maintained alias and
+  the coverage gate can close instead of pinning on an unresolvable cell. The
+  per-call class-matrix cap is raised above the class count (`64 → 160`) so one
+  call plans every class on the asset it considers instead of rotating two
+  classes across a multi-asset inventory, and the agent-worklist ceiling is
+  raised (`512 → 2048`) so a real program's asset inventory is not truncated.
+- **One clue now escalates into a sibling-class sweep, not a single retest.**
+  The finding→follow-up rule table had four entries (IDOR, XSS, SQLi, SSRF);
+  a confirmed CORS misconfig, cache signal, open redirect, exposed panel,
+  leaked secret, or GraphQL surface produced no follow-up at all, so the hunt
+  never widened from the clue. The table now covers the mechanism-to-sibling
+  escalations a professional sweep runs — redirect→OAuth, CRLF, CORS, cache,
+  traversal, takeover, default-login, JWT, GraphQL, upload, artifact
+  discovery, secret harvest, desync and container surface — each naming a
+  supported scanner binary and carrying `derived_from` lineage. Hardening
+  classes (missing headers, TLS posture) deliberately do **not** escalate:
+  they are not leads, and spending sweeps on them buries the real queue.
 - `CellState::source_only` and its disclosure: source review is recorded as
   coverage of the reviewed path, with the limitation stated.
 - `HuntPhase::as_str`, so phase messages name the phase exactly as
