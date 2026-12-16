@@ -60,6 +60,37 @@ fn auth_cache_home_key() -> Option<std::ffi::OsString> {
     std::env::var_os("ALPHACODE_HOME")
 }
 
+/// Publish a freshly probed status unless its inputs changed mid-probe.
+///
+/// A probe reads credential files over several milliseconds. If a login (or a
+/// test fixture write) invalidates the cache while the probe is running, the
+/// result describes the pre-invalidation state; publishing it would shadow the
+/// new credentials for the whole TTL and report "not logged in" after a
+/// successful login. The generation is re-checked while holding the cache's
+/// write lock, and [`AuthStatus::invalidate_cached_status`] bumps the
+/// generation *before* taking that lock, so a store either lands before the
+/// invalidation's clear (and is cleared with it) or observes the bump and is
+/// skipped. The home check rejects a probe whose file reads spanned an
+/// `ALPHACODE_HOME` swap.
+///
+/// Returns whether the snapshot was published.
+fn publish_auth_status_if_current(
+    cache: &RwLock<Option<CachedAuthStatus>>,
+    status: &AuthStatus,
+    home_key: &Option<std::ffi::OsString>,
+    generation: u64,
+) -> bool {
+    if let Ok(mut cache) = cache.write()
+        && AUTH_STATUS_GENERATION.load(std::sync::atomic::Ordering::Acquire) == generation
+        && auth_cache_home_key() == *home_key
+    {
+        *cache = Some((status.clone(), Instant::now(), home_key.clone()));
+        true
+    } else {
+        false
+    }
+}
+
 /// Full auth probe cache: 120s is long enough to avoid repeated file I/O
 /// on every UI frame while still picking up credential changes within 2 min.
 const AUTH_STATUS_CACHE_TTL_SECS: u64 = 120;
@@ -301,14 +332,11 @@ impl AuthStatus {
             return status.clone();
         }
 
+        let generation = AUTH_STATUS_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         let status = Self::check_uncached();
 
-        if let Ok(mut cache) = AUTH_STATUS_CACHE.write() {
-            *cache = Some((status.clone(), Instant::now(), home_key.clone()));
-        }
-        if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-            *cache = Some((status.clone(), Instant::now(), home_key));
-        }
+        publish_auth_status_if_current(&AUTH_STATUS_CACHE, &status, &home_key, generation);
+        publish_auth_status_if_current(&AUTH_STATUS_FAST_CACHE, &status, &home_key, generation);
 
         status
     }
@@ -338,10 +366,9 @@ impl AuthStatus {
             return status.clone();
         }
 
+        let generation = AUTH_STATUS_GENERATION.load(std::sync::atomic::Ordering::Acquire);
         let status = Self::check_uncached_fast();
-        if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-            *cache = Some((status.clone(), Instant::now(), home_key));
-        }
+        publish_auth_status_if_current(&AUTH_STATUS_FAST_CACHE, &status, &home_key, generation);
 
         status
     }
@@ -393,14 +420,19 @@ impl AuthStatus {
             std::thread::Builder::new()
                 .name("auth-refresh".into())
                 .spawn(move || {
+                    let generation =
+                        AUTH_STATUS_GENERATION.load(std::sync::atomic::Ordering::Acquire);
                     let refreshed = Self::check_uncached_fast();
                     let changed = format!("{previous:?}") != format!("{refreshed:?}");
-                    if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
-                        *cache = Some((refreshed, Instant::now(), auth_cache_home_key()));
-                    }
+                    let published = publish_auth_status_if_current(
+                        &AUTH_STATUS_FAST_CACHE,
+                        &refreshed,
+                        &home_key,
+                        generation,
+                    );
                     AUTH_REFRESH_IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
-                    if changed {
-                        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if published && changed {
+                        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
                     }
                 })
                 .map(drop)
@@ -497,20 +529,24 @@ impl AuthStatus {
         }
     }
 
-    /// Clear only the cached auth snapshots.
+    /// Clear the cached auth snapshots and bump the process-wide generation.
     ///
-    /// Use this when changing an in-memory credential selection on an already
-    /// configured provider. It deliberately does not bump the process-wide auth
-    /// generation, because provider forks restore that selection frequently and
-    /// must not invalidate every session's model-route memo.
+    /// Use this when a credential selection or the credential files change. The
+    /// bump also invalidates generation-keyed downstream caches (the model-route
+    /// memo and the TUI's prepared header), so the change repaints immediately
+    /// instead of waiting out a TTL.
+    ///
+    /// The bump happens *before* the caches are cleared: a probe that started
+    /// before this call must not publish its pre-invalidation snapshot after
+    /// the clear (see `publish_auth_status_if_current`).
     pub fn invalidate_cached_status() {
+        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
         if let Ok(mut cache) = AUTH_STATUS_CACHE.write() {
             *cache = None;
         }
         if let Ok(mut cache) = AUTH_STATUS_FAST_CACHE.write() {
             *cache = None;
         }
-        AUTH_STATUS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Invalidate all auth-derived state after credentials actually change.

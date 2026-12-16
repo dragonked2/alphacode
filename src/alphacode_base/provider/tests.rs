@@ -318,6 +318,14 @@ fn save_test_openai_oauth_credentials() {
 fn test_multi_provider_with_openai() -> MultiProvider {
     save_test_openai_oauth_credentials();
     crate::alphacode_core::env::set_var("OPENAI_API_KEY", "sk-test-openai-api-key");
+    // `upsert_account_from_tokens` writes the credential file without touching
+    // the process-global auth cache. A probe that ran under this test's fresh
+    // sandbox home before the write (route/model tests run `known_openai_model_ids`
+    // first, and catalog hydration can stretch that window) is cached against
+    // the home, so the fixtures above would otherwise be shadowed by a "no
+    // credentials" snapshot. Invalidate exactly as production does after a
+    // login or credential edit.
+    crate::alphacode_base::auth::AuthStatus::invalidate_cache();
     MultiProvider {
         claude: RwLock::new(None),
         anthropic: RwLock::new(None),
