@@ -298,8 +298,19 @@ impl BudgetEnforcer {
     /// The latch engages when the list is non-empty and fully completed
     /// and the turn began with open tracked work (or the baseline was
     /// never recorded, in which case a todo write this turn is itself the
-    /// evidence the list is this turn's). It then stays engaged until
-    /// `begin_turn`. Returns `true` only on the call where the latch
+    /// evidence the list is this turn's).
+    ///
+    /// It is also released the moment the list is observed to hold open
+    /// work again, and by `begin_turn`. The release is not optional: a
+    /// one-way latch deadlocks the session. Sequence that used to freeze
+    /// every tool call: the list completes (latch engages) → the user
+    /// sends a new instruction → the model writes a fresh todo list with
+    /// open items → without a release the latch is still engaged, so the
+    /// `todo` call that would open the new work is itself refused, and
+    /// with it every other action tool. Observed live: after a completed
+    /// task, `todo`, `bash`, `read` and every other tool returned the
+    /// latch message for the rest of the session, across reloads, with no
+    /// in-session escape. Returns `true` only on the call where the latch
     /// newly engages.
     pub fn observe_todo_completion(&mut self, has_todos: bool, all_completed: bool) -> bool {
         if !self.todo_baseline_seen {
@@ -316,6 +327,13 @@ impl BudgetEnforcer {
             // fully-completed list from an earlier turn would disarm
             // the latch for work this turn genuinely created.)
             self.todo_baseline_was_open = true;
+            // The agent has just declared new, unfinished work. Whatever
+            // the latch was doing, the turn is no longer "done": release
+            // it. This is the deadlock breaker — see the doc comment.
+            if self.done_latched {
+                self.done_latched = false;
+            }
+            return false;
         }
         if has_todos && all_completed && self.todo_baseline_was_open && !self.done_latched {
             self.done_latched = true;
@@ -883,6 +901,44 @@ mod tests {
         let mut enforcer = BudgetEnforcer::new();
         enforcer.note_todo_baseline(true, false);
         assert!(!enforcer.observe_todo_completion(false, true));
+        assert!(!enforcer.observe_todo_completion(true, false));
+        assert!(!enforcer.done_latched());
+    }
+
+    /// Regression: the latch is not one-way.
+    ///
+    /// A one-way latch deadlocked the whole session. Sequence, observed
+    /// live: this turn's list completes → latch engages → the user sends a
+    /// new instruction → the model writes a fresh list with open items →
+    /// the latch was still engaged, so every action tool (including the
+    /// `todo` call that would have opened the new work) was refused, for
+    /// the rest of the session and across reloads, with no in-session
+    /// escape. New open work must release the latch.
+    #[test]
+    fn done_latch_releases_when_new_open_work_is_recorded() {
+        let mut enforcer = BudgetEnforcer::new();
+        enforcer.note_todo_baseline(true, false);
+        assert!(enforcer.observe_todo_completion(true, true));
+        assert!(enforcer.done_latched());
+        // A new instruction arrives and the agent records fresh open work.
+        assert!(!enforcer.observe_todo_completion(true, false));
+        assert!(
+            !enforcer.done_latched(),
+            "recording new open work must release the latch, or the session deadlocks"
+        );
+        // The new work completing again re-engages it, exactly once.
+        assert!(enforcer.observe_todo_completion(true, true));
+        assert!(enforcer.done_latched());
+        assert!(!enforcer.observe_todo_completion(true, true));
+    }
+
+    /// The release must also work when the latch engaged without a
+    /// turn-start baseline (the "no baseline recorded" path).
+    #[test]
+    fn done_latch_release_works_without_a_recorded_baseline() {
+        let mut enforcer = BudgetEnforcer::new();
+        assert!(enforcer.observe_todo_completion(true, true));
+        assert!(enforcer.done_latched());
         assert!(!enforcer.observe_todo_completion(true, false));
         assert!(!enforcer.done_latched());
     }

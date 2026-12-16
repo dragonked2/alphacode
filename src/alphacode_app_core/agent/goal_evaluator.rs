@@ -275,11 +275,11 @@ impl super::Agent {
         if self.goal_contract.is_some() || !self.budget_enforcer.done_latched() {
             return None;
         }
-        let resolved = crate::alphacode_tool_types::resolve_tool_name(tool_name);
-        if matches!(
-            resolved,
-            "read" | "read_file" | "file_read" | "git_status" | "git_log" | "git_diff"
-        ) {
+        // Plan-management and report-adjacent tools stay allowed; see
+        // `done_latch_exempt_tool`. Allowing `todo`/`plan` is what keeps a
+        // finished session able to accept a new instruction instead of
+        // deadlocking every tool call.
+        if done_latch_exempt_tool(tool_name) {
             return None;
         }
         Some(
@@ -479,6 +479,36 @@ impl super::Agent {
     }
 }
 
+/// Tool names the done latch must always allow even when this turn's tracked
+/// work is fully completed.
+///
+/// Report-adjacent read-only tools are allowed so the final summary can verify
+/// what it cites. Plan-management tools are allowed because they are the
+/// agent's only way to record *new* work: refusing them turned the latch into a
+/// one-way door, so a finished session could not accept a new instruction —
+/// the `todo` write that would open the new work was itself rejected, and with
+/// it every other action tool. Writing a list with open items releases the latch
+/// (`BudgetEnforcer::observe_todo_completion`), so allowing these tools restores
+/// normal operation rather than only softening the refusal message.
+pub(crate) fn done_latch_exempt_tool(tool_name: &str) -> bool {
+    let resolved = crate::alphacode_tool_types::resolve_tool_name(tool_name);
+    matches!(
+        resolved,
+        "read"
+            | "read_file"
+            | "file_read"
+            | "git_status"
+            | "git_log"
+            | "git_diff"
+            | "todo"
+            | "plan"
+            | "cron"
+            | "schedule"
+            | "swarm"
+            | "communicate"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +554,38 @@ mod tests {
         observation.succeeded = true;
         observation.metadata = None;
         assert!(GoalEvaluator::evaluate(&mut contract, &observation).is_none());
+    }
+
+    #[test]
+    fn done_latch_exempts_plan_management_and_report_tools() {
+        // Regression for the session deadlock: a completed todo list must not
+        // block the plan tool, because that tool is how the agent records the
+        // *next* instruction's work. If `todo` is refused here, every action
+        // tool is refused with it and the session cannot proceed.
+        for tool in [
+            "todo",
+            "plan",
+            "cron",
+            "schedule",
+            "read",
+            "read_file",
+            "git_status",
+            "swarm",
+            "communicate",
+        ] {
+            assert!(
+                done_latch_exempt_tool(tool),
+                "{tool} must stay allowed while the done latch is engaged"
+            );
+        }
+        // Action tools are still refused: the latch must keep its anchor
+        // against a finished turn inventing more work.
+        for tool in ["bash", "write", "edit", "http", "browser", "alphagrep"] {
+            assert!(
+                !done_latch_exempt_tool(tool),
+                "{tool} must remain gated while the done latch is engaged"
+            );
+        }
     }
 
     #[test]

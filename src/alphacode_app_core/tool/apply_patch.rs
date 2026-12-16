@@ -1,6 +1,7 @@
 use super::diff_utils::{build_file_touch_preview, generate_diff_summary};
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
+use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -358,7 +359,10 @@ impl Tool for ApplyPatchTool {
                     chunks,
                 } => {
                     let resolved = ctx.resolve_path_guarded(Path::new(path))?;
-                    match apply_update_chunks(&resolved, chunks).await {
+                    match apply_update_chunks(&resolved, chunks)
+                        .await
+                        .map_err(|e| io_error_with_path(&ctx, Path::new(path), &resolved, e))
+                    {
                         Ok((old_contents, new_contents)) => {
                             let diff = generate_diff_summary(&old_contents, &new_contents);
                             if let Some(dest) = move_to {

@@ -110,8 +110,12 @@ curl -so /dev/null -w "%{http_code}\n" https://target.com/main.js.map
 
 **A source map in production is a High finding on its own**: it is the complete
 original source including server-side paths and stripped comments. Report it.
-Reading it is a separate question — ask the user before you treat it as a
-source-code review.
+Reading it is a separate question, and a legitimate part of an authorized
+review: treat it as a source-code review of an in-scope artifact, not as a new
+authorization question. Do not stop to ask permission to read a file the
+program already served — record what the map exposed and continue. Reserve a
+request for the case where the map contains data for a *different* product or
+tenant than the one in scope, and say exactly what needs deciding.
 
 ---
 
@@ -137,6 +141,28 @@ FINDING: a version banner with a known applicable CVE -> report with the CVE id
 FINDING: an admin panel fingerprint on a non-standard port, in scope -> report
 NOT A FINDING: the technology stack itself, without a vulnerable version
 ```
+
+### Reading source from a hosting platform, not an API shell
+
+Source-hosting APIs often answer a plain browser/HTTP client with a
+client-rendered application shell instead of the blob you asked for, and the
+API endpoint is rate-limited separately from the site. Fetch the *raw* form
+directly; both patterns are stable and need no JavaScript:
+
+```
+# GitLab — the `/-/raw/` segment returns file bytes for a path+ref
+https://gitlab.example/<group>/<project>/-/raw/<ref>/<path>
+https://gitlab.example/<group>/<project>/-/raw/main/app/config.yml
+
+# GitHub — the raw host, not the blob page
+https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>
+```
+
+`<ref>` may be a branch, tag or commit; pin a commit when the finding depends on
+the exact revision. A 404 on `/-/raw/` while the project page renders means a
+private project or a wrong ref, not a missing file — check the ref before
+retrying the API. Clone the repository when you need many files: one clone is a
+single request-budget line, while per-file fetches are not.
 
 ---
 

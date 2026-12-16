@@ -199,6 +199,20 @@ impl ModelCatalogService {
         }
     }
 
+    /// Test-only: drop runtime model-unavailability markers for every scope.
+    ///
+    /// [`Self::clear_runtime_model_unavailable_scope`] is scope-scoped by
+    /// design (production must not clear a sibling account's markers), which is
+    /// what lets a marker recorded under one account scope survive every later
+    /// test that only clears its own. Tests that need a genuinely clean slate
+    /// call this instead.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn clear_all_runtime_model_unavailable_for_tests(&self) {
+        if let Ok(mut unavailable) = self.runtime_unavailable_models.write() {
+            unavailable.clear();
+        }
+    }
+
     pub(crate) fn is_fresh(&self, scope: &str) -> bool {
         let fetched_is_fresh = self
             .fetched_at

@@ -978,3 +978,111 @@ fn identity_hint_prefers_account_fields_and_stays_short() {
         "an identity hint must stay quotable: {hint}"
     );
 }
+
+/// Regression: the `expired_or_superseded` diagnosis must not fire for
+/// unauthenticated sessions.
+///
+/// The diagnosis claims "the previous 2xx proved this session was
+/// authenticated". If the session held no credential, that premise is false —
+/// an unauthenticated host returning 200 on a public path and 403 on a private
+/// one is an ordinary access decision, not a session transition. Reporting it
+/// as expired credentials invalidates a perfectly good authorization control
+/// (observed live during a hunt: a public page 200 followed by a 403 on a
+/// private endpoint produced this false diagnostic).
+#[tokio::test]
+async fn session_transition_requires_a_credential_on_the_previous_request() {
+    let tool = HttpFlowTool::new();
+    let names: Vec<String> = Vec::new();
+    let rotated: Vec<String> = Vec::new();
+
+    // Unauthenticated 200 → 403 must NOT be read as a session event.
+    assert!(
+        tool.record_observation(
+            "s",
+            "sess",
+            "https://u.example",
+            200,
+            &names,
+            &rotated,
+            false
+        )
+        .await
+        .is_none()
+    );
+    assert!(
+        tool.record_observation(
+            "s",
+            "sess",
+            "https://u.example",
+            403,
+            &names,
+            &rotated,
+            false
+        )
+        .await
+        .is_none(),
+        "an unauthenticated 2xx→403 is an access decision, not an expired session"
+    );
+
+    // Credentialed 200 → 403 IS a session transition.
+    assert!(
+        tool.record_observation(
+            "s2",
+            "sess",
+            "https://a.example",
+            200,
+            &names,
+            &rotated,
+            true
+        )
+        .await
+        .is_none()
+    );
+    let state = tool
+        .record_observation(
+            "s2",
+            "sess",
+            "https://a.example",
+            403,
+            &names,
+            &rotated,
+            true,
+        )
+        .await;
+    assert!(
+        state
+            .as_deref()
+            .is_some_and(|s| s.contains("expired_or_superseded")),
+        "a credentialed 2xx→403 must still report the session transition: {state:?}"
+    );
+
+    // A credentialed request following an *unauthenticated* 2xx is not a
+    // transition either: the earlier 2xx proved nothing about a session.
+    assert!(
+        tool.record_observation(
+            "s3",
+            "sess",
+            "https://b.example",
+            200,
+            &names,
+            &rotated,
+            false
+        )
+        .await
+        .is_none()
+    );
+    assert!(
+        tool.record_observation(
+            "s3",
+            "sess",
+            "https://b.example",
+            403,
+            &names,
+            &rotated,
+            true
+        )
+        .await
+        .is_none(),
+        "the baseline request itself must have been credentialed"
+    );
+}

@@ -1689,7 +1689,19 @@ impl Tool for InvestigationTool {
                 if let Some(experiment) = &params.experiment {
                     ensure!(
                         params.expected == experiment.expected_secure_behavior,
-                        "structured plan and expected secure behavior must agree"
+                        // The requirement is an exact string equality, and the
+                        // old message ("must agree") did not say so: callers
+                        // read it as "make them consistent in meaning" and
+                        // retried with reworded-but-still-different strings.
+                        // Name the rule, show both values, and state the
+                        // cheapest fix, so the next attempt succeeds.
+                        "`expected` and `experiment.expected_secure_behavior` must be the \
+                         IDENTICAL string (not merely equivalent). Received \
+                         expected={:?} but experiment.expected_secure_behavior={:?}. Copy one \
+                         value into the other, or omit `expected` and let the structured plan \
+                         supply it.",
+                        params.expected,
+                        experiment.expected_secure_behavior
                     );
                     state
                         .research

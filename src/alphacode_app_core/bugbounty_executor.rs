@@ -29,6 +29,7 @@ use crate::alphacode_app_core::bugbounty_error::BountyError;
 use crate::alphacode_app_core::bugbounty_metrics::{MetricsInputs, compute_metrics};
 use crate::alphacode_app_core::bugbounty_orchestrator::{
     BountyPhase, BountyTask, BugBountyOrchestrator, StopReason, TaskCoverage,
+    is_agent_directed_task_tool,
 };
 use crate::alphacode_app_core::bugbounty_program::{BountyProgram, ScopeDecisionLog};
 use crate::alphacode_app_core::bugbounty_summary::ToolRunSummary;
@@ -445,6 +446,9 @@ pub async fn load_state_with_policy(
     *orchestrator.program_rules.write().await = snapshot.program_rules;
     let mut audit = snapshot.gap_audit;
     audit.plan_surface(&orchestrator.target);
+    // Restores also seed the full class universe, so a resumed run's audit
+    // matrix names every class rather than only the retrospective eleven.
+    audit.plan_surface_classes(&orchestrator.target);
     *orchestrator.gap_audit.write().await = audit;
     Ok(true)
 }
@@ -2115,7 +2119,9 @@ async fn write_workflow_receipt(
         .read()
         .await
         .values()
-        .filter(|task| !task.completed)
+        // Agent-directed jobs are a checklist for the agent, not runnable
+        // probes; listing them here makes external automation wait forever.
+        .filter(|task| !task.completed && !is_agent_directed_task_tool(&task.tool))
         .map(|task| task.id.clone())
         .collect();
     pending_tasks.sort();
@@ -2390,6 +2396,43 @@ async fn write_report(
             "- `{}` — {mark}: {note}{category}\n",
             outcome.task_id
         ));
+    }
+
+    // Blocked / negative results, in the shape a reader can act on.
+    //
+    // A run that tested a class and found nothing has a *result*, and the
+    // report has to say so with the disposition that distinguishes the four
+    // cases callers previously conflated: ruled out (with the product fact or
+    // observation that closes it), not tested (never reached), blocked (a
+    // concrete prerequisite), and needs follow-up (a test that ran without
+    // establishing either way). Emitting them under one "coverage" heading is
+    // what made a correct negative read as an incomplete answer.
+    {
+        let audit = orchestrator.gap_audit.read().await;
+        let cells = audit.planned_cells();
+        let stale = cells.iter().any(|cell| {
+            cell.state == crate::alphacode_security_core::gap_audit::CellState::Unreached
+        });
+        if stale {
+            md.push_str(
+                "\n## Blocked / Negative Results\n\n\
+                 Record one line per (surface, class) you could not settle. Use the disposition \
+                 that matches what actually happened — do not merge them:\n\n\
+                 ```\n\
+                 - RULED OUT   <surface> / <class> — <the product fact or observation that \
+                 closes it>\n\
+                 - NOT TESTED  <surface> / <class> — <what was never reached, and why>\n\
+                 - BLOCKED     <surface> / <class> — <the concrete prerequisite, and its reopen \
+                 condition>\n\
+                 - FOLLOW-UP   <surface> / <class> — <what the test established and what \
+                 remains unknown>\n\
+                 ```\n\n\
+                 `RULED OUT` needs a reason; `NOT TESTED` needs the surface, not an apology; \
+                 `BLOCKED` needs a prerequisite that could be satisfied. A class with no line \
+                 is `NOT TESTED` by definition — silence is never a fifth state that means \
+                 clean.\n",
+            );
+        }
     }
 
     // Structured tool summaries: the machine-readable shape of the run.

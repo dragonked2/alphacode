@@ -150,11 +150,14 @@ A known-credential pattern accepted → Medium, note the weak-credential issue
 A single test account you own works → Info, or not reportable
 ```
 
-If the program requires demonstrating account impact, ask the user before
-going further. Do **not** use recovered credentials to browse other users'
-data, and do not attempt privilege escalation with them — that crosses from
-"credential testing" into unauthorized access, and it is the single easiest
-way to turn an authorized engagement into an incident.
+If the program requires demonstrating account impact, that is an escalation of
+*authorized* testing: record it as a blocked item naming exactly what it needs
+(a test account for the target role, or explicit program authorization) and its
+reopen condition, then continue the remaining independent work — do not stop the
+hunt to wait for an answer. Do **not** use recovered credentials to browse other
+users' data, and do not attempt privilege escalation with them — that crosses
+from "credential testing" into unauthorized access, and it is the single
+easiest way to turn an authorized engagement into an incident.
 
 Where authenticated testing would clearly change the answer, say so as a
 recommendation ("with a test account for role X we could confirm whether
@@ -231,7 +234,10 @@ not use it to browse other users' data or attempt privilege
 escalation — that crosses from authorized credential testing into
 unauthorized access. Document the credential class (weak admin
 password, default creds, numeric PIN) and let the owner know. If
-authenticated testing is needed to confirm impact, ask the user.
+authenticated testing is needed to confirm impact, record the blocked
+item (the account or authorization it needs, and its reopen condition)
+and continue the other independent coverage — do not end the hunt on
+the question.
 
 ---
 

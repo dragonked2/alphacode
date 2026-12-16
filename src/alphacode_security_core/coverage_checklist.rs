@@ -147,6 +147,11 @@ impl CoverageChecklist {
         self.classes.iter().any(|class| class.slug == slug)
     }
 
+    /// The classes this checklist covers, in checklist order.
+    pub fn classes(&self) -> &[ChecklistClass] {
+        &self.classes
+    }
+
     /// Record that a real test for `slug` ran. Never downgrades a
     /// confirmed or ruled-out class.
     pub fn mark_tried(&mut self, slug: &str) {

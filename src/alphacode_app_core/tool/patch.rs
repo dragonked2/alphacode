@@ -1,5 +1,6 @@
 use super::diff_utils::generate_diff_with_start;
 use super::{Tool, ToolContext, ToolOutput};
+use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -148,7 +149,9 @@ impl Tool for PatchTool {
 
         for patch in patches {
             let resolved_path = ctx.resolve_path_guarded(Path::new(patch.path))?;
-            let result = apply_patch_with_diff(&patch, &resolved_path).await;
+            let result = apply_patch_with_diff(&patch, &resolved_path)
+                .await
+                .map_err(|e| io_error_with_path(&ctx, Path::new(&patch.path), &resolved_path, e));
             match result {
                 Ok((msg, diff)) => {
                     succeeded += 1;

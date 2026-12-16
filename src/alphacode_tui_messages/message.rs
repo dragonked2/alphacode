@@ -405,15 +405,7 @@ pub fn transcript_preview_line(
     labels: TranscriptPreviewLabels<'_>,
 ) -> Option<String> {
     let role = labels.label_for_role(role)?;
-    let text = normalize_transcript_preview_text(content);
-    if text.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "{role} {}",
-            truncate_transcript_preview(&text, char_limit)
-        ))
-    }
+    normalized_preview(content, char_limit).map(|text| format!("{role} {text}"))
 }
 
 pub fn transcript_preview_lines<'a>(
@@ -436,11 +428,30 @@ pub fn latest_user_transcript_preview<'a>(
     char_limit: usize,
 ) -> Option<String> {
     messages.rev().find_map(|(role, content)| {
-        (role == "user").then(|| {
-            let text = normalize_transcript_preview_text(content);
-            (!text.is_empty()).then(|| truncate_transcript_preview(&text, char_limit))
-        })?
+        (role == "user").then(|| normalized_preview(content, char_limit))?
     })
+}
+
+fn normalized_preview(content: &str, limit: usize) -> Option<String> {
+    let mut preview = String::new();
+    let mut remaining = limit;
+    let mut space = false;
+    for ch in content.chars() {
+        if ch.is_whitespace() {
+            space = !preview.is_empty();
+            continue;
+        }
+        for next in space.then_some(' ').into_iter().chain(std::iter::once(ch)) {
+            if remaining == 0 {
+                preview.push('…');
+                return Some(preview);
+            }
+            preview.push(next);
+            remaining -= 1;
+        }
+        space = false;
+    }
+    (!preview.is_empty()).then_some(preview)
 }
 
 pub fn normalize_transcript_preview_text(text: &str) -> String {
@@ -696,6 +707,18 @@ mod tests {
         assert_eq!(display.content, "done");
         assert_eq!(display.tool_calls, ["read"]);
         assert!(display.tool_data.is_none());
+    }
+
+    #[test]
+    fn bounded_preview_preserves_whitespace_and_unicode_at_the_cutoff() {
+        for content in ["", "  ", " hello   world ", "猫\u{3000}😀", "e\u{301}\n界"] {
+            let normalized = normalize_transcript_preview_text(content);
+            for limit in 0..=normalized.chars().count() + 1 {
+                let expected = (!normalized.is_empty())
+                    .then(|| truncate_transcript_preview(&normalized, limit));
+                assert_eq!(normalized_preview(content, limit), expected);
+            }
+        }
     }
 
     #[test]

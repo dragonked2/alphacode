@@ -189,6 +189,61 @@ impl ToolContext {
         }
         Ok(resolved)
     }
+
+    /// A one-line, actionable description of *where* a relative path resolved.
+    ///
+    /// Every filesystem tool joins a caller-supplied path onto
+    /// [`Self::working_dir`] via [`Self::resolve_path`], and the caller cannot
+    /// see the result. When the join produces a path that does not exist, the
+    /// bare OS error (`The system cannot find the path specified.`) names
+    /// neither the path that was actually tried nor the base it was joined to,
+    /// so a wrong prefix — `src/foo.rs` when the workspace root is already
+    /// `.../Desktop` and the real path is `.../Desktop/proj/src/foo.rs` — reads
+    /// as a mysterious filesystem failure rather than a path-prefix mistake.
+    /// This is what makes that class of error self-correcting: it states the
+    /// requested path, the effective path, and the directory the relative path
+    /// was resolved against.
+    pub fn path_diagnostic(&self, requested: &Path, resolved: &Path) -> String {
+        let base = match &self.working_dir {
+            Some(dir) => dir.display().to_string(),
+            None => "<current working directory>".to_string(),
+        };
+        if requested.is_absolute() || requested == resolved {
+            format!("path {} (working directory {})", resolved.display(), base)
+        } else {
+            format!(
+                "path {} (resolved from {:?} against working directory {})",
+                resolved.display(),
+                requested.display(),
+                base
+            )
+        }
+    }
+}
+
+/// Attach the effective path and working directory to a filesystem error.
+///
+/// `err` is the error from an operation on `resolved` (the path after
+/// [`ToolContext::resolve_path_guarded`]). The returned error keeps the
+/// underlying text — so `Permission denied` still reads as such — but prefixes
+/// it with the [`ToolContext::path_diagnostic`] so every file tool (`read`,
+/// `write`, `edit`, `multiedit`, `apply_patch`, `patch`) reports the same,
+/// debuggable failure instead of a bare "path not found" with no path in it.
+/// Generic over the error type so it accepts both a raw [`std::io::Error`] and
+/// an [`anyhow::Error`] already carrying nested context.
+pub fn io_error_with_path<E>(
+    ctx: &ToolContext,
+    requested: &Path,
+    resolved: &Path,
+    err: E,
+) -> anyhow::Error
+where
+    E: Into<anyhow::Error>,
+{
+    err.into().context(format!(
+        "filesystem operation failed on {}",
+        ctx.path_diagnostic(requested, resolved)
+    ))
 }
 
 /// A tool that can be executed by the agent.
@@ -288,5 +343,60 @@ mod tests {
         let schema = serde_json::json!({"type": "string"});
         let out = ensure_intent_in_schema(schema.clone());
         assert_eq!(out, schema);
+    }
+
+    fn ctx_with_working_dir(dir: &str) -> ToolContext {
+        ToolContext {
+            session_id: "s".into(),
+            message_id: "m".into(),
+            tool_call_id: "t".into(),
+            working_dir: Some(PathBuf::from(dir)),
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode: ToolExecutionMode::AgentTurn,
+        }
+    }
+
+    /// A relative path that resolved somewhere unexpected must say so, or the
+    /// caller sees only `The system cannot find the path specified.` with no
+    /// path in it and cannot tell a wrong prefix from a missing file.
+    #[test]
+    fn path_diagnostic_names_requested_effective_and_base() {
+        let ctx = ctx_with_working_dir("C:/proj");
+        let diagnostic =
+            ctx.path_diagnostic(Path::new("src/main.rs"), Path::new("C:/proj/src/main.rs"));
+        assert!(diagnostic.contains("C:/proj/src/main.rs"), "{diagnostic}");
+        assert!(diagnostic.contains("src/main.rs"), "{diagnostic}");
+        assert!(diagnostic.contains("C:/proj"), "{diagnostic}");
+    }
+
+    /// An absolute request has no join to explain, so the message must not
+    /// claim one resolved "from" the caller's spelling against the base.
+    #[test]
+    fn path_diagnostic_omits_resolution_note_for_absolute_paths() {
+        let ctx = ctx_with_working_dir("C:/proj");
+        let diagnostic =
+            ctx.path_diagnostic(Path::new("C:/other/x.rs"), Path::new("C:/other/x.rs"));
+        assert!(diagnostic.contains("C:/other/x.rs"), "{diagnostic}");
+        assert!(!diagnostic.contains("resolved from"), "{diagnostic}");
+    }
+
+    /// The wrapped error must still carry the OS text (so `Permission denied`
+    /// reads as such) *and* the effective path.
+    #[test]
+    fn io_error_with_path_keeps_os_text_and_adds_path() {
+        let ctx = ctx_with_working_dir("C:/proj");
+        let err = io_error_with_path(
+            &ctx,
+            Path::new("src/missing.rs"),
+            Path::new("C:/proj/src/missing.rs"),
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "The system cannot find the path",
+            ),
+        );
+        let text = format!("{err:#}");
+        assert!(text.contains("cannot find the path"), "{text}");
+        assert!(text.contains("C:/proj/src/missing.rs"), "{text}");
     }
 }

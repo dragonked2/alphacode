@@ -4,6 +4,7 @@ use super::diff_utils::{
 };
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
+use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -281,14 +282,21 @@ impl Tool for WriteTool {
                 .create(true)
                 .append(true)
                 .open(&path)
-                .await?;
-            file.write_all(params.content.as_bytes()).await?;
+                .await
+                .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
+            file.write_all(params.content.as_bytes())
+                .await
+                .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
             // `tokio::fs::File` may still have a pending buffered write after
             // `write_all` completes. Flush before reporting success so an
             // immediate read (including the next tool call) sees this chunk.
-            file.flush().await?;
+            file.flush()
+                .await
+                .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         } else {
-            tokio::fs::write(&path, &params.content).await?;
+            tokio::fs::write(&path, &params.content)
+                .await
+                .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         }
 
         let line_count = params.content.lines().count();

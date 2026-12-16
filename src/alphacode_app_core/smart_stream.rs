@@ -239,10 +239,24 @@ impl StreamFilter {
         }
     }
 
-    /// Reduce noise without applying the size caps.
+    /// Hand the output back whole: no deduplication, no noise removal, and no
+    /// size caps.
     ///
-    /// Deduplication, noise removal and the summary still run; the line and
-    /// char caps do not, so oversized output is handed back whole. See
+    /// This is the **lossless** mode, and it is the contract the callers that
+    /// use it depend on. Their output is *evidence* — a shell diagnostic where
+    /// any line may be the one that matters — and the reductions the capped
+    /// path performs are irreversible: identical lines are dropped after the
+    /// fourth, near-identical lines are merged, and short or "noisy" lines are
+    /// deleted outright. A run of twenty identical lines is itself an
+    /// observation (a retry loop, a repeated assertion, an enumeration), and
+    /// deleting nineteen of them silently rewrites what the command printed;
+    /// a dropped `Loading…`/`Compiling …`/rule line desynchronises the body
+    /// from the exit status appended after it. The only edit retained here is
+    /// collapsing runs of more than two blank lines, which removes no
+    /// information.
+    ///
+    /// The line and char caps do not apply either, so oversized output reaches
+    /// the caller's own both-ends truncation. See
     /// [`StreamFilter::reduction_only`].
     pub fn with_reduction_only(mut self) -> Self {
         self.reduction_only = true;
@@ -275,7 +289,7 @@ impl StreamFilter {
                     consecutive_blanks = 0;
                 }
 
-                if self.dedup && !is_blank {
+                if self.dedup && !self.reduction_only && !is_blank {
                     let normalized = normalize_line(line);
                     if !normalized.is_empty() {
                         let mut is_dup = false;
@@ -371,7 +385,7 @@ impl StreamFilter {
             }
 
             // Dedup check (exact + fuzzy)
-            if self.dedup && !is_blank {
+            if self.dedup && !self.reduction_only && !is_blank {
                 let normalized = normalize_line(line);
                 if !normalized.is_empty() {
                     let mut is_dup = false;
@@ -409,8 +423,11 @@ impl StreamFilter {
                 continue;
             }
 
-            // Skip pure noise
-            if line.len() < MIN_SIGNAL_LINE_LEN || is_noise(line) {
+            // Skip pure noise. Lossless (reduction-only) callers keep every
+            // line: a progress or rule line is part of what the command
+            // printed, and dropping it desynchronises the body from the
+            // summary and exit status appended after it.
+            if !self.reduction_only && (line.len() < MIN_SIGNAL_LINE_LEN || is_noise(line)) {
                 skipped_noise += 1;
                 input_lines_dropped = true;
                 continue;
@@ -819,6 +836,43 @@ mod tests {
         let result = filter_output("bash", output);
         assert!(!result.was_filtered);
         assert_eq!(result.filtered, output);
+    }
+
+    /// Lossless mode must not silently rewrite the command's own output.
+    ///
+    /// The reductions the capped path applies are irreversible — identical
+    /// lines are dropped after the fourth, near-identical lines merged, and
+    /// short or noisy lines deleted — and each one mutates evidence a shell
+    /// diagnostic may depend on. This is the regression that shipped: twenty
+    /// identical lines (an enumeration, a retry loop) came back as one, with no
+    /// marker saying anything had been removed.
+    #[test]
+    fn reduction_only_preserves_every_line_including_repeats_and_noise() {
+        let mut lines: Vec<String> = Vec::new();
+        lines.extend(std::iter::repeat_n("same line here".to_string(), 20));
+        lines.push("Loading...".to_string()); // noise pattern
+        lines.push("───────────".to_string()); // decoration-only separator
+        lines.push("ok".to_string()); // shorter than MIN_SIGNAL_LINE_LEN
+        lines.push("src/a.rs:12: let token = \"abcdef1234567890xyz\";".to_string());
+        // Near-identical to the line above: capped mode fuzzy-merges it.
+        lines.push("src/b.rs:13: let token = \"abcdef1234567890xyz2\";".to_string());
+        lines.push("SENTINEL".to_string());
+        let input = lines.join("\n") + "\n";
+
+        let result = filter_output_reduction_only("bash", &input);
+
+        assert_eq!(
+            result.filtered, input,
+            "lossless mode changed the output at all"
+        );
+        assert_eq!(
+            result.filtered.matches("same line here").count(),
+            20,
+            "repeated lines were collapsed"
+        );
+        for expected in ["Loading...", "ok", "SENTINEL"] {
+            assert!(result.filtered.contains(expected), "dropped {expected}");
+        }
     }
 
     #[test]

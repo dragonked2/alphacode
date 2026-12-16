@@ -92,6 +92,19 @@ fn background_runs_wake_the_agent_by_default() {
 
 #[tokio::test]
 async fn timed_handoff_keeps_result_and_wakes_agent() {
+    // This test drives the process-global background manager, and
+    // `BackgroundTaskManager::global()` latches its task directory from
+    // `ALPHACODE_RUNTIME_DIR` on first construction. Sibling tests
+    // (`server::client_disconnect_cleanup`, `server::client_session_tests::reload`)
+    // point that variable at a `TempDir` and drop the directory when the test
+    // body ends — under the default parallel harness that drop can delete the
+    // tree this test's status file lives in between the synchronous initial
+    // write and a later `status()` read, so `status()` returns `None` and the
+    // `.expect("task remains available")` below fires. Isolated runs never see
+    // it, which is why the full-suite failure looks random. Taking the same
+    // global env lock those tests hold while they swap and drop the variable
+    // (and whose guard outlives their `TempDir`) removes the window entirely.
+    let _guard = crate::storage::lock_test_env();
     #[cfg(windows)]
     let command = "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 800; Write-Output BACKGROUND_TEST_OK\"";
     #[cfg(not(windows))]

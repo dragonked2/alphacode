@@ -1337,65 +1337,486 @@ fn format_command_output(mut output: String, exit_code: Option<i32>) -> String {
 #[path = "bash/utf8_truncation_tests.rs"]
 mod utf8_truncation_tests;
 
-/// Conservative read-only classification for a shell command (N-8).
+/// Read-only classification for a shell command (N-8).
 ///
-/// A command qualifies only when it is a *single simple command* whose
-/// program is on the read-only allowlist. Any shell syntax that can
-/// chain, redirect, substitute, or background — `>`, `<`, `|`, `;`, `&`,
-/// `$`, backticks, newlines, parentheses — disqualifies it outright, as
-/// does a leading environment assignment (the first word must be the
-/// program itself). Misclassification can only cost parallelism, never
-/// safety: anything unrecognized stays `Mutating` and serialized, which
-/// is the historical behavior for every bash call.
+/// A command is read-only when *every* segment it runs is a simple command
+/// whose program is on the read-only allowlist (with per-program flag guards
+/// for the few that can write through an argument). Segments are the pieces
+/// split by `|`, `||`, `&&`, `;` and a lone `&`: chaining read-only commands
+/// cannot mutate anything, so `grep -rn foo src | head -20` qualifies.
+///
+/// This originally accepted only a *single* bare command, which made every
+/// realistic diagnostic — a pipe, a `&&`, a `2>/dev/null` — `Mutating`. Two
+/// measured consequences: read-only inspection calls in one assistant message
+/// were serialized even though the scheduler is designed to run a read-only
+/// run concurrently (see `agent::parallel_tools`), and the agent's own
+/// "batch independent checks" guidance produced no parallelism at all. A batch
+/// of ten `grep … | head` calls therefore cost ten round-trips of wall time
+/// instead of one.
+///
+/// Safety is preserved by construction rather than by narrowing the
+/// grammar: a `ReadOnly` verdict requires every executed program to be
+/// allowlisted, so a chain can only compose commands that individually
+/// cannot write. Command substitution (`$`, backticks — active even inside
+/// double quotes), subshells (`(`, `)`), and redirections to anything other
+/// than `/dev/null` (or an fd duplication) stay disqualified. Anything
+/// unrecognized, unbalanced, or merely ambiguous returns `false` and keeps
+/// the historical serialized behavior, so misclassification costs
+/// parallelism, never safety.
 pub(crate) fn command_is_read_only(command: &str) -> bool {
-    let cmd = command.trim();
-    if cmd.is_empty() {
+    let Some(segments) = split_read_only_segments(command) else {
+        return false;
+    };
+    if segments.is_empty() {
         return false;
     }
-    if cmd.chars().any(|c| {
-        matches!(
-            c,
-            '>' | '<' | '|' | ';' | '&' | '$' | '`' | '\n' | '\r' | '(' | ')'
-        )
-    }) {
+    segments.iter().all(|segment| segment_is_read_only(segment))
+}
+
+/// Programs that only read. Each entry must be incapable of writing or of
+/// executing another program when invoked with arbitrary arguments, or be
+/// paired with a flag guard in [`segment_is_read_only`].
+///
+/// Deliberately absent, with the reason each was rejected: `env` and `xargs`
+/// execute their arguments (`env FOO=1 rm -rf x`); `hostname <name>` and
+/// `date MMDDhhmm` change machine state positionally; `xxd -r in out` and
+/// `tree -o file` write through a positional argument. A program that can be
+/// made to write by *some* argument is not read-only, however convenient the
+/// common invocation looks.
+const READ_ONLY_PROGRAMS: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "rg",
+    "pwd",
+    "which",
+    "stat",
+    "file",
+    "du",
+    "df",
+    "ps",
+    "printenv",
+    "uname",
+    "id",
+    "whoami",
+    "tree",
+    "find",
+    "echo",
+    "printf",
+    "dirname",
+    "basename",
+    "realpath",
+    "readlink",
+    "nl",
+    "tac",
+    "rev",
+    "cut",
+    "tr",
+    "sort",
+    "diff",
+    "cmp",
+    "seq",
+    "expr",
+    "nproc",
+    "jq",
+    "strings",
+    "od",
+    "hexdump",
+    "sha256sum",
+    "sha1sum",
+    "md5sum",
+    "shasum",
+];
+
+/// `git` subcommands that only read. Mutating subcommands share the same
+/// binary (`branch -D`, `tag -d`, `remote add`, `config <key> <value>`,
+/// `stash drop`, `worktree add` all write), so the allowlist is by
+/// subcommand and never by flag.
+const READ_ONLY_GIT_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "rev-parse",
+    "ls-files",
+    "ls-tree",
+    "cat-file",
+    "blame",
+    "describe",
+    "shortlog",
+    "reflog",
+    "grep",
+    "whatchanged",
+    "cherry",
+    "name-rev",
+    "merge-base",
+    "count-objects",
+];
+
+/// True when `chars` holds the `/dev/null` sink at `start` as a complete word.
+///
+/// A prefix match alone is not enough: `ls >/dev/nullfoo` writes a real file
+/// named `/dev/nullfoo`, yet the prefix check would treat it as the sink and
+/// classify the command read-only.
+fn starts_with_devnull(chars: &[char], start: usize) -> bool {
+    const SINK: &[char] = &['/', 'd', 'e', 'v', '/', 'n', 'u', 'l', 'l'];
+    if chars.len() < start + SINK.len() || chars[start..start + SINK.len()] != *SINK {
         return false;
     }
-    let mut words = cmd.split_whitespace();
-    let Some(program_word) = words.next() else {
+    match chars.get(start + SINK.len()) {
+        None => true,
+        // The word ends at whitespace, a command separator, or another
+        // redirection. Anything else extends the path (`/dev/nullfoo`).
+        Some(c) => matches!(c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '<' | '>'),
+    }
+}
+
+/// Split a command into the simple commands it executes, or `None` when it
+/// contains syntax this module refuses to reason about.
+///
+/// Quoting is tracked so a separator *inside* quotes is literal text: the
+/// `|` in `grep "a|b" file` is not a pipeline. Double quotes do not suppress
+/// substitution in any POSIX shell, so `$` and backticks remain disqualified
+/// inside them; single quotes do suppress it.
+fn split_read_only_segments(command: &str) -> Option<Vec<String>> {
+    const DEVNULL_LEN: usize = 9;
+    let chars: Vec<char> = command.chars().collect();
+    let mut segments: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut index = 0;
+
+    // A separator ends the current segment. An empty segment in the middle of
+    // a command (`a && && b`) is malformed; a trailing separator (`a &`) is
+    // fine and simply ends the command.
+    fn end_segment(segments: &mut Vec<String>, current: &mut String) -> Option<()> {
+        let trimmed = current.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        segments.push(trimmed.to_string());
+        current.clear();
+        Some(())
+    }
+
+    // Strip a trailing file-descriptor number (`2` in `2>`) that belongs to
+    // the redirection rather than to the preceding word.
+    fn strip_fd_suffix(current: &mut String) {
+        while current.ends_with(|c: char| c.is_ascii_digit()) {
+            current.pop();
+        }
+    }
+
+    while index < chars.len() {
+        let c = chars[index];
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            current.push(c);
+            index += 1;
+            continue;
+        }
+        if in_double {
+            match c {
+                '"' => {
+                    in_double = false;
+                    current.push(c);
+                    index += 1;
+                }
+                '\\' => {
+                    current.push(c);
+                    if index + 1 < chars.len() {
+                        current.push(chars[index + 1]);
+                        index += 2;
+                    } else {
+                        index += 1;
+                    }
+                }
+                // Substitution stays active inside double quotes.
+                '$' | '`' => return None,
+                _ => {
+                    current.push(c);
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                current.push(c);
+                index += 1;
+            }
+            '"' => {
+                in_double = true;
+                current.push(c);
+                index += 1;
+            }
+            '\\' => {
+                current.push(c);
+                if index + 1 < chars.len() {
+                    current.push(chars[index + 1]);
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            // Substitution and subshells can run arbitrary programs.
+            '$' | '`' | '(' | ')' => return None,
+            '|' => {
+                index += usize::from(index + 1 < chars.len() && chars[index + 1] == '|') + 1;
+                end_segment(&mut segments, &mut current)?;
+            }
+            ';' => {
+                index += 1;
+                end_segment(&mut segments, &mut current)?;
+            }
+            '&' => {
+                // `&&` chains; a lone `&` backgrounds. Neither writes by
+                // itself, so both continue to the next segment.
+                index += usize::from(index + 1 < chars.len() && chars[index + 1] == '&') + 1;
+                end_segment(&mut segments, &mut current)?;
+            }
+            '\n' | '\r' => {
+                index += 1;
+                end_segment(&mut segments, &mut current)?;
+            }
+            '>' => {
+                strip_fd_suffix(&mut current);
+                index += 1;
+                // `>>` appends like `>` writes, so consume it identically.
+                if index < chars.len() && chars[index] == '>' {
+                    index += 1;
+                }
+                while index < chars.len() && chars[index] == ' ' {
+                    index += 1;
+                }
+                // `>&2` / `>&1`: duplicating an fd writes no file.
+                if index < chars.len() && chars[index] == '&' {
+                    index += 1;
+                    if index < chars.len() && (chars[index] == '1' || chars[index] == '2') {
+                        index += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                if starts_with_devnull(&chars, index) {
+                    index += DEVNULL_LEN;
+                    continue;
+                }
+                return None;
+            }
+            '<' => {
+                strip_fd_suffix(&mut current);
+                index += 1;
+                while index < chars.len() && chars[index] == ' ' {
+                    index += 1;
+                }
+                if starts_with_devnull(&chars, index) {
+                    index += DEVNULL_LEN;
+                    continue;
+                }
+                return None;
+            }
+            _ => {
+                current.push(c);
+                index += 1;
+            }
+        }
+    }
+    // An unterminated quote means the command was not understood; refuse to
+    // classify it rather than guess where a separator would have been.
+    if in_single || in_double {
+        return None;
+    }
+    if !current.trim().is_empty() {
+        segments.push(current.trim().to_string());
+    }
+    Some(segments)
+}
+
+/// Whether one simple command is on the read-only allowlist.
+fn segment_is_read_only(segment: &str) -> bool {
+    let words = shell_words(segment);
+    let Some(program_word) = words.first() else {
         return false;
     };
     let program = program_word.rsplit('/').next().unwrap_or(program_word);
-    const READ_ONLY_PROGRAMS: &[&str] = &[
-        "ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "which", "stat", "file", "du",
-        "df", "ps", "printenv", "uname", "id", "whoami", "tree", "find",
-    ];
+    if program == "git" {
+        // `git` needs a read-only *subcommand*; flags alone do not decide it.
+        // Locate it by position so global options that precede it can also be
+        // inspected (`git -p log` forces a pager).
+        let Some(offset) = words.iter().skip(1).position(|word| !word.starts_with('-')) else {
+            return false;
+        };
+        let subcommand_index = offset + 1;
+        let subcommand = words[subcommand_index].as_str();
+        // A read-only subcommand can still write or execute through these
+        // arguments: `--output=<file>` writes, `-O` (or a short bundle
+        // containing it) opens files in a program, `--exec-path` selects a
+        // different git implementation, and `--config-env`/`--filters`/
+        // `--textconv`/`--ext-diff` can run configured commands. Refusing
+        // them costs a false negative, never safety.
+        if words.iter().skip(1).any(|word| {
+            word == "--output"
+                || word.starts_with("--output=")
+                || word == "--open-files-in-pager"
+                || word.starts_with("--open-files-in-pager=")
+                || word == "--exec-path"
+                || word.starts_with("--exec-path=")
+                || word == "--config-env"
+                || word.starts_with("--config-env=")
+                || word == "--ext-diff"
+                || word == "--textconv"
+                || word == "--filters"
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains('O'))
+        }) {
+            return false;
+        }
+        // `-p` before the subcommand means "paginate" and runs `core.pager`;
+        // after the subcommand it is the patch flag on `git log`, which reads.
+        if words[1..subcommand_index]
+            .iter()
+            .any(|word| word == "-p" || word == "--paginate")
+        {
+            return false;
+        }
+        if subcommand == "reflog"
+            && words
+                .iter()
+                .any(|word| word == "delete" || word == "expire")
+        {
+            return false;
+        }
+        return READ_ONLY_GIT_SUBCOMMANDS.contains(&subcommand);
+    }
     if !READ_ONLY_PROGRAMS.contains(&program) {
         return false;
     }
-    if program == "find" {
-        // `find` mutates only through its action primaries; a quoted
-        // spelling ("-delete") reaches find identically, so compare with
-        // quotes stripped.
-        let mutating_primary = words
-            .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
-            .any(|w| {
-                matches!(
-                    w,
-                    "-delete"
-                        | "-exec"
-                        | "-execdir"
-                        | "-ok"
-                        | "-okdir"
-                        | "-fprint"
-                        | "-fprintf"
-                        | "-fls"
-                )
-            });
-        if mutating_primary {
-            return false;
+    // Per-program guards for allowlisted tools that can write or execute
+    // through an argument. Anything matched here stays `Mutating`.
+    match program {
+        "find" => !words.iter().skip(1).any(|word| {
+            matches!(
+                word.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprintf"
+                    | "-fls"
+                    | "-fprint0"
+            )
+        }),
+        // `-o FILE` writes the sorted output. getopt also accepts the value
+        // attached (`-oFILE`) and bundled with other flags (`-uoFILE`), so any
+        // short-option word containing `o` is refused. `-T` writes temporary
+        // files and `--compress-program` executes the named program.
+        "sort" => !words.iter().skip(1).any(|word| {
+            word == "--output"
+                || word.starts_with("--output=")
+                || word == "--compress-program"
+                || word.starts_with("--compress-program=")
+                || word == "--temporary-directory"
+                || word.starts_with("--temporary-directory=")
+                || (word.starts_with('-')
+                    && !word.starts_with("--")
+                    && (word.contains('o') || word.contains('T')))
+        }),
+        // `-o FILE` writes the tree; refuse the attached and bundled forms too.
+        "tree" => !words
+            .iter()
+            .skip(1)
+            .any(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('o')),
+        // `file -C` compiles the magic database, writing `<magic>.mgc`.
+        "file" => !words.iter().skip(1).any(|word| {
+            word == "--compile"
+                || word.starts_with("--compile=")
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains('C'))
+        }),
+        // `rg --pre` and `rg --pager` execute their argument.
+        "rg" => !words.iter().skip(1).any(|word| {
+            word == "--pre"
+                || word.starts_with("--pre=")
+                || word == "--pager"
+                || word.starts_with("--pager=")
+        }),
+        _ => true,
+    }
+}
+
+/// Split a segment into shell words, resolving quotes and backslash escapes.
+///
+/// `split_whitespace` is not sufficient here: `'ls'` and `"/bin/ls"` must
+/// resolve to `ls`, and a quoted argument must not be mistaken for the
+/// program name. Substitution is already rejected during segmentation, so
+/// this only has to resolve literal quoting.
+fn shell_words(segment: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut has_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => current.push(c),
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                has_word = true;
+            }
+            '"' => {
+                in_double = true;
+                has_word = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    has_word = true;
+                }
+            }
+            c if c.is_whitespace() => {
+                if has_word {
+                    words.push(std::mem::take(&mut current));
+                    has_word = false;
+                }
+            }
+            _ => {
+                current.push(c);
+                has_word = true;
+            }
         }
     }
-    true
+    if has_word {
+        words.push(current);
+    }
+    words
 }
 
 pub struct BashTool;

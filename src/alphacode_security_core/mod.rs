@@ -1,11 +1,14 @@
 pub mod action;
 pub mod arbitration;
+pub mod assessment_report;
 pub mod authz;
 pub mod bench;
+pub mod bugcrowd;
 pub mod build_readiness;
 pub mod bypass;
 pub mod chain;
 pub mod class_proof;
+pub mod confidence;
 
 pub mod concurrency_audit;
 pub mod context;
@@ -23,6 +26,7 @@ pub mod evidence;
 pub mod finding;
 pub mod flag_provenance;
 pub mod gap_audit;
+pub mod graphql_evidence;
 pub mod hunt_artifacts;
 pub mod hunt_strategy;
 pub mod hypothesis;
@@ -51,13 +55,17 @@ pub mod scope_gate;
 pub mod severity;
 pub mod skill_router;
 pub mod source_integrity;
+pub mod ssrf_evidence;
 pub mod state;
+pub mod submission_report;
+pub mod swapcard_fixtures;
 pub mod sweep_governor;
 pub mod target_contract;
 pub mod totp;
 pub mod trajectory;
 pub mod ttl_watchdog;
 pub mod validation;
+pub mod verification_gate;
 pub mod verification_quality;
 pub mod web3;
 pub mod workspace;
@@ -66,6 +74,10 @@ pub use action::{Action, ActionClass, ActionSpace};
 pub use arbitration::{
     ArbitratedContribution, ArbitrationVerdict, ContributionScore, VerifierAssignment,
     VerifierVerdict,
+};
+pub use assessment_report::{
+    AssessmentReport, ConfirmedFinding, CoverageRow, InconclusiveTest, ReportedCandidate,
+    RuledOutTest, Section as AssessmentSection, UnverifiedLead,
 };
 pub use authz::{
     AccessCase, AccessObservation, AccessOperation, AuthorizationAssessment, AuthorizationMatrix,
@@ -77,6 +89,11 @@ pub use authz::{
 pub use bench::{
     BenchComparison, BenchFixture, BenchMetrics, BenchReport, FixtureInputs, FixtureOracle,
     FixtureOutcome, FixtureSplit, compare, run as run_benchmark, run_shipped_corpus,
+};
+pub use bugcrowd::{
+    AffectedUsers, BugcrowdPriority, BugcrowdProgramPolicy, Exploitability, ImpactLevel,
+    PriorityAssessment, PriorityInput, PrivilegesRequired, UserInteraction,
+    classify as classify_priority,
 };
 pub use build_readiness::{
     BuildBlocker, BuildReadiness, EvidenceTier as BuildReadinessTier, TargetLanguage,
@@ -91,6 +108,7 @@ pub use concurrency_audit::{
     AuditLanguage, ChecklistItem, LockSymmetryCandidate, LockSymmetryVerdict, SCANNER_MAX_SEVERITY,
     concurrency_checklist, scan_go_lock_symmetry,
 };
+pub use confidence::EvidenceConfidence;
 pub use context::{EngagementPhase, EngagementSummary, SecurityContext, TimelineEvent};
 pub use coverage::{
     CoverageStats, CoverageTracker, EndpointCoverage, TechCoverage, TestRecord, TestResult,
@@ -109,6 +127,12 @@ pub use finding::{
     ReproductionSteps, ScopeStatus, Severity, StageTransition, VulnerabilityClass,
 };
 pub use gap_audit::{AuditCell, CellState, Gap, GapAudit};
+pub use graphql_evidence::{
+    BatchObservation, ComplexityObservation, DataAccessObservation, DepthObservation,
+    FieldAuthorizationObservation, GraphQlClaim, GraphQlEvidenceAssessment, GraphQlProbe,
+    GraphQlProbeKind, IntrospectionObservation, MeasuredImpact, MutationAuthorizationObservation,
+    PersistedQueryObservation, SuggestionObservation, adjudicate as adjudicate_graphql_probe,
+};
 pub use hypothesis::{
     EvidenceType, Hypothesis, HypothesisEvidence, HypothesisOutcome, HypothesisResult,
     HypothesisStatus,
@@ -167,9 +191,17 @@ pub use source_integrity::{
     CloneHealth, EligibilityVerdict, NegativeControl, RepositoryEligibility, SourceChannel,
     SourceEvidenceManifest, SourceObservation, SourceValidationState, ValidationMarker,
 };
+pub use ssrf_evidence::{
+    CallbackOrigin, SsrFAssessment, SsrFClaim, SsrFObservation, adjudicate as adjudicate_ssrf_probe,
+};
 pub use state::{
     Assumption, Contradiction, Objective, Provenance, ResourceConsumption, StrategyRecord,
     Uncertainty, VerificationStatus, WorldState,
+};
+pub use submission_report::{SubmissionError, SubmissionInput, render_submission};
+pub use swapcard_fixtures::{
+    FixtureInput, RegressionFixture, RegressionOutcome, evaluate_fixture, false_positive_corpus,
+    regression_corpus,
 };
 pub use sweep_governor::{DEFAULT_SIGNALLESS_LIMIT, GovernorVerdict, SweepGate, SweepGovernor};
 pub use target_contract::{TargetContract, TargetContractStore};
@@ -180,6 +212,9 @@ pub use ttl_watchdog::{TtlVerdict, TtlWatchdog, WARN_THRESHOLD_SECS};
 pub use validation::{
     AdversarialReview, GateResult, QualityControl, ValidationEngine, ValidationGate,
     ValidationResult,
+};
+pub use verification_gate::{
+    VerificationOutcome, VerificationRecord, evaluate as evaluate_verification,
 };
 pub use verification_quality::{
     FalsePositiveDefense, NegativeHypothesis, VerificationQuality, VerificationState,

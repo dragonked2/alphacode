@@ -33,5 +33,7 @@ test('an empty dialog has nothing to focus', () => {
 test('stylesheet keeps keyboard focus and reduced-motion rules', async () => {
   const css = await readFile(new URL('../src/index.css', import.meta.url), 'utf8');
   assert.match(css, /:focus-visible/);
-  assert.match(css, /prefers-reduced-motion: reduce/);
+  const reducedMotion = css.match(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/);
+  assert.ok(reducedMotion);
+  assert.match(reducedMotion[1], /\.spin\s*\{\s*animation:\s*none !important;/);
 });

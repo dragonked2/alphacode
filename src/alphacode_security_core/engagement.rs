@@ -19,6 +19,23 @@ pub enum HuntPhase {
 }
 
 impl HuntPhase {
+    /// The phase's wire name, identical to its serde representation, so an
+    /// error message names the phase exactly as `investigation status` does.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scope => "scope",
+            Self::Provision => "provision",
+            Self::Map => "map",
+            Self::Rank => "rank",
+            Self::Probe => "probe",
+            Self::Validate => "validate",
+            Self::Chain => "chain",
+            Self::GapAudit => "gap_audit",
+            Self::Report => "report",
+            Self::Complete => "complete",
+        }
+    }
+
     pub fn artifacts(self) -> &'static [&'static str] {
         match self {
             Self::Scope => &["scope.json"],
@@ -158,7 +175,19 @@ impl Engagement {
         if !self.phase.artifacts().contains(&name) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "artifact not declared for current phase",
+                // Name the phase and the artifacts that *are* writable. The
+                // bare "artifact not declared for current phase" left the
+                // caller guessing whether the phase was wrong or the name was,
+                // and the usual next move — retrying the same name after
+                // advancing a phase — is what the message should have
+                // prevented.
+                format!(
+                    "artifact '{name}' is not declared for phase '{}'. Writable in this phase: \
+                     {}. To record it, either use one of those names or advance the phase first \
+                     (`investigation` action=\"hunt_advance\").",
+                    self.phase.as_str(),
+                    self.phase.artifacts().join(", ")
+                ),
             ));
         }
         write_private_atomic(&self.root.join(name), bytes)

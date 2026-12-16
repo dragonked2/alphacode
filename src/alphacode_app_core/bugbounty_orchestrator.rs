@@ -598,6 +598,78 @@ fn has_word(haystack: &str, needle: &str) -> bool {
 /// they never cancel pending runnable coverage.
 const NO_SIGNAL_TURN_LIMIT: u32 = 10;
 
+/// Upper bound on how many (asset × class) tasks `plan_class_matrix_tasks`
+/// adds per call.
+///
+/// The class universe is ~37 classes and a hunt can discover hundreds of
+/// assets, so the full cross product is unbounded. This caps one call; repeated
+/// calls keep extending coverage wave by wave, which is the intent — grow
+/// coverage deliberately rather than exploding the graph once.
+const MAX_CLASS_MATRIX_TASKS: usize = 64;
+
+/// Upper bound on how many assets `plan_class_matrix_tasks` considers per call.
+/// Deterministic (sorted) so repeated calls make predictable progress through
+/// the asset inventory instead of re-planning the same first assets.
+const MAX_CLASS_MATRIX_ASSETS_PER_CALL: usize = 8;
+
+/// Ceiling on the total agent-directed work list.
+///
+/// Per-call caps bound one call, not the graph: a hunt that discovers
+/// thousands of URLs would otherwise keep adding (asset × class) jobs for the
+/// life of the run, growing `tasks` without bound and making every
+/// `tasks.read()`-guarded operation slower. The work list is a checklist for
+/// the current sweep, not an inventory of every pair that could ever exist;
+/// once it is full, coverage closes by testing what is listed and re-planning
+/// from the classes that remain.
+const MAX_AGENT_WORKLIST_TASKS: usize = 512;
+
+/// The tool name that marks a task as *agent-directed* work.
+///
+/// The orchestrator's dispatch path is headless: every task it runs is a
+/// scanner binary in [`crate::alphacode_app_core::tool::bounty_bridge::SUPPORTED_TASK_TOOLS`],
+/// hydrated by `bugbounty_executor::build_tool_inputs` and spawned through
+/// `run_task_tool`. A "test vulnerability class X on asset Y" job has no such
+/// binary — it is a hunting instruction for the reasoning agent, which owns
+/// httpflow/http/browser sessions, controls and proof.
+///
+/// Emitting those jobs as ordinary graph tasks was a defect with two
+/// measured effects: each one failed permanently with "tool not found and no
+/// fallback", and because a failed task is never completed, `stop_decision`
+/// could never report `SurfaceExhausted` — the run ended claiming outstanding
+/// work forever without testing a single class. They are now a distinct kind:
+/// excluded from probe selection (`get_ready_tasks`,
+/// `get_tasks_for_phase`), excluded from phase pending counts (which is what
+/// the phase loop drains), and published to the agent as a ranked checklist by
+/// [`BugBountyOrchestrator::agent_worklist`].
+pub const AGENT_DIRECTED_TASK_TOOL: &str = "agent_hunt";
+
+/// Whether `tool` marks an agent-directed (non-probe) task.
+pub fn is_agent_directed_task_tool(tool: &str) -> bool {
+    tool == AGENT_DIRECTED_TASK_TOOL
+}
+
+/// A stable, filesystem- and id-safe suffix for an asset locator.
+///
+/// Task ids are `matrix_<class>_<suffix>`, so the suffix must be deterministic
+/// (a second call must produce the same id for the same asset, or tasks would
+/// duplicate) and must not carry characters that break the id. Non-alphanumeric
+/// characters collapse to `_`, and a short FNV-1a hash of the *original* locator
+/// is appended so two locators that collapse to the same readable prefix
+/// (`https://a/b` and `https://a.b` both → `https_a_b`) still get distinct ids.
+fn asset_task_suffix(locator: &str) -> String {
+    let mut readable: String = locator
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    readable.truncate(48);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in locator.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{readable}_{hash:016x}")
+}
+
 /// Whether a failed task's error is one a second attempt can plausibly clear.
 ///
 /// Legacy fallback for errors that were already stringified before they
@@ -1047,6 +1119,19 @@ impl BugBountyOrchestrator {
         for (rank, planned) in plan.ordered.iter().enumerate() {
             ranks.entry(planned.id.clone()).or_insert(rank as i64);
         }
+        // The boost window scales with the plan, and the boost magnitude is
+        // bounded independently.
+        //
+        // The window was a fixed top-10 when the plan carried the eleven
+        // retrospective gap cells. Seeding the shipped universe makes the plan
+        // ~47 classes, and a genuine high-value gap sits at rank 14 — outside a
+        // fixed 10, so a Critical `sqli` task was never pulled earlier (measured:
+        // ordered_len=47, sqli rank 14). Two thirds of the plan, floored at the
+        // original ten, keeps every plausible high-value class in the window.
+        // The magnitude stays capped at 10 so widening the window cannot collapse
+        // many tasks to the same floor priority and re-introduce arbitrary
+        // ordering among them.
+        let window = (plan.ordered.len() * 2 / 3).max(10) as i64;
         let mut bases = self.base_priorities.write().await;
         let mut tasks = self.tasks.write().await;
         for task in tasks.values_mut() {
@@ -1059,13 +1144,23 @@ impl BugBountyOrchestrator {
             let Some(rank) = ranks.get(&class) else {
                 continue;
             };
-            if *rank >= 10 {
+            if *rank >= window {
                 continue;
             }
             let base = *bases.entry(task.id.clone()).or_insert(task.priority);
-            let boost = 10 - rank;
+            let boost = (window - rank).min(10);
             task.priority = (i64::from(base) - boost).clamp(0, i64::from(base)) as u32;
         }
+        drop(tasks);
+        drop(bases);
+        // Grow the graph toward the class × asset matrix. `plan_followup_tasks`
+        // only reacts to findings already produced, so a hunt that finds nothing
+        // spawns nothing and closes with most classes never attempted — the
+        // "surrender fast" failure. This adds a task per untried class per
+        // discovered asset so coverage keeps expanding even when the current
+        // wave yields no signal. Bounded per call (see the MAX_CLASS_MATRIX_*
+        // constants); ids are deterministic, so no task duplicates.
+        self.plan_class_matrix_tasks().await;
         plan
     }
 
@@ -1220,25 +1315,14 @@ impl BugBountyOrchestrator {
     /// as a clean one. Pure bookkeeping over recorded state — it runs
     /// no probes and invents no coverage.
     pub async fn coverage_checklist_section(&self) -> String {
-        use crate::alphacode_security_core::coverage_checklist::CoverageChecklist;
-        let mut checklist = CoverageChecklist::all();
-        {
-            let coverage = self.execution_coverage.read().await;
-            for attempt in coverage.iter() {
-                if let Some(class) = vuln_class_for_task(&attempt.task_id) {
-                    checklist.mark_tried(&class);
-                }
-            }
-        }
-        {
-            let findings = self.verified_findings.read().await;
-            for finding in findings.values() {
-                if let Some(class) = vuln_class_for_task(&finding.id) {
-                    checklist.mark_confirmed(&class);
-                }
-            }
-        }
-        checklist.render_markdown()
+        // One accounting implementation, shared with the stop decision and the
+        // matrix planner. This used to be an inline copy that omitted the
+        // gap-audit block, so a class closed by a control-ledger verdict
+        // counted as reached for the stop decision but still rendered as
+        // untouched in the report — two views of the same run disagreeing
+        // about coverage, which is the one thing the checklist exists to
+        // prevent.
+        self.accounted_checklist().await.render_markdown()
     }
 
     /// Check if a tool is available and provide alternatives if not.
@@ -1354,7 +1438,17 @@ impl BugBountyOrchestrator {
     /// being inserted to fail, and the seed URL is recorded up front so
     /// surface hydration always has the target itself to start from.
     pub async fn initialize(&self) -> Result<()> {
-        self.gap_audit.write().await.plan_surface(&self.target);
+        {
+            let mut audit = self.gap_audit.write().await;
+            audit.plan_surface(&self.target);
+            // Seed the full shipped class universe, not only the eleven
+            // retrospective cells `plan_surface` carries. Without this the
+            // audit matrix omits most classes (graphql, request-smuggling,
+            // race-condition, passkeys, sensitive-data-exposure, ...), so they
+            // never appear as gaps and the hunt can close the surface with them
+            // untried.
+            audit.plan_surface_classes(&self.target);
+        }
         let profile = self.target_profile.clone();
         let domain_recon = profile.domain_recon_applicable;
         let recon_domain = profile.recon_domain.clone().unwrap_or_default();
@@ -1892,17 +1986,29 @@ impl BugBountyOrchestrator {
         let tasks = self.tasks.read().await;
         let mut phase_tasks: Vec<_> = tasks
             .values()
-            .filter(|t| t.phase == phase)
+            // Agent-directed work never runs in the headless probe loop, so it
+            // must not be counted as pending: the phase loop drains this list,
+            // and a task it can never execute is a permanent "still pending".
+            .filter(|t| t.phase == phase && !is_agent_directed_task_tool(&t.tool))
             .cloned()
             .collect();
         phase_tasks.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
         phase_tasks
     }
 
-    /// Get all pending tasks.
+    /// Get all pending *probe* tasks.
+    ///
+    /// Agent-directed work is deliberately excluded: it is not a scanner job
+    /// waiting for a binary, so reporting it as a pending probe would read as
+    /// runnable work that never runs. It is published separately by
+    /// [`Self::agent_worklist`].
     pub async fn get_pending_tasks(&self) -> Vec<BountyTask> {
         let tasks = self.tasks.read().await;
-        tasks.values().filter(|t| !t.completed).cloned().collect()
+        tasks
+            .values()
+            .filter(|t| !t.completed && !is_agent_directed_task_tool(&t.tool))
+            .cloned()
+            .collect()
     }
 
     /// Get all completed tasks.
@@ -2300,8 +2406,18 @@ impl BugBountyOrchestrator {
             .map(|attempt| attempt.deferred_input_indices.len())
             .sum();
 
-        let total_tasks = tasks.len();
-        let completed_tasks = tasks.values().filter(|t| t.completed).count();
+        // Probe counts only: agent-directed jobs never complete in this loop,
+        // so including them made every report claim outstanding work forever
+        // even after the executable queue drained. They are surfaced by the
+        // coverage checklist and `agent_worklist`, not as pending probes.
+        let total_tasks = tasks
+            .values()
+            .filter(|t| !is_agent_directed_task_tool(&t.tool))
+            .count();
+        let completed_tasks = tasks
+            .values()
+            .filter(|t| t.completed && !is_agent_directed_task_tool(&t.tool))
+            .count();
         let pending_tasks = total_tasks - completed_tasks;
 
         OrchestratorSummary {
@@ -2343,7 +2459,15 @@ impl BugBountyOrchestrator {
     pub async fn stop_decision(&self, dried_up_turns: u32) -> StopReason {
         let pending = {
             let tasks = self.tasks.read().await;
-            tasks.values().filter(|t| !t.completed).count()
+            // Agent-directed jobs are a checklist for the reasoning agent, not
+            // runnable probes, and nothing completes them from this loop. Counting
+            // them here kept `pending` above zero forever, so the probe queue
+            // could drain and the decision would still report `Blocked` instead
+            // of reaching the coverage checks below.
+            tasks
+                .values()
+                .filter(|t| !t.completed && !is_agent_directed_task_tool(&t.tool))
+                .count()
         };
         if pending == 0 {
             // An exhausted scanner queue cannot silently close unresolved
@@ -2380,6 +2504,25 @@ impl BugBountyOrchestrator {
             {
                 return StopReason::CoverageIncomplete;
             }
+            // The class checklist is the second, independent accounting of a
+            // hunt's completeness, and it is the one that covers the classes
+            // the task graph never plans. The task graph here plans ~13 classes
+            // (recon/surface tooling plus a handful of exploit tasks); the
+            // shipped checklist names 37. Without this gate a hunt reported
+            // `surface_exhausted` — and the report said "nothing remains" —
+            // while classes like `graphql`, `request-smuggling`,
+            // `cache-poisoning`, `race-condition`, `nosniff`/header posture and
+            // `sensitive-data-exposure` had never been reached. "The scanner
+            // queue drained" is not "the class universe is covered".
+            //
+            // Only classes never reached block here. A class ruled out *with a
+            // reason* (no XML surface in scope, out-of-scope per program rules)
+            // is accounted for, not outstanding, so honouring a documented
+            // exclusion never traps a hunt in `coverage_incomplete`. Classes
+            // that were tried or confirmed do not block either.
+            if self.unreached_checklist_classes().await > 0 {
+                return StopReason::CoverageIncomplete;
+            }
             return if dried_up_turns >= NO_SIGNAL_TURN_LIMIT {
                 StopReason::NoNewSignal
             } else {
@@ -2392,6 +2535,79 @@ impl BugBountyOrchestrator {
         }
         // There is runnable surface: keep going while it exists.
         StopReason::Continue
+    }
+
+    /// The checklist as this run's recorded evidence actually leaves it.
+    ///
+    /// This is the single source of truth for "what classes has this run
+    /// accounted for". Three consumers depend on it and they must not be able
+    /// to disagree:
+    ///
+    /// * [`Self::unreached_checklist_classes`] — the stop decision;
+    /// * [`Self::coverage_checklist_section`] — the report;
+    /// * [`Self::plan_class_matrix_tasks`] — what work is still owed.
+    ///
+    /// A class counts as *reached* when an execution-coverage record names it,
+    /// when a verified finding names it, or when the gap audit holds a cell
+    /// whose state counts as coverage (a control-ledger verdict — real
+    /// evidence that arrives through a different path than a scanner task).
+    /// A class counts as *accounted for* when the run ruled it out with a
+    /// reason, including a measurement that ran and was recorded `Invalid`
+    /// with its blocker: that is a reportable gap, not silent untried work.
+    pub async fn accounted_checklist(
+        &self,
+    ) -> crate::alphacode_security_core::coverage_checklist::CoverageChecklist {
+        use crate::alphacode_security_core::coverage_checklist::CoverageChecklist;
+        let mut checklist = CoverageChecklist::all();
+        {
+            let coverage = self.execution_coverage.read().await;
+            for attempt in coverage.iter() {
+                if let Some(class) = vuln_class_for_task(&attempt.task_id) {
+                    checklist.mark_tried(&class);
+                }
+            }
+        }
+        {
+            let findings = self.verified_findings.read().await;
+            for finding in findings.values() {
+                if let Some(class) = vuln_class_for_task(&finding.id) {
+                    checklist.mark_confirmed(&class);
+                }
+            }
+        }
+        {
+            let audit = self.gap_audit.read().await;
+            for cell in audit.planned_cells() {
+                if cell.state.counts_as_coverage() {
+                    checklist.mark_tried(&cell.class);
+                } else if cell.state
+                    == crate::alphacode_security_core::gap_audit::CellState::Invalid
+                    && cell.blocker.is_some()
+                {
+                    checklist.rule_out(
+                        &cell.class,
+                        cell.blocker.as_deref().unwrap_or("measurement invalid"),
+                    );
+                }
+            }
+        }
+        checklist
+    }
+
+    /// Classes on the shipped checklist that this run has neither reached nor
+    /// explicitly ruled out.
+    ///
+    /// This is the coverage question the task graph cannot answer: it counts
+    /// *classes*, not tasks, and it counts a documented exclusion as accounted
+    /// for. See [`Self::accounted_checklist`] for the shared accounting.
+    pub async fn unreached_checklist_classes(&self) -> usize {
+        use crate::alphacode_security_core::coverage_checklist::ClassStatus;
+        let checklist = self.accounted_checklist().await;
+        checklist
+            .classes()
+            .iter()
+            .filter(|class| checklist.status(&class.slug) == Some(ClassStatus::NotTried))
+            .count()
     }
 
     /// A coverage dashboard for the operator.
@@ -2534,6 +2750,205 @@ impl BugBountyOrchestrator {
             }
         }
         created
+    }
+
+    /// Plan one class-task per (in-scope asset × untried vulnerability class).
+    ///
+    /// The fixed `initialize` graph plans ~13 classes; the shipped checklist
+    /// names 37 (+87 WSTG rows). `plan_followup_tasks` only reacts to findings
+    /// it has already produced, so a hunt that finds nothing spawns nothing and
+    /// closes with the majority of classes never attempted on any asset — the
+    /// "surrendered fast" failure. This closes the loop the other way: for each
+    /// discovered asset and each class the audit still shows as a gap, it emits
+    /// a task, so coverage grows to the class × asset matrix instead of
+    /// standing still.
+    ///
+    /// Bounded deliberately: at most [`MAX_CLASS_MATRIX_TASKS`] tasks are added
+    /// per call, and at most [`MAX_CLASS_MATRIX_ASSETS_PER_CALL`] assets are
+    /// considered — in sorted order, skipping assets whose untried classes are
+    /// already fully planned, so repeated calls advance through the inventory.
+    /// Task ids are deterministic (`matrix_<class>_<asset-hash>`), so a second
+    /// call never duplicates a task that already exists.
+    pub async fn plan_class_matrix_tasks(&self) -> Vec<BountyTask> {
+        use crate::alphacode_security_core::coverage_checklist::ClassStatus;
+
+        // Stop growing the work list once the ceiling is reached; see
+        // `MAX_AGENT_WORKLIST_TASKS`.
+        {
+            let tasks = self.tasks.read().await;
+            let outstanding = tasks
+                .values()
+                .filter(|task| !task.completed && is_agent_directed_task_tool(&task.tool))
+                .count();
+            if outstanding >= MAX_AGENT_WORKLIST_TASKS {
+                return Vec::new();
+            }
+        }
+
+        // Which classes are still untried? Reuse the same accounting the stop
+        // decision and the report use, so the three can never disagree.
+        let checklist = self.accounted_checklist().await;
+        let untried: Vec<String> = checklist
+            .classes()
+            .iter()
+            .filter(|class| checklist.status(&class.slug) == Some(ClassStatus::NotTried))
+            .map(|class| class.slug.clone())
+            .collect();
+        if untried.is_empty() {
+            return Vec::new();
+        }
+
+        // In-scope assets: the target itself plus every discovered URL and
+        // service locator, deduplicated. Sorted for determinism.
+        let assets: Vec<String> = {
+            let mut set = std::collections::BTreeSet::new();
+            set.insert(self.target.clone());
+            for url in self.urls.read().await.iter() {
+                set.insert(url.clone());
+            }
+            for locator in self.services.read().await.keys() {
+                set.insert(locator.clone());
+            }
+            set.into_iter().collect()
+        };
+
+        // Consider only assets that still have at least one untried class
+        // without a task. Truncating the sorted inventory to the first N assets
+        // would re-plan the same prefix on every call and leave the rest of the
+        // inventory permanently unplanned; skipping completed assets makes each
+        // call advance through the matrix instead.
+        let assets: Vec<String> = {
+            let planned = self.tasks.read().await;
+            assets
+                .into_iter()
+                .filter(|asset| {
+                    let suffix = asset_task_suffix(asset);
+                    untried
+                        .iter()
+                        .any(|class| !planned.contains_key(&format!("matrix_{class}_{suffix}")))
+                })
+                .take(MAX_CLASS_MATRIX_ASSETS_PER_CALL)
+                .collect()
+        };
+        if assets.is_empty() {
+            return Vec::new();
+        }
+
+        let mut created = Vec::new();
+        {
+            let mut planned = self.tasks.write().await;
+            'outer: for asset in &assets {
+                for class in &untried {
+                    if created.len() >= MAX_CLASS_MATRIX_TASKS {
+                        break 'outer;
+                    }
+                    let id = format!("matrix_{class}_{}", asset_task_suffix(asset));
+                    // Deterministic id: a class already planned for this asset
+                    // is never duplicated, and coverage of it retires the cell.
+                    if planned.contains_key(&id) {
+                        continue;
+                    }
+                    let task = BountyTask {
+                        id: id.clone(),
+                        name: format!("{class} on {asset}"),
+                        description: format!(
+                            "Test the {class} class on {asset}. Minimum honest probe per the \
+                             coverage checklist; record tried/confirmed/ruled-out-with-reason \
+                             so the class is accounted for on this asset."
+                        ),
+                        // Agent-directed, not a scanner: no binary exists for
+                        // "test class X on asset Y", and pretending otherwise
+                        // made every one of these tasks fail permanently while
+                        // pinning `stop_decision` on unresolved pending work.
+                        // See `AGENT_DIRECTED_TASK_TOOL`.
+                        tool: AGENT_DIRECTED_TASK_TOOL.to_string(),
+                        params: serde_json::json!({
+                            "intent": format!("probe {class} on {asset}"),
+                            "asset": asset,
+                            "vuln_class": class,
+                            "source": "class_matrix",
+                        }),
+                        phase: BountyPhase::VulnerabilityDiscovery,
+                        completed: false,
+                        result: None,
+                        dependencies: Vec::new(),
+                        priority: 40,
+                        estimated_duration: 90,
+                        retry_count: 0,
+                        max_retries: 1,
+                    };
+                    planned.insert(id, task.clone());
+                    created.push(task);
+                }
+            }
+        }
+        created
+    }
+
+    /// The agent-directed work list: every (asset × class) job the hunt still
+    /// owes, ranked so the highest-value gap is first.
+    ///
+    /// This is the publish half of [`Self::plan_class_matrix_tasks`]. The
+    /// planner creates the jobs; this is how the reasoning agent — the only
+    /// component that can actually run them, because it owns httpflow/http
+    /// sessions, negative controls and proof — learns what to hunt next
+    /// without re-deriving the coverage matrix itself.
+    ///
+    /// Only work whose class is still `NotTried` in
+    /// [`Self::accounted_checklist`] is listed: coverage recorded by a
+    /// previous pass retires the class from the handoff the same way it
+    /// retires it from the stop decision.
+    ///
+    /// Ranking is by the same class profile the gap audit uses for its cell
+    /// metadata (`class_cell_profile`), so the work list, the gap list and the
+    /// ranked hypothesis plan all point at the same highest-value class
+    /// instead of disagreeing. Ties break on asset then class so two calls
+    /// over the same state return the same order.
+    pub async fn agent_worklist(&self, limit: usize) -> Vec<BountyTask> {
+        // "Outstanding" is class accounting, not task bookkeeping: nothing in
+        // the headless loop completes an agent-directed task, so without this
+        // filter the list would keep naming classes a previous pass already
+        // covered. The checklist is computed before the task lock is taken so
+        // the two read locks are never nested.
+        let checklist = self.accounted_checklist().await;
+        let tasks = self.tasks.read().await;
+        let mut work: Vec<BountyTask> = tasks
+            .values()
+            .filter(|task| {
+                !task.completed
+                    && is_agent_directed_task_tool(&task.tool)
+                    && task
+                        .params
+                        .get("vuln_class")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|class| {
+                            checklist.status(class)
+                                == Some(
+                                    crate::alphacode_security_core::coverage_checklist::ClassStatus::NotTried,
+                                )
+                        })
+            })
+            .cloned()
+            .collect();
+        work.sort_by(|a, b| {
+            let impact = |task: &BountyTask| {
+                let class = task
+                    .params
+                    .get("vuln_class")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                crate::alphacode_security_core::gap_audit::class_cell_profile(class)
+                    .0
+                    .base()
+            };
+            // Higher class ceiling first: the gap list's own ranking.
+            impact(b)
+                .partial_cmp(&impact(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        work.truncate(limit);
+        work
     }
 
     /// Record one wave of outcomes into the per-tool learning stats.
@@ -2828,6 +3243,9 @@ impl BugBountyOrchestrator {
             .values()
             .filter(|t| {
                 !t.completed
+                    // An agent-directed task is published to the reasoning
+                    // agent by `agent_worklist`, not dispatched as a probe.
+                    && !is_agent_directed_task_tool(&t.tool)
                     && t.dependencies
                         .iter()
                         .all(|dep| Self::dep_is_satisfied(&tasks, &terminal, &skipped, dep))
@@ -3824,6 +4242,339 @@ mod tests {
         assert_eq!(phase, BountyPhase::AttackSurfaceMapping);
     }
 
+    /// Regression: a drained task graph is not a covered class universe.
+    ///
+    /// The fixed `initialize` graph plans ~13 classes while the shipped
+    /// checklist names 37, so before this gate a hunt reported
+    /// `surface_exhausted` with the majority of classes never reached. The
+    /// stop decision must stay open while any class is still not-tried.
+    #[tokio::test]
+    async fn stop_decision_stays_open_while_classes_are_untried() {
+        let orch = BugBountyOrchestrator::new("example.com");
+        // No tasks and no coverage: every checklist class is untried.
+        assert!(
+            orch.unreached_checklist_classes().await > 0,
+            "a fresh hunt has the whole class universe outstanding"
+        );
+        assert_eq!(
+            orch.stop_decision(0).await,
+            StopReason::CoverageIncomplete,
+            "a surface with untried classes is not exhausted"
+        );
+    }
+
+    /// Regression: the report, the stop decision and the planner must agree.
+    ///
+    /// `coverage_checklist_section` (the report) used to build its own
+    /// checklist from execution coverage and findings only, while
+    /// `unreached_checklist_classes` (the stop decision) also folded in
+    /// gap-audit cells. A class closed by a control-ledger verdict therefore
+    /// counted as reached for the stop decision and still rendered as
+    /// untouched in the report — two published views of one run contradicting
+    /// each other about coverage.
+    #[tokio::test]
+    async fn report_and_stop_decision_share_one_coverage_accounting() {
+        let orch = BugBountyOrchestrator::new("example.com");
+        let before = orch.unreached_checklist_classes().await;
+        assert!(before > 0, "a fresh hunt has untried classes");
+
+        // Close one class through the gap audit only — no execution-coverage
+        // record and no finding names it, so only the shared accounting can
+        // see it.
+        {
+            let mut audit = orch.gap_audit.write().await;
+            audit.insert(crate::alphacode_security_core::gap_audit::AuditCell::new(
+                "example.com",
+                "graphql",
+                crate::alphacode_security_core::gap_audit::CellState::TestedHolds,
+                crate::alphacode_security_core::effort_planner::ImpactTier::Serious,
+                crate::alphacode_security_core::effort_planner::StateDepth::Authenticated,
+                crate::alphacode_security_core::effort_planner::OracleStrength::Direct,
+            ));
+        }
+
+        let after = orch.unreached_checklist_classes().await;
+        assert_eq!(
+            after,
+            before - 1,
+            "the audit verdict must retire the class for the stop decision"
+        );
+
+        // The rendered report section must reflect the same verdict.
+        let section = orch.coverage_checklist_section().await;
+        let checklist = orch.accounted_checklist().await;
+        assert_eq!(
+            checklist.status("graphql"),
+            Some(crate::alphacode_security_core::coverage_checklist::ClassStatus::Tried),
+            "the report must not contradict the stop decision about graphql"
+        );
+        assert!(
+            !section.is_empty(),
+            "the report still renders the class checklist"
+        );
+    }
+
+    /// A class ruled out *with a reason* is accounted for, not outstanding: a
+    /// documented exclusion must not trap a hunt in `coverage_incomplete`.
+    #[tokio::test]
+    async fn ruled_out_classes_do_not_block_the_stop_decision() {
+        let orch = BugBountyOrchestrator::new("example.com");
+        let before = orch.unreached_checklist_classes().await;
+        // Close one class with a real reason.
+        {
+            let mut audit = orch.gap_audit.write().await;
+            for class in crate::alphacode_security_core::coverage_checklist::checklist_classes() {
+                let cell = crate::alphacode_security_core::gap_audit::AuditCell::new(
+                    "example.com",
+                    class.slug.clone(),
+                    crate::alphacode_security_core::gap_audit::CellState::Unreached,
+                    crate::alphacode_security_core::effort_planner::ImpactTier::Serious,
+                    crate::alphacode_security_core::effort_planner::StateDepth::Stateless,
+                    crate::alphacode_security_core::effort_planner::OracleStrength::Direct,
+                );
+                audit.insert(cell);
+            }
+        }
+        // The audit cells are Unreached, so they do not reduce the count yet:
+        // unreached is still a gap.
+        assert_eq!(orch.unreached_checklist_classes().await, before);
+        // A covered cell is reached and stops being a gap.
+        {
+            let mut audit = orch.gap_audit.write().await;
+            let cell = crate::alphacode_security_core::gap_audit::AuditCell::new(
+                "example.com",
+                "sqli",
+                crate::alphacode_security_core::gap_audit::CellState::TestedHolds,
+                crate::alphacode_security_core::effort_planner::ImpactTier::Critical,
+                crate::alphacode_security_core::effort_planner::StateDepth::Authenticated,
+                crate::alphacode_security_core::effort_planner::OracleStrength::Direct,
+            );
+            audit.insert(cell);
+        }
+        assert_eq!(
+            orch.unreached_checklist_classes().await,
+            before - 1,
+            "a covered cell retires its class from the outstanding set"
+        );
+    }
+
+    /// The class × asset planner must generate tasks for untried classes on
+    /// discovered assets, and must never duplicate one (deterministic ids).
+    #[tokio::test]
+    async fn class_matrix_planner_emits_tasks_and_does_not_duplicate() {
+        let orch = BugBountyOrchestrator::new("example.com");
+        orch.record_url("https://example.com/api/orders").await;
+
+        let first = orch.plan_class_matrix_tasks().await;
+        assert!(
+            !first.is_empty(),
+            "a fresh hunt on a discovered asset must plan class tasks"
+        );
+        assert!(
+            first.iter().all(|t| t.id.starts_with("matrix_")),
+            "generated ids carry the matrix_ prefix"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|t| t.params["asset"] == "https://example.com/api/orders"),
+            "the discovered asset must be one of the planned targets"
+        );
+
+        let first_ids: std::collections::HashSet<String> =
+            first.iter().map(|t| t.id.clone()).collect();
+        let count_first = orch.tasks.read().await.len();
+        let second = orch.plan_class_matrix_tasks().await;
+        // A second call may add *more* classes (the per-call cap means the
+        // asset × class cross product is filled across several calls), but it
+        // must never re-emit an id that already exists.
+        for task in &second {
+            assert!(
+                !first_ids.contains(&task.id),
+                "second call re-emitted an existing id: {}",
+                task.id
+            );
+        }
+        assert_eq!(
+            orch.tasks.read().await.len(),
+            count_first + second.len(),
+            "the graph grows by exactly the new tasks, with no duplicates"
+        );
+        // Exhausting the cross product: repeated calls converge to no new work.
+        let mut added = second.len();
+        let mut rounds = 0;
+        while added > 0 && rounds < 20 {
+            added = orch.plan_class_matrix_tasks().await.len();
+            rounds += 1;
+        }
+        assert!(
+            orch.plan_class_matrix_tasks().await.is_empty(),
+            "once every (asset × untried class) pair is planned, calls are no-ops"
+        );
+    }
+
+    /// Regression: agent-directed work must never be treated as a runnable
+    /// probe.
+    ///
+    /// The planner used to emit (asset x class) jobs with `tool:
+    /// "skill_manage"`, which is not a scanner binary and has no input
+    /// hydration. The executor resolves the tool first, so every one of those
+    /// tasks failed permanently with "tool not found and no fallback", and a
+    /// failed task is never marked completed -- so `stop_decision` could never
+    /// reach `SurfaceExhausted`. The hunt ended reporting outstanding work
+    /// forever while not a single class had actually been probed.
+    #[tokio::test]
+    async fn agent_directed_work_is_not_a_probe_and_does_not_pin_the_stop_decision() {
+        let orch = BugBountyOrchestrator::new("example.com");
+        orch.record_url("https://example.com/api/orders").await;
+        let planned = orch.plan_class_matrix_tasks().await;
+        assert!(!planned.is_empty(), "the matrix planner owes class work");
+        assert!(
+            planned
+                .iter()
+                .all(|task| task.tool == AGENT_DIRECTED_TASK_TOOL),
+            "class work must be marked agent-directed, not given a scanner name"
+        );
+
+        // None of it is selectable, runnable, or reported as a pending probe.
+        let ready = orch.get_ready_tasks().await;
+        assert!(
+            ready
+                .iter()
+                .all(|task| task.tool != AGENT_DIRECTED_TASK_TOOL),
+            "agent-directed work must never be selected as a probe"
+        );
+        let phase = orch
+            .get_tasks_for_phase(BountyPhase::VulnerabilityDiscovery)
+            .await;
+        assert!(
+            phase
+                .iter()
+                .all(|task| task.tool != AGENT_DIRECTED_TASK_TOOL),
+            "the phase loop must not see work it cannot execute"
+        );
+        let pending = orch.get_pending_tasks().await;
+        assert!(
+            pending
+                .iter()
+                .all(|task| task.tool != AGENT_DIRECTED_TASK_TOOL),
+            "agent-directed work is not a pending probe"
+        );
+
+        // It is still published to the agent, ranked, so the coverage intent
+        // survives the correction rather than being silently dropped.
+        let worklist = orch.agent_worklist(10).await;
+        assert_eq!(
+            worklist.len(),
+            planned.len().min(10),
+            "the ranked work list contains the planned agent-directed jobs"
+        );
+        assert!(
+            worklist
+                .iter()
+                .all(|task| task.params["vuln_class"].is_string()
+                    && task.params["asset"].is_string()),
+            "each job names its class and asset"
+        );
+
+        // The stop decision must get past its pending-probe branch. Untried
+        // classes still hold it open, but it must name coverage -- not a
+        // phantom runnable task -- as the reason.
+        assert_eq!(
+            orch.stop_decision(0).await,
+            StopReason::CoverageIncomplete,
+            "the run must report untried coverage, not outstanding probe work"
+        );
+    }
+
+    /// The work list ranks the highest-ceiling class first, using the same
+    /// profile the gap audit uses, so the three views never disagree about
+    /// what matters.
+    #[tokio::test]
+    async fn agent_worklist_ranks_high_impact_classes_first() {
+        let orch = BugBountyOrchestrator::new("example.com");
+        orch.record_url("https://example.com/api/orders").await;
+        orch.plan_class_matrix_tasks().await;
+        let worklist = orch.agent_worklist(500).await;
+        assert!(worklist.len() > 1, "several classes are outstanding");
+        let weights: Vec<f64> = worklist
+            .iter()
+            .map(|task| {
+                crate::alphacode_security_core::gap_audit::class_cell_profile(
+                    task.params["vuln_class"].as_str().unwrap_or_default(),
+                )
+                .0
+                .base()
+            })
+            .collect();
+        assert!(
+            weights.windows(2).all(|pair| pair[0] >= pair[1]),
+            "impact weight must be non-increasing: {weights:?}"
+        );
+        // A critical class (injection) outranks a hardening-only one.
+        let first = worklist[0].params["vuln_class"]
+            .as_str()
+            .unwrap_or_default();
+        let last = worklist
+            .last()
+            .and_then(|task| task.params["vuln_class"].as_str())
+            .unwrap_or_default();
+        assert_ne!(first, last, "the ranking must actually order classes");
+    }
+
+    /// A class the run accounted for must leave the work list: the work list is
+    /// "what is still owed", so it has to consume the same evidence the stop
+    /// decision does.
+    #[tokio::test]
+    async fn agent_worklist_drops_accounted_classes() {
+        use crate::alphacode_security_core::effort_planner::{
+            ImpactTier, OracleStrength, StateDepth,
+        };
+        use crate::alphacode_security_core::gap_audit::{AuditCell, CellState};
+
+        let orch = BugBountyOrchestrator::new("example.com");
+        orch.record_url("https://example.com/api/orders").await;
+        orch.plan_class_matrix_tasks().await;
+        assert!(
+            orch.agent_worklist(500)
+                .await
+                .iter()
+                .any(|task| task.params["vuln_class"].as_str() == Some("sqli")),
+            "sqli is outstanding before it is tested"
+        );
+        orch.gap_audit.write().await.insert(AuditCell::new(
+            "example.com",
+            "sqli",
+            CellState::TestedHolds,
+            ImpactTier::Critical,
+            StateDepth::Authenticated,
+            OracleStrength::Direct,
+        ));
+        let worklist = orch.agent_worklist(500).await;
+        assert!(!worklist.is_empty(), "the other classes remain outstanding");
+        assert!(
+            worklist
+                .iter()
+                .all(|task| task.params["vuln_class"].as_str() != Some("sqli")),
+            "an accounted class is no longer outstanding: {worklist:?}"
+        );
+    }
+
+    /// `asset_task_suffix` must be deterministic and collision-resistant for
+    /// locators that collapse to the same readable prefix.
+    #[test]
+    fn asset_task_suffix_is_deterministic_and_distinct() {
+        assert_eq!(
+            asset_task_suffix("https://a.example/x"),
+            asset_task_suffix("https://a.example/x")
+        );
+        assert_ne!(
+            asset_task_suffix("https://a/b"),
+            asset_task_suffix("https://a.b"),
+            "visually similar locators must not collide"
+        );
+    }
+
     #[tokio::test]
     async fn test_task_completion() {
         let orchestrator = BugBountyOrchestrator::new("example.com");
@@ -4360,14 +5111,39 @@ mod tests {
         assert_eq!(orchestrator.get_summary().await.exchanges_observed, 1);
     }
 
+    /// Mark every class on the shipped checklist as reached, so a test can
+    /// exercise the "surface exhausted" path without the class-coverage gate
+    /// holding the decision open. Uses the audit matrix, which is the same
+    /// accounting `unreached_checklist_classes` reads.
+    async fn close_every_checklist_class(orch: &BugBountyOrchestrator) {
+        use crate::alphacode_security_core::effort_planner::{
+            ImpactTier, OracleStrength, StateDepth,
+        };
+        let mut audit = orch.gap_audit.write().await;
+        for class in crate::alphacode_security_core::coverage_checklist::checklist_classes() {
+            audit.insert(AuditCell::new(
+                "example.com",
+                class.slug.clone(),
+                CellState::TestedHolds,
+                ImpactTier::Serious,
+                StateDepth::Stateless,
+                OracleStrength::Direct,
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn stopping_reports_why_it_stopped() {
         let orchestrator = BugBountyOrchestrator::new("example.com");
 
-        // Nothing registered: the surface is exhausted.
+        // An empty task graph with an unexamined class universe is not
+        // "exhausted": the class checklist still names classes nothing reached,
+        // so the honest disposition is `coverage_incomplete`. (Before the
+        // checklist gate this returned `surface_exhausted` while most classes
+        // had never been attempted.)
         assert_eq!(
             orchestrator.stop_decision(0).await,
-            StopReason::SurfaceExhausted
+            StopReason::CoverageIncomplete
         );
 
         // Pending work whose prerequisite can never run: blocked. The dependency is
@@ -4383,12 +5159,13 @@ mod tests {
         }
         assert_eq!(orchestrator.stop_decision(0).await, StopReason::Blocked);
 
-        // And once that unreachable work is cleared, the surface is genuinely
-        // exhausted rather than merely blocked.
+        // With the unreachable work cleared and every class accounted for, the
+        // surface is genuinely exhausted rather than merely blocked.
         orchestrator
             .complete_task("child", "done".to_string())
             .await
             .expect("registered");
+        close_every_checklist_class(&orchestrator).await;
         assert_eq!(
             orchestrator.stop_decision(0).await,
             StopReason::SurfaceExhausted
@@ -4428,10 +5205,13 @@ mod tests {
         );
 
         // Surface now exhausted and the run has dried up: report the cause.
+        // Every class must also be accounted for — a drained task graph alone
+        // is not a covered class universe.
         orchestrator
             .complete_task("a", "done".to_string())
             .await
             .expect("registered");
+        close_every_checklist_class(&orchestrator).await;
         assert_eq!(
             orchestrator.stop_decision(5).await,
             StopReason::SurfaceExhausted

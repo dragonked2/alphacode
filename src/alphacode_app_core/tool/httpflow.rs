@@ -60,6 +60,11 @@ struct SessionObservation {
     /// Status of the previous response on this origin. A 401/403 immediately
     /// after a 2xx is a session transition, not a new authorization answer.
     previous_status: Option<u16>,
+    /// Whether the previous request carried a credential (a session cookie or
+    /// a stored `set_auth` header). A 2xx→401/403 drop only means "the session
+    /// expired" when the earlier request was actually credentialed; otherwise
+    /// it is an ordinary access decision about the object.
+    previous_was_credentialed: bool,
     /// Cached identity string for this session, filled by `show_cookies` with
     /// `identity_url`. Fetched once and reused so an identity check is one
     /// request, not one per status call.
@@ -1214,17 +1219,25 @@ impl HttpFlowTool {
         }
         responses.sort_by_key(|response| response["index"].as_u64().unwrap_or(u64::MAX));
         if !merged_cookies.is_empty() {
-            let mut jar = jar.write().await;
-            let (names, rotated) = Self::rotate_set_cookie_names(&jar, &merged_cookies);
+            let mut jar_guard = jar.write().await;
+            let (names, rotated) = Self::rotate_set_cookie_names(&jar_guard, &merged_cookies);
             for (name, value) in merged_cookies {
-                jar.insert(name, value);
+                jar_guard.insert(name, value);
             }
-            drop(jar);
+            drop(jar_guard);
             // A race is exactly where rotation matters: several concurrent
             // responses each issuing the session cookie is how a superseded
             // login shows up, and the observation has to come from the same
             // place as an ordinary request's.
             let origin = Url::parse(url)?.origin().ascii_serialization();
+            // A race's responses are all recorded as 200 above, so a
+            // transition can never fire from this call; the credential flag is
+            // still recorded truthfully so a *later* same-session request is
+            // judged against a credentialed baseline rather than an assumed
+            // one. `cookies_snapshot` is the jar as it stood when these
+            // requests went out (taken before the race), and `stored_auth` the
+            // stored header — either one means the batch carried a credential.
+            let credentialed = !cookies_snapshot.is_empty() || stored_auth.is_some();
             self.record_observation(
                 &ctx.session_id,
                 session_name,
@@ -1232,6 +1245,7 @@ impl HttpFlowTool {
                 200,
                 &names,
                 &rotated,
+                credentialed,
             )
             .await;
         }
@@ -1287,7 +1301,8 @@ impl HttpFlowTool {
     }
 
     /// Record what one response did to the session, and report a session
-    /// transition when the status dropped from 2xx to 401/403.
+    /// transition when the status dropped from 2xx to 401/403 **on a request
+    /// that actually carried a credential**.
     ///
     /// Two signals come out of one place because they are the same question —
     /// "is this response an authorization answer, or a session event?".
@@ -1298,6 +1313,18 @@ impl HttpFlowTool {
     /// result — in the measured session it produced the conclusion "both
     /// sessions are the same user", which then cost four turns and a false
     /// report.
+    ///
+    /// `credentialed` is the guard that keeps that reasoning sound. The
+    /// inference needs the previous 2xx to have been *authorized by a
+    /// credential*; if the session held no cookie and no stored auth header,
+    /// the earlier 2xx was simply a public or unauthenticated response, and a
+    /// later 401/403 is an ordinary access decision about the object, not a
+    /// session transition. Observed live: an unauthenticated host returned 200
+    /// on a public path and 403 on a private one, and this function reported
+    /// `expired_or_superseded` — which would have invalidated a perfectly good
+    /// authorization control. A diagnosis that can be asserted without any
+    /// credential is a false positive generator.
+    #[allow(clippy::too_many_arguments)]
     async fn record_observation(
         &self,
         owner: &str,
@@ -1306,6 +1333,7 @@ impl HttpFlowTool {
         status: u16,
         set_cookie_names: &[String],
         rotated: &[String],
+        credentialed: bool,
     ) -> Option<String> {
         let key = (
             owner.to_string(),
@@ -1315,10 +1343,17 @@ impl HttpFlowTool {
         let mut observations = self.observations.write().await;
         let entry = observations.entry(key).or_default();
         let previous = entry.previous_status;
+        let previous_credentialed = entry.previous_was_credentialed;
         entry.previous_status = Some(status);
+        entry.previous_was_credentialed = credentialed;
         entry.last_set_cookie_names = set_cookie_names.to_vec();
         entry.last_rotated_names = rotated.to_vec();
-        let transitioned = matches!(previous, Some(prev) if (200..300).contains(&prev))
+        // A transition needs the earlier request to have been credentialed:
+        // without that, the 2xx proved nothing about a session and a later
+        // 401/403 is a plain access decision, not a session event.
+        let transitioned = credentialed
+            && previous_credentialed
+            && matches!(previous, Some(prev) if (200..300).contains(&prev))
             && matches!(status, 401 | 403);
         if transitioned {
             // The session demonstrably answered for itself moments ago, so an
@@ -1457,6 +1492,12 @@ impl HttpFlowTool {
             request_builder = request_builder.timeout(std::time::Duration::from_secs(timeout_secs));
 
             let same_origin = parsed_url.origin() == initial_origin;
+            // Did this hop actually carry a credential? Only a credentialed
+            // request can prove "the session was authenticated" moments before
+            // a 401/403, which is the premise of the `expired_or_superseded`
+            // diagnosis. Without this, a public 200 followed by a 403 on a
+            // private object was reported as a session transition.
+            let mut hop_credentialed = false;
             if same_origin && explicit_cookie_headers == 1 {
                 if hop == 0 {
                     anyhow::ensure!(
@@ -1464,6 +1505,7 @@ impl HttpFlowTool {
                         "This session already has stored cookies for the URL. Remove the explicit Cookie header or use a new session."
                     );
                 }
+                hop_credentialed = true;
             } else {
                 let mut pairs: Vec<String> = {
                     let jar = cookies.read().await;
@@ -1487,6 +1529,7 @@ impl HttpFlowTool {
                     }
                 }
                 if !pairs.is_empty() {
+                    hop_credentialed = true;
                     request_builder = request_builder.header("cookie", pairs.join("; "));
                 }
             }
@@ -1520,6 +1563,7 @@ impl HttpFlowTool {
                         headers.keys().any(|key| key.eq_ignore_ascii_case(&name))
                     });
                     if !overridden {
+                        hop_credentialed = true;
                         request_builder = request_builder.header(name.as_str(), value.as_str());
                     }
                 }
@@ -1688,6 +1732,7 @@ impl HttpFlowTool {
                     status,
                     issued_names,
                     issued_rotated,
+                    hop_credentialed,
                 )
                 .await;
 

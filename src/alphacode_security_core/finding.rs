@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
+use super::class_proof::{ProofArtifactKind, ProofGateVerdict, evaluate as evaluate_class_proof};
 use super::proof::{ProofObject, ProofVerdict};
 
 /// Cap on a dead-end reason; rendered into ledgers and compaction pins.
@@ -470,6 +472,14 @@ pub struct Finding {
     /// load unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_reason: Option<String>,
+    /// Proof artifacts this finding presents for its claimed class, used by
+    /// the class-proof gate (`class_proof::evaluate`) at confirmation time.
+    /// Serialized as a set of snake_case slugs; defaults to empty for
+    /// checkpoints written before the field existed, in which case artifacts
+    /// are still derived from a recorded baseline and `proof_artifact:<kind>`
+    /// tags/notes for backward compatibility.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub proof_artifacts: BTreeSet<ProofArtifactKind>,
 }
 
 impl Finding {
@@ -504,12 +514,59 @@ impl Finding {
             scope_status: None,
             proof: None,
             terminal_reason: None,
+            proof_artifacts: BTreeSet::new(),
         }
     }
 
     /// Attach the structured proof backing this finding.
     pub fn attach_proof(&mut self, proof: ProofObject) {
         self.proof = Some(proof);
+    }
+
+    /// Record a proof artifact the finding presents (e.g. another actor's
+    /// object for IDOR, an execution artifact for command injection).
+    pub fn record_proof_artifact(&mut self, kind: ProofArtifactKind) {
+        self.proof_artifacts.insert(kind);
+    }
+
+    /// The class-proof variant the finding declares (`proof_variant:<name>`
+    /// tag or note), for classes that prove differently by variant.
+    pub fn declared_proof_variant(&self) -> Option<String> {
+        self.tags.iter().chain(self.notes.iter()).find_map(|label| {
+            label
+                .trim()
+                .strip_prefix("proof_variant:")
+                .map(|variant| variant.trim().to_string())
+                .filter(|variant| !variant.is_empty())
+        })
+    }
+
+    /// Every proof artifact the finding presents, for the class-proof gate.
+    ///
+    /// First-class [`Finding::proof_artifacts`] declarations are merged with
+    /// two backward-compatible sources: a recorded baseline/treatment pair is
+    /// a `Differential`, and `proof_artifact:<kind>` tags/notes declare the
+    /// rest. A declaration is checked by the proof and reportability gates
+    /// like any other evidence claim.
+    pub fn presented_proof_artifacts(&self) -> BTreeSet<ProofArtifactKind> {
+        let mut presented = self.proof_artifacts.clone();
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.baseline.is_some())
+        {
+            presented.insert(ProofArtifactKind::Differential);
+        }
+        for label in self.tags.iter().chain(self.notes.iter()) {
+            if let Some(kind) = label.trim().strip_prefix("proof_artifact:")
+                && let Ok(kind) = serde_json::from_value::<ProofArtifactKind>(
+                    serde_json::Value::String(kind.trim().to_string()),
+                )
+            {
+                presented.insert(kind);
+            }
+        }
+        presented
     }
 
     /// The machine-parseable one-line form of this finding:
@@ -679,6 +736,26 @@ impl Finding {
                 return Err(format!(
                     "Refusing to confirm finding '{}': proof did not verify ({})",
                     self.id,
+                    reasons.join("; ")
+                ));
+            }
+            // The class-proof gate: a verified proof of *something* is not a
+            // verified proof of the claimed class. A finding missing its
+            // class's required artifact is an observation, not a finding.
+            let presented = self.presented_proof_artifacts();
+            let variant = self.declared_proof_variant();
+            if let ProofGateVerdict::Observation { missing } =
+                evaluate_class_proof(&self.vuln_class, variant.as_deref(), &presented)
+            {
+                let reasons: Vec<String> = missing
+                    .iter()
+                    .map(|kind| kind.describe().to_string())
+                    .collect();
+                return Err(format!(
+                    "Refusing to confirm finding '{}': class `{}` requires proof artifact(s) the \
+                     record does not present ({})",
+                    self.id,
+                    self.vuln_class.as_str(),
                     reasons.join("; ")
                 ));
             }
@@ -1207,5 +1284,123 @@ mod tests {
         }
         assert_eq!(finding.notes.len(), MAX_FINDING_NOTES);
         assert_eq!(finding.notes[0], "note 10");
+    }
+
+    // --- class-proof gate --------------------------------------------------
+
+    fn cross_actor_idor_proof() -> ProofObject {
+        let baseline = exchange("GET", "https://example.com/api/user/43", 403, "forbidden");
+        let treatment = exchange(
+            "GET",
+            "https://example.com/api/user/42",
+            200,
+            "{\"email\":\"victim-canary@example.test\"}",
+        );
+        ProofObject {
+            finding_id: "f-idor".to_string(),
+            test_exchange: Some(treatment.clone()),
+            reproduction: vec![ProofStep {
+                action: "GET /api/user/42 with account B's session".to_string(),
+                expected_observation: "403 or the owner's data".to_string(),
+                tool: Some("httpflow".to_string()),
+            }],
+            expected_behavior: "account B is denied access to account A's object".to_string(),
+            observed_behavior: "account B received account A's email marker".to_string(),
+            effect: Some(super::super::proof::ProofEffect::BodyMarker {
+                marker: "victim-canary@example.test".into(),
+            }),
+            baseline: Some(BaselineComparison::new(
+                "control object owned by account B",
+                baseline,
+                treatment,
+            )),
+        }
+    }
+
+    #[test]
+    fn a_verified_proof_without_the_class_artifact_cannot_be_confirmed() {
+        let mut finding = Finding::new(
+            "f-idor".to_string(),
+            "IDOR on /api/user/{id}".to_string(),
+            VulnerabilityClass::IdorBola,
+            "https://example.com".to_string(),
+        );
+        finding.attach_proof(cross_actor_idor_proof());
+        for _ in 0..7 {
+            finding
+                .advance("walked forward".to_string())
+                .expect("allowed");
+        }
+        let err = finding
+            .advance("promote".to_string())
+            .expect_err("IDOR without a cross-actor artifact must not confirm");
+        assert!(err.contains("requires proof artifact"), "{err}");
+        assert!(err.contains("another actor's object"), "{err}");
+        assert_eq!(finding.stage, FindingStage::ProgramCheck);
+
+        // Recording the artifact lets the same finding through.
+        finding
+            .record_proof_artifact(super::super::class_proof::ProofArtifactKind::CrossActorObject);
+        finding
+            .advance("cross-actor object recorded".to_string())
+            .expect("artifact satisfies the gate");
+        assert_eq!(finding.stage, FindingStage::ConfirmedFinding);
+    }
+
+    #[test]
+    fn a_baseline_differential_satisfies_sqli_without_explicit_tags() {
+        // Existing behavior must keep working: the recorded baseline is a
+        // Differential artifact derived from the proof itself.
+        let finding = Finding::new(
+            "f-sqli".to_string(),
+            "SQLi".to_string(),
+            VulnerabilityClass::SqlInjection,
+            "https://example.com".to_string(),
+        );
+        assert!(
+            !finding
+                .presented_proof_artifacts()
+                .contains(&super::super::class_proof::ProofArtifactKind::Differential)
+        );
+        let mut with_baseline = finding;
+        with_baseline.attach_proof(ProofObject {
+            finding_id: "f-sqli".to_string(),
+            test_exchange: None,
+            reproduction: Vec::new(),
+            expected_behavior: String::new(),
+            observed_behavior: String::new(),
+            baseline: Some(BaselineComparison::new(
+                "control",
+                exchange("GET", "https://example.com/api/search?q=1", 200, "ok"),
+                exchange("GET", "https://example.com/api/search?q=1", 200, "ok"),
+            )),
+            effect: None,
+        });
+        assert!(
+            with_baseline
+                .presented_proof_artifacts()
+                .contains(&super::super::class_proof::ProofArtifactKind::Differential)
+        );
+    }
+
+    #[test]
+    fn proof_artifacts_round_trip_and_old_checkpoints_default_empty() {
+        let mut finding = Finding::new(
+            "f-art".to_string(),
+            "IDOR".to_string(),
+            VulnerabilityClass::IdorBola,
+            "https://example.com".to_string(),
+        );
+        finding
+            .record_proof_artifact(super::super::class_proof::ProofArtifactKind::CrossActorObject);
+        let json = serde_json::to_string(&finding).unwrap();
+        assert!(json.contains("cross_actor_object"), "{json}");
+        let back: Finding = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.proof_artifacts, finding.proof_artifacts);
+
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("proof_artifacts");
+        let old: Finding = serde_json::from_value(value).unwrap();
+        assert!(old.proof_artifacts.is_empty());
     }
 }

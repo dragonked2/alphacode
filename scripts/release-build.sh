@@ -10,7 +10,7 @@
 # Usage:
 #   scripts/release-build.sh              # build + package + verify
 #   scripts/release-build.sh --skip-build # re-package an existing build
-set -uo pipefail
+set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
@@ -52,8 +52,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
         echo "cd /d \"$(cygpath -w "$REPO")\""
         echo "cargo build --release --locked --bin alphacode"
     } > "$script"
-    MSYS_NO_PATHCONV=1 cmd.exe /C "$(cygpath -w "$script")"
-    status=$?
+    status=0
+    MSYS_NO_PATHCONV=1 cmd.exe /C "$(cygpath -w "$script")" || status=$?
     rm -f "$script"
     [ $status -eq 0 ] || { echo "error: release build failed ($status)" >&2; exit $status; }
 fi
@@ -136,15 +136,19 @@ PY
 python3 - "dist/${ARCHIVE}.zip" "dist/${ARCHIVE}.sha256" <<'PY'
 import hashlib, sys
 archive, out = sys.argv[1], sys.argv[2]
-digest = hashlib.sha256(open(archive, 'rb').read()).hexdigest()
+def checksum(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+digest = checksum(archive)
 with open(out, 'w', encoding='ascii', newline='\n') as fh:
     fh.write(f"{digest}  {archive.split('/')[-1]}\n")
+with open(out, encoding='ascii') as fh:
+    if fh.read() != f"{checksum(archive)}  {archive.split('/')[-1]}\n":
+        raise SystemExit("error: checksum file does not match the archive")
+print(f"==> sha256 {digest}")
 PY
-recorded="$(cut -d' ' -f1 "dist/${ARCHIVE}.sha256")"
-actual="$(python3 -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" "dist/${ARCHIVE}.zip")"
-if [ "$recorded" != "$actual" ]; then
-    echo "error: checksum file does not match the archive" >&2
-    exit 1
-fi
-echo "==> sha256 $actual"
 echo "==> done: dist/${ARCHIVE}.zip"

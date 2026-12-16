@@ -44,6 +44,18 @@ pub enum CellState {
     /// An attempt ran but the harness could not measure it (dead session, tool
     /// error, canary failure, lockout). Says nothing about the target.
     Invalid,
+    /// Reviewed in source and settled there: the code path itself decides the
+    /// outcome, so no live exercise is needed to account for the class.
+    ///
+    /// This exists because a source-only assessment otherwise cannot record a
+    /// conclusion. `TestedHolds` means "exercised at runtime", which a source
+    /// review did not do; `Inspected` is explicitly *not* coverage; and
+    /// `Unreached` is wrong once the class was genuinely examined. Without a
+    /// fourth option the only way to account for a source review was to
+    /// overstate it. It counts as covered for the class on that asset, and its
+    /// disclosure carries the limitation (`Inspected`'s "not exercised at
+    /// runtime" wording) so the gap list never implies live proof it lacks.
+    SourceOnly,
     /// The property was exercised and did not hold; a candidate exists.
     TestedFails,
     /// The property was exercised and held.
@@ -56,6 +68,7 @@ impl CellState {
             Self::Unreached => "unreached",
             Self::Inspected => "inspected",
             Self::Invalid => "invalid",
+            Self::SourceOnly => "source_only",
             Self::TestedHolds => "tested_holds",
             Self::TestedFails => "tested_fails",
         }
@@ -67,7 +80,14 @@ impl CellState {
     /// about the running target; claiming otherwise is the failure this enum
     /// exists to prevent.
     pub fn counts_as_coverage(self) -> bool {
-        matches!(self, Self::TestedHolds | Self::TestedFails)
+        // `SourceOnly` is coverage *of the reviewed code path*, recorded with
+        // the explicit limitation that runtime behaviour was not exercised.
+        // Excluding it would make a completed source review indistinguishable
+        // from one that never happened.
+        matches!(
+            self,
+            Self::TestedHolds | Self::TestedFails | Self::SourceOnly
+        )
     }
 
     /// Must this cell appear in the gap list?
@@ -289,6 +309,61 @@ impl GapAudit {
                     oracle,
                 ));
             }
+        }
+    }
+
+    /// Seed the shipped vulnerability-class universe onto a surface.
+    ///
+    /// `plan_surface` seeds eleven hardcoded retrospective cells. That list is
+    /// the *observed* gaps from one past engagement, not the class universe: a
+    /// hunt seeded from it alone presents a matrix of eleven classes and calls
+    /// the rest "not planned", so classes like `graphql`, `request-smuggling`,
+    /// `cache-poisoning`, `race-condition`, `passkeys` and
+    /// `sensitive-data-exposure` never appear in the gap list, the coverage
+    /// dashboard, or the stop decision — the hunt ends with them silently
+    /// untried, which is exactly the failure the audit module exists to
+    /// prevent.
+    ///
+    /// This seeds every class from the shipped checklist
+    /// (`coverage_checklist.json`, the same universe the orchestrator and the
+    /// report already reference) as `Unreached`, so every class is a named
+    /// cell from minute one: the empty cells *are* the gap list, and a hunt
+    /// cannot close a surface while a class was never reached. Cells already
+    /// present are preserved (see `insert_cell`), so this augments rather than
+    /// overwrites real measurements.
+    pub fn plan_surface_classes(&mut self, surface: &str) {
+        // Seed with the shipped class list when it is loadable. On a parse
+        // failure the loader returns a single named sentinel class, which is
+        // still honest: it reports the checklist as unexamined rather than
+        // implying coverage.
+        for class in super::coverage_checklist::checklist_classes() {
+            if self.get(surface, &class.slug).is_some() {
+                continue;
+            }
+            let (impact, depth, oracle) = class_cell_profile(&class.slug);
+            self.insert(AuditCell::new(
+                surface,
+                class.slug.clone(),
+                CellState::Unreached,
+                impact,
+                depth,
+                oracle,
+            ));
+        }
+    }
+
+    /// Seed every caveat surface with the full class universe.
+    ///
+    /// Convenience wrapper over [`Self::plan_surface_classes`] for callers that
+    /// know the set of in-scope surfaces (the target host plus every discovered
+    /// asset).
+    pub fn plan_surfaces_classes<I, S>(&mut self, surfaces: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for surface in surfaces {
+            self.plan_surface_classes(surface.as_ref());
         }
     }
 
@@ -566,9 +641,116 @@ fn disclosure_for(cell: &AuditCell) -> String {
             }
             s
         }
+        // A settled source review is accounted for, but the wording must never
+        // read as runtime proof. This is the line that appears in gaps.md, so
+        // it is where the limitation has to live.
+        CellState::SourceOnly => {
+            "was settled from source; runtime behaviour was not exercised".to_string()
+        }
         CellState::TestedHolds | CellState::TestedFails => "was exercised".to_string(),
     };
     format!("`{}` on `{}` {}", cell.class, cell.surface, why)
+}
+
+/// Impact, required state depth and oracle strength for a vulnerability class.
+///
+/// Seeding every class as `Unreached` is useless if they all share one
+/// profile: the gap list sorts by expected value, and identical profiles sort
+/// arbitrarily, so the highest-value classes become indistinguishable from
+/// noise. These defaults encode the class's *ceiling* — the impact if the class
+/// were broken, the state it needs to test, and how cleanly one experiment
+/// answers it — so the ranked gap list points at the most valuable untested
+/// class first. They are defaults, not measurements: a real
+/// `ingest_control` verdict replaces the cell's state while leaving this
+/// metadata.
+pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength) {
+    use ImpactTier::{Critical, Limited, Negligible, Serious, Severe};
+    use OracleStrength::{Direct, SideChannel, StateReadback};
+    use StateDepth::{Authenticated, Lifecycle, MultiActor, Stateless};
+    match slug {
+        // Funds, identity or control at scale: the chain-completing classes.
+        "idor"
+        | "authorization"
+        | "business-logic"
+        | "race-condition"
+        | "payment-manipulation"
+        | "cross_tenant_access" => (Severe, MultiActor, Direct),
+        "mfa"
+        | "mfa-bypass"
+        | "passkeys"
+        | "saml-sso"
+        | "oauth"
+        | "authentication_bypass"
+        | "authentication-bypass"
+        | "session" => (Severe, Lifecycle, StateReadback),
+        "sqli"
+        | "sql-injection"
+        | "command-injection"
+        | "rce"
+        | "deserialization"
+        | "insecure-deserialization" => (Critical, Authenticated, Direct),
+        "ssrf"
+        | "xxe"
+        | "ssti"
+        | "template-injection"
+        | "path-traversal"
+        | "lfi"
+        | "file-upload"
+        | "request-smuggling"
+        | "http-request-smuggling" => (Serious, Authenticated, Direct),
+        "xss"
+        | "dom-xss"
+        | "csrf"
+        | "cors"
+        | "cors-misconfiguration"
+        | "open-redirect"
+        | "crlf"
+        | "response-splitting" => (Serious, Stateless, Direct),
+        "cache-poisoning"
+        | "web-cache-deception"
+        | "host-header-injection"
+        | "password-reset"
+        | "account-recovery"
+        | "otp"
+        | "anti-automation" => (Serious, Lifecycle, StateReadback),
+        "subdomain-takeover" | "dns-takeover" | "dangling-dns" => (Serious, Stateless, Direct),
+        "sensitive-data-exposure"
+        | "information-disclosure"
+        | "apikey-leak"
+        | "secrets-exposure"
+        | "excessive-data-exposure" => (Serious, Stateless, Direct),
+        "graphql"
+        | "graphql-injection"
+        | "nosql"
+        | "nosql-injection"
+        | "prototype-pollution"
+        | "jwt"
+        | "jwt_attack"
+        | "jwt-attack" => (Serious, Authenticated, Direct),
+        "race-condition-file" | "toctou" => (Severe, Lifecycle, SideChannel),
+        "crypto-failures" | "cryptographic-weakness" | "insecurity" => {
+            (Serious, Authenticated, SideChannel)
+        }
+        "input-validation"
+        | "improper-input-validation"
+        | "mass-assignment"
+        | "filter-bypass"
+        | "encoding-bypass" => (Limited, Authenticated, Direct),
+        "security-headers"
+        | "misconfiguration"
+        | "security-misconfiguration"
+        | "hidden-surface"
+        | "information-gathering" => (Limited, Stateless, Direct),
+        "clickjacking" | "cors_misconfiguration" => (Limited, Stateless, Direct),
+        "waf-bypass" | "rate-limit-bypass" | "cache-deception" => (Limited, Stateless, SideChannel),
+        "environment-bound" | "coverage-checklist-unavailable" => {
+            (Negligible, Lifecycle, OracleStrength::None)
+        }
+        // Unknown or newly added classes get a middle profile rather than the
+        // floor: a class the checklist names but this table has not been taught
+        // still deserves a place in the ranked gap list, not the bottom of it.
+        _ => (Serious, Authenticated, Direct),
+    }
 }
 
 #[cfg(test)]
@@ -584,6 +766,65 @@ mod tests {
             StateDepth::Authenticated,
             OracleStrength::Direct,
         )
+    }
+
+    #[test]
+    fn plan_surface_classes_seeds_the_full_shipped_universe() {
+        // Regression: the audit matrix must name every class on the shipped
+        // checklist, not only the eleven retrospective cells `plan_surface`
+        // carries. Otherwise the classes the task graph never plans
+        // (graphql, request-smuggling, race-condition, passkeys, ...) never
+        // appear as gaps and a hunt can close its surface with them untried.
+        let mut audit = GapAudit::new();
+        audit.plan_surface("app.example.com");
+        let retrospective = audit.class_count();
+        audit.plan_surface_classes("app.example.com");
+        let shipped = super::super::coverage_checklist::checklist_classes().len();
+        assert!(
+            audit.class_count() >= shipped,
+            "matrix must cover the shipped class universe: {} cells < {shipped} classes",
+            audit.class_count()
+        );
+        assert!(
+            audit.class_count() > retrospective,
+            "class seeding must add classes beyond the retrospective list"
+        );
+        // Every seeded class is an open gap, so the gap list names it.
+        let gaps = audit.gaps();
+        for slug in ["graphql", "request-smuggling", "race-condition", "passkeys"] {
+            assert!(
+                gaps.iter().any(|gap| gap.class == slug),
+                "{slug} must appear as a gap"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_surface_classes_preserves_recorded_measurements() {
+        let mut audit = GapAudit::new();
+        audit.insert(cell("s", "sqli", CellState::TestedHolds));
+        audit.plan_surface_classes("s");
+        // The measured cell survives; the rest are seeded as unreached gaps.
+        assert_eq!(
+            audit.get("s", "sqli").unwrap().state,
+            CellState::TestedHolds
+        );
+        assert_eq!(
+            audit.get("s", "graphql").unwrap().state,
+            CellState::Unreached
+        );
+        assert!(!audit.gaps().iter().any(|gap| gap.class == "sqli"));
+    }
+
+    #[test]
+    fn class_profiles_rank_high_impact_classes_above_headers() {
+        // Seeding every class with an identical profile would sort the gap
+        // list arbitrarily; the per-class profile must make a severe class
+        // outrank a hardening-only one.
+        let (sqli_impact, _, sqli_oracle) = class_cell_profile("sqli");
+        let (headers_impact, _, _) = class_cell_profile("security-headers");
+        assert!(sqli_impact.base() > headers_impact.base());
+        assert!(sqli_oracle.factor() > 0.0);
     }
 
     #[test]
@@ -631,6 +872,36 @@ mod tests {
         assert!(!CellState::Inspected.counts_as_coverage());
         assert!(CellState::Inspected.is_gap());
         assert!(!CellState::Inspected.is_measurable_gap());
+    }
+
+    #[test]
+    fn source_only_settles_the_class_without_claiming_runtime_proof() {
+        // A source-only assessment must be able to record its conclusion.
+        // Without this state the only ways to account for a reviewed class were
+        // `TestedHolds` (overstating it as runtime proof) or leaving it
+        // `Unreached` (understating it as never examined). The state must count
+        // as coverage so the gap list closes, while its disclosure still says
+        // runtime behaviour was not exercised.
+        assert!(CellState::SourceOnly.counts_as_coverage());
+        assert!(!CellState::SourceOnly.is_gap());
+        assert_eq!(CellState::SourceOnly.as_str(), "source_only");
+        let cell = AuditCell::new(
+            "app.example.com",
+            "sqli",
+            CellState::SourceOnly,
+            ImpactTier::Critical,
+            StateDepth::Authenticated,
+            OracleStrength::Direct,
+        );
+        let disclosure = disclosure_for(&cell);
+        assert!(
+            disclosure.contains("from source") && disclosure.contains("runtime behaviour"),
+            "a source-only disclosure must carry its limitation: {disclosure}"
+        );
+        assert!(
+            !disclosure.contains("was exercised"),
+            "source review must never read as runtime exercise: {disclosure}"
+        );
     }
 
     #[test]

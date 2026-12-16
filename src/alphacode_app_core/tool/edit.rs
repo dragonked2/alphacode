@@ -1,6 +1,7 @@
 use super::diff_utils::{build_file_touch_preview, generate_diff_with_start};
 use super::{Tool, ToolContext, ToolOutput};
 use crate::alphacode_app_core::bus::{Bus, BusEvent, FileOp, FileTouch};
+use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -108,10 +109,15 @@ impl Tool for EditTool {
         let path = ctx.resolve_path_guarded(Path::new(&params.file_path))?;
 
         if !path.exists() {
-            return Err(anyhow::anyhow!("File not found: {}", params.file_path));
+            return Err(anyhow::anyhow!(
+                "File not found: {}",
+                ctx.path_diagnostic(Path::new(&params.file_path), &path)
+            ));
         }
 
-        let content = tokio::fs::read_to_string(&path).await?;
+        let content = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
 
         // Resolve which slice of the file to replace. An exact match is used
         // verbatim; otherwise a whitespace-insensitive scan locates the region
@@ -176,7 +182,9 @@ impl Tool for EditTool {
         let start_line = find_line_number(&content, &match_text);
 
         // Write back
-        tokio::fs::write(&path, &new_content).await?;
+        tokio::fs::write(&path, &new_content)
+            .await
+            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
 
         // Generate a diff with line numbers
         let diff = generate_diff_with_start(&match_text, &params.new_string, start_line);

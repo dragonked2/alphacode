@@ -186,14 +186,22 @@ export function Composer({
   const [saveFailed, setSaveFailed] = useState(false);
   const latestDrafts = useRef(drafts);
   latestDrafts.current = drafts;
+  const savedDrafts = useRef<Record<string, string> | null>(null);
+  const flushDrafts = useCallback(() => {
+    const current = latestDrafts.current;
+    if (savedDrafts.current === current) return true;
+    if (!saveDrafts(sessionDraftStorage(), current)) return false;
+    savedDrafts.current = current;
+    return true;
+  }, []);
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setSaveFailed(!saveDrafts(sessionDraftStorage(), drafts));
+      setSaveFailed(!flushDrafts());
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [drafts]);
+  }, [drafts, flushDrafts]);
   useEffect(() => {
-    const flush = () => saveDrafts(sessionDraftStorage(), latestDrafts.current);
+    const flush = () => setSaveFailed(!flushDrafts());
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flush();
     };
@@ -204,9 +212,9 @@ export function Composer({
       window.removeEventListener('pagehide', flush);
       window.removeEventListener('alphacode:flush-drafts', flush);
       document.removeEventListener('visibilitychange', onVisibility);
-      flush();
+      flushDrafts();
     };
-  }, []);
+  }, [flushDrafts]);
   const [modelInfo, setModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
   const { model } = modelInfo;
   const effort = EFFORTS.find(value => value.toLowerCase() === modelInfo.effort.toLowerCase()) ?? 'Auto';

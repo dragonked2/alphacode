@@ -1,5 +1,6 @@
 use super::diff_utils::generate_diff_summary;
 use super::{Tool, ToolContext, ToolOutput};
+use crate::alphacode_tool_core::io_error_with_path;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -84,10 +85,15 @@ impl Tool for MultiEditTool {
         let path = ctx.resolve_path_guarded(Path::new(&params.file_path))?;
 
         if !path.exists() {
-            return Err(anyhow::anyhow!("File not found: {}", params.file_path));
+            return Err(anyhow::anyhow!(
+                "File not found: {}",
+                ctx.path_diagnostic(Path::new(&params.file_path), &path)
+            ));
         }
 
-        let original_content = tokio::fs::read_to_string(&path).await?;
+        let original_content = tokio::fs::read_to_string(&path)
+            .await
+            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
         let mut content = original_content.clone();
         let mut applied = Vec::new();
         let mut failed = Vec::new();
@@ -154,7 +160,9 @@ impl Tool for MultiEditTool {
         }
 
         // Write the result (all edits validated)
-        tokio::fs::write(&path, &content).await?;
+        tokio::fs::write(&path, &content)
+            .await
+            .map_err(|e| io_error_with_path(&ctx, Path::new(&params.file_path), &path, e))?;
 
         // Format output (all succeeded — failed is empty by construction above)
         let mut output = format!("Edited {}\n\n", params.file_path);

@@ -899,8 +899,7 @@ kbd {
   border: 0;
 }
 
-/* Respect the OS "reduce motion" setting. Functional spinners keep turning
-   (slowly) so progress is still visible. */
+/* Keep progress indicators visible when the user requests reduced motion. */
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after {
     animation-duration: 0.01ms !important;
@@ -909,7 +908,7 @@ kbd {
     scroll-behavior: auto !important;
   }
   .spin {
-    animation: spin 2.4s linear infinite !important;
+    animation: none !important;
   }
   .ac-typing-dot {
     animation: none !important;

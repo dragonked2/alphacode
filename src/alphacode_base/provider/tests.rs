@@ -17,6 +17,17 @@ struct CleanProviderTestEnv {
 impl Drop for CleanProviderTestEnv {
     fn drop(&mut self) {
         crate::provider::models::reset_model_catalog_services_for_tests();
+        // The runtime unavailability maps live in the same process-global
+        // provider state as the catalog services, and they are keyed by
+        // account scope rather than by ALPHACODE_HOME. A sibling test that
+        // flips the active account and drives a failover (or a stream error)
+        // records a marker under *that* account's scope, then restores the
+        // override: the scope-filtered production clears never reach that
+        // entry, so it survives for the rest of the process. The measured
+        // symptom is a route that should be `openai-oauth, available` rendering
+        // `false` in the full-suite order while the isolated run passes. Clear
+        // every scope on the way out, so this test cannot be the leaker either.
+        crate::provider::models::clear_all_runtime_unavailability_markers_for_tests();
         crate::alphacode_base::auth::claude::set_active_account_override(None);
         crate::alphacode_base::auth::codex::set_active_account_override(None);
         if let Some(prev_home) = self.prev_home.take() {
@@ -114,6 +125,12 @@ fn with_clean_provider_test_env<T>(f: impl FnOnce() -> T) -> T {
     // known_*_model_ids() validation, and vice versa. Reset on entry and exit
     // so neither direction leaks.
     crate::provider::models::reset_model_catalog_services_for_tests();
+    // Runtime unavailability markers are the second process-global map in the
+    // same state, and the scope-filtered production clears cannot remove a
+    // marker a sibling test left under another account scope. Clear every
+    // scope on entry as well, so a leak from an earlier test cannot make this
+    // test's routes render unavailable.
+    crate::provider::models::clear_all_runtime_unavailability_markers_for_tests();
 
     let cleanup = CleanProviderTestEnv {
         prev_home,

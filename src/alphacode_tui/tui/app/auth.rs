@@ -254,21 +254,24 @@ impl App {
                     .unwrap_or_else(|| "not validated".to_string()),
             ]);
         }
+        use unicode_width::UnicodeWidthStr;
         let mut widths = [0usize; 6];
         for row in &rows {
             for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(cell.chars().count());
+                widths[i] = widths[i].max(cell.as_str().width());
             }
         }
         let mut message = String::from("Authentication Status:\n\n");
         for row in &rows {
-            let line = row
-                .iter()
-                .enumerate()
-                .map(|(i, cell)| format!("{:width$}", cell, width = widths[i]))
-                .collect::<Vec<_>>()
-                .join("  ");
-            message.push_str(line.trim_end());
+            for (i, cell) in row.iter().enumerate() {
+                if i == row.len() - 1 {
+                    message.push_str(cell.trim_end());
+                } else {
+                    message.push_str(cell);
+                    let padding = widths[i] - cell.as_str().width() + 2;
+                    message.extend(std::iter::repeat_n(' ', padding));
+                }
+            }
             message.push('\n');
         }
         let oauth_accounts = crate::alphacode_base::auth::connected_oauth_accounts();

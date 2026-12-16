@@ -22,7 +22,11 @@ the path of least resistance.
   candidate → reproduction → validation → impact_confirmation → ... →
   confirmed_finding → report`.
 - `Finding::advance` refuses to walk a finding from `program_check` into
-  `confirmed_finding` without an attached `ProofObject` that verifies.
+  `confirmed_finding` without an attached `ProofObject` that verifies, and then
+  runs the class-proof gate (`class_proof::evaluate`): a verified proof of
+  *something* is still an observation under a class whose required artifact is
+  missing. Presented artifacts come from `Finding::proof_artifacts`, a
+  baseline-derived differential, and legacy `proof_artifact:<kind>` tags/notes.
 - Structured `PROOF:` blocks in reports are parsed and matched to their claims;
   an unverified claim keeps its evidence string (e.g. "baseline failed")
   instead of being reported as confirmed.
@@ -171,3 +175,51 @@ println!("{}", report.render());
   logs, demonstrated impact, limitations, remediation, regression-test
   results, severity rationale, scope considerations). Empty evidence renders
   as "_Not established._" rather than being omitted.
+
+## 9. Evidence confidence, GraphQL/SSRF adjudication, and Bugcrowd priority
+
+The verification modules below share one vocabulary so a finding cannot be
+promoted by formatting or a category label:
+
+- `confidence::EvidenceConfidence` — `Confirmed`, `StrongEvidence`,
+  `Inconclusive`, `Informational`, `FalsePositive`. Only `Confirmed` counts as
+  a vulnerability; `from_verification_state` maps the older multidimensional
+  state and treats `Disputed` as inconclusive, not disproven.
+- `verification_gate.rs` — `VerificationRecord` records answers to the
+  mandatory questions (boundary, expected control, demonstrating request and
+  response, control test, independent reproduction, demonstrated attacker
+  capability, attribution, expected functionality). `evaluate` returns
+  `ConfirmedImpact`, `Vulnerability`, `SecurityWeakness`, `Unverified`,
+  `Inconclusive`, `Informational`, or `NotAVulnerability`; missing answers stay
+  missing.
+- `graphql_evidence.rs` — each `GraphQlProbe` carries observed facts, and
+  `adjudicate` maps them to a confidence. Introspection enabled is at most a
+  strong lead, an HTTP 401 on a deep query is an authentication barrier, field
+  suggestions are standard behavior, batch acceptance is not a rate-limit
+  bypass, APQ `PersistedQueryNotFound` is informational, and authorization
+  claims need two named actors plus the other actor's marker (mutation claims
+  also need a re-read state change).
+- `ssrf_evidence.rs` — `SsrFObservation` confirms server-side request execution
+  only with a target-egress callback carrying the injected token, or an
+  internal response body returned by the target. A callback from the
+  researcher's browser is a false positive; URL acceptance alone is
+  informational.
+- `bugcrowd.rs` — `classify(&PriorityInput)` maps demonstrated
+  confidentiality/integrity/availability impact, privileges, user interaction,
+  exploitability, affected users, scope, and program policy to P1–P5. Anything
+  short of `Confirmed` is P5 (a provisional priority may be carried for triage
+  but is not a rating). Excluded classes are P5, class overrides replace the
+  rating, and a program cap clamps more severe ratings. P1 requires broad
+  demonstrated impact.
+- `assessment_report.rs` — `AssessmentReport::add` routes candidates strictly
+  by confidence into confirmed vulnerabilities, unverified leads (with missing
+  evidence), informational observations, ruled-out tests, or inconclusive
+  tests, and renders the executive summary and coverage matrix. A confirmed
+  confidence with P5 priority is downgraded to informational.
+- `submission_report.rs` — `render_submission` renders the nine-section
+  platform submission format. It refuses unconfirmed or P5-confirmed input and
+  lists missing mandatory sections instead of fabricating them.
+- `swapcard_fixtures.rs` — `regression_corpus()` and
+  `false_positive_corpus()` are data-driven fixtures with explicit expected
+  outcomes; tests assert none of the non-confirming fixtures ever confirm and
+  that the SSRF fixture distinguishes server-side from client-side callbacks.

@@ -962,6 +962,30 @@ pub fn clear_all_provider_unavailability_for_account() {
     }
 }
 
+/// Test-only: drop every runtime unavailability marker, in every account scope.
+///
+/// [`clear_all_provider_unavailability_for_account`] and
+/// [`clear_all_model_unavailability_for_account`] are scope-filtered, because
+/// production must not clear one signed-in account's markers while resolving a
+/// request for another. That filtering is exactly what leaks across tests: a
+/// sibling test that flips `active_account_override` to a named account and
+/// drives a failover records its marker under that account's scope, then
+/// restores the override — so a later test clearing "its" scope never sees
+/// that entry, and the process-global map keeps it for the rest of the run.
+/// The measured symptom was `model_routes()` reporting `openai-oauth,
+/// available=false` in the full-suite order while the isolated run passed.
+///
+/// This bypasses the scope filter on purpose; it exists only so tests can
+/// start and end from a genuinely clean slate. Never call it from production.
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_all_runtime_unavailability_markers_for_tests() {
+    if let Ok(mut unavailable) = ACCOUNT_RUNTIME_UNAVAILABLE_PROVIDERS.write() {
+        unavailable.clear();
+    }
+    OPENAI_MODEL_CATALOG_SERVICE.clear_all_runtime_model_unavailable_for_tests();
+    ANTHROPIC_MODEL_CATALOG_SERVICE.clear_all_runtime_model_unavailable_for_tests();
+}
+
 pub fn provider_unavailability_detail_for_account(provider: &str) -> Option<String> {
     let entry = runtime_provider_unavailability(provider)?;
     let mut detail = entry.reason;

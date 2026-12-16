@@ -8,13 +8,137 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Hunt coverage could never close, and no class was actually tested.** The
+  class × asset planner emitted every job with a tool name that is not a
+  scanner binary (`skill_manage`), so the executor failed each one with "tool
+  not found and no fallback". A failed task is never marked completed, so
+  `stop_decision` could never report `surface_exhausted`: the run ended
+  claiming outstanding work forever while not one class had been probed.
+  Agent-directed work now has its own kind (`agent_hunt`), is excluded from
+  probe selection, phase pending counts and `pending_tasks`, and is published
+  to the reasoning agent as a ranked work list by `agent_worklist` — in the
+  CLI output and in `--json`. Total work is bounded at 512 jobs so a long recon
+  cannot grow the graph without limit.
+- **The report and the stop decision could disagree about coverage.** The
+  report's checklist section built its own accounting (execution coverage plus
+  findings) while the stop decision additionally folded in gap-audit cells, so
+  a class closed by a control-ledger verdict counted as reached for the stop
+  decision and still rendered as untouched in the report. All three consumers
+  — stop decision, report, matrix planner — now share one accounting function.
+- **Source-only assessments had no honest disposition.** A reviewed class could
+  be recorded as `tested_holds` (overstating it as runtime proof) or left
+  `unreached` (understating it as never examined). The gap audit gains
+  `source_only`, which closes the class while its disclosure states that
+  runtime behaviour was not exercised.
+- `investigation` action `plan`: a mismatch between `expected` and
+  `experiment.expected_secure_behavior` now says the rule is an *exact string*
+  comparison, prints both values, and names the cheapest fix. The old message
+  ("must agree") read as "make them consistent in meaning", which produced
+  reworded-but-still-different retries.
+- Phase artifact refusal now names the current phase and the artifacts that are
+  writable in it, instead of a bare "artifact not declared for current phase".
+- Bug-bounty `report.md` gains an explicit **Blocked / Negative Results**
+  section with per-disposition lines (`RULED OUT`, `NOT TESTED`, `BLOCKED`,
+  `FOLLOW-UP`), so a correct negative reads as a result instead of an
+  incomplete answer.
+- **Findings could be confirmed under a class whose required proof was missing.**
+  `Finding::advance` now runs the class-proof gate before entering
+  `confirmed_finding`. Presented artifacts combine first-class
+  `Finding::proof_artifacts`, a baseline-derived `Differential`, and legacy
+  `proof_artifact:<kind>` tags/notes, so a verified proof of *something* no
+  longer auto-confirms a class whose own artifact (for example another actor's
+  object for IDOR/BOLA) is absent. Checkpoints written before the field existed
+  still load and keep their tag-based behavior.
+- **Filesystem tool errors now name the path they actually tried.** `read`,
+  `write`, `edit`, `multiedit`, `patch`, and `apply_patch` prefix failures with
+  the requested path, the effective path after joining the working directory,
+  and that working directory, so a wrong path prefix is self-correcting instead
+  of an opaque "path not found".
+- **Reduction-only tool output is lossless again.** The `reduction_only` stream
+  filter skipped the size caps but still dropped short/noise lines and merged
+  repeats, which silently rewrote shell diagnostics and could delete the line
+  that mattered. It now preserves every line (only runs of blank lines are
+  collapsed), so the body stays consistent with the appended exit status.
+- Transcript previews truncate without splitting Unicode or dropping
+  significant whitespace; TUI authentication status pads by terminal display
+  width; the GUI composer no longer rewrites unchanged drafts every 250 ms; and
+  reduced-motion users get a static progress indicator instead of a slowed
+  spinner.
 - Swarm `auto` model selection: defensive fallback treats leaked `auto` sentinel (requested/configured) as coordinator inheritance instead of attempting a nonexistent literal `auto` model, keeping swarm spawning automatic with the configured/active provider.
 - Swarm tool action normalization: added common spawn aliases (`spawn_agent`, `create`, `create_agent`, `new_agent`) to reduce avoidable action dispatch failures.
 - Browser tool timeouts: raised default `evaluate` timeout to 30s (was 10s) and added 45s default `timeoutMs` for `snapshot`/`get_content` to prevent premature bridge-side timeouts on slower pages.
 
 ### Performance
 
+- **Batching independent shell checks now actually runs in parallel.** The
+  bash execution classifier accepted only a *single bare* command, so any real
+  diagnostic — a pipe, a `&&`, a trailing `2>/dev/null` — was classified
+  `Mutating` and serialized, even though the scheduler runs a read-only run
+  concurrently. The classifier is now pipeline-aware: a command is read-only
+  when every segment it runs is an allowlisted program. Command substitution,
+  subshells and redirection to anything but `/dev/null` remain disqualified,
+  and build tools stay mutating (`cargo metadata` executes build scripts), so
+  misclassification still costs parallelism and never safety. A batch of ten
+  `grep … | head` checks is one round-trip instead of ten.
 - Swarm spawn fan-out: reduced spawn stagger delay from 400ms to 120ms (adaptive rate-limit backoff retained) for faster worker saturation.
+
+### Stability
+
+- **Two full-suite flakes were cross-test leaks of process-global state, not
+  product defects; both are fixed at the source.** Each passed in isolation and
+  failed only in the full-suite order, so a green local run said nothing about
+  them.
+  - `openai_model_routes_cover_oauth_api_and_no_auth_state_space` reported
+    `routes: [("openai-oauth", false)]`. The runtime provider/model
+    unavailability maps are process-global and keyed by *account scope*, and the
+    production clears are scope-filtered on purpose — so a marker a sibling test
+    recorded under another account scope survived every later scope-filtered
+    clear. The route that should be `openai-oauth, available` then rendered
+    `false`. Adds `clear_all_runtime_unavailability_markers_for_tests` (all
+    scopes, no account filter) and calls it on entry and exit of the provider
+    test harness.
+  - `bash::utf8_truncation_tests::timed_handoff_keeps_result_and_wakes_agent`
+    failed at `expect("task remains available")`. The process-global background
+    manager latches its task directory from `ALPHACODE_RUNTIME_DIR` once;
+    sibling server tests point that variable at a `TempDir` and drop it, and the
+    drop could delete this test's status tree between the synchronous initial
+    write and a later `status()` read. The test now takes the same `lock_test_env`
+    global those tests hold, closing the window without weakening the assertion.
+
+### Added
+
+- `CellState::source_only` and its disclosure: source review is recorded as
+  coverage of the reviewed path, with the limitation stated.
+- `HuntPhase::as_str`, so phase messages name the phase exactly as
+  `investigation status` does.
+- `bugbounty` publishes an `agent_worklist` (ranked by class impact ceiling) in
+  the human and JSON outputs, with the command that hunts it.
+- `recon-deep` documents the raw-file URL patterns for GitLab (`/-/raw/`) and
+  GitHub (`raw.githubusercontent.com`), and when to clone instead of fetching
+  per file.
+- **Evidence confidence, Bugcrowd priority, and fail-closed verification.**
+  `alphacode_security_core` gains a shared `EvidenceConfidence` taxonomy
+  (Confirmed / Strong Evidence / Inconclusive / Informational / False Positive),
+  a `verification_gate` that answers the mandatory boundary/request/response/
+  control/reproduction/attribution questions before calling an impact
+  confirmed, and a Bugcrowd P1–P5 classifier that never rates unconfirmed
+  evidence above P5, respects program exclusions/overrides/caps, and records
+  its demonstrated-impact factors. The existing severity engine is unchanged;
+  the new classifier is additive.
+- **GraphQL and SSRF evidence adjudication with regression corpora.**
+  `graphql_evidence` adjudicates introspection, depth/complexity, field
+  suggestions, batch, APQ, field/mutation authorization, and data-access probes
+  from recorded facts; `ssrf_evidence` requires target-side request proof and
+  separates server callbacks from client-side behavior. `swapcard_fixtures`
+  ships the nine-fixture Swapcard regression corpus plus ten false-positive
+  traps, with expected outcomes asserted in tests.
+- **Assessment and submission reporting.** `AssessmentReport` routes every
+  candidate by confidence (only confirmed P1–P4 findings enter the confirmed
+  section, sorted by priority), renders unverified leads with missing evidence,
+  informational observations, ruled-out and inconclusive tests, and a coverage
+  matrix. `render_submission` produces the nine-section platform submission
+  format and refuses unconfirmed, incomplete, or P5-but-confirmed input instead
+  of emitting an empty template.
 
 ## [1.1.44]
 

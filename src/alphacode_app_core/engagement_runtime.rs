@@ -659,40 +659,16 @@ impl ScopeVerification {
 fn presented_proof_artifacts(
     finding: &crate::alphacode_security_core::Finding,
 ) -> std::collections::BTreeSet<crate::alphacode_security_core::class_proof::ProofArtifactKind> {
-    use crate::alphacode_security_core::class_proof::ProofArtifactKind;
-    let mut presented = std::collections::BTreeSet::new();
-    if finding
-        .proof
-        .as_ref()
-        .is_some_and(|proof| proof.baseline.is_some())
-    {
-        presented.insert(ProofArtifactKind::Differential);
-    }
-    for label in finding.tags.iter().chain(finding.notes.iter()) {
-        if let Some(kind) = label.trim().strip_prefix("proof_artifact:")
-            && let Ok(kind) =
-                serde_json::from_value::<ProofArtifactKind>(Value::String(kind.trim().to_string()))
-        {
-            presented.insert(kind);
-        }
-    }
-    presented
+    // The finding composes first-class `proof_artifacts` with baseline-derived
+    // differentials and `proof_artifact:<kind>` tags/notes; this wrapper keeps
+    // the runtime call site on one source of truth.
+    finding.presented_proof_artifacts()
 }
 
 /// The claim variant a finding declares (`proof_variant:time_based`
 /// tag/note), for class-proof rows that prove differently by variant.
 fn declared_proof_variant(finding: &crate::alphacode_security_core::Finding) -> Option<String> {
-    finding
-        .tags
-        .iter()
-        .chain(finding.notes.iter())
-        .find_map(|label| {
-            label
-                .trim()
-                .strip_prefix("proof_variant:")
-                .map(|variant| variant.trim().to_string())
-                .filter(|variant| !variant.is_empty())
-        })
+    finding.declared_proof_variant()
 }
 
 /// The class-proof gate (audit P6): a finding missing its class's

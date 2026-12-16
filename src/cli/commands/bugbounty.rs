@@ -432,11 +432,24 @@ async fn orchestrate(
     let summary = orchestrator.get_summary().await;
     let disposition = bugbounty_executor::workflow_disposition(&orchestrator).await;
     let no_coverage = no_executable_coverage(&orchestrator.target_profile, &summary, &outcomes);
+    // The class × asset work the graph cannot execute. It is not a scanner
+    // queue, so it never runs here; publishing it is what turns a coverage
+    // gap into an instruction the reasoning agent can act on.
+    let agent_work = orchestrator.agent_worklist(12).await;
 
     if json {
         let payload = json!({
             "summary": summary,
             "workflow_disposition": disposition,
+            "agent_worklist": agent_work
+                .iter()
+                .map(|task| json!({
+                    "task": task.id,
+                    "class": task.params.get("vuln_class"),
+                    "asset": task.params.get("asset"),
+                    "instruction": task.description,
+                }))
+                .collect::<Vec<_>>(),
             "coverage_verdict": if no_coverage {
                 json!("no_executable_coverage")
             } else {
@@ -469,6 +482,33 @@ async fn orchestrate(
     }
     println!("{}", summary);
     println!("Workflow disposition: {disposition}");
+    if !agent_work.is_empty() {
+        // These classes have no scanner binary: they are minimum honest probes
+        // for the agent, ranked by impact ceiling. Printing them is the
+        // handoff — a hunt that ends here has named work, not an untested
+        // silence.
+        println!(
+            "\nAgent work list ({} outstanding, ranked by impact):",
+            agent_work.len()
+        );
+        for task in &agent_work {
+            let class = task
+                .params
+                .get("vuln_class")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let asset = task
+                .params
+                .get("asset")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            println!("  - {class} on {asset}");
+        }
+        println!(
+            "  Hunt these with: alphacode run \"Use the bugbounty skill to work the \
+             agent_worklist for {target} and report only verified findings\""
+        );
+    }
     if no_coverage {
         // A clean zero would be a lie about this run: the target was
         // never hunted, because the scanner chain could not execute.
