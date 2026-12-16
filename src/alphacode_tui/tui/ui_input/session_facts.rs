@@ -55,10 +55,11 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
         }
     }
 
-    if countdown.is_none() && usage.is_none() {
-        if let Some(label) = context_without_meter(data, area.width) {
-            spans.push(Span::styled(label, Style::default().fg(muted_text_color())));
-        }
+    if countdown.is_none()
+        && usage.is_none()
+        && let Some(label) = context_without_meter(data, area.width)
+    {
+        spans.push(Span::styled(label, Style::default().fg(muted_text_color())));
     }
 
     // Model

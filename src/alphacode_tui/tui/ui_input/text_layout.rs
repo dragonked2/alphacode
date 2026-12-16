@@ -162,7 +162,9 @@ pub(super) fn wrap_input_segments(
             rows.truncate(restart);
             append_input_segments(input, line_width, first, rows);
             if rows.len() > INPUT_LAYOUT_CACHE_ROWS {
-                return slot.take().expect("cached geometry").segments;
+                let segments = std::rc::Rc::clone(&cached.segments);
+                *slot = None;
+                return segments;
             }
             // A changed multibyte character may share a leading byte.
             let shared = input.floor_char_boundary(prefix);
