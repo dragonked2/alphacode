@@ -22,7 +22,6 @@ pub(in crate::alphacode_tui::tui::app) struct RestoredReloadInput {
     pub observe_page_markdown: String,
     pub observe_page_updated_at_ms: u64,
     pub split_view_enabled: bool,
-    pub todos_view_enabled: bool,
     pub auto_poke_enabled: Option<bool>,
     pub todo_confidence_spike_challenged: bool,
 }
@@ -370,10 +369,6 @@ impl App {
                 .get("split_view_enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let todos_view_enabled = value
-                .get("todos_view_enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let todo_confidence_spike_challenged = value
                 .get("todo_confidence_spike_challenged")
                 .and_then(|v| v.as_bool())
@@ -398,7 +393,6 @@ impl App {
                 observe_page_markdown,
                 observe_page_updated_at_ms,
                 split_view_enabled,
-                todos_view_enabled,
                 auto_poke_enabled,
                 todo_confidence_spike_challenged,
             });
@@ -425,7 +419,6 @@ impl App {
             observe_page_markdown: String::new(),
             observe_page_updated_at_ms: 0,
             split_view_enabled: false,
-            todos_view_enabled: false,
             auto_poke_enabled: None,
             todo_confidence_spike_challenged: false,
         })
