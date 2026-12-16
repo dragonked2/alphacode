@@ -616,6 +616,10 @@ impl Agent {
                 ));
             }
 
+            // Receiving a stream handle is not a successful connection: only
+            // a completed response replenishes the consecutive-failure budget.
+            provider_error_continuations = 0;
+            context_limit_retries = 0;
             let api_elapsed = api_start.elapsed();
             logging::info(&format!(
                 "API call complete in {:.2}s (input={} output={} cache_read={} cache_write={})",

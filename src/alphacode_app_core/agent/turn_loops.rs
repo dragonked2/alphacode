@@ -476,6 +476,7 @@ impl Agent {
             // that receiver is merely opened hides later stream failures.
             if saw_message_end {
                 context_limit_retries = 0;
+                provider_error_continuations = 0;
             }
 
             let api_elapsed = api_start.elapsed();

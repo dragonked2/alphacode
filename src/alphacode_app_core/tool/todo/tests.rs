@@ -231,6 +231,27 @@ fn provider_active_status_aliases_are_canonicalized() {
 }
 
 #[test]
+fn unstarted_todo_status_aliases_are_pending() {
+    for status in [
+        "not_tried",
+        "not_started",
+        " NOT_STARTED ",
+        "not-started",
+        "not-tried",
+        "not started",
+        "not tried",
+    ] {
+        let mut todos =
+            parse(json!({"todos":[{"id":"7","content":"Investigate","status":status}]}))
+                .unwrap()
+                .todos
+                .unwrap();
+        validate_todo_items(&mut todos).unwrap();
+        assert_eq!(todos[0].status, "pending");
+    }
+}
+
+#[test]
 fn invalid_todo_identities_are_rejected_before_persistence() {
     let mut todos =
         parse(json!({"todos":[{"id":"same","content":"one"},{"id":" same ","content":"two"}]}))

@@ -56,7 +56,8 @@ fn validate_todo_items(todos: &mut [TodoItem]) -> Result<()> {
             anyhow::bail!("Todo '{}' has no content", todo.id);
         }
         todo.status = match todo.status.trim().to_ascii_lowercase().as_str() {
-            "pending" | "queued" | "ready" | "todo" => "pending",
+            "pending" | "queued" | "ready" | "todo" | "not_tried" | "not_started" | "not-tried"
+            | "not-started" | "not tried" | "not started" => "pending",
             "in_progress" | "in-progress" | "in progress" | "running" | "active" | "started" => {
                 "in_progress"
             }

@@ -24,6 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Provider streaming defaults to 30 attempts, with a fresh recovery budget
+  after each successful response. Exhausted request budgets no longer trigger
+  a second nested busy-retry loop.
+- Todo updates accept `not_started` and `not_tried` as pending tasks, including
+  equivalent space-separated and hyphenated spellings.
 - Follow-up work can reopen a completed task plan without resetting turn budgets.
   Failed task-list reads no longer appear to clear the plan.
 - Task displays and tool output retain session context more reliably during

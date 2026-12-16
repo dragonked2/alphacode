@@ -1350,6 +1350,7 @@ pub struct ProviderConfig {
     /// Seconds to wait for HTTP streaming response headers.
     pub stream_response_header_timeout_secs: u64,
     /// Maximum attempts before a streaming request has produced output, including the initial attempt.
+    /// Default and upper limit: 30. Successful requests leave a fresh budget for the next request.
     pub stream_max_attempts: u32,
 }
 
@@ -1377,7 +1378,7 @@ impl Default for ProviderConfig {
             stream_response_header_timeout_secs: 600,
             // Give transient streaming provider failures more recovery room;
             // the value is still clamped by the provider retry policy.
-            stream_max_attempts: 5,
+            stream_max_attempts: 30,
         }
     }
 }

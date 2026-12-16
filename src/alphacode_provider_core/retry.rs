@@ -79,25 +79,21 @@ use crate::alphacode_provider_core::transport::{
 /// the request is surfaced as failed, while remaining finite and backoff-bound.
 pub const MAX_ATTEMPTS: u32 = 5;
 
+/// Maximum consecutive attempts for provider streaming requests. Each new
+/// request starts a fresh budget; HTTP tools retain their shorter policy.
+pub const MAX_STREAM_ATTEMPTS: u32 = 30;
+
 /// Bound retries for streaming providers independently of ordinary HTTP tools.
 pub(crate) fn stream_max_attempts() -> u32 {
     crate::config::config()
         .provider
         .stream_max_attempts
-        .clamp(1, 10)
+        .clamp(1, MAX_STREAM_ATTEMPTS)
 }
 
-/// GraphRouter gets an extended budget, while other streaming routes still
-/// receive several bounded retries so a brief provider burst does not end the
-/// task after a single failed reconnect.
-pub(crate) fn stream_rate_limit_retry_budget(provider_name: &str) -> u32 {
-    if provider_name
-        .eq_ignore_ascii_case(crate::alphacode_provider_metadata::GRAPHROUTER_DISPLAY_NAME)
-    {
-        20
-    } else {
-        3
-    }
+/// Turn-level recovery is bounded separately from a single HTTP request.
+pub(crate) fn stream_rate_limit_retry_budget(_provider_name: &str) -> u32 {
+    MAX_STREAM_ATTEMPTS
 }
 
 /// Stream runtimes attach this context when their attempt budget runs out.
@@ -131,7 +127,7 @@ pub const BASE_DELAY_RATE_LIMIT_MS: u64 = 5_000;
 /// opt out of non-idempotent retries just leave `retry_non_idempotent` false.
 #[derive(Clone)]
 pub struct RetryPolicy {
-    /// Maximum number of attempts (initial + retries). Clamped to `[1, 8]`.
+    /// Maximum number of attempts (initial + retries). Clamped to `[1, 30]`.
     pub max_attempts: u32,
     /// Allow retrying `POST` requests. Defaults to `false`. Streaming
     /// provider requests that need to retry mid-stream should set this.
@@ -180,13 +176,13 @@ impl RetryPolicy {
         }
     }
 
-    /// Provider-streaming policy: 3 attempts, treats `POST` as retryable
+    /// Provider-streaming policy: configured attempts (30 by default), treats `POST` as retryable
     /// because every shipped provider supports either resuming from a
     /// `previous_*_id` or replaying the same body twice. Strict callers
     /// should pass `retry_non_idempotent = false`.
     pub fn for_streaming() -> Self {
         Self {
-            max_attempts: MAX_ATTEMPTS,
+            max_attempts: stream_max_attempts(),
             retry_non_idempotent: true,
             initial_response_timeout: Duration::from_secs(30),
             on_retry: None,
@@ -200,7 +196,7 @@ impl RetryPolicy {
     }
 
     fn attempts(&self) -> u32 {
-        self.max_attempts.clamp(1, 8)
+        self.max_attempts.clamp(1, MAX_STREAM_ATTEMPTS)
     }
 
     fn is_idempotent(&self, method: &Method) -> bool {
@@ -768,6 +764,24 @@ pub fn policy_with_tui_toast(base: RetryPolicy) -> RetryPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_budget_supports_thirty_without_expanding_http_tool_defaults() {
+        assert_eq!(
+            crate::alphacode_config_types::ProviderConfig::default().stream_max_attempts,
+            30
+        );
+        let mut policy = RetryPolicy {
+            max_attempts: 30,
+            ..RetryPolicy::default()
+        };
+        assert_eq!(policy.attempts(), 30);
+        policy.max_attempts = u32::MAX;
+        assert_eq!(policy.attempts(), 30);
+        policy.max_attempts = 0;
+        assert_eq!(policy.attempts(), 1);
+        assert_eq!(RetryPolicy::for_http_tools().attempts(), 3);
+    }
 
     #[test]
     fn retry_logs_keep_endpoint_without_url_credentials_or_payloads() {

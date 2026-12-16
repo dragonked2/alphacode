@@ -214,7 +214,8 @@ impl Agent {
     /// Turn-level recovery budget for errors that the provider did not retry.
     // Provider hiccups should not terminate a legitimate long task. Retries
     // remain bounded and use the existing backoff/checkpoint path.
-    pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 = 5;
+    pub(crate) const MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS: u32 =
+        crate::alphacode_provider_core::retry::MAX_STREAM_ATTEMPTS;
 
     /// A clean, empty first reply can be a transient upstream failure.
     /// Repeat the unmodified prompt once, without writing a synthetic user
@@ -326,7 +327,8 @@ impl Agent {
         use crate::alphacode_provider_core::retry::{embedded_http_status, is_hard_quota_error};
 
         let lower = error.to_ascii_lowercase();
-        if is_hard_quota_error(&lower)
+        if crate::alphacode_provider_core::retry::stream_retry_exhausted(error)
+            || is_hard_quota_error(&lower)
             || Self::is_guardrail_stop_reason(Some(&lower))
             || is_content_policy_rejection(&lower)
             || crate::provider::error_looks_like_credential_failure(error)
@@ -504,12 +506,9 @@ impl Agent {
     ///
     /// Reuses the existing conversation unless partial assistant output was
     /// committed and the model needs a continuation cue. Transient errors are
-    /// retried at a fixed 3s interval for as long as the caller keeps the turn
-    /// alive: provider outages and rate-limit windows routinely outlast any
-    /// small attempt budget, and ending the turn early loses the work. The
-    /// turn stays cancellable while waiting, and the autonomous budget still
-    /// bounds total runtime; non-transient errors stop immediately instead of
-    /// consuming that time.
+    /// retried at a fixed 3s interval, up to 30 consecutive recoveries. A
+    /// successful response replenishes that budget. The turn stays cancellable
+    /// while waiting; non-transient errors stop immediately.
     ///
     /// Returns `Ok(None)` (i.e. *do not* retry) for non-transient errors and
     /// for an exhausted nested provider retry. Both cases log a clear reason
@@ -1222,14 +1221,12 @@ pub(crate) fn provider_error_continuation_delay(
     {
         return None;
     }
-    // Saturation guard, not a practical limit: at one retry every 3s this is
-    // ~400 years, so transient errors retry until the turn is cancelled or the
-    // autonomous budget expires. The check also keeps `attempts += 1` from
-    // overflowing in debug builds if the counter is ever reused across turns.
-    let budget = u32::MAX;
+    // Count consecutive failures only. A completed provider response resets
+    // the caller's counter so an earlier outage cannot exhaust a later one.
+    let budget = Agent::MAX_PROVIDER_ERROR_CONTINUATION_ATTEMPTS;
     if *attempts >= budget {
         logging::warn(&format!(
-            "Transient provider error retry counter saturated after {} attempts: {}",
+            "Transient provider error retry limit reached after {} attempts: {}",
             attempts, error
         ));
         return None;
@@ -1292,6 +1289,39 @@ mod recovery_fixture_tests {
 #[cfg(test)]
 mod provider_error_tests {
     use super::*;
+
+    #[test]
+    fn provider_recovery_stops_at_thirty_consecutive_failures() {
+        let mut attempts = 0;
+        for expected in 1..=30 {
+            assert_eq!(
+                provider_error_continuation_delay(
+                    "connection reset by peer",
+                    "GraphRouter",
+                    &mut attempts
+                ),
+                Some(3)
+            );
+            assert_eq!(attempts, expected);
+        }
+        assert_eq!(
+            provider_error_continuation_delay(
+                "connection reset by peer",
+                "GraphRouter",
+                &mut attempts
+            ),
+            None
+        );
+        assert_eq!(attempts, 30);
+    }
+
+    #[test]
+    fn exhausted_stream_budget_cannot_start_another_busy_retry_loop() {
+        let error =
+            "Provider request retry limit reached after 30 attempts: HTTP 503 service unavailable";
+        assert!(!Agent::is_provider_busy_error(error));
+        assert!(!Agent::is_transient_provider_error(error));
+    }
 
     #[test]
     fn one_hour_cooldown_keeps_turn_recoverable_with_fixed_delay() {

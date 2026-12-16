@@ -924,6 +924,8 @@ impl App {
                                         }
                                     }
                                     StreamEvent::MessageEnd { .. } => {
+                                        provider_busy_retries = 0;
+                                        network_retry_available = !provider_manages_tools;
                                         self.pause_streaming_tps(true);
                                         self.stream_message_ended = true;
                                         saw_message_end = true;
