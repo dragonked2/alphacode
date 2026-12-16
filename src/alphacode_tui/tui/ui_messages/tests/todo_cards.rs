@@ -716,7 +716,12 @@ Plan: {"notes":"Goals: {}"}
 Goals: [{"detail":"Plan updates: []"}]
 Plan updates: {"previous":{}}
 Goal updates: []"#;
-    assert!(parse_todo_tool_output(payload, true).unwrap().goal_updates.is_empty());
+    assert!(
+        parse_todo_tool_output(payload, true)
+            .unwrap()
+            .goal_updates
+            .is_empty()
+    );
     assert!(parse_todo_tool_output("[42]", true).is_none());
     assert!(parse_todo_tool_output("[] Plan: {", true).is_none());
 }

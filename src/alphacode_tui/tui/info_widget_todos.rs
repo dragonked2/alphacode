@@ -543,7 +543,10 @@ fn progress_line(counts: TodoCounts, width: u16, min_bar: usize) -> Option<Line<
 
 /// Normalize a todo's group label, treating empty/whitespace as ungrouped.
 fn todo_group_key(todo: &crate::todo::TodoItem) -> Option<&str> {
-    todo.group.as_deref().map(str::trim).filter(|key| !key.is_empty())
+    todo.group
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
 }
 
 type TodoGroup<'a> = (Option<&'a str>, Vec<&'a crate::todo::TodoItem>);
@@ -883,7 +886,10 @@ fn render_grouped_todo_lines(
             push_todo_item_line(&mut lines, todo, inner, opts);
         }
         shown += visible;
-        hidden_done += sorted[visible..].iter().filter(|t| t.status == "completed").count();
+        hidden_done += sorted[visible..]
+            .iter()
+            .filter(|t| t.status == "completed")
+            .count();
     }
     (lines, shown, hidden_done)
 }
@@ -1007,9 +1013,9 @@ fn render_todos_body(
             // bring the first active group forward without reordering its peers.
             if counts.in_progress > 0
                 && counts.total + groups.len() > rows.min(item_cap)
-                && let Some(index) = groups.iter().position(|(_, items)| {
-                    items.iter().any(|item| item.status == "in_progress")
-                })
+                && let Some(index) = groups
+                    .iter()
+                    .position(|(_, items)| items.iter().any(|item| item.status == "in_progress"))
             {
                 groups[..=index].rotate_right(1);
             }

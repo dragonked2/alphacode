@@ -377,7 +377,11 @@ fn a_pinned_widget_that_never_returns_releases_its_rows() {
 #[test]
 fn narrow_session_summary_prefers_active_work_and_excludes_cancelled_tasks() {
     let mut data = session_data();
-    for (title, status) in [("Old", "cancelled"), ("Done", "completed"), ("Current", "in_progress")] {
+    for (title, status) in [
+        ("Old", "cancelled"),
+        ("Done", "completed"),
+        ("Current", "in_progress"),
+    ] {
         data.todos.push(TodoItem {
             content: title.into(),
             status: status.into(),

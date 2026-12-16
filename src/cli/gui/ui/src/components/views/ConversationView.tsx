@@ -1207,9 +1207,6 @@ function ThinkingProcessCard({
     return () => observer.disconnect();
   }, [isThinking, collapsed]);
 
-  return () => window.cancelAnimationFrame(frame);
-  }, [thinking, isThinking, collapsed]);
-
   return (
     <div className="group/think w-full min-w-0 mb-1">
       <div className="flex min-w-0 items-center gap-1">

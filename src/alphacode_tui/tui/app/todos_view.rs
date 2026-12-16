@@ -71,7 +71,8 @@ impl App {
     /// Refresh only an explicitly opened card. The Session widget owns
     /// automatic todo display, so ordinary ticks never create chat rows.
     pub(super) fn refresh_todo_card_if_needed(&mut self) -> bool {
-        if self.todo_card_rendered_hash == 0 || self.todo_card_dismissed
+        if self.todo_card_rendered_hash == 0
+            || self.todo_card_dismissed
             || self
                 .todo_card_probed_at
                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
@@ -113,7 +114,10 @@ impl App {
 
     fn current_todos(&self, session_id: Option<&str>) -> Vec<TodoItem> {
         if self.is_remote {
-            return self.pushed_todos().map(|data| data.todos.clone()).unwrap_or_default();
+            return self
+                .pushed_todos()
+                .map(|data| data.todos.clone())
+                .unwrap_or_default();
         }
         load_current_session_todos(session_id)
     }

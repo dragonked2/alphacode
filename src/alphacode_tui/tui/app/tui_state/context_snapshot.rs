@@ -12,7 +12,9 @@ impl App {
         const TTL: Duration = Duration::from_millis(250);
 
         let session_key = if self.is_remote {
-            self.remote_session_id.as_deref().unwrap_or(&self.session.id)
+            self.remote_session_id
+                .as_deref()
+                .unwrap_or(&self.session.id)
         } else {
             self.session.id.as_str()
         };

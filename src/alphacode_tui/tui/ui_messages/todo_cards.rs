@@ -71,13 +71,15 @@ pub(super) struct ParsedTodoToolOutput {
 /// plan text and dependencies that are already owned by Session.
 fn skip_json_value(input: &str) -> Option<&str> {
     let input = input.trim_start();
-    let mut stream = serde_json::Deserializer::from_str(input)
-        .into_iter::<serde::de::IgnoredAny>();
+    let mut stream = serde_json::Deserializer::from_str(input).into_iter::<serde::de::IgnoredAny>();
     stream.next()?.ok()?;
     Some(input.get(stream.byte_offset()..)?.trim_start())
 }
 
-pub(super) fn parse_todo_tool_output(content: &str, known_todo: bool) -> Option<ParsedTodoToolOutput> {
+pub(super) fn parse_todo_tool_output(
+    content: &str,
+    known_todo: bool,
+) -> Option<ParsedTodoToolOutput> {
     let content = strip_todo_tool_output_headers(content);
     let first = content.strip_prefix('[')?.trim_start();
     if !first.starts_with('{') && !first.starts_with(']') {
@@ -88,8 +90,8 @@ pub(super) fn parse_todo_tool_output(content: &str, known_todo: bool) -> Option<
     } else {
         // Without paired tool metadata, an arbitrary JSON array may belong
         // to another tool. Require the original typed shape before hiding it.
-        let mut stream = serde_json::Deserializer::from_str(content)
-            .into_iter::<Vec<crate::todo::TodoItem>>();
+        let mut stream =
+            serde_json::Deserializer::from_str(content).into_iter::<Vec<crate::todo::TodoItem>>();
         stream.next()?.ok()?;
         content.get(stream.byte_offset()..)?.trim_start()
     };

@@ -197,7 +197,12 @@ pub(super) fn wrap_input_segments(
 
 pub(crate) fn compute_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegment> {
     let mut segments = Vec::new();
-    append_input_segments(input, line_width, WrappedInputSegment::new(0, 0, 0, 0), &mut segments);
+    append_input_segments(
+        input,
+        line_width,
+        WrappedInputSegment::new(0, 0, 0, 0),
+        &mut segments,
+    );
     segments
 }
 

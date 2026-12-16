@@ -38,7 +38,11 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
             spans.push(Span::styled(
                 format!(
                     "  {}{}/{}",
-                    if data.observed_context_tokens.is_none() { "≈" } else { "" },
+                    if data.observed_context_tokens.is_none() {
+                        "≈"
+                    } else {
+                        ""
+                    },
                     overscroll_format_tokens(used),
                     overscroll_format_tokens(limit)
                 ),
@@ -153,7 +157,8 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
             && total_width >= usize::from(stats.width) + 48
         {
             if !spans.is_empty() {
-                spans = overscroll_truncate_spans(spans, total_width - usize::from(stats.width) - 3);
+                spans =
+                    overscroll_truncate_spans(spans, total_width - usize::from(stats.width) - 3);
                 spans.push(sep());
             }
             spans.extend(stats.spans);
@@ -346,8 +351,12 @@ fn context_without_meter(
     match data.context_reading()? {
         ContextReading::Updating if width < 20 => Some("Ctx …".into()),
         ContextReading::Updating => Some("Context updating".into()),
-        ContextReading::Estimated(value) => Some(format!("{label} ≈{}", overscroll_format_tokens(value))),
-        ContextReading::Reported(value) => Some(format!("{label} {}", overscroll_format_tokens(value))),
+        ContextReading::Estimated(value) => {
+            Some(format!("{label} ≈{}", overscroll_format_tokens(value)))
+        }
+        ContextReading::Reported(value) => {
+            Some(format!("{label} {}", overscroll_format_tokens(value)))
+        }
     }
 }
 

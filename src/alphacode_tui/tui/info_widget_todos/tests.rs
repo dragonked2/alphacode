@@ -799,10 +799,17 @@ fn tiny_grouped_panels_respect_height_and_show_current_work() {
     panel.todos[1].content = "Current task".into();
     for height in 0..=4 {
         let area = Rect::new(0, 0, 36, height);
-        for lines in [render_todos_widget(&panel, area), render_todos_expanded(&panel, area)] {
+        for lines in [
+            render_todos_widget(&panel, area),
+            render_todos_expanded(&panel, area),
+        ] {
             assert!(lines.len() <= usize::from(height));
             if height >= 2 {
-                assert!(lines.iter().any(|line| line_text(line).contains("Current task")));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line_text(line).contains("Current task"))
+                );
             }
         }
     }

@@ -2366,20 +2366,30 @@ fn session_summary(data: &InfoWidgetData, width: u16, show_focus: bool) -> Line<
     if !show_focus {
         return Line::from(Span::styled(
             truncate_smart(&label, usize::from(width)),
-            Style::default().fg(crate::alphacode_tui_style::theme::header_name_color()).bold(),
+            Style::default()
+                .fg(crate::alphacode_tui_style::theme::header_name_color())
+                .bold(),
         ));
     }
-    let focus = data.todos.iter().find(|todo| todo.status == "in_progress")
-        .or_else(|| data.todos.iter().find(|todo| {
-            todo.status == "pending" && todo.blocked_by.is_empty()
-        }));
-    let title = focus.map(|todo| todo.content.as_str())
+    let focus = data
+        .todos
+        .iter()
+        .find(|todo| todo.status == "in_progress")
+        .or_else(|| {
+            data.todos
+                .iter()
+                .find(|todo| todo.status == "pending" && todo.blocked_by.is_empty())
+        });
+    let title = focus
+        .map(|todo| todo.content.as_str())
         .or_else(|| session_identity(data).map(|(_, title)| title))
         .unwrap_or_default();
     let room = usize::from(width).saturating_sub(label.width() + 3);
     let mut spans = vec![Span::styled(
         label,
-        Style::default().fg(crate::alphacode_tui_style::theme::header_name_color()).bold(),
+        Style::default()
+            .fg(crate::alphacode_tui_style::theme::header_name_color())
+            .bold(),
     )];
     if room > 0 && !title.is_empty() {
         let first = title.lines().next().unwrap_or_default().trim();

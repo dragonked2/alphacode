@@ -420,7 +420,9 @@ impl Agent {
         // Only a delivered user instruction reopens completed work. Background
         // notifications and system reminders must not restart a finished task.
         if self.budget_enforcer.done_latched()
-            && injected.iter().any(|item| item.source == SoftInterruptSource::User)
+            && injected
+                .iter()
+                .any(|item| item.source == SoftInterruptSource::User)
         {
             self.budget_enforcer.note_todo_baseline(true, true);
         }

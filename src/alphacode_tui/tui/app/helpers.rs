@@ -106,7 +106,10 @@ pub(crate) fn refresh_todos_cache_now(session_id: &str) {
         return;
     };
     if let Ok(mut cache) = TODOS_CACHE.lock() {
-        if cache.get(session_id).is_some_and(|(updated, _, _)| *updated >= started) {
+        if cache
+            .get(session_id)
+            .is_some_and(|(updated, _, _)| *updated >= started)
+        {
             return;
         }
         cache.insert(
@@ -120,13 +123,15 @@ pub(crate) fn refresh_todos_cache_now(session_id: &str) {
 pub(crate) fn set_todos_cache_from_local_event(session_id: &str, todos: Vec<TodoItem>) {
     if let Ok(mut cache) = TODOS_CACHE.lock() {
         let entry = cache.entry(session_id.to_owned()).or_insert_with(|| {
-            (std::time::Instant::now(), SessionTodoSnapshot::default(), false)
+            (
+                std::time::Instant::now(),
+                SessionTodoSnapshot::default(),
+                false,
+            )
         });
         let (updated, snapshot, refreshing) = entry;
-        snapshot.title = crate::todo::session_title_from_intention(
-            &todos,
-            snapshot.user_intention.as_deref(),
-        );
+        snapshot.title =
+            crate::todo::session_title_from_intention(&todos, snapshot.user_intention.as_deref());
         snapshot.todos = todos;
         *updated = std::time::Instant::now();
         *refreshing = false;
@@ -654,13 +659,18 @@ pub(super) fn gather_memory_info(
         if !memory_enabled || !sidecar_available {
             info.sidecar_model = None;
         }
-        (info.disabled || info.total_count > 0 || info.activity.is_some()
-            || info.sidecar_model.is_some()).then_some(info)
+        (info.disabled
+            || info.total_count > 0
+            || info.activity.is_some()
+            || info.sidecar_model.is_some())
+        .then_some(info)
     };
     let Ok(mut guard) = CACHE.lock() else {
         return present(None);
     };
-    let cached = guard.as_ref().filter(|entry| entry.directory == working_dir);
+    let cached = guard
+        .as_ref()
+        .filter(|entry| entry.directory == working_dir);
     let value = cached.and_then(|entry| entry.value.clone());
     if cached.is_some_and(|entry| entry.refreshing || entry.updated.elapsed() < TTL) {
         drop(guard);
@@ -679,7 +689,8 @@ pub(super) fn gather_memory_info(
         let result = gather_memory_info_inner(working_dir.clone());
         if let Ok(mut guard) = CACHE.lock()
             && let Some(entry) = guard.as_mut()
-            && entry.directory == working_dir && entry.updated == started
+            && entry.directory == working_dir
+            && entry.updated == started
         {
             entry.value = result;
             entry.updated = Instant::now();

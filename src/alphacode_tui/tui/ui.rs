@@ -3354,16 +3354,23 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     // Keep the Session summary attached to the composer on narrow terminals.
     // The context meter always has first claim on the row directly below it.
     let session_strip_height = if remaining > 0
-            && pinned_info_width.is_none()
-            && chat_area.width >= 20
-            && app.info_widget_overlays_enabled()
-            && !swarm_page_active
-            && info_widget::is_enabled()
-            && crate::config::config().display.info_widget_position
-                == crate::config::InfoWidgetPosition::Pinned
-            && (!widget_data.todos.is_empty()
-                || widget_data.session_title.as_deref().is_some_and(|s| !s.trim().is_empty())
-                || widget_data.goal.as_deref().is_some_and(|s| !s.trim().is_empty())) {
+        && pinned_info_width.is_none()
+        && chat_area.width >= 20
+        && app.info_widget_overlays_enabled()
+        && !swarm_page_active
+        && info_widget::is_enabled()
+        && crate::config::config().display.info_widget_position
+            == crate::config::InfoWidgetPosition::Pinned
+        && (!widget_data.todos.is_empty()
+            || widget_data
+                .session_title
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || widget_data
+                .goal
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
+    {
         info_widget::compact_session_height(&widget_data, remaining)
     } else {
         0
@@ -3841,12 +3848,20 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     );
 
     if overscroll_height > 0 {
-        let meter = Rect { height: 1, ..chunks[CHUNK_OVERSCROLL] };
+        let meter = Rect {
+            height: 1,
+            ..chunks[CHUNK_OVERSCROLL]
+        };
         input_ui::draw_overscroll_status(frame, app, &widget_data, meter);
     }
     if session_strip_height > 0 {
         let footer = chunks[CHUNK_OVERSCROLL];
-        let area = Rect::new(footer.x, footer.y + overscroll_height, footer.width, session_strip_height);
+        let area = Rect::new(
+            footer.x,
+            footer.y + overscroll_height,
+            footer.width,
+            session_strip_height,
+        );
         let lines = info_widget::compact_session_lines(&widget_data, area);
         frame.render_widget(Paragraph::new(lines), area);
     }
@@ -3883,7 +3898,10 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         if pinned_info_column.is_none() {
             if session_strip_height > 0 {
                 placements.retain(|placement| {
-                    !matches!(placement.kind, info_widget::WidgetKind::Overview | info_widget::WidgetKind::Todos)
+                    !matches!(
+                        placement.kind,
+                        info_widget::WidgetKind::Overview | info_widget::WidgetKind::Todos
+                    )
                 });
             }
             let candidate_count = placements.len();

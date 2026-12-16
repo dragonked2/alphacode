@@ -245,7 +245,8 @@ impl super::Agent {
         // behavior, but never infer a write from a read or rejected update.
         if metadata
             .and_then(|value| value.get("todo_list_written"))
-            .and_then(serde_json::Value::as_bool) == Some(false)
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
         {
             return;
         }
@@ -578,7 +579,15 @@ mod tests {
         }
         // Action tools are still refused: the latch must keep its anchor
         // against a finished turn inventing more work.
-        for tool in ["bash", "skill_manage", "write", "edit", "http", "browser", "alphagrep"] {
+        for tool in [
+            "bash",
+            "skill_manage",
+            "write",
+            "edit",
+            "http",
+            "browser",
+            "alphagrep",
+        ] {
             assert!(
                 !done_latch_exempt_tool(tool),
                 "{tool} must remain gated while the done latch is engaged"

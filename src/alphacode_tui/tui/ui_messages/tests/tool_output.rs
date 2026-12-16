@@ -274,7 +274,10 @@ fn render_tool_message_keeps_error_summary_when_details_hidden() {
         let mut failure = msg.clone();
         failure.content = format!("Error: {reason}");
         let rows = render_tool_message(&failure, 64, crate::config::DiffDisplayMode::Off);
-        let text = rows.iter().map(|row| extract_line_text(row)).collect::<String>();
+        let text = rows
+            .iter()
+            .map(|row| extract_line_text(row))
+            .collect::<String>();
         assert!(text.contains(expected), "{text}");
     }
 }
