@@ -31,8 +31,9 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ### Validation
 
-- Checks, tests, benchmarks, and compilation were skipped at the user's request.
-  Performance improvements have not been benchmarked for this release.
+- Local checks, tests, benchmarks, and compilation were skipped at the user's
+  request. Publication uses the repository's GitHub CI and release gates.
+  Performance improvements have not been benchmarked locally for this release.
 
 ## [1.1.45]
 
