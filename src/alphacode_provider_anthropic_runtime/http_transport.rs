@@ -28,6 +28,9 @@ pub(super) async fn run_stream_with_retries(
 
     let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
     for attempt in 0..max_attempts {
+        if tx.is_closed() {
+            return;
+        }
         if attempt > 0 {
             // Backoff: prefer the server's Retry-After hint, otherwise fall back
             // to the unified retry policy (5s base for rate limits, 1s base for
@@ -47,7 +50,9 @@ pub(super) async fn run_stream_with_retries(
             {
                 tracing::debug!("Failed to send retry phase event: {}", e);
             }
-            tokio::time::sleep(delay).await;
+            if !crate::alphacode_provider_core::retry::wait_for_stream_retry(&tx, delay).await {
+                return;
+            }
             crate::alphacode_base::logging::info(&format!(
                 "Retrying Anthropic API request (attempt {}/{})",
                 attempt + 1,

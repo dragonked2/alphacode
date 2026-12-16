@@ -303,13 +303,18 @@ pub(super) async fn run_stream_with_retries(
 
     let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
     for attempt in 0..max_attempts {
+        if tx.is_closed() {
+            return;
+        }
         if attempt > 0 {
             let delay = crate::alphacode_provider_core::retry_after::retry_delay(
                 attempt,
                 RETRY_BASE_DELAY_MS,
                 next_retry_delay.take(),
             );
-            tokio::time::sleep(delay).await;
+            if !crate::alphacode_provider_core::retry::wait_for_stream_retry(&tx, delay).await {
+                return;
+            }
             // A repaired attempt can fail later in the stream. Keep it
             // repaired when replaying, including a newly learned rejection.
             if stream_usage_support

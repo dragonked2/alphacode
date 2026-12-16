@@ -11,12 +11,12 @@
 //! `GET /v1/models` endpoint on the same origin. The runtime is registered
 //! with `crate::alphacode_base::provider::external` by the composition root.
 
-use crate::alphacode_provider_core::request_audit::AuditedSend as _;
 use crate::alphacode_base::auth::zcode as zcode_auth;
 use crate::alphacode_message_types::{Message as ChatMessage, StreamEvent, ToolDefinition};
 use crate::alphacode_provider_anthropic::{
     ApiRequest, build_system_param, format_messages, format_tools,
 };
+use crate::alphacode_provider_core::request_audit::AuditedSend as _;
 use crate::alphacode_provider_core::{EventStream, Provider};
 use crate::alphacode_provider_zcode::{
     DEFAULT_MODEL, DISPLAY_NAME, MESSAGES_URL, MODELS, MODELS_URL, normalize_model_id,
@@ -281,6 +281,9 @@ impl ZcodeProvider {
 
         let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
         for attempt in 0..max_attempts {
+            if tx.is_closed() {
+                return;
+            }
             if attempt > 0 {
                 let delay = crate::alphacode_provider_core::retry_after::retry_delay(
                     attempt,
@@ -301,7 +304,9 @@ impl ZcodeProvider {
                         },
                     }))
                     .await;
-                tokio::time::sleep(delay).await;
+                if !crate::alphacode_provider_core::retry::wait_for_stream_retry(&tx, delay).await {
+                    return;
+                }
             }
 
             let token = match zcode_auth::project_access_token(&self.client).await {
@@ -362,10 +367,12 @@ impl ZcodeProvider {
 
             if !status.is_success() {
                 use crate::alphacode_provider_core::retry_after::{
-                    error_with_retry_after, requires_manual_retry, retry_after, retry_after_from_error,
+                    error_with_retry_after, requires_manual_retry, retry_after,
+                    retry_after_from_error,
                 };
                 let hint = retry_after(response.headers());
-                let body = crate::alphacode_base::util::http_error_body(response, "HTTP error").await;
+                let body =
+                    crate::alphacode_base::util::http_error_body(response, "HTTP error").await;
                 let error = error_with_retry_after(
                     format!("ZCode API error (HTTP {status}): {body}"),
                     hint,
@@ -377,7 +384,10 @@ impl ZcodeProvider {
                     continue;
                 }
                 let error = if retryable && attempt + 1 == max_attempts {
-                    crate::alphacode_provider_core::retry::stream_retry_limit_reached(error, max_attempts)
+                    crate::alphacode_provider_core::retry::stream_retry_limit_reached(
+                        error,
+                        max_attempts,
+                    )
                 } else {
                     error
                 };
@@ -429,7 +439,6 @@ impl ZcodeProvider {
 
 fn is_retryable_error(error_str: &str) -> bool {
     crate::alphacode_provider_core::retry::is_retryable_message(error_str)
-
 }
 
 // ---------------------------------------------------------------------------

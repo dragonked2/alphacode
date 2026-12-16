@@ -83,6 +83,19 @@ pub const MAX_ATTEMPTS: u32 = 5;
 /// request starts a fresh budget; HTTP tools retain their shorter policy.
 pub const MAX_STREAM_ATTEMPTS: u32 = 30;
 
+/// Stop waiting as soon as the consumer cancels the stream. Longer retry
+/// budgets must not keep issuing requests after the user has stopped a turn.
+pub(crate) async fn wait_for_stream_retry<T>(
+    tx: &tokio::sync::mpsc::Sender<T>,
+    delay: Duration,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = tx.closed() => false,
+        _ = tokio::time::sleep(delay) => true,
+    }
+}
+
 /// Bound retries for streaming providers independently of ordinary HTTP tools.
 pub(crate) fn stream_max_attempts() -> u32 {
     crate::config::config()
@@ -764,6 +777,22 @@ pub fn policy_with_tui_toast(base: RetryPolicy) -> RetryPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stream_cancellation_interrupts_retry_backoff() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<()>(1);
+        let waiting = wait_for_stream_retry(&tx, Duration::from_secs(180));
+        let cancel = async {
+            tokio::task::yield_now().await;
+            drop(rx);
+        };
+        let (retry, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(waiting, cancel)
+        })
+        .await
+        .expect("cancelled stream must not wait for backoff");
+        assert!(!retry);
+    }
 
     #[test]
     fn streaming_budget_supports_thirty_without_expanding_http_tool_defaults() {

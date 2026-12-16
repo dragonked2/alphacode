@@ -324,6 +324,9 @@ impl Provider for OpenAIProvider {
 
                 let max_attempts = crate::alphacode_provider_core::retry::stream_max_attempts();
                 for attempt in 0..max_attempts {
+                    if tx.is_closed() {
+                        return;
+                    }
                     if attempt > 0 {
                         emit_connection_phase(
                             &tx,
@@ -343,7 +346,11 @@ impl Provider for OpenAIProvider {
                             attempt - 1,
                             next_retry_delay.take(),
                         );
-                        tokio::time::sleep(delay).await;
+                        if !crate::alphacode_provider_core::retry::wait_for_stream_retry(&tx, delay)
+                            .await
+                        {
+                            return;
+                        }
                         crate::alphacode_base::logging::info(&format!(
                             "Retrying OpenAI API request (attempt {}/{})",
                             attempt + 1,
