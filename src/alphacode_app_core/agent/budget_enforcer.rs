@@ -284,12 +284,11 @@ impl BudgetEnforcer {
     /// itself, engage the latch — the user's new request must not be
     /// blocked by work that was finished before they sent it.
     pub fn note_todo_baseline(&mut self, has_todos: bool, all_completed: bool) {
+        // A user follow-up can start a fresh task inside the same turn.
+        // Keep call budgets, repetition history and checkpoint intact.
         self.todo_baseline_seen = true;
-        if !(has_todos && all_completed) {
-            // The turn started with open (or no) tracked work: any later
-            // fully-completed observation is this turn's own finish line.
-            self.todo_baseline_was_open = true;
-        }
+        self.todo_baseline_was_open = !(has_todos && all_completed);
+        self.done_latched = false;
     }
 
     /// Feed a todo-list state observed after one of this turn's own todo
@@ -320,7 +319,13 @@ impl BudgetEnforcer {
             self.todo_baseline_seen = true;
             self.todo_baseline_was_open = true;
         }
-        if has_todos && !all_completed {
+        if !has_todos {
+            // A confirmed clear removes the completed plan.
+            self.done_latched = false;
+            self.todo_baseline_was_open = true;
+            return false;
+        }
+        if !all_completed {
             // The list currently holds open work observed after one of
             // this turn's own writes: whatever the turn started with,
             // it now has its own finish line. (Without this, a stale
@@ -335,7 +340,7 @@ impl BudgetEnforcer {
             }
             return false;
         }
-        if has_todos && all_completed && self.todo_baseline_was_open && !self.done_latched {
+        if self.todo_baseline_was_open && !self.done_latched {
             self.done_latched = true;
             return true;
         }
@@ -893,6 +898,22 @@ mod tests {
         assert!(enforcer.done_latched());
         // And a fresh turn releases it.
         enforcer.begin_turn(None);
+        assert!(!enforcer.done_latched());
+    }
+
+    #[test]
+    fn follow_up_replaces_completed_baseline_without_resetting_turn_budget() {
+        let mut enforcer = BudgetEnforcer::new();
+        enforcer.note_todo_baseline(true, false);
+        enforcer.phase_calls = 7;
+        assert!(enforcer.observe_todo_completion(true, true));
+        enforcer.note_todo_baseline(true, true);
+        assert!(!enforcer.done_latched());
+        assert_eq!(enforcer.phase_calls, 7);
+        assert!(!enforcer.observe_todo_completion(true, true));
+        assert!(!enforcer.observe_todo_completion(true, false));
+        assert!(enforcer.observe_todo_completion(true, true));
+        assert!(!enforcer.observe_todo_completion(false, false));
         assert!(!enforcer.done_latched());
     }
 

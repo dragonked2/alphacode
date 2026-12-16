@@ -33,10 +33,14 @@ export function findOutput(text: string, query: string, current: number | null, 
   const wrapped = offset < 0 && current !== null;
   if (wrapped) offset = backwards ? text.lastIndexOf(query) : text.indexOf(query);
   if (offset < 0) return null;
-  let page = Math.floor(offset / OUTPUT_PAGE_SIZE);
-  // A preceding newline can move the next page's start up to 511 units left.
-  if (offset >= boundary(text, (page + 1) * OUTPUT_PAGE_SIZE)) page++;
-  return { offset, page, wrapped };
+  return { offset, page: outputPageAt(text, offset), wrapped };
+}
+
+/** A line near the end of a growing page can migrate when the next page
+ * appears. Keep the selected offset stable without scanning the log again. */
+export function outputPageAt(text: string, offset: number): number {
+  const page = Math.floor(offset / OUTPUT_PAGE_SIZE);
+  return offset >= boundary(text, (page + 1) * OUTPUT_PAGE_SIZE) ? page + 1 : page;
 }
 
 export function outputHighlight(text: string, page: number, offset: number, query: string) {

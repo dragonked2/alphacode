@@ -53,15 +53,14 @@ pub struct DisplayConfig {
     pub latex_rendering: LatexRenderingMode,
     /// Pin read images to side pane (default: true)
     pub pin_images: bool,
-    /// Pin the full session todo list to the top of the chat transcript while
-    /// it scrolls, like the sticky previous-prompt preview (default: false)
+    /// Legacy setting accepted for compatibility. Live todos now appear in Session.
     #[serde(default)]
     pub pin_todos: bool,
     /// Show the info widget panel when the TUI starts (default: true). The
     /// panel's toggle key and its `[x]` still show/hide it per window.
     #[serde(default = "default_true")]
     pub info_widget: bool,
-    /// Where the info widget panel is drawn: "flow" (default) floats in the
+    /// Where the info widget panel is drawn: "flow" floats in the
     /// transcript's empty margin, "pinned" keeps it in a fixed right column.
     /// Pinned needs a chat area of at least 100 columns and falls back to flow
     /// below that.
@@ -147,7 +146,7 @@ pub struct DisplayConfig {
     #[serde(default = "default_true")]
     pub external_sessions: bool,
     /// When to show the overscroll status line below the input
-    /// (off/on/overscroll, default: overscroll). "overscroll" is the elastic
+    /// (off/on/overscroll, default: on). "overscroll" is the elastic
     /// reveal when scrolling past the bottom, "on" keeps it always visible.
     #[serde(
         default,

@@ -1600,14 +1600,17 @@ impl Skill {
         self.list_references()
             .into_iter()
             .map(|name| {
-                let description = self
-                    .reference_files
-                    .get(name)
-                    .map(|body| reference_description(body))
-                    .unwrap_or_default();
+                let description = self.reference_description(name).unwrap_or_default();
                 (name, description)
             })
             .collect()
+    }
+
+    /// One-line description for a single reference file, when present.
+    pub fn reference_description(&self, name: &str) -> Option<String> {
+        self.reference_files
+            .get(name)
+            .map(|body| reference_description(body))
     }
 
     /// Load additional files from the skill directory
@@ -1999,19 +2002,24 @@ fn normalize_aliases(aliases: Option<Vec<String>>) -> Vec<String> {
 }
 
 fn normalize_skill_search_text(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c.is_whitespace() {
-                c
-            } else {
-                ' '
+    // Single pass equivalent of lowercasing, replacing punctuation with
+    // separators, splitting on whitespace and joining with single spaces.
+    // Avoids four whole-string allocations per skill at startup.
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for lowered in text.chars().flat_map(char::to_lowercase) {
+        if lowered.is_ascii_alphanumeric() {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
             }
-        })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+            pending_space = false;
+            out.push(lowered);
+        } else if !out.is_empty() {
+            // Whitespace and punctuation both act as token separators.
+            pending_space = true;
+        }
+    }
+    out
 }
 
 /// One-line description for a reference body: its frontmatter
@@ -2043,7 +2051,14 @@ fn reference_description(body: &str) -> String {
             .unwrap_or_default()
             .to_string();
     }
-    let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut normalized = String::with_capacity(description.len());
+    for word in description.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
+    let description = normalized;
     if description.chars().count() <= MAX_DESCRIPTION_CHARS {
         return description;
     }

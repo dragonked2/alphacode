@@ -99,7 +99,8 @@ impl App {
         self.observe_page_updated_at_ms = restored.observe_page_updated_at_ms;
         self.set_observe_mode_enabled(restored.observe_mode_enabled, restored.observe_mode_enabled);
         self.set_split_view_enabled(restored.split_view_enabled, restored.split_view_enabled);
-        self.set_todos_view_enabled(restored.todos_view_enabled, restored.todos_view_enabled);
+        // Old snapshots may contain a separate task panel. Session owns this list now.
+        self.set_todos_view_enabled(false, false);
         if let Some(enabled) = restored.auto_poke_enabled {
             self.auto_poke_incomplete_todos = enabled;
         }
@@ -616,9 +617,7 @@ impl App {
             todo_card_rendered_hash: 0,
             todo_card_dismissed: false,
             todo_card_probed_at: None,
-            pinned_todos_payload: None,
-            pinned_todos_rendered_hash: 0,
-            pinned_todos_checked_at: None,
+            remote_todo_snapshot: None,
             last_side_panel_refresh: None,
             last_client_focus_recorded_at: None,
             last_client_focus_session_id: None,
@@ -1096,9 +1095,7 @@ impl App {
             todo_card_rendered_hash: 0,
             todo_card_dismissed: false,
             todo_card_probed_at: None,
-            pinned_todos_payload: None,
-            pinned_todos_rendered_hash: 0,
-            pinned_todos_checked_at: None,
+            remote_todo_snapshot: None,
             last_side_panel_refresh: None,
             last_client_focus_recorded_at: None,
             last_client_focus_session_id: None,

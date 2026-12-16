@@ -134,9 +134,10 @@ export function ConversationView({
     });
   }, [applyFollow, followFrame, follower]);
 
-  const pauseFollow = useCallback(() => {
+  const touchStartY = useRef<number | null>(null);
+  const pauseFollow = useCallback((reading = false) => {
     followFrame.cancel();
-    follower.pause();
+    follower.pause(reading);
     setShowLatest(true);
   }, [followFrame, follower]);
 
@@ -234,7 +235,20 @@ export function ConversationView({
   const openProviderSettings = useCallback(() => {
     openSettingsSection('providers');
   }, [openSettingsSection]);
+  const copyGeneration = useRef(0);
+  useLayoutEffect(() => {
+    setCopiedSession(false);
+    setCopySessionError('');
+    setMsgContextMenu(null);
+    return () => { copyGeneration.current++; };
+  }, [conversationKey]);
+  useEffect(() => {
+    if (!copiedSession) return;
+    const timer = window.setTimeout(() => setCopiedSession(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copiedSession]);
   const handleCopyMarkdown = useCallback(async () => {
+    const generation = ++copyGeneration.current;
     setCopiedSession(false);
     setCopySessionError('');
     const result = await copySessionMarkdown(async () => {
@@ -242,10 +256,10 @@ export function ConversationView({
       return markdown || messages
         .map(m => `## ${m.role === 'user' ? 'You' : 'AlphaCode'}\n\n${m.content}`)
         .join('\n\n---\n\n');
-    }, copyTextToClipboard);
+    }, async markdown => generation === copyGeneration.current && await copyTextToClipboard(markdown));
+    if (generation !== copyGeneration.current) return;
     if (result === 'copied') {
       setCopiedSession(true);
-      window.setTimeout(() => setCopiedSession(false), 2000);
       return;
     }
     setCopySessionError(result === 'empty'
@@ -292,17 +306,16 @@ export function ConversationView({
   const jumpToLive = () => {
     setRange(historyRange(messages.length));
     scrollToLatest();
-    window.requestAnimationFrame(() => {
-      if (follower.isFollowing) scrollToLatest();
-    });
+    // The follow scheduler cancels pending work on pause, tab switch
+    // and unmount. Do not refocus the transcript after the click.
+    queueFollow();
   };
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   // useRef(expression) evaluates expression every render; initialize the set
   // once, then replace it only when a conversation opens or finishes loading.
   const knownMessageIds = useRef<Set<string> | null>(null);
-  const initialIds = knownMessageIds.current ??= new Set(messages.map(message => message.id));
-  const settledIds = initialIds;
+  const settledIds = knownMessageIds.current ??= new Set(messages.map(message => message.id));
   const lastMessageId = useRef(messages.at(-1)?.id);
   const chatControlsId = useId();
   const conversationActionsId = useId();
@@ -315,18 +328,23 @@ export function ConversationView({
   useLayoutEffect(() => {
     setActionMenu(null);
     setIsEditingTitle(false);
+    searchActive.current = false;
+    searchReturnFocus.current = null;
+    setSearchOpen(false);
+    setSearchQuery('');
+    setSearchSelection({ query: '', index: 0 });
   }, [conversationKey]);
 
   // Follow work is admitted only while the chat view is mounted and not
   // switching chats, so a background tab or a settling transcript cannot
   // enqueue scrolls.
   useLayoutEffect(() => {
-    followEnabled.current = activeTab === 'chat' && !switching;
+    followEnabled.current = activeTab === 'chat' && !switching && !hasLater;
     return () => {
       followEnabled.current = false;
       followFrame.cancel();
     };
-  }, [activeTab, switching, followFrame]);
+  }, [activeTab, switching, hasLater, followFrame]);
 
   useLayoutEffect(() => {
     rangeKey.current = settleKey;
@@ -340,7 +358,9 @@ export function ConversationView({
     // accommodates wrapped content, without rereading layout twice per frame.
     const frame = window.requestAnimationFrame(() => {
       if (!searchActive.current && follower.isFollowing) applyFollow();
-      knownMessageIds.current = new Set(messagesRef.current.map(message => message.id));
+      const ids = new Set<string>();
+      for (const message of messagesRef.current) ids.add(message.id);
+      knownMessageIds.current = ids;
       setSettledKey(settleKey);
     });
     return () => window.cancelAnimationFrame(frame);
@@ -356,9 +376,14 @@ export function ConversationView({
     lastMessageId.current = last?.id;
     // Only the newly arrived prompt repins, not every render where the same
     // user message remains last while waiting for the answer.
-    if (newPrompt && !searchActive.current) follower.followLatest();
-    queueFollow();
-  }, [activeTab, messages, switching, follower, queueFollow]);
+    if (newPrompt && !searchActive.current && last?.delivery !== 'discarded') {
+      // A search may have mounted an older page. Scrolling that page to
+      // its end would leave the just-sent prompt outside the DOM.
+      if (hasLater) setRange(historyRange(messages.length));
+      follower.followLatest();
+    }
+    if (!hasLater) queueFollow();
+  }, [activeTab, messages, switching, follower, queueFollow, hasLater]);
 
   useEffect(() => {
     const viewport = transcriptRef.current;
@@ -388,7 +413,7 @@ export function ConversationView({
   }, [activeTab, searchOpen, activeMatchId]);
   useLayoutEffect(() => {
     const id = pendingMatch.current;
-    if (!id) return;
+    if (!id || !searchActive.current) return;
     follower.pause();
     setShowLatest(true);
     const index = messages.findIndex(message => message.id === id);
@@ -826,19 +851,22 @@ export function ConversationView({
         aria-busy={isLoadingChat}
         tabIndex={0}
         onWheel={event => {
-          if (event.deltaY < 0 && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
-            pauseFollow();
-          }
+          if (event.ctrlKey || !follower.isFollowing || event.deltaY >= 0) return;
+          if (event.currentTarget.scrollTop > 0) pauseFollow(true);
+        }}
+        onTouchStart={event => {
+          touchStartY.current = event.touches.length === 1 ? event.touches.item(0)?.clientY ?? null : null;
         }}
         onTouchMove={event => {
-          if (follower.isFollowing && event.currentTarget.scrollHeight > event.currentTarget.clientHeight) {
-            pauseFollow();
-          }
+          const start = touchStartY.current;
+          if (start === null || !follower.isFollowing || event.touches.length !== 1) return;
+          const touch = event.touches.item(0);
+          if (touch && touch.clientY > start + 4 && event.currentTarget.scrollTop > 0) pauseFollow(true);
         }}
         onKeyDown={event => {
           if (event.target !== event.currentTarget || event.defaultPrevented || event.nativeEvent.isComposing) return;
-          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
-            pauseFollow();
+          if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) && event.currentTarget.scrollTop > 0) {
+            pauseFollow(true);
           }
         }}
         onScroll={event => {
@@ -1025,7 +1053,7 @@ export function ConversationView({
               key={msg.id}
               message={msg}
               workingDir={effectiveWorkingDir}
-              retryPrompt={previousPrompts[page.start + idx]}
+              retryPrompt={previousPrompts[idx]}
               onOpenProviderSettings={openProviderSettings}
               highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
               isActiveMatch={
@@ -1145,6 +1173,9 @@ function ThinkingProcessCard({
   const [copiedThinking, setCopiedThinking] = useState(false);
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
+  const followTrace = useRef(true);
+  const copyReset = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyReset.current), []);
   const scrollRef = useRef<HTMLDivElement>(null);
   // Inspect just the visible edge instead of splitting the entire growing trace.
   const preview = useMemo(() => {
@@ -1157,10 +1188,26 @@ function ThinkingProcessCard({
     return (end < 0 ? text : text.slice(0, end)).trimEnd();
   }, [thinking, isThinking]);
 
-  useEffect(() => {
-    if (isThinking && !collapsed && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  useLayoutEffect(() => {
+    const trace = scrollRef.current;
+    const body = trace?.firstElementChild;
+    if (!trace || !body || collapsed) {
+      followTrace.current = true;
+      return;
     }
+    if (!isThinking) return;
+    // Observe line wraps and font changes instead of forcing layout for every token.
+    const pin = () => {
+      if (followTrace.current) trace.scrollTop = trace.scrollHeight;
+    };
+    pin();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(pin);
+    observer.observe(body);
+    return () => observer.disconnect();
+  }, [isThinking, collapsed]);
+
+  return () => window.cancelAnimationFrame(frame);
   }, [thinking, isThinking, collapsed]);
 
   return (
@@ -1189,7 +1236,8 @@ function ThinkingProcessCard({
           onClick={async () => {
             if (await copyTextToClipboard(thinking)) {
               setCopiedThinking(true);
-              window.setTimeout(() => setCopiedThinking(false), 1600);
+              window.clearTimeout(copyReset.current);
+              copyReset.current = window.setTimeout(() => setCopiedThinking(false), 1600);
             }
           }}
           className="shrink-0 rounded p-1 opacity-0 transition-opacity hover:bg-[var(--ac-control-hover)] focus-visible:opacity-100 group-hover/think:opacity-100 cursor-pointer"
@@ -1204,11 +1252,26 @@ function ThinkingProcessCard({
       {!collapsed && (
         <div
           ref={scrollRef}
+          tabIndex={0}
+          role="region"
+          aria-label={isAr ? 'التفكير' : 'Thought'}
+          onScroll={({ currentTarget: trace }) => {
+            followTrace.current = trace.scrollHeight - trace.clientHeight - trace.scrollTop <= 1;
+          }}
+          onWheel={event => {
+            const trace = event.currentTarget;
+            if (trace.scrollHeight <= trace.clientHeight) return;
+            event.stopPropagation();
+            if (event.deltaY < 0 && trace.scrollTop > 0) followTrace.current = false;
+          }}
+          onTouchMove={event => {
+            if (event.currentTarget.scrollHeight > event.currentTarget.clientHeight) event.stopPropagation();
+          }}
           dir="auto"
-          className="ms-3 mt-1 max-h-72 overflow-y-auto border-s-2 ps-3 pe-1 py-1 text-[13px] whitespace-pre-wrap leading-relaxed select-text cursor-text"
+          className="ms-3 mt-1 max-h-72 overflow-y-auto overscroll-contain border-s-2 ps-3 pe-1 py-1 text-[13px] whitespace-pre-wrap leading-relaxed select-text cursor-text"
           style={{ borderColor: 'var(--ac-border)', color: 'var(--ac-text-muted)' }}
         >
-          {thinking}
+          <div>{thinking}</div>
         </div>
       )}
     </div>
@@ -1379,10 +1442,13 @@ const MessageBubble = React.memo(function MessageBubble({
   // Markdown can be part of an answer.
   const detail = !isUser && message.failureDetail;
   const suffix = detail ? '\n\n⚠️ ' + detail : '';
-  const partialFailure = suffix && extracted.cleanContent.endsWith(suffix) ? detail : null;
-  const cleanContent = partialFailure
+  const body = suffix && extracted.cleanContent.endsWith(suffix)
     ? extracted.cleanContent.slice(0, -suffix.length)
     : extracted.cleanContent;
+  // Some transports send only structured failure details. Keep the alert
+  // visible even when there is no assistant prose or appended warning.
+  const cleanContent = detail && !body.trim() ? '⚠️ ' + detail : body;
+  const partialFailure = detail && !cleanContent.trimStart().startsWith('⚠️') ? detail : null;
   const userParts = useMemo(() => (isUser ? splitUserMessage(cleanContent) : null), [isUser, cleanContent]);
   // What goes in the bubble: your words; files you attached are shown as chips instead of dumped inline.
   const bubbleText = userParts ? userParts.prose : cleanContent;

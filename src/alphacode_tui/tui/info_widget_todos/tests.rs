@@ -216,7 +216,7 @@ fn ungrouped_todos_collapse_into_a_trailing_bucket() {
     let mut todos = grouped(&[("beta", "pending"), ("alpha", "pending")]);
     todos.push(todo("pending"));
     let groups = grouped_todos(&todos).expect("some todos declare groups");
-    let keys: Vec<Option<&str>> = groups.iter().map(|(key, _)| key.as_deref()).collect();
+    let keys: Vec<Option<&str>> = groups.iter().map(|(key, _)| *key).collect();
     assert_eq!(keys, vec![Some("beta"), Some("alpha"), None]);
 }
 
@@ -788,5 +788,22 @@ fn the_expanded_form_stays_within_the_line_budget() {
             "rendered {} lines against a budget of {MAX_TODO_LINES}",
             lines.len()
         );
+    }
+}
+
+#[test]
+fn tiny_grouped_panels_respect_height_and_show_current_work() {
+    let mut panel = data(&["completed", "in_progress"]);
+    panel.todos[0].group = Some("First".into());
+    panel.todos[1].group = Some("Second".into());
+    panel.todos[1].content = "Current task".into();
+    for height in 0..=4 {
+        let area = Rect::new(0, 0, 36, height);
+        for lines in [render_todos_widget(&panel, area), render_todos_expanded(&panel, area)] {
+            assert!(lines.len() <= usize::from(height));
+            if height >= 2 {
+                assert!(lines.iter().any(|line| line_text(line).contains("Current task")));
+            }
+        }
     }
 }

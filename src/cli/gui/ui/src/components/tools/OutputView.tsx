@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef, useState } from 'react';
-import { findOutput, outputHighlight, outputPage } from '../../utils/outputPage';
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { findOutput, outputHighlight, outputPage, outputPageAt } from '../../utils/outputPage';
 
-export function OutputView({ text, isAr, tail = false, source = false }: {
+export const OutputView = memo(function OutputView({ text, isAr, tail = false, source = false }: {
   text: string;
   isAr: boolean;
   tail?: boolean;
@@ -14,28 +14,54 @@ export function OutputView({ text, isAr, tail = false, source = false }: {
   const mark = useRef<HTMLElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const viewport = useRef<HTMLPreElement>(null);
-  const position = requested ?? (tail ? 'last' : 0);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const searchId = useId();
+  const outputId = useId();
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const resumeOnClose = useRef(false);
+  const [missLength, setMissLength] = useState(-1);
+  const selectedPage = useMemo(() => hit && text.startsWith(query, hit.offset)
+    ? outputPageAt(text, hit.offset)
+    : null, [text, query, hit]);
+  const position = selectedPage ?? requested ?? (tail ? 'last' : 0);
   const [wrap, setWrap] = useState(!source);
-  const { count, index, content } = outputPage(text, position);
-  const match = hit && outputHighlight(text, index, hit.offset, query);
+  const { count, index, content } = useMemo(() => outputPage(text, position), [text, position]);
+  const match = useMemo(() => hit && outputHighlight(text, index, hit.offset, query),
+    [text, index, hit, query]);
   const find = (backwards: boolean) => {
     const next = findOutput(text, query, match && hit ? hit.offset : null, backwards);
     setHit(next);
-    if (next) setRequested(next.page);
+    if (next) {
+      resumeOnClose.current = false;
+      setRequested(next.page);
+    } else {
+      setMissLength(text.length);
+    }
   };
   const navigate = (page: number | 'last') => {
     setHit(undefined);
+    resumeOnClose.current = false;
     setRequested(page);
   };
   const closeSearch = () => {
+    if (resumeOnClose.current) setRequested('last');
+    else if (hit) setRequested(index);
     setSearching(false);
     setHit(undefined);
-    opener.current?.focus({ preventScroll: true });
+    const target = returnFocus.current;
+    returnFocus.current = null;
+    (target?.isConnected ? target : opener.current ?? viewport.current)?.focus({ preventScroll: true });
   };
   useLayoutEffect(() => {
     const element = viewport.current;
-    if (element) element.scrollTop = position === 'last' ? element.scrollHeight : 0;
-  }, [index, position]);
+    if (!element) return;
+    element.scrollTop = 0;
+    element.scrollLeft = 0;
+  }, [index]);
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (element && position === 'last' && !searching) element.scrollTop = element.scrollHeight;
+  }, [content, position, index, searching, wrap]);
   useLayoutEffect(() => {
     const element = viewport.current;
     const target = mark.current;
@@ -46,12 +72,31 @@ export function OutputView({ text, isAr, tail = false, source = false }: {
       element.scrollLeft += rect.left - box.left - element.clientWidth / 3;
     }
   }, [index, position, hit, wrap]);
+  const openSearch = () => {
+    // Freeze the current page while the reader types, even if the log grows.
+    resumeOnClose.current = position === 'last';
+    if (resumeOnClose.current) setRequested(index);
+    setSearching(true);
+  };
   const output = isAr ? 'المخرجات' : 'Output';
+  const pausedTail = tail && position !== 'last' && !searching;
   const first = isAr ? 'الأولى' : 'First';
   const last = isAr ? 'الأخيرة' : 'Last';
   return (
-    <div className="ac-output-view">
-      {(searching || count > 1 || text.length > 160) && <div className="ac-output-actions" role="group" aria-label={output}>
+    <div className="ac-output-view" onKeyDown={event => {
+      if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey ||
+          !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'f') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!searching) {
+        returnFocus.current = viewport.current;
+        openSearch();
+      } else {
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      }
+    }}>
+      {(searching || pausedTail || count > 1 || text.length > 160) && <div className="ac-output-actions" role="group" aria-label={output}>
         {count > 1 && <>
           <button type="button" disabled={!index} onClick={() => navigate(0)}>{first}</button>
           <button type="button" disabled={!index} onClick={() => navigate(index - 1)}>
@@ -66,15 +111,21 @@ export function OutputView({ text, isAr, tail = false, source = false }: {
             if (index === count - 1 && viewport.current) viewport.current.scrollTop = viewport.current.scrollHeight;
           }}>{last}</button>
         </>}
-        <button ref={opener} type="button" aria-expanded={searching}
-          onClick={() => searching ? closeSearch() : setSearching(true)}>
+        {pausedTail && count === 1 && (
+          <button type="button" onClick={() => {
+            navigate('last');
+            viewport.current?.focus({ preventScroll: true });
+          }}>{isAr ? 'أحدث مخرجات' : 'Latest output'}</button>
+        )}
+        <button ref={opener} type="button" aria-expanded={searching} aria-controls={searching ? searchId : undefined}
+          onClick={() => searching ? closeSearch() : openSearch()}>
           {isAr ? '\u0628\u062d\u062b' : 'Find'}
         </button>
         <button type="button" aria-pressed={wrap} onClick={() => setWrap(value => !value)}>
           {isAr ? 'التفاف النص' : 'Wrap lines'}
         </button>
       </div>}
-      {searching && <div className="ac-output-actions ac-output-search" role="search" aria-label={output}
+      {searching && <div id={searchId} className="ac-output-actions ac-output-search" role="search" aria-label={output}
         onKeyDown={event => {
           if (event.nativeEvent.isComposing) return;
           if (event.key === 'Escape') {
@@ -83,10 +134,14 @@ export function OutputView({ text, isAr, tail = false, source = false }: {
             closeSearch();
           }
         }}>
-        <input autoFocus dir="auto" type="text" maxLength={512} value={query}
+        <input ref={searchInput} aria-controls={outputId} autoFocus dir="auto" type="text" maxLength={512} value={query}
           aria-label={isAr ? '\u0628\u062d\u062b \u0645\u0637\u0627\u0628\u0642' : 'Find exact text in output'}
           placeholder={isAr ? '\u0628\u062d\u062b \u0645\u0637\u0627\u0628\u0642' : 'Case-sensitive search'}
-          onChange={event => { setQuery(event.target.value); setHit(undefined); }}
+          onChange={event => {
+            if (hit) setRequested(index);
+            setQuery(event.target.value);
+            setHit(undefined);
+          }}
           onKeyDown={event => {
             if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
               event.preventDefault();
@@ -98,14 +153,29 @@ export function OutputView({ text, isAr, tail = false, source = false }: {
           aria-label={isAr ? '\u0627\u0644\u0633\u0627\u0628\u0642' : 'Previous match'}>{'\u2191'}</button>
         <button type="button" disabled={!query} onClick={() => find(false)}
           aria-label={isAr ? '\u0627\u0644\u062a\u0627\u0644\u064a' : 'Next match'}>{'\u2193'}</button>
-        <span role="status">{hit === null ? (isAr ? '\u0644\u0627 \u0646\u062a\u0627\u0626\u062c' : 'No matches')
+        <span role="status">{hit === null && missLength === text.length ? (isAr ? '\u0644\u0627 \u0646\u062a\u0627\u0626\u062c' : 'No matches')
           : match && hit?.wrapped ? (isAr ? '\u0628\u062d\u062b \u062f\u0627\u0626\u0631\u064a' : 'Wrapped') : ''}</span>
         <button type="button" onClick={closeSearch} aria-label={isAr ? '\u0625\u063a\u0644\u0627\u0642' : 'Close search'}>{'\u00d7'}</button>
       </div>}
-      <pre ref={viewport} key={index} tabIndex={0} role="region" aria-label={output} dir="ltr"
+      <pre ref={viewport} id={outputId} tabIndex={0} role="region" aria-label={output} dir="ltr"
+        onWheel={event => {
+          // Reading a nested output should not pause the surrounding chat.
+          if (event.currentTarget.scrollHeight > event.currentTarget.clientHeight) event.stopPropagation();
+        }}
+        onTouchMove={event => {
+          if (event.currentTarget.scrollHeight > event.currentTarget.clientHeight) event.stopPropagation();
+        }}
+        onScroll={event => {
+          if (position !== 'last' || searching) return;
+          const target = event.currentTarget;
+          if (target.scrollHeight - target.clientHeight - target.scrollTop > 3) {
+            // Keep the current page mounted if incoming text starts another page.
+            setRequested(index);
+          }
+        }}
         style={{ whiteSpace: wrap ? 'pre-wrap' : 'pre', overflowWrap: wrap ? 'anywhere' : 'normal' }}>
         <code>{match ? <>{match.before}<mark ref={mark}>{query}</mark>{match.after}</> : content}</code>
       </pre>
     </div>
   );
-}
+});

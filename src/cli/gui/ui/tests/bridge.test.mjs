@@ -1105,3 +1105,43 @@ test('workflow reuses unchanged tasks across activity and resolves dependency tr
   assert.equal(states.at(-1).todos[1].waitingFor, 'missing');
   assert.equal(states.at(-1).todos[1].status, 'blocked');
 });
+
+test('a late new-chat response cannot replace a later selection', async () => {
+  const bridge = await loadBridge('new-chat-selection');
+  let finish;
+  bridge.request = () => new Promise(resolve => { finish = resolve; });
+  const creating = bridge.newChat();
+  bridge.setActiveSessionId('chosen');
+  finish({ working_dir: 'old-folder' });
+  assert.equal(await creating, null);
+  assert.equal(bridge.getActiveSessionId(), 'chosen');
+});
+
+test('only a draft promotion transfers the placeholder identity', async () => {
+  const bridge = await loadBridge('draft-identity');
+  const events = [];
+  bridge.onOwnedSessionId((id, promoted) => events.push([id, promoted]));
+  bridge.setActiveSessionId('__companion__');
+  bridge.updateOwnedSessionId('first');
+  bridge.setActiveSessionId('saved');
+  bridge.updateOwnedSessionId('saved');
+  assert.deepEqual(events, [['first', true], ['saved', false]]);
+});
+
+test('context usage belongs to the selected session and only changes notify', async () => {
+  const bridge = await loadBridge('context-ownership');
+  bridge.setActiveSessionId('first');
+  const updates = [];
+  const off = bridge.onTokenMetrics(value => updates.push(value));
+  const sample = { action: 'status', owned_session_id: 'first',
+    token_metrics: { context_size: 250, context_max: 1000, context_source: 'estimated' } };
+  bridge.applyBroadcastFields(sample);
+  bridge.applyBroadcastFields(sample);
+  assert.equal(updates.length, 2);
+  assert.equal(bridge.getTokenMetrics().contextSource, 'estimated');
+  bridge.setActiveSessionId('second');
+  bridge.applyBroadcastFields(sample);
+  assert.equal(bridge.getTokenMetrics().contextSource, 'unknown');
+  assert.equal(bridge.getTokenMetrics().contextMax, null);
+  off();
+});

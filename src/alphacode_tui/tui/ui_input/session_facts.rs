@@ -1,20 +1,17 @@
 //! Session facts.
 use super::*;
 
-/// Draw the elastic overscroll status line, revealed below the input when the
-/// user scrolls past the bottom of the transcript. Shows model, provider,
-/// access method, reasoning level, and context usage percentage, with a live
-/// `(overscroll x.x)` countdown pinned to the right so users can see the line
-/// is temporary and rebounds away on its own.
+/// Draw the pinned context meter below the input. Elastic mode also
+/// reserves the right edge for its countdown.
 pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
     frame: &mut Frame,
     app: &dyn TuiState,
+    data: &crate::alphacode_tui::tui::info_widget::InfoWidgetData,
     area: Rect,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let data = app.info_widget_data();
 
     let sep = || Span::styled(" · ", Style::default().fg(dim_color()));
 
@@ -29,6 +26,37 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
 
     let mut spans: Vec<Span> = Vec::new();
 
+    // Put the meter first when pinned so long model names cannot clip it.
+    let usage = overscroll_context_usage(data);
+    if countdown.is_none()
+        && let Some((used, limit)) = usage
+    {
+        let width = usize::from(area.width);
+        let cells = width.saturating_sub(5).min(10);
+        spans.extend(overscroll_context_bar(used, limit, cells));
+        if width >= 48 {
+            spans.push(Span::styled(
+                format!(
+                    "  {}{}/{}",
+                    if data.observed_context_tokens.is_none() { "≈" } else { "" },
+                    overscroll_format_tokens(used),
+                    overscroll_format_tokens(limit)
+                ),
+                Style::default().fg(muted_text_color()),
+            ));
+        }
+        if width < 20 {
+            frame.render_widget(Paragraph::new(Line::from(spans)), area);
+            return;
+        }
+    }
+
+    if countdown.is_none() && usage.is_none() {
+        if let Some(label) = context_without_meter(data, area.width) {
+            spans.push(Span::styled(label, Style::default().fg(muted_text_color())));
+        }
+    }
+
     // Model
     let model = data
         .model
@@ -36,6 +64,9 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| app.provider_model());
     if !model.is_empty() && !overscroll_is_placeholder(&model) {
+        if !spans.is_empty() {
+            spans.push(sep());
+        }
         spans.push(Span::styled(
             session_facts::pretty_model(&model),
             Style::default().fg(user_color()).bold(),
@@ -78,7 +109,9 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
     }
 
     // Context usage as a rounded bar
-    if let Some((used, limit)) = overscroll_context_usage(&data) {
+    if countdown.is_some()
+        && let Some((used, limit)) = usage
+    {
         if !spans.is_empty() {
             spans.push(sep());
         }
@@ -101,7 +134,7 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
         }
         spans.push(Span::styled(" ", Style::default().fg(info_color())));
         spans.push(Span::styled(dir, Style::default().fg(muted_text_color())));
-        if let Some(branch) = overscroll_git_branch(&data) {
+        if let Some(branch) = overscroll_git_branch(data) {
             spans.push(Span::styled(
                 format!("  {branch}"),
                 Style::default().fg(success_color()),
@@ -113,10 +146,21 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_overscroll_status(
 
     // No countdown active: just render the info line (centered or not) as before.
     let Some(countdown) = countdown else {
-        if spans.is_empty() {
-            return;
+        // Pin token totals and cost only when the context meter and model
+        // still have space. Never clip a dollar amount into a different value.
+        if total_width >= 64
+            && let Some(stats) = right_fact_session_stats(app, data)
+            && total_width >= usize::from(stats.width) + 48
+        {
+            if !spans.is_empty() {
+                spans = overscroll_truncate_spans(spans, total_width - usize::from(stats.width) - 3);
+                spans.push(sep());
+            }
+            spans.extend(stats.spans);
+        } else {
+            spans = overscroll_truncate_spans(spans, total_width);
         }
-        let line = Line::from(overscroll_truncate_spans(spans, total_width));
+        let line = Line::from(spans);
         let aligned_line = if app.centered_mode() {
             line.alignment(Alignment::Center)
         } else {
@@ -175,10 +219,12 @@ pub(super) fn overscroll_truncate_spans(
     max_width: usize,
 ) -> Vec<Span<'static>> {
     let line = Line::from(spans);
-    let clipped = line.width() > max_width;
+    if line.width() <= max_width {
+        return line.spans;
+    }
     let mut truncated =
         crate::alphacode_tui_render::truncate_line_with_ellipsis_to_width(&line, max_width);
-    if clipped && let Some(ellipsis) = truncated.spans.last_mut() {
+    if let Some(ellipsis) = truncated.spans.last_mut() {
         ellipsis.style = Style::default().fg(dim_color());
     }
     truncated.spans
@@ -281,17 +327,28 @@ pub(super) fn overscroll_short_reasoning(effort: &str) -> Option<&str> {
 pub(super) fn overscroll_context_usage(
     data: &crate::alphacode_tui::tui::info_widget::InfoWidgetData,
 ) -> Option<(usize, usize)> {
-    let used_tokens = if let Some(observed) = data.observed_context_tokens {
-        observed as usize
-    } else {
-        let info = data.context_info.as_ref()?;
-        if info.total_chars == 0 {
-            return None;
-        }
-        info.estimated_tokens()
+    use crate::alphacode_tui::tui::info_widget::ContextReading;
+    let used_tokens = match data.context_reading()? {
+        ContextReading::Reported(value) | ContextReading::Estimated(value) => value,
+        ContextReading::Updating => return None,
     };
     let limit = crate::alphacode_tui::tui::known_context_limit(data.context_limit)?;
     Some((used_tokens, limit))
+}
+
+/// Preserve the reading without inventing a percentage for unknown limits.
+fn context_without_meter(
+    data: &crate::alphacode_tui::tui::info_widget::InfoWidgetData,
+    width: u16,
+) -> Option<String> {
+    use crate::alphacode_tui::tui::info_widget::ContextReading;
+    let label = if width < 20 { "Ctx" } else { "Context" };
+    match data.context_reading()? {
+        ContextReading::Updating if width < 20 => Some("Ctx …".into()),
+        ContextReading::Updating => Some("Context updating".into()),
+        ContextReading::Estimated(value) => Some(format!("{label} ≈{}", overscroll_format_tokens(value))),
+        ContextReading::Reported(value) => Some(format!("{label} {}", overscroll_format_tokens(value))),
+    }
 }
 
 /// Format a token count compactly: 1234 -> "1.2k", 200000 -> "200k",
@@ -337,7 +394,7 @@ pub(super) fn overscroll_context_bar(
     };
     let track_color = border_color();
 
-    let mut spans = Vec::with_capacity(cells + 2);
+    let mut spans = Vec::with_capacity(3);
     // Slim segmented pill (▰ filled / ▱ empty) reads thinner than full blocks.
     spans.push(Span::styled(
         "▰".repeat(filled),
@@ -405,6 +462,7 @@ pub(crate) struct RightFactPlacement {
 pub(in crate::alphacode_tui::tui::ui) fn draw_right_fact_stack(
     frame: &mut Frame,
     app: &dyn TuiState,
+    data: &crate::alphacode_tui::tui::info_widget::InfoWidgetData,
     messages_area: Rect,
     input_area: Rect,
     transcript_scrollbar_visible: bool,
@@ -422,7 +480,7 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_right_fact_stack(
     // composite onto the inner text area so they can never sit on a border.
     let input_area = composer_inner_area(input_area);
 
-    let lines = right_fact_lines(app);
+    let lines = right_fact_lines(app, data);
     if lines.is_empty() {
         return;
     }
@@ -471,8 +529,10 @@ pub(in crate::alphacode_tui::tui::ui) fn draw_right_fact_stack(
 /// Build fact rows in their visual top-to-bottom order: provider/auth, model,
 /// directory, then context usage. Placement walks this list in reverse so the
 /// context row is anchored nearest the input whenever space permits.
-pub(super) fn right_fact_lines(app: &dyn TuiState) -> Vec<RightFactLine> {
-    let data = app.info_widget_data();
+pub(super) fn right_fact_lines(
+    app: &dyn TuiState,
+    data: &crate::alphacode_tui::tui::info_widget::InfoWidgetData,
+) -> Vec<RightFactLine> {
     let sep = || Span::styled(" · ", right_fact_neutral_style());
     let mut lines = Vec::with_capacity(4);
 
@@ -552,7 +612,7 @@ pub(super) fn right_fact_lines(app: &dyn TuiState) -> Vec<RightFactLine> {
         .and_then(|path| overscroll_dir_label(&path))
     {
         let mut spans = vec![Span::styled(dir, right_fact_neutral_style())];
-        if let Some(branch) = overscroll_git_branch(&data) {
+        if let Some(branch) = overscroll_git_branch(data) {
             spans.push(Span::styled(
                 format!("  {branch}"),
                 right_fact_neutral_style(),
@@ -569,9 +629,9 @@ pub(super) fn right_fact_lines(app: &dyn TuiState) -> Vec<RightFactLine> {
     // and directory all present), context steps aside rather than crowding cost
     // out of the stack. It remains visible on the context-usage widget and in
     // the header, so nothing is lost.
-    let context_has_budget =
-        lines.len() + 1 < RIGHT_FACT_ROWS || right_fact_session_stats(app, &data).is_none();
-    if context_has_budget && let Some((used, limit)) = overscroll_context_usage(&data) {
+    let session_stats = right_fact_session_stats(app, data);
+    let context_has_budget = lines.len() + 1 < RIGHT_FACT_ROWS || session_stats.is_none();
+    if context_has_budget && let Some((used, limit)) = overscroll_context_usage(data) {
         let mut spans = vec![Span::styled(
             format!(
                 "{}/{} ",
@@ -599,10 +659,8 @@ pub(super) fn right_fact_lines(app: &dyn TuiState) -> Vec<RightFactLine> {
     // cost silently disappeared for the rest of the session. The stack therefore
     // budgets [`RIGHT_FACT_ROWS`] rows: at most three descriptive facts plus this
     // one. Context usage is the fact dropped when all four claimants are present.
-    if lines.len() < RIGHT_FACT_ROWS
-        && let Some(line) = right_fact_session_stats(app, &data)
-    {
-        lines.push(line);
+    if lines.len() < RIGHT_FACT_ROWS {
+        lines.extend(session_stats);
     }
 
     lines

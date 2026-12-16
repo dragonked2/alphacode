@@ -1,4 +1,5 @@
 import {
+  memo,
   useRef,
   useState,
   useCallback,
@@ -132,6 +133,66 @@ async function uploadCadFile(file: File): Promise<{ path: string }> {
   if (!savedPath) throw new Error(file.name);
   return { path: savedPath };
 }
+
+const nativeFieldSizing = typeof CSS !== 'undefined' && CSS.supports('field-sizing', 'content');
+
+const TurnTimer = memo(function TurnTimer({ isStreaming, isAr }: { isStreaming: boolean; isAr: boolean }) {
+  // W-4: per-turn elapsed readout. The bridge supplies the owned turn's
+  // real start timestamp and, at the terminal event, its exact duration
+  // and outcome; this component only ticks the display while working.
+  const [turnTiming, setTurnTiming] = useState<TurnTiming>(() => bridge.getTurnTiming());
+  useEffect(() => bridge.onTurnTiming(setTurnTiming), []);
+  const [timerNow, setTimerNow] = useState(() => Date.now());
+  const fallbackTurnStart = useRef<number | null>(null);
+  const phase = turnPhase(isStreaming, turnTiming);
+  useEffect(() => {
+    if (isStreaming && turnTiming.startedAt === null && fallbackTurnStart.current === null) {
+      fallbackTurnStart.current = Date.now();
+    }
+    if (!isStreaming) fallbackTurnStart.current = null;
+    if (phase !== 'working') return;
+    const start = turnTiming.startedAt ?? fallbackTurnStart.current ?? Date.now();
+    let timeout: number | undefined;
+    const tick = () => {
+      window.clearTimeout(timeout);
+      if (document.hidden) return;
+      const now = Date.now();
+      setTimerNow(now);
+      timeout = window.setTimeout(tick, 1000 - (Math.max(0, now - start) % 1000));
+    };
+    tick();
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearTimeout(timeout);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [isStreaming, phase, turnTiming.startedAt]);
+  const timerElapsedMs = phase === 'working'
+    ? Math.max(0, timerNow - (turnTiming.startedAt ?? fallbackTurnStart.current ?? timerNow))
+    : turnTiming.durationMs ?? 0;
+  const timerLabel = elapsedLabel(phase, timerElapsedMs, isAr);
+
+  if (!timerLabel) return null;
+  return (
+    <div
+      role="timer"
+      aria-live="off"
+      className="mb-2 text-xs font-medium tabular-nums"
+      style={{
+        color:
+          phase === 'failed'
+            ? 'var(--ac-danger)'
+            : phase === 'cancelled'
+              ? 'var(--ac-warning)'
+              : phase === 'finished'
+                ? 'var(--ac-success)'
+                : 'var(--ac-gold)',
+      }}
+    >
+      {timerLabel}
+    </div>
+  );
+});
 
 interface ComposerProps {
   chatId: string | null;
@@ -492,13 +553,31 @@ ${detail.prompt}` : detail.prompt;
     setText(replacement.text);
   }, [text, setText, draftKey]);
 
-  // Auto-grow with the content. The CSS max-height clamps it and the textarea scrolls past that.
+  // Native field sizing handles reflow without a forced layout on every edit.
+  // Older webviews need a fallback for both edits and sidebar width changes.
+  const fitDraft = useCallback(() => {
+    const ta = textareaRef.current;
+    if (!ta || ta.clientWidth === 0) return;
+    const scroll = ta.scrollTop;
+    ta.style.height = 'auto';
+    ta.style.height = ta.scrollHeight + 'px';
+    if (scroll > 0) ta.scrollTop = scroll;
+  }, []);
+  useLayoutEffect(() => {
+    if (!nativeFieldSizing) fitDraft();
+  }, [text, hasWorkspace, fitDraft]);
   useLayoutEffect(() => {
     const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = `${ta.scrollHeight}px`;
-  }, [text, hasWorkspace]);
+    if (nativeFieldSizing || !ta || typeof ResizeObserver === 'undefined') return;
+    let width = ta.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (width === ta.clientWidth) return;
+      width = ta.clientWidth;
+      fitDraft();
+    });
+    observer.observe(ta);
+    return () => observer.disconnect();
+  }, [fitDraft, hasWorkspace]);
 
   const handleOpenFolder = useCallback(async () => {
     try {
@@ -732,29 +811,6 @@ ${detail.prompt}` : detail.prompt;
   const [queuedSteers, setQueuedSteers] = useState<string[]>(() => bridge.getQueuedSteers());
   useEffect(() => bridge.onQueuedSteers(setQueuedSteers), []);
 
-  // W-4: per-turn elapsed readout. The bridge supplies the owned turn's
-  // real start timestamp and, at the terminal event, its exact duration
-  // and outcome; this component only ticks the display while working.
-  const [turnTiming, setTurnTiming] = useState<TurnTiming>(() => bridge.getTurnTiming());
-  useEffect(() => bridge.onTurnTiming(setTurnTiming), []);
-  const [timerNow, setTimerNow] = useState(() => Date.now());
-  const fallbackTurnStart = useRef<number | null>(null);
-  const phase = turnPhase(isStreaming, turnTiming);
-  useEffect(() => {
-    if (isStreaming && turnTiming.startedAt === null && fallbackTurnStart.current === null) {
-      fallbackTurnStart.current = Date.now();
-    }
-    if (!isStreaming) fallbackTurnStart.current = null;
-    if (phase !== 'working') return;
-    setTimerNow(Date.now());
-    const interval = window.setInterval(() => setTimerNow(Date.now()), 500);
-    return () => window.clearInterval(interval);
-  }, [isStreaming, phase, turnTiming.startedAt]);
-  const timerElapsedMs = phase === 'working'
-    ? Math.max(0, timerNow - (turnTiming.startedAt ?? fallbackTurnStart.current ?? timerNow))
-    : turnTiming.durationMs ?? 0;
-  const timerLabel = elapsedLabel(phase, timerElapsedMs, isAr);
-
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -934,25 +990,7 @@ ${detail.prompt}` : detail.prompt;
           <button type="button" onClick={() => setComposerError('')}>{isAr ? 'إغلاق' : 'Dismiss'}</button>
         </div>
       )}
-      {timerLabel && (
-        <div
-          role="timer"
-          aria-live="off"
-          className="mb-2 text-xs font-medium tabular-nums"
-          style={{
-            color:
-              phase === 'failed'
-                ? 'var(--ac-danger)'
-                : phase === 'cancelled'
-                  ? 'var(--ac-warning)'
-                  : phase === 'finished'
-                    ? 'var(--ac-success)'
-                    : 'var(--ac-gold)',
-          }}
-        >
-          {timerLabel}
-        </div>
-      )}
+      <TurnTimer isStreaming={isStreaming} isAr={isAr} />
       {/* Floating Slash Commands Suggestion Menu */}
       {slashMenuOpen && (
         <div className="absolute bottom-full mb-2 start-4 z-50">
@@ -1401,14 +1439,14 @@ ${detail.prompt}` : detail.prompt;
             onPaste={event => {
               // A pasted screenshot or copied file attaches like a dropped one.
               // Text wins when both are present (rich-text copies often carry a preview image too).
-              const files = event.clipboardData.getData('text') ? [] : pastedFiles(event.clipboardData.files);
+              const pasted = event.clipboardData.getData('text');
+              const files = pasted ? [] : pastedFiles(event.clipboardData.files);
               if (files.length) {
                 event.preventDefault();
                 if (dropReason) setComposerError(dropReason);
                 else void addAttachments(files);
                 return;
               }
-              const pasted = event.clipboardData.getData('text');
               if (!shouldFoldPaste(pasted)) return;
               // Fold large pastes into a pasted-content attachment at paste
               // time — before the text ever lands in the draft — so the

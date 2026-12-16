@@ -542,35 +542,35 @@ fn progress_line(counts: TodoCounts, width: u16, min_bar: usize) -> Option<Line<
 // ---------------------------------------------------------------------------
 
 /// Normalize a todo's group label, treating empty/whitespace as ungrouped.
-fn todo_group_key(todo: &crate::todo::TodoItem) -> Option<String> {
-    todo.group
-        .as_deref()
-        .map(str::trim)
-        .filter(|group| !group.is_empty())
-        .map(|group| group.to_string())
+fn todo_group_key(todo: &crate::todo::TodoItem) -> Option<&str> {
+    todo.group.as_deref().map(str::trim).filter(|key| !key.is_empty())
 }
 
-type TodoGroup<'a> = (Option<String>, Vec<&'a crate::todo::TodoItem>);
+type TodoGroup<'a> = (Option<&'a str>, Vec<&'a crate::todo::TodoItem>);
 
-/// Partition todos into ordered groups, preserving the order groups first
-/// appear. Ungrouped items collapse into a trailing `None` bucket. Returns
-/// `None` when no todo declares a group, so callers fall back to the flat list.
+/// Borrow labels from the frame snapshot. The index is only for lookup, so
+/// rendering preserves first appearance and leaves ungrouped work last.
 fn grouped_todos(todos: &[crate::todo::TodoItem]) -> Option<Vec<TodoGroup<'_>>> {
     if !todos.iter().any(|todo| todo_group_key(todo).is_some()) {
         return None;
     }
+    let mut indices = std::collections::HashMap::new();
     let mut groups: Vec<TodoGroup<'_>> = Vec::new();
+    let mut other = Vec::new();
     for todo in todos {
-        let key = todo_group_key(todo);
-        if let Some(entry) = groups.iter_mut().find(|(existing, _)| *existing == key) {
-            entry.1.push(todo);
-        } else {
-            groups.push((key, vec![todo]));
-        }
+        let Some(key) = todo_group_key(todo) else {
+            other.push(todo);
+            continue;
+        };
+        let index = *indices.entry(key).or_insert_with(|| {
+            groups.push((Some(key), Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(todo);
     }
-    // Keep the ungrouped bucket last; sort_by_key is stable so named groups
-    // retain their first-seen order.
-    groups.sort_by_key(|(key, _)| key.is_none());
+    if !other.is_empty() {
+        groups.push((None, other));
+    }
     Some(groups)
 }
 
@@ -869,30 +869,21 @@ fn render_grouped_todo_lines(
     let mut hidden_done = 0usize;
 
     for (group, items) in groups {
-        let sorted = sort_todos_by_status(items);
-        let mut shown_here = 0usize;
-
-        // A header needs room for at least one item beneath it. Spending the
-        // last line of the budget on a heading that describes nothing costs a
-        // row and tells the reader less than the "+N more" footer would.
-        if lines.len() + 1 < max_lines {
-            let header_name = group.as_deref().unwrap_or("Other");
-            let goal = goal_for_group(goals, group.as_deref());
-            push_group_header(&mut lines, header_name, items, goal, inner);
-            for todo in &sorted {
-                if lines.len() >= max_lines {
-                    break;
-                }
-                push_todo_item_line(&mut lines, todo, inner, opts);
-                shown_here += 1;
-            }
+        // A group needs a heading and at least one item. Hidden groups
+        // contribute only to the footer and need no allocation or sorting.
+        if lines.len() + 1 >= max_lines {
+            hidden_done += items.iter().filter(|t| t.status == "completed").count();
+            continue;
         }
-
-        shown += shown_here;
-        hidden_done += sorted[shown_here..]
-            .iter()
-            .filter(|t| t.status == "completed")
-            .count();
+        let goal = goal_for_group(goals, *group);
+        push_group_header(&mut lines, group.unwrap_or("Other"), items, goal, inner);
+        let sorted = sort_todos_by_status(items);
+        let visible = sorted.len().min(max_lines - lines.len());
+        for todo in &sorted[..visible] {
+            push_todo_item_line(&mut lines, todo, inner, opts);
+        }
+        shown += visible;
+        hidden_done += sorted[visible..].iter().filter(|t| t.status == "completed").count();
     }
     (lines, shown, hidden_done)
 }
@@ -909,57 +900,66 @@ fn grouped_body(
     rows: usize,
 ) -> Vec<Line<'static>> {
     let total: usize = groups.iter().map(|(_, items)| items.len()).sum();
-    let rows = rows.max(1);
-    let mut limit = cap.max(1).min(rows);
-    let mut previous: Option<Vec<Line<'static>>> = None;
-
-    loop {
-        let (mut lines, shown, hidden_done) =
-            render_grouped_todo_lines(groups, goals, inner, show_priority_marker, limit);
-        let hidden = total - shown;
-        if hidden == 0 {
-            return lines;
-        }
-        if shown == 0 {
-            // Shrinking emptied the body; the previous render was more useful.
-            return previous.unwrap_or(lines);
-        }
-        if lines.len() < rows {
-            lines.push(footer_line(hidden, hidden_done));
-            return lines;
-        }
-        if limit <= 1 {
-            return lines;
-        }
-        previous = Some(lines);
-        limit -= 1;
+    // One line per group and item. Reserve a footer before rendering so
+    // overflow never requires rebuilding the visible groups a second time.
+    let limit = cap.min(rows);
+    let budget = if total + groups.len() > limit && limit == rows && limit > 2 {
+        limit - 1
+    } else {
+        limit
+    };
+    let (mut lines, shown, hidden_done) =
+        render_grouped_todo_lines(groups, goals, inner, show_priority_marker, budget);
+    if shown < total && lines.len() < rows {
+        lines.push(footer_line(total - shown, hidden_done));
     }
+    lines
 }
 
-/// Flat body plus overflow footer, never exceeding `rows` lines.
-fn flat_body(
-    sorted: &[&crate::todo::TodoItem],
+/// Select only the visible prefix. Equal ranks retain their original order.
+/// The compact Session strip uses the same rows without a second heading.
+pub(super) fn flat_body(
+    data: &InfoWidgetData,
     inner: Rect,
-    opts: RowOpts,
+    priority_marker: bool,
     cap: usize,
     rows: usize,
 ) -> Vec<Line<'static>> {
-    let total = sorted.len();
-    let rows = rows.max(1);
-    let mut limit = cap.max(1).min(rows);
-    // Make room for the footer when the list overflows a full panel.
+    let total = data.todos.len();
+    if rows == 0 || total == 0 {
+        return Vec::new();
+    }
+    let mut limit = cap.max(1).min(rows).min(total);
     if total > limit && limit == rows && limit > 1 {
         limit -= 1;
     }
 
-    let mut lines = Vec::new();
-    for todo in sorted.iter().take(limit) {
+    let mut visible = Vec::with_capacity(limit);
+    let mut hidden_done = 0usize;
+    for todo in &data.todos {
+        hidden_done += usize::from(todo.status == "completed");
+        let key = (status_sort_rank(&todo.status), is_blocked(todo));
+        let index = visible.partition_point(|(rank, _)| *rank <= key);
+        if index < limit {
+            if visible.len() == limit {
+                visible.pop();
+            }
+            visible.insert(index, (key, todo));
+        }
+    }
+
+    let opts = RowOpts {
+        priority_marker,
+        indent: 0,
+        flag_unscored: any_scored(&data.todos),
+    };
+    let mut lines = Vec::with_capacity(rows.min(total));
+    for (_, todo) in visible {
+        hidden_done -= usize::from(todo.status == "completed");
         push_todo_item_line(&mut lines, todo, inner, opts);
     }
     if total > limit && lines.len() < rows {
-        let hidden = &sorted[limit..];
-        let done = hidden.iter().filter(|t| t.status == "completed").count();
-        lines.push(footer_line(hidden.len(), done));
+        lines.push(footer_line(total - limit, hidden_done));
     }
     lines
 }
@@ -996,24 +996,33 @@ fn render_todos_body(
     }
 
     let rows = body_rows(lines.len());
+    if rows == 0 {
+        return lines;
+    }
+    // A single remaining row should show the active task, even for a
+    // grouped plan that cannot fit both its heading and the task.
     let body = match groups {
-        Some(groups) => grouped_body(
-            &groups,
-            &data.todo_goals,
-            inner,
-            priority_marker,
-            item_cap,
-            rows,
-        ),
-        None => {
-            let refs: Vec<&crate::todo::TodoItem> = data.todos.iter().collect();
-            let opts = RowOpts {
+        Some(mut groups) if rows >= 2 => {
+            // Keep the saved order whenever everything fits. When clipped,
+            // bring the first active group forward without reordering its peers.
+            if counts.in_progress > 0
+                && counts.total + groups.len() > rows.min(item_cap)
+                && let Some(index) = groups.iter().position(|(_, items)| {
+                    items.iter().any(|item| item.status == "in_progress")
+                })
+            {
+                groups[..=index].rotate_right(1);
+            }
+            grouped_body(
+                &groups,
+                &data.todo_goals,
+                inner,
                 priority_marker,
-                indent: 0,
-                flag_unscored: any_scored(&data.todos),
-            };
-            flat_body(&sort_todos_by_status(&refs), inner, opts, item_cap, rows)
+                item_cap,
+                rows,
+            )
         }
+        _ => flat_body(data, inner, priority_marker, item_cap, rows),
     };
     lines.extend(body);
     lines
@@ -1029,7 +1038,7 @@ fn render_todos_body(
 /// Every row is budgeted against `inner.height`, including the progress bar
 /// and the "+N more" footer, so the content never overflows its panel.
 pub(super) fn render_todos_widget(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
-    if data.todos.is_empty() {
+    if inner.height == 0 || inner.width == 0 || data.todos.is_empty() {
         return Vec::new();
     }
     let height = usize::from(inner.height);
@@ -1047,7 +1056,7 @@ pub(super) fn render_todos_widget(data: &InfoWidgetData, inner: Rect) -> Vec<Lin
 /// Expanded form: priority markers and up to `MAX_TODO_LINES` lines in total
 /// (header, items and footer included).
 pub(super) fn render_todos_expanded(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
-    if data.todos.is_empty() {
+    if inner.height == 0 || inner.width == 0 || data.todos.is_empty() {
         return Vec::new();
     }
     let height = usize::from(inner.height).min(MAX_TODO_LINES);
@@ -1158,7 +1167,7 @@ pub(super) fn render_todos_compact(data: &InfoWidgetData, inner: Rect) -> Option
     if spans_cols(&summary) <= budget {
         spans.extend(summary);
     } else {
-        let completed = format!("{}/{}", counts.completed, counts.total);
+        let completed = format!("{}/{}", counts.completed, counts.actionable());
         spans.push(Span::styled(
             truncate_smart(&completed, budget),
             style_muted(),

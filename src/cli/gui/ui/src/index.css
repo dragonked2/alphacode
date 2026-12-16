@@ -840,7 +840,8 @@ kbd {
     z-index: 26;
     background: #0006;
   }
-  .ac-status-workspace, .ac-status-progress { display: none; }
+  .ac-status-workspace { display: none; }
+  .ac-status-progress { width: clamp(2rem, 10vw, 4rem); }
 }
 
 @media (max-width: 740px) {
@@ -1296,9 +1297,9 @@ kbd {
 .ac-diff-add { background: var(--ac-diff-add-bg); color: var(--ac-diff-add-text); }
 .ac-diff-del { background: var(--ac-diff-del-bg); color: var(--ac-diff-del-text); }
 
-/* Composer: smooth auto-resize on top of the shell focus ring defined above. */
+/* Resize immediately so the caret stays visible during rapid edits. */
 .ac-composer-editor { transition: border-color var(--ac-duration-base) var(--ac-ease), box-shadow var(--ac-duration-base) var(--ac-ease); }
-.ac-composer-editor textarea { transition: height var(--ac-duration-fast) var(--ac-ease); }
+.ac-composer-editor textarea { field-sizing: content; display: block; }
 .ac-attach-chip {
   border-radius: var(--ac-radius-md);
   border: 1px solid var(--ac-border);
@@ -1314,7 +1315,23 @@ kbd {
 /* Neutral tints derived from the text colour, so they work in both themes and
    never turn muddy the way a gold wash over a dark surface does. */
 .ac-conv-row:hover { background: color-mix(in srgb, var(--ac-text) 6%, transparent); }
-.ac-conv-row[data-active="true"] { background: color-mix(in srgb, var(--ac-text) 11%, transparent); }
+.ac-history-list {
+  scroll-padding-block: 2rem .5rem;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+.ac-history-heading {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--ac-bg-sidebar);
+}
+.ac-conv-row[data-active="true"] {
+  background: color-mix(in srgb, var(--ac-gold) 12%, transparent);
+  box-shadow: inset 3px 0 var(--ac-gold);
+}
+.ac-conv-row[data-active="true"]:dir(rtl) { box-shadow: inset -3px 0 var(--ac-gold); }
+.ac-conv-row:focus-within { outline: 1px solid var(--ac-gold); outline-offset: -1px; }
 
 /* Search pill: the wrapper owns the focus state, so the bare input inside must
    not also draw the global keyboard outline (that produced a double ring). */
@@ -1865,6 +1882,8 @@ kbd {
   border-radius: 2px;
 }
 .ac-output-view pre {
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   max-height: min(28rem, 55vh);
   min-width: 0;
   overflow: auto;
@@ -1886,3 +1905,38 @@ kbd {
   outline-offset: 2px;
 }
 .ac-conversation-search [role="status"] { min-inline-size: 5rem; text-align: center; }
+
+.ac-task-summary {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-width: 0;
+  flex: none;
+  margin: .25rem .875rem;
+  padding: .5rem .75rem;
+  background: var(--ac-control);
+  border: 1px solid var(--ac-border);
+  border-radius: .75rem;
+  color: var(--ac-text);
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.ac-task-summary:hover { background: var(--ac-control-hover); }
+.ac-task-summary:focus-visible { outline: 2px solid var(--ac-gold); }
+.ac-task-summary progress {
+  width: clamp(2rem, 10%, 6rem);
+  height: .4rem;
+  accent-color: var(--ac-gold);
+}
+
+/* Keep output navigation readable at high zoom and in narrow tool cards. */
+@media (max-width: 480px) {
+  .ac-output-actions button { min-block-size: 2.25rem; }
+  .ac-output-search input { flex-basis: 100%; }
+  .ac-output-search button:last-child { margin-inline-start: auto; }
+}
+@media (forced-colors: active) {
+  .ac-output-view pre mark { background: Highlight; color: HighlightText; outline-color: Highlight; }
+  .ac-output-actions button[aria-pressed="true"] { outline: 1px solid ButtonText; }
+}

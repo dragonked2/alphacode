@@ -260,6 +260,23 @@ fn render_tool_message_keeps_error_summary_when_details_hidden() {
         rendered.contains("error: command not found: cargoo"),
         "the failure reason should remain visible with details hidden: {rendered}"
     );
+
+    for (reason, expected) in [
+        (
+            "no engagement scope is installed for this session, so access was denied",
+            "No engagement scope for this session",
+        ),
+        (
+            "authorize requires the operator-issued engagement token",
+            "Operator authorization required",
+        ),
+    ] {
+        let mut failure = msg.clone();
+        failure.content = format!("Error: {reason}");
+        let rows = render_tool_message(&failure, 64, crate::config::DiffDisplayMode::Off);
+        let text = rows.iter().map(|row| extract_line_text(row)).collect::<String>();
+        assert!(text.contains(expected), "{text}");
+    }
 }
 
 /// Collapsed mode (tool_call_details off, the default): a successful bash row

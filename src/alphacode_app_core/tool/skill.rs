@@ -488,8 +488,8 @@ impl SkillTool {
                         hit.name, parent, hit.score, hit.description, parent, hit.name
                     )),
                     None => output.push_str(&format!(
-                        "- /{} (relevance: {})\n  {}\n\n",
-                        hit.name, hit.score, hit.description
+                        "- /{} (relevance: {})\n  {}\n  Load: skill_manage action=load, name=\"{}\"\n\n",
+                        hit.name, hit.score, hit.description, hit.name
                     )),
                 }
             }
@@ -539,7 +539,10 @@ impl SkillTool {
                 &skill.content[..skill.content.floor_char_boundary(500)]
             ));
             if skill.content.len() > 500 {
-                output.push_str("\n... (use `read` to see full content)\n");
+                output.push_str(&format!(
+                    "\n... (load the full skill with: skill_manage action=load, name=\"{}\")\n",
+                    skill.name
+                ));
             }
 
             Ok(ToolOutput::new(output).with_title(format!("Skills: {} info", name)))
@@ -559,6 +562,63 @@ struct SearchHit {
     description: String,
     parent: Option<String>,
     score: u32,
+}
+
+/// Case-insensitive substring check that avoids allocating a lowercased copy
+/// for the common ASCII case. `needle` is expected to already be lowercase.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle.as_bytes();
+        hay.len() >= needle.len()
+            && hay.windows(needle.len()).any(|window| {
+                window
+                    .iter()
+                    .zip(needle)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+    } else {
+        haystack.to_lowercase().contains(needle)
+    }
+}
+
+/// Count case-insensitive occurrences, stopping at `cap` matches. The content
+/// score is capped at `cap`, so scanning past that point cannot change the
+/// result. Avoids lowercasing multi-megabyte skill bodies on every search.
+fn count_ci_occurrences(haystack: &str, needle: &str, cap: usize) -> usize {
+    if needle.is_empty() || cap == 0 {
+        return 0;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle.as_bytes();
+        if needle.len() > hay.len() {
+            return 0;
+        }
+        let mut count = 0usize;
+        let mut index = 0usize;
+        while index + needle.len() <= hay.len() {
+            let matched = hay[index..index + needle.len()]
+                .iter()
+                .zip(needle)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+            if matched {
+                count += 1;
+                if count >= cap {
+                    return cap;
+                }
+                index += needle.len();
+            } else {
+                index += 1;
+            }
+        }
+        count
+    } else {
+        haystack.to_lowercase().matches(needle).take(cap).count()
+    }
 }
 
 /// Search skills *and their references* by keyword.
@@ -585,24 +645,27 @@ fn search_catalog(
         return Vec::new();
     }
     let score = |name: &str, description: &str, content: &str| -> u32 {
-        let name = name.to_lowercase();
-        let description = description.to_lowercase();
-        let content = content.to_lowercase();
+        let name_matches_ascii = name.is_ascii();
         terms
             .iter()
             .map(|term| {
                 let mut term_score = 0u32;
-                if name == *term {
+                let exact_name = if name_matches_ascii && term.is_ascii() {
+                    name.eq_ignore_ascii_case(term)
+                } else {
+                    name.to_lowercase() == *term
+                };
+                if exact_name {
                     term_score += 40;
-                } else if name.contains(term.as_str()) {
+                } else if contains_ci(name, term) {
                     term_score += 20;
                 }
-                if description.contains(term.as_str()) {
+                if contains_ci(description, term) {
                     term_score += 8;
                 }
                 // Content occurrences, capped so a huge parent body
                 // cannot outrank the playbook actually named for the class.
-                term_score += (content.matches(term.as_str()).count() as u32).min(6);
+                term_score += count_ci_occurrences(content, term, 6) as u32;
                 term_score
             })
             .sum()
@@ -619,12 +682,12 @@ fn search_catalog(
                 score: skill_score,
             });
         }
-        for (reference, description) in skill.reference_index() {
-            let body = skill.get_reference(reference).unwrap_or_default();
+        for (reference, body) in &skill.reference_files {
+            let description = skill.reference_description(reference).unwrap_or_default();
             let reference_score = score(reference, &description, body);
             if reference_score > 0 {
                 hits.push(SearchHit {
-                    name: reference.to_string(),
+                    name: reference.clone(),
                     description,
                     parent: Some(skill.name.clone()),
                     score: reference_score,

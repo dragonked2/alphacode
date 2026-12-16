@@ -122,13 +122,8 @@ pub(super) fn apply(
             false
         }
         ServerEvent::TodosUpdated { session_id, todos } => {
-            // The todo panel and pinned band read from the local cache, which
-            // is populated from a file this client does not own for a remote
-            // session. Refresh straight from the pushed snapshot instead so a
-            // remote session's todos update as the turn runs.
             if app.is_remote && app.remote_session_id.as_deref() == Some(session_id.as_str()) {
-                super::super::super::helpers::set_todos_cache_from_remote(&session_id, todos);
-                app.refresh_after_remote_todo_push(&session_id);
+                app.receive_remote_todos(&session_id, todos);
                 true
             } else {
                 false

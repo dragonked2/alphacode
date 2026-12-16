@@ -67,10 +67,10 @@ export function TelemetryBar({
   }, [showCostDetails]);
 
   // Dynamic live subscriptions directly from AlphaCode Bridge
-  const [liveMetrics, setLiveMetrics] = useState<TokenMetrics>(bridge.getTokenMetrics());
-  const [liveWorkingDir, setLiveWorkingDir] = useState<string>(workingDir || bridge.getActiveWorkingDir());
-  const [liveModelInfo, setLiveModelInfo] = useState<ModelInfo>(bridge.getModelInfo());
-  const [liveBranch, setLiveBranch] = useState<string>(bridge.getGitBranch() || gitBranch);
+  const [liveMetrics, setLiveMetrics] = useState<TokenMetrics>(() => bridge.getTokenMetrics());
+  const [liveWorkingDir, setLiveWorkingDir] = useState<string>(() => workingDir || bridge.getActiveWorkingDir());
+  const [liveModelInfo, setLiveModelInfo] = useState<ModelInfo>(() => bridge.getModelInfo());
+  const [liveBranch, setLiveBranch] = useState<string>(() => bridge.getGitBranch() || gitBranch);
 
   useEffect(() => {
     const offMetrics = bridge.onTokenMetrics(setLiveMetrics);
@@ -88,7 +88,13 @@ export function TelemetryBar({
 
   // Compute effective real telemetry metrics (zero hardcoded defaults)
   const effectiveUsed = liveMetrics.contextSize;
-  const effectiveMax = liveMetrics.contextMax ?? 0;
+  const hasContext = liveMetrics.contextSource !== 'unknown';
+  const estimated = liveMetrics.contextSource === 'estimated';
+  const effectiveMax = hasContext ? liveMetrics.contextMax ?? 0 : 0;
+  const contextLabel = !hasContext
+    ? (isAr ? 'استخدام السياق غير متاح' : 'Context usage unavailable')
+    : estimated ? (isAr ? 'تقدير استخدام السياق' : 'Estimated context usage')
+      : (isAr ? 'استخدام نافذة السياق' : 'Context window usage');
   const effectiveSpeed = liveMetrics.tokensPerSec;
   const effectiveCost = liveMetrics.sessionCostUsd;
   const effectiveModel = liveModelInfo.model || activeModel;
@@ -104,18 +110,24 @@ export function TelemetryBar({
     effectiveMax > 0 ? Math.min(100, Math.round((effectiveUsed / effectiveMax) * 100)) : 0;
 
   const getProgressColor = () => {
-    if (tokenPercent > 85) return 'bg-rose-500';
-    if (tokenPercent > 65) return 'bg-amber-400';
+    if (tokenPercent >= 80) return 'bg-rose-500';
+    if (tokenPercent >= 50) return 'bg-amber-400';
     return 'bg-[var(--ac-gold)]';
   };
 
+  useEffect(() => {
+    if (!compactedSuccess) return;
+    const timer = window.setTimeout(() => setCompactedSuccess(false), 2500);
+    return () => window.clearTimeout(timer);
+  }, [compactedSuccess]);
+
   const handleCompact = async () => {
     if (isCompacting) return;
+    setCompactedSuccess(false);
     setIsCompacting(true);
     try {
       if (await onCompactContext()) {
         setCompactedSuccess(true);
-        window.setTimeout(() => setCompactedSuccess(false), 2500);
       }
     } finally {
       setIsCompacting(false);
@@ -131,30 +143,31 @@ export function TelemetryBar({
       dir={dir}
     >
       {/* Left side: Context window meter & Compact trigger */}
-      <div className="flex items-center gap-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
         <div className="flex items-center gap-2">
           <Layers className="w-3.5 h-3.5 text-[var(--ac-gold)]" />
           <span className="text-[var(--ac-text-muted)] font-mono text-[11px]">
             {isAr ? 'السياق:' : 'Context:'}
           </span>
-          <span className="font-mono text-[var(--ac-text)] font-semibold text-[11px]">
-            {effectiveMax > 0
-              ? `${effectiveUsed.toLocaleString()} / ${effectiveMax.toLocaleString()}`
-              : effectiveUsed > 0
-                ? effectiveUsed.toLocaleString()
-                : '—'}
-          </span>
+          <bdi dir="ltr" title={contextLabel} className="font-mono text-[var(--ac-text)] font-semibold text-[11px]">
+            {hasContext ? (
+              <>
+                {estimated && '≈'}{effectiveUsed.toLocaleString()}
+                {effectiveMax > 0 && ' / ' + effectiveMax.toLocaleString()}
+              </>
+            ) : '—'}
+          </bdi>
           {effectiveMax > 0 && (
             <>
               <span className="text-[10px] font-mono text-[var(--ac-text-dim)]">({tokenPercent}%)</span>
               <div
                 className="ac-status-progress w-20 h-1.5 rounded-full bg-[var(--ac-control-hover)] overflow-hidden ms-1"
                 role="progressbar"
-                aria-label={isAr ? 'استخدام نافذة السياق' : 'Context window usage'}
+                aria-label={contextLabel}
                 aria-valuenow={tokenPercent}
               >
                 <div
-                  className={cn('h-full transition-all duration-500 rounded-full', getProgressColor())}
+                  className={cn('h-full motion-safe:transition-[width] duration-200 rounded-full', getProgressColor())}
                   style={{ width: `${tokenPercent}%` }}
                 />
               </div>
@@ -245,30 +258,36 @@ export function TelemetryBar({
           {showCostDetails && (
             <div id={costDetailsId} className="absolute bottom-full mb-2 end-0 w-60 max-w-[calc(100vw-2rem)] p-2.5 rounded-xl bg-[var(--ac-bg-elevated)] border border-[var(--ac-border)] shadow-2xl text-[11px] space-y-1.5 z-50">
               <div className="font-sans font-bold text-[var(--ac-text)] border-b border-[var(--ac-border-subtle)] pb-1">
-                {isAr ? 'تفاصيل الاستهلاك الحقيقية' : 'Session Token & Cost Ledger'}
+                {isAr ? 'استهلاك الجلسة والتكلفة التقديرية' : 'Session usage and estimated cost'}
               </div>
               <div className="flex justify-between text-[var(--ac-text-muted)]">
-                <span>Input tokens:</span>
+                <span>{isAr ? 'رموز الإدخال' : 'Input tokens'}</span>
                 <span className="text-[var(--ac-text)]">{liveMetrics.inputTokens.toLocaleString()}</span>
               </div>
               <div className="flex justify-between text-[var(--ac-text-muted)]">
-                <span>Output tokens:</span>
+                <span>{isAr ? 'رموز الإخراج' : 'Output tokens'}</span>
                 <span className="text-[var(--ac-text)]">{liveMetrics.outputTokens.toLocaleString()}</span>
               </div>
               {liveMetrics.cacheReadTokens > 0 && (
                 <div className="flex justify-between text-[var(--ac-text-muted)]">
-                  <span>Cache read:</span>
+                  <span>{isAr ? 'قراءة الذاكرة المؤقتة' : 'Cache reads'}</span>
                   <span className="text-[var(--ac-text)]">{liveMetrics.cacheReadTokens.toLocaleString()}</span>
+                </div>
+              )}
+              {liveMetrics.cacheCreationTokens > 0 && (
+                <div className="flex justify-between text-[var(--ac-text-muted)]">
+                  <span>{isAr ? 'كتابة الذاكرة المؤقتة' : 'Cache writes'}</span>
+                  <span className="text-[var(--ac-text)]">{liveMetrics.cacheCreationTokens.toLocaleString()}</span>
                 </div>
               )}
               {liveMetrics.lifetimeTokens > 0 && (
                 <div className="flex justify-between text-[var(--ac-text-muted)]">
-                  <span>Lifetime tokens:</span>
+                  <span>{isAr ? 'إجمالي الرموز' : 'Lifetime tokens'}</span>
                   <span className="text-[var(--ac-text)]">{liveMetrics.lifetimeTokens.toLocaleString()}</span>
                 </div>
               )}
               <div className="flex justify-between font-semibold text-[var(--ac-success)] pt-1 border-t border-[var(--ac-border-subtle)]">
-                <span>Session cost:</span>
+                <span>{isAr ? 'التكلفة التقديرية' : 'Estimated cost'}</span>
                 <span>{effectiveCost !== null ? `$${effectiveCost.toFixed(4)}` : '—'}</span>
               </div>
             </div>

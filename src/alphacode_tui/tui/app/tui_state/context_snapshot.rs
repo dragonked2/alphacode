@@ -12,11 +12,9 @@ impl App {
         const TTL: Duration = Duration::from_millis(250);
 
         let session_key = if self.is_remote {
-            self.remote_session_id
-                .clone()
-                .unwrap_or_else(|| self.session.id.clone())
+            self.remote_session_id.as_deref().unwrap_or(&self.session.id)
         } else {
-            self.session.id.clone()
+            self.session.id.as_str()
         };
         let message_count = if self.is_remote {
             self.display_messages.len()
@@ -100,31 +98,15 @@ impl App {
                 }
             }
         } else {
-            let skip = if self.provider.uses_alphacode_compaction() {
-                let compaction = self.registry.compaction();
-                let result = compaction
-                    .try_read()
-                    .ok()
-                    .map(|manager| (manager.compacted_count(), manager.summary_chars()));
-                if let Some((cc, sc)) = result {
-                    if cc > 0 && sc > 0 {
-                        user_count += 1;
-                        user_chars += sc;
-                    }
-                    cc
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-
-            for msg in self.session.messages.iter().skip(skip) {
-                match msg.role {
-                    Role::User => user_count += 1,
-                    Role::Assistant => asst_count += 1,
-                }
-
+            // Use the same compaction boundary as the cache key. A second
+            // try_read can see a new summary or fail during a concurrent write.
+            if compaction_count > 0 && compaction_summary_chars > 0 {
+                user_count += 1;
+                user_chars += compaction_summary_chars;
+            }
+            for msg in self.session.messages.iter().skip(compaction_count) {
+                let mut has_session_context = false;
+                let mut has_user_text = false;
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text, .. } => {
@@ -132,10 +114,13 @@ impl App {
                                 && text.starts_with("<system-reminder>\n# Session Context")
                             {
                                 info.session_context_chars += text.len();
-                                user_count = user_count.saturating_sub(1);
+                                has_session_context = true;
                             } else {
                                 match msg.role {
-                                    Role::User => user_chars += text.len(),
+                                    Role::User => {
+                                        has_user_text |= !text.is_empty();
+                                        user_chars += text.len();
+                                    }
                                     Role::Assistant => asst_chars += text.len(),
                                 }
                             }
@@ -171,12 +156,20 @@ impl App {
                                 + status.as_ref().map(String::len).unwrap_or(0);
                         }
                         ContentBlock::Image { data, .. } => {
+                            has_user_text = true;
                             user_chars += data.len();
                         }
                         ContentBlock::OpenAICompaction { encrypted_content } => {
                             user_chars += encrypted_content.len();
                         }
                     }
+                }
+                // Count a mixed reminder/prompt once. Multiple reminder
+                // blocks must never subtract earlier user messages.
+                match msg.role {
+                    Role::User if !has_session_context || has_user_text => user_count += 1,
+                    Role::User => {}
+                    Role::Assistant => asst_count += 1,
                 }
             }
         }
@@ -225,7 +218,7 @@ impl App {
             *cache = Some((
                 Instant::now(),
                 CachedContextSnapshot {
-                    session_key,
+                    session_key: session_key.to_owned(),
                     is_remote: self.is_remote,
                     display_messages_version: self.display_messages_version,
                     context_revision: self.context_revision,

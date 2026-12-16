@@ -431,7 +431,7 @@ pub(in crate::alphacode_tui::tui::app) fn handle_pre_control_shortcuts(
         return true;
     }
     if app.toggle_keys.todo_card.matches(code, modifiers) {
-        app.toggle_todo_card();
+        crate::alphacode_tui::tui::info_widget::session_todos(None);
         return true;
     }
     if app.dictation_key_matches(code, modifiers) {

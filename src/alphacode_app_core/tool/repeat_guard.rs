@@ -101,26 +101,87 @@ fn state() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Stable hash of a canonical input object. `serde_json::Map` is ordered, so
-/// two structurally identical inputs always hash the same here.
-fn input_hash(input: &Value) -> u64 {
+/// Hash a JSON value structurally without allocating a serialized copy.
+///
+/// `serde_json::Map` iterates deterministically (sorted keys by default), so
+/// two structurally identical inputs hash identically, matching the previous
+/// `to_string()`-based hash while avoiding an O(n) allocation on every tool
+/// call — including multi-megabyte `write`/`edit` payloads.
+fn hash_value<H: Hasher>(value: &Value, hasher: &mut H) {
+    match value {
+        Value::Null => hasher.write_u8(0),
+        Value::Bool(flag) => {
+            hasher.write_u8(1);
+            flag.hash(hasher);
+        }
+        Value::Number(number) => {
+            hasher.write_u8(2);
+            if let Some(int) = number.as_i64() {
+                hasher.write_u8(0);
+                int.hash(hasher);
+            } else if let Some(uint) = number.as_u64() {
+                hasher.write_u8(1);
+                uint.hash(hasher);
+            } else if let Some(float) = number.as_f64() {
+                hasher.write_u8(2);
+                float.to_bits().hash(hasher);
+            } else {
+                hasher.write_u8(3);
+                number.to_string().hash(hasher);
+            }
+        }
+        Value::String(text) => {
+            hasher.write_u8(3);
+            text.hash(hasher);
+        }
+        Value::Array(items) => {
+            hasher.write_u8(4);
+            items.len().hash(hasher);
+            for item in items {
+                hash_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            hasher.write_u8(5);
+            map.len().hash(hasher);
+            for (key, item) in map {
+                key.hash(hasher);
+                hash_value(item, hasher);
+            }
+        }
+    }
+}
+
+/// Stable hash of a canonical input object.
+pub(crate) fn input_hash(input: &Value) -> u64 {
     let mut hasher = DefaultHasher::new();
-    input.to_string().hash(&mut hasher);
+    hash_value(input, &mut hasher);
     hasher.finish()
 }
 
-fn key_for(session: &str, name: &str, known: bool, input: &Value) -> CallKey {
+fn key_for_hashed(session: &str, name: &str, known: bool, hash: u64) -> CallKey {
     let session = session.to_string();
-    let name = name.trim().to_ascii_lowercase();
+    let trimmed = name.trim();
+    let name = if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    };
     if known {
         CallKey::IdenticalInput {
             session,
             name,
-            input: input_hash(input),
+            input: hash,
         }
     } else {
         CallKey::UnknownName { session, name }
     }
+}
+
+#[cfg(test)]
+fn key_for(session: &str, name: &str, known: bool, input: &Value) -> CallKey {
+    let hash = if known { input_hash(input) } else { 0 };
+    key_for_hashed(session, name, known, hash)
 }
 
 fn entry_for<'a>(state: &'a mut State, key: &CallKey) -> &'a mut u32 {
@@ -175,7 +236,17 @@ pub fn prior_failures(session: &str, name: &str, known: bool, input: &Value) -> 
     if session.is_empty() {
         return 0;
     }
-    let key = key_for(session, name, known, input);
+    let hash = if known { input_hash(input) } else { 0 };
+    prior_failures_hashed(session, name, known, hash)
+}
+
+/// Hashed variant for callers that already computed [`input_hash`] once for
+/// several guard operations on the same canonical input.
+pub(crate) fn prior_failures_hashed(session: &str, name: &str, known: bool, hash: u64) -> u32 {
+    if session.is_empty() {
+        return 0;
+    }
+    let key = key_for_hashed(session, name, known, hash);
     state().failures.get(&key).copied().unwrap_or(0)
 }
 
@@ -196,8 +267,22 @@ pub fn record_failure_with_error(
     if session.is_empty() {
         return;
     }
+    let hash = if known { input_hash(input) } else { 0 };
+    record_failure_with_error_hashed(session, name, known, hash, error);
+}
+
+pub(crate) fn record_failure_with_error_hashed(
+    session: &str,
+    name: &str,
+    known: bool,
+    hash: u64,
+    error: Option<&str>,
+) {
+    if session.is_empty() {
+        return;
+    }
     let mut state = state();
-    let key = key_for(session, name, known, input);
+    let key = key_for_hashed(session, name, known, hash);
     let count = entry_for(&mut state, &key);
     *count = count.saturating_add(1);
     if let Some(message) = error {
@@ -212,11 +297,19 @@ pub fn record_failure_with_error(
 /// Tracked separately from [`prior_failures`] so a mistyped argument does not
 /// consume the runtime-failure budget, and so the caller can apply
 /// [`MALFORMED_CALL_LIMIT`] instead.
+#[cfg(test)]
 pub fn prior_malformed(session: &str, name: &str, input: &Value) -> u32 {
     if session.is_empty() {
         return 0;
     }
-    let key = key_for(session, name, true, input);
+    prior_malformed_hashed(session, name, input_hash(input))
+}
+
+pub(crate) fn prior_malformed_hashed(session: &str, name: &str, hash: u64) -> u32 {
+    if session.is_empty() {
+        return 0;
+    }
+    let key = key_for_hashed(session, name, true, hash);
     state().malformed.get(&key).copied().unwrap_or(0)
 }
 
@@ -224,12 +317,25 @@ pub fn prior_malformed(session: &str, name: &str, input: &Value) -> u32 {
 ///
 /// This used to call [`clear_failure`] instead, which is why an identical empty
 /// `write` call could be re-sent without limit.
+#[cfg(test)]
 pub fn record_malformed_with_error(session: &str, name: &str, input: &Value, error: Option<&str>) {
     if session.is_empty() {
         return;
     }
+    record_malformed_with_error_hashed(session, name, input_hash(input), error);
+}
+
+pub(crate) fn record_malformed_with_error_hashed(
+    session: &str,
+    name: &str,
+    hash: u64,
+    error: Option<&str>,
+) {
+    if session.is_empty() {
+        return;
+    }
     let mut state = state();
-    let key = key_for(session, name, true, input);
+    let key = key_for_hashed(session, name, true, hash);
     let count = malformed_entry_for(&mut state, &key);
     *count = count.saturating_add(1);
     if let Some(message) = error {
@@ -238,21 +344,43 @@ pub fn record_malformed_with_error(session: &str, name: &str, input: &Value, err
 }
 
 /// The last recorded error for this exact call, if any.
+#[cfg(test)]
 pub fn last_error(session: &str, name: &str, known: bool, input: &Value) -> Option<String> {
     if session.is_empty() {
         return None;
     }
-    let key = key_for(session, name, known, input);
+    let hash = if known { input_hash(input) } else { 0 };
+    last_error_hashed(session, name, known, hash)
+}
+
+pub(crate) fn last_error_hashed(
+    session: &str,
+    name: &str,
+    known: bool,
+    hash: u64,
+) -> Option<String> {
+    if session.is_empty() {
+        return None;
+    }
+    let key = key_for_hashed(session, name, known, hash);
     state().last_error.get(&key).cloned()
 }
 
 /// Record that this call succeeded, clearing any failure streak for it.
+#[cfg(test)]
 pub fn record_success(session: &str, name: &str, input: &Value) {
     if session.is_empty() {
         return;
     }
+    record_success_hashed(session, name, input_hash(input));
+}
+
+pub(crate) fn record_success_hashed(session: &str, name: &str, hash: u64) {
+    if session.is_empty() {
+        return;
+    }
     let mut state = state();
-    let key = key_for(session, name, true, input);
+    let key = key_for_hashed(session, name, true, hash);
     // Both removals unconditional. Written as
     // `failures.remove(..).is_some() || malformed.remove(..).is_some()` the
     // second removal is short-circuited away whenever the first hit, so a

@@ -4,6 +4,36 @@ All notable changes to Alphacode are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.46]
+
+### Improved
+
+- TUI composer reuses input layout work while editing, with better Unicode
+  cursor handling and stable space for session details and task progress.
+- Session tasks have a single home in the TUI Session panel and a compact GUI
+  summary, reducing duplicate task displays in the conversation.
+- GUI streaming coalesces follow-scroll updates, preserves history reading,
+  and avoids rerendering the composer for elapsed-time updates.
+- Large tool outputs use bounded pages with exact-text search, keyboard
+  navigation, line wrapping, and focus restoration. Output controls adapt to
+  narrow windows and high-contrast displays.
+- Workspace file suggestions reuse short-lived requests and normalized paths;
+  switching workspaces invalidates cached listings.
+- Tool repetition tracking reuses input hashes, and logging avoids unnecessary
+  formatting when disabled.
+
+### Fixed
+
+- Follow-up work can reopen a completed task plan without resetting turn budgets.
+  Failed task-list reads no longer appear to clear the plan.
+- Task displays and tool output retain session context more reliably during
+  remote updates and streaming.
+
+### Validation
+
+- Checks, tests, benchmarks, and compilation were skipped at the user's request.
+  Performance improvements have not been benchmarked for this release.
+
 ## [1.1.45]
 
 ### Fixed

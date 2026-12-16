@@ -14,6 +14,7 @@ const TODOS_VIEW_TITLE: &str = "Todos";
 const TODO_CARD_ROLE: &str = "todos";
 
 impl App {
+    #[cfg(test)]
     pub(super) fn todos_view_enabled(&self) -> bool {
         self.todos_view_enabled
     }
@@ -26,6 +27,7 @@ impl App {
 
     /// Show the session todo list as an inline card in the chat transcript, or
     /// dismiss it when the card is already the trailing message.
+    #[cfg(test)]
     pub(super) fn toggle_todo_card(&mut self) {
         if let Some(idx) = self.latest_todo_card_index()
             && idx + 1 == self.display_messages.len()
@@ -43,11 +45,12 @@ impl App {
 
     /// Push (or move to the bottom) the inline todo card with fresh data. The
     /// transcript keeps at most one card so repeated toggles don't stack.
+    #[cfg(test)]
     pub(super) fn show_todo_card(&mut self) {
         // An explicit request always wins over an earlier dismissal.
         self.todo_card_dismissed = false;
         let session_id = self.active_client_session_id().map(str::to_string);
-        let todos = load_current_session_todos(session_id.as_deref());
+        let todos = self.current_todos(session_id.as_deref());
         let goals = load_current_session_goals(session_id.as_deref());
         let plan = load_current_session_plan(session_id.as_deref());
         let content = todo_card_payload_json(&todos, &plan, &goals);
@@ -65,20 +68,10 @@ impl App {
         self.set_status_notice("Todos card");
     }
 
-    /// Live-refresh the inline todo card when the session todo list changed.
-    /// Returns true when the transcript was updated.
-    ///
-    /// This also *creates* the card the first time this session's todo list
-    /// becomes non-empty. It previously only refreshed an existing card, which
-    /// meant the surface never appeared on its own: a long turn could write a
-    /// dozen todos and the user saw none of them unless they knew to press the
-    /// todo hotkey or type `/todos`. The card is still dismissible; dismissing
-    /// it sets `todo_card_dismissed` so the next todo write does not resurrect
-    /// a card the user just closed.
+    /// Refresh only an explicitly opened card. The Session widget owns
+    /// automatic todo display, so ordinary ticks never create chat rows.
     pub(super) fn refresh_todo_card_if_needed(&mut self) -> bool {
-        // Called on every local and remote tick. Gate the transcript scan
-        // as well as the file reads. A todo write resets the probe immediately.
-        if self.todo_card_dismissed
+        if self.todo_card_rendered_hash == 0 || self.todo_card_dismissed
             || self
                 .todo_card_probed_at
                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
@@ -86,80 +79,43 @@ impl App {
             return false;
         }
         self.todo_card_probed_at = Some(Instant::now());
-        let idx = self.latest_todo_card_index();
-        let session_id = self.active_client_session_id();
-        let todos = load_current_session_todos(session_id);
-        if idx.is_none() && todos.is_empty() {
+        let Some(idx) = self.latest_todo_card_index() else {
+            self.todo_card_rendered_hash = 0;
             return false;
-        }
+        };
+        let session_id = self.active_client_session_id();
+        let todos = self.current_todos(session_id);
         let goals = load_current_session_goals(session_id);
         let plan = load_current_session_plan(session_id);
         let next_hash = hash_todos_payload(session_id, &todos, &plan, &goals);
-        if idx.is_some() && next_hash == self.todo_card_rendered_hash {
+        if next_hash == self.todo_card_rendered_hash {
             return false;
         }
         self.todo_card_rendered_hash = next_hash;
         let content = todo_card_payload_json(&todos, &plan, &goals);
-        if let Some(idx) = idx {
-            return self.replace_display_message_content(idx, content);
-        }
-        self.push_display_message(crate::alphacode_tui::tui::DisplayMessage::todos(content));
-        self.set_status_notice("Todos card");
-        true
+        self.replace_display_message_content(idx, content)
     }
 
-    /// Live-refresh the payload behind the pinned todo band
-    /// (`display.pin_todos`). Returns true when the payload changed and the
-    /// viewport should redraw. Disk reads are throttled to once per second.
-    pub(super) fn refresh_pinned_todos_if_needed(&mut self) -> bool {
-        if !crate::config::config().display.pin_todos {
-            if self.pinned_todos_payload.is_some() {
-                self.pinned_todos_payload = None;
-                self.pinned_todos_rendered_hash = 0;
-                return true;
-            }
-            return false;
-        }
-        const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-        if let Some(checked_at) = self.pinned_todos_checked_at
-            && checked_at.elapsed() < REFRESH_INTERVAL
-        {
-            return false;
-        }
-        self.pinned_todos_checked_at = Some(Instant::now());
-        let session_id = self.active_client_session_id().map(str::to_string);
-        let todos = load_current_session_todos(session_id.as_deref());
-        if todos.is_empty() {
-            if self.pinned_todos_payload.is_some() {
-                self.pinned_todos_payload = None;
-                self.pinned_todos_rendered_hash = 0;
-                return true;
-            }
-            return false;
-        }
-        let goals = load_current_session_goals(session_id.as_deref());
-        let plan = load_current_session_plan(session_id.as_deref());
-        let next_hash = hash_todos_payload(session_id.as_deref(), &todos, &plan, &goals);
-        if next_hash == self.pinned_todos_rendered_hash && self.pinned_todos_payload.is_some() {
-            return false;
-        }
-        self.pinned_todos_rendered_hash = next_hash;
-        self.pinned_todos_payload = Some(todo_card_payload_json(&todos, &plan, &goals));
-        true
+    pub(super) fn receive_remote_todos(&mut self, id: &str, todos: Vec<TodoItem>) {
+        let snapshot = super::helpers::SessionTodoSnapshot {
+            title: crate::todo::session_title_from_intention(&todos, None),
+            todos,
+            ..Default::default()
+        };
+        self.remote_todo_snapshot = Some((id.to_owned(), snapshot));
+        self.refresh_after_remote_todo_push(id);
     }
 
-    /// The pinned-band renderer that reads this is landing separately, so the
-    /// accessor is allowed to be unused (outside tests) until it does.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn pinned_todos_payload_ref(&self) -> Option<&str> {
-        self.pinned_todos_payload.as_deref()
+    pub(super) fn pushed_todos(&self) -> Option<&super::helpers::SessionTodoSnapshot> {
+        let (id, snapshot) = self.remote_todo_snapshot.as_ref()?;
+        (self.is_remote && self.remote_session_id.as_ref() == Some(id)).then_some(snapshot)
     }
 
-    /// Force the pinned todo band to re-read state on the next tick, bypassing
-    /// the 1s throttle. Used right after the user toggles `/todos pin`.
-    pub(super) fn refresh_pinned_todos_now(&mut self) {
-        self.pinned_todos_checked_at = None;
-        self.refresh_pinned_todos_if_needed();
+    fn current_todos(&self, session_id: Option<&str>) -> Vec<TodoItem> {
+        if self.is_remote {
+            return self.pushed_todos().map(|data| data.todos.clone()).unwrap_or_default();
+        }
+        load_current_session_todos(session_id)
     }
 
     pub(super) fn set_todos_view_enabled(&mut self, enabled: bool, focus: bool) {
@@ -261,15 +217,6 @@ impl App {
         self.todo_card_probed_at = None;
     }
 
-    /// Drop the pinned todo band's cached payload when the active session
-    /// changes, so the band cannot keep drawing the previous session's list
-    /// until the next (throttled) refresh notices.
-    pub(super) fn reset_pinned_todos_for_session_change(&mut self) {
-        self.pinned_todos_payload = None;
-        self.pinned_todos_rendered_hash = 0;
-        self.pinned_todos_checked_at = None;
-    }
-
     fn refresh_todos_view_page(&mut self) {
         if !self.todos_view_enabled {
             return;
@@ -283,7 +230,7 @@ impl App {
 
     fn refresh_todos_view_cache(&mut self, force: bool) -> bool {
         let session_id = self.active_client_session_id();
-        let todos = load_current_session_todos(session_id);
+        let todos = self.current_todos(session_id);
         let goals = load_current_session_goals(session_id);
         let plan = load_current_session_plan(session_id);
         let next_hash = hash_todos_payload(session_id, &todos, &plan, &goals);
@@ -314,23 +261,6 @@ impl App {
     }
 }
 
-pub(super) fn todos_view_status_message(app: &App) -> String {
-    format!(
-        "Todo card: shown inline in the chat with /todos or {}.\n\nTodo side-panel screen: {}\n\nPinned todo band: {}\n\nWhen the panel screen is enabled (/todos panel), the side panel shows a transient Todos page dedicated to the current session's todo list and refreshes as the list changes. It is not persisted to session side-panel storage.\n\nWhen the pinned band is enabled (/todos pin), the full todo list stays pinned to the top of the chat transcript while it scrolls, like the previous-prompt preview.",
-        crate::alphacode_tui::tui::keybind::todo_card_key_label(),
-        if app.todos_view_enabled() {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        if crate::config::config().display.pin_todos {
-            "enabled"
-        } else {
-            "disabled"
-        }
-    )
-}
-
 pub(super) fn handle_todos_view_command(app: &mut App, trimmed: &str) -> bool {
     let arg = if trimmed == "/todo" {
         ""
@@ -340,79 +270,20 @@ pub(super) fn handle_todos_view_command(app: &mut App, trimmed: &str) -> bool {
         return false;
     };
 
+    use crate::alphacode_tui::tui::info_widget::session_todos;
     match arg {
-        // Default: show the todo list as an inline chat card (toggles off when
-        // the card is already the latest message).
-        "" | "card" => {
-            app.toggle_todo_card();
-        }
-        // Legacy side-panel screen, now behind an explicit subcommand.
-        "panel" => {
-            let enabled = !app.todos_view_enabled();
-            app.set_todos_view_enabled(enabled, true);
-            if enabled {
-                app.set_status_notice("Todos panel: ON");
-                app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::system(
-                    "Todo screen enabled. The side panel now shows only this session's todo list."
-                        .to_string(),
-                ));
-            } else {
-                app.set_status_notice("Todos panel: OFF");
-                app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::system(
-                    "Todo screen disabled.".to_string(),
-                ));
-            }
-        }
-        "on" | "panel on" => {
-            app.set_todos_view_enabled(true, true);
-            app.set_status_notice("Todos panel: ON");
-            app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::system(
-                "Todo screen enabled. The side panel now shows only this session's todo list."
-                    .to_string(),
-            ));
-        }
-        "off" | "panel off" => {
-            app.set_todos_view_enabled(false, false);
-            app.set_status_notice("Todos panel: OFF");
-            app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::system(
-                "Todo screen disabled.".to_string(),
-            ));
-        }
-        // Pin the full todo list to the top of the chat transcript.
-        "pin" | "pin on" | "pin off" => {
-            let enabled = match arg {
-                "pin on" => true,
-                "pin off" => false,
-                _ => !crate::config::config().display.pin_todos,
-            };
-            app.set_status_notice(if enabled {
-                "Pinned todos: ON"
-            } else {
-                "Pinned todos: OFF"
-            });
-            match crate::config::Config::set_pin_todos(enabled) {
-                Ok(()) => app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::system(
-                    if enabled {
-                        "Pinned todo band enabled. The todo list stays pinned to the top of the transcript while it scrolls."
-                    } else {
-                        "Pinned todo band disabled."
-                    }
-                    .to_string(),
-                )),
-                Err(error) => app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::error(
-                    format!("Failed to save display.pin_todos: {}", error),
-                )),
-            }
-            app.refresh_pinned_todos_now();
-        }
+        "" | "card" | "panel" | "pin" => session_todos(None),
+        "on" | "panel on" | "pin on" => session_todos(Some(true)),
+        "off" | "panel off" | "pin off" => session_todos(Some(false)),
         "status" => {
-            app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::system(
-                todos_view_status_message(app),
+            app.set_status_notice(format!(
+                "Session shows live todos. Use /todos or {} for details.",
+                crate::alphacode_tui::tui::keybind::todo_card_key_label(),
             ));
         }
         _ => {
             app.push_display_message(crate::alphacode_tui::tui::DisplayMessage::error(
-                "Usage: /todos [card|panel|pin|on|off|status]".to_string(),
+                "Usage: /todos [on|off|status]".to_string(),
             ));
         }
     }

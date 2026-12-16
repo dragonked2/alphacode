@@ -95,7 +95,7 @@ impl Agent {
                     );
                 }
                 if crate::alphacode_tool_types::resolve_tool_name(&call.name) == "todo" {
-                    self.refresh_todo_latch();
+                    self.refresh_todo_latch(output.metadata.as_ref());
                 }
                 // Verification-budget advisory: an identical repeat of a
                 // successful call carries a "treat as verified" note.

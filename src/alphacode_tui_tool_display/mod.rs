@@ -220,21 +220,29 @@ fn tool_error(content: &str) -> Option<ToolError<'_>> {
 
 pub fn concise_tool_error_summary(content: &str) -> Option<String> {
     // Prefer the actionable final exception over a generic process verdict.
-    if tool_error(content).is_some()
-        && let Some(cause) = content.lines().rev().find(|line| {
-            [
-                "FileNotFoundError:",
-                "PermissionError:",
-                "ModuleNotFoundError:",
-                "SyntaxError:",
-            ]
-            .iter()
-            .any(|prefix| line.trim_start().starts_with(prefix))
-        })
-    {
+    let error = tool_error(content)?;
+    if let ToolError::Message(detail) = &error {
+        // Keep authorization failures readable without exposing raw credentials.
+        if detail.starts_with("no engagement scope is installed for this session") {
+            return Some("No engagement scope for this session".to_string());
+        }
+        if detail.starts_with("authorize requires the operator-issued") {
+            return Some("Operator authorization required".to_string());
+        }
+    }
+    if let Some(cause) = content.lines().rev().find(|line| {
+        [
+            "FileNotFoundError:",
+            "PermissionError:",
+            "ModuleNotFoundError:",
+            "SyntaxError:",
+        ]
+        .iter()
+        .any(|prefix| line.trim_start().starts_with(prefix))
+    }) {
         return Some(cause.trim().to_string());
     }
-    let detail = match tool_error(content)? {
+    let detail = match error {
         ToolError::Message(detail) => detail,
         ToolError::Status(status) => return Some(truncate_tail_display(status, 80)),
         ToolError::ExitCode(code) => return Some(format!("exit {code}")),

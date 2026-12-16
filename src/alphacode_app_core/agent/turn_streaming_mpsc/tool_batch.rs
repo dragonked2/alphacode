@@ -22,6 +22,10 @@ impl Agent {
             assistant_message_id,
         } = context;
         // Execute tools and add results
+        // Match headless preflight. A todo completion in this response
+        // applies to future responses, not sibling calls already submitted.
+        // A reopened plan still releases a pre-existing latch immediately.
+        let completed_before_batch = self.budget_enforcer.done_latched();
         let tool_count = tool_calls.len();
         let mut tool_results_dirty = false;
 
@@ -197,7 +201,9 @@ impl Agent {
                             ));
                             continue;
                         }
-                        if let Some(message) = self.done_latch_rejection(&pt.call.name) {
+                        if completed_before_batch
+                            && let Some(message) = self.done_latch_rejection(&pt.call.name)
+                        {
                             early_outcomes.push((
                                 pt.index,
                                 pt.call.clone(),
@@ -409,7 +415,9 @@ impl Agent {
                             tool_results_dirty = true;
                             continue;
                         }
-                        if let Some(message) = self.done_latch_rejection(&pt.call.name) {
+                        if completed_before_batch
+                            && let Some(message) = self.done_latch_rejection(&pt.call.name)
+                        {
                             self.record_streamed_tool_outcome(
                                 &pt.call,
                                 StreamedToolOutcome::Notice {

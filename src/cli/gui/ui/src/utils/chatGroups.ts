@@ -6,7 +6,6 @@
 export type ChatBucket = 'pinned' | 'today' | 'yesterday' | 'week' | 'older';
 
 const ORDER: ChatBucket[] = ['pinned', 'today', 'yesterday', 'week', 'older'];
-const DAY_MS = 86_400_000;
 
 export interface ChatSection<T> {
   bucket: ChatBucket;
@@ -20,14 +19,17 @@ export function groupChatsByRecency<T extends { pinned?: boolean; timestamp: num
   const startOfToday = new Date(now);
   startOfToday.setHours(0, 0, 0, 0);
   const today = startOfToday.getTime();
+  // Local calendar boundaries survive both 23-hour and 25-hour days.
+  const yesterday = startOfToday.setDate(startOfToday.getDate() - 1);
+  const weekStart = startOfToday.setDate(startOfToday.getDate() - 5);
 
   const sections = new Map<ChatBucket, T[]>();
   for (const chat of chats) {
     const ts = chat.timestamp || 0;
     const bucket: ChatBucket = chat.pinned ? 'pinned'
       : ts >= today ? 'today'
-      : ts >= today - DAY_MS ? 'yesterday'
-      : ts >= today - 6 * DAY_MS ? 'week'
+      : ts >= yesterday ? 'yesterday'
+      : ts >= weekStart ? 'week'
       : 'older';
     const list = sections.get(bucket);
     if (list) list.push(chat);

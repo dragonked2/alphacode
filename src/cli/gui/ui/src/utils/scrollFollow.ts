@@ -34,6 +34,7 @@ export function isAtLatest(metrics: ScrollMetrics, threshold = AT_LATEST_THRESHO
 
 export class ScrollFollower {
   private following = true;
+  private reading = false;
   private programmaticTarget: { height: number; top?: number } | null = null;
   private lastObserved: ScrollMetrics | null = null;
 
@@ -45,12 +46,16 @@ export class ScrollFollower {
   /** The user (or code acting for them, e.g. sending a prompt) asked to jump
    *  to the newest message: pin the view to the bottom. */
   followLatest(): void {
+    this.programmaticTarget = null;
+    this.lastObserved = null;
+    this.reading = false;
     this.following = true;
   }
 
   /** An explicit upward wheel/keyboard action takes priority over a settling
    * programmatic jump. A delayed scroll event must never swallow user intent. */
-  pause(): void {
+  pause(reading = false): void {
+    this.reading = reading;
     this.following = false;
     this.programmaticTarget = null;
   }
@@ -65,6 +70,14 @@ export class ScrollFollower {
   handleScroll(metrics: ScrollMetrics): boolean {
     const previous = this.lastObserved;
     this.lastObserved = metrics;
+    // A small trackpad tick can stay inside the ordinary 48px follow zone.
+    // Respect explicit history navigation until the reader reaches the end.
+    if (this.reading) {
+      if (distanceFromLatest(metrics) > 1) return false;
+      this.reading = false;
+      this.following = true;
+      return true;
+    }
     if (this.programmaticTarget !== null) {
       const { height, top } = this.programmaticTarget;
       const expectedTop = top ?? Math.max(0, height - metrics.clientHeight);

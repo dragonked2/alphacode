@@ -88,3 +88,13 @@ test('search selection never carries a stale result index into a new query', () 
   assert.equal(searchMatchIndex({ query: 'alpha', index: 0 }, 'alpha', 0), 0);
   assert.equal(searchMatchIndex({ query: 'alpha', index: -1 }, 'alpha', 10), 0);
 });
+
+test('a distant page retries delivered prompts only, including image-only prompts', () => {
+  const image = { role: 'user', content: '', images: ['photo'] };
+  const answer = { role: 'assistant', content: 'reply' };
+  const sent = { role: 'user', content: 'continue' };
+  const history = [...Array(400).fill(answer), image,
+    { ...sent, delivery: 'discarded' }, answer, { ...sent, delivery: 'queued' }, answer, sent, answer];
+  const prompts = promptsForPage(history, 402, history.length);
+  assert.deepEqual(prompts, [image, image, image, image, sent]);
+});

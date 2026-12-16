@@ -1344,7 +1344,7 @@ impl Agent {
                 // A todo write may have completed this turn's tracked
                 // work; feed the done latch.
                 if crate::alphacode_tool_types::resolve_tool_name(&tc.name) == "todo" {
-                    self.refresh_todo_latch();
+                    self.refresh_todo_latch(output.metadata.as_ref());
                 }
                 Bus::global().publish(BusEvent::ToolUpdated(ToolEvent {
                     session_id: self.session.id.clone(),

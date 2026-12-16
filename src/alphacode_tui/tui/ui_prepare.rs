@@ -370,31 +370,6 @@ fn tool_message_copy_target(
     tool_output_copy_target(&msg.content, rendered_line_count)
 }
 
-/// Build the inline "what changed" delta lines for a `todo` tool message, if it
-/// is a successful write. `messages` is the full transcript and `abs_idx` is the
-/// absolute index of the todo message, so the previous todo list can be found.
-fn todo_change_lines(
-    messages: &[DisplayMessage],
-    abs_idx: usize,
-    msg: &DisplayMessage,
-    width: u16,
-) -> Vec<Line<'static>> {
-    if tools_ui::tool_output_looks_failed(&msg.content) {
-        return Vec::new();
-    }
-    let Some(tc) = msg.tool_data.as_ref() else {
-        return Vec::new();
-    };
-    if tools_ui::canonical_tool_name(&tc.name) != "todo" {
-        return Vec::new();
-    }
-    let Some(next) = super::todo_changes::todos_from_tool_input(tc) else {
-        return Vec::new();
-    };
-    let prev = super::todo_changes::previous_todos(messages, abs_idx);
-    super::todo_changes::render_todo_change_lines(prev.as_deref(), &next, width)
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "User prompt rendering updates the prepared-line side tables together"
@@ -1527,6 +1502,7 @@ fn render_message_into(
     if (acc.body_has_content || !acc.lines.is_empty())
         && role != "tool"
         && role != "meta"
+        && role != "todos"
         && role != "swarm"
     {
         acc.push_blank();
@@ -1666,9 +1642,6 @@ fn render_message_into(
                 ) {
                     acc.push_auto(line.alignment(ratatui::layout::Alignment::Left));
                 }
-            }
-            for line in todo_change_lines(ctx.messages, msg_global_idx, msg, width) {
-                acc.push_auto(align_if_unset(line, align));
             }
             if let Some(ref tc) = msg.tool_data {
                 let is_edit_tool = tools_ui::is_edit_tool_name(&tc.name);
@@ -1821,18 +1794,9 @@ fn render_message_into(
                 acc.push_auto(align_if_unset(line, align));
             }
         }
-        "todos" => {
-            let content_width = width.saturating_sub(4);
-            let cached = get_cached_message_lines(
-                msg,
-                content_width,
-                app.diff_mode(),
-                super::messages::render_todos_message,
-            );
-            for line in cached {
-                acc.push_auto(align_if_unset(line, align));
-            }
-        }
+        // Older clients saved inline task snapshots. Keep the segment below
+        // for incremental history matching without drawing a stale task list.
+        "todos" => {}
         "error" => {
             let error_start_line = acc.lines.len();
             if let Some(target) = error_copy_target(&msg.content, 1) {
@@ -2168,10 +2132,7 @@ pub(super) fn matching_suffix_len(base: &PreparedMessages, messages: &[DisplayMe
 /// - Prompt-anchored inline images embed window-relative prompt ordinals that
 ///   all shift under a prepend, so any `by_prompt` anchors force a rebuild.
 ///
-/// Rainbow prompt-number colors and todo "what changed" deltas may be slightly
-/// stale in the reused suffix (they can depend on messages outside it). Both
-/// are cosmetic, match the existing staleness of the append/prefix-reuse path,
-/// and self-correct on any full rebuild (e.g. a width change).
+/// Prompt-number colors are refreshed on the next full rebuild.
 pub(super) fn suffix_reuse_compatible(
     app: &dyn TuiState,
     messages: &[DisplayMessage],

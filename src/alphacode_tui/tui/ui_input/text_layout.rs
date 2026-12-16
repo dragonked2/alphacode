@@ -141,6 +141,38 @@ pub(super) fn wrap_input_segments(
         {
             return std::rc::Rc::clone(&cached.segments);
         }
+        // Height measurement normally releases its Rc before the next edit.
+        // Reuse untouched rows in that case. A retained reader keeps a stable
+        // snapshot and takes the existing copy-on-write path below.
+        if let Some(cached) = slot.as_mut()
+            && cached.width == line_width
+            && input.len() <= INPUT_LAYOUT_CACHE_BYTES
+            && let Some(rows) = std::rc::Rc::get_mut(&mut cached.segments)
+        {
+            let prefix = common_input_prefix_bytes(&cached.input, input);
+            let restart = reflow_start(input, prefix, rows);
+            let base = &rows[restart];
+            let first = WrappedInputSegment::new(
+                base.start_byte,
+                base.start_grapheme,
+                base.raw_line,
+                base.start_col,
+            );
+            cached.copy_snapshot = None;
+            rows.truncate(restart);
+            append_input_segments(input, line_width, first, rows);
+            if rows.len() > INPUT_LAYOUT_CACHE_ROWS {
+                return slot.take().expect("cached geometry").segments;
+            }
+            // A changed multibyte character may share a leading byte.
+            let shared = input.floor_char_boundary(prefix);
+            cached.input.truncate(shared);
+            cached.input.push_str(&input[shared..]);
+            if cached.input.capacity() > INPUT_LAYOUT_CACHE_BYTES {
+                cached.input.shrink_to_fit();
+            }
+            return std::rc::Rc::clone(&cached.segments);
+        }
         let segments = std::rc::Rc::new(match slot.as_ref() {
             Some(cached) if cached.width == line_width => {
                 update_input_segments(&cached.input, input, line_width, &cached.segments)
@@ -164,18 +196,20 @@ pub(super) fn wrap_input_segments(
 }
 
 pub(crate) fn compute_input_segments(input: &str, line_width: usize) -> Vec<WrappedInputSegment> {
-    compute_input_segments_from(input, line_width, WrappedInputSegment::new(0, 0, 0, 0))
+    let mut segments = Vec::new();
+    append_input_segments(input, line_width, WrappedInputSegment::new(0, 0, 0, 0), &mut segments);
+    segments
 }
 
 /// Continue at a known boundary while retaining the full string as Unicode
 /// context. Segmenting an isolated suffix would break regional-indicator
 /// parity and other clusters that depend on preceding code points.
-pub(super) fn compute_input_segments_from(
+fn append_input_segments(
     input: &str,
     line_width: usize,
     mut row: WrappedInputSegment,
-) -> Vec<WrappedInputSegment> {
-    let mut segments = Vec::new();
+    segments: &mut Vec<WrappedInputSegment>,
+) {
     let mut pos = row.start_byte;
     let mut grapheme_count = row.start_grapheme;
     let mut raw_line = row.raw_line;
@@ -227,7 +261,6 @@ pub(super) fn compute_input_segments_from(
         pos = end;
     }
     segments.push(row.finish(input, input.len(), grapheme_count));
-    segments
 }
 
 pub(super) fn common_input_prefix_bytes(previous: &str, input: &str) -> usize {
@@ -247,16 +280,7 @@ pub(super) fn common_input_prefix_bytes(previous: &str, input: &str) -> usize {
         .unwrap_or(shared_len - pos)
 }
 
-pub(crate) fn update_input_segments(
-    previous: &str,
-    input: &str,
-    line_width: usize,
-    segments: &[WrappedInputSegment],
-) -> Vec<WrappedInputSegment> {
-    if segments.is_empty() {
-        return compute_input_segments(input, line_width);
-    }
-    let prefix = common_input_prefix_bytes(previous, input);
+fn reflow_start(input: &str, prefix: usize, segments: &[WrappedInputSegment]) -> usize {
     // Reflow at least the row before the changed one: an inserted combining
     // mark, ZWJ or newline can join the previous cluster or change its wrapping.
     let mut restart = segments
@@ -278,10 +302,24 @@ pub(crate) fn update_input_segments(
     {
         restart -= 1;
     }
+    restart
+}
+
+pub(crate) fn update_input_segments(
+    previous: &str,
+    input: &str,
+    line_width: usize,
+    segments: &[WrappedInputSegment],
+) -> Vec<WrappedInputSegment> {
+    if segments.is_empty() {
+        return compute_input_segments(input, line_width);
+    }
+    let prefix = common_input_prefix_bytes(previous, input);
+    let restart = reflow_start(input, prefix, segments);
     let base = &segments[restart];
     let mut updated = Vec::with_capacity(segments.len());
     updated.extend_from_slice(&segments[..restart]);
-    updated.extend(compute_input_segments_from(
+    append_input_segments(
         input,
         line_width,
         WrappedInputSegment::new(
@@ -290,7 +328,8 @@ pub(crate) fn update_input_segments(
             base.raw_line,
             base.start_col,
         ),
-    ));
+        &mut updated,
+    );
     updated
 }
 
@@ -299,6 +338,9 @@ pub(super) fn input_cursor_location(
     cursor_pos: usize,
     segments: &[WrappedInputSegment],
 ) -> (usize, usize) {
+    if segments.is_empty() {
+        return (0, 0);
+    }
     let cursor_pos = cursor_pos.min(input.len());
     let mut line = segments
         .partition_point(|row| row.end_byte < cursor_pos)
@@ -308,6 +350,9 @@ pub(super) fn input_cursor_location(
         line -= 1;
     }
     let segment = &segments[line];
+    if cursor_pos >= segment.end_byte && !segment.text.is_empty() {
+        return (line, segment.display_width);
+    }
     let local = crate::alphacode_tui::tui::core::byte_offset_to_grapheme_index(
         &segment.text,
         cursor_pos.saturating_sub(segment.start_byte),

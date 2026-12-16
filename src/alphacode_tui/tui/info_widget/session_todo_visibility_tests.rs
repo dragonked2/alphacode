@@ -12,6 +12,11 @@ fn todo_items_remain_visible_across_session_pages_and_sizes() {
         }],
         ..Default::default()
     };
+    let tiny = Rect::new(0, 0, 32, 1);
+    assert_eq!(
+        render_sections(&data, tiny),
+        vec![render_todos_compact(&data, tiny).unwrap()]
+    );
     for size in [(40, 12), (26, 5)] {
         for page in [
             InfoPageKind::Summary,

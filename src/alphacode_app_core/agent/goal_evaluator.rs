@@ -211,35 +211,25 @@ impl super::Agent {
     }
 
     /// The session's todo-list state as `(has_todos, all_completed)`.
-    /// An unreadable list reads as no tracked work: the latch machinery
-    /// must never engage on a guess.
-    fn todo_completion_state(&mut self) -> (bool, bool) {
-        match crate::todo::load_todos(&self.session.id) {
-            Ok(todos) => {
-                self.budget_enforcer
-                    .checkpoint
-                    .refresh(&self.session.id, &todos);
-                let has_todos = !todos.is_empty();
-                let all_completed = has_todos
-                    && todos
-                        .iter()
-                        .all(|todo| todo.status.eq_ignore_ascii_case("completed"));
-                (has_todos, all_completed)
-            }
-            Err(_) => {
-                self.budget_enforcer
-                    .checkpoint
-                    .refresh(&self.session.id, &[]);
-                (false, false)
-            }
-        }
+    /// A read failure is distinct from a successfully cleared plan.
+    fn todo_completion_state(&mut self) -> Option<(bool, bool)> {
+        let todos = crate::todo::load_todos(&self.session.id).ok()?;
+        self.budget_enforcer
+            .checkpoint
+            .refresh(&self.session.id, &todos);
+        let has_todos = !todos.is_empty();
+        let all_completed = has_todos
+            && todos
+                .iter()
+                .all(|todo| todo.status.eq_ignore_ascii_case("completed"));
+        Some((has_todos, all_completed))
     }
 
     /// Record the todo-list baseline at turn start, next to `begin_turn`.
     /// A list already fully completed here is an earlier turn's leftovers
     /// and must not latch this turn shut.
     pub(super) fn note_todo_baseline(&mut self) {
-        let (has_todos, all_completed) = self.todo_completion_state();
+        let (has_todos, all_completed) = self.todo_completion_state().unwrap_or((false, false));
         self.budget_enforcer
             .checkpoint
             .capture_resume(&self.session.messages);
@@ -250,8 +240,18 @@ impl super::Agent {
     /// Re-read the todo list after one of this turn's own todo writes and
     /// feed the done latch. Called from the tool-result recorders, so both
     /// the serial and streaming paths observe the same transition.
-    pub(super) fn refresh_todo_latch(&mut self) {
-        let (has_todos, all_completed) = self.todo_completion_state();
+    pub(super) fn refresh_todo_latch(&mut self, metadata: Option<&serde_json::Value>) {
+        // Older result producers lack the marker. Preserve their disk-based
+        // behavior, but never infer a write from a read or rejected update.
+        if metadata
+            .and_then(|value| value.get("todo_list_written"))
+            .and_then(serde_json::Value::as_bool) == Some(false)
+        {
+            return;
+        }
+        let Some((has_todos, all_completed)) = self.todo_completion_state() else {
+            return;
+        };
         if self
             .budget_enforcer
             .observe_todo_completion(has_todos, all_completed)
@@ -283,9 +283,7 @@ impl super::Agent {
             return None;
         }
         Some(
-            "This turn's tracked work is fully completed (every todo is marked completed). \
-             Do not start new work items or re-verify settled results in this turn: produce \
-             the final summary now. If the user wants more work, they will ask in a new turn."
+            "All tracked tasks are complete. Summarize the results. If requested work remains, update the task list first."
                 .to_string(),
         )
     }
@@ -580,7 +578,7 @@ mod tests {
         }
         // Action tools are still refused: the latch must keep its anchor
         // against a finished turn inventing more work.
-        for tool in ["bash", "write", "edit", "http", "browser", "alphagrep"] {
+        for tool in ["bash", "skill_manage", "write", "edit", "http", "browser", "alphagrep"] {
             assert!(
                 !done_latch_exempt_tool(tool),
                 "{tool} must remain gated while the done latch is engaged"

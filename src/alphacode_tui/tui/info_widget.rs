@@ -696,7 +696,7 @@ pub struct CompactionInfo {
     pub mode: String,
 }
 
-enum ContextReading {
+pub(super) enum ContextReading {
     Reported(usize),
     Estimated(usize),
     Updating,
@@ -722,7 +722,7 @@ impl InfoWidgetData {
             && !self.git_info.as_ref().is_some_and(GitInfo::is_interesting)
     }
 
-    fn context_reading(&self) -> Option<ContextReading> {
+    pub(super) fn context_reading(&self) -> Option<ContextReading> {
         if let Some(tokens) = self.observed_context_tokens {
             let used = usize::try_from(tokens).unwrap_or(usize::MAX);
             Some(ContextReading::Reported(used))
@@ -791,16 +791,10 @@ impl InfoWidgetData {
                 {
                     sections += 1;
                 }
-                // Only useful as a "join" mode when there are multiple sections.
-                sections >= 2
+                sections >= 2 || !self.todos.is_empty()
             }
-            WidgetKind::Todos => {
-                // Suppress the side-panel Todos widget when a todo card is
-                // already rendered inline in the chat viewport. This eliminates
-                // the duplicate todo display (header "1/6" + right panel
-                // "Todos 0/11") that the user sees.
-                !self.todos.is_empty() && !super::ui_todo_suppress::is_todo_card_visible()
-            }
+            // Session owns the task list even when it is the only active section.
+            WidgetKind::Todos => false,
             WidgetKind::ContextUsage => self.context_reading().is_some(),
             WidgetKind::MemoryActivity => self
                 .memory_info
@@ -1329,6 +1323,21 @@ pub(crate) fn select_overview_tab_at(column: u16, row: u16) -> bool {
     };
     state.overview_page = page;
     true
+}
+
+/// Keep task navigation inside Session, including legacy display commands.
+pub(crate) fn session_todos(expand: Option<bool>) {
+    let mut guard = get_or_init_state();
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    let expanded = state.enabled && state.overview_page == InfoPageKind::TodosExpanded;
+    if expand.unwrap_or(!expanded) {
+        state.enabled = true;
+        state.overview_page = InfoPageKind::TodosExpanded;
+    } else {
+        state.overview_page = InfoPageKind::Summary;
+    }
 }
 
 /// Move between visible Session tabs with the keyboard.
@@ -2316,6 +2325,72 @@ fn render_page(kind: InfoPageKind, data: &InfoWidgetData, inner: Rect) -> Vec<Li
     }
 }
 
+/// Expand inside the existing Session area, leaving the transcript and
+/// context row in place. A short terminal can always fall back to one line.
+pub(super) fn compact_session_height(data: &InfoWidgetData, available: u16) -> u16 {
+    if available <= 1 || data.todos.is_empty() {
+        return available.min(1);
+    }
+    let expanded = get_or_init_state()
+        .as_ref()
+        .is_some_and(|state| state.overview_page == InfoPageKind::TodosExpanded);
+    if expanded {
+        available.min(1 + data.todos.len().min(5) as u16)
+    } else {
+        1
+    }
+}
+
+pub(super) fn compact_session_lines(data: &InfoWidgetData, area: Rect) -> Vec<Line<'static>> {
+    if area.height == 0 {
+        return Vec::new();
+    }
+    let details = usize::from(area.height - 1);
+    let mut lines = vec![session_summary(data, area.width, details == 0)];
+    if details > 0 {
+        lines.extend(todos_render::flat_body(data, area, true, details, details));
+    }
+    lines
+}
+
+/// A fixed single-row alternative when a side column would crowd the chat.
+fn session_summary(data: &InfoWidgetData, width: u16, show_focus: bool) -> Line<'static> {
+    let counts = todos_render::count_todos(&data.todos);
+    let label = if counts.total == 0 {
+        "Session".to_owned()
+    } else if counts.actionable() == 0 {
+        format!("Session · {} cancelled", counts.cancelled)
+    } else {
+        format!("Session {}/{}", counts.completed, counts.actionable())
+    };
+    if !show_focus {
+        return Line::from(Span::styled(
+            truncate_smart(&label, usize::from(width)),
+            Style::default().fg(crate::alphacode_tui_style::theme::header_name_color()).bold(),
+        ));
+    }
+    let focus = data.todos.iter().find(|todo| todo.status == "in_progress")
+        .or_else(|| data.todos.iter().find(|todo| {
+            todo.status == "pending" && todo.blocked_by.is_empty()
+        }));
+    let title = focus.map(|todo| todo.content.as_str())
+        .or_else(|| session_identity(data).map(|(_, title)| title))
+        .unwrap_or_default();
+    let room = usize::from(width).saturating_sub(label.width() + 3);
+    let mut spans = vec![Span::styled(
+        label,
+        Style::default().fg(crate::alphacode_tui_style::theme::header_name_color()).bold(),
+    )];
+    if room > 0 && !title.is_empty() {
+        let first = title.lines().next().unwrap_or_default().trim();
+        spans.push(Span::styled(
+            format!(" · {}", truncate_smart(first, room)),
+            Style::default().fg(crate::alphacode_tui_style::theme::muted_text_color()),
+        ));
+    }
+    Line::from(spans)
+}
+
 fn session_identity(data: &InfoWidgetData) -> Option<(&'static str, &str)> {
     let title = data
         .session_title
@@ -2410,10 +2485,19 @@ fn push_wrapped_identity(
 fn render_sections(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
+    if inner.height == 0 {
+        return lines;
+    }
+    if inner.height == 1 && !data.todos.is_empty() {
+        lines.extend(render_todos_compact(data, inner));
+        return lines;
+    }
+    // Keep a task row visible even when the title wraps and telemetry is live.
+    let header_budget = inner.height - u16::from(!data.todos.is_empty());
     let telemetry = render_overview_telemetry(data, inner.width);
     if let Some((label, text)) = session_identity(data) {
         let reserved = u16::from(telemetry.is_some() && inner.height > 1);
-        let max_rows = inner.height.saturating_sub(reserved).clamp(1, 2) as usize;
+        let max_rows = header_budget.saturating_sub(reserved).clamp(1, 2) as usize;
         push_wrapped_identity(&mut lines, label, text, usize::from(inner.width), max_rows);
     } else if let Some(dir) = data
         .working_dir
@@ -2444,8 +2528,8 @@ fn render_sections(data: &InfoWidgetData, inner: Rect) -> Vec<Line<'static>> {
         )));
     }
 
-    if let Some(line) = telemetry {
-        lines.push(line);
+    if lines.len() < usize::from(header_budget) {
+        lines.extend(telemetry);
     }
 
     let todo_height = super::info_widget_overview::pinned_todos_height(data)

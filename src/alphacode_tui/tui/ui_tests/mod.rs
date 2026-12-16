@@ -272,6 +272,7 @@ struct TestState {
     pin_images: bool,
     inline_images_visible: bool,
     chat_overscroll_active: bool,
+    chat_overscroll_pinned: bool,
     cache_ttl_status: Option<crate::alphacode_tui::tui::CacheTtlInfo>,
     status_notice: Option<String>,
     time_since_user_interaction: Option<Duration>,
@@ -413,7 +414,10 @@ impl crate::alphacode_tui::tui::TuiState for TestState {
         self.time_since_activity
     }
     fn chat_overscroll_active(&self) -> bool {
-        self.chat_overscroll_active
+        self.chat_overscroll_active || self.chat_overscroll_pinned
+    }
+    fn chat_overscroll_pinned(&self) -> bool {
+        self.chat_overscroll_pinned
     }
     fn chat_overscroll_remaining(&self) -> Option<f32> {
         // TestState models the elastic reveal: while active, a countdown is

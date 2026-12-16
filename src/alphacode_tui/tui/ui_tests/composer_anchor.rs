@@ -97,6 +97,25 @@ fn composer_is_pinned_to_the_bottom_of_the_chat_column() {
 }
 
 #[test]
+fn pinned_context_follows_either_composer_position() {
+    let _lock = viewport_snapshot_test_lock();
+    for top in [false, true] {
+        for width in [36, 100] {
+            clear_flicker_frame_history_for_tests();
+            let mut state = working_state(vec![DisplayMessage::user("question")], Some("answer"));
+            state.composer_at_top = top;
+            state.chat_overscroll_pinned = true;
+            state.info_widget_data.observed_context_tokens = Some(250);
+            state.info_widget_data.context_limit = Some(1000);
+            state.info_widget_data.model = Some("long-model-name".repeat(8));
+            let (rows, layout) = draw_frame(&state, width, 24);
+            let meter = &rows[layout.input_area.expect("composer").bottom() as usize];
+            assert!(meter.contains("25%") && meter.contains('▰'), "{meter}");
+        }
+    }
+}
+
+#[test]
 fn top_composer_stays_above_the_live_transcript() {
     let _lock = viewport_snapshot_test_lock();
     for (width, height) in [(100, 40), (60, 20), (36, 12)] {

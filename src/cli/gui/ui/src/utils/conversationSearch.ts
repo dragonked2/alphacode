@@ -83,10 +83,13 @@ export function historyRange(total: number, target = total - 1): HistoryRange {
 
 /** Locate the prompt preceding the first visible reply without mapping
  *  every historical turn on each stream delta. */
-export function promptsForPage<T extends { role: string; content: string; images?: readonly string[] }>(
+export function promptsForPage<T extends { role: string; content: string; images?: readonly string[]; delivery?: string }>(
   messages: readonly T[], start: number, end: number,
 ): Array<T | undefined> {
-  const isPrompt = (item: T) => item.role === 'user' && (item.images?.length || item.content.trim());
+  // Undelivered steers are visible in the transcript but were never
+  // part of the model input. Results use page-relative indices.
+  const isPrompt = (item: T) => item.role === 'user' && !item.delivery &&
+    (item.images?.length || item.content.trim());
   let previous: T | undefined;
   for (let i = start - 1; i >= 0; i--) {
     if (isPrompt(messages[i])) {

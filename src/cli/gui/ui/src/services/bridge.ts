@@ -44,16 +44,22 @@ export interface ToolCall {
 /** Retain unchanged tool output without serializing potentially megabytes of logs. */
 export function reconcileToolCalls(previous: ToolCall[] | undefined, incoming: ToolCall[] | undefined): ToolCall[] | undefined {
   if (previous === incoming || !previous || !incoming) return incoming;
-  let unchanged = previous.length === incoming.length;
-  const tools = incoming.map((tool, index) => {
+  // A stream update commonly changes only the assistant text. Allocate a
+  // replacement array only when a tool changes or the list resizes.
+  let tools: ToolCall[] | undefined;
+  for (let index = 0; index < incoming.length; index++) {
+    const tool = incoming[index];
     const old = previous[index];
     if (old && old.id === tool.id && old.name === tool.name && old.status === tool.status
       && old.result === tool.result && old.durationMs === tool.durationMs
-      && (old.args === tool.args || JSON.stringify(old.args) === JSON.stringify(tool.args))) return old;
-    unchanged = false;
-    return tool;
-  });
-  return unchanged ? previous : tools;
+      && (old.args === tool.args || JSON.stringify(old.args) === JSON.stringify(tool.args))) {
+      tools?.push(old);
+      continue;
+    }
+    tools ??= previous.slice(0, index);
+    tools.push(tool);
+  }
+  return tools ?? (previous.length === incoming.length ? previous : previous.slice(0, incoming.length));
 }
 
 export interface AgentStatus {
@@ -281,6 +287,7 @@ export interface TranscriptPayload {
 }
 
 export interface TokenMetrics {
+  contextSource: 'observed' | 'estimated' | 'empty' | 'unknown';
   tokensPerSec: number;
   contextSize: number;
   contextMax: number | null;
@@ -291,6 +298,20 @@ export interface TokenMetrics {
   sessionCostUsd: number | null;
   lifetimeTokens: number;
   lifetimeRequests: number;
+}
+
+function emptyMetrics(): TokenMetrics {
+  return {
+    contextSource: 'unknown', contextSize: 0, contextMax: null, tokensPerSec: 0,
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0,
+    sessionCostUsd: null, lifetimeTokens: 0, lifetimeRequests: 0,
+  };
+}
+
+const metricKeys = Object.keys(emptyMetrics()) as (keyof TokenMetrics)[];
+
+function validMetric(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 export interface SlashCommandEntry {
@@ -732,6 +753,7 @@ class BridgeService {
   private messageHandlers = new Set<MessageHandler>();
   private statusHandlers = new Set<StatusHandler>();
   private workflowRequested = false;
+  private workflowDetailed = false;
   private workflowState: WorkflowState = { todos: [], agents: [], plan: '' };
   private workflowActivity: NonNullable<WorkflowState['activity']> = [];
   private workflowStreams: ToolStream[] = [];
@@ -790,18 +812,14 @@ class BridgeService {
     mcpConfigured: [],
   };
 
-  private tokenMetrics: TokenMetrics = {
-    tokensPerSec: 0,
-    contextSize: 0,
-    contextMax: null,
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheCreationTokens: 0,
-    sessionCostUsd: null,
-    lifetimeTokens: 0,
-    lifetimeRequests: 0,
-  };
+  private tokenMetrics: TokenMetrics = emptyMetrics();
+
+  private publishMetrics(next: TokenMetrics) {
+    const previous = this.tokenMetrics;
+    if (metricKeys.every(key => previous[key] === next[key])) return;
+    this.tokenMetrics = next;
+    this.notify(this.tokenMetricsHandlers, h => h(next));
+  }
 
   private workspaceFileCache?: WorkspaceFileCache;
   // Normalize only visited paths, once per immutable workspace snapshot.
@@ -814,7 +832,7 @@ class BridgeService {
   private slashCommandsList: SlashCommandEntry[] = [];
   private gitBranch = '';
   private gitBranchHandlers = new Set<(branch: string) => void>();
-  private ownedSessionIdHandlers = new Set<(sessionId: string) => void>();
+  private ownedSessionIdHandlers = new Set<(sessionId: string, promotedDraft: boolean) => void>();
   private currentOwnedSessionId = '';
   private providersRequest?: Promise<boolean>;
   private accountsRequest?: Promise<AccountListResult>;
@@ -1022,6 +1040,7 @@ class BridgeService {
     if (s === this.status) return;
     this.status = s;
     if (s === 'disconnected') {
+      this.publishMetrics(emptyMetrics());
       this.workspaceFileCache = undefined;
       if (this.workflowRequested) this.resetWorkflow();
     }
@@ -1083,6 +1102,7 @@ class BridgeService {
     if (this.activeSessionId !== sessionId) {
       const known = this.modelInfo;
       this.activeSessionId = sessionId;
+      this.publishMetrics(emptyMetrics());
       this.submittedPromptId = undefined;
       this.publishInputRequest(null);
       this.resetTurnTiming();
@@ -1123,8 +1143,14 @@ class BridgeService {
     this.notify(this.workflowHandlers, handler => handler(state));
   }
 
-  setWorkflowRequested(requested: boolean) {
-    if (requested === this.workflowRequested) return;
+  setWorkflowRequested(requested: boolean, detailed = requested) {
+    if (requested === this.workflowRequested && detailed === this.workflowDetailed) return;
+    this.workflowDetailed = detailed;
+    if (requested === this.workflowRequested) {
+      // Expanding the summary should not discard the current task snapshot.
+      this.scheduleNextPoll();
+      return;
+    }
     this.workflowRequested = requested;
     this.minValidStatusSeq = this.statusSeq;
     this.resetWorkflow();
@@ -1166,7 +1192,7 @@ class BridgeService {
     if (this.pollingTimer) {
       clearTimeout(this.pollingTimer);
     }
-    const delay = delayMs ?? ((this.isBusy && !this.liveUpdatesSupported) ? 160 : this.workflowRequested ? 1500 : 3200);
+    const delay = delayMs ?? ((this.isBusy && !this.liveUpdatesSupported) ? 160 : this.workflowDetailed ? 1500 : 3200);
     this.pollingTimer = setTimeout(() => {
       this.pollStatus();
       this.scheduleNextPoll();
@@ -1344,33 +1370,34 @@ class BridgeService {
   private updateOwnedSessionId(id: unknown) {
     if (typeof id !== 'string' || !id.trim() || id === this.currentOwnedSessionId) return;
     this.currentOwnedSessionId = id;
-    if (this.activeSessionId === '__companion__') {
+    const promotedDraft = this.activeSessionId === '__companion__';
+    if (promotedDraft) {
       this.activeSessionId = id;
       if (this.pendingPreferredModel?.id === '__companion__') this.pendingPreferredModel = { ...this.pendingPreferredModel, id };
       if (this.preferenceApplied.has('__companion__')) this.preferenceApplied.add(id);
-    }
-    // Steers queued while the chat was still the companion placeholder
-    // belong to this session now; move their mirror state across so
-    // later transitions keep tracking them under the real id.
-    const placeholderEntries = this.steerEntriesBySession.get('__companion__');
-    if (placeholderEntries && !this.steerEntriesBySession.has(id)) {
-      this.steerEntriesBySession.set(id, placeholderEntries);
-      this.steerEntriesBySession.delete('__companion__');
-      const placeholderInjected = this.steerInjectedBySession.get('__companion__');
-      if (placeholderInjected) {
-        this.steerInjectedBySession.set(id, placeholderInjected);
-        this.steerInjectedBySession.delete('__companion__');
+      // Steers queued while the chat was still the companion placeholder
+      // belong to this session now; move their mirror state across so
+      // later transitions keep tracking them under the real id.
+      const placeholderEntries = this.steerEntriesBySession.get('__companion__');
+      if (placeholderEntries && !this.steerEntriesBySession.has(id)) {
+        this.steerEntriesBySession.set(id, placeholderEntries);
+        this.steerEntriesBySession.delete('__companion__');
+        const placeholderInjected = this.steerInjectedBySession.get('__companion__');
+        if (placeholderInjected) {
+          this.steerInjectedBySession.set(id, placeholderInjected);
+          this.steerInjectedBySession.delete('__companion__');
+        }
+        for (const entry of placeholderEntries) {
+          const message = this.steerMessages.get(entry.id);
+          if (message) message.sessionId = id;
+        }
       }
-      for (const entry of placeholderEntries) {
-        const message = this.steerMessages.get(entry.id);
-        if (message) message.sessionId = id;
+      // The real session ID can arrive before the first queue snapshot.
+      for (const claim of this.steerClaims) {
+        if (claim.sessionKey === '__companion__') claim.sessionKey = id;
       }
     }
-    // The real session ID can arrive before the first queue snapshot.
-    for (const claim of this.steerClaims) {
-      if (claim.sessionKey === '__companion__') claim.sessionKey = id;
-    }
-    this.notify(this.ownedSessionIdHandlers, handler => handler(id));
+    this.notify(this.ownedSessionIdHandlers, handler => handler(id, promotedDraft));
     if (this.activeSessionId === id && !this.modelInfo.model) this.pollStatus();
   }
 
@@ -1581,30 +1608,39 @@ class BridgeService {
       this.notify(this.slashCommandsHandlers, h => h(this.slashCommandsList));
     }
 
-    // Real token_metrics
-    if (data.token_metrics && typeof data.token_metrics === 'object') {
+    // The Rust status snapshot reports the owned session even when a
+    // different chat is selected. Never attribute its usage to that chat.
+    const metricsMatch = data.owned_session_id !== undefined
+      ? currentOwnedTurn
+      : typeof data.session_id !== 'string' || data.session_id === this.activeSessionId;
+    if (metricsMatch && data.token_metrics && typeof data.token_metrics === 'object') {
       const tm = data.token_metrics as Record<string, unknown>;
-      this.tokenMetrics = {
-        tokensPerSec: Number(tm.tokens_per_sec ?? 0),
-        contextSize: Number(tm.context_size ?? 0),
-        contextMax: typeof tm.context_max === 'number' ? tm.context_max : null,
-        inputTokens: Number(tm.input_tokens ?? 0),
-        outputTokens: Number(tm.output_tokens ?? 0),
-        cacheReadTokens: Number(tm.cache_read_tokens ?? 0),
-        cacheCreationTokens: Number(tm.cache_creation_tokens ?? 0),
-        sessionCostUsd: typeof tm.session_cost_usd === 'number' ? tm.session_cost_usd : null,
-        lifetimeTokens: Number(tm.lifetime_tokens ?? 0),
-        lifetimeRequests: Number(tm.lifetime_requests ?? 0),
-      };
-      this.notify(this.tokenMetricsHandlers, h => h(this.tokenMetrics));
-    } else if (data.tokens_per_sec !== undefined || data.context_size !== undefined) {
-      this.tokenMetrics = {
-        ...this.tokenMetrics,
-        tokensPerSec: Number(data.tokens_per_sec ?? 0),
-        contextSize: Number(data.context_size ?? 0),
-        contextMax: typeof data.context_max === 'number' ? data.context_max : this.tokenMetrics.contextMax,
-      };
-      this.notify(this.tokenMetricsHandlers, h => h(this.tokenMetrics));
+      const size = validMetric(tm.context_size);
+      const source = tm.context_source;
+      this.publishMetrics({
+        tokensPerSec: validMetric(tm.tokens_per_sec) ?? 0,
+        contextSize: size ?? 0,
+        contextSource: size === null || source === 'unknown' ? 'unknown'
+          : source === 'estimated' || source === 'empty' ? source : 'observed',
+        contextMax: validMetric(tm.context_max) || null,
+        inputTokens: validMetric(tm.input_tokens) ?? 0,
+        outputTokens: validMetric(tm.output_tokens) ?? 0,
+        cacheReadTokens: validMetric(tm.cache_read_tokens) ?? 0,
+        cacheCreationTokens: validMetric(tm.cache_creation_tokens) ?? 0,
+        sessionCostUsd: validMetric(tm.session_cost_usd),
+        lifetimeTokens: validMetric(tm.lifetime_tokens) ?? 0,
+        lifetimeRequests: validMetric(tm.lifetime_requests) ?? 0,
+      });
+    } else if (metricsMatch && ('tokens_per_sec' in data || 'context_size' in data || 'context_max' in data)) {
+      const size = validMetric(data.context_size);
+      const previous = this.tokenMetrics;
+      this.publishMetrics({
+        ...previous,
+        tokensPerSec: validMetric(data.tokens_per_sec) ?? previous.tokensPerSec,
+        contextSize: size ?? previous.contextSize,
+        contextSource: size === null ? previous.contextSource : 'observed',
+        contextMax: 'context_max' in data ? validMetric(data.context_max) || null : previous.contextMax,
+      });
     }
 
     // Diff response (from `diff` or `git_action`)
@@ -2221,11 +2257,14 @@ class BridgeService {
   }
 
   async newChat(workingDir?: string) {
+    const version = ++this.selectionVersion;
     const normalizedDir = workingDir?.trim() || undefined;
     const result = await this.request<{ working_dir?: string | null }>({
       action: 'new_chat',
       working_dir: normalizedDir,
     });
+    // A later selection wins, even if the new-chat response arrives last.
+    if (version !== this.selectionVersion) return null;
     if (result.working_dir) this.setActiveWorkingDir(result.working_dir);
     this.resetOwnedChat(true);
     return result.working_dir || undefined;
@@ -2236,6 +2275,7 @@ class BridgeService {
     if (!selectReplacement) return;
     this.selectionVersion++;
     this.activeSessionId = '__companion__';
+    this.publishMetrics(emptyMetrics());
     this.submittedPromptId = undefined;
     this.publishInputRequest(null);
     this.resetTurnTiming();
@@ -2337,6 +2377,7 @@ class BridgeService {
     this.isBusy = false;
     if (this.activeSessionId !== sessionId) {
       this.resetTurnTiming(sessionId);
+      this.publishMetrics(emptyMetrics());
       this.resetWorkflow();
     }
     this.activeSessionId = sessionId;
@@ -3243,9 +3284,9 @@ class BridgeService {
     };
   }
 
-  onOwnedSessionId(h: (sessionId: string) => void) {
+  onOwnedSessionId(h: (sessionId: string, promotedDraft: boolean) => void) {
     this.ownedSessionIdHandlers.add(h);
-    if (this.currentOwnedSessionId) h(this.currentOwnedSessionId);
+    if (this.currentOwnedSessionId) h(this.currentOwnedSessionId, false);
     return () => {
       this.ownedSessionIdHandlers.delete(h);
     };
@@ -3258,6 +3299,9 @@ class BridgeService {
   setActiveWorkingDir(workingDir: string) {
     const next = workingDir.trim();
     if (this.activeWorkingDir !== next) {
+      // A workspace change invalidates both settled and in-flight listings.
+      // Returning quickly to the previous workspace must request fresh files.
+      this.workspaceFileCache = undefined;
       this.activeWorkingDir = next;
       this.notify(this.workingDirHandlers, h => h(next));
     }

@@ -7,7 +7,7 @@ const source = await readFile(new URL('../src/utils/outputPage.ts', import.meta.
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { OUTPUT_PAGE_SIZE: size, outputPage, findOutput, outputHighlight } = await import(
+const { OUTPUT_PAGE_SIZE: size, outputPage, outputPageAt, findOutput, outputHighlight } = await import(
   'data:text/javascript;base64,' + Buffer.from(outputText).toString('base64')
 );
 
@@ -51,4 +51,14 @@ test('a hit remains whole across a hard boundary and follows shifted line breaks
   assert.equal(next.page, 1);
   assert.equal(outputHighlight(shifted, next.page, next.offset, 'FAIL').before, '');
   assert.equal(outputHighlight('new output', next.page, next.offset, 'FAIL'), null);
+});
+
+test('a selected result follows its line when streaming creates another page', () => {
+  const initial = 'a'.repeat(size - 10) + '\nFAIL';
+  const hit = findOutput(initial, 'FAIL', null, false);
+  assert.equal(hit.page, 0);
+  const grown = initial + '123456';
+  const page = outputPageAt(grown, hit.offset);
+  assert.equal(page, 1);
+  assert.equal(outputHighlight(grown, page, hit.offset, 'FAIL').before, '');
 });

@@ -1258,6 +1258,14 @@ pub fn load_goals(session_id: &str) -> Result<Vec<TodoGoal>> {
 /// Derive a concise session-title hint from the todo tool's persisted plan.
 /// Prefer the active item's group, then current intention, then item content.
 pub fn derive_session_title(todos: &[TodoItem], plan: &TodoPlan) -> Option<String> {
+    session_title_from_intention(todos, plan.user_intention.as_deref())
+}
+
+/// Recompute a live title without retaining the entire plan in the UI cache.
+pub(crate) fn session_title_from_intention(
+    todos: &[TodoItem],
+    intention: Option<&str>,
+) -> Option<String> {
     fn non_empty(value: Option<&str>) -> Option<String> {
         const MAX_TITLE_CHARS: usize = 120;
         let mut title = String::with_capacity(MAX_TITLE_CHARS);
@@ -1303,12 +1311,12 @@ pub fn derive_session_title(todos: &[TodoItem], plan: &TodoPlan) -> Option<Strin
         if let Some(group) = non_empty(todo.group.as_deref()) {
             return Some(group);
         }
-        if let Some(user_intention) = non_empty(plan.user_intention.as_deref()) {
+        if let Some(user_intention) = non_empty(intention) {
             return Some(user_intention);
         }
         return non_empty(Some(&todo.content));
     }
-    non_empty(plan.user_intention.as_deref())
+    non_empty(intention)
 }
 
 /// Load todo state for a session and derive its best title hint.

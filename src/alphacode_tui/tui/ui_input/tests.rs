@@ -1277,3 +1277,22 @@ fn normalize_repaint_sensitive_notice_text_preserves_ordinary_text() {
         assert_eq!(normalize_repaint_sensitive_notice_text(text), text);
     }
 }
+
+#[test]
+fn editing_an_unshared_layout_retains_prefix_rows_and_refreshes_copy_data() {
+    let prefix = "unchanged line\n".repeat(50);
+    let initial = format!("{prefix}cafè");
+    let rows = wrap_input_segments(&initial, 20);
+    let first_row = rows[0].text.as_ptr();
+    let old_copy = input_copy_snapshot(&initial, &rows);
+    drop(rows);
+    for suffix in ["café", "café\u{301}", "👩‍💻", "界\r\nnext", ""] {
+        let edited = format!("{prefix}{suffix}");
+        let rows = wrap_input_segments(&edited, 20);
+        assert_eq!(first_row, rows[0].text.as_ptr());
+        assert_eq!(*rows, reference_input_segments(&edited, 20));
+        let copy = input_copy_snapshot(&edited, &rows);
+        assert_eq!(copy.raw_plain_lines.join("\n"), edited);
+        assert_eq!(old_copy.raw_plain_lines.join("\n"), initial);
+    }
+}

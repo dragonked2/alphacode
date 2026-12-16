@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, KeyboardEvent, MouseEvent, ReactNode, useMemo } from 'react';
+import { memo, useState, useCallback, useEffect, useRef, KeyboardEvent, MouseEvent, ReactNode, useMemo } from 'react';
 import {
   MessageSquarePlus,
   Loader2,
@@ -103,6 +103,9 @@ function clampToViewport(x: number, y: number, height = 280) {
   };
 }
 
+const chatDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' });
+const arabicChatDate = new Intl.DateTimeFormat('ar', { month: 'short', day: 'numeric' });
+
 /** Compact "5m / 3h / 2d / Mar 4" label for a millisecond timestamp. */
 function compactTime(ts: number, t: (key: TranslationKey, vars?: Record<string, string | number>) => string, isAr: boolean): string {
   if (!ts) return '';
@@ -113,7 +116,8 @@ function compactTime(ts: number, t: (key: TranslationKey, vars?: Record<string, 
   if (hours < 24) return `${hours}${t('timeHourSuffix')}`;
   const days = Math.floor(hours / 24);
   if (days < 7) return `${days}${t('timeDaySuffix')}`;
-  return new Date(ts).toLocaleDateString(isAr ? 'ar' : undefined, { month: 'short', day: 'numeric' });
+  if (!Number.isFinite(ts) || Math.abs(ts) > 8.64e15) return '';
+  return (isAr ? arabicChatDate : chatDate).format(ts);
 }
 
 function folderName(pathStr: string, emptyLabel: string): string {
@@ -274,7 +278,7 @@ function ChatRow({
   );
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   onClose,
   chats,
   activeChatId,
@@ -508,26 +512,43 @@ export function Sidebar({
   };
 
   const listRef = useRef<HTMLDivElement>(null);
+  const filtersActive = Boolean(query.trim()) || favoritesOnly;
+  // Refresh relative times even during idle sessions, without waking hidden windows.
+  const [, refreshTime] = useState(() => Math.floor(Date.now() / 60_000));
+  useEffect(() => {
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      refreshTime(Math.floor(Date.now() / 60_000));
+      timer = window.setTimeout(schedule, 60_000 - Date.now() % 60_000);
+    };
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, []);
 
   // Keep the open chat visible when it changes (new chat, search clears, etc.).
   useEffect(() => {
     listRef.current?.querySelector('.ac-conv-row[data-active="true"]')?.scrollIntoView({ block: 'nearest' });
-  }, [activeChatId]);
+  }, [activeChatId, filtersActive, activeWsKey, loading]);
 
   // Up/Down move focus between workspace and chat rows.
   const handleListKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     if (event.target instanceof Element && event.target.closest('input, textarea')) return;
     const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-nav]'));
     const index = items.indexOf(document.activeElement as HTMLElement);
     if (index < 0) return;
     event.preventDefault();
-    const next = Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
     items[next]?.focus();
   };
-
-  const filtersActive = Boolean(query.trim()) || favoritesOnly;
 
   // Outside the focused view (searching, or no folder open) list each folder that has chats to show.
   const visibleGroups = workspaceGroups.filter(([, group]) => group.chats.length > 0);
@@ -606,6 +627,14 @@ export function Sidebar({
             onChange={e => setQuery(e.target.value)}
             onKeyDown={e => {
               if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'ArrowDown') {
+                const first = listRef.current?.querySelector<HTMLElement>('.ac-conv-row [data-nav]');
+                if (first) {
+                  e.preventDefault();
+                  first.focus();
+                }
+                return;
+              }
               if (e.key === 'Escape' && (query || favoritesOnly)) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -733,7 +762,7 @@ export function Sidebar({
         );
       })()}
 
-      <div ref={listRef} onKeyDown={handleListKeyDown} className="flex-1 overflow-y-auto px-2 pb-4">
+      <div ref={listRef} onKeyDown={handleListKeyDown} className="ac-history-list flex-1 overflow-y-auto px-2 pb-4">
         {focusMode && currentGroup && (
           currentGroup[1].chats.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-[var(--ac-text-muted)]">
@@ -742,7 +771,7 @@ export function Sidebar({
           ) : (
             groupChatsByRecency(currentGroup[1].chats).map(section => (
               <section key={section.bucket} aria-label={sectionLabels[section.bucket]} className="mb-1">
-                <h3 className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-[var(--ac-text-dim)]">
+                <h3 className="ac-history-heading px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-[var(--ac-text-muted)]">
                   {sectionLabels[section.bucket]}
                 </h3>
                 <div className="space-y-px">{section.chats.map(renderChat)}</div>
@@ -1039,4 +1068,4 @@ export function Sidebar({
       )}
     </aside>
   );
-}
+});

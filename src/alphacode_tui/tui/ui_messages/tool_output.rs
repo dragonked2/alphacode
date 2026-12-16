@@ -144,33 +144,24 @@ pub(crate) fn render_tool_message(
     }
 
     let centered = markdown::center_code_blocks();
-    let token_badge = tool_output_token_badge(&msg.content);
-
-    // A restored or remotely mirrored transcript can occasionally retain the
-    // todo result while losing its paired ToolCall metadata. Recognize the
-    // structured todo payload itself so the full card never disappears merely
-    // because that display-only association was unavailable.
+    // Mirrored history may lack the paired tool call. Only suppress a
+    // recognizable successful task payload, preserving errors and feedback.
     let is_todo_tool = msg
         .tool_data
         .as_ref()
         .is_none_or(|tc| tools_ui::canonical_tool_name(&tc.name) == "todo");
     if is_todo_tool
         && !tools_ui::tool_output_looks_failed(&msg.content)
-        && let Some(parsed) = parse_todo_tool_output(&msg.content)
+        && let Some(parsed) = parse_todo_tool_output(&msg.content, msg.tool_data.is_some())
     {
-        // The live todo list belongs to the side-panel session widget; the
-        // chat transcript no longer duplicates it as an inline card (that
-        // repeated header over the same todos made the console noisy). A
-        // successful write surfaces here only as goal refinements, with the
-        // item-level "what changed" delta rendered below the tool row by
-        // ui_prepare::todo_change_lines. Reads and plan-only bookkeeping stay
-        // silent, and the complete card remains available via /todos.
+        // Session owns the live list. Only goal feedback belongs in this row.
         if !parsed.goal_updates.is_empty() {
             return render_todo_goal_updates(&parsed.goal_updates, width);
         }
         return Vec::new();
     }
 
+    let token_badge = tool_output_token_badge(&msg.content);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let Some(ref tc) = msg.tool_data else {
         return lines;
@@ -701,7 +692,7 @@ pub(crate) fn render_tool_message(
             if tools_ui::canonical_tool_name(&sub_tc.name) == "todo"
                 && !sub_errored
                 && let Some(result) = sub_result
-                && let Some(parsed) = parse_todo_tool_output(&result.content)
+                && let Some(parsed) = parse_todo_tool_output(&result.content, true)
             {
                 let nested_width = row_width.saturating_sub(4).max(1).min(u16::MAX as usize) as u16;
                 // Plan-only bookkeeping (User intention / intent score) is

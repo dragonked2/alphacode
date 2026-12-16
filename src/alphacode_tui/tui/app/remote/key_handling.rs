@@ -467,7 +467,7 @@ async fn handle_remote_key_internal(
         return Ok(());
     }
     if app.toggle_keys.todo_card.matches(code, modifiers) {
-        app.toggle_todo_card();
+        crate::alphacode_tui::tui::info_widget::session_todos(None);
         return Ok(());
     }
     if app.centered_toggle_keys.matches(code, modifiers) {

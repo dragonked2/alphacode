@@ -417,6 +417,13 @@ impl Agent {
             );
         }
 
+        // Only a delivered user instruction reopens completed work. Background
+        // notifications and system reminders must not restart a finished task.
+        if self.budget_enforcer.done_latched()
+            && injected.iter().any(|item| item.source == SoftInterruptSource::User)
+        {
+            self.budget_enforcer.note_todo_baseline(true, true);
+        }
         self.persist_session_best_effort("soft interrupt injection");
         logging::info(&format!(
             "AGENT_SOFT_INTERRUPT_INJECT_COMMIT session={} groups={} total_content_bytes={}",

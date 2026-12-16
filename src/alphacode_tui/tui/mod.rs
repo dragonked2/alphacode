@@ -68,7 +68,6 @@ mod ui;
 mod ui_diff;
 pub mod ui_error_toast;
 pub mod ui_frame_chrome;
-pub(crate) mod ui_todo_suppress;
 #[path = "ui_transitions.rs"]
 pub mod ui_transitions;
 pub mod usage_overlay;
@@ -255,13 +254,6 @@ pub trait TuiState {
     fn streaming_text_version(&self) -> u64 {
         0
     }
-    /// JSON payload for the pinned todo band rendered at the top of the chat
-    /// viewport when `display.pin_todos` is enabled. `None` when the feature
-    /// is off or the session has no todos.
-    fn pinned_todos_payload(&self) -> Option<&str> {
-        None
-    }
-
     // ---- Input ----
     fn input(&self) -> &str;
     fn cursor_pos(&self) -> usize;

@@ -58,16 +58,6 @@ struct WidgetRouteInfo {
     is_remote: bool,
 }
 
-/// Clamp a task label to a ribbon-friendly character budget so long todo
-/// contents never push the border title across the whole composer width.
-fn trunc_for_ribbon(text: String, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text;
-    }
-    let clipped: String = text.chars().take(max_chars).collect();
-    format!("{clipped}…")
-}
-
 impl crate::alphacode_tui::tui::TuiState for App {
     fn display_messages(&self) -> &[DisplayMessage] {
         &self.display_messages
@@ -133,10 +123,6 @@ impl crate::alphacode_tui::tui::TuiState for App {
 
     fn streaming_text_version(&self) -> u64 {
         self.streaming.streaming_text_version
-    }
-
-    fn pinned_todos_payload(&self) -> Option<&str> {
-        self.pinned_todos_payload_ref()
     }
 
     fn input(&self) -> &str {
@@ -391,7 +377,7 @@ impl crate::alphacode_tui::tui::TuiState for App {
 
         // Batch fan-out progress is the "N agents working" case: show the
         // aggregate, then the individual sub-calls that are still running.
-        if let Some(progress) = self.batch_progress.clone() {
+        if let Some(progress) = self.batch_progress.as_ref() {
             tasks.push((
                 format!("batch {}/{}", progress.completed, progress.total),
                 "task",
@@ -406,36 +392,6 @@ impl crate::alphacode_tui::tui::TuiState for App {
             && let Some(call) = self.streaming_tool_calls().last()
         {
             tasks.push((format!("running {}", call.name), "running"));
-        }
-
-        // Todo/plan progress: completed count against the current item.
-        let session_id = if self.is_remote {
-            self.remote_session_id.as_deref()
-        } else {
-            Some(self.session.id.as_str())
-        };
-        let todos_are_swarm_plan = self.swarm_enabled && !self.swarm_plan_items.is_empty();
-        let todos = if todos_are_swarm_plan {
-            crate::alphacode_tui::tui::info_widget::swarm_plan_todos(&self.swarm_plan_items)
-        } else {
-            super::helpers::gather_session_todo_snapshot(session_id).todos
-        };
-        if !todos.is_empty() {
-            let total = todos.len();
-            let done = todos
-                .iter()
-                .filter(|todo| todo.status == "completed")
-                .count();
-            if let Some(current) = todos
-                .iter()
-                .find(|todo| todo.status != "completed" && todo.status != "cancelled")
-                .map(|todo| todo.content.trim().to_string())
-            {
-                let current = trunc_for_ribbon(current, 40);
-                tasks.push((format!("tasks {done}/{total} · {current}"), "task"));
-            } else {
-                tasks.push((format!("tasks {done}/{total}"), "task"));
-            }
         }
 
         let queued = self.queued_messages().len();

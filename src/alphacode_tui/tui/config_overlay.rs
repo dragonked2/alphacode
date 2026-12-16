@@ -91,13 +91,6 @@ pub(super) fn settings() -> Vec<ConfigSetting> {
             },
         },
         ConfigSetting {
-            key: "display.pin_todos",
-            label: "Pin todos",
-            description: "Keep the todo band visible while scrolling",
-            current: cfg.display.pin_todos,
-            on_toggle: |v| apply(Config::set_pin_todos, "pin todos", v),
-        },
-        ConfigSetting {
             key: "display.centered",
             label: "Centered output",
             description: "Center assistant output instead of left-aligning",

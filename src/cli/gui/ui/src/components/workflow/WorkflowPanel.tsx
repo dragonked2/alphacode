@@ -23,11 +23,10 @@ export function WorkflowPanel({ workflow, onClose }: WorkflowPanelProps) {
   const tabGroupId = useId();
   const panelId = `${tabGroupId}-panel`;
 
-  const doneTodos = useMemo(
-    () => workflow.todos.reduce((sum, todo) => sum + Number(todo.done), 0),
+  const { done: doneTodos, total: totalTodos } = useMemo(
+    () => todoProgress(workflow.todos),
     [workflow.todos],
   );
-  const totalTodos = workflow.todos.length;
 
   return (
     <aside ref={drawer.ref} role={drawer.compact ? 'dialog' : undefined} aria-modal={drawer.compact || undefined} tabIndex={drawer.compact ? -1 : undefined} id="workflow-panel" className="ac-workflow-panel min-h-0 shrink-0 flex flex-col" aria-label={t('workflowPanel')}>
@@ -209,39 +208,45 @@ const TodosTab = memo(function TodosTab({ todos }: { todos: WorkflowState['todos
     : { completed: 'Completed', in_progress: 'In progress', blocked: 'Blocked', failed: 'Failed', cancelled: 'Cancelled', pending: 'Pending' };
   return (
     <div className="space-y-2">
-      <div
-        className="px-2.5 py-2 rounded-lg"
-        style={{ background: 'var(--ac-bg-surface)', border: '1px solid var(--ac-border)' }}
-        aria-label={isAr ? `اكتمل ${progress.percent} بالمئة من المهام` : `${progress.percent}% of todos complete`}
-      >
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <span style={{ color: 'var(--ac-text-muted)' }}>
-            {isAr ? 'المهام' : 'Todos'} {progress.done}/{progress.total}
-          </span>
-          <span className="font-semibold" style={{ color: 'var(--ac-text)' }}>{progress.percent}%</span>
-        </div>
+      {progress.total > 0 ? (
         <div
-          className="mt-2 h-1.5 overflow-hidden rounded-full"
-          style={{ background: 'var(--ac-bg-elevated)' }}
-          role="progressbar"
-          aria-label={isAr ? 'تقدم المهام' : 'Task progress'}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={progress.percent}
+          className="px-2.5 py-2 rounded-lg"
+          style={{ background: 'var(--ac-bg-surface)', border: '1px solid var(--ac-border)' }}
+          aria-label={isAr ? `اكتمل ${progress.percent} بالمئة من المهام` : `${progress.percent}% of todos complete`}
         >
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span style={{ color: 'var(--ac-text-muted)' }}>
+              {isAr ? 'المهام' : 'Todos'} {progress.done}/{progress.total}
+            </span>
+            <span className="font-semibold" style={{ color: 'var(--ac-text)' }}>{progress.percent}%</span>
+          </div>
           <div
-            className="h-full rounded-full transition-[width] duration-300"
-            style={{ width: `${progress.percent}%`, background: 'var(--ac-success)' }}
-          />
+            className="mt-2 h-1.5 overflow-hidden rounded-full"
+            style={{ background: 'var(--ac-bg-elevated)' }}
+            role="progressbar"
+            aria-label={isAr ? 'تقدم المهام' : 'Task progress'}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progress.percent}
+          >
+            <div
+              className="h-full rounded-full transition-[width] duration-300"
+              style={{ width: `${progress.percent}%`, background: 'var(--ac-success)' }}
+            />
+          </div>
+          {focus && (
+            <button type="button" className="ac-task-focus" onClick={() => jumpTo(focus.id)}
+              title={isAr ? '\u0627\u0646\u062a\u0642\u0644 \u0625\u0644\u0649 \u0627\u0644\u0645\u0647\u0645\u0629' : 'Jump to task'}>
+              <span>{focus.status === 'in_progress' ? labels.in_progress : isAr ? 'التالي' : 'Up next'}</span>
+              <bdi>{focus.title}</bdi>
+            </button>
+          )}
         </div>
-        {focus && (
-          <button type="button" className="ac-task-focus" onClick={() => jumpTo(focus.id)}
-            title={isAr ? '\u0627\u0646\u062a\u0642\u0644 \u0625\u0644\u0649 \u0627\u0644\u0645\u0647\u0645\u0629' : 'Jump to task'}>
-            <span>{focus.status === 'in_progress' ? labels.in_progress : isAr ? 'التالي' : 'Up next'}</span>
-            <bdi>{focus.title}</bdi>
-          </button>
-        )}
-      </div>
+      ) : (
+        <p className="text-xs text-[var(--ac-text-muted)]">
+          {isAr ? 'أُلغيت جميع المهام' : 'All tasks cancelled'}
+        </p>
+      )}
       <div className="ac-task-filters" role="group" aria-label={isAr ? 'تصفية المهام' : 'Filter tasks'}>
         {([
           ['all', isAr ? 'الكل' : 'All', todos.length],

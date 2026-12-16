@@ -1,7 +1,7 @@
-import { lazy, Suspense, useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { lazy, Suspense, useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react';
 import { PanelBoundary } from './components/layout/PanelBoundary';
 import { HeaderBar } from './components/layout/HeaderBar';
-import { Sidebar, normalizeWsKey } from './components/layout/Sidebar';
+import { Sidebar, normalizeWsKey, type Chat as SidebarChat } from './components/layout/Sidebar';
 import { loadHiddenWorkspaces, saveHiddenWorkspaces } from './utils/hiddenWorkspaces';
 import { sameImageSources } from './utils/imageSource';
 import { ConversationView } from './components/views/ConversationView';
@@ -13,7 +13,7 @@ import { WifiOff } from 'lucide-react';
 import { bridge, reconcileToolCalls } from './services/bridge';
 import { needsManualAuthInput, parseProviderConnectionBanner } from './utils/providerAuth';
 import { handleDesktopClose } from './utils/windowLifecycle';
-import { shouldAutoOpenWorkflow } from './utils/workflowState';
+import { shouldAutoOpenWorkflow, taskFocus, todoProgress } from './utils/workflowState';
 import { mergeTranscriptMessages, messageIndex, updateChat } from './utils/transcriptMerge';
 import type {
   ChatMessage,
@@ -246,9 +246,8 @@ export default function App() {
     setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev.filter(w => normalizeWsKey(w) !== key) : prev));
   }, []);
   useEffect(() => { saveHiddenWorkspaces(hiddenWorkspaces); }, [hiddenWorkspaces]);
-  const [pinnedChats, setPinnedChats] = useState<string[]>([]);
-  const pinnedChatsRef = useRef<string[]>(pinnedChats);
-  pinnedChatsRef.current = pinnedChats;
+  const pinnedChatsRef = useRef<string[]>([]);
+  const pinnedDraftKey = useRef<string | null>(null);
   const userInteractedRef = useRef(false);
   // Opening the app lands on a chat that already exists, not a blank draft. Cleared once that has happened
   // (or the user has acted first). The draft stays only when there is nothing saved to open.
@@ -278,6 +277,11 @@ export default function App() {
   const ownedSessionIdRef = useRef<string>('');
   const guiStateHydratedRef = useRef(false);
   const [workflow, setWorkflow] = useState<WorkflowState>({ todos: [], agents: [], plan: '', swarmMessages: [] });
+  const taskSummary = useMemo(() => ({
+    ...todoProgress(workflow.todos),
+    focus: taskFocus(workflow.todos),
+    waiting: workflow.todos.find(todo => todo.status === 'failed' || todo.status === 'blocked'),
+  }), [workflow.todos]);
   const [isStreaming, setIsStreaming] = useState(false);
   const wasStreamingRef = useRef(false);
   const workflowClosedForTurnRef = useRef<number | null>(null);
@@ -299,6 +303,19 @@ export default function App() {
   const [commandInput, setCommandInput] = useState<InputRequest | null>(null);
   const [rewindSessionId, setRewindSessionId] = useState<string>();
   const [sessionActionError, setSessionActionError] = useState('');
+  const persistPins = useCallback((next: string[]) => {
+    pinnedChatsRef.current = next;
+    // Never persist the reusable draft ID. Publish only the latest failure.
+    void bridge.saveGuiState({ pinned_chats: next }).then(result => {
+      if (!result.ok && pinnedChatsRef.current === next) {
+        setSessionActionError(isAr ? 'تعذر حفظ تثبيت المحادثات.' : 'Could not save pinned conversations.');
+      }
+    }).catch(error => {
+      if (pinnedChatsRef.current === next) setSessionActionError(String(error));
+    });
+  }, [isAr]);
+  const persistPinsRef = useRef(persistPins);
+  useLayoutEffect(() => { persistPinsRef.current = persistPins; }, [persistPins]);
   const [compacting, setCompacting] = useState(false);
   const compactPending = useRef(false);
   const [workspaceError, setWorkspaceError] = useState('');
@@ -344,16 +361,33 @@ export default function App() {
   // An empty chat that is not saved is a draft, not a conversation. It is listed only while it is the chat you
   // have open (and not at all while the app is still settling at launch), so a warmed or abandoned draft never
   // appears as a row that later disappears.
-  const sidebarChats = useMemo(
-    () => chats
-      .filter(c => {
-        if (c.messages.length > 0 || storedIdsRef.current.has(c.id)) return true;
-        return !startupSettling && c.id === activeChatId;
-      })
-      // The open chat reflects the live stream right away, without waiting for the next session snapshot.
-      .map(c => (isStreaming && c.id === activeChatId && c.activity !== 'working' ? { ...c, activity: 'working' as const } : c)),
-    [chats, startupSettling, activeChatId, isStreaming],
-  );
+  // Sidebar rows never retain transcripts. Only rebuild the array from the
+  // first changed row, even when the open message receives many text deltas.
+  const committedRows = useRef<SidebarChat[]>([]);
+  const sidebarChats = useMemo(() => {
+    const previous = committedRows.current;
+    let changed: SidebarChat[] | undefined;
+    let index = 0;
+    for (const chat of chats) {
+      if (!chat.messages.length && !storedIdsRef.current.has(chat.id) &&
+          (startupSettling || chat.id !== activeChatId)) continue;
+      const { id, title, preview, timestamp, isLive, workingDir, saved, pinned } = chat;
+      const activity = isStreaming && id === activeChatId ? 'working' : chat.activity;
+      const old = previous[index];
+      if (old && old.id === id && old.title === title && old.preview === preview &&
+          old.timestamp === timestamp && old.isLive === isLive && old.activity === activity &&
+          old.workingDir === workingDir && old.saved === saved && old.pinned === pinned) {
+        changed?.push(old);
+      } else {
+        changed ??= previous.slice(0, index);
+        changed.push({ id, title, preview, timestamp, isLive, workingDir, saved, pinned, activity });
+      }
+      index++;
+    }
+    return changed ?? (index === previous.length ? previous : previous.slice(0, index));
+  }, [chats, startupSettling, activeChatId, isStreaming]);
+  useLayoutEffect(() => { committedRows.current = sidebarChats; }, [sidebarChats]);
+  const closeSidebar = useCallback(() => setSidebarOpen(false), [setSidebarOpen]);
   const activeWorkspacePath = (activeChat?.workingDir || workingDir || '').trim();
   const hasWorkspace = Boolean(activeWorkspacePath);
   useEffect(() => {
@@ -408,9 +442,8 @@ export default function App() {
             setPinnedWorkspaces(st.pinned_workspaces);
           }
           if (Array.isArray(st.pinned_chats)) {
-            setPinnedChats(st.pinned_chats);
-            pinnedChatsRef.current = st.pinned_chats;
-            const pinSet = new Set(st.pinned_chats);
+            pinnedChatsRef.current = st.pinned_chats.filter(id => id !== '__companion__');
+            const pinSet = new Set(pinnedChatsRef.current);
             setChats(prev => prev.map(c => ({ ...c, pinned: pinSet.has(c.id) })));
           }
           const initialDir = st.active_workspace || res.active_working_dir || st.last_working_dir || '';
@@ -467,6 +500,7 @@ export default function App() {
           const isEmptyDoneAssistant =
             isAssistant &&
             !msg.isStreaming &&
+            !msg.failureDetail &&
             !msg.content.trim() &&
             !msg.thinking &&
             !(msg.toolCalls && msg.toolCalls.length > 0) &&
@@ -479,11 +513,11 @@ export default function App() {
           let newMessages: ChatMessage[];
           if (isEmptyDoneAssistant) {
             if (existingIdx < 0) {
-              if (isActiveTarget) {
+              if (isActiveTarget && (!streamingMsgIdRef.current || streamingMsgIdRef.current === msg.id)) {
                 setIsStreaming(false);
                 streamingMsgIdRef.current = null;
               }
-            return chat;
+              return chat;
             }
             newMessages = chat.messages.slice();
             newMessages.splice(existingIdx, 1);
@@ -511,7 +545,7 @@ export default function App() {
               toolCalls,
               workDurationMs: msg.isStreaming ? undefined : msg.workDurationMs ?? existing.workDurationMs,
               workOutcome: msg.isStreaming ? undefined : msg.workOutcome ?? existing.workOutcome,
-              thinking: msg.thinking || existing.thinking,
+              thinking: msg.thinking ?? existing.thinking,
             };
           } else {
             const lastMsg = chat.messages[chat.messages.length - 1];
@@ -546,13 +580,14 @@ export default function App() {
             } else {
               newMessages = [...chat.messages, msg];
             }
-            if (isAssistant && isActiveTarget) {
-              streamingMsgIdRef.current = msg.id;
-            }
           }
 
           if (isActiveTarget) {
-            if (isAssistant && !msg.isStreaming) {
+            // A delayed completion for an earlier bubble must not stop a newer stream.
+            const currentStream = streamingMsgIdRef.current;
+            if (isAssistant && !msg.isStreaming &&
+                (!currentStream || currentStream === msg.id ||
+                 !newMessages.some(item => item.id === currentStream && item.isStreaming))) {
               setIsStreaming(false);
               streamingMsgIdRef.current = null;
             } else if (isAssistant && msg.isStreaming) {
@@ -677,15 +712,20 @@ export default function App() {
       });
     });
 
-    const offOwnedId = bridge.onOwnedSessionId(realId => {
-      const prevOwned = ownedSessionIdRef.current;
+    const offOwnedId = bridge.onOwnedSessionId((realId, promotedDraft) => {
       ownedSessionIdRef.current = realId;
+      // Resuming an existing chat changes ownership too. It must never
+      // inherit the unrelated draft's messages, pin, or composer key.
+      if (!promotedDraft) return;
+      if (pinnedDraftKey.current) {
+        const draft = chatsRef.current.find(chat => chat.id === '__companion__');
+        if (draft?.draftKey === pinnedDraftKey.current) {
+          persistPinsRef.current([realId, ...pinnedChatsRef.current.filter(id => id !== realId)]);
+        }
+        pinnedDraftKey.current = null;
+      }
       setChats(prev => {
-        const placeholderIdx = prev.findIndex(
-          c =>
-            c.id === '__companion__' ||
-            (prevOwned === realId && c.id === prevOwned),
-        );
+        const placeholderIdx = prev.findIndex(c => c.id === '__companion__');
         const existingRealIdx = prev.findIndex(c => c.id === realId);
         if (placeholderIdx < 0 && existingRealIdx >= 0) {
           return prev;
@@ -887,7 +927,8 @@ export default function App() {
     settingsOpen, commandPaletteOpen, quickOpen, commandInput, rewindSessionId]);
 
   useEffect(() => {
-    bridge.setWorkflowRequested(workflowOpen || activeTab === 'swarm');
+    const detailed = workflowOpen || activeTab === 'swarm';
+    bridge.setWorkflowRequested(detailed || activeTab === 'chat', detailed);
   }, [workflowOpen, activeTab]);
 
   // W-1: open the workflow panel when a turn starts. This is deliberately
@@ -953,7 +994,9 @@ export default function App() {
       let dirToUse: string | undefined;
       try {
         if (explicitDir && !await handleSelectWorkspace(explicitDir)) return;
-        dirToUse = await bridge.newChat(bridge.getActiveWorkingDir() || workingDir || undefined);
+        const created = await bridge.newChat(bridge.getActiveWorkingDir() || workingDir || undefined);
+        if (created === null) return;
+        dirToUse = created;
       } catch (error) {
         setNewChatError(error instanceof Error ? error.message : String(error));
         return;
@@ -994,12 +1037,30 @@ export default function App() {
       activeChatIdRef.current = id;
 
       if (id === '__companion__') {
-        setLoadingChatId(null);
-        const companionChat = chatsRef.current.find(c => c.id === '__companion__');
-        if (companionChat && companionChat.messages.length === 0) {
-          bridge.newChat(companionChat.workingDir || workingDir || undefined).catch(() => {});
-        } else {
-          bridge.setActiveSessionId('__companion__');
+        const draft = chatsRef.current.find(c => c.id === id);
+        if (!draft || draft.messages.length > 0) {
+          setLoadingChatId(null);
+          bridge.setActiveSessionId(id);
+          return;
+        }
+        loadingChatIdRef.current = id;
+        setLoadingChatId(id);
+        try {
+          const created = await bridge.newChat(draft.workingDir || workingDir || undefined);
+          if (created !== null && selectionVersion.current === version) ownedSessionIdRef.current = '';
+        } catch (error) {
+          if (selectionVersion.current !== version || activeChatIdRef.current !== id) return;
+          const message = error instanceof Error ? error.message : String(error);
+          const restore = previousChatId && chatsRef.current.some(c => c.id === previousChatId)
+            ? previousChatId : id;
+          activeChatIdRef.current = restore;
+          setActiveChatId(restore);
+          setChatError({ id: restore, message, retryId: id });
+        } finally {
+          if (selectionVersion.current === version && loadingChatIdRef.current === id) {
+            loadingChatIdRef.current = null;
+            setLoadingChatId(null);
+          }
         }
         return;
       }
@@ -1013,11 +1074,9 @@ export default function App() {
         return;
       }
 
-      // A chat that already shows messages renders them instantly; its
-      // resume/transcript refresh runs in the background and merges in,
-      // so only a genuinely empty chat presents as loading (the loading
-      // state also gates actions against the active chat).
-      loadingChatIdRef.current = targetChat.messages.length === 0 ? id : null;
+      // Keep cached messages visible, but gate sends until the backend
+      // has attached to the selected conversation.
+      loadingChatIdRef.current = !targetChat.isLive || targetChat.messages.length === 0 ? id : null;
       setLoadingChatId(loadingChatIdRef.current);
       try {
         if (!targetChat.isLive) {
@@ -1136,13 +1195,13 @@ export default function App() {
         return true;
       }
 
-      const currentChat = chats.find(c => c.id === activeChatIdRef.current);
+      const currentChat = chatsRef.current.find(c => c.id === activeChatIdRef.current);
       const effectiveWorkspace = (currentChat?.workingDir || workingDir || '').trim();
       if (!effectiveWorkspace) return false;
 
       userInteractedRef.current = true;
       let targetId = activeChatIdRef.current;
-      if (!targetId || !chats.some(c => c.id === targetId)) {
+      if (!targetId || !currentChat) {
         const newChat = createChat(true, '__companion__', 'New Conversation', effectiveWorkspace);
         setChats(prev => [newChat, ...prev.filter(c => c.id !== '__companion__')]);
         targetId = '__companion__';
@@ -1156,7 +1215,7 @@ export default function App() {
       bridge.sendMessage(content, model, effort, images);
       return true;
     },
-    [chats, createChat, handleNewChat, workingDir],
+    [createChat, handleNewChat, workingDir],
   );
 
   const handleStop = useCallback(() => {
@@ -1164,7 +1223,7 @@ export default function App() {
   }, []);
 
   const handleDeleteChat = useCallback(async (id: string, options?: { confirmed?: boolean }) => {
-    const chat = chats.find(item => item.id === id);
+    const chat = chatsRef.current.find(item => item.id === id);
     if (!chat || pendingChatDeletes.current.has(id)) return;
     const shouldConfirm = id !== '__companion__' || chat.messages.length > 0;
     if (shouldConfirm && !options?.confirmed && !window.confirm(isAr
@@ -1179,11 +1238,9 @@ export default function App() {
       if (id !== '__companion__') deletedChatIds.current.add(id);
       const previousOwned = ownedSessionIdRef.current;
       if (result.reset_owned) ownedSessionIdRef.current = '';
-      setPinnedChats(prev => {
-        const next = prev.filter(pinned => pinned !== id);
-        pinnedChatsRef.current = next;
-        return next;
-      });
+      if (pinnedChatsRef.current.includes(id)) {
+        persistPins(pinnedChatsRef.current.filter(pinned => pinned !== id));
+      }
 
       const deletingActive = activeChatIdRef.current === id;
       const remainingOwned = !result.reset_owned && previousOwned && previousOwned !== id
@@ -1214,7 +1271,7 @@ export default function App() {
     } finally {
       pendingChatDeletes.current.delete(id);
     }
-  }, [chats, createChat, isAr]);
+  }, [createChat, isAr, persistPins]);
 
   const handleBookmarkChat = useCallback(async (id: string, saved: boolean, label?: string) => {
     setSessionActionError('');
@@ -1227,14 +1284,20 @@ export default function App() {
   }, []);
 
   const handlePinChat = useCallback((id: string, pinned: boolean) => {
+    const pins = pinnedChatsRef.current;
+    if (pinned && !pins.includes(id) && pins.length >= 64) {
+      setSessionActionError(isAr ? 'يمكن تثبيت 64 محادثة كحد أقصى.' : 'Unpin a conversation first. You can pin up to 64.');
+      return;
+    }
+    setSessionActionError('');
     setChats(prev => prev.map(c => (c.id === id ? { ...c, pinned } : c)));
-    setPinnedChats(prev => {
-      const next = pinned ? [id, ...prev.filter(item => item !== id)] : prev.filter(item => item !== id);
-      pinnedChatsRef.current = next;
-      bridge.saveGuiState({ pinned_chats: next }).catch(() => {});
-      return next;
-    });
-  }, []);
+    if (id === '__companion__') {
+      pinnedDraftKey.current = pinned ? chatsRef.current.find(c => c.id === id)?.draftKey ?? null : null;
+      return;
+    }
+    const others = pins.filter(item => item !== id);
+    persistPins(pinned ? [id, ...others] : others);
+  }, [isAr, persistPins]);
 
   const handleRenameChat = useCallback(async (id: string, newTitle: string) => {
     setSessionActionError('');
@@ -1410,7 +1473,7 @@ export default function App() {
               onClick={() => setSidebarOpen(false)}
             />
             <Sidebar
-              onClose={() => setSidebarOpen(false)}
+              onClose={closeSidebar}
               chats={sidebarChats}
               activeChatId={activeChatId}
               workingDir={workingDir}
@@ -1449,7 +1512,7 @@ export default function App() {
                   viewKey={activeChat?.draftKey || activeChat?.id}
                   chatTitle={activeChat?.title}
                   isBookmarked={activeChat?.saved}
-                  isLoadingChat={activeChat?.id === loadingChatId || (startupSettling && (activeChat?.messages.length ?? 0) === 0)}
+                  isLoadingChat={(activeChat?.id === loadingChatId || startupSettling) && !activeChat?.messages.length}
                   hasWorkspace={hasWorkspace}
                   activeWorkspacePath={activeWorkspacePath}
                   onOpenWorkspace={handleSelectWorkspace}
@@ -1460,6 +1523,30 @@ export default function App() {
                   sessionActionsDisabled={isStreaming || compacting || connectionStatus !== 'connected'}
                 />
               </PanelBoundary>
+              {!workflowOpen && workflow.available && workflow.todos.length > 0 && (
+                <button
+                  type="button"
+                  className="ac-task-summary"
+                  aria-expanded={workflowOpen}
+                  onClick={() => setWorkflowOpen(true)}
+                >
+                  <span>{isAr ? 'المهام' : 'Tasks'}</span>
+                  {taskSummary.total > 0 ? (
+                    <>
+                      <progress value={taskSummary.done} max={taskSummary.total}
+                        aria-label={isAr ? 'المهام المكتملة' : 'Completed tasks'} />
+                      <bdi dir="ltr">{taskSummary.done}/{taskSummary.total}</bdi>
+                      <bdi className="truncate text-[var(--ac-text-muted)]">
+                        {taskSummary.focus?.title ?? (taskSummary.waiting
+                          ? (isAr ? 'تحتاج انتباهك · ' : 'Needs attention · ') + taskSummary.waiting.title
+                          : isAr ? 'اكتملت جميع المهام' : 'All tasks complete')}
+                      </bdi>
+                    </>
+                  ) : (
+                    <span>{isAr ? 'أُلغيت جميع المهام' : 'All tasks cancelled'}</span>
+                  )}
+                </button>
+              )}
               <Composer
                 chatId={activeChat?.draftKey || activeChat?.id || activeChatId}
                 canAttachImages={!activeChat || activeChat.id === '__companion__' || activeChat.id === ownedSessionIdRef.current}
@@ -1557,10 +1644,11 @@ export default function App() {
       </div>
 
       <TelemetryBar
+        key={activeChat?.draftKey || activeChatId}
         activeToolCount={capabilities.tools.length}
         activeModel={modelInfo.model}
         workingDir={workingDir}
-        compactDisabled={isStreaming || compacting || connectionStatus !== 'connected' || !activeChat?.messages.length}
+        compactDisabled={isStreaming || compacting || Boolean(loadingChatId) || connectionStatus !== 'connected' || !activeChat?.messages.length}
         onCompactContext={() => handleRunSessionCommand('/compact')}
       />
 

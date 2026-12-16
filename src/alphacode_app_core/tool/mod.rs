@@ -132,8 +132,10 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 const MAX_TOOL_OUTPUT_CHARS: usize = 30_000;
 
 fn cap_tool_output(mut output: ToolOutput) -> ToolOutput {
+    // Byte length is a lower bound on character count. Only non-ASCII output
+    // longer than the cap in bytes needs a character scan to decide.
     if output.output.len() <= MAX_TOOL_OUTPUT_CHARS
-        || output.output.chars().nth(MAX_TOOL_OUTPUT_CHARS).is_none()
+        || (!output.output.is_ascii() && output.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS)
     {
         return output;
     }
@@ -269,6 +271,27 @@ fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(session_id)
         .cloned()
+}
+
+/// Check the session's allowlist/disabled sets without cloning the policy.
+/// Returns a model-facing refusal message when the call is not permitted.
+fn check_session_tool_policy(session_id: &str, resolved_name: &str) -> Option<String> {
+    let policies = SESSION_TOOL_POLICIES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let policy = policies.get(session_id)?;
+    if let Some(allowed) = policy.allowed_tools.as_ref()
+        && !allowed.contains(resolved_name)
+    {
+        return Some(format!(
+            "Tool '{}' is not allowed by this session tool allowlist. Change the session tool configuration to enable it; switching models does not change permissions.",
+            resolved_name
+        ));
+    }
+    if policy.disabled_tools.contains(resolved_name) {
+        return Some(format!("Tool '{}' is disabled", resolved_name));
+    }
+    None
 }
 
 /// Keep captured command output in the tool result and report just the exit
@@ -1660,7 +1683,23 @@ impl Registry {
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "none".to_string());
-        let input_json = serde_json::to_string(input).unwrap_or_default();
+        // Count serialized bytes without allocating a second copy of large
+        // write/edit payloads. `to_writer` streams through the visitor.
+        struct ByteCounter(usize);
+        impl std::io::Write for ByteCounter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = ByteCounter(0);
+        if serde_json::to_writer(&mut counter, input).is_err() {
+            counter.0 = 0;
+        }
+        let input_json_bytes = counter.0;
         let mut fields = vec![
             ("phase".to_string(), phase.to_string()),
             ("tool_name".to_string(), requested_name.to_string()),
@@ -1673,7 +1712,7 @@ impl Registry {
                 format!("{:?}", ctx.execution_mode),
             ),
             ("cwd".to_string(), cwd),
-            ("input_json_bytes".to_string(), input_json.len().to_string()),
+            ("input_json_bytes".to_string(), input_json_bytes.to_string()),
         ];
 
         if let Some(object) = input.as_object() {
@@ -1717,10 +1756,12 @@ impl Registry {
             for text_key in ["command", "prompt", "task", "query", "content"] {
                 if let Some(text) = object.get(text_key).and_then(Value::as_str) {
                     fields.push((format!("{text_key}_bytes"), text.len().to_string()));
-                    fields.push((
-                        format!("{text_key}_chars"),
-                        text.chars().count().to_string(),
-                    ));
+                    let chars = if text.is_ascii() {
+                        text.len()
+                    } else {
+                        text.chars().count()
+                    };
+                    fields.push((format!("{text_key}_chars"), chars.to_string()));
                 }
             }
         }
@@ -1834,20 +1875,9 @@ impl Registry {
                 ctx.session_id
             ));
         }
-        if let Some(policy) = session_tool_policy(&ctx.session_id) {
-            if let Some(allowed) = policy.allowed_tools.as_ref()
-                && !allowed.contains(resolved_name)
-            {
-                repeat_guard::record_failure(&ctx.session_id, name, false, &input);
-                return Err(anyhow::anyhow!(
-                    "Tool '{}' is not allowed by this session tool allowlist. Change the session tool configuration to enable it; switching models does not change permissions.",
-                    resolved_name
-                ));
-            }
-            if policy.disabled_tools.contains(resolved_name) {
-                repeat_guard::record_failure(&ctx.session_id, name, false, &input);
-                return Err(anyhow::anyhow!("Tool '{}' is disabled", resolved_name));
-            }
+        if let Some(denial) = check_session_tool_policy(&ctx.session_id, resolved_name) {
+            repeat_guard::record_failure(&ctx.session_id, name, false, &input);
+            return Err(anyhow::anyhow!(denial));
         }
         let tool = match tools.get(resolved_name) {
             Some(tool) => tool.clone(),
@@ -1919,6 +1949,11 @@ impl Registry {
             input = todo::normalize_todo_input(input);
         }
 
+        // Hash the canonical input once; the malformed/failure/outcome guard
+        // operations below all share the same payload. This avoids hashing
+        // large write/edit payloads several times per call.
+        let repeat_input_hash = repeat_guard::input_hash(&input);
+
         // A malformed call that has already been rejected repeatedly will not become
         // well-formed by being repeated. This used to have no bound at all --
         // validation errors called `clear_failure`, so an identical empty
@@ -1927,10 +1962,16 @@ impl Registry {
         //
         // Corrected calls are unaffected: the streak is keyed on the input, so
         // a fixed call hashes differently and starts from zero.
-        let prior_malformed = repeat_guard::prior_malformed(&ctx.session_id, resolved_name, &input);
+        let prior_malformed =
+            repeat_guard::prior_malformed_hashed(&ctx.session_id, resolved_name, repeat_input_hash);
         if prior_malformed >= repeat_guard::MALFORMED_CALL_LIMIT {
-            let recorded = repeat_guard::last_error(&ctx.session_id, resolved_name, true, &input)
-                .unwrap_or_default();
+            let recorded = repeat_guard::last_error_hashed(
+                &ctx.session_id,
+                resolved_name,
+                true,
+                repeat_input_hash,
+            )
+            .unwrap_or_default();
             // Quote what is on the record, once. `missing_field_error` already
             // appends `describe_received_arguments` when it fails, so appending
             // it again here repeated the same sentence — and
@@ -1963,15 +2004,24 @@ impl Registry {
         // A call that already failed with identical input will not start
         // working; refuse it here so the model gets one corrective message
         // instead of another identical failure to loop on.
-        let prior_failures =
-            repeat_guard::prior_failures(&ctx.session_id, resolved_name, true, &input);
+        let prior_failures = repeat_guard::prior_failures_hashed(
+            &ctx.session_id,
+            resolved_name,
+            true,
+            repeat_input_hash,
+        );
         if prior_failures >= repeat_guard::IDENTICAL_FAILURE_LIMIT {
             // Quote the last failure so the model knows WHAT to change: a
             // generic "change the arguments" gives it nothing to adapt to and
             // it repeats the call byte-identically until this guard fires.
-            let last_error = repeat_guard::last_error(&ctx.session_id, resolved_name, true, &input)
-                .map(|e| format!("\nLast error: {e}"))
-                .unwrap_or_default();
+            let last_error = repeat_guard::last_error_hashed(
+                &ctx.session_id,
+                resolved_name,
+                true,
+                repeat_input_hash,
+            )
+            .map(|e| format!("\nLast error: {e}"))
+            .unwrap_or_default();
             let received = describe_received_arguments(&input);
             let msg = format!(
                 "Refusing to run `{resolved_name}` again: this identical call already failed \
@@ -1989,10 +2039,10 @@ impl Registry {
         if let Err(reason) =
             schema_preflight::validate_call(resolved_name, &parameter_schema, &input)
         {
-            repeat_guard::record_malformed_with_error(
+            repeat_guard::record_malformed_with_error_hashed(
                 &ctx.session_id,
                 resolved_name,
-                &input,
+                repeat_input_hash,
                 Some(&reason),
             );
             return Err(anyhow::anyhow!(
@@ -2012,11 +2062,11 @@ impl Registry {
         // which is every ordinary coding session.
         crate::engagement_runtime::restore_scope(&ctx.session_id)?;
         if let Err(reason) = scope::enforce_call(&ctx, resolved_name, &input) {
-            repeat_guard::record_failure_with_error(
+            repeat_guard::record_failure_with_error_hashed(
                 &ctx.session_id,
                 resolved_name,
                 true,
-                &input,
+                repeat_input_hash,
                 Some(&reason),
             );
             return Err(anyhow::anyhow!("{reason}"));
@@ -2062,20 +2112,24 @@ impl Registry {
             )
             .await;
             if let crate::hooks::GateDecision::Block { reason } = decision {
-                let mut fields =
-                    Self::tool_lifecycle_fields("blocked", name, resolved_name, &input, &ctx);
-                fields.push(("block_reason".to_string(), reason.clone()));
-                crate::logging::event_warn("TOOL_LIFECYCLE", fields);
+                if crate::logging::logging_enabled() {
+                    let mut fields =
+                        Self::tool_lifecycle_fields("blocked", name, resolved_name, &input, &ctx);
+                    fields.push(("block_reason".to_string(), reason.clone()));
+                    crate::logging::event_warn("TOOL_LIFECYCLE", fields);
+                }
                 return Err(anyhow::anyhow!(
                     "Tool call blocked by pre_tool hook: {reason}"
                 ));
             }
         }
 
-        crate::logging::event_info(
-            "TOOL_LIFECYCLE",
-            Self::tool_lifecycle_fields("start", name, resolved_name, &input, &ctx),
-        );
+        if crate::logging::logging_enabled() {
+            crate::logging::event_info(
+                "TOOL_LIFECYCLE",
+                Self::tool_lifecycle_fields("start", name, resolved_name, &input, &ctx),
+            );
+        }
 
         crate::engagement_runtime::authorize_guarded_call(
             &ctx.session_id,
@@ -2126,7 +2180,11 @@ impl Registry {
                 .map_err(|error| anyhow::anyhow!("Tool finished but engagement journaling failed: {error}. Effects may already have occurred; reconcile the receipt before replay."))?;
         }
         match &result {
-            Ok(_) => repeat_guard::record_success(&ctx.session_id, resolved_name, &input),
+            Ok(_) => repeat_guard::record_success_hashed(
+                &ctx.session_id,
+                resolved_name,
+                repeat_input_hash,
+            ),
             Err(error) if is_input_validation_error(error) => {
                 // Count it, in its own tier, rather than clearing the streak.
                 //
@@ -2137,18 +2195,18 @@ impl Registry {
                 // argument object re-sent turn after turn, each one re-reporting
                 // "missing field `file_path`" and burning a round trip. The
                 // limit is deliberately more forgiving than the runtime tier.
-                repeat_guard::record_malformed_with_error(
+                repeat_guard::record_malformed_with_error_hashed(
                     &ctx.session_id,
                     resolved_name,
-                    &input,
+                    repeat_input_hash,
                     Some(&crate::util::format_error_chain(error)),
                 );
             }
-            Err(error) => repeat_guard::record_failure_with_error(
+            Err(error) => repeat_guard::record_failure_with_error_hashed(
                 &ctx.session_id,
                 resolved_name,
                 true,
-                &input,
+                repeat_input_hash,
                 Some(&crate::util::format_error_chain(error)),
             ),
         }
@@ -2159,11 +2217,13 @@ impl Registry {
         let mut output = match result {
             Ok(output) => output,
             Err(error) => {
-                let mut fields =
-                    Self::tool_lifecycle_fields("error", name, resolved_name, &input, &ctx);
-                fields.push(("elapsed_ms".to_string(), latency_ms.to_string()));
-                fields.push(("error".to_string(), tool_error_for_log(&error)));
-                crate::logging::event_warn("TOOL_LIFECYCLE", fields);
+                if crate::logging::logging_enabled() {
+                    let mut fields =
+                        Self::tool_lifecycle_fields("error", name, resolved_name, &input, &ctx);
+                    fields.push(("elapsed_ms".to_string(), latency_ms.to_string()));
+                    fields.push(("error".to_string(), tool_error_for_log(&error)));
+                    crate::logging::event_warn("TOOL_LIFECYCLE", fields);
+                }
                 // A malformed call is the model's mistake, not a runtime
                 // failure, and almost every tool reports it as a bare serde
                 // "missing field X" that names one field at a time. Append the
@@ -2196,15 +2256,19 @@ impl Registry {
         output = cap_tool_output(output);
         output = self.guard_context_overflow(name, output).await;
 
-        let mut fields = Self::tool_lifecycle_fields("done", name, resolved_name, &input, &ctx);
-        fields.push(("elapsed_ms".to_string(), latency_ms.to_string()));
-        fields.push(("output_bytes".to_string(), output.output.len().to_string()));
-        fields.push((
-            "output_chars".to_string(),
-            output.output.chars().count().to_string(),
-        ));
-        fields.push(("image_count".to_string(), output.images.len().to_string()));
-        crate::logging::event_info("TOOL_LIFECYCLE", fields);
+        if crate::logging::logging_enabled() {
+            let mut fields = Self::tool_lifecycle_fields("done", name, resolved_name, &input, &ctx);
+            fields.push(("elapsed_ms".to_string(), latency_ms.to_string()));
+            fields.push(("output_bytes".to_string(), output.output.len().to_string()));
+            let output_chars = if output.output.is_ascii() {
+                output.output.len()
+            } else {
+                output.output.chars().count()
+            };
+            fields.push(("output_chars".to_string(), output_chars.to_string()));
+            fields.push(("image_count".to_string(), output.images.len().to_string()));
+            crate::logging::event_info("TOOL_LIFECYCLE", fields);
+        }
 
         Ok(output)
     }

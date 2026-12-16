@@ -537,7 +537,7 @@ fn ownership_gate_output_preserves_the_saved_todo_card() {
     assert!(output.output.contains(TODO_OWNERSHIP_CONTINUATION_MESSAGE));
     assert_eq!(
         output.metadata,
-        Some(json!({"todos": todos, "plan": plan, "goals": goals}))
+        Some(json!({"todos": todos, "plan": plan, "goals": goals, "todo_list_written": false}))
     );
 }
 
@@ -624,6 +624,10 @@ async fn todo_only_write_with_stale_low_ownership_goals_is_not_rejected() {
         output.output
     );
 
+    assert_eq!(output.metadata.as_ref().unwrap()["todo_list_written"], true);
+    let read = TodoTool.execute(json!({}), test_ctx(session)).await.unwrap();
+    assert_eq!(read.metadata.as_ref().unwrap()["todo_list_written"], false);
+
     // Verify the todo was actually saved as completed.
     let todos = load_todos(session).expect("load todos");
     assert_eq!(todos.len(), 1);
@@ -675,6 +679,7 @@ async fn ownership_gate_still_blocks_when_goals_are_sent() {
         output.output
     );
 
+    assert_eq!(output.metadata.as_ref().unwrap()["todo_list_written"], false);
     // The todo should NOT have been saved (write was rejected).
     let todos = load_todos(session).expect("load todos");
     assert!(

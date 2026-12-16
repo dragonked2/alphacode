@@ -554,24 +554,10 @@ pub struct App {
     /// todo write does not immediately re-open it. Cleared on a new session and
     /// whenever the user asks for the card again.
     pub(super) todo_card_dismissed: bool,
-    /// Last time the tick probed disk for a todo list to auto-open the card.
-    /// `refresh_todo_card_if_needed` runs every tick; without this throttle the
-    /// auto-open check would stat and parse the session's todo file on every
-    /// frame. One second matches the pinned-band throttle.
+    /// Throttle refreshes of an explicitly opened card.
     pub(super) todo_card_probed_at: Option<Instant>,
-    /// JSON payload for the pinned todo band (display.pin_todos). `None` when
-    /// the feature is off or the session has no todos. Refreshed on tick.
-    /// The renderer wiring for these three fields is landing separately, so
-    /// they are allowed to be unread until it does.
-    #[allow(dead_code)]
-    pub(super) pinned_todos_payload: Option<String>,
-    /// Hash of the todo payload behind `pinned_todos_payload`, used to skip
-    /// re-serializing when nothing changed between ticks.
-    #[allow(dead_code)]
-    pub(super) pinned_todos_rendered_hash: u64,
-    /// Last time the pinned todo band re-read todos from disk (1s throttle).
-    #[allow(dead_code)]
-    pub(super) pinned_todos_checked_at: Option<Instant>,
+    /// A pushed empty list is authoritative too. Never repopulate it from local disk.
+    pub(super) remote_todo_snapshot: Option<(String, super::helpers::SessionTodoSnapshot)>,
     pub(super) last_side_panel_refresh: Option<Instant>,
     // Most recently persisted focus target for dictation routing.
     pub(super) last_client_focus_recorded_at: Option<Instant>,
@@ -880,7 +866,7 @@ pub struct App {
     pub(super) scrollbar_drag_rows: Option<u16>,
 
     /// When to show the overscroll status line: off, always on, or the elastic
-    /// overscroll reveal (default). From `display.overscroll_status` config.
+    /// overscroll reveal. From `display.overscroll_status` config.
     pub(super) overscroll_status_mode: crate::config::OverscrollStatusMode,
     /// Scroll offset for changelog overlay (None = not visible)
     pub(super) changelog_scroll: Option<usize>,

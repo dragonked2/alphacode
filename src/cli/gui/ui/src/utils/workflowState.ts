@@ -90,15 +90,17 @@ export interface TodoProgress {
   percent: number;
 }
 
-/** Overall progress uses the same completed/total meaning as the TUI
+/** Progress excludes cancelled work, matching the TUI
  *  progress bar. The todo model carries confidence separately; it does not
  *  carry per-item completion percentages, so none are invented here. */
 export function todoProgress(todos: readonly TodoProgressInput[]): TodoProgress {
-  const total = todos.length;
+  let total = 0;
   let done = 0;
   let inProgress = 0;
   for (const todo of todos) {
     const status = normalizeTodoStatus(todo);
+    if (status === 'cancelled') continue;
+    total += 1;
     if (status === 'completed') done += 1;
     if (status === 'in_progress') inProgress += 1;
   }

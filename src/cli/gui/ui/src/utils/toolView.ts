@@ -62,8 +62,14 @@ export function todoItems(args: Record<string, unknown> | undefined, result: str
 }
 
 export function todoProgress(items: TodoItem[]): { done: number; total: number } {
-  const counted = items.filter(i => i.status !== 'cancelled');
-  return { done: counted.filter(i => i.status === 'completed').length, total: counted.length };
+  let done = 0;
+  let total = 0;
+  for (const item of items) {
+    if (item.status === 'cancelled') continue;
+    total++;
+    if (item.status === 'completed') done++;
+  }
+  return { done, total };
 }
 
 export interface DiffRow {

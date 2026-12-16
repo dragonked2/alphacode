@@ -107,7 +107,23 @@ impl LogState {
 
 static LOG_STATE: std::sync::LazyLock<Mutex<LogState>> =
     std::sync::LazyLock::new(|| Mutex::new(LogState::new()));
+/// Fast path flag: true once `init()` has installed a live logger.
+///
+/// The overwhelming majority of `info`/`event`/`debug` calls in hot paths
+/// happen before `init()` or in environments where no log file could be
+/// opened. Reading one atomic avoids building a context prefix, taking the
+/// log-state mutex, and formatting structured fields only to discard them.
+static LOGGER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns true when a logger is initialized and writes are possible.
+///
+/// Callers on hot paths that build expensive payloads (JSON serialization,
+/// large field vectors, formatted diagnostics) should check this first.
+#[inline]
+pub fn logging_enabled() -> bool {
+    LOGGER_ACTIVE.load(Ordering::Relaxed)
+}
 
 /// Sequence counter for task-context LRU ordering.
 static TASK_CONTEXT_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -434,6 +450,7 @@ pub fn init() {
         if state.logger.is_none() {
             state.logger = Logger::new();
         }
+        LOGGER_ACTIVE.store(state.logger.is_some(), Ordering::Release);
     }
 
     // Prune stale daily log files once per process, off the startup path so
@@ -488,11 +505,10 @@ fn spawn_flush_thread() {
 
 /// Log an info message
 pub fn info(message: &str) {
-    let prefix = log_prefix();
-    let mut state = lock_log_state();
-    if let Some(logger) = state.logger.as_mut() {
-        logger.write_with_prefix("INFO", message, &prefix);
+    if !logging_enabled() {
+        return;
     }
+    write_level(LogLevel::Info, message);
 }
 
 /// Minimum interval between two emissions of the same throttled log key.
@@ -551,20 +567,18 @@ fn should_emit_throttled(key: &'static str) -> bool {
 
 /// Log an error message
 pub fn error(message: &str) {
-    let prefix = log_prefix();
-    let mut state = lock_log_state();
-    if let Some(logger) = state.logger.as_mut() {
-        logger.write_with_prefix("ERROR", message, &prefix);
+    if !logging_enabled() {
+        return;
     }
+    write_level(LogLevel::Error, message);
 }
 
 /// Log a warning message
 pub fn warn(message: &str) {
-    let prefix = log_prefix();
-    let mut state = lock_log_state();
-    if let Some(logger) = state.logger.as_mut() {
-        logger.write_with_prefix("WARN", message, &prefix);
+    if !logging_enabled() {
+        return;
     }
+    write_level(LogLevel::Warn, message);
 }
 
 /// Emit a recurring warning at most once per throttle interval.
@@ -579,21 +593,29 @@ pub fn warn_throttled_with(key: &'static str, message: impl FnOnce() -> String) 
 /// payload-bearing values (event debug dumps, request bodies) so a routine
 /// warning cannot flood the log with a multi-kilobyte line.
 pub fn truncate_for_log(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
+    // Byte length is an upper bound on char count, so ASCII and short values
+    // return without scanning the whole string twice.
+    if value.len() <= max_chars {
         return value.to_string();
     }
-    let truncated: String = value.chars().take(max_chars).collect();
-    format!("{}… [{} chars total]", truncated, value.chars().count())
+    let mut total_chars = 0usize;
+    let mut cut_at = value.len();
+    for (index, _) in value.char_indices() {
+        if total_chars == max_chars {
+            cut_at = index;
+        }
+        total_chars += 1;
+    }
+    if total_chars <= max_chars {
+        return value.to_string();
+    }
+    format!("{}… [{} chars total]", &value[..cut_at], total_chars)
 }
 
 /// Log a debug message (only if ALPHACODE_TRACE is set)
 pub fn debug(message: &str) {
-    if trace_enabled() {
-        let prefix = log_prefix();
-        let mut state = lock_log_state();
-        if let Some(logger) = state.logger.as_mut() {
-            logger.write_with_prefix("DEBUG", message, &prefix);
-        }
+    if logging_enabled() && trace_enabled() {
+        write_level(LogLevel::Debug, message);
     }
 }
 
@@ -639,7 +661,7 @@ where
     V: ToString,
     I: IntoIterator<Item = (K, V)>,
 {
-    if !level.is_enabled() {
+    if !logging_enabled() || !level.is_enabled() {
         return;
     }
     write_level(level, &format_structured_event(event, fields));
@@ -656,7 +678,7 @@ pub fn event_rate_limited<K, V, I>(
     V: ToString,
     I: IntoIterator<Item = (K, V)>,
 {
-    if !level.is_enabled() {
+    if !logging_enabled() || !level.is_enabled() {
         return;
     }
 
@@ -710,6 +732,9 @@ pub fn event_rate_limited<K, V, I>(
 }
 
 fn write_level(level: LogLevel, message: &str) {
+    if !logging_enabled() {
+        return;
+    }
     let prefix = log_prefix();
     let mut state = lock_log_state();
     if let Some(logger) = state.logger.as_mut() {
@@ -752,10 +777,16 @@ where
 }
 
 fn structured_json_enabled() -> bool {
-    matches!(
-        std::env::var("ALPHACODE_LOG_JSON").as_deref(),
-        Ok("1" | "true" | "TRUE" | "yes" | "YES")
-    )
+    // Read once per process: the environment is process configuration and is
+    // not expected to change while log lines are being emitted. Hashing this
+    // on every structured event used to add two env lookups per event.
+    static LOG_JSON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOG_JSON.get_or_init(|| {
+        matches!(
+            std::env::var("ALPHACODE_LOG_JSON").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "YES")
+        )
+    })
 }
 
 fn sanitize_log_key(key: &str) -> String {
@@ -794,6 +825,9 @@ fn format_log_field_value(value: &str) -> String {
 /// field whose key looks credential-like so accidental tokens/keys do not land in
 /// logs.
 pub fn auth_event(event: &str, provider: &str, fields: &[(&str, &str)]) {
+    if !logging_enabled() {
+        return;
+    }
     let mut parts = vec![
         format!("event={}", sanitize_log_value(event)),
         format!("provider={}", sanitize_log_value(provider)),
@@ -806,15 +840,25 @@ pub fn auth_event(event: &str, provider: &str, fields: &[(&str, &str)]) {
         ));
     }
     let msg = format!("AUTH {}", parts.join(" "));
+    write_level_owned("AUTH", &msg);
+}
+
+fn write_level_owned(level: &str, message: &str) {
+    if !logging_enabled() {
+        return;
+    }
     let prefix = log_prefix();
     let mut state = lock_log_state();
     if let Some(logger) = state.logger.as_mut() {
-        logger.write_with_prefix("AUTH", &msg, &prefix);
+        logger.write_with_prefix(level, message, &prefix);
     }
 }
 
 /// Log a tool call
 pub fn tool_call(name: &str, input: &str, output: &str) {
+    if !logging_enabled() {
+        return;
+    }
     let msg = format!(
         "TOOL[{}] input={} output={}",
         name,
@@ -830,6 +874,9 @@ pub fn tool_call(name: &str, input: &str, output: &str) {
 
 /// Log a crash/panic for auto-debug
 pub fn crash(error: &str, context: &str) {
+    if !logging_enabled() {
+        return;
+    }
     let msg = format!("CRASH: {} | Context: {}", error, context);
     let prefix = log_prefix();
     let mut state = lock_log_state();

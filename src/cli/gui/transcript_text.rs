@@ -19,8 +19,16 @@ pub(super) fn display_text_tail(text: &str, max_bytes: usize) -> String {
 }
 
 pub(super) fn append_bounded(buf: &mut String, text: &str, max_bytes: usize) {
-    buf.push_str(text);
-    trim_to_tail(buf, max_bytes);
+    // Drop the discarded prefix before copying. A multi-megabyte paste
+    // must not permanently grow a small transcript preview's allocation.
+    if text.len() >= max_bytes {
+        let start = text.ceil_char_boundary(text.len() - max_bytes);
+        buf.clear();
+        buf.push_str(&text[start..]);
+    } else {
+        trim_to_tail(buf, max_bytes - text.len());
+        buf.push_str(text);
+    }
 }
 
 fn trim_to_tail(text: &mut String, max_bytes: usize) {
@@ -45,5 +53,14 @@ mod tests {
         let mut buffer = String::from("界");
         append_bounded(&mut buffer, "🦀a", 6);
         assert_eq!(buffer, "🦀a");
+
+        for limit in 0..=12 {
+            for suffix in ["", "a", "界🦀", "🦀abcdef界"] {
+                let mut preview = String::from("a界b🦀");
+                let full = format!("{preview}{suffix}");
+                append_bounded(&mut preview, suffix, limit);
+                assert_eq!(preview, display_text_tail(&full, limit));
+            }
+        }
     }
 }

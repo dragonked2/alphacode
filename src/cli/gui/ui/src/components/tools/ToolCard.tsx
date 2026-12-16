@@ -424,7 +424,13 @@ function CodeRenderer({
 // ----------------------------------------------------
 function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolean }) {
   const result = toolCall.result || '';
-  const lines = result.split('\n').filter(l => l.trim().length > 0);
+  // Bound both the number of elements and the amount of text parsed.
+  const lines = useMemo(() => {
+    if (result.length > OUTPUT_PAGE_SIZE) return null;
+    const rows = result.split('\n', 251);
+    return rows.length > 250 ? null : rows.filter(row => row.trim().length > 0);
+  }, [result]);
+  if (!lines) return <OutputView text={result} isAr={isAr} source />;
 
   return (
     <div className="space-y-2">
@@ -447,11 +453,11 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
         }}
       >
         {lines.length === 0 ? (
-          <div className="p-4 text-center text-[var(--ac-text-dim)] italic">No items found</div>
+          <div className="p-4 text-center text-[var(--ac-text-dim)] italic">{isAr ? 'لا توجد نتائج' : 'No items found'}</div>
         ) : (
           lines.map((item, idx) => {
             // Check if item is formatted like `file:line:content`
-            const match = item.match(/^([^:]+):(\d+):(.*)$/);
+            const match = item.match(/^((?:[A-Za-z]:[\\/])?[^:]+):(\d+):(.*)\r?$/);
             if (match) {
               const [, file, lineNum, text] = match;
               return (
@@ -462,7 +468,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
                   >
                     L{lineNum}
                   </span>
-                  <div className="truncate flex-1">
+                  <div dir="ltr" className="min-w-0 flex-1 break-words select-text">
                     <span className="font-mono font-semibold text-[var(--ac-text)] mr-2">{file}</span>
                     <span className="font-mono text-[var(--ac-text-muted)]">{text}</span>
                   </div>
@@ -471,7 +477,7 @@ function GrepListRenderer({ toolCall, isAr }: { toolCall: ToolCall; isAr: boolea
             }
 
             return (
-              <div key={idx} className="p-2 font-mono text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control)] truncate">
+              <div key={idx} className="p-2 font-mono text-xs text-[var(--ac-text)] hover:bg-[var(--ac-control)] break-words select-text" dir="auto">
                 {item}
               </div>
             );

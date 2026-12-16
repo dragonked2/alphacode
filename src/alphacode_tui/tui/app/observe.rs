@@ -123,10 +123,11 @@ impl App {
     }
 
     pub(super) fn refresh_after_todo_write(&mut self, session_id: &str) {
-        super::helpers::refresh_todos_cache_now(session_id);
+        if !self.is_remote {
+            super::helpers::refresh_todos_cache_now(session_id);
+        }
         self.update_terminal_title();
         self.refresh_todos_view_now();
-        self.refresh_pinned_todos_now();
         self.todo_card_probed_at = None;
         self.refresh_todo_card_if_needed();
     }
@@ -135,7 +136,6 @@ impl App {
     pub(super) fn refresh_after_todo_write_from_cache(&mut self, _session_id: &str) {
         self.update_terminal_title();
         self.refresh_todos_view_now();
-        self.refresh_pinned_todos_now();
         self.todo_card_probed_at = None;
         self.refresh_todo_card_if_needed();
     }
@@ -147,7 +147,6 @@ impl App {
     pub(super) fn refresh_after_remote_todo_push(&mut self, _session_id: &str) {
         self.update_terminal_title();
         self.refresh_todos_view_now();
-        self.refresh_pinned_todos_now();
         self.todo_card_probed_at = None;
         self.refresh_todo_card_if_needed();
     }

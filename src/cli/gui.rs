@@ -916,12 +916,16 @@ impl Bridge {
         // demand by the diff/git actions instead.
         let git_branch = String::new();
 
-        let context_size = if last_context_tokens > 0 {
-            last_context_tokens
+        // The preview may lose up to three extra bytes at a UTF-8 boundary.
+        // A truncated tail cannot stand in for the whole context window.
+        let (context_size, context_source) = if last_context_tokens > 0 {
+            (last_context_tokens, "observed")
         } else if conversation.is_empty() {
-            0
+            (0, "empty")
+        } else if conversation.len() >= MAX_REPLY_BYTES - 3 {
+            (0, "unknown")
         } else {
-            conversation.len().div_ceil(4)
+            (conversation.len().div_ceil(4), "estimated")
         };
         let context_max = resolve_context_max(&self.model, &self.provider);
         let session_cost_usd = compute_session_cost_usd(
@@ -966,6 +970,7 @@ impl Bridge {
             "context_size": context_size,
             "context_max": context_max,
             "token_metrics": {
+                "context_source": context_source,
                 "tokens_per_sec": tokens_per_sec,
                 "context_size": context_size,
                 "context_max": context_max,

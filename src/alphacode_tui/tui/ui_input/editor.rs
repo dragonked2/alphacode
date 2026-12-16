@@ -46,7 +46,7 @@ impl ComposerColumns {
 
 /// Paint the active-work ribbon into the composer's top border row while a
 /// turn is running: what the agent is doing right now (current tool, batch
-/// fan-out progress, todo/plan progress, queued prompts). It reuses the border row the rounded
+/// fan-out progress, queued prompts). It reuses the border row the rounded
 /// frame already owns, drawn as an embedded title in the manner of a modern
 /// app window, so the transcript never shifts when work starts or ends.
 ///

@@ -100,3 +100,10 @@ test('deep task jumps render a bounded page and clamp after live updates', () =>
   assert.equal(workflow.taskPage(tasks.slice(0, 61), page.page).start, 60);
   assert.deepEqual(workflow.taskPage([], page.page), { page: 0, pages: 1, start: 0, visible: [] });
 });
+
+test('cancelled tasks do not dilute completion or count as pending', () => {
+  assert.deepEqual(todoProgress([{ status: 'completed' }, { status: 'cancelled' }]),
+    { total: 1, done: 1, inProgress: 0, percent: 100 });
+  assert.deepEqual(todoProgress([{ status: 'canceled' }]),
+    { total: 0, done: 0, inProgress: 0, percent: 0 });
+});

@@ -411,7 +411,11 @@ fn build_todo_output(
         text.push_str("\n\n");
         text.push_str(&continuation);
     }
-    let mut metadata = json!({"todos": todos, "plan": plan, "goals": goals});
+    // Reads and quality-gate responses also contain the saved list. They
+    // must not be mistaken for a completion written by this turn.
+    let mut metadata = json!({
+        "todos": todos, "plan": plan, "goals": goals, "todo_list_written": false
+    });
     if let Some(plan_change) = plan_change {
         metadata["plan_update"] = serde_json::to_value(plan_change)?;
     }
@@ -555,7 +559,7 @@ pub(super) fn normalize_todo_input(input: Value) -> Value {
         }
         _ => input,
     };
-    let Some(mut obj) = input.as_object().cloned() else {
+    let Value::Object(mut obj) = input else {
         return input;
     };
     if let Some(plan) = obj.get_mut("plan") {
@@ -636,7 +640,8 @@ pub(super) fn normalize_todo_input(input: Value) -> Value {
 
         // A single object sent where an array belongs: wrap it.
         if (key == "todos" || key == "goals") && entries.is_object() {
-            *entries = Value::Array(vec![entries.clone()]);
+            let entry = entries.take();
+            *entries = Value::Array(vec![entry]);
         }
 
         // Numbers/bools where an array (or null) belongs: goals are
@@ -697,16 +702,13 @@ pub(super) fn normalize_todo_input(input: Value) -> Value {
                             coerce_value_to_integer(value);
                         }
                     }
-                    normalized.push(Value::Object(fields.clone()));
-                } else {
-                    // Numbers, bools, nested arrays: keep for serde to
-                    // report precisely.
-                    normalized.push(item);
                 }
+                // Keep invalid scalars for serde to report precisely.
+                normalized.push(item);
             }
             // Reserve explicit ids before assigning defaults. Repeated titles
             // and non-ASCII titles must not overwrite each other's history.
-            if key == "todos" {
+            if key == "todos" && !generated_ids.is_empty() {
                 let mut used: std::collections::HashSet<String> = normalized
                     .iter()
                     .enumerate()
@@ -886,7 +888,8 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                 )
             })?;
         validate_input_scores(&params)?;
-        let is_write = params.todos.is_some() || params.goals.is_some() || params.plan.is_some();
+        let writes_list = params.todos.is_some();
+        let is_write = writes_list || params.goals.is_some() || params.plan.is_some();
         let operation = if is_write { "write" } else { "read" };
         let result = if is_write {
             // Goals/plan-only writes keep the stored todo list.
@@ -957,14 +960,18 @@ Calibrate scores to evidence, not to mood: `confidence` is the probability, give
                     todos: todos.clone(),
                 }));
 
-                build_todo_output(
+                let mut output = build_todo_output(
                     todos,
                     plan,
                     goals,
                     concise_plan_change,
                     concise_goal_changes,
                     nudges,
-                )
+                )?;
+                if writes_list && let Some(metadata) = output.metadata.as_mut() {
+                    metadata["todo_list_written"] = Value::Bool(true);
+                }
+                Ok(output)
             })()
         } else {
             (|| {

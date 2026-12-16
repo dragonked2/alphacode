@@ -37,3 +37,19 @@ test('empty sections are left out and order inside a section is kept', () => {
 test('a chat with no timestamp is older, never today', () => {
   assert.deepEqual(shape(groupChatsByRecency([chat('z', 0)], now)), [['older', ['z']]]);
 });
+
+test('recency buckets follow local midnight across clock changes', () => {
+  const original = process.env.TZ;
+  try {
+    process.env.TZ = 'America/New_York';
+    const spring = new Date(2026, 2, 9, 10).getTime();
+    const fall = new Date(2026, 10, 2, 10).getTime();
+    assert.deepEqual(shape(groupChatsByRecency([chat('late', new Date(2026, 2, 7, 23, 45).getTime())], spring)),
+      [['week', ['late']]]);
+    assert.deepEqual(shape(groupChatsByRecency([chat('early', new Date(2026, 10, 1, 0, 15).getTime())], fall)),
+      [['yesterday', ['early']]]);
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
+});

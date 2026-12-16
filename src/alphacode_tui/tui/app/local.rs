@@ -99,7 +99,6 @@ pub(super) fn handle_tick(app: &mut App) -> bool {
     }
     needs_redraw |= app.refresh_todos_view_if_needed();
     needs_redraw |= app.refresh_todo_card_if_needed();
-    needs_redraw |= app.refresh_pinned_todos_if_needed();
     needs_redraw |= app.refresh_side_panel_linked_content_if_due();
     needs_redraw |= app.poll_model_picker_load();
     if let Some(picker) = app.inline_interactive_state.as_mut() {
@@ -287,7 +286,7 @@ pub(super) fn handle_bus_event(
                 // Seed the cache from the event itself: the write already
                 // happened, and a disk read here can lose the race with the
                 // next write or serve a stale snapshot for up to a TTL.
-                super::helpers::set_todos_cache_from_remote(&event.session_id, event.todos.clone());
+                super::helpers::set_todos_cache_from_local_event(&event.session_id, event.todos.clone());
                 app.refresh_after_todo_write_from_cache(&event.session_id);
                 true
             } else {

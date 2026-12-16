@@ -86,8 +86,6 @@ pub(crate) mod prepare;
 mod quick_start;
 #[path = "ui_smoothness.rs"]
 mod smoothness;
-#[path = "ui_todo_changes.rs"]
-mod todo_changes;
 #[path = "ui_tools.rs"]
 pub(crate) mod tools_ui;
 #[path = "ui_transcript_search.rs"]
@@ -2907,10 +2905,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     let total_start = Instant::now();
     reset_frame_perf_stats();
     begin_frame_resource_sample();
-    // Reset the todo-card-visible flag so the side-panel Todos widget can
-    // detect whether a todo card is rendered in the chat viewport this frame.
-    super::ui_todo_suppress::reset_frame();
-
     clear_copy_viewport_snapshot();
 
     // Clear full frame to prevent stale cells from prior layouts.
@@ -3357,6 +3351,24 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     remaining -= inline_ui_gap_height;
     let overscroll_height = u16::from(app.chat_overscroll_active()).min(remaining);
     remaining -= overscroll_height;
+    // Keep the Session summary attached to the composer on narrow terminals.
+    // The context meter always has first claim on the row directly below it.
+    let session_strip_height = if remaining > 0
+            && pinned_info_width.is_none()
+            && chat_area.width >= 20
+            && app.info_widget_overlays_enabled()
+            && !swarm_page_active
+            && info_widget::is_enabled()
+            && crate::config::config().display.info_widget_position
+                == crate::config::InfoWidgetPosition::Pinned
+            && (!widget_data.todos.is_empty()
+                || widget_data.session_title.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || widget_data.goal.as_deref().is_some_and(|s| !s.trim().is_empty())) {
+        info_widget::compact_session_height(&widget_data, remaining)
+    } else {
+        0
+    };
+    remaining -= session_strip_height;
 
     if let Some(ref mut capture) = debug_capture {
         capture.render_order.push("prepare_messages".to_string());
@@ -3444,6 +3456,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         + inline_ui_gap_height
         + input_height
         + overscroll_height
+        + session_strip_height
         + donut_height; // status + pending + swarm strip + notification + inline UI + gap + input + overscroll + donut
     let available_height = chat_area.height;
     let transcript_budget_height = available_height.saturating_sub(workspace_height);
@@ -3551,7 +3564,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         inline_block_height,
         inline_ui_gap_height,
         input_height,
-        overscroll_height,
+        overscroll_height + session_strip_height,
         donut_height,
     ];
     // Keep semantic chunk indices independent of their visual order so hit
@@ -3560,6 +3573,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         [
             CHUNK_WORKSPACE_HEADER,
             CHUNK_INPUT,
+            CHUNK_OVERSCROLL,
             CHUNK_INLINE_GAP,
             CHUNK_INLINE_UI,
             CHUNK_MESSAGES,
@@ -3567,7 +3581,6 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
             CHUNK_SWARM_STRIP,
             CHUNK_STATUS,
             CHUNK_NOTIFICATION,
-            CHUNK_OVERSCROLL,
             CHUNK_DONUT,
         ]
     } else {
@@ -3828,7 +3841,14 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     );
 
     if overscroll_height > 0 {
-        input_ui::draw_overscroll_status(frame, app, chunks[CHUNK_OVERSCROLL]);
+        let meter = Rect { height: 1, ..chunks[CHUNK_OVERSCROLL] };
+        input_ui::draw_overscroll_status(frame, app, &widget_data, meter);
+    }
+    if session_strip_height > 0 {
+        let footer = chunks[CHUNK_OVERSCROLL];
+        let area = Rect::new(footer.x, footer.y + overscroll_height, footer.width, session_strip_height);
+        let lines = info_widget::compact_session_lines(&widget_data, area);
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     if donut_height > 0 {
@@ -3861,6 +3881,11 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
         // inconsistent free-space profile must favor readable model output.
         // Pinned widgets own a dedicated column and do not need this guard.
         if pinned_info_column.is_none() {
+            if session_strip_height > 0 {
+                placements.retain(|placement| {
+                    !matches!(placement.kind, info_widget::WidgetKind::Overview | info_widget::WidgetKind::Todos)
+                });
+            }
             let candidate_count = placements.len();
             placements = retain_margin_safe_widgets(placements, widget_bounds, &margins);
             let suppressed = candidate_count.saturating_sub(placements.len());
@@ -3943,6 +3968,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     input_ui::draw_right_fact_stack(
         frame,
         app,
+        &widget_data,
         messages_area,
         chunks[CHUNK_INPUT],
         chat_scrollbar_visible,

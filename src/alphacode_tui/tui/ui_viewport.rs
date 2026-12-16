@@ -340,12 +340,7 @@ pub(super) fn draw_messages(
 
     let total_lines = prepared.total_wrapped_lines();
     let viewport_height = render_area.height as usize;
-    // Pinned todo band (display.pin_todos): the full todo card rendered at the
-    // very top of the viewport while the transcript is scrolled.
-    let pinned_todo_band = cached_pinned_todo_band(app, text_render_area.width, render_area.height);
-    let band_height = pinned_todo_band.as_ref().map_or(0, |band| band.height);
-    let max_scroll = compute_max_scroll_with_top_band(total_lines, text_render_area, band_height);
-
+    let max_scroll = total_lines.saturating_sub(viewport_height);
     super::set_last_max_scroll(max_scroll);
     update_user_prompt_positions(wrapped_user_prompt_starts);
 
@@ -391,17 +386,7 @@ pub(super) fn draw_messages(
     super::set_last_total_wrapped_lines(total_lines);
     super::set_last_resolved_chat_scroll(scroll);
 
-    // Total synthetic rows reserved at the top of the viewport (the
-    // pinned todo band; the previous-prompt preview was removed).
-    let pinned_todo_lines = if scroll > 0 { band_height } else { 0u16 };
-    let top_band_lines = pinned_todo_lines;
-
-    let content_area = Rect {
-        x: text_render_area.x,
-        y: render_area.y.saturating_add(top_band_lines),
-        width: text_render_area.width,
-        height: render_area.height.saturating_sub(top_band_lines),
-    };
+    let content_area = text_render_area;
     let visible_height = content_area.height as usize;
     let copy_badge_ui = app.copy_badge_ui();
     let copy_badge_now = std::time::Instant::now();
@@ -432,7 +417,7 @@ pub(super) fn draw_messages(
         &visible_lines,
         &visible_user_indices,
         content_area.width,
-        top_band_lines,
+        0,
     );
     let visible_streaming_hash =
         if prepared.visible_intersects_section(PreparedSectionKind::Streaming, scroll, visible_end)
@@ -457,30 +442,14 @@ pub(super) fn draw_messages(
         app.centered_mode(),
     );
     let mut margins = info_widget::Margins {
-        right_widths: vec![0; top_band_lines as usize],
-        left_widths: vec![0; top_band_lines as usize],
+        right_widths: content_margins.right_widths,
+        left_widths: content_margins.left_widths.clone(),
         centered: content_margins.centered,
-        // Bind row `r` of the margin to transcript line `scroll_top + r` so info
-        // widgets are residents of the transcript: they ride with the content they
-        // were placed next to, whether the user is scrolling or new lines are
-        // appending while pinned at the bottom. The top band (pinned todos +
-        // prompt preview) is synthetic (not part of the scrolled transcript), so
-        // offset by it to keep the content rows aligned.
-        scroll_top: scroll.saturating_sub(top_band_lines as usize),
+        scroll_top: scroll,
         ..Default::default()
     };
-    margins
-        .right_widths
-        .extend(content_margins.right_widths.clone());
-    margins
-        .left_widths
-        .extend(content_margins.left_widths.clone());
-    while margins.right_widths.len() < viewport_height {
-        margins.right_widths.push(0);
-    }
-    while margins.left_widths.len() < viewport_height {
-        margins.left_widths.push(0);
-    }
+    margins.right_widths.resize(viewport_height, 0);
+    margins.left_widths.resize(viewport_height, 0);
 
     // Image placeholders are blank lines, so the margin scan above sees their
     // rows as fully free and would happily dock an info widget on top of the
@@ -513,7 +482,7 @@ pub(super) fn draw_messages(
             let row_first = region.abs_line_idx.saturating_sub(1).max(scroll);
             let row_last = region.end_line.min(visible_end);
             for abs_line in row_first..row_last {
-                let row = top_band_lines as usize + (abs_line - scroll);
+                let row = abs_line - scroll;
                 if let Some(width) = margins.right_widths.get_mut(row) {
                     *width = (*width).min(free_right);
                 }
@@ -581,7 +550,7 @@ pub(super) fn draw_messages(
         visible_end,
         visible_lines: visible_lines.len(),
         total_wrapped_lines: total_lines,
-        prompt_preview_lines: top_band_lines,
+        prompt_preview_lines: 0,
         visible_user_prompts: visible_user_indices.len(),
         visible_copy_targets: badge_assignments.len(),
         content_width: content_area.width,
@@ -762,12 +731,8 @@ pub(super) fn draw_messages(
                 // Reserve the badge's width in the info-widget margin profile so a
                 // floating widget (e.g. the KV cache panel) docks far enough left to
                 // clear the appended `[Alt] [⇧] [E] expand` block instead of being
-                // squeezed into a too-narrow slot that wraps/collides with it. The
-                // margin row for `visible_lines[rel_idx]` is offset by the synthetic
-                // top band (pinned todos + prompt preview), matching the
-                // image-region carve above.
-                let margin_row = top_band_lines as usize + rel_idx;
-                if let Some(width) = margins.right_widths.get_mut(margin_row) {
+                // squeezed into a too-narrow slot.
+                if let Some(width) = margins.right_widths.get_mut(rel_idx) {
                     *width = (*width).saturating_sub(reserved as u16);
                 }
 
@@ -935,7 +900,7 @@ pub(super) fn draw_messages(
             if width == 0 || width >= area_width || abs_row >= margins.right_widths.len() {
                 return;
             }
-            let rel_row = abs_row.saturating_sub(top_band_lines as usize);
+            let rel_row = abs_row;
             if let Some(line) = visible_lines.get_mut(rel_row)
                 && usize::from(margins.right_widths[abs_row]) < width
             {
@@ -1192,47 +1157,22 @@ pub(super) fn draw_messages(
         }
     }
 
-    if pinned_todo_lines > 0
-        && let Some(band) = pinned_todo_band
-    {
-        let band_area = Rect {
-            x: content_area.x,
-            y: render_area.y,
-            width: content_area.width,
-            height: pinned_todo_lines.min(render_area.height),
-        };
-        clear_area(frame, band_area);
-        frame.render_widget(&band.paragraph, band_area);
-        // Visibility resets every frame. Measuring the band for scroll
-        // geometry must never hide the sidebar list on its own.
-        crate::alphacode_tui::tui::ui_todo_suppress::note_todo_card_visible();
-    }
-
     if let Some(scrollbar_area) = scrollbar_area {
-        // The sticky top band (pinned todos + previous-prompt preview) shrinks
-        // the content viewport while scrolled, so the true scroll range
-        // (`max_scroll`, which accounts for the band) is larger than
-        // `total_lines - visible_height`. Passing raw `total_lines` makes the
-        // scrollbar compute a smaller internal max and clamp the thumb: it
-        // pins at the bottom early and never represents the top, looking
-        // broken. Pass the effective total so the thumb maps the real range.
-        // `max` with `total_lines` keeps the thumb exact when no band is shown.
-        let effective_total = max_scroll.saturating_add(visible_height).max(total_lines);
         let focused = app.scrollbar_drag_active();
         super::render_native_scrollbar(
             frame,
             scrollbar_area,
             scroll,
-            effective_total,
+            total_lines,
             visible_height,
             focused,
         );
         // Publish the drawn geometry so the mouse handlers translate pointer
         // rows back into scroll positions against exactly what was rendered.
-        if super::native_scrollbar_visible(show_native_scrollbar, effective_total, visible_height) {
+        if super::native_scrollbar_visible(show_native_scrollbar, total_lines, visible_height) {
             let (thumb_offset, thumb_height) = super::scrollbar_thumb_metrics(
                 scroll,
-                effective_total,
+                total_lines,
                 visible_height,
                 scrollbar_area.height,
             );
@@ -1285,166 +1225,6 @@ fn windowed_min(widths: &[u16], window: usize) -> Vec<u16> {
         out.push(widths[lo..=hi].iter().copied().min().unwrap_or(0));
     }
     out
-}
-
-/// Whether a rendered line is only a decorative rule (`┄`, `─`) and carries no
-/// text.
-///
-/// The todo card opens with such a rule to set itself apart from surrounding
-/// transcript. It is worth a line in a full card, but in the two-to-four line
-/// pinned band it is the difference between showing a task and showing a rule,
-/// so the band drops it when it has to truncate.
-fn is_decorative_rule(line: &Line<'static>) -> bool {
-    let text: String = line
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect();
-    let trimmed = text.trim().trim_end_matches(['┄', '─', '━']).trim();
-    trimmed.is_empty()
-}
-
-/// Lines for the pinned todo band (`display.pin_todos`): the full inline todo
-/// card rendered at the top of the viewport while scrolled, capped to roughly
-/// a third of the viewport so the transcript stays usable. Empty when the
-/// feature is off, the session has no todos, or the viewport is too small.
-fn cached_pinned_todo_band(
-    app: &dyn TuiState,
-    width: u16,
-    viewport_height: u16,
-) -> Option<std::sync::Arc<PinnedTodoBandCache>> {
-    if !crate::config::config().display.pin_todos {
-        return None;
-    }
-    let payload = app.pinned_todos_payload()?;
-    if width < 8 || viewport_height < 9 {
-        return None;
-    }
-
-    // The band is rebuilt every frame, but its content only changes when the
-    // todo payload does. Caching the finished band turns a per-frame todo-card
-    // render plus a deep clone of every card line into a string comparison.
-    {
-        let cache = match pinned_todo_band_cache().lock() {
-            Ok(cache) => cache,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(entry) = cache.as_ref()
-            && entry.width == width
-            && entry.viewport_height == viewport_height
-            && entry.dim == dim_color()
-            && entry.payload == payload
-        {
-            return Some(std::sync::Arc::clone(entry));
-        }
-    }
-
-    let msg = crate::alphacode_tui::tui::DisplayMessage::todos(payload.to_string());
-    // Zero-copy variant: the shared render is reused instead of deep-cloning
-    // every line of the card just to keep a handful of them.
-    let card_lines = super::messages::get_cached_message_lines_shared(
-        &msg,
-        width,
-        app.diff_mode(),
-        super::messages::render_todos_message,
-    );
-    if card_lines.is_empty() {
-        return None;
-    }
-    // Band budget: compact summary, max 6 lines so it never blocks the view.
-    //
-    // The minimum is 4, not 2, and the distinction is load-bearing. The budget
-    // covers the separator *and* the overflow footer, so a budget of 2 left a
-    // single content line — which the card's own decorative rule then consumed,
-    // leaving the band rendering a rule and a "+3 more (todo)" footer with none
-    // of the items it was counting. A band that names no task is worse than no
-    // band: the reader trusts it to be showing their work. Four lines covers a
-    // status header plus the first task and still stays under a third of a
-    // 14-row viewport, which is where this regressed.
-    let budget = ((viewport_height as usize) / 6).clamp(4, 6);
-    let content_budget = budget.saturating_sub(1);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if card_lines.len() > content_budget {
-        let shown = content_budget.saturating_sub(1).max(1);
-        // The card's first line is a decorative `┄` rule that exists to set the
-        // card apart from surrounding text. In the *full* card that reads
-        // correctly; in a band two lines tall it consumed the only content
-        // slot, so the band showed a rule, a "+2 more (todo)" footer, and none
-        // of the items it was counting. Drop it when the card is truncated —
-        // the band already has its own separator underneath.
-        let skip_rule = usize::from(card_lines.first().is_some_and(is_decorative_rule));
-        let pool = &card_lines[skip_rule..];
-        let hidden = pool.len().saturating_sub(shown);
-        lines.extend(pool.iter().take(shown).cloned());
-        lines.push(Line::from(Span::styled(
-            format!("  … +{} more (todo)", hidden),
-            Style::default().fg(dim_color()),
-        )));
-    } else {
-        lines.extend(card_lines.iter().cloned());
-    }
-    // Separator between the pinned band and the scrolled transcript.
-    lines.push(Line::from(Span::styled(
-        "─".repeat(width as usize),
-        Style::default().fg(dim_color()),
-    )));
-
-    let band = std::sync::Arc::new(PinnedTodoBandCache {
-        payload: payload.to_string(),
-        width,
-        viewport_height,
-        dim: dim_color(),
-        height: lines.len() as u16,
-        paragraph: Paragraph::new(lines),
-    });
-    *pinned_todo_band_cache()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner()) = Some(std::sync::Arc::clone(&band));
-    Some(band)
-}
-
-/// Memoized pinned-todo band.
-///
-/// Keyed by the todo payload and the geometry that shaped it. The payload is
-/// compared as a string rather than hashed so a stale band can never be
-/// served: the comparison is a `memcmp` over a few kilobytes, which is far
-/// cheaper than re-rendering the card.
-struct PinnedTodoBandCache {
-    payload: String,
-    width: u16,
-    viewport_height: u16,
-    dim: ratatui::style::Color,
-    height: u16,
-    paragraph: Paragraph<'static>,
-}
-
-type PinnedBandSlot = std::sync::Mutex<Option<std::sync::Arc<PinnedTodoBandCache>>>;
-
-fn pinned_todo_band_cache() -> &'static PinnedBandSlot {
-    static CACHE: std::sync::OnceLock<PinnedBandSlot> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-/// Largest absolute scroll offset the transcript can show.
-///
-/// The pinned todo band (`display.pin_todos`) occupies a fixed number
-/// of rows at the top of the viewport whenever the view is scrolled,
-/// shrinking the content window and enlarging the true scroll range
-/// by exactly the band height. The band height does not depend on the
-/// scroll position, so a single adjustment replaces the old fixed-point
-/// loop (which only existed because the removed prompt-preview band
-/// changed height as the scroll position moved).
-fn compute_max_scroll_with_top_band(
-    total_lines: usize,
-    area: Rect,
-    pinned_todo_lines: u16,
-) -> usize {
-    let max_scroll = total_lines.saturating_sub(area.height as usize);
-    if max_scroll == 0 || pinned_todo_lines == 0 {
-        return max_scroll;
-    }
-    let content_height = area.height.saturating_sub(pinned_todo_lines) as usize;
-    total_lines.saturating_sub(content_height)
 }
 
 #[cfg(test)]

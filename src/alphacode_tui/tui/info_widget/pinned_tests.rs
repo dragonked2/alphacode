@@ -373,3 +373,23 @@ fn a_pinned_widget_that_never_returns_releases_its_rows() {
     drop(guard);
     reset_widget_state_for_tests();
 }
+
+#[test]
+fn narrow_session_summary_prefers_active_work_and_excludes_cancelled_tasks() {
+    let mut data = session_data();
+    for (title, status) in [("Old", "cancelled"), ("Done", "completed"), ("Current", "in_progress")] {
+        data.todos.push(TodoItem {
+            content: title.into(),
+            status: status.into(),
+            ..Default::default()
+        });
+    }
+    let summary = compact_session_lines(&data, Rect::new(0, 0, 28, 1));
+    let line = &summary[0];
+    let details = compact_session_lines(&data, Rect::new(0, 0, 28, 3));
+    assert_eq!(details.len(), 3);
+    assert_eq!(details[0].to_string(), "Session 1/2");
+    assert!(details[1].to_string().contains("Current"));
+    assert_eq!(line.to_string(), "Session 1/2 · Current");
+    assert!(line.width() <= 28);
+}

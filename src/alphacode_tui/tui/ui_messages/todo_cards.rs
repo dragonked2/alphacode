@@ -1,6 +1,7 @@
 //! Todo cards.
 use super::*;
 
+#[cfg(test)]
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 pub(super) enum TodoCardPayload {
@@ -36,10 +37,12 @@ pub(super) fn todo_score_color() -> Color {
     rgb(105, 205, 165)
 }
 
+#[cfg(test)]
 pub(crate) fn todo_confidence_color() -> Color {
     rgb(135, 155, 180)
 }
 
+#[cfg(test)]
 impl TodoCardPayload {
     pub(super) fn into_parts(
         self,
@@ -64,55 +67,37 @@ pub(super) struct ParsedTodoToolOutput {
     pub(super) goal_updates: Vec<crate::todo::TodoGoalChange>,
 }
 
-pub(super) fn parse_todo_tool_output(content: &str) -> Option<ParsedTodoToolOutput> {
-    // Remote display and timestamp injection can decorate tool results before
-    // they reach this renderer. Keep that transport metadata outside the
-    // structured payload parser so a valid todo result still parses instead of
-    // falling back to the generic tool row.
+/// Consume one JSON value without constructing the nested lists, scores,
+/// plan text and dependencies that are already owned by Session.
+fn skip_json_value(input: &str) -> Option<&str> {
+    let input = input.trim_start();
+    let mut stream = serde_json::Deserializer::from_str(input)
+        .into_iter::<serde::de::IgnoredAny>();
+    stream.next()?.ok()?;
+    Some(input.get(stream.byte_offset()..)?.trim_start())
+}
+
+pub(super) fn parse_todo_tool_output(content: &str, known_todo: bool) -> Option<ParsedTodoToolOutput> {
     let content = strip_todo_tool_output_headers(content);
-    let mut todo_stream =
-        serde_json::Deserializer::from_str(content).into_iter::<Vec<crate::todo::TodoItem>>();
-    let _todos = todo_stream.next()?.ok()?;
-    let mut remainder = content.get(todo_stream.byte_offset()..)?.trim_start();
-    let _plan = if let Some(plan_json) = remainder.strip_prefix("Plan:") {
-        let mut plan_stream = serde_json::Deserializer::from_str(plan_json.trim_start())
-            .into_iter::<crate::todo::TodoPlan>();
-        let plan = plan_stream.next().and_then(Result::ok).unwrap_or_default();
-        remainder = plan_json
-            .trim_start()
-            .get(plan_stream.byte_offset()..)
-            .unwrap_or_default()
-            .trim_start();
-        plan
+    let first = content.strip_prefix('[')?.trim_start();
+    if !first.starts_with('{') && !first.starts_with(']') {
+        return None;
+    }
+    let mut remainder = if known_todo {
+        skip_json_value(content)?
     } else {
-        crate::todo::TodoPlan::default()
+        // Without paired tool metadata, an arbitrary JSON array may belong
+        // to another tool. Require the original typed shape before hiding it.
+        let mut stream = serde_json::Deserializer::from_str(content)
+            .into_iter::<Vec<crate::todo::TodoItem>>();
+        stream.next()?.ok()?;
+        content.get(stream.byte_offset()..)?.trim_start()
     };
-    let _goals = if let Some(goal_json) = remainder.strip_prefix("Goals:") {
-        let mut goal_stream = serde_json::Deserializer::from_str(goal_json.trim_start())
-            .into_iter::<Vec<crate::todo::TodoGoal>>();
-        let goals = goal_stream.next().and_then(Result::ok).unwrap_or_default();
-        remainder = goal_json
-            .trim_start()
-            .get(goal_stream.byte_offset()..)
-            .unwrap_or_default()
-            .trim_start();
-        goals
-    } else {
-        Vec::new()
-    };
-    let _plan_update = if let Some(update_json) = remainder.strip_prefix("Plan updates:") {
-        let mut update_stream = serde_json::Deserializer::from_str(update_json.trim_start())
-            .into_iter::<crate::todo::TodoPlanChange>();
-        let update = update_stream.next().and_then(Result::ok);
-        remainder = update_json
-            .trim_start()
-            .get(update_stream.byte_offset()..)
-            .unwrap_or_default()
-            .trim_start();
-        update
-    } else {
-        None
-    };
+    for label in ["Plan:", "Goals:", "Plan updates:"] {
+        if let Some(section) = remainder.strip_prefix(label) {
+            remainder = skip_json_value(section)?;
+        }
+    }
     let goal_updates = if let Some(update_json) = remainder.strip_prefix("Goal updates:") {
         let mut update_stream = serde_json::Deserializer::from_str(update_json.trim_start())
             .into_iter::<Vec<crate::todo::TodoGoalChange>>();
@@ -174,6 +159,7 @@ pub(super) fn strip_tool_result_timestamp_header(content: &str) -> &str {
 /// Render the inline todo-list card (`role == "todos"`). New payloads contain
 /// both todo items and goal assessments; the legacy item-array shape remains
 /// supported so older transcript entries keep rendering.
+#[cfg(test)]
 pub(crate) fn render_todos_message(
     msg: &DisplayMessage,
     width: u16,
@@ -320,6 +306,7 @@ pub(super) fn todo_card_line(
     )
 }
 
+#[cfg(test)]
 pub(super) fn todo_card_goal_for_group<'a>(
     goals: &'a [crate::todo::TodoGoal],
     group: Option<&str>,
@@ -334,6 +321,7 @@ pub(super) fn todo_card_goal_for_group<'a>(
     })
 }
 
+#[cfg(test)]
 pub(super) fn todo_goal_score_spans(goal: Option<&crate::todo::TodoGoal>) -> Vec<Span<'static>> {
     let Some(goal) = goal else {
         return Vec::new();
@@ -361,6 +349,7 @@ pub(super) fn todo_goal_score_spans(goal: Option<&crate::todo::TodoGoal>) -> Vec
     spans
 }
 
+#[cfg(test)]
 pub(super) fn push_todo_status_pips<'a>(
     spans: &mut Vec<Span<'static>>,
     todos: impl IntoIterator<Item = &'a crate::todo::TodoItem>,
@@ -413,6 +402,7 @@ pub(super) fn push_todo_status_pips<'a>(
     }
 }
 
+#[cfg(test)]
 pub(super) fn render_todo_status_header<'a>(
     todos: impl IntoIterator<Item = &'a crate::todo::TodoItem>,
     base_indent: &str,
@@ -423,6 +413,7 @@ pub(super) fn render_todo_status_header<'a>(
     todo_card_line(spans, base_indent, inner_width)
 }
 
+#[cfg(test)]
 pub(super) fn render_todo_goal_header(
     label: &str,
     todos: &[&crate::todo::TodoItem],
@@ -447,23 +438,23 @@ pub(super) fn wrap_detail_text(value: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut chunks = Vec::new();
     let mut current = String::new();
+    let mut current_width = 0;
 
     for word in value.split_whitespace() {
         let word_width = word.width();
-        if !current.is_empty() && current.width() + 1 + word_width <= width {
-            current.push(' ');
-            current.push_str(word);
-            continue;
-        }
-        if current.is_empty() && word_width <= width {
-            current.push_str(word);
-            continue;
-        }
         if !current.is_empty() {
+            if current_width + 1 + word_width <= width {
+                current.push(' ');
+                current.push_str(word);
+                current_width += 1 + word_width;
+                continue;
+            }
             chunks.push(std::mem::take(&mut current));
+            current_width = 0;
         }
         if word_width <= width {
             current.push_str(word);
+            current_width = word_width;
             continue;
         }
         let mut word_chunks = split_by_display_width(word, width).into_iter().peekable();
@@ -471,6 +462,7 @@ pub(super) fn wrap_detail_text(value: &str, width: usize) -> Vec<String> {
             if word_chunks.peek().is_some() {
                 chunks.push(chunk);
             } else {
+                current_width = chunk.width();
                 current = chunk;
             }
         }
@@ -482,6 +474,7 @@ pub(super) fn wrap_detail_text(value: &str, width: usize) -> Vec<String> {
 }
 
 /// Wrap one labeled detail line to the card width.
+#[cfg(test)]
 pub(super) fn push_todo_wrapped_detail(
     lines: &mut Vec<Line<'static>>,
     label: &str,
@@ -511,6 +504,7 @@ pub(super) fn push_todo_wrapped_detail(
     }
 }
 
+#[cfg(test)]
 pub(super) fn push_todo_goal_details(
     lines: &mut Vec<Line<'static>>,
     goal: Option<&crate::todo::TodoGoal>,
@@ -719,6 +713,7 @@ pub(super) fn push_todo_text_update(
     }
 }
 
+#[cfg(test)]
 pub(super) fn todo_card_confidence_label(todo: &crate::todo::TodoItem) -> Option<String> {
     if todo.status == "completed"
         && let (Some(planning), Some(completed)) = (todo.confidence, todo.completion_confidence)
@@ -734,6 +729,7 @@ pub(super) fn todo_card_confidence_label(todo: &crate::todo::TodoItem) -> Option
     score.map(|score| format!("{}%", score))
 }
 
+#[cfg(test)]
 pub(super) fn render_todo_card_item_line(
     todo: &crate::todo::TodoItem,
     base_indent: &str,

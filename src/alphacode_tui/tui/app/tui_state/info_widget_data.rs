@@ -5,13 +5,12 @@ impl App {
     pub(super) fn info_widget_data_for_display(
         &self,
     ) -> crate::alphacode_tui::tui::info_widget::InfoWidgetData {
-        let session_id = if self.is_remote {
-            self.remote_session_id.as_deref()
-        } else {
-            Some(self.session.id.as_str())
-        };
         let todos_are_swarm_plan = self.swarm_enabled && !self.swarm_plan_items.is_empty();
-        let todo_snapshot = super::super::helpers::gather_session_todo_snapshot(session_id);
+        let todo_snapshot = if self.is_remote {
+            self.pushed_todos().cloned().unwrap_or_default()
+        } else {
+            super::super::helpers::gather_session_todo_snapshot(Some(&self.session.id))
+        };
         let (todos, todo_goals) = if todos_are_swarm_plan {
             (
                 crate::alphacode_tui::tui::info_widget::swarm_plan_todos(&self.swarm_plan_items),
@@ -22,11 +21,7 @@ impl App {
         };
 
         let context_snapshot = self.context_snapshot();
-        let context_info = if let Some(context_info) = context_snapshot.info.clone() {
-            (context_info.total_chars > 0).then_some(context_info)
-        } else {
-            None
-        };
+        let context_info = context_snapshot.info.filter(|info| info.total_chars > 0);
 
         let uses_remote_widget_metadata = self.is_remote || self.is_replay_runtime();
         let (
@@ -315,7 +310,7 @@ impl App {
                 })
             },
             goal: super::super::helpers::gather_session_goal(
-                session_id,
+                (!self.is_remote).then_some(self.session.id.as_str()),
                 self.session
                     .working_dir
                     .as_deref()

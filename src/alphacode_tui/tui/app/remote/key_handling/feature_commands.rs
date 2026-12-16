@@ -552,11 +552,7 @@ pub(super) async fn handle(
         || trimmed == "/observe status"
         || trimmed == "/todo"
         || trimmed == "/todos"
-        || trimmed == "/todos card"
-        || trimmed == "/todos panel"
-        || trimmed == "/todos on"
-        || trimmed == "/todos off"
-        || trimmed == "/todos status"
+        || trimmed.starts_with("/todos ")
         || trimmed == "/splitview"
         || trimmed == "/splitview on"
         || trimmed == "/splitview off"

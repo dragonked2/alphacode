@@ -181,3 +181,12 @@ test('cancel is a no-op when there is no pending frame', () => {
   frame.cancel();
   assert.equal(callbacks.size, 0);
 });
+
+test('small upward gestures stay paused inside the normal follow zone', () => {
+  const follower = new ScrollFollower();
+  follower.noteProgrammaticScroll(2000, 1500);
+  follower.pause(true);
+  assert.equal(follower.handleScroll({ scrollHeight: 2000, scrollTop: 1494, clientHeight: 500 }), false);
+  assert.equal(follower.handleContentGrowth(), false);
+  assert.equal(follower.handleScroll({ scrollHeight: 2010, scrollTop: 1509.5, clientHeight: 500 }), true);
+});

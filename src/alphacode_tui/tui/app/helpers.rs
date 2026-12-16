@@ -80,6 +80,7 @@ pub(crate) fn invalidate_git_info_cache() {
 pub(super) struct SessionTodoSnapshot {
     pub(super) todos: Vec<TodoItem>,
     pub(super) goals: Vec<crate::todo::TodoGoal>,
+    pub(super) user_intention: Option<String>,
     pub(super) title: Option<String>,
 }
 
@@ -93,15 +94,21 @@ impl SessionTodoSnapshot {
             todos,
             goals,
             title,
+            user_intention: plan.user_intention,
         })
     }
 }
 
 /// Refresh immediately when the client observes a completed todo write.
 pub(crate) fn refresh_todos_cache_now(session_id: &str) {
-    if let Ok(mut cache) = TODOS_CACHE.lock()
-        && let Ok(snapshot) = SessionTodoSnapshot::load(session_id)
-    {
+    let started = std::time::Instant::now();
+    let Ok(snapshot) = SessionTodoSnapshot::load(session_id) else {
+        return;
+    };
+    if let Ok(mut cache) = TODOS_CACHE.lock() {
+        if cache.get(session_id).is_some_and(|(updated, _, _)| *updated >= started) {
+            return;
+        }
         cache.insert(
             session_id.to_string(),
             (std::time::Instant::now(), snapshot, false),
@@ -109,30 +116,20 @@ pub(crate) fn refresh_todos_cache_now(session_id: &str) {
     }
 }
 
-/// Populate the todo cache from a server-pushed snapshot.
-///
-/// A remote client's `active_client_session_id()` is the server session id, so
-/// every todo widget reads this cache under that key. The cache would otherwise
-/// be filled by `SessionTodoSnapshot::load`, which reads the *local* todo file
-/// for a session this client does not own — always empty for a remote session.
-pub(crate) fn set_todos_cache_from_remote(session_id: &str, todos: Vec<TodoItem>) {
+/// Publish local changes immediately, preserving the session metadata.
+pub(crate) fn set_todos_cache_from_local_event(session_id: &str, todos: Vec<TodoItem>) {
     if let Ok(mut cache) = TODOS_CACHE.lock() {
-        let (goals, title) = cache
-            .get(session_id)
-            .map(|(_, snapshot, _)| (snapshot.goals.clone(), snapshot.title.clone()))
-            .unwrap_or_default();
-        cache.insert(
-            session_id.to_string(),
-            (
-                std::time::Instant::now(),
-                SessionTodoSnapshot {
-                    todos,
-                    goals,
-                    title,
-                },
-                false,
-            ),
+        let entry = cache.entry(session_id.to_owned()).or_insert_with(|| {
+            (std::time::Instant::now(), SessionTodoSnapshot::default(), false)
+        });
+        let (updated, snapshot, refreshing) = entry;
+        snapshot.title = crate::todo::session_title_from_intention(
+            &todos,
+            snapshot.user_intention.as_deref(),
         );
+        snapshot.todos = todos;
+        *updated = std::time::Instant::now();
+        *refreshing = false;
     }
 }
 
@@ -512,11 +509,18 @@ pub(super) fn gather_session_todo_snapshot(session_id: Option<&str>) -> SessionT
 
         // Seed the first frame so a restored idle session shows its snapshot
         // even if there is no subsequent render after a background read.
+        drop(cache);
         let snapshot = SessionTodoSnapshot::load(session_id).unwrap_or_default();
-        cache.insert(
-            session_id.to_string(),
-            (Instant::now(), snapshot.clone(), false),
-        );
+        // A local event delivered during disk I/O takes precedence.
+        if let Ok(mut cache) = TODOS_CACHE.lock() {
+            if let Some((_, newer, _)) = cache.get(session_id) {
+                return newer.clone();
+            }
+            cache.insert(
+                session_id.to_string(),
+                (Instant::now(), snapshot.clone(), false),
+            );
+        }
         return snapshot;
     }
     SessionTodoSnapshot::default()
@@ -622,7 +626,13 @@ pub(super) fn gather_memory_info(
     use std::sync::Mutex;
     use std::time::Instant;
 
-    static CACHE: Mutex<Option<(Instant, Option<MemoryInfo>, bool)>> = Mutex::new(None);
+    struct MemoryCache {
+        directory: Option<String>,
+        updated: Instant,
+        value: Option<MemoryInfo>,
+        refreshing: bool,
+    }
+    static CACHE: Mutex<Option<MemoryCache>> = Mutex::new(None);
     const TTL: Duration = Duration::from_secs(2);
 
     // When memory is disabled we still surface the stored counts (with a
@@ -633,80 +643,62 @@ pub(super) fn gather_memory_info(
     } else {
         None
     };
-    let sidecar_model = if memory_enabled && crate::memory::memory_sidecar_enabled() {
-        let sidecar = crate::sidecar::Sidecar::new();
-        Some(format!(
-            "{} · {}",
-            sidecar.backend_name(),
-            sidecar.model_name()
-        ))
-    } else {
-        None
-    };
-
-    let finalize = |mut info: MemoryInfo| {
-        info.activity = activity.clone();
-        info.sidecar_model = sidecar_model.clone();
+    // Backend discovery belongs to the background snapshot. Only activity
+    // and the enabled state need to change at frame rate.
+    let sidecar_available = crate::memory::memory_sidecar_enabled();
+    let present = |cached: Option<MemoryInfo>| {
+        let mut info = cached.unwrap_or_default();
+        info.activity = activity;
         info.disabled = !memory_enabled;
-        info
-    };
-
-    if let Ok(mut guard) = CACHE.lock() {
-        if let Some((ts, cached, refreshing)) = guard.as_mut() {
-            if ts.elapsed() < TTL || *refreshing {
-                return match cached.clone() {
-                    Some(info) => Some(finalize(info)),
-                    None => fallback_memory_info(memory_enabled, &activity, &sidecar_model),
-                };
-            }
-            let stale = match cached.clone() {
-                Some(info) => Some(finalize(info)),
-                None => fallback_memory_info(memory_enabled, &activity, &sidecar_model),
-            };
-            *refreshing = true;
-            let working_dir = working_dir.clone();
-            std::thread::spawn(move || {
-                let result = gather_memory_info_inner(working_dir);
-                if let Ok(mut guard) = CACHE.lock() {
-                    *guard = Some((Instant::now(), result, false));
-                }
-            });
-            return stale;
+        info.sidecar_available = sidecar_available;
+        if !memory_enabled || !sidecar_available {
+            info.sidecar_model = None;
         }
-
-        *guard = Some((backdated_now(TTL + Duration::from_secs(1)), None, true));
-        std::thread::spawn(move || {
-            let result = gather_memory_info_inner(working_dir);
-            if let Ok(mut guard) = CACHE.lock() {
-                *guard = Some((Instant::now(), result, false));
-            }
-        });
+        (info.disabled || info.total_count > 0 || info.activity.is_some()
+            || info.sidecar_model.is_some()).then_some(info)
+    };
+    let Ok(mut guard) = CACHE.lock() else {
+        return present(None);
+    };
+    let cached = guard.as_ref().filter(|entry| entry.directory == working_dir);
+    let value = cached.and_then(|entry| entry.value.clone());
+    if cached.is_some_and(|entry| entry.refreshing || entry.updated.elapsed() < TTL) {
+        drop(guard);
+        return present(value);
     }
 
-    fallback_memory_info(memory_enabled, &activity, &sidecar_model)
-}
-
-fn fallback_memory_info(
-    memory_enabled: bool,
-    activity: &Option<crate::memory_types::MemoryActivity>,
-    sidecar_model: &Option<String>,
-) -> Option<MemoryInfo> {
-    // No cached counts yet. Show whatever live signal we have.
-    if activity.is_none() && sidecar_model.is_none() && memory_enabled {
-        return None;
+    let started = Instant::now();
+    *guard = Some(MemoryCache {
+        directory: working_dir.clone(),
+        updated: started,
+        value: value.clone(),
+        refreshing: true,
+    });
+    drop(guard);
+    let refresh = std::thread::Builder::new().spawn(move || {
+        let result = gather_memory_info_inner(working_dir.clone());
+        if let Ok(mut guard) = CACHE.lock()
+            && let Some(entry) = guard.as_mut()
+            && entry.directory == working_dir && entry.updated == started
+        {
+            entry.value = result;
+            entry.updated = Instant::now();
+            entry.refreshing = false;
+        }
+    });
+    if refresh.is_err()
+        && let Ok(mut guard) = CACHE.lock()
+        && let Some(entry) = guard.as_mut()
+        && entry.updated == started
+    {
+        entry.refreshing = false;
     }
-    Some(MemoryInfo {
-        sidecar_available: crate::memory::memory_sidecar_enabled(),
-        sidecar_model: sidecar_model.clone(),
-        activity: activity.clone(),
-        disabled: !memory_enabled,
-        ..Default::default()
-    })
+    present(value)
 }
 
 fn gather_memory_info_inner(working_dir: Option<String>) -> Option<MemoryInfo> {
-    let activity = crate::memory::get_activity();
-    let sidecar_model = if crate::memory::memory_sidecar_enabled() {
+    let sidecar_available = crate::memory::memory_sidecar_enabled();
+    let sidecar_model = if sidecar_available {
         let sidecar = crate::sidecar::Sidecar::new();
         Some(format!(
             "{} · {}",
@@ -757,15 +749,15 @@ fn gather_memory_info_inner(working_dir: Option<String>) -> Option<MemoryInfo> {
         global_graph.as_ref(),
     );
 
-    if total_count > 0 || activity.is_some() || sidecar_model.is_some() {
+    if total_count > 0 || sidecar_model.is_some() {
         Some(MemoryInfo {
             total_count,
             project_count,
             global_count,
             by_category,
-            sidecar_available: crate::memory::memory_sidecar_enabled(),
+            sidecar_available,
             sidecar_model,
-            activity,
+            activity: None,
             disabled: false,
             graph_nodes,
             graph_edges,

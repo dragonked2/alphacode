@@ -117,6 +117,7 @@ use scheduled_tasks::render_scheduled_tool_message;
 mod todo_cards;
 use todo_cards::parse_todo_tool_output;
 use todo_cards::render_todo_goal_updates;
+#[cfg(test)]
 pub(crate) use todo_cards::render_todos_message;
 use todo_cards::wrap_detail_text;
 

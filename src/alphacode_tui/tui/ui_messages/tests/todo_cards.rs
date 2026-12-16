@@ -428,7 +428,7 @@ fn parse_todo_tool_output_accepts_timestamp_only_header() {
         serde_json::to_string(&todos).unwrap()
     );
 
-    let parsed = parse_todo_tool_output(&content).expect("timestamped todo payload");
+    let parsed = parse_todo_tool_output(&content, false).expect("timestamped todo payload");
     assert!(parsed.goal_updates.is_empty());
 }
 
@@ -707,4 +707,16 @@ fn render_empty_todo_tool_result_renders_nothing() {
     // Reads stay silent — the side-panel session widget already reflects the
     // (empty) list, so the transcript needs no placeholder either.
     assert!(plain.is_empty(), "{plain}");
+}
+
+#[test]
+fn task_feedback_parser_skips_nested_sections_without_matching_embedded_labels() {
+    let payload = r#"[{"content":"Goal updates: [invalid]","status":"pending"}]
+Plan: {"notes":"Goals: {}"}
+Goals: [{"detail":"Plan updates: []"}]
+Plan updates: {"previous":{}}
+Goal updates: []"#;
+    assert!(parse_todo_tool_output(payload, true).unwrap().goal_updates.is_empty());
+    assert!(parse_todo_tool_output("[42]", true).is_none());
+    assert!(parse_todo_tool_output("[] Plan: {", true).is_none());
 }

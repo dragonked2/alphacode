@@ -130,10 +130,6 @@ centered = false
 # Pin read images to a side pane (default: true)
 pin_images = true
 
-# Pin the full session todo list to the top of the chat transcript while it
-# scrolls, like the sticky previous-prompt preview (default: false)
-# pin_todos = false
-
 # Show the info widget panel (Session, Todos, ...) at startup (default: true).
 # The toggle key (keybindings.info_widget_toggle) and the panel's [x] still
 # show/hide it for the current window.
@@ -141,9 +137,12 @@ pin_images = true
 
 # Where the info widget panel is drawn (default: "pinned")
 #   "flow"   - float in the transcript's empty right margin, moving with it
-#   "pinned" - reserve up to 40 columns on the right; the transcript wraps
-#              around the panel. Below 69 columns the panel flows instead.
+#   "pinned" - show Session and live todos together on the right.
+#              Narrow terminals use a compact Session row under the input.
 # info_widget_position = "pinned"
+
+# Keep the context meter directly under the input (on, off, overscroll).
+# overscroll_status = "on"
 
 # Wrap long lines in the pinned diff pane (default: true)
 # Set to false for horizontal scrolling instead of wrapping
