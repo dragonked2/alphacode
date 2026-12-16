@@ -743,7 +743,6 @@ pub fn class_cell_profile(slug: &str) -> (ImpactTier, StateDepth, OracleStrength
         }
         "input-validation"
         | "improper-input-validation"
-        | "mass-assignment"
         | "filter-bypass"
         | "encoding-bypass" => (Limited, Authenticated, Direct),
         "security-headers"

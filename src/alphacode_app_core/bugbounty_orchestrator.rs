@@ -2982,13 +2982,28 @@ impl BugBountyOrchestrator {
                     if planned.contains_key(&id) {
                         continue;
                     }
+                    // The class's minimum honest probe, from the same checklist
+                    // the coverage gate reads, so the instruction and the
+                    // accounting can never drift apart.
+                    let probe = checklist
+                        .classes()
+                        .iter()
+                        .find(|c| &c.slug == class)
+                        .map(|c| c.probe.as_str())
+                        .unwrap_or("Apply the coverage-checklist probe for this class.");
                     let task = BountyTask {
                         id: id.clone(),
                         name: format!("{class} on {asset}"),
+                        // The probe *is* the technique: the checklist names the
+                        // minimum honest test for the class, so the job carries
+                        // the method, not just the class label. A breadth-first
+                        // pass that only named classes would leave the agent to
+                        // re-derive the technique for all 102 of them; the
+                        // checklist has already done that work.
                         description: format!(
-                            "Test the {class} class on {asset}. Minimum honest probe per the \
-                             coverage checklist; record tried/confirmed/ruled-out-with-reason \
-                             so the class is accounted for on this asset."
+                            "Test the {class} class on {asset}.\n\nTechnique: {probe}\n\n\
+                             Record tried/confirmed/ruled-out-with-reason so the class is \
+                             accounted for on this asset."
                         ),
                         // Agent-directed, not a scanner: no binary exists for
                         // "test class X on asset Y", and pretending otherwise
@@ -4557,6 +4572,45 @@ mod tests {
     /// failed task is never marked completed -- so `stop_decision` could never
     /// reach `SurfaceExhausted`. The hunt ended reporting outstanding work
     /// forever while not a single class had actually been probed.
+    #[tokio::test]
+    async fn a_fresh_asset_gets_its_full_breadth_first_class_sweep() {
+        // The point of the expanded checklist is that a single asset is swept
+        // across the *whole* class universe before depth begins. One planning
+        // call must therefore cover every shipped class on the primary asset,
+        // not a rotation of a few classes, and every planned job must map back
+        // to its class so its outcome can close the ledger cell.
+        let orch = BugBountyOrchestrator::new("example.com");
+        let planned = orch.plan_class_matrix_tasks().await;
+        let shipped = crate::alphacode_security_core::coverage_checklist::checklist_classes();
+        assert!(
+            planned.len() >= shipped.len(),
+            "one planning call must cover the class universe: {} jobs < {} classes",
+            planned.len(),
+            shipped.len()
+        );
+        // Every shipped class has a job for the primary asset.
+        for class in shipped {
+            let id_prefix = format!("matrix_{}_", class.slug);
+            assert!(
+                planned.iter().any(|t| t.id.starts_with(&id_prefix)),
+                "class '{}' was not planned on the primary asset",
+                class.slug
+            );
+        }
+        // And every planned job resolves back to a real class, so coverage can
+        // close rather than pinning on an unmappable task id.
+        for task in &planned {
+            let class = vuln_class_for_task(&task.id)
+                .unwrap_or_else(|| panic!("task '{}' maps to no class", task.id));
+            assert!(
+                shipped.iter().any(|c| c.slug == class),
+                "task '{}' mapped to unknown class '{}'",
+                task.id,
+                class
+            );
+        }
+    }
+
     #[tokio::test]
     async fn agent_directed_work_is_not_a_probe_and_does_not_pin_the_stop_decision() {
         let orch = BugBountyOrchestrator::new("example.com");

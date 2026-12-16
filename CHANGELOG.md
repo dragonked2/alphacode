@@ -127,6 +127,10 @@ adheres to [Semantic Versioning](https://semver.org/).
   call plans every class on the asset it considers instead of rotating two
   classes across a multi-asset inventory, and the agent-worklist ceiling is
   raised (`512 → 2048`) so a real program's asset inventory is not truncated.
+  Each (asset × class) job also carries its class's **technique** — the
+  checklist probe — in its description, so the breadth-first sweep hands the
+  agent the method, not only the class name, and the instruction cannot drift
+  from the checklist the coverage gate reads.
 - **One clue now escalates into a sibling-class sweep, not a single retest.**
   The finding→follow-up rule table had four entries (IDOR, XSS, SQLi, SSRF);
   a confirmed CORS misconfig, cache signal, open redirect, exposed panel,
