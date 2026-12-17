@@ -206,11 +206,6 @@ impl BedrockProvider {
     }
 
     #[cfg(feature = "aws-sdk")]
-    async fn runtime_client() -> BedrockRuntimeClient {
-        Self::runtime_client_with_bearer_token(Self::configured_bearer_token_for_runtime()).await
-    }
-
-    #[cfg(feature = "aws-sdk")]
     async fn runtime_client_with_bearer_token(token: Option<String>) -> BedrockRuntimeClient {
         let sdk_config = Self::sdk_config().await;
         let mut config = aws_sdk_bedrockruntime::config::Builder::from(&sdk_config);
