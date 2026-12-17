@@ -6,9 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Improved
+
+- **GUI sidebar displays all workspaces as a collapsible tree with live activity indicators.**
+  Workspaces persist their collapsed state through the existing SQLite `collapsed_workspaces` backing store, include a header toggle to collapse or expand all folders and add new folders, provide a per-workspace `+` action to start a chat directly in that folder, and show `working` / `attention` badges on workspace headers even when collapsed.
+- **GUI remembers the preferred model per workspace.**
+  Switching between projects restores each workspace's most recently selected model (falling back to the last global pick for newly opened folders) while still honoring catalog availability.
+- **GUI conversation title resolution and error recovery actions.**
+  Extracted pure title-resolution and error-recovery helpers with unit tests. Bare folder names returned transiently by the server are treated as placeholders when a prompt exists; prompt-derived titles skip code fences, attachment markers, and leading Arabic/English filler. Error cards now surface one-click **Compact Context** on context-limit errors, **Open Folder** on workspace errors, and **Switch Model** / **Provider Settings** on failed-send, retry-exhausted, or disabled-feature errors. Inline chat-load errors also support bounded pane-local dismissal.
+
 ### Fixed
 
 - Investigation plans use the structured experiment's expected behavior and derive verification steps from its controls and oracle when those top-level fields are omitted. Stale lead IDs now show how to recover the current ID.
+- **GUI workspace switching no longer causes split-brain between the selected folder and the active chat.**
+  Previously `handleSelectWorkspace` updated only the sidebar, explorer, and terminal while leaving the conversation pane and backend attached to the previous workspace's chat, and `resume_stored_chat` did not return or sync `working_dir` when adopting a parked background chat or loading from disk. The GUI now persists `last_chat_by_workspace` in SQLite (cleaned up when a chat or workspace is removed), restores each workspace's last active chat (or opens a fresh draft bound to that folder when none exist), routes any non-owned saved or parked chat through `resume_chat`, and keeps `active_workspace` synchronized in both directions.
+- **Streaming provider retries now fail fast on repeated pre-response connection failures and report live retry status.**
+  When an endpoint is unreachable or closes the TLS handshake before returning any HTTP status, the OpenAI-compatible streaming loop previously retried all 30 attempts with exponential backoff up to 180s without emitting status updates, leaving the GUI stuck showing `"AlphaCode is typing…"` for well over an hour. Consecutive pre-response transport failures are now capped at `MAX_CONSECUTIVE_CONNECT_ATTEMPTS` (4) while preserving the full streaming retry budget for HTTP 5xx/server errors. The stream now emits `ConnectionPhase::Retrying` and `StatusDetail` before each wait, and the GUI bridge exposes `live_status_detail` in `live_status` and `status` snapshots so the conversation pane shows the live retry state (plus a **Switch Model** shortcut) until output arrives or the turn finishes.
+- **AWS Bedrock is no longer auto-selected or advertised as available in builds without `--features bedrock`.**
+  Default release builds omit the optional AWS SDK (`--features bedrock`), but previously `startup`, `auth_refresh`, `AuthStatus::has_any_available`, and local model catalog routes still treated detected AWS credentials as an active Bedrock provider — auto-routing users into `alphacode was built without AWS Bedrock support (feature 'bedrock' disabled)`. Added `BedrockProvider::is_compiled_in()` and `is_available()` so builds without `aws-sdk` skip Bedrock auto-selection, mark static Bedrock routes unavailable with the disabled-feature reason (while preserving remote-hydrated TUI catalogs), surface that reason in `auth doctor`, CLI `login bedrock`, and GUI `connect_gate`, and fall through cleanly to other configured providers.
+- **Logging out of AWS Bedrock now clears saved profile and region entries in `bedrock.env`.**
+  Previously `logout_login_provider` removed only `AWS_BEARER_TOKEN_BEDROCK`, leaving `ALPHACODE_BEDROCK_PROFILE` and `ALPHACODE_BEDROCK_REGION` behind so Bedrock remained detected as available after logout. `auth doctor` also now attributes `ALPHACODE_BEDROCK_PROFILE` stored in `bedrock.env` instead of reporting it as unconfigured.
+- **Bedrock unit tests no longer leak fake credentials into `%APPDATA%\alphacode\bedrock.env` on Windows.**
+  Sandboxed the remaining `alphacode_provider_bedrock` tests with `ALPHACODE_HOME` instead of `XDG_CONFIG_HOME` (which `dirs::config_dir()` ignores on Windows).
 
 ## [1.1.47]
 
