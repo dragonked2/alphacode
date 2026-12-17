@@ -48,6 +48,11 @@ impl Provider for OpenRouterProvider {
             Some(model) => model.to_owned(),
             None => self.model.read().await.clone(),
         };
+        if self.profile_id.as_deref()
+            == Some(crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID)
+        {
+            crate::alphacode_provider_metadata::free_pool::ensure_alphacloud_free_access().await?;
+        }
         // The free automatic text route can accept the request but ignore its
         // image parts. Choose a live, zero-priced vision+tools route before
         // request serialization; retry/backoff behavior is unchanged.

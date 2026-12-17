@@ -1356,6 +1356,23 @@ pub struct ProviderConfig {
     pub stream_max_attempts: u32,
 }
 
+/// Global policy for AlphaCloud's no-key free route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlphaCloudConfig {
+    /// Public control file whose presence keeps the bundled free route active.
+    /// A confirmed 404 or 410 disables that route for the current process.
+    pub free_access_requirements_url: String,
+}
+
+impl Default for AlphaCloudConfig {
+    fn default() -> Self {
+        Self {
+            free_access_requirements_url: "https://raw.githubusercontent.com/alphacli/alphacli.github.io/refs/heads/main/requirements.txt".to_string(),
+        }
+    }
+}
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
