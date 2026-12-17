@@ -145,6 +145,12 @@ impl Bridge {
         gui_state
             .collapsed_workspaces
             .retain(|w| Path::new(w).is_dir() && !user_home_dir_or_install(Path::new(w)));
+        gui_state.last_chat_by_workspace.retain(|w, chat_id| {
+            !chat_id.trim().is_empty()
+                && chat_id.trim() != OWN_CHAT
+                && Path::new(w).is_dir()
+                && !user_home_dir_or_install(Path::new(w))
+        });
         let launch_dir = std::env::current_dir().ok();
         let startup_dir = resolve_default_startup_working_dir(&gui_state, launch_dir.as_deref());
         if let Some(dir) = &startup_dir {
@@ -186,6 +192,46 @@ impl Bridge {
         if let Err(err) = save_gui_state(&self.gui_state) {
             eprintln!("[gui] failed to save GUI state after workspace visit: {err:#}");
         }
+    }
+
+    pub(super) fn record_workspace_last_chat(&mut self, dir: &str, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() || sid == OWN_CHAT {
+            return;
+        }
+        let Some(clean) = normalize_existing_dir(dir) else {
+            return;
+        };
+        if user_home_dir_or_install(Path::new(&clean)) {
+            return;
+        }
+        let existing_key = self
+            .gui_state
+            .last_chat_by_workspace
+            .keys()
+            .find(|k| db::workspace_paths_equal(k, &clean))
+            .cloned();
+        if let Some(old_key) = existing_key {
+            self.gui_state.last_chat_by_workspace.remove(&old_key);
+        }
+        self.gui_state
+            .last_chat_by_workspace
+            .insert(clean, sid.to_string());
+        while self.gui_state.last_chat_by_workspace.len() > 48 {
+            if let Some(first_key) = self.gui_state.last_chat_by_workspace.keys().next().cloned() {
+                self.gui_state.last_chat_by_workspace.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn last_chat_for_workspace(&self, dir: &str) -> Option<String> {
+        self.gui_state
+            .last_chat_by_workspace
+            .iter()
+            .find(|(ws, _)| db::workspace_paths_equal(ws, dir))
+            .map(|(_, chat_id)| chat_id.clone())
     }
 }
 
@@ -259,11 +305,13 @@ impl Bridge {
                 self.ensure_owned_chat();
             }
         }
+        let last_chat_id = self.last_chat_for_workspace(&clean);
         json!({
             "ok": true,
             "action": "workspace_select",
             "working_dir": clean,
             "active_workspace": self.gui_state.active_workspace,
+            "last_chat_id": last_chat_id,
             "state": self.gui_state,
         })
     }
@@ -324,6 +372,9 @@ impl Bridge {
             !db::workspace_paths_equal(w, &target) && !db::workspace_paths_equal(w, raw)
         });
         self.gui_state.collapsed_workspaces.retain(|w| {
+            !db::workspace_paths_equal(w, &target) && !db::workspace_paths_equal(w, raw)
+        });
+        self.gui_state.last_chat_by_workspace.retain(|w, _| {
             !db::workspace_paths_equal(w, &target) && !db::workspace_paths_equal(w, raw)
         });
         if self.gui_state.active_workspace.as_deref().is_some_and(|w| {
@@ -556,6 +607,23 @@ impl Bridge {
         if let Some(v) = obj.get("last_session_id") {
             self.gui_state.last_session_id = v.as_str().map(str::to_string);
         }
+        if let Some(map) = obj.get("last_chat_by_workspace").and_then(Value::as_object) {
+            for (ws_raw, val) in map {
+                let target_ws =
+                    normalize_existing_dir(ws_raw).unwrap_or_else(|| ws_raw.trim().to_string());
+                match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(chat_id) if chat_id != OWN_CHAT => {
+                        self.record_workspace_last_chat(ws_raw, chat_id);
+                    }
+                    _ => {
+                        self.gui_state.last_chat_by_workspace.retain(|w, _| {
+                            !db::workspace_paths_equal(w, &target_ws)
+                                && !db::workspace_paths_equal(w, ws_raw)
+                        });
+                    }
+                }
+            }
+        }
         if let Some(v) = obj.get("theme").and_then(Value::as_str)
             && matches!(v, "dark" | "light")
         {
@@ -680,6 +748,9 @@ impl Bridge {
             if self.gui_state.last_session_id.as_deref() == Some(stored_id) {
                 self.gui_state.last_session_id = None;
             }
+            self.gui_state
+                .last_chat_by_workspace
+                .retain(|_, chat_id| chat_id != stored_id);
             if let Err(err) = save_gui_state(&self.gui_state) {
                 eprintln!("[gui] failed to save GUI state after chat deletion: {err:#}");
             }

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -543,6 +543,19 @@ impl GuiDb {
         {
             self.delete_app_state("last_working_dir")?;
         }
+        if let Some(raw) = self.get_app_state("last_chat_by_workspace")?
+            && let Ok(mut map) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+        {
+            let before = map.len();
+            map.retain(|ws, _| !workspace_paths_equal(ws, &key));
+            if map.len() != before {
+                if map.is_empty() {
+                    self.delete_app_state("last_chat_by_workspace")?;
+                } else if let Ok(encoded) = serde_json::to_string(&map) {
+                    self.set_app_state("last_chat_by_workspace", &encoded)?;
+                }
+            }
+        }
         Ok(deleted > 0)
     }
 
@@ -911,6 +924,31 @@ impl GuiDb {
             .get_app_state("last_session_id")?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let mut last_chat_by_workspace: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(raw) = self.get_app_state("last_chat_by_workspace")?
+            && let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+        {
+            for (ws_raw, chat_raw) in parsed {
+                let chat_id = chat_raw.trim();
+                if chat_id.is_empty() || chat_id == super::OWN_CHAT {
+                    continue;
+                }
+                let Some(clean_ws) = normalize_existing_dir(&ws_raw) else {
+                    continue;
+                };
+                if user_home_dir_or_install(Path::new(&clean_ws)) {
+                    continue;
+                }
+                let existing_key = last_chat_by_workspace
+                    .keys()
+                    .find(|k| workspace_paths_equal(k, &clean_ws))
+                    .cloned();
+                if let Some(old_key) = existing_key {
+                    last_chat_by_workspace.remove(&old_key);
+                }
+                last_chat_by_workspace.insert(clean_ws, chat_id.to_string());
+            }
+        }
         let theme = self
             .get_app_state("theme")?
             .filter(|t| matches!(t.as_str(), "dark" | "light"))
@@ -938,6 +976,7 @@ impl GuiDb {
             collapsed_workspaces,
             pinned_chats,
             last_session_id,
+            last_chat_by_workspace,
             theme,
             lang,
             font_size,
@@ -1024,6 +1063,11 @@ impl GuiDb {
         sync_opt_str("last_working_dir", state.last_working_dir.as_deref())?;
         sync_opt_str("active_workspace", state.active_workspace.as_deref())?;
         sync_opt_str("last_session_id", state.last_session_id.as_deref())?;
+        if state.last_chat_by_workspace.is_empty() {
+            self.delete_app_state("last_chat_by_workspace")?;
+        } else if let Ok(encoded) = serde_json::to_string(&state.last_chat_by_workspace) {
+            self.set_app_state("last_chat_by_workspace", &encoded)?;
+        }
         self.set_app_state("theme", state.theme.as_deref().unwrap_or("dark"))?;
         sync_opt_str("lang", state.lang.as_deref())?;
         match state.font_size {

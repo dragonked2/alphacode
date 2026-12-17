@@ -109,6 +109,10 @@ struct OwnedChat {
     live_notify: Option<Arc<Notify>>,
     error: Option<String>,
     detail: String,
+    /// Transient transport/connection phase shown while a turn is waiting on
+    /// the provider (e.g. `"Connection failed — retrying (2/4) in 2s…"`).
+    /// Cleared as soon as output streams or the turn finishes.
+    live_status_detail: Option<String>,
     reply: String,
     transcript: String,
     title: Option<String>,
@@ -162,6 +166,7 @@ impl OwnedChat {
         self.turn_started_epoch_ms = Some(unix_epoch_millis());
         self.last_turn_duration_ms = None;
         self.last_turn_outcome = None;
+        self.live_status_detail = None;
     }
 
     fn notify_live_change(&self) {
@@ -179,6 +184,7 @@ impl OwnedChat {
             "owned_busy": self.busy,
             "owned_completed": !self.busy && self.detail == turn_state::RESPONSE_READY,
             "owned_error": self.error,
+            "live_status_detail": self.live_status_detail,
             "input_request": self.input_request,
             "queued_steers": self.queued_steers,
             "injected_steers": self.injected_steers,
@@ -582,6 +588,11 @@ struct GuiPersistentState {
     pinned_chats: Vec<String>,
     #[serde(default)]
     last_session_id: Option<String>,
+    /// Most recently active chat id remembered per workspace path so switching
+    /// workspaces restores that folder's conversation instead of stranding the
+    /// previous workspace's chat on screen.
+    #[serde(default)]
+    last_chat_by_workspace: BTreeMap<String, String>,
     #[serde(default = "default_gui_theme")]
     theme: Option<String>,
     #[serde(default)]
@@ -606,6 +617,7 @@ impl Default for GuiPersistentState {
             collapsed_workspaces: Vec::new(),
             pinned_chats: Vec::new(),
             last_session_id: None,
+            last_chat_by_workspace: BTreeMap::new(),
             theme: default_gui_theme(),
             lang: None,
             font_size: None,
@@ -792,6 +804,7 @@ impl Bridge {
             owned_busy,
             owned_completed,
             owned_error,
+            live_status_detail,
             owned_session_id,
             input_request,
             conversation,
@@ -876,6 +889,7 @@ impl Bridge {
                 owned.busy,
                 !owned.busy && owned.detail == turn_state::RESPONSE_READY,
                 owned.error.clone(),
+                owned.live_status_detail.clone(),
                 owned.session_id.clone(),
                 owned.input_request.clone(),
                 conversation,
@@ -953,6 +967,7 @@ impl Bridge {
             "owned_busy": owned_busy,
             "owned_completed": owned_completed,
             "owned_error": owned_error,
+            "live_status_detail": live_status_detail,
             "owned_session_id": owned_session_id,
             "input_request": input_request,
             "selected_session_id": selected,

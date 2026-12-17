@@ -1629,3 +1629,167 @@ fn stored_transcript_folds_tool_output_into_the_calling_turn() {
     assert_eq!(tool["result"], "Created index.html (3 lines)");
     assert_eq!(tool["status"], "done");
 }
+
+#[tokio::test]
+async fn last_chat_by_workspace_persists_and_cleans_up_on_workspace_remove() {
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    let ws_a = temp.path().join("alpha");
+    let ws_b = temp.path().join("beta");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let ws_a_str = normalize_existing_dir(&ws_a.to_string_lossy()).unwrap();
+    let ws_b_str = normalize_existing_dir(&ws_b.to_string_lossy()).unwrap();
+
+    let mut bridge = Bridge::with_saved_state();
+    let res = bridge.gui_state_set(&BridgeRequest {
+        action: "gui_state_set".into(),
+        updates: Some(json!({
+            "workspaces": [ws_a_str, ws_b_str],
+            "last_chat_by_workspace": {
+                &ws_a_str: "chat_alpha_1",
+                &ws_b_str: "chat_beta_2",
+            }
+        })),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(res["ok"], true);
+
+    // Reload from SQLite and verify workspace_select reports each folder's last chat.
+    let mut reloaded = Bridge::with_saved_state();
+    let sel_a = reloaded.workspace_select(&BridgeRequest {
+        action: "workspace_select".into(),
+        working_dir: Some(ws_a_str.clone()),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(sel_a["ok"], true);
+    assert_eq!(sel_a["last_chat_id"], "chat_alpha_1");
+
+    let sel_b = reloaded.workspace_select(&BridgeRequest {
+        action: "workspace_select".into(),
+        working_dir: Some(ws_b_str.clone()),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(sel_b["ok"], true);
+    assert_eq!(sel_b["last_chat_id"], "chat_beta_2");
+
+    // Removing ws_b also removes its remembered last_chat_id entry.
+    let rem = reloaded.workspace_remove(&BridgeRequest {
+        action: "workspace_remove".into(),
+        working_dir: Some(ws_b_str.clone()),
+        ..BridgeRequest::default()
+    });
+    assert_eq!(rem["ok"], true);
+    assert_eq!(reloaded.last_chat_for_workspace(&ws_b_str), None);
+    assert_eq!(
+        reloaded.last_chat_for_workspace(&ws_a_str).as_deref(),
+        Some("chat_alpha_1")
+    );
+
+    if let Some(prev) = prev_home {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+}
+
+#[tokio::test]
+async fn resuming_parked_chat_syncs_active_workspace_and_returns_working_dir() {
+    let _lock = crate::storage::lock_test_env();
+    let temp = tempfile::tempdir().unwrap();
+    let prev_home = std::env::var_os("ALPHACODE_HOME");
+    crate::alphacode_core::env::set_var("ALPHACODE_HOME", temp.path());
+
+    let ws_a = temp.path().join("repo_a");
+    let ws_b = temp.path().join("repo_b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let ws_a_str = normalize_existing_dir(&ws_a.to_string_lossy()).unwrap();
+    let ws_b_str = normalize_existing_dir(&ws_b.to_string_lossy()).unwrap();
+
+    let mut bridge = Bridge::with_saved_state();
+    // Simulate a live chat in ws_a, then park it by starting a new chat in ws_b.
+    let (_prompt_tx, _prompt_rx) = mpsc::channel(4);
+    bridge.prompt_tx = Some(_prompt_tx);
+    {
+        let mut owned = bridge.owned.lock().unwrap();
+        owned.session_id = Some("sess_a".into());
+        owned.working_dir = Some(ws_a_str.clone());
+        owned.transcript = "You\nhello from A\n\n".into();
+        owned.busy = true;
+    }
+    let nc = bridge.submit_new_chat(Some(&ws_b_str)).await.unwrap();
+    assert_eq!(nc["working_dir"], ws_b_str);
+    assert_eq!(
+        bridge.gui_state.active_workspace.as_deref(),
+        Some(ws_b_str.as_str())
+    );
+    assert_eq!(bridge.parked_chat_busy("sess_a"), Some(true));
+
+    // Resuming the parked chat from ws_a must sync active_workspace back to ws_a
+    // and include working_dir so the frontend updates Sidebar/Explorer/Terminal.
+    let resumed = bridge.resume_stored_chat("sess_a").await.unwrap();
+    assert_eq!(resumed["ok"], true);
+    assert_eq!(resumed["resumed_live"], true);
+    assert_eq!(resumed["working_dir"], ws_a_str);
+    assert_eq!(
+        bridge.gui_state.active_workspace.as_deref(),
+        Some(ws_a_str.as_str())
+    );
+    assert_eq!(
+        bridge.last_chat_for_workspace(&ws_a_str).as_deref(),
+        Some("sess_a")
+    );
+
+    if let Some(prev) = prev_home {
+        crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
+    } else {
+        crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+    }
+}
+
+#[test]
+fn live_retry_status_detail_publishes_and_clears_on_output_or_finish() {
+    let state = Arc::new(Mutex::new(OwnedChat {
+        busy: true,
+        ..OwnedChat::default()
+    }));
+    apply_owned_server_event(
+        &state,
+        ServerEvent::StatusDetail {
+            detail: "Connection failed — retrying (2/4) in 2s…".into(),
+        },
+    );
+    {
+        let owned = state.lock().unwrap();
+        let update = owned.live_update();
+        assert_eq!(
+            update["live_status_detail"],
+            "Connection failed — retrying (2/4) in 2s…"
+        );
+    }
+
+    // Once assistant text arrives, the retry status clears automatically.
+    apply_owned_server_event(
+        &state,
+        ServerEvent::TextDelta {
+            text: "Hello!".into(),
+        },
+    );
+    assert_eq!(state.lock().unwrap().live_status_detail, None);
+
+    // Retry rollback sets status detail again, and finish_turn clears it.
+    apply_owned_server_event(&state, ServerEvent::RetryRollback { attempt: 3, max: 4 });
+    assert_eq!(
+        state.lock().unwrap().live_status_detail.as_deref(),
+        Some("Retrying attempt 3/4…")
+    );
+    state
+        .lock()
+        .unwrap()
+        .finish_turn("Response failed", Some("boom".into()));
+    assert_eq!(state.lock().unwrap().live_status_detail, None);
+}

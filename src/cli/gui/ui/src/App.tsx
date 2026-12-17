@@ -4,6 +4,16 @@ import { HeaderBar } from './components/layout/HeaderBar';
 import { Sidebar, normalizeWsKey, type Chat as SidebarChat } from './components/layout/Sidebar';
 import { loadHiddenWorkspaces, saveHiddenWorkspaces } from './utils/hiddenWorkspaces';
 import { sameImageSources } from './utils/imageSource';
+import { resolveReadableChatTitle } from './utils/chatTitle';
+import { ErrorDismissCache } from './utils/errorRecovery';
+import {
+  getLastChatForWorkspace,
+  needsBackendResume,
+  removeChatIdFromLastChatMap,
+  removeWorkspaceFromLastChatMap,
+  selectChatForWorkspace,
+  setLastChatForWorkspace,
+} from './utils/workspaceNavigation';
 import { ConversationView } from './components/views/ConversationView';
 import { Composer } from './components/composer/Composer';
 import { TelemetryBar } from './components/workbench/TelemetryBar';
@@ -57,112 +67,6 @@ interface Chat {
   saved?: boolean;
   pinned?: boolean;
   activity?: 'working' | 'attention';
-}
-
-const UUID_TITLE_RE = /^(?:session_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const GREETING_ONLY_RE =
-  /^(?:hi|hello|hey|yo|test|ping|اهلا|أهلا|أهلاً|هلا|مرحبا|مرحباً|السلام عليكم|سلام|ازيك|ازيكم|هاي|صباح الخير|مساء الخير)[!?.؟،\s]*$/i;
-
-function isPlaceholderChatTitle(title: string | undefined, id: string, workingDir?: string): boolean {
-  const trimmed = (title || '').trim();
-  if (
-    !trimmed ||
-    trimmed === id ||
-    trimmed === 'New Conversation' ||
-    trimmed === 'AlphaCode Companion' ||
-    trimmed === 'AlphaCode chat' ||
-    trimmed === 'AlphaCode Chat' ||
-    trimmed === 'New Chat' ||
-    trimmed === 'Conversation' ||
-    trimmed === 'Saved Chat' ||
-    trimmed.startsWith('Workspace: ') ||
-    trimmed.includes('__companion__') ||
-    UUID_TITLE_RE.test(trimmed) ||
-    trimmed === fallbackShortChatTitle(id, workingDir) ||
-    trimmed === fallbackShortChatTitle(id)
-  ) {
-    return true;
-  }
-  if (/^(?:.+ · )?(?:New Chat|AlphaCode Chat|New Conversation)$/i.test(trimmed)) {
-    return true;
-  }
-  const rawUuid = id.replace(/^session_/i, '');
-  if (UUID_TITLE_RE.test(rawUuid)) {
-    const shortId = rawUuid.slice(0, 8);
-    if (trimmed === `Chat · ${shortId}` || trimmed.endsWith(` · ${shortId}`)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function smartTitleFromPrompt(raw: string): string | undefined {
-  const trimmed = (raw || '').trim();
-  if (!trimmed || trimmed.startsWith('<system-reminder>') || trimmed.startsWith('<session-context>')) {
-    return undefined;
-  }
-  const firstLine = trimmed
-    .split(/\r?\n/)
-    .map(l => l.trim())
-    .find(Boolean);
-  if (!firstLine) return undefined;
-  let compact = firstLine.replace(/\s+/g, ' ');
-  compact = compact.replace(
-    /^(?:من فضلك |لو سمحت |ممكن تساعدني في |ممكن تساعدني |ممكن |عاوزك |عايزك |عاوز |عايز |اريد |أريد |please help me |help me |can you please |can you |could you |i want you to |i need to )/i,
-    '',
-  ).trim();
-  compact = compact.replace(/[?؟!.,،:;]+$/g, '').trim();
-  if (!compact) return undefined;
-  const maxChars = 44;
-  if (compact.length <= maxChars) return compact;
-  const slice = compact.slice(0, maxChars);
-  const lastSpace = slice.lastIndexOf(' ');
-  if (lastSpace >= 14) {
-    return `${slice.slice(0, lastSpace)}…`;
-  }
-  return `${slice}…`;
-}
-
-function extractTitleFromMessages(messages: ChatMessage[]): string | undefined {
-  let greeting: string | undefined;
-  for (const m of messages) {
-    if (m.role !== 'user') continue;
-    const title = smartTitleFromPrompt(m.content || '');
-    if (!title) continue;
-    if (!GREETING_ONLY_RE.test(title)) return title;
-    greeting ??= title;
-  }
-  return greeting;
-}
-
-function fallbackShortChatTitle(id: string, workingDir?: string): string {
-  const folder = workingDir?.split(/[\\/]/).filter(Boolean).pop();
-  if (!id || id === '__companion__') {
-    return folder ? `${folder} · New Chat` : 'New Conversation';
-  }
-  const rawUuid = id.replace(/^session_/i, '');
-  const isUuid = UUID_TITLE_RE.test(rawUuid);
-  const shortId = isUuid ? rawUuid.slice(0, 8) : id;
-  if (folder) return `${folder} · ${shortId}`;
-  return isUuid ? `Chat · ${shortId}` : shortId || 'New Conversation';
-}
-
-function resolveReadableChatTitle(opts: {
-  backendTitle?: string;
-  existingTitle?: string;
-  messages?: ChatMessage[];
-  id: string;
-  workingDir?: string;
-}): string {
-  if (opts.backendTitle && !isPlaceholderChatTitle(opts.backendTitle, opts.id, opts.workingDir)) {
-    return opts.backendTitle.trim();
-  }
-  if (opts.existingTitle && !isPlaceholderChatTitle(opts.existingTitle, opts.id, opts.workingDir)) {
-    return opts.existingTitle.trim();
-  }
-  const msgTitle = opts.messages ? extractTitleFromMessages(opts.messages) : undefined;
-  if (msgTitle) return msgTitle;
-  return fallbackShortChatTitle(opts.id, opts.workingDir);
 }
 
 /** Suspense fallback for lazily loaded dialogs: a skeleton card in the shared
@@ -235,8 +139,15 @@ export default function App() {
   loadingChatIdRef.current = loadingChatId;
 
   const [workingDir, setWorkingDir] = useState<string>('');
+  const workingDirRef = useRef<string>('');
+  workingDirRef.current = workingDir;
   const [savedWorkspaces, setSavedWorkspaces] = useState<string[]>([]);
   const [pinnedWorkspaces, setPinnedWorkspaces] = useState<string[]>([]);
+  const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<string[]>([]);
+  const collapsedWorkspacesRef = useRef<string[]>([]);
+  collapsedWorkspacesRef.current = collapsedWorkspaces;
+  const lastChatByWorkspaceRef = useRef<Record<string, string>>({});
+  const dismissedChatErrorsRef = useRef<ErrorDismissCache>(new ErrorDismissCache(20));
   // Folders the user removed from the sidebar. Their chats still exist; the folder just stops being listed
   // until it is opened or used again.
   const [hiddenWorkspaces, setHiddenWorkspaces] = useState<string[]>(loadHiddenWorkspaces);
@@ -245,6 +156,30 @@ export default function App() {
     if (!key) return;
     setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev.filter(w => normalizeWsKey(w) !== key) : prev));
   }, []);
+  const expandWorkspaceIfCollapsed = useCallback((path: string) => {
+    const key = normalizeWsKey(path);
+    if (!key) return;
+    if (!collapsedWorkspacesRef.current.some(w => normalizeWsKey(w) === key)) return;
+    setCollapsedWorkspaces(prev => prev.filter(w => normalizeWsKey(w) !== key));
+    bridge.collapseWorkspace(path, false).catch(() => {});
+  }, []);
+  const rememberWorkspaceChat = useCallback((wsDir: string | undefined, chatId: string) => {
+    const id = chatId.trim();
+    if (!id || id === '__companion__') return;
+    lastSessionIdRef.current = id;
+    const trimmedWs = (wsDir || '').trim();
+    if (trimmedWs) {
+      lastChatByWorkspaceRef.current = setLastChatForWorkspace(lastChatByWorkspaceRef.current, trimmedWs, id);
+      bridge.saveGuiState({
+        last_session_id: id,
+        last_chat_by_workspace: { [trimmedWs]: id },
+      }).catch(() => {});
+    } else {
+      bridge.saveGuiState({ last_session_id: id }).catch(() => {});
+    }
+  }, []);
+  const rememberWorkspaceChatRef = useRef(rememberWorkspaceChat);
+  useLayoutEffect(() => { rememberWorkspaceChatRef.current = rememberWorkspaceChat; }, [rememberWorkspaceChat]);
   useEffect(() => { saveHiddenWorkspaces(hiddenWorkspaces); }, [hiddenWorkspaces]);
   const pinnedChatsRef = useRef<string[]>([]);
   const pinnedDraftKey = useRef<string | null>(null);
@@ -441,6 +376,18 @@ export default function App() {
           if (Array.isArray(st.pinned_workspaces)) {
             setPinnedWorkspaces(st.pinned_workspaces);
           }
+          if (Array.isArray(st.collapsed_workspaces)) {
+            setCollapsedWorkspaces(st.collapsed_workspaces);
+          }
+          if (st.last_chat_by_workspace && typeof st.last_chat_by_workspace === 'object') {
+            const restoredMap: Record<string, string> = {};
+            for (const [ws, cid] of Object.entries(st.last_chat_by_workspace)) {
+              if (typeof cid === 'string' && cid.trim() && cid.trim() !== '__companion__') {
+                restoredMap[ws] = cid.trim();
+              }
+            }
+            lastChatByWorkspaceRef.current = restoredMap;
+          }
           if (Array.isArray(st.pinned_chats)) {
             pinnedChatsRef.current = st.pinned_chats.filter(id => id !== '__companion__');
             const pinSet = new Set(pinnedChatsRef.current);
@@ -534,6 +481,7 @@ export default function App() {
               existing.delivery === msg.delivery &&
               (msg.thinking ?? existing.thinking) === existing.thinking &&
               msg.thinkingActive === existing.thinkingActive &&
+              msg.statusDetail === existing.statusDetail &&
               (toolCalls === existing.toolCalls || (!toolCalls?.length && !existing.toolCalls?.length)) &&
               sameImageSources(existing.images, msg.images)
             ) {
@@ -770,6 +718,8 @@ export default function App() {
         setActiveChatId(realId);
         activeChatIdRef.current = realId;
         bridge.setActiveSessionId(realId);
+        const promotedChat = chatsRef.current.find(c => c.id === '__companion__' || c.id === realId);
+        rememberWorkspaceChatRef.current(promotedChat?.workingDir || workingDirRef.current, realId);
       }
     });
 
@@ -786,10 +736,17 @@ export default function App() {
         const normalizedDir = normalizeWsKey(initialDirRef.current);
         const newest = (list: StoredSession[]) =>
           list.reduce<StoredSession | null>((best, s) => (!best || (s.modified ?? 0) > (best.modified ?? 0) ? s : best), null);
+        const workspaceChats = normalizedDir
+          ? candidates.filter(s => s.working_dir && normalizeWsKey(s.working_dir) === normalizedDir)
+          : [];
+        const wsRememberedId = normalizedDir
+          ? getLastChatForWorkspace(lastChatByWorkspaceRef.current, initialDirRef.current)
+          : null;
         const target =
-          candidates.find(s => s.id === lastSessionIdRef.current) ??
-          (normalizedDir ? newest(candidates.filter(s => s.working_dir && normalizeWsKey(s.working_dir) === normalizedDir)) : null) ??
-          newest(candidates);
+          (wsRememberedId ? workspaceChats.find(s => s.id === wsRememberedId) : null) ??
+          (normalizedDir
+            ? workspaceChats.find(s => s.id === lastSessionIdRef.current) ?? newest(workspaceChats)
+            : candidates.find(s => s.id === lastSessionIdRef.current) ?? newest(candidates));
         if (target) {
           startupRestoreRef.current = false;
           setStartupChatId(target.id);
@@ -965,36 +922,71 @@ export default function App() {
     isAr ? 'هل تريد تجاهل تعديلات الملف غير المحفوظة؟' : 'Discard your unsaved file edits?',
   ), [isAr]);
 
-  const handleSelectWorkspace = useCallback(async (path: string): Promise<boolean> => {
+  const handleSelectChatRef = useRef<(id: string, opts?: { skipWorkspaceSync?: boolean }) => Promise<void>>(async () => {});
+  const handleNewChatRef = useRef<(targetWorkspaceDir?: string, opts?: { skipWorkspaceSelect?: boolean }) => Promise<void>>(async () => {});
+
+  const handleSelectWorkspace = useCallback(async (
+    path: string,
+    opts?: { skipAutoSwitchChat?: boolean },
+  ): Promise<boolean> => {
     const trimmed = path.trim();
     if (!trimmed || workspaceSwitchPending.current) return false;
-    if (normalizeWsKey(trimmed) === normalizeWsKey(workingDir)) return true;
-    if (!allowWorkspaceChange()) return false;
+    const targetKey = normalizeWsKey(trimmed);
+    const sameWorkspace = targetKey === normalizeWsKey(workingDirRef.current);
+    if (!sameWorkspace && !allowWorkspaceChange()) return false;
     userInteractedRef.current = true;
-    workspaceSwitchPending.current = true;
-    setWorkspaceError('');
-    try {
-      await bridge.selectWorkspace(trimmed);
-      unhideWorkspace(trimmed);
-      return true;
-    } catch (error) {
-      setWorkspaceError(error instanceof Error ? error.message : String(error));
-      return false;
-    } finally {
-      workspaceSwitchPending.current = false;
+    expandWorkspaceIfCollapsed(trimmed);
+    let selectedPath = trimmed;
+    if (!sameWorkspace) {
+      workspaceSwitchPending.current = true;
+      setWorkspaceError('');
+      try {
+        selectedPath = await bridge.selectWorkspace(trimmed);
+        unhideWorkspace(selectedPath);
+      } catch (error) {
+        setWorkspaceError(error instanceof Error ? error.message : String(error));
+        return false;
+      } finally {
+        workspaceSwitchPending.current = false;
+      }
     }
-  }, [allowWorkspaceChange, unhideWorkspace, workingDir]);
+    if (!opts?.skipAutoSwitchChat) {
+      const currentChat = chatsRef.current.find(c => c.id === activeChatIdRef.current);
+      const currentChatMatches = Boolean(
+        currentChat &&
+        normalizeWsKey(currentChat.workingDir) === normalizeWsKey(selectedPath),
+      );
+      if (!currentChatMatches) {
+        const nextChatId = selectChatForWorkspace({
+          workspaceDir: selectedPath,
+          chats: chatsRef.current,
+          lastChatByWorkspace: lastChatByWorkspaceRef.current,
+          deletedIds: deletedChatIds.current,
+          storedIds: storedIdsRef.current,
+        });
+        if (nextChatId) {
+          void handleSelectChatRef.current(nextChatId, { skipWorkspaceSync: true });
+        } else {
+          void handleNewChatRef.current(selectedPath, { skipWorkspaceSelect: true });
+        }
+      }
+    }
+    return true;
+  }, [allowWorkspaceChange, expandWorkspaceIfCollapsed, unhideWorkspace]);
 
   const handleNewChat = useCallback(
-    async (targetWorkspaceDir?: string) => {
+    async (targetWorkspaceDir?: string, opts?: { skipWorkspaceSelect?: boolean }) => {
       if (newChatPending.current) return;
       newChatPending.current = true;
       setNewChatError('');
       const explicitDir = targetWorkspaceDir?.trim();
       let dirToUse: string | undefined;
       try {
-        if (explicitDir && !await handleSelectWorkspace(explicitDir)) return;
-        const created = await bridge.newChat(bridge.getActiveWorkingDir() || workingDir || undefined);
+        if (explicitDir && !opts?.skipWorkspaceSelect) {
+          if (!await handleSelectWorkspace(explicitDir, { skipAutoSwitchChat: true })) return;
+        }
+        const targetDir = explicitDir || bridge.getActiveWorkingDir() || workingDirRef.current || undefined;
+        const created = await bridge.newChat(targetDir);
         if (created === null) return;
         dirToUse = created;
       } catch (error) {
@@ -1015,14 +1007,15 @@ export default function App() {
       setActiveChatId('__companion__');
       activeChatIdRef.current = '__companion__';
     },
-    [createChat, workingDir, handleSelectWorkspace, setActiveTab, setSidebarOpen],
+    [createChat, handleSelectWorkspace, setActiveTab, setSidebarOpen],
   );
+  useLayoutEffect(() => { handleNewChatRef.current = handleNewChat; }, [handleNewChat]);
 
   // A -> B -> A can leave two requests for A in flight. Only the latest
   // selection may clear its spinner or restore a previous session on failure.
   const selectionVersion = useRef(0);
   const handleSelectChat = useCallback(
-    async (id: string) => {
+    async (id: string, opts?: { skipWorkspaceSync?: boolean }) => {
       setActiveTab('chat');
       if (window.matchMedia('(max-width: 740px)').matches) setSidebarOpen(false);
       if (id === activeChatIdRef.current && chatError?.id !== id) return;
@@ -1046,7 +1039,7 @@ export default function App() {
         loadingChatIdRef.current = id;
         setLoadingChatId(id);
         try {
-          const created = await bridge.newChat(draft.workingDir || workingDir || undefined);
+          const created = await bridge.newChat(draft.workingDir || workingDirRef.current || undefined);
           if (created !== null && selectionVersion.current === version) ownedSessionIdRef.current = '';
         } catch (error) {
           if (selectionVersion.current !== version || activeChatIdRef.current !== id) return;
@@ -1055,7 +1048,9 @@ export default function App() {
             ? previousChatId : id;
           activeChatIdRef.current = restore;
           setActiveChatId(restore);
-          setChatError({ id: restore, message, retryId: id });
+          if (!dismissedChatErrorsRef.current.isDismissed(restore, message)) {
+            setChatError({ id: restore, message, retryId: id });
+          }
         } finally {
           if (selectionVersion.current === version && loadingChatIdRef.current === id) {
             loadingChatIdRef.current = null;
@@ -1065,26 +1060,49 @@ export default function App() {
         return;
       }
 
-      bridge.saveGuiState({ last_session_id: id }).catch(() => {});
-
       const targetChat = chatsRef.current.find(c => c.id === id);
       if (!targetChat) {
+        rememberWorkspaceChat(workingDirRef.current, id);
         setLoadingChatId(null);
         bridge.setActiveSessionId(id);
         return;
       }
 
+      const targetWs = targetChat.workingDir?.trim();
+      if (!opts?.skipWorkspaceSync && targetWs) {
+        unhideWorkspace(targetWs);
+        expandWorkspaceIfCollapsed(targetWs);
+        if (normalizeWsKey(targetWs) !== normalizeWsKey(workingDirRef.current)) {
+          setWorkingDir(targetWs);
+          bridge.setActiveWorkingDir(targetWs);
+        }
+      }
+      rememberWorkspaceChat(targetWs || workingDirRef.current, id);
+
+      const mustResume = needsBackendResume({
+        chatId: id,
+        ownedSessionId: ownedSessionIdRef.current,
+      });
+
       // Keep cached messages visible, but gate sends until the backend
       // has attached to the selected conversation.
-      loadingChatIdRef.current = !targetChat.isLive || targetChat.messages.length === 0 ? id : null;
+      loadingChatIdRef.current = mustResume || targetChat.messages.length === 0 ? id : null;
       setLoadingChatId(loadingChatIdRef.current);
       try {
-        if (!targetChat.isLive) {
-          // The resume response includes the transcript. A separate history
-          // request would read and send the same data twice.
-          await bridge.resumeChat(id);
+        if (mustResume) {
+          // Always go through `resume_chat` when switching away from the owned
+          // session: parked chats are re-adopted live on the backend without
+          // reloading from disk, and cold chats load + return their transcript.
+          const resumedDir = await bridge.resumeChat(id);
           if (selectionVersion.current === version && activeChatIdRef.current === id) {
-            setChats(prev => prev.map(c => (c.id === id ? { ...c, isLive: true } : c)));
+            setChats(prev => prev.map(c => (
+              c.id === id ? { ...c, isLive: true, workingDir: resumedDir || c.workingDir } : c
+            )));
+            if (resumedDir) {
+              unhideWorkspace(resumedDir);
+              expandWorkspaceIfCollapsed(resumedDir);
+              rememberWorkspaceChat(resumedDir, id);
+            }
           }
         } else {
           bridge.setActiveSessionId(id);
@@ -1093,19 +1111,23 @@ export default function App() {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (selectionVersion.current === version && activeChatIdRef.current === id) {
-          if (!targetChat.isLive && previousChatId && previousChatId !== id && chatsRef.current.some(c => c.id === previousChatId)) {
+          if (mustResume && previousChatId && previousChatId !== id && chatsRef.current.some(c => c.id === previousChatId)) {
             // The backend is still attached to the chat we came from. Showing the chat that failed to open while
             // it stays attached sends every message to the wrong conversation, so go back to the one it has.
+            const prevChat = chatsRef.current.find(c => c.id === previousChatId);
             setActiveChatId(previousChatId);
             activeChatIdRef.current = previousChatId;
             bridge.setActiveSessionId(previousChatId);
-            bridge.saveGuiState({ last_session_id: previousChatId }).catch(() => {});
-            setChatError({
-              id: previousChatId,
-              message: isAr ? `تعذر فتح المحادثة: ${message}` : `Could not open that chat: ${message}`,
-              retryId: id,
-            });
-          } else {
+            if (prevChat?.workingDir) {
+              setWorkingDir(prevChat.workingDir);
+              bridge.setActiveWorkingDir(prevChat.workingDir);
+            }
+            rememberWorkspaceChat(prevChat?.workingDir || workingDirRef.current, previousChatId);
+            const displayMessage = isAr ? `تعذر فتح المحادثة: ${message}` : `Could not open that chat: ${message}`;
+            if (!dismissedChatErrorsRef.current.isDismissed(previousChatId, displayMessage)) {
+              setChatError({ id: previousChatId, message: displayMessage, retryId: id });
+            }
+          } else if (!dismissedChatErrorsRef.current.isDismissed(id, message)) {
             setChatError({ id, message });
           }
         }
@@ -1116,8 +1138,9 @@ export default function App() {
         }
       }
     },
-    [chatError?.id, workingDir, isAr, setActiveTab, setSidebarOpen],
+    [chatError?.id, expandWorkspaceIfCollapsed, isAr, rememberWorkspaceChat, setActiveTab, setSidebarOpen, unhideWorkspace],
   );
+  useLayoutEffect(() => { handleSelectChatRef.current = handleSelectChat; }, [handleSelectChat]);
 
   // Opens the chat chosen at startup once it is in the list (the list update and this render are separate).
   useEffect(() => {
@@ -1145,6 +1168,23 @@ export default function App() {
     });
   }, [startupChatId, chats, handleSelectChat]);
 
+  const handleToggleWorkspaceCollapse = useCallback((wsPath: string, collapsed: boolean) => {
+    const key = normalizeWsKey(wsPath);
+    if (!key) return;
+    setCollapsedWorkspaces(prev =>
+      collapsed
+        ? (prev.some(path => normalizeWsKey(path) === key) ? prev : [...prev, wsPath])
+        : prev.filter(path => normalizeWsKey(path) !== key),
+    );
+    bridge.collapseWorkspace(wsPath, collapsed).catch(() => {});
+  }, []);
+
+  const handleSetAllWorkspacesCollapsed = useCallback((paths: string[], collapsed: boolean) => {
+    const next = collapsed ? paths : [];
+    setCollapsedWorkspaces(next);
+    bridge.saveGuiState({ collapsed_workspaces: next }).catch(() => {});
+  }, []);
+
   const handlePinWorkspace = useCallback(async (wsPath: string, pin: boolean) => {
     const key = normalizeWsKey(wsPath);
     setWorkspaceError('');
@@ -1169,6 +1209,8 @@ export default function App() {
       setHiddenWorkspaces(prev => (prev.some(w => normalizeWsKey(w) === key) ? prev : [...prev, wsPath]));
       setSavedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
       setPinnedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
+      setCollapsedWorkspaces(prev => prev.filter(path => normalizeWsKey(path) !== key));
+      lastChatByWorkspaceRef.current = removeWorkspaceFromLastChatMap(lastChatByWorkspaceRef.current, wsPath);
       if (normalizeWsKey(bridge.getActiveWorkingDir()) === key) bridge.setActiveWorkingDir('');
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
@@ -1235,7 +1277,10 @@ export default function App() {
     setSessionActionError('');
     try {
       const result = await bridge.deleteChat(id);
-      if (id !== '__companion__') deletedChatIds.current.add(id);
+      if (id !== '__companion__') {
+        deletedChatIds.current.add(id);
+        lastChatByWorkspaceRef.current = removeChatIdFromLastChatMap(lastChatByWorkspaceRef.current, id);
+      }
       const previousOwned = ownedSessionIdRef.current;
       if (result.reset_owned) ownedSessionIdRef.current = '';
       if (pinnedChatsRef.current.includes(id)) {
@@ -1481,6 +1526,9 @@ export default function App() {
               savedWorkspaces={savedWorkspaces}
               hiddenWorkspaces={hiddenWorkspaces}
               pinnedWorkspaces={pinnedWorkspaces}
+              collapsedWorkspaces={collapsedWorkspaces}
+              onToggleWorkspaceCollapse={handleToggleWorkspaceCollapse}
+              onSetAllWorkspacesCollapsed={handleSetAllWorkspacesCollapsed}
               onPinWorkspace={handlePinWorkspace}
               onRemoveWorkspace={handleRemoveWorkspace}
               onSelectWorkspace={handleSelectWorkspace}
@@ -1500,9 +1548,26 @@ export default function App() {
               {chatError?.id === activeChatId && (
                 <div className="ac-inline-error">
                   <span role="alert">{chatError.message}</span>
-                  <button type="button" onClick={() => handleSelectChat(chatError.retryId ?? chatError.id)}>
-                    {isAr ? 'إعادة المحاولة' : 'Retry'}
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dismissedChatErrorsRef.current.clear();
+                        void handleSelectChat(chatError.retryId ?? chatError.id);
+                      }}
+                    >
+                      {isAr ? 'إعادة المحاولة' : 'Retry'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dismissedChatErrorsRef.current.dismiss(chatError.id, chatError.message);
+                        setChatError(null);
+                      }}
+                    >
+                      {isAr ? 'إغلاق' : 'Dismiss'}
+                    </button>
+                  </div>
                 </div>
               )}
               <PanelBoundary resetKey={activeChat?.draftKey || activeChat?.id || activeChatId} label={isAr ? 'المحادثة' : 'Conversation'}>

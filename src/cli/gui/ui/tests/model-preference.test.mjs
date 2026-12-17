@@ -35,3 +35,13 @@ test('only moves a chat to a model it can serve', () => {
   assert.equal(m.needsPreferredModel(pref, '', ['b']), false);
   assert.equal(m.needsPreferredModel(null, 'graphrouter', ['b']), false);
 });
+
+test('per-workspace preferences isolate projects while falling back to the global pick', () => {
+  const s = memory();
+  m.savePreferredModel(s, { model: 'claude-sonnet' }, 'C:\\Projects\\Alpha');
+  m.savePreferredModel(s, { model: 'gemini-2.5-pro' }, 'C:\\Projects\\Beta');
+  assert.deepEqual(m.loadPreferredModel(s, 'c:/projects/alpha/'), { model: 'claude-sonnet' });
+  assert.deepEqual(m.loadPreferredModel(s, 'C:\\Projects\\Beta'), { model: 'gemini-2.5-pro' });
+  // A brand-new workspace with no saved pick inherits the most recent global choice.
+  assert.deepEqual(m.loadPreferredModel(s, 'C:\\Projects\\Gamma'), { model: 'gemini-2.5-pro' });
+});
