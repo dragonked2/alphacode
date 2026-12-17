@@ -25,6 +25,7 @@ impl OwnedChat {
         });
         self.busy = false;
         self.live_thinking.active = false;
+        self.live_status_detail = None;
         self.input_request = None;
         self.turn_started_at = None;
         self.turn_started_epoch_ms = None;

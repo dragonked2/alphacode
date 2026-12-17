@@ -182,7 +182,7 @@ impl MultiProvider {
         }
 
         let already_has_bedrock = self.bedrock_provider().is_some();
-        if !already_has_bedrock && bedrock::BedrockProvider::has_credentials() {
+        if !already_has_bedrock && bedrock::BedrockProvider::is_available() {
             crate::logging::info("Hot-initialized AWS Bedrock provider after login");
             let bedrock = Arc::new(bedrock::BedrockProvider::new());
             newly_initialized.push((

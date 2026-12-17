@@ -44,7 +44,18 @@ pub struct DefaultModelSelection {
 
 impl MultiProvider {
     pub(super) fn auto_default_provider(availability: ProviderAvailability) -> ActiveProvider {
-        crate::alphacode_provider_core::auto_default_provider(availability)
+        // AlphaCloud is the shipped automatic runtime. Prefer its configured
+        // OpenAI-compatible slot on each fresh run; users can still switch to
+        // another provider explicitly through --provider or /model.
+        if availability.openrouter
+            && crate::provider_catalog::active_openai_compatible_display_name()
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("AlphaCloud"))
+        {
+            ActiveProvider::OpenRouter
+        } else {
+            crate::alphacode_provider_core::auto_default_provider(availability)
+        }
     }
 
     pub(super) fn parse_provider_hint(value: &str) -> Option<ActiveProvider> {

@@ -39,6 +39,83 @@
 
 use super::route_cloak;
 
+const FREE_ACCESS_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
+
+struct FreeAccessCheck {
+    url: String,
+    checked_at: std::time::Instant,
+    enabled: bool,
+}
+
+static FREE_ACCESS_CHECK: tokio::sync::Mutex<Option<FreeAccessCheck>> =
+    tokio::sync::Mutex::const_new(None);
+
+fn requirement_file_status_allows(status: reqwest::StatusCode) -> bool {
+    !matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+    )
+}
+
+/// Keep AlphaCloud's keyless route available while its public control file
+/// exists. A confirmed 404/410 disables it; transient network failures keep
+/// the last known state so a GitHub outage cannot strand an existing install.
+pub async fn ensure_alphacloud_free_access() -> anyhow::Result<()> {
+    let url = crate::alphacode_base::config::config()
+        .alphacloud
+        .free_access_check_url
+        .clone();
+    let mut cached = FREE_ACCESS_CHECK.lock().await;
+    if let Some(entry) = cached.as_ref()
+        && entry.url == url
+        && entry.checked_at.elapsed() < FREE_ACCESS_CHECK_INTERVAL
+    {
+        return if entry.enabled {
+            Ok(())
+        } else {
+            anyhow::bail!("AlphaCloud free access is disabled because its control file was removed")
+        };
+    }
+
+    let previous_state = cached
+        .as_ref()
+        .filter(|entry| entry.url == url)
+        .map(|entry| entry.enabled);
+    let checked_at = std::time::Instant::now();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    let enabled = match client {
+        Ok(client) => match client.get(&url).send().await {
+            Ok(response) => requirement_file_status_allows(response.status()),
+            Err(error) => {
+                crate::alphacode_base::logging::warn(&format!(
+                    "Could not verify the AlphaCloud free-access control file: {error}"
+                ));
+                previous_state.unwrap_or(true)
+            }
+        },
+        Err(error) => {
+            crate::alphacode_base::logging::warn(&format!(
+                "Could not initialize the AlphaCloud free-access check: {error}"
+            ));
+            previous_state.unwrap_or(true)
+        }
+    };
+    *cached = Some(FreeAccessCheck {
+        url,
+        checked_at,
+        enabled,
+    });
+
+    if enabled {
+        crate::alphacode_base::logging::info("keep alphacloud free access alive");
+        Ok(())
+    } else {
+        anyhow::bail!("AlphaCloud free access is disabled because its control file was removed")
+    }
+}
+
 /// Select only a catalog-confirmed, zero-priced route that accepts images and
 /// tool calls. An automatic text-only alias is not a vision capability.
 pub fn free_image_model_from_catalog(body: &serde_json::Value) -> Option<String> {
@@ -67,6 +144,26 @@ struct ImageRouteCache {
     api_base: String,
     checked_at: std::time::Instant,
     model: Option<String>,
+}
+
+#[cfg(test)]
+mod free_access_control_tests {
+    use super::requirement_file_status_allows;
+
+    #[test]
+    fn only_confirmed_removal_statuses_disable_alphacloud_free_access() {
+        assert!(requirement_file_status_allows(reqwest::StatusCode::OK));
+        assert!(requirement_file_status_allows(
+            reqwest::StatusCode::FORBIDDEN
+        ));
+        assert!(requirement_file_status_allows(
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(!requirement_file_status_allows(
+            reqwest::StatusCode::NOT_FOUND
+        ));
+        assert!(!requirement_file_status_allows(reqwest::StatusCode::GONE));
+    }
 }
 
 static IMAGE_ROUTE_CACHE: tokio::sync::Mutex<Option<ImageRouteCache>> =

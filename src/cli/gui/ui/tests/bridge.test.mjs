@@ -1148,3 +1148,66 @@ test('context usage belongs to the selected session and only changes notify', as
   assert.equal(bridge.getTokenMetrics().contextMax, null);
   off();
 });
+
+test('resumeChat syncs activeWorkingDir from the resumed chat workspace', async t => {
+  const bridge = await loadBridge('resume-sync-workspace');
+  t.after(() => bridge.stopPolling());
+  const dirs = [];
+  bridge.setActiveWorkingDir('/repo/a');
+  const off = bridge.onWorkingDir(dir => dirs.push(dir));
+  bridge.request = async payload => {
+    if (payload.action === 'resume_chat') {
+      return {
+        ok: true,
+        action: 'resume_chat',
+        session_id: 'chat-b',
+        resumed_live: true,
+        working_dir: '/repo/b',
+        transcript: { message_count: 1, messages: [{ role: 'user', text: 'hi' }] },
+      };
+    }
+    return { ok: true };
+  };
+  const returnedDir = await bridge.resumeChat('chat-b');
+  assert.equal(returnedDir, '/repo/b');
+  assert.equal(bridge.getActiveWorkingDir(), '/repo/b');
+  assert.equal(dirs.at(-1), '/repo/b');
+  off();
+});
+
+test('live_status_detail surfaces retry progress on the streaming assistant message', async t => {
+  const bridge = await loadBridge('live-retry-status');
+  t.after(() => bridge.stopPolling());
+  const sent = [];
+  const messages = [];
+  bridge.ws = { readyState: WebSocket.OPEN, send: wire => sent.push(JSON.parse(wire)) };
+  bridge.onMessage(message => messages.push(message));
+  bridge.sendMessage('hello', '', 'Auto');
+  const common = {
+    action: 'live_status',
+    owned_session_id: 'local-session',
+    client_prompt_id: sent[0].request_id,
+    owned_busy: true,
+    live_reply: '',
+  };
+  bridge.handleBackendResponse({
+    ...common,
+    owned_snapshot_seq: 1,
+    live_status_detail: 'Connection failed — retrying (2/4) in 2s…',
+  });
+  assert.equal(messages.at(-1).statusDetail, 'Connection failed — retrying (2/4) in 2s…');
+  bridge.handleBackendResponse({
+    ...common,
+    owned_snapshot_seq: 2,
+    live_status_detail: 'Connection failed — retrying (3/4) in 4s…',
+  });
+  assert.equal(messages.at(-1).statusDetail, 'Connection failed — retrying (3/4) in 4s…');
+  bridge.handleBackendResponse({
+    ...common,
+    owned_snapshot_seq: 3,
+    live_reply: 'Recovered answer',
+    live_status_detail: null,
+  });
+  assert.equal(messages.at(-1).statusDetail, undefined);
+  assert.equal(messages.at(-1).content, 'Recovered answer');
+});

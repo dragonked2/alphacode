@@ -50,6 +50,7 @@ import { OUTPUT_PAGE_SIZE } from '../../utils/outputPage';
 import { ConversationSearch, HISTORY_PAGE, historyRange, promptsForPage, searchMatchIndex } from '../../utils/conversationSearch';
 import { FollowFrame, ScrollFollower } from '../../utils/scrollFollow';
 import { elapsedLabel, formatElapsed } from '../../utils/turnTiming';
+import { classifyErrorRecovery } from '../../utils/errorRecovery';
 import { ToolCallsCard } from '../tools';
 
 interface ConversationViewProps {
@@ -1055,6 +1056,8 @@ export function ConversationView({
               workingDir={effectiveWorkingDir}
               retryPrompt={previousPrompts[idx]}
               onOpenProviderSettings={openProviderSettings}
+              onCompactContext={onRunSessionCommand && !sessionActionsDisabled ? () => onRunSessionCommand('/compact') : undefined}
+              onPickWorkspace={handleOpenProjectFolder}
               highlightQuery={searchOpen && matchingMsgSet.has(msg.id) ? deferredSearchQuery : undefined}
               isActiveMatch={
                 searchOpen && activeMatchId === msg.id
@@ -1279,16 +1282,20 @@ function ErrorAlertCard({
   rawContent,
   retryPrompt,
   onOpenProviderSettings,
+  onCompactContext,
+  onPickWorkspace,
 }: {
   rawContent: string;
   retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
+  onCompactContext?: () => void;
+  onPickWorkspace?: () => void;
 }) {
   const { lang } = useTranslation();
   const isAr = lang === 'ar';
   const [copiedError, setCopiedError] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
-  const providerIssue = /provider|api[ _-]?key|model (?:is |was )?(?:unavailable|not found)|rate limit|quota|billing|unauthorized|\b(?:401|429)\b/i.test(rawContent);
+  const { isProviderIssue, isContextLimit, isWorkspaceIssue } = classifyErrorRecovery(rawContent);
 
   const cleanedMessage = rawContent.replace(/^⚠️\s*/, '').trim() || (isAr ? 'حدث خطأ غير متوقع.' : 'An unexpected error occurred.');
 
@@ -1371,7 +1378,39 @@ function ErrorAlertCard({
           </button>
         )}
 
-        {providerIssue && <>
+        {isContextLimit && onCompactContext && (
+          <button
+            type="button"
+            onClick={onCompactContext}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer hover:bg-[var(--ac-control-hover)]"
+            style={{
+              background: 'var(--ac-bg-elevated)',
+              borderColor: 'var(--ac-border)',
+              color: 'var(--ac-text)',
+            }}
+          >
+            <Minimize2 size={12} style={{ color: 'var(--ac-gold)' }} />
+            <span>{isAr ? 'ضغط السياق' : 'Compact Context'}</span>
+          </button>
+        )}
+
+        {isWorkspaceIssue && onPickWorkspace && (
+          <button
+            type="button"
+            onClick={onPickWorkspace}
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer hover:bg-[var(--ac-control-hover)]"
+            style={{
+              background: 'var(--ac-bg-elevated)',
+              borderColor: 'var(--ac-border)',
+              color: 'var(--ac-text)',
+            }}
+          >
+            <FolderOpen size={12} style={{ color: 'var(--ac-gold)' }} />
+            <span>{isAr ? 'فتح مجلد' : 'Open Folder'}</span>
+          </button>
+        )}
+
+        {isProviderIssue && <>
         <button
           type="button"
           onClick={dispatchOpenModelPicker}
@@ -1410,6 +1449,8 @@ const MessageBubble = React.memo(function MessageBubble({
   workingDir,
   retryPrompt,
   onOpenProviderSettings,
+  onCompactContext,
+  onPickWorkspace,
   highlightQuery,
   isActiveMatch = false,
   entering = false,
@@ -1419,6 +1460,8 @@ const MessageBubble = React.memo(function MessageBubble({
   workingDir: string;
   retryPrompt?: ChatMessage;
   onOpenProviderSettings: () => void;
+  onCompactContext?: () => void;
+  onPickWorkspace?: () => void;
   highlightQuery?: string;
   isActiveMatch?: boolean;
   /** A message that arrived after the chat settled: it eases in. Loaded history does not animate. */
@@ -1533,6 +1576,8 @@ const MessageBubble = React.memo(function MessageBubble({
             rawContent={cleanContent}
             retryPrompt={retryPrompt}
             onOpenProviderSettings={onOpenProviderSettings}
+            onCompactContext={onCompactContext}
+            onPickWorkspace={onPickWorkspace}
           />
         ) : (
           (bubbleText.trim().length > 0 || (!isUser && message.isStreaming)) && (
@@ -1577,6 +1622,32 @@ const MessageBubble = React.memo(function MessageBubble({
                     />
                   )}
                 </>
+              ) : message.statusDetail && /retry|failed|reconnect/i.test(message.statusDetail) ? (
+                <div
+                  role="status"
+                  className="inline-flex flex-wrap items-center gap-2.5 px-3 py-2 rounded-xl border text-xs"
+                  style={{
+                    background: 'var(--ac-warning-bg)',
+                    borderColor: 'var(--ac-border)',
+                    color: 'var(--ac-warning)',
+                  }}
+                >
+                  <Loader2 size={13} aria-hidden="true" className="animate-spin shrink-0" />
+                  <span className="font-medium">{message.statusDetail}</span>
+                  <button
+                    type="button"
+                    onClick={dispatchOpenModelPicker}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer hover:bg-[var(--ac-control-hover)]"
+                    style={{
+                      background: 'var(--ac-bg-elevated)',
+                      borderColor: 'var(--ac-border)',
+                      color: 'var(--ac-text)',
+                    }}
+                  >
+                    <Cpu size={11} aria-hidden="true" style={{ color: 'var(--ac-gold)' }} />
+                    <span>{isAr ? 'تغيير النموذج' : 'Switch Model'}</span>
+                  </button>
+                </div>
               ) : (
                 <div className="flex items-center gap-2.5 py-0.5 text-xs select-none" style={{ color: 'var(--ac-text-muted)' }}>
                   <span className="inline-flex items-center gap-1">
@@ -1585,9 +1656,11 @@ const MessageBubble = React.memo(function MessageBubble({
                     <span className="w-1.5 h-1.5 rounded-full bg-[var(--ac-gold)] ac-typing-dot" style={{ animationDelay: '320ms' }} />
                   </span>
                   <span>
-                    {structuredThinking
-                      ? isAr ? 'يفكر في الإجابة…' : 'Thinking…'
-                      : isAr ? 'جاري التحضير والكتابة…' : 'AlphaCode is typing…'}
+                    {message.statusDetail
+                      ? message.statusDetail
+                      : structuredThinking
+                        ? isAr ? 'يفكر في الإجابة…' : 'Thinking…'
+                        : isAr ? 'جاري التحضير والكتابة…' : 'AlphaCode is typing…'}
                   </span>
                 </div>
               )}
@@ -1616,6 +1689,8 @@ const MessageBubble = React.memo(function MessageBubble({
             rawContent={partialFailure}
             retryPrompt={retryPrompt}
             onOpenProviderSettings={onOpenProviderSettings}
+            onCompactContext={onCompactContext}
+            onPickWorkspace={onPickWorkspace}
           />
         )}
 

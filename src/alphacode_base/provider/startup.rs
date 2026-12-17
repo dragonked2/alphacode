@@ -128,7 +128,15 @@ impl MultiProvider {
             .auth_status()
             .assessment_for_provider(crate::provider_catalog::CURSOR_LOGIN_PROVIDER)
             .is_available();
-        let has_bedrock_creds = bedrock::BedrockProvider::has_credentials();
+        let has_bedrock_creds = bedrock::BedrockProvider::is_available();
+        if !has_bedrock_creds
+            && !bedrock::BedrockProvider::is_compiled_in()
+            && bedrock::BedrockProvider::has_credentials()
+        {
+            crate::logging::info(
+                "AWS Bedrock credentials detected, but this binary was built without `--features bedrock`; skipping Bedrock initialization.",
+            );
+        }
         let has_openrouter_creds = openrouter::has_credentials();
         // Muse.ai is "available" when Alphacode holds a captured account
         // session. The check is a local file read: no network, no subprocess.
@@ -330,9 +338,13 @@ impl MultiProvider {
         } else if let Some(pref) = provider_state.default_provider_key() {
             if let Some(selection) = provider_state.default_provider_selection() {
                 let preferred = selection.active_provider();
-                let is_configured = provider_state
-                    .preferred_provider_is_configured(availability)
-                    .unwrap_or(false);
+                let is_alphacloud = pref.eq_ignore_ascii_case(
+                    crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID,
+                );
+                let is_configured = is_alphacloud
+                    || provider_state
+                        .preferred_provider_is_configured(availability)
+                        .unwrap_or(false);
                 if is_configured {
                     active = preferred;
                     crate::logging::info(&format!(

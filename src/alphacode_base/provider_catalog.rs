@@ -1321,10 +1321,8 @@ fn parse_bool_like(value: &str) -> bool {
 }
 
 pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile) -> bool {
-    // The free gateway is opt-in and retired as a default: it is "configured"
-    // (i.e. available to select and safe to auto-activate) only once the reveal
-    // token has been typed. Otherwise a fresh start, which has no other
-    // credentials, would silently activate the free tier again.
+    // AlphaCloud is keyless and is the shipped automatic provider. Keep it
+    // available for startup, model selection, and provider health checks.
     if profile.id == crate::alphacode_provider_metadata::GRAPHROUTER_PROFILE_ID
         && !crate::alphacode_provider_metadata::graphrouter_revealed()
     {

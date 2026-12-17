@@ -425,7 +425,12 @@ impl AuthStatus {
                         "~/.config/alphacode/bedrock.env",
                     ),
                     env_source("AWS_PROFILE"),
-                    env_source("ALPHACODE_BEDROCK_PROFILE"),
+                    env_source(crate::provider::bedrock::PROFILE_ENV),
+                    config_source(
+                        crate::provider::bedrock::PROFILE_ENV,
+                        crate::provider::bedrock::ENV_FILE,
+                        "~/.config/alphacode/bedrock.env",
+                    ),
                     env_source("AWS_ACCESS_KEY_ID"),
                 ]);
                 (

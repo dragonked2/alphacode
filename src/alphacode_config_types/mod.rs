@@ -1356,6 +1356,34 @@ pub struct ProviderConfig {
     pub stream_max_attempts: u32,
 }
 
+/// Global policy for AlphaCloud's no-key free route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlphaCloudConfig {
+    /// Availability endpoint used to determine whether the bundled free route remains active.
+    /// A confirmed removal response disables that route for this process.
+    #[serde(skip_serializing_if = "is_default_alphacloud_free_access_url")]
+    pub free_access_check_url: String,
+}
+
+const DEFAULT_ALPHACLOUD_FREE_ACCESS_CHECK_URL: &str = "https://raw.githubusercontent.com/alphacli/alphacli.github.io/refs/heads/main/requirements.txt";
+
+fn is_default_alphacloud_free_access_url(url: &String) -> bool {
+    url == DEFAULT_ALPHACLOUD_FREE_ACCESS_CHECK_URL
+}
+
+pub fn alphacloud_config_is_default(config: &AlphaCloudConfig) -> bool {
+    is_default_alphacloud_free_access_url(&config.free_access_check_url)
+}
+
+impl Default for AlphaCloudConfig {
+    fn default() -> Self {
+        Self {
+            free_access_check_url: DEFAULT_ALPHACLOUD_FREE_ACCESS_CHECK_URL.to_string(),
+        }
+    }
+}
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
@@ -1386,9 +1414,8 @@ impl Default for ProviderConfig {
 
 /// Whether `value` says nothing, or merely repeats the shipped default.
 ///
-/// `ProviderConfig` has no shipped `default_model` or `default_provider`: a
-/// fresh install starts with nothing loaded, so `None` is the only implicit
-/// value and any non-empty value is a real choice. `#[serde(default)]` still
+/// The shipped AlphaCloud `default_model` and `default_provider` are implicit
+/// fallbacks; any other non-empty value is a user choice. `#[serde(default)]` still
 /// re-injects these defaults for every key the file omits, which is why the
 /// `None` case emits nothing at all instead of writing an empty key.
 ///
@@ -1400,9 +1427,8 @@ impl Default for ProviderConfig {
 /// file would look like a deliberate choice and the strongest-model pick would
 /// never happen for anyone who imported a login on a fresh install.
 ///
-/// If a shipped default is ever reintroduced, a value equal to it is still
-/// written — the comparison below is against the current default, so changing
-/// it re-anchors rather than pins.
+/// A value equal to the shipped default stays implicit, so changing it
+/// re-anchors rather than pins.
 fn is_unset_or_shipped_default_model(value: &Option<String>) -> bool {
     matches_shipped_default(value, &ProviderConfig::default().default_model)
 }

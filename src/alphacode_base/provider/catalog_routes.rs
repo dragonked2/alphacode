@@ -101,11 +101,14 @@ pub fn simplified_model_routes_for_picker(
 
         let (provider, api_method, available, detail) =
             if super::bedrock::BedrockProvider::is_bedrock_model_id(&model) {
+                let compiled_in = super::bedrock::BedrockProvider::is_compiled_in();
                 (
                     "AWS Bedrock".to_string(),
                     "bedrock".to_string(),
-                    auth.bedrock != AuthState::NotConfigured,
-                    if auth.bedrock == AuthState::NotConfigured {
+                    compiled_in && auth.bedrock != AuthState::NotConfigured,
+                    if !compiled_in {
+                        super::bedrock::NO_AWS_SDK_SUPPORT.to_string()
+                    } else if auth.bedrock == AuthState::NotConfigured {
                         "no Bedrock credentials or region; run /login bedrock".to_string()
                     } else {
                         String::new()
@@ -645,9 +648,12 @@ fn append_cursor_routes(provider: &MultiProvider, routes: &mut Vec<ModelRoute>) 
 /// AWS Bedrock models and inference profiles, including the
 /// credentials-configured-but-uninitialized case.
 fn append_bedrock_routes(provider: &MultiProvider, routes: &mut Vec<ModelRoute>) {
+    if !bedrock::BedrockProvider::is_compiled_in() {
+        return;
+    }
     if let Some(bedrock) = provider.bedrock_provider() {
         routes.extend(bedrock.model_routes());
-    } else if bedrock::BedrockProvider::has_credentials() {
+    } else if bedrock::BedrockProvider::is_available() {
         let bedrock = bedrock::BedrockProvider::new();
         routes.extend(bedrock.model_routes().into_iter().map(|mut route| {
             if route.detail.trim().is_empty() {

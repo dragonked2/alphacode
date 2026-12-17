@@ -19,6 +19,8 @@ export interface ChatMessage {
   timestamp: number;
   thinking?: string;
   thinkingActive?: boolean;
+  /** Transient live transport/retry phase while streaming (e.g. "Connection failed — retrying (2/4) in 2s…"). */
+  statusDetail?: string;
   toolCalls?: ToolCall[];
   images?: string[];
   isStreaming?: boolean;
@@ -511,6 +513,7 @@ export interface GuiStatePayload {
   collapsed_workspaces?: string[];
   pinned_chats?: string[];
   last_session_id?: string | null;
+  last_chat_by_workspace?: Record<string, string | null>;
   theme?: 'dark' | 'light';
   lang?: 'en' | 'ar';
   font_size?: number;
@@ -2011,6 +2014,10 @@ class BridgeService {
     }
 
     const ownedError = isOwnedActive && typeof data.owned_error === 'string' ? data.owned_error.trim() : '';
+    const statusDetail =
+      effectiveBusy && isOwnedActive && typeof data.live_status_detail === 'string' && data.live_status_detail.trim()
+        ? data.live_status_detail.trim()
+        : undefined;
     const sessionDetailError =
       !ownedError &&
       !data.input_request &&
@@ -2064,6 +2071,7 @@ class BridgeService {
       thinkingActive,
       effectiveBusy,
       completed,
+      statusDetail: statusDetail ?? null,
       workDurationMs: !effectiveBusy ? this.turnTiming.durationMs : null,
       workOutcome: !effectiveBusy ? this.turnTiming.outcome : null,
     });
@@ -2105,6 +2113,7 @@ class BridgeService {
       timestamp: Date.now(),
       thinking: thinkingText,
       thinkingActive,
+      statusDetail,
       toolCalls,
       images: images.length > 0 ? images : undefined,
       isStreaming: effectiveBusy,
@@ -2252,7 +2261,7 @@ class BridgeService {
   private rememberModel(model: string, route?: ModelRouteOption) {
     const pick: PreferredModel = { model, ...(route ? { route: { provider: route.provider, method: route.method } } : {}) };
     this.preferredModel = pick;
-    savePreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage, pick);
+    savePreferredModel(typeof localStorage === 'undefined' ? undefined : localStorage, pick, this.activeWorkingDir);
   }
 
   /** A chat opened after you picked a model starts on that model, not on the configured default. */
@@ -2449,7 +2458,7 @@ class BridgeService {
     };
   }
 
-  async resumeChat(sessionId: string): Promise<void> {
+  async resumeChat(sessionId: string): Promise<string | undefined> {
     const version = ++this.selectionVersion;
     this.submittedPromptId = undefined;
     this.publishInputRequest(null);
@@ -2463,8 +2472,17 @@ class BridgeService {
     }
     this.activeSessionId = sessionId;
 
-    const res = await this.request({ action: 'resume_chat', session_id: sessionId });
-    if (version !== this.selectionVersion || this.activeSessionId !== sessionId) return;
+    const res = await this.request<{ working_dir?: string | null; transcript?: unknown; session_id?: string }>({
+      action: 'resume_chat',
+      session_id: sessionId,
+    });
+    if (version !== this.selectionVersion || this.activeSessionId !== sessionId) return undefined;
+    const resumedWorkingDir = typeof res.working_dir === 'string' && res.working_dir.trim()
+      ? res.working_dir.trim()
+      : undefined;
+    if (resumedWorkingDir) {
+      this.setActiveWorkingDir(resumedWorkingDir);
+    }
     this.updateOwnedSessionId(sessionId);
     this.minValidStatusSeq = this.statusSeq;
     this.resetAssistantSnapshot();
@@ -2480,6 +2498,7 @@ class BridgeService {
     if (!res.transcript) {
       await this.fetchTranscript(sessionId);
     }
+    return resumedWorkingDir;
   }
 
   fetchStoredSessions(limit = 400) {
@@ -3389,6 +3408,13 @@ class BridgeService {
       // Returning quickly to the previous workspace must request fresh files.
       this.workspaceFileCache = undefined;
       this.activeWorkingDir = next;
+      const wsPreferred = loadPreferredModel(
+        typeof localStorage === 'undefined' ? undefined : localStorage,
+        next,
+      );
+      if (wsPreferred) {
+        this.preferredModel = wsPreferred;
+      }
       this.notify(this.workingDirHandlers, h => h(next));
     }
   }

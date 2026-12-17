@@ -744,8 +744,10 @@ impl Bridge {
                 Some(dir.clone())
             }
         } else {
-            prev_working_dir
-                .or_else(|| self.gui_state.active_workspace.clone())
+            self.gui_state
+                .active_workspace
+                .clone()
+                .or(prev_working_dir)
                 .or_else(|| self.gui_state.last_working_dir.clone())
                 .and_then(|d| normalize_existing_dir(&d))
                 .filter(|d| !is_program_install_dir(Path::new(d)))
@@ -771,6 +773,21 @@ impl Bridge {
 }
 
 impl Bridge {
+    fn sync_resumed_chat_workspace(&mut self, session_id: &str, working_dir: Option<&str>) {
+        let sid = session_id.trim();
+        if !sid.is_empty() && sid != OWN_CHAT {
+            self.gui_state.last_session_id = Some(sid.to_string());
+        }
+        if let Some(dir) = working_dir.and_then(normalize_existing_dir)
+            && !user_home_dir_or_install(Path::new(&dir))
+        {
+            self.record_workspace_last_chat(&dir, sid);
+            self.record_workspace_visit(&dir, true);
+        } else if let Err(err) = save_gui_state(&self.gui_state) {
+            eprintln!("[gui] failed to save GUI state after resuming chat {sid}: {err:#}");
+        }
+    }
+
     pub(super) async fn resume_stored_chat(&mut self, id: &str) -> Result<Value> {
         let id = id.trim();
         // A chat that is still live in the background is re-activated, not
@@ -785,29 +802,39 @@ impl Bridge {
             if !self.adopt_parked_chat(parked) {
                 self.ensure_owned_chat();
             }
+            let adopted_dir = self
+                .owned
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .working_dir
+                .clone();
+            self.sync_resumed_chat_workspace(id, adopted_dir.as_deref());
             return Ok(json!({
                 "ok": true,
                 "action": "resume_chat",
                 "session_id": id,
                 "resumed_live": true,
+                "working_dir": adopted_dir,
             }));
         }
         // Re-selecting the chat that is already open is not an error: nothing needs reloading. If its
         // worker has gone away (an idle connection that dropped), reconnect it to the same session.
-        let already_open = self
-            .owned
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .session_id
-            .as_deref()
-            == Some(id);
+        let (already_open, current_dir) = {
+            let owned = self.owned.lock().unwrap_or_else(|error| error.into_inner());
+            (
+                owned.session_id.as_deref() == Some(id),
+                owned.working_dir.clone(),
+            )
+        };
         if already_open && !id.is_empty() {
             self.ensure_owned_chat();
+            self.sync_resumed_chat_workspace(id, current_dir.as_deref());
             return Ok(json!({
                 "ok": true,
                 "action": "resume_chat",
                 "session_id": id,
                 "resumed_live": true,
+                "working_dir": current_dir,
             }));
         }
         let on_disk = is_safe_session_id(id) && crate::session::session_exists(id);
@@ -864,8 +891,9 @@ impl Bridge {
             .or_else(|| self.gui_state.last_working_dir.clone());
         let (client, session_id) =
             connect_owned_chat(working_dir.clone(), restored.session_id.take()).await?;
+        let resumed_id = session_id.clone();
         restored.session_id = Some(session_id);
-        restored.working_dir = working_dir;
+        restored.working_dir = working_dir.clone();
 
         // Keep the previous conversation available until the daemon confirms
         // that the new connection is attached to the requested session. Then
@@ -875,7 +903,12 @@ impl Bridge {
         self.replace_owned_chat(restored);
         self.runtime_for = None;
         self.start_owned_chat(Some(client));
-        Ok(json!({"ok": true, "transcript": transcript_json}))
+        self.sync_resumed_chat_workspace(&resumed_id, working_dir.as_deref());
+        Ok(json!({
+            "ok": true,
+            "transcript": transcript_json,
+            "working_dir": working_dir,
+        }))
     }
 }
 

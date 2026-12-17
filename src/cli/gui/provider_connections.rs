@@ -206,6 +206,11 @@ fn connect_gate(
     key: &str,
     already_configured: bool,
 ) -> ConnectGate {
+    if provider.target == LoginProviderTarget::Bedrock
+        && !crate::provider::bedrock::BedrockProvider::is_compiled_in()
+    {
+        return ConnectGate::Reject(crate::provider::bedrock::NO_AWS_SDK_SUPPORT.to_string());
+    }
     if key.len() > 16_000 || key.contains(['\r', '\n']) {
         return ConnectGate::Reject("Enter a single-line API key".to_string());
     }
@@ -827,6 +832,20 @@ mod tests {
             crate::alphacode_core::env::set_var("ALPHACODE_HOME", prev);
         } else {
             crate::alphacode_core::env::remove_var("ALPHACODE_HOME");
+        }
+    }
+
+    #[test]
+    fn bedrock_connect_gate_respects_compiled_in_feature() {
+        let bedrock = provider_for_id("bedrock").expect("Bedrock login exists");
+        let gate = connect_gate(&bedrock, "api_key", "test-bedrock-key", false);
+        if crate::provider::bedrock::BedrockProvider::is_compiled_in() {
+            assert_eq!(gate, ConnectGate::Proceed);
+        } else {
+            assert_eq!(
+                gate,
+                ConnectGate::Reject(crate::provider::bedrock::NO_AWS_SDK_SUPPORT.to_string())
+            );
         }
     }
 }

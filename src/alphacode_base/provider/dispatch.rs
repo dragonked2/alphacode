@@ -155,6 +155,8 @@ impl MultiProvider {
                     bedrock
                         .complete(messages, tools, system, resume_session_id)
                         .await
+                } else if !bedrock::BedrockProvider::is_compiled_in() {
+                    Err(anyhow::anyhow!(bedrock::NO_AWS_SDK_SUPPORT))
                 } else {
                     Err(anyhow::anyhow!(
                         "AWS Bedrock is not available. Configure AWS credentials and region, or set AWS_PROFILE/AWS_REGION."
@@ -336,6 +338,8 @@ impl MultiProvider {
                             resume_session_id,
                         )
                         .await
+                } else if !bedrock::BedrockProvider::is_compiled_in() {
+                    Err(anyhow::anyhow!(bedrock::NO_AWS_SDK_SUPPORT))
                 } else {
                     Err(anyhow::anyhow!(
                         "AWS Bedrock is not available. Configure AWS credentials and region, or set AWS_PROFILE/AWS_REGION."

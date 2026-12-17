@@ -111,9 +111,8 @@ impl Provider for BedrockProvider {
                                 || lower.contains("too many requests")
                                 || lower.contains("quota exceeded");
                         let retryable =
-                            crate::alphacode_provider_core::retry::is_transient_transport_error(
-                                &lower,
-                            ) || lower.contains("service unavailable")
+                            crate::alphacode_provider_core::is_transient_transport_error(&lower)
+                                || lower.contains("service unavailable")
                                 || lower.contains("internal server error")
                                 || lower.contains("gateway timeout");
                         let next = if attempt_bearer.is_some()

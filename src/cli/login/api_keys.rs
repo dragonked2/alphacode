@@ -164,6 +164,13 @@ pub(super) fn login_openrouter_flow() -> Result<()> {
 }
 
 pub(super) fn login_bedrock_flow() -> Result<()> {
+    if !crate::provider::bedrock::BedrockProvider::is_compiled_in() {
+        anyhow::bail!(
+            "{}\nRebuild with `cargo build --release --features bedrock` to use AWS Bedrock.",
+            crate::provider::bedrock::NO_AWS_SDK_SUPPORT
+        );
+    }
+
     eprintln!("Setting up AWS Bedrock...");
     eprintln!(
         "Generate a Bedrock API key in the AWS Bedrock console: https://console.aws.amazon.com/bedrock/home#/api-keys"

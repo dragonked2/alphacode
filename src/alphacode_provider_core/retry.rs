@@ -83,6 +83,35 @@ pub const MAX_ATTEMPTS: u32 = 5;
 /// request starts a fresh budget; HTTP tools retain their shorter policy.
 pub const MAX_STREAM_ATTEMPTS: u32 = 30;
 
+/// Maximum consecutive pre-response transport failures (DNS, TLS handshake,
+/// connection refused/reset before any HTTP status arrives) in a streaming
+/// retry loop. A dead, parked, or unreachable endpoint cannot recover across
+/// 30 multi-minute backoffs — stopping after 4 attempts (~15–60 s) surfaces
+/// the real error promptly so the user can switch models or fix connectivity.
+pub const MAX_CONSECUTIVE_CONNECT_ATTEMPTS: u32 = 4;
+
+/// Whether a lowercased error chain represents a transport/connection failure
+/// that occurred before receiving any HTTP status line from the upstream.
+pub(crate) fn is_pre_response_connect_failure(error_lower: &str) -> bool {
+    let has_http_status = error_lower.contains("status: 4")
+        || error_lower.contains("status: 5")
+        || error_lower.contains("http 4")
+        || error_lower.contains("http 5");
+    if has_http_status {
+        return false;
+    }
+    error_lower.contains("failed to send")
+        || error_lower.contains("error sending request")
+        || error_lower.contains("dns error")
+        || error_lower.contains("failed to lookup address")
+        || error_lower.contains("connection refused")
+        || error_lower.contains("handshake")
+        || error_lower.contains("tls")
+        || error_lower.contains("certificate")
+        || error_lower.contains("unexpected eof")
+        || error_lower.contains("connect error")
+}
+
 /// Stop waiting as soon as the consumer cancels the stream. Longer retry
 /// budgets must not keep issuing requests after the user has stopped a turn.
 pub(crate) async fn wait_for_stream_retry<T>(

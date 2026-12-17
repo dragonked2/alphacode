@@ -115,6 +115,9 @@ pub(super) fn apply_owned_server_event(
                 | ServerEvent::ToolExec { .. }
                 | ServerEvent::ToolDone { .. }
                 | ServerEvent::GeneratedImage { .. }
+                | ServerEvent::RetryRollback { .. }
+                | ServerEvent::ConnectionPhase { .. }
+                | ServerEvent::StatusDetail { .. }
         )
     {
         guard.notify_live_change();
@@ -125,6 +128,7 @@ pub(super) fn apply_owned_server_event(
                 guard.api_call_started_at = Some(Instant::now());
             }
             append_reply(&mut guard.reply, &text);
+            guard.live_status_detail = None;
             guard.detail = "Writing a response…".to_string();
             None
         }
@@ -139,6 +143,7 @@ pub(super) fn apply_owned_server_event(
             }
             append_bounded(&mut guard.live_thinking.text, &text, MAX_THINKING_BYTES);
             guard.live_thinking.active = true;
+            guard.live_status_detail = None;
             guard.detail = "Thinking…".to_string();
             None
         }
@@ -148,6 +153,7 @@ pub(super) fn apply_owned_server_event(
             None
         }
         ServerEvent::ToolStart { id, name } => {
+            guard.live_status_detail = None;
             guard.detail = format!("Preparing {name}");
             if let Some(existing) = guard.live_tools.iter_mut().find(|t| t.id == id) {
                 existing.name = name;
@@ -178,6 +184,7 @@ pub(super) fn apply_owned_server_event(
             None
         }
         ServerEvent::ToolExec { id, name } => {
+            guard.live_status_detail = None;
             guard.detail = format!("Running {name}");
             if let Some(existing) = guard.live_tools.iter_mut().find(|t| t.id == id) {
                 existing.name = name;
@@ -287,7 +294,36 @@ pub(super) fn apply_owned_server_event(
             guard.live_thinking = LiveThinking::default();
             guard.live_tools.clear();
             guard.api_call_started_at = Some(Instant::now());
-            guard.detail = format!("Retrying attempt {attempt}/{max}…");
+            let detail = format!("Retrying attempt {attempt}/{max}…");
+            guard.live_status_detail = Some(detail.clone());
+            guard.detail = detail;
+            None
+        }
+        ServerEvent::StatusDetail { detail } => {
+            let clean = display_text(&detail, 240);
+            if !clean.trim().is_empty() {
+                guard.live_status_detail = Some(clean.clone());
+                guard.detail = clean;
+            }
+            None
+        }
+        ServerEvent::ConnectionPhase { phase } => {
+            let trimmed = phase.trim();
+            if !trimmed.is_empty()
+                && (trimmed.to_ascii_lowercase().contains("retry")
+                    || (guard.reply.is_empty() && guard.live_tools.is_empty()))
+            {
+                let clean = display_text(trimmed, 240);
+                // Keep a more descriptive retry StatusDetail intact if one is already shown.
+                let keep_existing_retry = guard
+                    .live_status_detail
+                    .as_deref()
+                    .is_some_and(|existing| existing.to_ascii_lowercase().contains("retrying ("));
+                if !keep_existing_retry || trimmed.to_ascii_lowercase().contains("retry") {
+                    guard.live_status_detail = Some(clean.clone());
+                    guard.detail = clean;
+                }
+            }
             None
         }
         ServerEvent::SessionBookmark {

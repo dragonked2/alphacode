@@ -25,6 +25,16 @@ fn normalized_headers(input: &Value) -> serde_json::Map<String, Value> {
         .collect()
 }
 
+fn operator_scope_blocked_response() -> Value {
+    json!({
+        "authorized": false,
+        "blocked": true,
+        "reason": "no_operator_grant",
+        "operator_action": "Install the authorized target out of band with `alphacode bugbounty --print-token --scope <host-or-url>`, configure ALPHACODE_RUN_SCOPE, or resume a saved authorized engagement. Then pass the issued token to investigation action=authorize.",
+        "agent_next_step": "Do not retry authorization or dispatch probes. Continue with offline analysis and clearly report that active testing needs operator scope."
+    })
+}
+
 /// Bring the exported ledger in line with the checkpoint before an audit, and
 /// report whether it had to. The audit still detects a stale file if the
 /// refresh itself fails; this is best effort, never a silent claim of success.
@@ -1019,7 +1029,7 @@ impl Tool for InvestigationTool {
         "investigation"
     }
     fn description(&self) -> &str {
-        "Shared security engagement state. Start/status, propose hypotheses, plan controlled experiments with attempt ceilings, select next, execute through normal scope/permission/budget gates, attach actual evidence, record attempts, reassess stalled work, check proof, group roots, retest and export. For evidence, copy the exact receipt_id returned by execute or action=receipts; receipts pages use offset/limit. Phase/task labels are not receipts. attach/classify_control can resolve a missing label only when lead_id has exactly one usable experiment receipt; retest can do so only when exactly one usable new experiment exists beyond the proof evidence. These return the canonical ID. Retests must use a live experiment receipt for that lead. No action grants authorization."
+        "Security engagement workflow only; do not use it for ordinary non-security goals. Start/status, propose hypotheses, plan controlled experiments with attempt ceilings, select next, execute through normal scope/permission/budget gates, attach actual evidence, record attempts, reassess stalled work, check proof, group roots, retest and export. Active dispatch requires operator-installed scope. If no grant exists, return the blocked status and continue offline; never retry authorize or probe actions and never invent scope or tokens. Call authorize only when both an installed grant and its operator-issued token are available. For evidence, copy the exact receipt_id returned by execute or action=receipts; receipts pages use offset/limit. Phase/task labels are not receipts. attach/classify_control can resolve a missing label only when lead_id has exactly one usable experiment receipt; retest can do so only when exactly one usable new experiment exists beyond the proof evidence. These return the canonical ID. Retests must use a live experiment receipt for that lead. No action grants authorization."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","required":["action"],"properties":{
@@ -1108,10 +1118,11 @@ impl Tool for InvestigationTool {
                 // and then report the result as the engagement's real boundary.
                 // An authorization decision never originates in model output.
                 let installed = super::scope::session_scope_policy(&ctx.session_id);
-                ensure!(
-                    installed.is_some(),
-                    "No engagement scope is installed for this session. `in_scope` cannot create scope. Install scope via an explicit `alphacode bugbounty` target, `ALPHACODE_RUN_SCOPE`, a saved engagement, or `alphacode bugbounty --print-token` + `investigation` action=\"authorize\"."
-                );
+                if installed.is_none() {
+                    return Ok(ToolOutput::new(serde_json::to_string(
+                        &operator_scope_blocked_response(),
+                    )?));
+                }
                 // Recording the operator-visible asset list is still useful, and
                 // is checked against the installed policy below rather than
                 // trusted as policy.
@@ -1222,14 +1233,11 @@ impl Tool for InvestigationTool {
                 let grant = match engagement_grant::read_installed() {
                     Some(Ok(grant)) => grant,
                     Some(Err(refusal)) => anyhow::bail!(refusal.message()),
-                    None => anyhow::bail!(
-                        GrantRefusal::NoGrant {
-                            path: engagement_grant::grant_path()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| { "~/.alphacode/engagement.token".to_string() }),
-                        }
-                        .message()
-                    ),
+                    None => {
+                        return Ok(ToolOutput::new(serde_json::to_string(
+                            &operator_scope_blocked_response(),
+                        )?));
+                    }
                 };
                 // The token is the operator-channel proof. Comparing it is the
                 // only thing that distinguishes "the operator installed a grant"
@@ -1489,6 +1497,11 @@ impl Tool for InvestigationTool {
             "hunt_advance" => {
                 let mut phase = runtime::hunt_phase(&ctx.session_id)?;
                 use crate::alphacode_security_core::engagement::HuntPhase;
+                if phase.phase() == HuntPhase::Scope && installed_policy.is_none() {
+                    return Ok(ToolOutput::new(serde_json::to_string(
+                        &operator_scope_blocked_response(),
+                    )?));
+                }
                 let state = runtime::read(&ctx.session_id)?
                     .ok_or_else(|| anyhow::anyhow!("missing engagement"))?;
                 if phase.phase() == HuntPhase::Provision {
